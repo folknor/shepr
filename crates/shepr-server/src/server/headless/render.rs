@@ -349,6 +349,10 @@ impl HeadlessServer {
 
     /// What each attached client is owed this iteration, derived from its own
     /// settle point, location, baseline and slot plus the server-wide epoch.
+    /// The epoch is only for changes every client depends on; anything else
+    /// stays with the client it concerns, so one client's slow link, resize or
+    /// scroll never moves another client's render path.
+    ///
     /// The checks run cheapest first: a client already due for a full pass
     /// never reaches `surface_deliverable`, which reads each visible pane's
     /// lock-free synchronized-output mirror.

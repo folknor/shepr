@@ -12,6 +12,11 @@ use shepr_core::layout::PaneId;
 /// the child is reaped it records the exit with `arbiter` at once, without
 /// waiting on the launch or the app: the launch coordinator publishes it after
 /// the launch's settlement.
+///
+/// It awaits the child's pidfd and reaps through it. Wherever that fails (no
+/// pidfd, no registration, a failed `waitid`) it probes with a nonblocking
+/// `waitpid` at an interval instead, never a blocking wait: that would hold a
+/// blocking-pool thread for as long as the pane lives.
 pub(super) fn spawn(
     pane_id: PaneId,
     child: PaneChild,
@@ -27,7 +32,7 @@ pub(super) fn spawn(
                     pane = %pane_id,
                     pid = %child.process_id(),
                     error = %err,
-                    "could not duplicate child pidfd; falling back to child wait"
+                    "could not duplicate child pidfd; falling back to child polling"
                 );
                 None
             }
@@ -35,8 +40,6 @@ pub(super) fn spawn(
     // Wrapped before the task exists, so a watcher dropped before its first
     // poll still hands the child to a reaper thread.
     let child = UnreapedChild(Some(child));
-    // Await the owned pidfd so each live pane uses no blocking-pool
-    // thread; waitid reaps it while a blocking wait remains the fallback.
     tokio::spawn(async move {
         let result = wait_for_child_exit(child, pidfd).await;
         // clock-io-ok: the time the child's death was observed, which a
