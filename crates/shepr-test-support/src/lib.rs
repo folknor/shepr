@@ -44,7 +44,8 @@
 //! Every tree is a direct child of [`scratch_base`]: `target/t` in the
 //! workspace, or [`SCRATCH_DIR_ENV`] when set. Its name is a fixed-width
 //! digest of three things: the test executable's identity (its file stem
-//! without cargo's build hash), this process's slot, and the caller's label
+//! without cargo's build hash, with the test's name when the process was
+//! started for one exact test), this process's slot, and the caller's label
 //! made unique per call. The slot is the lowest of a small pool of lock files
 //! this process holds an advisory lock on for its whole life, so two live
 //! processes of one test binary (a rerun overlapping a slow run, or a test
@@ -144,7 +145,7 @@ const DIGEST_ALPHABET: &[u8; 62] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const DIGEST_RADIX: u64 = 62;
 
-/// How many live processes of one test executable may hold scratch trees at
+/// How many live processes of one slot namespace may hold scratch trees at
 /// once. Exhaustion refuses rather than sharing a slot, since sharing one
 /// means clearing a tree another process is using.
 const SLOT_CAPACITY: u32 = 16;
@@ -283,7 +284,7 @@ pub fn drop_dac_capabilities_on_this_thread() {
 
 /// This process's slot among the live processes of its test executable.
 struct Slot {
-    /// The executable's identity, shared by every build of one test target.
+    /// What the slot is one of; see [`slot_namespace`].
     namespace: String,
     index: u32,
     /// Holding the advisory lock is the ownership; it is released when the
@@ -302,7 +303,10 @@ fn acquire_slot() -> Slot {
         // executables clear each other's trees.
         panic!("scratch trees need this test executable's identity: {error}")
     });
-    let namespace = stable_executable_identity(&exe);
+    let namespace = slot_namespace(
+        stable_executable_identity(&exe),
+        std::env::args_os().skip(1),
+    );
     let locks = scratch_base().join(SLOT_LOCK_DIR).join(&namespace);
     std::fs::create_dir_all(&locks).unwrap_or_else(|error| {
         panic!(
@@ -321,6 +325,31 @@ fn acquire_slot() -> Slot {
         namespace,
         index,
         _lock: lock,
+    }
+}
+
+/// The name a process's slots are pooled under: its executable, and the test
+/// too when `args` (without the program name) select exactly one.
+///
+/// A runner that gives every test its own process has as many processes of one
+/// executable alive as it runs tests at once. Pooled by executable alone they
+/// would exhaust the slots, and would take a different one every run, leaving a
+/// tree per test per slot behind. Pooled by test, a test finds slot 0 free
+/// again on every run. Arguments not understood fall back to the executable's
+/// pool, which is only less tidy: the slot is still a lock.
+fn slot_namespace(executable: String, args: impl Iterator<Item = OsString>) -> String {
+    let mut exact = false;
+    let mut names = Vec::new();
+    for arg in args {
+        if arg == "--exact" {
+            exact = true;
+        } else if !arg.as_encoded_bytes().starts_with(b"-") {
+            names.push(arg);
+        }
+    }
+    match names.as_slice() {
+        [name] if exact => format!("{executable}~{}", digest(&[name.as_encoded_bytes()])),
+        _ => executable,
     }
 }
 
@@ -846,6 +875,24 @@ mod tests {
         assert_eq!(identity("/w/target/debug/deps/cli"), "cli");
         assert_eq!(identity("/w/bin/shepr-Release"), "shepr-Release");
         assert_eq!(identity("/w/bin/shepr-"), "shepr-");
+    }
+
+    #[test]
+    fn a_process_running_one_exact_test_pools_its_slots_by_that_test() {
+        let namespace =
+            |args: &[&str]| slot_namespace("shepr_mux".to_owned(), args.iter().map(OsString::from));
+        let one = namespace(&["a::first", "--exact", "--nocapture"]);
+        assert_ne!(one, "shepr_mux");
+        assert_eq!(one, namespace(&["--exact", "a::first", "--ignored"]));
+        assert_ne!(one, namespace(&["a::second", "--exact"]));
+        for shared in [
+            &[][..],
+            &["--test-threads=1"],
+            &["a::first"],
+            &["--exact", "a::first", "a::second"],
+        ] {
+            assert_eq!(namespace(shared), "shepr_mux", "{shared:?}");
+        }
     }
 
     /// One label called from two named threads, twice each, gives four

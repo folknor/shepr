@@ -118,7 +118,7 @@ pub(in crate::shell) fn truncate_end(text: &str, max_width: usize) -> String {
         return String::new();
     }
     if max_width == 1 {
-        return "…".to_string();
+        return "\u{2026}".to_string();
     }
 
     let mut prefix = String::new();
@@ -131,7 +131,7 @@ pub(in crate::shell) fn truncate_end(text: &str, max_width: usize) -> String {
         prefix.push_str(grapheme);
         width = width.saturating_add(grapheme_width);
     }
-    format!("{prefix}…")
+    format!("{prefix}\u{2026}")
 }
 
 pub(in crate::shell) fn put_spans(

@@ -12,11 +12,11 @@ pub(crate) fn truncate_end(text: &str, max_width: usize) -> String {
         return String::new();
     }
     if max_width == 1 {
-        return "…".to_string();
+        return "\u{2026}".to_string();
     }
 
     let prefix = take_prefix_width(text, max_width.saturating_sub(1));
-    format!("{prefix}…")
+    format!("{prefix}\u{2026}")
 }
 
 fn take_prefix_width(text: &str, max_width: usize) -> String {
@@ -41,7 +41,7 @@ mod tests {
     fn truncate_end_uses_display_width() {
         let text = truncate_end("提交 shepr 的反馈", 16);
 
-        assert_eq!(text, "提交 shepr 的反…");
+        assert_eq!(text, "提交 shepr 的反\u{2026}");
         assert!(display_width(&text) <= 16);
     }
 }

@@ -611,7 +611,10 @@ mod tests {
     #[test]
     fn pane_border_title_uses_labels_and_truncates() {
         assert_eq!(pane_border_title("claude", 20).as_deref(), Some(" claude "));
-        assert_eq!(pane_border_title("abcdef", 8).as_deref(), Some(" abc… "));
+        assert_eq!(
+            pane_border_title("abcdef", 8).as_deref(),
+            Some(" abc\u{2026} ")
+        );
         assert_eq!(pane_border_title("abcdef", 4), None);
     }
 
@@ -619,7 +622,7 @@ mod tests {
     fn pane_border_title_truncates_cjk_by_display_width() {
         let title = pane_border_title("1 模块组织（已定）", 12).expect("test precondition");
 
-        assert_eq!(title, " 1 模块… ");
+        assert_eq!(title, " 1 模块\u{2026} ");
         assert!(display_width(title.as_str()) <= 10);
     }
 

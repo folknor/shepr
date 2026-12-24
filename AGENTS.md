@@ -346,7 +346,11 @@ with `brokkr run shepr-palette-preview -- --help`.
   (`shepr` by default), so a run that needs the sibling builds it first
   (`brokkr run shepr-server` builds it and runs it in the foreground); a
   build of one binary is never a usable installation alone.
-- `brokkr check` is the gate; run it before every commit.
+- `brokkr check` is the gate; run it before every commit. Its test phase runs
+  under nextest: every test in a process of its own, many at once. A test may
+  therefore not depend on another having run in its process, nor on anything
+  machine-wide another test touches; `brokkr test` runs its matches in shared
+  processes, one test at a time.
 - `brokkr test -p <pkg> <name>` is a substring filter over one package's unit
   and integration tests; this is a workspace with no default package, so `-p`
   is required (`-p shepr` for the root binary). It builds the dev profile

@@ -300,7 +300,7 @@ mod tests {
         let new = RenameOverlay::new_workspace(None, "", &"m".repeat(80));
         let title = new.title(30);
         assert!(title.starts_with("new workspace on m"), "{title}");
-        assert!(title.ends_with('…'), "{title}");
+        assert!(title.ends_with('\u{2026}'), "{title}");
         assert_eq!(rendered_text_width(&title), 30);
         // A label that fits is not cut.
         assert_eq!(
@@ -325,6 +325,9 @@ mod tests {
             "{heading}"
         );
         // The cut label ends in the prompt's last column, so the ellipsis shows.
-        assert_eq!(buffer[(view.inner.right() - 1, view.inner.y)].symbol(), "…");
+        assert_eq!(
+            buffer[(view.inner.right() - 1, view.inner.y)].symbol(),
+            "\u{2026}"
+        );
     }
 }

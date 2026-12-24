@@ -149,23 +149,28 @@ fn a_session_leader_reports_its_own_pid_as_its_session() {
 /// as the fixture exits.
 #[test]
 fn a_spawned_child_holds_only_the_streams_it_is_given() {
-    let mut child = fixture::command(&[
+    let mut command = fixture::command(&[
         Step::Spawn {
             argv0: "holder".into(),
             sleep: Duration::from_secs(2),
             held: Held::Stderr,
         },
         Step::Print("done".into()),
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .expect("the fixture runs");
+    ]);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    // A group of its own, so the holder can be ended with the test.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().expect("the fixture runs");
+    let group = libc::pid_t::try_from(child.id()).expect("a pid fits");
     let mut stdout = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take().expect("piped stdout"), &mut stdout)
         .expect("stdout reaches end of output");
     assert!(child.wait().expect("the fixture exits").success());
     assert_eq!(stdout, "done");
+    // SAFETY: kill takes no pointers. The holder is still in the group, which
+    // keeps its id from being reused.
+    let killed = unsafe { libc::kill(-group, libc::SIGKILL) };
+    assert_eq!(killed, 0, "the holder outlived the fixture");
 }
 
 #[test]

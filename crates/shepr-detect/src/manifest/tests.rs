@@ -479,7 +479,7 @@ fn bundled_osc_progress_regexes_match_progress_display_output() {
 fn claude_title_spinner_stands_down_while_a_permission_dialog_is_live() {
     let claude = bundled_loaded(Agent::Claude);
     let spinner = DetectionInput {
-        screen: "some output\n* Thinking… (3s · esc to interrupt)\n",
+        screen: "some output\n* Thinking\u{2026} (3s · esc to interrupt)\n",
         osc_title: Some("\u{2810} Claude Code"),
         osc_progress: None,
     };
@@ -599,7 +599,7 @@ fn claude_blocked_form_above_a_named_session_divider_is_blocked() {
     for tail in [
         "──────── my-session ──\n",
         "──────── my-session ──\n  3 tasks (1 done, 1 in progress, 1 open)\n  ◼ Port rules\n  ◻ Write tests\n  \u{2714} Read diff\n",
-        "──────── my-session ──\n  5 tasks (1 done, 4 open)\n  ◻ One\n  \u{2714} Two\n  … +3 pending\n",
+        "──────── my-session ──\n  5 tasks (1 done, 4 open)\n  ◻ One\n  \u{2714} Two\n  \u{2026} +3 pending\n",
     ] {
         let screen = format!("older output\n{form}{tail}");
         let result = explain_loaded_manifest(Agent::Claude, screen_input(&screen), &claude);
@@ -612,8 +612,8 @@ fn claude_blocked_form_above_a_named_session_divider_is_blocked() {
     }
     for later in [
         "──────── my-session ──\nnewer output\n",
-        "──────── my-session ──\n  3 tasks (1 done, 1 in progress, 1 open)\n  ◼ Port rules\n  working on it…\n",
-        "──────── my-session ──\n  … +2 pending\n",
+        "──────── my-session ──\n  3 tasks (1 done, 1 in progress, 1 open)\n  ◼ Port rules\n  working on it\u{2026}\n",
+        "──────── my-session ──\n  \u{2026} +2 pending\n",
     ] {
         let screen = format!("older output\n{form}{later}");
         let result = explain_loaded_manifest(Agent::Claude, screen_input(&screen), &claude);
@@ -836,17 +836,17 @@ fn letta_named_status_matchers_keep_their_original_line_patterns() {
     let composer = compiled_rule(&letta, "composer_idle");
     let active = literal_gate_manifest(
         "bottom_non_empty_lines(8)",
-        r#"line_regex = ['^\s*(?:\S+\s+)+is(?: \S+)*… \((?:esc to interrupt(?: · .*)?|interrupting)\)\s*$']"#,
+        r#"line_regex = ['^\s*(?:\S+\s+)+is(?: \S+)*\u{2026} \((?:esc to interrupt(?: · .*)?|interrupting)\)\s*$']"#,
     );
     let running = literal_gate_manifest(
         "bottom_non_empty_lines(8)",
         r#"line_regex = ['^\s*(?:└\s*)?Running\.\.\.\s*(?:\(.*\))?$']"#,
     );
     let screens = [
-        "Claude is thinking… (esc to interrupt)",
-        "Claude is thinking… (interrupting)",
-        "Claude is thinking… (esc to interrupt · ctrl+c)",
-        "Claude is thinking…",
+        "Claude is thinking\u{2026} (esc to interrupt)",
+        "Claude is thinking\u{2026} (interrupting)",
+        "Claude is thinking\u{2026} (esc to interrupt · ctrl+c)",
+        "Claude is thinking\u{2026}",
         "Running...",
         "└ Running... (tool)",
         "Running",

@@ -10,6 +10,9 @@ publish = false
 [[bin]]
 name = "shepr-server"
 path = "src/main.rs"
+# A thin `main` with no tests of its own; the root package's process tests run
+# the built executable.
+test = false
 
 [dependencies]
 shepr-config = { path = "../shepr-config" }

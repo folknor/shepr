@@ -564,9 +564,19 @@ message = "ask shepr_paths for the socket lock sidecar path instead of appending
 [[textlint]]
 name = "no-host-temp-dir"
 pattern = '\b(?:temp_dir|tmpdir)\s*\('
-paths = ["crates/**/*.rs", "crates/**/*.ts", "src/**/*.rs", "tests/**/*.rs", "build.rs"]
+paths = ["crates/**/*.rs", "src/**/*.rs", "tests/**/*.rs", "build.rs"]
 region = "code"
-message = "scratch state lives under the build tree, not the host temp directory; use shepr_test_support::ScratchDir in Rust and the asset-test scratch helper in TypeScript"
+message = "scratch state lives under the build tree, not the host temp directory; use shepr_test_support::ScratchDir"
+
+# The JavaScript half. brokkr's `region` reads Rust tokens only, so this one
+# matches whole lines, comments and strings included: a mention there is a
+# false alarm to reword, while a masked region could hide a call. The bare name
+# also catches the import, so renaming it is no way past the rule.
+[[textlint]]
+name = "no-host-temp-dir-in-assets"
+pattern = '\btmpdir\b'
+paths = ["crates/**/*.ts", "crates/**/*.js"]
+message = "scratch state lives under the build tree, not the host temp directory; use createAssetScratchDir from bun_test_support.ts"
 
 # Tests spawn the workspace-built fixture program
 # (`shepr_test_support::fixture`), never a program borrowed from the host, so
@@ -770,12 +780,15 @@ expect = "textlint regions ok"
 match = "last-line"
 stage = "pre-clippy"
 
+# The checks that parse every source file take long enough to hold clippy up.
+# They only read, so they run beside it and the builds; a failure still fails
+# the run, before any test starts.
 [[script_check]]
 name = "skip-after-scopes"
 command = "python3 scripts/check_skip_after_scopes.py"
 expect = "skip_after scopes ok"
 match = "last-line"
-stage = "pre-clippy"
+stage = "background"
 
 # The backstop for a test writing through a path relative to its crate
 # directory: crate roots hold only a crate's own parts, and untracked files in
@@ -806,7 +819,7 @@ name = "structured-logs"
 command = "python3 scripts/check_structured_logs.py"
 expect = "structured logs ok"
 match = "last-line"
-stage = "pre-clippy"
+stage = "background"
 
 [[script_check]]
 name = "seal-paths"
@@ -824,7 +837,7 @@ name = "dead-test-helpers"
 command = "python3 scripts/check_dead_test_helpers.py"
 expect = "dead test helpers ok"
 match = "last-line"
-stage = "pre-clippy"
+stage = "background"
 
 # The agent plugins that load into a JavaScript agent (Pi, Oh My Pi, opencode,
 # Kilo) are tested with bun, a development dependency.
@@ -836,8 +849,14 @@ match = "last-line"
 stage = "pre-test"
 
 # Name every package because an empty selection checks only a root package.
+# nextest runs every test in a process of its own, as many at once as the host
+# has logical CPUs. Tests that would clash over process-wide state therefore
+# pass here; `brokkr test` runs its matches in shared processes. A failure does
+# not stop the lane, so one run reports every failing test.
 [[check]]
 name = "workspace"
+harness = "nextest"
+fail_fast = false
 packages = [
     "shepr",
     "shepr-agent",

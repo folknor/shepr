@@ -375,7 +375,7 @@ mod split_tests {
         );
 
         assert_eq!(super::rendered_text_width(title), 7);
-        assert_eq!(spans[0].content.as_ref(), "\u{2764}\u{fe0f}…");
+        assert_eq!(spans[0].content.as_ref(), "\u{2764}\u{fe0f}\u{2026}");
         assert_eq!(super::rendered_text_width(spans[0].content.as_ref()), 3);
     }
 }
