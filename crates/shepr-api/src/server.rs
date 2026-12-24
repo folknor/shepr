@@ -1,47 +1,46 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::debug;
 
 use crate::ApiRequestSender;
-use shepr_platform::ipc::SocketStartupLock;
 
 mod api_service;
 mod client_protocol;
 mod listener;
+mod socket_owner;
 pub use client_protocol::{
     ClientGate, ClientHandshakeOutcome, ClientHandshakeSilence, ClientProtocolHandler,
     ConnectionSlot, read_client_handshake,
 };
+use socket_owner::SocketOwner;
 
 pub struct ServerHandle {
     thread: Option<std::thread::JoinHandle<()>>,
-    path: PathBuf,
-    socket_file: shepr_platform::ipc::OwnedSocketFile,
+    socket: Arc<SocketOwner>,
     running: Arc<AtomicBool>,
     gate: ClientGate,
-    // Declared last so it is released only after `drop` has removed the
-    // socket file and joined the listener: a racing server cannot claim the
-    // path while this one still owns it.
-    _startup_lock: SocketStartupLock,
 }
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        // Read after `running` is cleared, so the listener binds no other.
+        let socket_file = self.socket.file();
 
-        // The listener thread only looks at `running` after an accept returns,
-        // so without a wake-up it would sit in `accept` holding the listening
-        // fd until the process exits. Connect to it once while the socket file
+        // The listener thread only looks at `running` between accepts, so
+        // without a wake-up it would keep the listening fd until its next
+        // check of the socket file. Connect to it once while the socket file
         // is still ours; the accept returns, the thread sees `running` false
         // and exits, dropping the listener. Only then is joining safe.
-        let woke = self.wake_listener();
+        let woke = socket_file
+            .as_ref()
+            .is_some_and(|file| self.wake_listener(file));
 
-        if let Err(err) = self.remove_socket_file_if_owned()
+        if let Some(Err(err)) = socket_file.map(|file| file.remove_if_still_ours())
             && err.kind() != std::io::ErrorKind::NotFound
         {
-            shepr_platform::structured_log!(WARN, event = ipc.socket_remove, outcome = Error, path = %self.path.display(), error = %err, "failed to remove server socket on shutdown");
+            shepr_platform::structured_log!(WARN, event = ipc.socket_remove, outcome = Error, path = %self.socket.path().display(), error = %err, "failed to remove server socket on shutdown");
         }
 
         if let Some(thread) = self.thread.take() {
@@ -59,6 +58,10 @@ impl Drop for ServerHandle {
                 debug!("server listener not woken; leaving its thread to process exit");
             }
         }
+
+        // Last, once the socket file is removed and the listener joined: a
+        // racing server cannot claim the path while this one still owns it.
+        self.socket.release();
     }
 }
 
@@ -69,20 +72,15 @@ impl ServerHandle {
         self.gate.clone()
     }
 
-    fn remove_socket_file_if_owned(&self) -> std::io::Result<()> {
-        self.socket_file.remove_if_still_ours()
-    }
-
     /// Unblocks the listener's `accept` with a throwaway connection. Skipped
     /// when the socket path no longer names this listener's socket (removed,
     /// or replaced by another server), since connecting would then reach
     /// somebody else. Returns whether the wake-up connection was made.
-    fn wake_listener(&self) -> bool {
-        let ours = self.socket_file.is_still_ours();
-        if !ours {
+    fn wake_listener(&self, socket_file: &shepr_platform::ipc::OwnedSocketFile) -> bool {
+        if !socket_file.is_still_ours() {
             return false;
         }
-        match shepr_platform::ipc::connect_local_stream(&self.path) {
+        match shepr_platform::ipc::connect_local_stream(self.socket.path()) {
             Ok(_stream) => true,
             Err(err) => {
                 debug!(error = %err, "could not wake server listener for shutdown");
@@ -102,23 +100,19 @@ pub fn start_server(
     paths: &shepr_paths::AppPaths,
     boot_id: shepr_protocol::BootId,
 ) -> Result<ServerHandle, shepr_platform::ipc::BindError> {
-    let path = paths.server_address().socket().to_path_buf();
-    let shepr_platform::ipc::BoundSocketParts {
-        listener,
-        file: socket_file,
-        lock: startup_lock,
-    } = shepr_platform::ipc::bind_owned_private_socket(
+    let (socket, listener) = SocketOwner::bind(
         paths.server_address().socket_path(),
         &paths.server_socket_startup_lock_path(),
-    )?
-    .into_parts();
-    shepr_platform::structured_log!(INFO, event = ipc.socket_listen, outcome = Ok, path = %path.display(), "server socket listening");
+        crate::limits::SOCKET_FILE_CHECK_INTERVAL,
+    )?;
+    shepr_platform::structured_log!(INFO, event = ipc.socket_listen, outcome = Ok, path = %socket.path().display(), "server socket listening");
     let running = Arc::new(AtomicBool::new(true));
     let gate = ClientGate::default();
     // Nothing restarts the listener. Recoverable accept and spawn failures
     // keep it serving; a fatal accept requests orderly server shutdown.
     let thread = listener::start_listener(
         listener,
+        Arc::clone(&socket),
         Arc::clone(&running),
         api_tx,
         server_stop,
@@ -127,11 +121,9 @@ pub fn start_server(
     )?;
     Ok(ServerHandle {
         thread: Some(thread),
-        path,
-        socket_file,
+        socket,
         running,
         gate,
-        _startup_lock: startup_lock,
     })
 }
 
@@ -140,43 +132,46 @@ mod tests {
     use super::*;
     use shepr_platform::ipc::bind_owned_private_socket;
     use shepr_test_support::ScratchDir;
+    use std::path::Path;
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
-    #[test]
-    fn dropping_the_handle_stops_the_listener_thread() {
-        let path = ScratchDir::new("listener-drop").join("s");
-        let socket_path = shepr_platform::ipc::SocketPath::new(path.clone()).expect("socket path");
-        let shepr_platform::ipc::BoundSocketParts {
-            listener,
-            file: socket_file,
-            lock: startup_lock,
-        } = shepr_platform::ipc::bind_owned_private_socket(
+    fn serve(path: &Path, check_interval: Duration) -> ServerHandle {
+        let socket_path =
+            shepr_platform::ipc::SocketPath::new(path.to_path_buf()).expect("socket path");
+        let (socket, listener) = SocketOwner::bind(
             &socket_path,
-            &shepr_paths::socket_startup_lock_path(&path),
+            &shepr_paths::socket_startup_lock_path(path),
+            check_interval,
         )
-        .expect("bind")
-        .into_parts();
+        .expect("bind");
         let running = Arc::new(AtomicBool::new(true));
         let gate = ClientGate::default();
         let (tx, _rx) = mpsc::channel(1);
         let thread = listener::start_listener(
             listener,
+            Arc::clone(&socket),
             Arc::clone(&running),
             tx,
             Arc::default(),
-            shepr_protocol::BootId::from_process_clock(1, Ok(std::time::Duration::ZERO)),
+            shepr_protocol::BootId::from_process_clock(1, Ok(Duration::ZERO)),
             gate.clone(),
         )
         .expect("listener thread");
-        let alive = Arc::clone(&running);
-        let handle = ServerHandle {
+        ServerHandle {
             thread: Some(thread),
-            path: path.clone(),
-            socket_file,
+            socket,
             running,
             gate,
-            _startup_lock: startup_lock,
-        };
+        }
+    }
+
+    #[test]
+    fn dropping_the_handle_stops_the_listener_thread() {
+        let path = ScratchDir::new("listener-drop").join("s");
+        let socket_path = shepr_platform::ipc::SocketPath::new(path.clone()).expect("socket path");
+        let handle = serve(&path, crate::limits::SOCKET_FILE_CHECK_INTERVAL);
+        let alive = Arc::clone(&handle.running);
         let refusal =
             bind_owned_private_socket(&socket_path, &shepr_paths::socket_startup_lock_path(&path))
                 .err()
@@ -192,5 +187,32 @@ mod tests {
             .expect("released lock and listener")
             .remove_if_still_ours()
             .expect("cleanup");
+    }
+
+    /// logind removes the runtime directory of a user with no session left,
+    /// and a later login makes it again.
+    #[test]
+    fn a_removed_runtime_directory_gets_its_socket_back() {
+        let root = ScratchDir::new("socket-restore").join("run");
+        let path = root.join("shepr").join("s");
+        let handle = serve(&path, Duration::from_millis(10));
+
+        // A file where the directory was keeps it from being made again.
+        std::fs::remove_dir_all(&root).expect("remove the runtime directory");
+        std::fs::write(&root, "").expect("block the runtime directory");
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::remove_file(&root).expect("unblock the runtime directory");
+
+        let client = crate::client::ApiClient::for_socket(&path);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.ping().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the socket did not come back"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(handle);
+        assert!(!path.try_exists().expect("the restored socket is removed"));
     }
 }

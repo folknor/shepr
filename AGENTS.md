@@ -426,6 +426,11 @@ every agent integration reports through it.
   successor once the socket is gone. Socket absence only permits a launch
   attempt: the lease decides which contender owns the data directory, even
   before the socket exists.
+- A running server whose socket file vanishes binds it again within seconds
+  (`crates/shepr-api/src/server/socket_owner.rs`): logind removes
+  `/run/user/<uid>` when a user without lingering has no session left, and the
+  server and its panes outlive that. A launcher meanwhile meets the held lease
+  and waits for the socket.
 - The server outlives the terminal or shell that launched it: SIGHUP is
   ignored from the start of `shepr-server`'s `main` (a no-op handler, so
   pane children still get the default) and logged once the signal task runs.

@@ -112,6 +112,12 @@ pub enum Accepted {
     Fatal(io::Error),
 }
 
+/// Whether a connection is waiting on `listener` within `timeout`, so an
+/// accept loop can look at something else between peers.
+pub fn wait_for_peer(listener: &UnixListener, timeout: Duration) -> io::Result<bool> {
+    super::child_io::poll_fd_readable(listener.as_raw_fd(), timeout)
+}
+
 /// Accept and authenticate one connection. Unknown accept errors back off:
 /// only an invalid listener proves that keeping the listener is futile.
 pub fn accept_peer(listener: std::os::fd::RawFd, admission: PeerAdmission) -> Accepted {

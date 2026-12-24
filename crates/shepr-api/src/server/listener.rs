@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use shepr_core::backoff::Backoff;
 use shepr_platform::ipc::{
-    Accepted, FirstByte, LocalStream, PeerAdmission, accept_peer, peek_first_byte,
+    Accepted, FirstByte, LocalStream, PeerAdmission, accept_peer, peek_first_byte, wait_for_peer,
 };
 use tracing::debug;
 
@@ -29,6 +29,7 @@ use super::api_service::{handle_connection, reject_busy_connection, send_busy_re
 use super::client_protocol::{
     ClientGate, ClientProtocolHandler, ConnectionAdmission, ConnectionSlot, refuse_client,
 };
+use super::socket_owner::SocketOwner;
 use crate::limits::{
     ACCEPT_BACKOFF_MAX, ACCEPT_BACKOFF_MIN, BUSY_REFUSAL_QUEUE, BUSY_REQUEST_ID_TIMEOUT,
     INITIAL_REQUEST_TIMEOUT, MAX_ACTIVE_CLIENT_CONNECTIONS, MAX_API_INGRESS_CONNECTIONS,
@@ -222,6 +223,7 @@ fn hand_off(
 
 pub(super) fn start_listener(
     listener: std::os::unix::net::UnixListener,
+    socket: Arc<SocketOwner>,
     running: Arc<AtomicBool>,
     api_tx: crate::ApiRequestSender,
     stop: Arc<crate::ServerStopSignal>,
@@ -238,7 +240,7 @@ pub(super) fn start_listener(
         client: connection_admission(MAX_ACTIVE_CLIENT_CONNECTIONS),
     };
     let unclassified = connection_admission(MAX_UNCLASSIFIED_CONNECTIONS);
-    start_listener_with_dispatch(listener, running, dispatch, unclassified)
+    start_listener_with_dispatch(listener, socket, running, dispatch, unclassified)
 }
 
 /// A listener unwind must also wake the loop even while connection workers
@@ -258,16 +260,18 @@ impl Drop for ListenerExit {
 
 fn start_listener_with_dispatch(
     listener: std::os::unix::net::UnixListener,
+    socket: Arc<SocketOwner>,
     running: Arc<AtomicBool>,
     dispatch: Dispatch,
     unclassified: ConnectionAdmission,
 ) -> io::Result<std::thread::JoinHandle<()>> {
-    start_listener_with_overflow_observer(listener, running, dispatch, unclassified, || {})
+    start_listener_with_overflow_observer(listener, socket, running, dispatch, unclassified, || {})
 }
 
 // The observer runs at the exact classifier-overflow branch, before handoff.
 fn start_listener_with_overflow_observer(
     listener: std::os::unix::net::UnixListener,
+    socket: Arc<SocketOwner>,
     running: Arc<AtomicBool>,
     dispatch: Dispatch,
     unclassified: ConnectionAdmission,
@@ -281,10 +285,19 @@ fn start_listener_with_overflow_observer(
                 running: Arc::clone(&running),
                 stop: Arc::clone(&dispatch.stop),
             };
+            let mut listener = listener;
             let mut backoff = AcceptBackoff::new();
             loop {
                 if !running.load(Ordering::Acquire) {
                     break;
+                }
+                // A failed wait falls through to the accept, which reports
+                // what is wrong with the listener.
+                if matches!(wait_for_peer(&listener, socket.check_interval()), Ok(false)) {
+                    if let Some(restored) = socket.restore_if_missing(&running) {
+                        listener = restored;
+                    }
+                    continue;
                 }
                 let peer = match accept_peer(listener.as_raw_fd(), PeerAdmission::OwnerOrRoot) {
                     Accepted::Peer(peer) => peer,
@@ -532,20 +545,17 @@ mod tests {
         let scratch = shepr_test_support::ScratchDir::new("merged-listener");
         let path = scratch.join("server.sock");
         let socket_path = shepr_platform::ipc::SocketPath::new(path.clone()).expect("socket path");
-        let shepr_platform::ipc::BoundSocketParts {
-            listener,
-            file: socket_file,
-            lock,
-        } = shepr_platform::ipc::bind_owned_private_socket(
+        let (socket, listener) = SocketOwner::bind(
             &socket_path,
             &shepr_paths::socket_startup_lock_path(&path),
+            crate::limits::SOCKET_FILE_CHECK_INTERVAL,
         )
-        .expect("bind")
-        .into_parts();
+        .expect("bind");
         let running = Arc::new(AtomicBool::new(true));
         let gate = dispatch.gate.clone();
         let thread = start_listener_with_overflow_observer(
             listener,
+            Arc::clone(&socket),
             Arc::clone(&running),
             dispatch,
             ConnectionAdmission::new(
@@ -560,17 +570,15 @@ mod tests {
         .expect("listener");
         let handle = super::super::ServerHandle {
             thread: Some(thread),
-            path,
-            socket_file,
+            socket,
             running,
             gate,
-            _startup_lock: lock,
         };
         (scratch, handle)
     }
 
     fn connect(handle: &super::super::ServerHandle) -> LocalStream {
-        shepr_platform::ipc::connect_local_stream(&handle.path).expect("connect")
+        shepr_platform::ipc::connect_local_stream(handle.socket.path()).expect("connect")
     }
 
     #[test]

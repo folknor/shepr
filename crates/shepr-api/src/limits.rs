@@ -77,6 +77,11 @@ pub(crate) const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
 /// latency during persistent resource failures while exponential backoff rests.
 pub(crate) const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
+/// How often the idle listener checks that its socket file still exists. Well
+/// inside the launcher's wait for a server to answer, so a `shepr` started
+/// after the file was removed attaches to the running server.
+pub(crate) const SOCKET_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Maximum concurrently served TUI connections, admitted separately from API
 /// connections. A TUI connection's thread performs the handshake and then
 /// reads until disconnect, holding its admission throughout, so this bounds
