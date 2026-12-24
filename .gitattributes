@@ -1,0 +1,8 @@
+# Every text file is checked out with LF, whatever core.autocrlf says on the
+# host. The build identity hashes the source tree byte for byte, the
+# integration hooks, detection manifests and manuals are compiled in as they
+# are on disk, and tests compare fixtures and generated assets exactly.
+* text=auto eol=lf
+
+# Fixtures whose bytes are the test data: never converted, in or out.
+**/fixtures/** -text
