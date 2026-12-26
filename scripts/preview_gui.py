@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build the dev GUI from this tree and photograph only its window on bygg."""
+"""Preview the dev GUI in private Xvfb or GNOME Wayland sessions."""
 
 import argparse
+import json
 import os
 import secrets
 import select
@@ -169,14 +170,104 @@ systemd-run --user --quiet --wait --pipe --collect --working-directory="$PWD" \
                         "-C", "plantasjen", command], stdin=stream, check=True)
 
 
+def wayland(directory):
+    # No inherited bus, display, PipeWire connection, SSH agent or config.
+    # The extension, virtual devices and screenshots live in this home only.
+    env = dict(PATH="/usr/bin:/bin", HOME=str(directory), LANG="C.UTF-8",
+               XDG_RUNTIME_DIR=str(directory), TMPDIR=str(directory),
+               VK_DRIVER_FILES="/usr/share/vulkan/icd.d/lvp_icd.json")
+    extension = directory / ".local/share/gnome-shell/extensions/preview@shepr"
+    extension.mkdir(parents=True)
+    version = subprocess.check_output(["gnome-shell", "--version"], env=env,
+                                      text=True).split()[-1].split(".")[0]
+    (extension / "metadata.json").write_text(json.dumps({
+        "uuid": "preview@shepr", "name": "Preview", "description": "Private test",
+        "shell-version": [version]}))
+    shutil.copy(Path(__file__).with_suffix(".js"), extension / "extension.js")
+    command = """
+set -eu
+gsettings set org.gnome.shell enabled-extensions "['preview@shepr']"
+gsettings set org.gnome.desktop.interface enable-animations false
+gsettings set org.gnome.desktop.interface color-scheme prefer-dark
+gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'no')]"
+gsettings set org.gnome.desktop.wm.preferences button-layout ':minimize,maximize,close'
+gnome-shell --headless --no-x11 --wayland-display=preview --virtual-monitor=1440x900 &
+shell=$!
+trap 'kill "$shell" || true; wait "$shell" || true' EXIT
+sleep 3
+kill -0 "$shell"
+test -S preview
+export WAYLAND_DISPLAY=preview SHELL=/bin/bash
+timeout 32 ./shepr-gui &
+gui=$!
+touch started
+exit_code=0
+wait "$gui" || exit_code=$?
+./shepr stop
+test "$exit_code" = 0 && test -e done
+"""
+    with (directory / "session.log").open("w") as log:
+        subprocess.run(["dbus-run-session", "--", "bash", "-c", command],
+                       cwd=directory, env=env, stdout=log, stderr=log, check=True)
+
+
+def input_preview(directory, remote):
+    output = REPORTS / "WAYLAND-WINDOW"
+    output.mkdir(exist_ok=True)
+    if remote:
+        # Bound the run and collect the log even for failed assertions.
+        command = """
+set -eu
+cd "$HOME/Programs/shepr"
+mkdir -p .reports/gui
+dir=$(mktemp -d "$PWD/.reports/gui/w.XXXXXXXX")
+trap 'rm -rf -- "$dir"' EXIT
+cd "$dir"
+tar xf -
+exit_code=0
+python3 -c 'import preview_gui as p; p.wayland(p.Path.cwd())' || exit_code=$?
+tar cf - session.log $(find . -maxdepth 1 -name "*.png")
+exit "$exit_code"
+"""
+        with tempfile.TemporaryFile(dir=directory) as bundle:
+            with tarfile.open(fileobj=bundle, mode="w") as archive:
+                for name in ("shepr-layout", "shepr", "shepr-gui", "shepr-server"):
+                    archive.add(directory / name, arcname=name)
+                for path in (Path(__file__), Path(__file__).with_suffix(".js")):
+                    archive.add(path, arcname=path.name)
+            bundle.seek(0)
+            with tempfile.TemporaryFile(dir=directory) as result:
+                run = subprocess.run(["ssh", "-F", Path.home() / ".ssh/config", "-o",
+                                      "BatchMode=yes", "-C", "plantasjen", command],
+                                     stdin=bundle, stdout=result)
+                result.seek(0)
+                with tarfile.open(fileobj=result) as archive:
+                    archive.extractall(output, filter="data")
+                run.check_returncode()
+    else:
+        try:
+            wayland(directory)
+        finally:
+            for path in [directory / "session.log", *directory.glob("*.png")]:
+                if path.exists():
+                    shutil.copy(path, output)
+    print(output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--desktop", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--input", action="store_true",
+                      help="private GNOME Wayland input locally if available, otherwise on plantasjen")
+    mode.add_argument("--plantasjen", action="store_true",
+                      help="private GNOME Wayland input on plantasjen")
+    mode.add_argument("--desktop", action="store_true",
                         help="open on plantasjen for up to 20 seconds instead of capturing locally")
     args = parser.parse_args()
     os.chdir(ROOT)
     build_env = os.environ.copy()
-    if args.desktop:
+    remote = args.plantasjen or (args.input and not shutil.which("gnome-shell"))
+    if args.desktop or remote:
         # bygg's native AVX-512 instructions fault on plantasjen's Zen 3.
         build_env["RUSTFLAGS"] = "-Ctarget-cpu=x86-64-v3 -Cstrip=debuginfo"
     REPORTS.mkdir(parents=True, exist_ok=True)
@@ -186,6 +277,9 @@ def main():
             binary = subprocess.check_output(["brokkr", "build", "--debug", name],
                                              env=build_env, text=True).strip()
             shutil.copy(binary, directory / name)
+        if args.input or remote:
+            input_preview(directory, remote)
+            return
         if args.desktop:
             desktop(directory)
             return

@@ -1,26 +1,36 @@
-# First window on plantasjen
+# Second window trial on plantasjen
 
 ## Try the staged dev build
 
 In a desktop terminal outside shepr, use the four matching debug binaries
-under `.reports/gui-trial`. This trial is local only. It leaves the installed programs,
-config and server alone. Master needs your signed-in Claude Code on PATH.
+under `.reports/gui-trial-2` (build `fe23b55456dd71eb`). This trial is local only. It leaves the installed programs,
+config and server alone. This build includes the Claude login change.
+The staged hrafnar config is a link to your usual global config so the
+server can use the same token helper. No token is staged. Leave the link
+alone when editing trial settings.
 Use a fresh shell and keep it open for the TUI and stop commands.
 
 ```sh
 cd ~/Programs/shepr
-d=$PWD/.reports/gui-trial
+d=$PWD/.reports/gui-trial-2
 unset SHEPR_SOCKET_PATH SHEPR_BUILD_PROFILE
 export PIPEWIRE_RUNTIME_DIR=$XDG_RUNTIME_DIR
-export WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/wayland-0
+case ${WAYLAND_DISPLAY:-wayland-0} in
+  /*) ;;
+  *) export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0}" ;;
+esac
 export XDG_RUNTIME_DIR=$d/run XDG_CONFIG_HOME=$d/config
 export XDG_STATE_HOME=$d/state XDG_DATA_HOME=$d/data
-mkdir -p -m 700 "$d/run" "$d/config/shepr"
-printf '[session]\nmaster_approve_all = true\n' > "$d/config/shepr/server.toml"
 python3 reference/voice/install.py
 "$d/bin/shepr-gui" layout check
 "$d/bin/shepr-gui" &
 ```
+
+Drag the title bar, double-click to maximize, right-click for the menu,
+and drag a corner to resize. Buttons follow desktop settings. Click
+Master, then try Tab, a click in the draft and Ctrl+Shift+M from a pane.
+The blue caret should appear even before typing. Check that a Norwegian
+dead key composes once. Esc returns to panes. Every action needs approval.
 
 The models are staged. Python 3.11+ checks NbAiLab Whisper and Silero and asks before downloading
 missing files (about 178 MB). Use Ctrl+Shift+I or Mic and select Starship/Matisse
