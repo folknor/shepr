@@ -103,7 +103,42 @@ impl Desktop {
         let m = modifiers(k.modifiers);
         if k.key == "l" && m == (Mods::CONTROL | Mods::SHIFT) {
             if kind == Kind::Press {
+                self.usage_detail = None;
                 self.reset_layout();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let usage = k.key == "y" && m == (Mods::CONTROL | Mods::SHIFT);
+        if let Some(i) = self.usage_detail {
+            if kind != Kind::Release {
+                let last = self.display.accounts.len().saturating_sub(1);
+                match k.key.as_str() {
+                    "escape" => self.usage_detail = None,
+                    "up" => self.open_usage(i.min(last).saturating_sub(1), cx),
+                    "down" => self.open_usage((i + 1).min(last), cx),
+                    "pageup" | "pagedown" => {
+                        let scroll = &self.usage_scroll;
+                        let mut offset = scroll.offset();
+                        let step = scroll.bounds().size.height * 0.8;
+                        offset.y += if k.key == "pageup" { step } else { -step };
+                        scroll.set_offset(offset);
+                    }
+                    _ if usage && kind == Kind::Press => self.usage_detail = None,
+                    _ => {}
+                }
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if usage
+            && !self.display.accounts.is_empty()
+            && !self.menus.open()
+            && !self.configured(k, kind)
+        {
+            if kind == Kind::Press {
+                self.open_usage(0, cx);
             }
             cx.stop_propagation();
             return;
@@ -276,6 +311,9 @@ impl Desktop {
 
     fn commit(&mut self, text: &str, cx: &mut Context<'_, Self>) {
         self.marked.clear();
+        if self.usage_detail.is_some() {
+            return;
+        }
         if self.menus.open() {
             self.menus.insert(text);
         } else if self.master.open {
@@ -322,7 +360,7 @@ impl EntityInputHandler for Desktop {
     }
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(text) = item.text() {
-            if self.master.open || self.menus.open() {
+            if self.usage_detail.is_some() || self.master.open || self.menus.open() {
                 self.commit(&text, cx);
             } else {
                 self.send_input(WindowInput::Paste(text));

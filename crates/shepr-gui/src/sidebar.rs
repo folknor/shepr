@@ -32,6 +32,8 @@ pub(crate) struct Machine {
 pub(crate) struct Space {
     pub id: WorkspaceId,
     pub name: String,
+    pub directory: Option<String>,
+    pub agent: Option<&'static str>,
     pub focused: bool,
     pub state: Option<AgentStatus>,
     detail: String,
@@ -46,6 +48,44 @@ struct Agent {
     state: AgentStatus,
     focused: bool,
     stale: bool,
+}
+
+// Keep the public ID first even when the distinguishing path would clip.
+// Skip common trailing components (often the project name itself).
+fn collision_names(rows: &[shepr_protocol::ClientShellWorkspace]) -> HashMap<WorkspaceId, String> {
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for row in rows {
+        groups.entry(&row.label).or_default().push(row);
+    }
+    let mut names = HashMap::new();
+    for group in groups.values().filter(|g| g.len() > 1) {
+        let first = &group[0].directory;
+        let skip = group
+            .iter()
+            .filter(|w| w.directory != *first)
+            .map(|w| {
+                first
+                    .rsplit('/')
+                    .zip(w.directory.rsplit('/'))
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .min();
+        for row in group {
+            let mut name = format!("{} {}", row.workspace_id, row.label);
+            if let Some(n) = skip
+                && let Some(part) = row
+                    .directory
+                    .rsplit('/')
+                    .nth(n)
+                    .filter(|part| !part.is_empty())
+            {
+                name.push_str(&format!(" / {part}"));
+            }
+            names.insert(row.workspace_id, name);
+        }
+    }
+    names
 }
 
 impl Navigation {
@@ -143,6 +183,7 @@ impl Navigation {
                     *counts.entry(*id.workspace_id()).or_default() += 1;
                 }
                 let mut names = HashMap::new();
+                let mut collisions = collision_names(&snapshot.workspaces);
                 for w in &snapshot.workspaces {
                     names.insert(w.workspace_id, machine.spaces.len());
                     let mut detail = w.branch.clone().unwrap_or_default();
@@ -159,8 +200,14 @@ impl Navigation {
                     }
                     machine.spaces.push(Space {
                         id: w.workspace_id,
-                        name: w.label.clone(),
+                        directory: collisions
+                            .contains_key(&w.workspace_id)
+                            .then(|| w.directory.clone()),
+                        name: collisions
+                            .remove(&w.workspace_id)
+                            .unwrap_or_else(|| w.label.clone()),
                         focused: snapshot.focused_workspace_id == Some(w.workspace_id),
+                        agent: None,
                         state: None,
                         detail,
                         panes: counts.get(&w.workspace_id).copied().unwrap_or_default(),
@@ -172,13 +219,23 @@ impl Navigation {
                     };
                     let space = &mut machine.spaces[index];
                     space.state = Some(snapshot.workspaces[index].agent_status);
+                    if space.directory.is_some() {
+                        let label = a.agent.label();
+                        space.agent = Some(match space.agent {
+                            Some(previous) if previous != label => "Mixed",
+                            _ => label,
+                        });
+                    }
                     agents.insert(
                         (endpoint.id, a.pane_id),
                         (
                             nav.machines.len(),
                             a,
-                            &snapshot.workspaces[index].label,
-                            panes.get(&a.pane_id).and_then(|p| p.display_label()),
+                            index,
+                            panes
+                                .get(&a.pane_id)
+                                .and_then(|p| p.display_label())
+                                .filter(|label| *label != snapshot.workspaces[index].label),
                         ),
                     );
                 }
@@ -190,7 +247,8 @@ impl Navigation {
             else {
                 continue;
             };
-            let mut detail = format!("{} / {workspace}", nav.machines[machine].label);
+            let space = &nav.machines[machine].spaces[workspace];
+            let mut detail = format!("{} / {}", nav.machines[machine].label, space.name);
             if let Some(title) = a
                 .terminal_title_stripped
                 .as_deref()
@@ -199,9 +257,7 @@ impl Navigation {
                 detail.push_str(&format!(" / {title}"));
             }
             let mut name = a.agent.label().to_owned();
-            if let Some(label) = pane
-                && label != *workspace
-            {
+            if let Some(label) = pane {
                 name.push_str(&format!("  {label}"));
             }
             nav.agents.push(Agent {
@@ -412,25 +468,42 @@ impl Desktop {
             for (i, w) in m.spaces.iter().enumerate() {
                 let heading = line()
                     .child(muted(style).flex_none().child((i + 1).to_string()))
-                    .child(title(if widget == Widget::Workspaces {
-                        format!("{} / {}", m.label, w.name)
-                    } else {
-                        w.name.clone()
-                    }))
+                    .child(title(
+                        if widget == Widget::Workspaces && w.directory.is_some() {
+                            format!("{} / {}", w.name, m.label)
+                        } else if widget == Widget::Workspaces {
+                            format!("{} / {}", m.label, w.name)
+                        } else {
+                            w.name.clone()
+                        },
+                    ))
                     .when(w.panes > 1, |d| {
                         d.child(muted(style).flex_none().child(format!("{} panes", w.panes)))
                     })
                     .when_some(w.state, |d, s| d.child(dot(style, s)));
-                let body = div().child(heading).when(!w.detail.is_empty(), |d| {
-                    d.child(muted(style).truncate().child(w.detail.clone()))
-                });
+                let mut body = div().child(heading);
+                if !w.detail.is_empty() || w.agent.is_some() {
+                    let detail = muted(style).flex_1().min_w_0().truncate();
+                    body = body.child(
+                        line()
+                            .child(detail.child(w.detail.clone()))
+                            .when_some(w.agent, |d, label| {
+                                d.child(muted(style).flex_none().child(label))
+                            }),
+                    );
+                }
                 list = list.child(self.row(
                     cx,
                     m,
                     LocationTarget::Workspace(w.id),
                     w.focused,
                     body,
-                    format!("{}  {}", w.name, w.detail),
+                    format!(
+                        "{}  {}  {}",
+                        w.name,
+                        w.detail,
+                        w.directory.as_deref().unwrap_or_default()
+                    ),
                 ));
             }
         }
@@ -568,6 +641,34 @@ impl Desktop {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+    #[test]
+    fn collisions_use_stored_directories_and_public_ids_in_any_order() {
+        let mut rows = ["/a/src/app", "/b/src/app", "/a/src/app", "/other"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| shepr_protocol::ClientShellWorkspace {
+                workspace_id: WorkspaceId::from_number(i + 1).expect("positive"),
+                label: if i == 3 { "unique" } else { "app" }.into(),
+                directory: path.into(),
+                new_workspace_cwd: None,
+                branch: None,
+                git_ahead_behind: None,
+                agent_status: AgentStatus::Idle,
+                zoomed: false,
+            })
+            .collect::<Vec<_>>();
+        let names = collision_names(&rows);
+        assert_eq!(names.len(), 3);
+        assert_eq!(names[&rows[0].workspace_id], "w1 app / a");
+        assert_eq!(names[&rows[1].workspace_id], "w2 app / b");
+        rows[0].agent_status = AgentStatus::Working;
+        rows[0].branch = Some("new".into());
+        rows.reverse();
+        assert_eq!(names, collision_names(&rows));
+        rows.remove(2);
+        assert_eq!(collision_names(&rows)[&WorkspaceId::FIRST], "w1 app");
+    }
+
     #[test]
     fn delayed_activation_and_removed_panes_keep_chat() {
         assert_eq!(arrival(true, false, false), Arrival::Waiting);

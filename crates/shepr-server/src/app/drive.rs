@@ -451,7 +451,7 @@ mod tests {
         let pane = first.tree().root();
         app.state.test_set_workspaces(vec![
             first,
-            shepr_mux::workspace::Workspace::test_new("second"),
+            shepr_mux::workspace::Workspace::test_new("first"),
         ]);
         app.state
             .terminal_mut(pane)
@@ -460,6 +460,8 @@ mod tests {
             panic!("expected listing")
         };
         assert_eq!(workspaces.len(), 2);
+        assert_eq!(workspaces[0].name, workspaces[1].name);
+        assert_ne!(workspaces[0].workspace_id, workspaces[1].workspace_id);
         let agent = &workspaces[0].panes[0];
         assert_eq!(agent.agent, Some(Agent::Codex));
         assert_eq!(agent.state, Some(shepr_protocol::AgentStatus::Working));

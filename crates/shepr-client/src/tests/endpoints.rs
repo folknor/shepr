@@ -80,6 +80,7 @@ pub(crate) fn snapshot(id: &ClientEndpointId, revision: u64) -> Box<ClientShellS
         focused_pane_id: Some(test_pane_id("w1:p1")),
         workspaces: vec![shepr_protocol::ClientShellWorkspace {
             workspace_id: test_workspace_id("w1"),
+            directory: "/repo".into(),
             new_workspace_cwd: Some("/repo".into()),
             label: match id {
                 ClientEndpointId::Local => "local".into(),

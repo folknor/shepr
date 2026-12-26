@@ -858,6 +858,9 @@ impl HeadlessServer {
                 });
                 shepr_protocol::ClientShellWorkspace {
                     workspace_id: *workspace_id,
+                    directory: state.map_or_else(String::new, |ws| {
+                        ws.identity_cwd().as_path().display().to_string()
+                    }),
                     new_workspace_cwd,
                     label: workspace.label.clone(),
                     branch: state

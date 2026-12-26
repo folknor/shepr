@@ -1,6 +1,9 @@
 //! Account membership and sample selection belong to WindowSession. Use the
 //! reporting server's clock so a skewed desktop cannot revive a spent budget.
-use crate::sidebar::{line, muted};
+use crate::{
+    Desktop,
+    sidebar::{line, muted, title},
+};
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 use shepr_client::usage::{Account, remaining_minutes, scope_label};
 use shepr_layout::Style;
@@ -33,47 +36,86 @@ fn limit(window: &Window, minute: u64) -> (String, Option<u8>, String) {
     (label, window.remaining_percent, reset)
 }
 
-fn account(a: &Account, style: Style) -> Div {
-    let sample = &a.reading;
-    let provider = a.provider();
-    let hosts = a
+fn urgent(h: Health) -> bool {
+    matches!(
+        h,
+        Health::Expired
+            | Health::Rejected
+            | Health::Denied
+            | Health::LoggedOut
+            | Health::ClaudeHelperFailed
+            | Health::Unreadable
+            | Health::InvalidFile
+    )
+}
+
+fn notice(a: &Account) -> Option<(&'static str, bool)> {
+    let health = a
         .hosts
         .iter()
-        .map(|(name, h)| {
-            if *h == Health::Current || (a.hosts.len() == 1 && *h == sample.health) {
-                name.clone()
-            } else {
-                format!("{name} ({})", h.message())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut body = div()
-        .py(px(4.))
-        .border_t_1()
-        .border_color(rgb(0x34404e))
-        .child(
+        .map(|(_, h)| *h)
+        .find(|h| urgent(*h))
+        .unwrap_or(a.reading.health);
+    let label = match health {
+        Health::Expired => "! Expired",
+        Health::Rejected => "! Rejected",
+        Health::Denied => "! Denied",
+        Health::ClaudeHelperFailed => "! Helper",
+        Health::InvalidFile | Health::Unreadable | Health::LoggedOut => "! Login",
+        Health::Missing => "Sign in",
+        Health::Pending => "Checking",
+        Health::Current if a.reading.missing_percent_reason().is_some() => "No limits",
+        Health::Current if a.hosts.iter().any(|(_, h)| *h != Health::Current) => "Check host",
+        Health::Current => return None,
+        _ => "No limits",
+    };
+    Some((label, urgent(health)))
+}
+
+fn explanation(health: Health) -> String {
+    let advice = match health {
+        Health::TokenRefused => {
+            "Check usage access for the external token. Claude may still work. Check user:profile or use a login with limits access."
+        }
+        Health::MissingProfileScope => "Use a login with user:profile for limits.",
+        Health::ClaudeHelperFailed => {
+            "Check the hrafnar token command on this host before launching Claude."
+        }
+        Health::InvalidFile | Health::Unreadable | Health::Unsupported => {
+            "Check the login file and sign in with the provider CLI."
+        }
+        Health::ApiKey => "Use a subscription login for limits.",
+        _ => return health.message(),
+    };
+    format!("{}. {advice}", health.message())
+}
+
+fn details(a: &Account, style: Style) -> Div {
+    let sample = &a.reading;
+    let mut body = div().py_2().border_t_1().border_color(rgb(0x34404e)).child(
+        div()
+            .font_weight(FontWeight::BOLD)
+            .child(format!("{} {}", a.provider(), a.label)),
+    );
+    for (host, health) in &a.hosts {
+        body = body.child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(8.))
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .child(format!("{provider} {}", a.label)),
-                )
-                .child(muted(style).child(hosts)),
+                .when(urgent(*health), |d| d.text_color(rgb(style.blocked)))
+                .child(if *health == Health::Current {
+                    host.clone()
+                } else {
+                    format!("{host}  {}", explanation(*health))
+                }),
         );
+    }
     if sample.health != Health::Current {
-        return body.child(
-            div()
-                .text_color(rgb(style.working))
-                .child(sample.health.message()),
-        );
+        return body;
     }
     if let Some(reason) = sample.missing_percent_reason() {
         body = body.child(muted(style).child(reason));
+    }
+    if !sample.windows.is_empty() {
+        body = body.child(muted(style).text_right().child("LEFT    RESET"));
     }
     for w in &sample.windows {
         let (name, left, reset) = limit(w, sample.minute);
@@ -117,10 +159,57 @@ fn account(a: &Account, style: Style) -> Div {
     body
 }
 
+fn summary(a: &Account, style: Style) -> Div {
+    let mut body = div()
+        .py(px(3.))
+        .border_t_1()
+        .border_color(rgb(0x34404e))
+        .child(
+            line()
+                .child(title(format!("{} {}", a.provider(), a.label)))
+                .when_some(notice(a), |d, (label, alert)| {
+                    d.child(
+                        muted(style)
+                            .flex_none()
+                            .when(alert, |d| {
+                                d.text_color(rgb(style.blocked))
+                                    .font_weight(FontWeight::BOLD)
+                            })
+                            .child(label),
+                    )
+                }),
+        );
+    if a.reading.health == Health::Current && !a.reading.windows.is_empty() {
+        let mut budgets = div().flex().flex_wrap().gap_x(px(10.));
+        for w in &a.reading.windows {
+            let (name, left, _) = limit(w, a.reading.minute);
+            let color = match left {
+                Some(0..=10) => style.blocked,
+                Some(_) => style.idle,
+                None => style.muted,
+            };
+            budgets = budgets.child(
+                muted(style)
+                    .flex_none()
+                    .child(format!("{name} "))
+                    .child(
+                        div()
+                            .text_color(rgb(color))
+                            .child(left.map_or_else(|| "?".into(), |v| format!("{v}%"))),
+                    )
+                    .flex(),
+            );
+        }
+        body = body.child(budgets);
+    }
+    body
+}
+
 pub(super) fn usage(
     accounts: &[Account],
     style: Style,
     scroll: &gpui::ScrollHandle,
+    cx: &gpui::Context<'_, Desktop>,
 ) -> impl IntoElement {
     div()
         .id("usage")
@@ -132,8 +221,8 @@ pub(super) fn usage(
                 .overflow_x_scroll()
                 .gap(px(f32::from(style.spacing) + 10.))
         })
-        .px(px(14.))
-        .py(px(4.))
+        .px(px(9.))
+        .py(px(3.))
         .text_size(px(style.font.into()))
         .line_height(px(f32::from(style.font.max(style.small)) + 4.))
         .when(!style.strip, |d| {
@@ -141,22 +230,123 @@ pub(super) fn usage(
                 muted(style)
                     .flex()
                     .justify_between()
-                    .font_weight(FontWeight::BOLD)
-                    .pb(px(4.))
-                    .child("USAGE")
-                    .child("LEFT    RESET"),
+                    .child("LIMITS LEFT")
+                    .child("Ctrl+Shift+Y"),
             )
         })
-        .children(accounts.iter().map(|a| {
-            account(a, style).when(style.strip, |d| {
-                d.flex_none().w(px(f32::from(style.font) * 18.))
-            })
+        .children(accounts.iter().enumerate().map(|(i, a)| {
+            summary(a, style)
+                .when(style.strip, |d| {
+                    d.flex_none().w(px(f32::from(style.font) * 17.))
+                })
+                .id(("account", i))
+                .cursor_pointer()
+                .hover(move |d| d.bg(rgb(style.hover)))
+                .on_click(cx.listener(move |d, _, _, cx| d.open_usage(i, cx)))
         }))
+}
+
+impl Desktop {
+    pub(super) fn open_usage(&mut self, i: usize, cx: &mut gpui::Context<'_, Self>) {
+        self.marked.clear();
+        self.pressed = None;
+        self.usage_scroll = gpui::ScrollHandle::new();
+        self.usage_detail = Some(i);
+        cx.notify();
+    }
+
+    pub(super) fn usage_panel(&mut self, root: Div, cx: &gpui::Context<'_, Self>) -> Div {
+        let Some(index) = self.usage_detail else {
+            return root;
+        };
+        let style = self.layout.style;
+        let accounts = &self.display.accounts;
+        let index = index.min(accounts.len().saturating_sub(1));
+        let card = div()
+            .w_full()
+            .max_w(px(480.))
+            .max_h(relative(0.9))
+            .flex()
+            .flex_col()
+            .bg(rgb(style.chrome))
+            .p_3()
+            .rounded_lg()
+            .child(
+                line()
+                    .flex_none()
+                    .child(title(format!(
+                        "Limits left   {}/{}",
+                        index + 1,
+                        accounts.len()
+                    )))
+                    .child(
+                        div()
+                            .id("close-usage")
+                            .cursor_pointer()
+                            .child("Close (Esc)")
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.usage_detail = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("usage-detail", index))
+                    .track_scroll(&self.usage_scroll)
+                    .overflow_y_scroll()
+                    .when_some(accounts.get(index), |d, a| d.child(details(a, style))),
+            )
+            .child(muted(style).flex_none().child("Up / Down   Switch account"));
+        root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::rgba(0x080e1699))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_2()
+                .child(card),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_notice_distinguishes_login_failure_from_usage_refusal() {
+        use shepr_protocol::usage::{Provider, Reading};
+        let mut a = Account {
+            label: "?1".into(),
+            hosts: vec![("one".into(), Health::TokenRefused)],
+            reading: Reading {
+                provider: Provider::Claude,
+                identity: None,
+                health: Health::TokenRefused,
+                minute: 0,
+                observed_at: None,
+                windows: vec![],
+            },
+        };
+        assert_eq!(notice(&a), Some(("No limits", false)));
+        assert!(explanation(Health::TokenRefused).contains("Claude may still work"));
+        a.reading.health = Health::Current;
+        a.hosts.push(("two".into(), Health::Current));
+        assert_eq!(notice(&a), Some(("No limits", false)));
+        a.reading.windows.push(Window {
+            scope: shepr_protocol::usage::Scope::Main,
+            seconds: Some(18000),
+            remaining_percent: Some(0),
+            reset_at: None,
+        });
+        assert_eq!(notice(&a), Some(("Check host", false)));
+        a.hosts[0].1 = Health::Expired;
+        assert_eq!(notice(&a), Some(("! Expired", true)));
+    }
 
     #[test]
     fn scoped_budget_expires_without_claiming_a_refill() {

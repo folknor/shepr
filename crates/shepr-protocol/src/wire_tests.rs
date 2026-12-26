@@ -475,6 +475,7 @@ mod tests {
             focused_pane_id: Some("w1:p1".into()),
             workspaces: vec![ClientShellWorkspace {
                 workspace_id: "w1".into(),
+                directory: "/repo".into(),
                 new_workspace_cwd: Some("/tmp".into()),
                 label: "shell".into(),
                 branch: Some("main".into()),

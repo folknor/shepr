@@ -138,6 +138,30 @@ Master reports its own local connection errors. Return to panes to see
 terminal messages. Login, restart and layout recovery work without widgets.
 If panes would get less than 160 by 84, the grid takes the whole window.
 
+## Choosing a workspace
+
+Within each machine, repeated workspace names get their public ID first
+(for example `w2 shepr`). A short directory clue follows when paths differ.
+Hover for the stored directory. Tabs, workspace rows and agent details use
+the same names. The number at the left of a workspace row is its current
+position for keyboard selection. Reordering changes positions, not IDs.
+You can tell Master the machine and visible ID or describe the directory
+or agent. Master is instructed to ask when a name fits several targets.
+
+## Account limits
+
+The `usage` widget shows percentages left by window. A question mark
+means no current percentage. Click an account for reset times, host
+reports and login advice. **Ctrl+Shift+Y** opens details even if the
+layout hides usage, unless bound in client.toml. Up and Down switch
+accounts, Page Up and Page Down scroll details and Escape closes them.
+
+A highlighted ! marks a login problem such as an expired login or a
+failed token command, even if another host has a reading. A quiet
+"Sign in" means no login file. "No limits" can mean the external token
+was refused for usage even though Claude can run. Open it for the reason.
+SSH login and restart prompts are separate.
+
 ## Presentation
 
 Set `style` on the root table only. These options affect the native chrome.

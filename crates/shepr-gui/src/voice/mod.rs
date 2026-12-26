@@ -245,6 +245,9 @@ impl Desktop {
             }
             return true;
         }
+        if self.usage_detail.is_some() && self.voice.recording.is_none() {
+            return false;
+        }
         let Some(action) = shortcut(k) else {
             return false;
         };

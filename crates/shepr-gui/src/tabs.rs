@@ -14,7 +14,7 @@ use shepr_protocol::{
 #[derive(Default)]
 pub(super) struct Strip {
     scroll: ScrollHandle,
-    shown: Option<(WindowTarget, WorkspaceId, usize)>,
+    shown: Option<(WindowTarget, WorkspaceId, usize, gpui::Pixels, usize)>,
 }
 
 #[derive(Clone)]
@@ -40,7 +40,7 @@ impl Render for Drag {
 }
 
 impl Desktop {
-    pub(super) fn tabs(&mut self, cx: &Context<'_, Self>) -> Div {
+    pub(super) fn tabs(&mut self, width: gpui::Pixels, cx: &Context<'_, Self>) -> Div {
         let root = div()
             .size_full()
             .flex()
@@ -62,9 +62,13 @@ impl Desktop {
             .flex()
             .overflow_x_scroll()
             .track_scroll(&self.strip.scroll);
+        // Resizing the rail and adding a duplicate name can both push the
+        // selected tab out of view without changing its position in the list.
+        let mut wide = 0;
         for (i, w) in machine.spaces.iter().enumerate() {
+            wide += usize::from(w.directory.is_some());
             if w.focused {
-                let shown = (target.clone(), w.id, i);
+                let shown = (target.clone(), w.id, i, width, wide);
                 if self.strip.shown.as_ref() != Some(&shown) {
                     self.strip.scroll.scroll_to_item(i);
                     self.strip.shown = Some(shown);
@@ -114,7 +118,11 @@ impl Desktop {
         let context_target = target.clone();
         let click = target.clone();
         let close = target.clone();
-        let hint = format!("{}\nDouble-click to rename, drag to reorder", w.name);
+        let hint = format!(
+            "{}  {}\nDouble-click to rename, drag to reorder",
+            w.name,
+            w.directory.as_deref().unwrap_or_default()
+        );
         div()
             .id(("tab", id.number()))
             .on_mouse_down(
@@ -130,7 +138,13 @@ impl Desktop {
             .items_center()
             .gap(px(8.))
             .px(px(12.))
-            .w(px(if w.focused { 176. } else { 142. }))
+            .w(px(if w.directory.is_some() {
+                238.
+            } else if w.focused {
+                176.
+            } else {
+                142.
+            }))
             .border_b_2()
             .border_color(rgb(self.layout.style.selected))
             .cursor_pointer()
@@ -139,8 +153,15 @@ impl Desktop {
                     .border_color(rgb(self.accent()))
             })
             .hover(|s| s.bg(rgb(self.layout.style.selected)))
-            .when_some(w.state, |d, s| d.child(dot(self.layout.style, s)))
             .child(title(w.name.clone()))
+            .when_some(w.state, |d, s| d.child(dot(self.layout.style, s)))
+            .when_some(w.agent, |d, label| {
+                d.child(
+                    crate::sidebar::muted(self.layout.style)
+                        .flex_none()
+                        .child(label),
+                )
+            })
             .when(w.focused, |d| {
                 d.child(
                     div()

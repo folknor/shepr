@@ -46,6 +46,8 @@ pub enum SessionSaveStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientShellWorkspace {
     pub workspace_id: WorkspaceId,
+    /// Stored workspace directory, as reported by drive list. Independent of pane focus.
+    pub directory: String,
     pub new_workspace_cwd: Option<RemotePath>,
     pub label: String,
     pub branch: Option<String>,

@@ -27,6 +27,8 @@ use shepr_layout::{Layout, Widget};
 
 struct Desktop {
     opening: Option<sidebar::Opening>,
+    usage_detail: Option<usize>,
+    usage_scroll: gpui::ScrollHandle,
     menus: menus::Menus,
     voice: voice::Dictation,
     master: master::Master,
@@ -64,6 +66,7 @@ impl Desktop {
 
     fn pane_input(&self) -> bool {
         !self.master.open
+            && self.usage_detail.is_none()
             && !self.menus.open()
             && self.display.dialog.is_none()
             && self.display.question.is_none()
@@ -150,6 +153,8 @@ impl Desktop {
         Self {
             voice: voice::Dictation::new(),
             opening: None,
+            usage_detail: None,
+            usage_scroll: Default::default(),
             menus: Default::default(),
             master: master::Master::new(cx),
             strip: Default::default(),
@@ -194,6 +199,12 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> gpui::Div {
+        if self.display.accounts.is_empty()
+            || self.display.question.is_some()
+            || self.display.dialog.is_some()
+        {
+            self.usage_detail = None;
+        }
         let message = self.check_chat_pane(cx);
         self.sync_pane_focus(window.is_window_active());
         // Open pane waits for a paired frame before yielding chat input.
@@ -263,11 +274,12 @@ impl Desktop {
                     let scroll = self.scrolls.entry(widget).or_default().clone();
                     d.child(self.sidebar(cx, widget, &scroll))
                 }
-                Widget::Tabs => d.child(self.tabs(cx)),
+                Widget::Tabs => d.child(self.tabs(bounds.size.width, cx)),
                 Widget::Usage => d.child(usage::usage(
                     &self.display.accounts,
                     style,
                     self.scrolls.entry(widget).or_default(),
+                    cx,
                 )),
                 Widget::Status => d
                     .px_2()
@@ -306,7 +318,8 @@ impl Desktop {
             root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
         }
         let root = self.with_menus(root, cx);
-        self.with_voice(self.with_layout_error(root, viewport), cx)
+        let root = self.with_voice(self.with_layout_error(root, viewport), cx);
+        self.usage_panel(root, cx)
     }
 }
 
@@ -415,6 +428,7 @@ impl Desktop {
                     .size_full(),
                 );
             if !self.marked.is_empty()
+                && self.usage_detail.is_none()
                 && !self.menus.open()
                 && d.surface
                     .as_ref()
