@@ -132,7 +132,7 @@ fn read_clipboard_text_bounded() -> Option<String> {
     read_clipboard_text_bounded_with(
         &CLIPBOARD_READ_IN_FLIGHT,
         MODAL_PASTE_CLIPBOARD_TIMEOUT,
-        crate::clipboard_forwarding::clipboard_route(),
+        crate::clipboard_forwarding::clipboard_route()?,
         shepr_platform::read_clipboard_text,
     )
 }
@@ -143,7 +143,7 @@ pub(in crate::shell) fn read_primary_text_bounded() -> Option<String> {
     read_clipboard_text_bounded_with(
         &CLIPBOARD_READ_IN_FLIGHT,
         MODAL_PASTE_CLIPBOARD_TIMEOUT,
-        crate::clipboard_forwarding::clipboard_route(),
+        crate::clipboard_forwarding::clipboard_route()?,
         shepr_platform::read_primary_text,
     )
 }

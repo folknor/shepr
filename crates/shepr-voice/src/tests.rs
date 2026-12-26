@@ -22,6 +22,15 @@ fn cancellation_wins_on_both_sides_of_release() {
 }
 
 #[test]
+fn cancellation_during_join_discards_the_result() -> Result<()> {
+    let control = Control::default();
+    control.finish();
+    let result = after_join(&control, || control.cancel(), &FinalText::default())?;
+    assert!(result == Outcome::Cancelled);
+    Ok(())
+}
+
+#[test]
 fn failed_piece_invalidates_even_a_nonempty_result() -> Result<()> {
     use roest::roest_whisper::Error;
     use roest::transcribe::PieceText;

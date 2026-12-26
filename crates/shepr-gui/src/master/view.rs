@@ -178,7 +178,7 @@ impl Desktop {
                         "{}{}",
                         if approval {
                             "Approval   "
-                        } else if next.is_none() {
+                        } else if next.is_none() && t.latest() {
                             "Running   "
                         } else {
                             ""
@@ -370,7 +370,7 @@ impl Desktop {
             list = list
                 .child(block().child(markdown::answer(&markdown::parse(&t.stream), self.accent())));
         }
-        if t.state() == State::Working {
+        if t.latest() && t.state() == State::Working {
             list = list.child(
                 block().child(muted(style).text_color(rgb(style.working)).child(
                     if t.stream.is_empty() {
@@ -589,7 +589,7 @@ impl Desktop {
                 .absolute()
                 .size_full(),
             );
-        let ready = t.state() != State::Working && !t.draft.trim().is_empty();
+        let ready = t.latest() && t.state() != State::Working && !t.draft.trim().is_empty();
         if t.submitted.is_some() && !t.pending {
             root = root.child(
                 div()
@@ -635,11 +635,11 @@ impl Desktop {
                                 })),
                         ),
                 )
-                .child(
-                    muted(style)
-                        .mt_1()
-                        .child("Enter to send    Shift+Enter for a new line    Esc for panes"),
-                ),
+                .child(muted(style).mt_1().child(if t.before.is_some() {
+                    "History only. Back to latest to send."
+                } else {
+                    "Enter to send    Shift+Enter for a new line    Esc for panes"
+                })),
         )
     }
 }

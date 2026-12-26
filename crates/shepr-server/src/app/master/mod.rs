@@ -191,7 +191,21 @@ impl Service {
                 if before == 0 || before > conversation.revision {
                     return Ok(invalid("invalid page"));
                 }
-                let events = self.history.recent(&id, before, 32)?;
+                let mut events = self.history.recent(&id, before, 32)?;
+                // The window folds a report into its action and a receipt into
+                // its send. Leave a split group for the preceding page. If a
+                // group alone exceeds the byte budget, still advance the cursor.
+                if let Some(first) = events.iter().position(|event| {
+                    !matches!(
+                        event,
+                        Event::Report { .. }
+                            | Event::Running {
+                                action: Action::Wait { .. }
+                            }
+                    )
+                }) {
+                    events.drain(..first);
+                }
                 let draft = if before == conversation.revision {
                     self.draft(&id)
                 } else {

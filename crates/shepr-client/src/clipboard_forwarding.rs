@@ -12,8 +12,9 @@ pub(super) fn set_clipboard_route(route: shepr_platform::ClipboardRoute) {
     }
 }
 
-pub(super) fn clipboard_route() -> shepr_platform::ClipboardRoute {
-    *CLIPBOARD_ROUTE.get_or_init(shepr_platform::ClipboardRoute::from_env)
+// Only the TUI installs a helper route. Native windows own both selections.
+pub(super) fn clipboard_route() -> Option<shepr_platform::ClipboardRoute> {
+    CLIPBOARD_ROUTE.get().copied()
 }
 
 /// A host writer shared by the event loop and the clipboard worker. Each write

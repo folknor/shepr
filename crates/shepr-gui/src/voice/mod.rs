@@ -656,6 +656,7 @@ mod tests {
             Ok(Outcome::Text("  ".into())),
             Err("dictation exceeded two minutes".into()),
             Err("failed piece".into()),
+            Err("capture overrun".into()),
         ] {
             let (text, reason) = transcript(result, "preview".into());
             assert_eq!(text, "preview");

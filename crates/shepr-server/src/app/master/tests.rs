@@ -547,6 +547,58 @@ fn recent_page_stops_at_cursor_and_limit() {
 }
 
 #[test]
+fn history_page_keeps_the_wait_report_with_its_send() {
+    let dir = ScratchDir::new("master-receipt-page");
+    let mut s = service(&dir);
+    let send = [
+        Event::Running { action: start() },
+        report(json!({"outcome":"unknown"})),
+        Event::Running {
+            action: Action::Wait {
+                machine: "desk".into(),
+                pane_id: "w1:p1".parse().expect("pane"),
+                submission: "exact".into(),
+            },
+        },
+        report(json!({"outcome":"accepted"})),
+    ];
+    for event in &send {
+        s.history.record("chat", event.clone()).expect("record");
+    }
+    for i in 1..=32 {
+        s.history
+            .record(
+                "chat",
+                Event::Answer {
+                    text: i.to_string(),
+                },
+            )
+            .expect("record");
+        if i < 29 {
+            continue;
+        }
+        let mut before = i + send.len();
+        for expected in [i, send.len()] {
+            let ResponseResult::MasterPage(page) = s
+                .request(Command::Recent {
+                    id: "chat".into(),
+                    before,
+                })
+                .expect("read")
+                .expect("page")
+            else {
+                panic!("missing page")
+            };
+            assert_eq!(page.events.len(), expected);
+            before -= expected;
+            if before == 0 {
+                assert_eq!(page.events, send);
+            }
+        }
+    }
+}
+
+#[test]
 fn restart_requires_fresh_checks_and_approval() {
     let dir = ScratchDir::new("expired-order");
     let mut first = service(&dir);

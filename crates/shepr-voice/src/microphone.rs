@@ -49,6 +49,12 @@ pub(super) fn capture(
             {
                 0
             }
+            Err(error)
+                if std::io::Error::from_raw_os_error(error.errno()).kind()
+                    == ErrorKind::BrokenPipe =>
+            {
+                anyhow::bail!("microphone overrun, audio lost")
+            }
             Err(error) => return Err(error.into()),
         };
         if count == 0 {

@@ -219,11 +219,13 @@ impl Session {
                 .recv_timeout(Duration::from_millis(limits::POLL_MS.into()))
             {
                 Ok(Update::Done { text, .. }) => {
-                    self.driver.join();
-                    if control.cancelled.load(Ordering::Relaxed) {
-                        return Ok(Outcome::Cancelled);
-                    }
-                    return final_text(&text);
+                    return after_join(
+                        control,
+                        || {
+                            self.driver.join();
+                        },
+                        &text,
+                    );
                 }
                 Ok(Update::Abandoned { reason, .. }) => bail!("dictation abandoned: {reason}"),
                 Ok(Update::Ended { reason, .. }) if reason != Kept::AudioLost(Lost::EndOfInput) => {
@@ -236,6 +238,15 @@ impl Session {
         // Dropping the driver interrupts outstanding decoder work and joins it.
         Ok(Outcome::Cancelled)
     }
+}
+
+// Escape can arrive after Done while the worker is still joining.
+fn after_join(control: &Control, join: impl FnOnce(), text: &FinalText) -> Result<Outcome> {
+    join();
+    if control.cancelled.load(Ordering::Relaxed) {
+        return Ok(Outcome::Cancelled);
+    }
+    final_text(text)
 }
 
 // A missing word can reverse a command. Never offer an incomplete result.

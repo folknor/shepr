@@ -254,8 +254,8 @@ impl Work {
                         .push(ClientShellAction::ClipboardWrite(text.into_bytes()));
                     // Without a helper the copy goes out as OSC 52, which some
                     // terminals drop without a trace; say so instead.
-                    let missing =
-                        crate::clipboard_forwarding::clipboard_route().missing_helper_package();
+                    let missing = crate::clipboard_forwarding::clipboard_route()
+                        .and_then(shepr_platform::ClipboardRoute::missing_helper_package);
                     if let Some(package) = missing
                         && shell.push_endpoint_notice(
                             ClientEndpointNoticeKind::Unavailable,

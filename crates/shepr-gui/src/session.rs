@@ -34,6 +34,7 @@ pub(super) struct Display {
     pub split_cursor: Option<shepr_protocol::PaneSurfaceSplitDirection>,
     pub surface: Option<Arc<Surface>>,
     parked: Option<Arc<Surface>>,
+    pub detached: bool,
     pub status: String,
     pub startup: String,
     pub dialog: Option<Arc<crate::login::Dialog>>,
@@ -64,10 +65,10 @@ pub(super) fn start(
             d.surface = None;
             d.question = None;
 
-            d.status = match result {
-                Ok(()) => "Detached".into(),
-                Err(error) => error.to_string(),
-            };
+            match result {
+                Ok(()) => d.detached = true,
+                Err(error) => d.status = error.to_string(),
+            }
         });
     });
     (tx, display, worker)

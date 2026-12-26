@@ -172,6 +172,10 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.display.detached {
+            window.remove_window();
+            return div();
+        }
         let message = self.check_chat_pane(cx);
         self.sync_pane_focus(window.is_window_active());
         // Open pane waits for a paired frame before yielding chat input.
