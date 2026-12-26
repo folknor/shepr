@@ -114,10 +114,11 @@ impl Desktop {
                         let Some(id) = this.master.active_id() else { return };
                         let target = t.clone();
                         let check = link.clone();
+                        let boot = target.boot_id().to_owned();
                         let machine = link.machine.clone();
                         cx.spawn(async move |this, cx| {
                             let valid = cx.background_executor()
-                                .spawn(async move { live_link(&check) }).await;
+                                .spawn(async move { live_link(&check, &boot) }).await;
                             let _result = this.update(cx, |this, cx| {
                                 if !this.master.open || this.master.active_id().as_ref() != Some(&id) {
                                     return;
@@ -613,8 +614,10 @@ impl Desktop {
     }
 }
 
-fn same_agent(link: &AgentLink, row: &serde_json::Value) -> bool {
-    row["machine"] == link.machine
+fn same_agent(link: &AgentLink, boot: &str, row: &serde_json::Value) -> bool {
+    !boot.is_empty()
+        && row["boot_id"] == boot
+        && row["machine"] == link.machine
         && row["pane_id"] == link.pane_id.to_string()
         && row["origin"] == link.submission
         && !link.submission.is_empty()
@@ -622,7 +625,7 @@ fn same_agent(link: &AgentLink, row: &serde_json::Value) -> bool {
         && row.get("error").is_none()
 }
 
-fn live_link(link: &AgentLink) -> bool {
+fn live_link(link: &AgentLink, boot: &str) -> bool {
     let Ok(executable) = shepr_platform::launch_executable() else {
         return false;
     };
@@ -642,7 +645,7 @@ fn live_link(link: &AgentLink) -> bool {
         return false;
     };
     output.status.success()
-        && serde_json::from_slice(&output.stdout).is_ok_and(|row| same_agent(link, &row))
+        && serde_json::from_slice(&output.stdout).is_ok_and(|row| same_agent(link, boot, &row))
 }
 
 #[cfg(test)]
@@ -660,9 +663,14 @@ mod tests {
             (Some("other"), false),
             (None, false),
         ] {
-            let row = serde_json::json!({"machine":"desk","pane_id":"w2:p1","origin":origin});
-            assert_eq!(same_agent(&link, &row), valid);
+            let row = serde_json::json!({"machine":"desk","pane_id":"w2:p1","origin":origin,"boot_id":"first"});
+            assert_eq!(same_agent(&link, "first", &row), valid);
+            assert!(!same_agent(&link, "second", &row));
         }
-        assert!(!same_agent(&link, &serde_json::json!({"error":"no pane"})));
+        assert!(!same_agent(
+            &link,
+            "first",
+            &serde_json::json!({"error":"no pane"})
+        ));
     }
 }

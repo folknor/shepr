@@ -85,6 +85,7 @@ enum Report {
     Directory { host: String, present: bool },
     List(Vec<DriveWorkspace>),
     Status(DriveStatus),
+    Read(DriveStatus, shepr_protocol::BootId),
     Error { unknown: bool, message: String },
 }
 
@@ -108,6 +109,11 @@ impl Report {
 
     fn render(self, label: &str, local: bool) -> (Value, bool) {
         let (mut row, outcome, error) = match self {
+            Self::Read(status, boot) => {
+                let (mut row, failed) = Self::Status(status).render(label, local);
+                row["boot_id"] = json!(boot);
+                return (row, failed);
+            }
             Self::Directory { host, present } => {
                 (json!({"host": host, "present": present}), "ok", false)
             }
@@ -243,16 +249,16 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
     let client = ApiClient::local(paths);
     let deadline = Instant::now() + action.budget();
     loop {
-        match client.ping() {
+        let boot = match client.ping() {
             Ok(pong) if !pong.build_id.is_this_build() => {
                 return Report::failed("server build mismatch");
             }
             Ok(pong) if pong.stopping || pong.starting => {
                 return Report::failed("server is stopping or starting");
             }
-            Ok(_) => {}
+            Ok(pong) => pong.boot_id,
             Err(error) => return Report::failed(format!("no answering server: {error}")),
-        }
+        };
         let result = match client.request(&request) {
             Ok(response) => response.result,
             Err(ApiClientError::ErrorResponse(response))
@@ -271,6 +277,14 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
         match result {
             ResponseResult::DriveList { workspaces } => return Report::List(workspaces),
             ResponseResult::Drive(status) => {
+                if matches!(action, Action::Read(_)) {
+                    return match client.ping() {
+                        Ok(pong) if pong.boot_id == boot && !pong.stopping => {
+                            Report::Read(status, boot)
+                        }
+                        _ => Report::failed("server changed during read"),
+                    };
+                }
                 let Action::Wait { submission, .. } = action else {
                     return Report::Status(status);
                 };
@@ -310,6 +324,16 @@ mod tests {
         for invalid in ["", ".", "..", "/name", "a/b", "../escape", "a/", "a\nb"] {
             assert_eq!(project_path(home, invalid), None);
         }
+    }
+
+    #[test]
+    fn read_identifies_the_observed_boot_across_the_remote_hop() {
+        let boot = shepr_protocol::BootId::from_process_clock(17, Ok(Duration::ZERO));
+        let wire = json!(Report::Read(observation(), boot.clone()));
+        let report: Report = serde_json::from_value(wire).expect("remote report");
+        let (row, _) = report.render("desk", false);
+        assert_eq!(row["boot_id"], boot.as_str());
+        assert_eq!(row["machine"], "desk");
     }
 
     fn observation() -> DriveStatus {

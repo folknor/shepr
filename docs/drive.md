@@ -85,7 +85,8 @@ In the GUI, click Master or press Ctrl+Shift+M. Each conversation has its
 own draft. Use + New for another, Enter to send, Shift+Enter for a line
 break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
 start to visit its machine and pane. The window checks the launch origin
-again before navigating. A missing or different origin leaves chat open.
+and the displayed server boot before navigating. Missing or mismatched
+identities leave chat open.
 Details expands the drive reports. Use Earlier messages and Back to latest
 to page through a long conversation. Only the latest page takes orders.
 A refused message returns to the draft. On an uncertain response, check
@@ -140,6 +141,8 @@ direct drive access unchanged.
 
 - List returns a machines array, or one machine for a named target. Each
   row has an outcome of ok or failed. Keep good rows even on a partial failure.
+- A successful read includes the server `boot_id`, checked before and after
+  the request.
 - Status reports include the workspace identity `directory` and `origin`,
   the original drive start submission for the observed agent session.
   Origin can be null, including after a server restart. It does not track
