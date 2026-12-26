@@ -195,6 +195,7 @@ shepr-test-support = { path = "crates/shepr-test-support" }
 tokio = { workspace = true }
 toml = { workspace = true }
 
-# Keep compositor tile sizes and the active seat until fixed upstream.
+# GPUI Linux 0.3.0 with herdr-app L1 and L5. Update this patch list with
+# the vendor source so the build identity includes the change.
 [patch.crates-io]
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
