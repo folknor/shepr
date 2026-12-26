@@ -12,6 +12,19 @@ use crate::limits::MASTER_CONTEXT;
 struct Thread {
     offsets: Vec<u64>,
     last: Option<Event>,
+    attempts: usize,
+}
+
+impl Thread {
+    fn push(&mut self, offset: u64, event: Event) {
+        match event {
+            Event::Owner { .. } => self.attempts = 0,
+            Event::Running { .. } => self.attempts += 1,
+            _ => {}
+        }
+        self.offsets.push(offset);
+        self.last = Some(event);
+    }
 }
 
 pub(super) struct History {
@@ -47,13 +60,20 @@ impl History {
             }
             let (id, event): (String, Event) = serde_json::from_slice(&line)?;
             let thread = threads.entry(id).or_default();
-            thread.offsets.push(offset);
-            thread.last = Some(event);
+            thread.push(offset, event);
             offset += size as u64;
         }
         let mut history = Self { file, threads };
         for conversation in history.list() {
-            if conversation.state == State::Working {
+            if conversation.state == State::Blocked {
+                history.record(
+                    &conversation.id,
+                    Event::Fault {
+                        message: "Restart expired the checked destination. Give a new order."
+                            .into(),
+                    },
+                )?;
+            } else if conversation.state == State::Working {
                 history.record(
                     &conversation.id,
                     Event::Fault {
@@ -66,6 +86,9 @@ impl History {
         Ok(history)
     }
 
+    pub(super) fn attempts(&self, id: &str) -> usize {
+        self.threads.get(id).map_or(0, |t| t.attempts)
+    }
     pub(super) fn last(&self, id: &str) -> Option<&Event> {
         self.threads.get(id)?.last.as_ref()
     }
@@ -92,8 +115,7 @@ impl History {
         self.file.write_all(&line)?;
         self.file.sync_data()?;
         let thread = self.threads.entry(id.into()).or_default();
-        thread.offsets.push(offset);
-        thread.last = Some(event);
+        thread.push(offset, event);
         Ok(())
     }
 
@@ -124,9 +146,18 @@ impl History {
     }
 
     pub(super) fn context(&mut self, id: &str) -> io::Result<Vec<Event>> {
+        self.recent(id, self.summary(id).revision, usize::MAX)
+    }
+
+    pub(super) fn recent(
+        &mut self,
+        id: &str,
+        before: usize,
+        count: usize,
+    ) -> io::Result<Vec<Event>> {
         let mut events = Vec::new();
         let mut bytes = 0;
-        for offset in self.threads[id].offsets.iter().rev() {
+        for offset in self.threads[id].offsets[..before].iter().rev().take(count) {
             let (event, size) = Self::read(&mut self.file, *offset)?;
             if bytes + size > MASTER_CONTEXT && !events.is_empty() {
                 break;

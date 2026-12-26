@@ -3,6 +3,7 @@
 mod history;
 mod policy;
 mod process;
+mod routes;
 
 use std::collections::HashMap;
 use std::io;
@@ -20,7 +21,7 @@ use crate::limits::{MASTER_ACTIVE, MASTER_CALL, MASTER_STEPS};
 use history::History;
 
 type Request = (Command, std::sync::mpsc::Sender<ApiResult>);
-type Job = BoxFuture<'static, (String, usize, Event, Vec<Action>)>;
+type Job = BoxFuture<'static, (String, Event, Vec<Action>)>;
 
 struct Location {
     directory: PathBuf,
@@ -91,7 +92,9 @@ impl super::App {
     }
 
     pub(crate) fn stop_master(&mut self) {
-        self.master.take();
+        if let Some(worker) = &mut self.master {
+            worker.stop.take();
+        }
     }
 }
 
@@ -102,13 +105,19 @@ fn unavailable() -> ApiError {
     )
 }
 
+#[derive(Default)]
+struct Turn {
+    routes: Arc<routes::Routes>,
+    pending: Option<Event>,
+    orders: Option<Vec<Event>>,
+    draft: Option<watch::Receiver<String>>,
+}
+
 struct Service {
     location: Arc<Location>,
     history: History,
     ready: Option<tokio::process::Child>,
-    pending: HashMap<String, Event>,
-    orders: HashMap<String, Vec<Event>>,
-    drafts: HashMap<String, watch::Receiver<String>>,
+    turns: HashMap<String, Turn>,
     jobs: FuturesUnordered<Job>,
 }
 
@@ -121,21 +130,19 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     };
     let mut service = Service {
         ready: process::prepare(&location).ok(),
-        pending: HashMap::new(),
-        orders: HashMap::new(),
+        turns: HashMap::new(),
         location: Arc::new(location),
         history,
-        drafts: HashMap::new(),
         jobs: FuturesUnordered::new(),
     };
     loop {
         let had_ready = service.ready.is_some();
         tokio::select! {
-            Some((id, steps, event, orders)) = service.jobs.next(), if !service.jobs.is_empty() => {
+            Some((id, event, orders)) = service.jobs.next(), if !service.jobs.is_empty() => {
                 if !orders.is_empty() && let Some(Event::Owner { text }) = service.history.last(&id) {
-                    service.orders.insert(id.clone(), policy::freeze(text, &event, &orders));
+                    service.turns.entry(id.clone()).or_default().orders=Some(policy::freeze(text,&event,&orders));
                 }
-                if service.finish(&id, steps, event).is_err() { break; }
+                if service.finish(&id, event).is_err() { break; }
             }
             request = requests.recv() => {
                 let Some((command, reply)) = request else { break };
@@ -159,6 +166,20 @@ fn invalid(reason: &str) -> ApiResult {
 }
 
 impl Service {
+    fn draft(&self, id: &str) -> String {
+        self.turns
+            .get(id)
+            .and_then(|turn| turn.draft.as_ref())
+            .map_or_else(String::new, |d| {
+                let text = d.borrow();
+                if text.trim_start().starts_with('{') {
+                    String::new()
+                } else {
+                    text.clone()
+                }
+            })
+    }
+
     fn request(&mut self, command: Command) -> io::Result<ApiResult> {
         let (id, revision, event) = match command {
             Command::List => {
@@ -166,19 +187,31 @@ impl Service {
                     conversations: self.history.list(),
                 }));
             }
+            Command::Recent { id, before } => {
+                let conversation = self.history.summary(&id);
+                if before == 0 || before > conversation.revision {
+                    return Ok(invalid("invalid page"));
+                }
+                let events = self.history.recent(&id, before, 32)?;
+                let draft = if before == conversation.revision {
+                    self.draft(&id)
+                } else {
+                    String::new()
+                };
+                return Ok(Ok(ResponseResult::MasterPage(
+                    shepr_api::schema::master::Page {
+                        conversation,
+                        events,
+                        draft,
+                    },
+                )));
+            }
             Command::Read { id, after } => {
                 let summary = self.history.summary(&id);
                 if summary.revision == 0 || after > summary.revision {
                     return Ok(invalid("unknown conversation or cursor"));
                 }
-                let draft = self.drafts.get(&id).map_or_else(String::new, |d| {
-                    let text = d.borrow();
-                    if text.trim_start().starts_with('{') {
-                        String::new()
-                    } else {
-                        text.clone()
-                    }
-                });
+                let draft = self.draft(&id);
                 return Ok(Ok(ResponseResult::MasterPage(
                     self.history.page(&id, after, draft)?,
                 )));
@@ -221,7 +254,7 @@ impl Service {
         if self.jobs.len() >= MASTER_ACTIVE && event.state() == State::Working {
             return Ok(invalid("too many active conversations"));
         }
-        self.advance(&id, 0, event)?;
+        self.advance(&id, event)?;
         Ok(Ok(ResponseResult::MasterPage(self.history.page(
             &id,
             revision,
@@ -229,17 +262,23 @@ impl Service {
         )?)))
     }
 
-    fn finish(&mut self, id: &str, steps: usize, mut event: Event) -> io::Result<()> {
+    fn finish(&mut self, id: &str, mut event: Event) -> io::Result<()> {
         // Preflight resumes its exact proposal. Advance the batch only
         // after the send and its receipt wait have both finished.
-        let plan = self.pending.remove(id).or_else(|| {
-            if let Some(Event::Running { action }) = self.history.last(id)
-                && policy::wait(action, &event).is_none()
-            {
-                return self.orders.get_mut(id)?.pop();
+        let turn = self.turns.entry(id.into()).or_default();
+        let mut plan = turn.pending.take();
+        if plan.is_none()
+            && turn.orders.as_ref().is_some_and(|v| !v.is_empty())
+            && let Some(Event::Running { action }) = self.history.last(id)
+            && policy::wait(action, &event).is_none()
+            && matches!(event, Event::Report { .. })
+        {
+            if !policy::accepted(action, &event) {
+                self.history.record(id, event)?;
+                return self.advance(id,Event::Fault{message:"Batch paused. No matching accepted receipt. Review the submission before giving new orders.".into()});
             }
-            None
-        });
+            plan = turn.orders.as_mut().and_then(Vec::pop);
+        }
         if let Some(plan) = plan
             && matches!(event, Event::Report { .. })
         {
@@ -253,26 +292,40 @@ impl Service {
             event = Event::Approval { action };
         }
         if matches!(event, Event::Running { .. } | Event::Approval { .. }) {
-            let mut pending = None;
             event = policy::check(
                 event,
                 &self.history.context(id)?,
                 self.location.strict,
-                &mut pending,
-                self.orders.contains_key(id),
+                &mut turn.pending,
+                turn.orders.is_some(),
             );
-            if let Some(plan) = pending {
-                self.pending.insert(id.into(), plan);
-            }
         }
-        self.advance(id, steps, event)
+        self.advance(id, event)
     }
 
-    fn advance(&mut self, id: &str, steps: usize, event: Event) -> io::Result<()> {
-        self.drafts.remove(id);
+    fn advance(&mut self, id: &str, event: Event) -> io::Result<()> {
+        // Count durable attempts across approvals and restarts. A send
+        // reserves the next slot for its implicit wait.
+        let event = match &event {
+            Event::Running { action } | Event::Approval { action }
+                if self.history.attempts(id)
+                    + 1
+                    + usize::from(matches!(
+                        action,
+                        Action::Start { .. } | Action::Prompt { .. }
+                    ))
+                    > MASTER_STEPS =>
+            {
+                Event::Fault {
+                    message: "Action limit reached. Review the latest report.".into(),
+                }
+            }
+            _ => event,
+        };
         if event.state() == State::Idle || matches!(event, Event::Owner { .. }) {
-            self.orders.remove(id);
-            self.pending.remove(id);
+            self.turns.remove(id);
+        } else if let Some(turn) = self.turns.get_mut(id) {
+            turn.draft = None;
         }
         let wait = match self.history.last(id) {
             Some(Event::Running { action }) => policy::wait(action, &event),
@@ -285,19 +338,12 @@ impl Service {
         if self.history.summary(id).state != State::Working {
             return Ok(());
         }
-        if steps >= MASTER_STEPS && !self.orders.contains_key(id) {
-            return self.history.record(
-                id,
-                Event::Fault {
-                    message: "Action limit reached. Review the latest report.".into(),
-                },
-            );
-        }
+        let turn = self.turns.entry(id.into()).or_default();
         if matches!(self.history.last(id), Some(Event::Report { .. })) {
-            self.orders.remove(id);
+            turn.orders = None;
         }
         let (draft, rx) = watch::channel(String::new());
-        self.drafts.insert(id.into(), rx);
+        turn.draft = Some(rx);
         let location = Arc::clone(&self.location);
         let context = self.history.context(id)?;
         let ready = if matches!(context.last(), Some(Event::Running { .. })) {
@@ -305,11 +351,12 @@ impl Service {
         } else {
             self.ready.take()
         };
+        let routes = Arc::clone(&turn.routes);
         let id = id.to_owned();
         self.jobs.push(Box::pin(async move {
             let call = async {
                 if let Some(Event::Running { action }) = context.last() {
-                    process::execute(&location, action.clone()).await.map(|event| (event,vec![]))
+                    process::execute(&location, action.clone(),&routes).await.map(|event| (event,vec![]))
                 } else {
                     if !context.iter().any(|event| matches!(event, Event::Owner { .. })) {
                         return Ok((Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() },vec![]));
@@ -332,7 +379,7 @@ impl Service {
                     message: "Timed out. Any unconfirmed delivery remains unknown.".into(),
                 },vec![]),
             };
-            (id, steps + 1, event, orders)
+            (id, event, orders)
         }));
         Ok(())
     }

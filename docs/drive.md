@@ -65,7 +65,12 @@ syncing.
 In the GUI, click Master or press Ctrl+Shift+M. Each conversation has its
 own draft. Use + New for another, Enter to send, Shift+Enter for a line
 break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
-start to visit its machine and pane. Details expands the drive reports.
+start to visit its machine and pane. The window checks the launch origin
+again before navigating. A missing or different origin leaves chat open.
+Details expands the drive reports. Use Earlier messages and Back to latest
+to page through a long conversation. Only the latest page takes orders.
+A refused message returns to the draft. On an uncertain response, check
+history before restoring the copy. The window never resends it for you.
 Only Approve and Deny answer a pending decision. History stays on the
 local server in plaintext, including prompts, replies and tool reports.
 
@@ -79,8 +84,13 @@ The model must identify all clear routine orders together before seeing
 any new tool results. For several agents, give the count and name the
 targets and tasks. The server uses counts, repeated commands and distinct
 targets as evidence for multiple sends. It runs them in order, checking
-each separately. A refusal or failed check can stop the batch. Unsent
-orders do not survive a restart. The server checks for a common English or Norwegian command verb and a
+each separately. A refusal or failed check can stop the batch. The next
+send waits for the exact accepted receipt. Missing evidence stops the batch.
+Each turn allows up to 12 actions including checks and receipt waits. The
+master pins the validated machine routes for drive calls in that turn.
+If the mapping changes, give a fresh order after reviewing the destination.
+Pending approvals and unsent orders expire on server restart.
+The server checks for a common English or Norwegian command verb and a
 literal copy of the prompt in that message. A start
 also needs both exact names, a successful machine listing and, for a remote
 project, a quiet preview. A follow-up needs a live offer and the original

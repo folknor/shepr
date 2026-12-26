@@ -4,10 +4,10 @@ mod view;
 use crate::{Desktop, limits};
 use gpui::{Context, Keystroke, ScrollHandle};
 use shepr_api::{
-    client::ApiClient,
+    client::{ApiClient, ApiClientError},
     schema::{
         Method, Request, ResponseResult,
-        master::{Command, Event, Page, State},
+        master::{Command, Conversation, Event, Page, State},
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -17,6 +17,12 @@ use tokio::sync::mpsc;
 struct Chat {
     id: String,
     events: Vec<Event>,
+    summary: Option<Conversation>,
+    end: usize,
+    before: Option<usize>,
+    submitted: Option<(usize, String)>,
+    answers: std::cell::RefCell<HashMap<usize, markdown::Answer>>,
+    label: String,
     stream: String,
     draft: String,
     caret: usize,
@@ -31,17 +37,77 @@ impl Chat {
         if self.pending {
             State::Working
         } else {
-            self.events.last().map_or(State::Idle, Event::state)
+            self.summary.as_ref().map_or(State::Idle, |c| c.state)
         }
     }
-    fn page(&mut self, page: Page) {
+    fn latest(&self) -> bool {
+        self.before.is_none() && self.end == self.summary.as_ref().map_or(0, |c| c.revision)
+    }
+    fn clear_page(&mut self) {
+        self.events.clear();
+        self.end = 0;
+        self.stream.clear();
+        self.expanded.clear();
+        self.answers.get_mut().clear();
+    }
+    fn recover(&mut self) {
+        if let Some((_, text)) = self.submitted.take() {
+            if !self.draft.is_empty() {
+                self.draft.insert(0, '\n');
+                self.caret += 1;
+            }
+            self.draft.insert_str(0, &text);
+            self.caret += text.len();
+        }
+    }
+    fn page(&mut self, end: usize, page: Page) -> bool {
+        if self.before.unwrap_or(page.conversation.revision) != end {
+            return false;
+        }
+        let start = end - page.events.len();
+        if let Some((revision, text)) = &self.submitted
+            && revision
+                .checked_sub(start)
+                .and_then(|i| page.events.get(i))
+                .is_some_and(|e| matches!(e,Event::Owner{text:t} if t==text))
+        {
+            self.submitted = None;
+            self.warning.clear();
+        }
+        if self.end == end && self.stream == page.draft {
+            return false;
+        }
         if self.events.is_empty()
             || self.scroll.max_offset().y + self.scroll.offset().y <= gpui::px(4.)
         {
             self.scroll.scroll_to_bottom();
         }
-        self.events.extend(page.events);
+        if self.end != end {
+            if self.end - self.events.len() != start {
+                self.expanded.clear();
+            }
+            self.answers
+                .get_mut()
+                .retain(|i, _| *i >= start && *i < end);
+            if self.label.is_empty()
+                && let Some(Event::Owner { text }) = page
+                    .events
+                    .iter()
+                    .find(|e| matches!(e, Event::Owner { .. }))
+            {
+                self.label = text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(limits::MASTER_LABEL)
+                    .collect();
+            }
+            self.events = page.events;
+            self.end = end;
+        }
         self.stream = page.draft;
+        true
     }
     fn insert(&mut self, text: &str) {
         self.draft.insert_str(self.caret, text);
@@ -66,61 +132,149 @@ fn request(api: &ApiClient, command: Command) -> Result<ResponseResult, String> 
     .map_err(|e| e.to_string())
 }
 
-fn poll(cursors: &HashMap<String, usize>, command: Option<Command>) -> Result<Vec<Page>, String> {
+#[derive(Default)]
+struct Poll {
+    sent: bool,
+    uncertain: bool,
+    summaries: Vec<Conversation>,
+    page: Option<(usize, Page)>,
+    error: String,
+}
+
+type Selection = (String, usize, Option<usize>);
+
+fn cursor(
+    selected: Option<Selection>,
+    summaries: &[Conversation],
+) -> Option<(String, usize, bool)> {
+    let (id, end, before) = selected?;
+    let c = summaries.iter().find(|c| c.id == id)?;
+    let until = before.unwrap_or(c.revision);
+    if until == end && (before.is_some() || c.state != State::Working) {
+        return None;
+    }
+    Some((id, until, end == until))
+}
+
+fn poll(
+    selected: Option<Selection>,
+    command: Option<Command>,
+    out: &mut Poll,
+) -> Result<(), String> {
     let paths = shepr_paths::AppPaths::resolve().map_err(|e| e.to_string())?;
     let api = ApiClient::local(&paths);
     let server = api.ping().map_err(|e| e.to_string())?;
     if !server.build_id.is_this_build() || server.starting || server.stopping {
         return Err("Need a matching local server".into());
     }
-    if let Some(command) = command {
-        request(&api, command)?;
+    if let Some(command) = command
+        && command != Command::List
+    {
+        match api.request(&Request {
+            id: "master".into(),
+            method: Method::Master(command),
+        }) {
+            Ok(_) => out.sent = true,
+            Err(e) => {
+                out.uncertain = !matches!(e,ApiClientError::ErrorResponse(ref r) if r.error.code==shepr_api::error::ApiErrorCode::InvalidRequest);
+                return Err(e.to_string());
+            }
+        }
     }
     let ResponseResult::MasterList { conversations } = request(&api, Command::List)? else {
         return Err("Missing master list".into());
     };
-    let mut pages = vec![];
-    for c in conversations {
-        let mut after = cursors.get(&c.id).copied().unwrap_or_default();
-        if after == c.revision && c.state != State::Working {
-            continue;
-        }
-        loop {
-            let ResponseResult::MasterPage(page) = request(
-                &api,
-                Command::Read {
-                    id: c.id.clone(),
-                    after,
-                },
-            )?
-            else {
-                return Err("Missing master page".into());
-            };
-            after += page.events.len();
-            let done = after >= page.conversation.revision;
-            pages.push(page);
-            if done {
-                break;
-            }
+    out.summaries = conversations;
+    if let Some((id, before, draft_only)) = cursor(selected, &out.summaries) {
+        let cmd = if draft_only {
+            Command::Read { id, after: before }
+        } else {
+            Command::Recent { id, before }
+        };
+        if let ResponseResult::MasterPage(page) = request(&api, cmd)?
+            && page.conversation.revision >= before
+            && (!draft_only || page.events.is_empty())
+        {
+            out.page = Some((before, page));
         }
     }
-    Ok(pages)
+    Ok(())
 }
 
 impl Master {
+    fn select(&mut self, index: usize) {
+        if self.active != index
+            && let Some(t) = self.chats.get_mut(self.active)
+        {
+            t.clear_page();
+        }
+        self.active = index;
+        let _result = self.tx.send(Command::List);
+    }
+    fn update(&mut self, sent: Option<String>, out: Poll) -> bool {
+        let mut changed = self.error != out.error || sent.is_some();
+        if let Some(id) = sent
+            && let Some(t) = self.chats.iter_mut().find(|t| t.id == id)
+        {
+            t.pending = false;
+            if out.sent {
+                t.submitted = None;
+            } else if out.uncertain {
+                t.warning = "Delivery unknown. Check history before restoring this message.".into();
+            } else {
+                t.recover();
+                t.warning = out.error.clone();
+            }
+        }
+        self.error = out.error;
+        let mut indices: HashMap<_, _> = self
+            .chats
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.clone(), i))
+            .collect();
+        for c in out.summaries {
+            let i = *indices.entry(c.id.clone()).or_insert_with(|| {
+                self.chats.push(Chat {
+                    id: c.id.clone(),
+                    ..Default::default()
+                });
+                self.chats.len() - 1
+            });
+            let t = &mut self.chats[i];
+            if t.summary.as_ref() != Some(&c) {
+                t.summary = Some(c);
+                changed = true;
+            }
+        }
+        if self.chats.is_empty() && self.error.is_empty() {
+            self.add();
+            changed = true;
+        }
+        if let Some(t) = self.chats.get_mut(self.active) {
+            if !self.open {
+                t.clear_page();
+            } else if let Some((end, page)) = out.page
+                && page.conversation.id == t.id
+            {
+                changed |= t.page(end, page);
+            }
+        }
+        changed
+    }
     pub(super) fn new(cx: &mut Context<'_, Desktop>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
         cx.spawn(async move |this, cx| {
             let mut mutation = None;
             loop {
-                let Ok((ready, cursors)) = this.read_with(cx, |d, _| {
+                let Ok((ready, selected)) = this.read_with(cx, |d, _| {
+                    let m = &d.master;
                     (
                         !d.display.nav.machines.is_empty(),
-                        d.master
-                            .chats
-                            .iter()
-                            .map(|t| (t.id.clone(), t.events.len()))
-                            .collect(),
+                        m.chats
+                            .get(m.active)
+                            .filter(|_| m.open)
+                            .map(|t| (t.id.clone(), t.end, t.before)),
                     )
                 }) else {
                     break;
@@ -136,56 +290,28 @@ impl Master {
                     let command = mutation.take();
                     let result = cx
                         .background_executor()
-                        .spawn(async move { poll(&cursors, command) })
-                        .await;
-                    let Ok(working) = this.update(cx, |d, cx| {
-                        let m = &mut d.master;
-                        if let Some(id) = sent
-                            && let Some(t) = m.chats.iter_mut().find(|t| t.id == id)
-                        {
-                            t.pending = false;
-                            if let Err(e) = &result {
-                                t.warning = format!("Check history before sending again. {e}");
+                        .spawn(async move {
+                            let mut out = Poll::default();
+                            if let Err(e) = poll(selected, command, &mut out) {
+                                out.error = e;
                             }
+                            out
+                        })
+                        .await;
+                    let Ok(fast) = this.update(cx, |d, cx| {
+                        let m = &mut d.master;
+                        if m.update(sent, result) {
                             cx.notify();
                         }
-                        match result {
-                            Err(e) => {
-                                if m.error != e {
-                                    m.error = e;
-                                    cx.notify();
-                                }
-                                return false;
-                            }
-                            Ok(pages) => {
-                                if !pages.is_empty() || !m.error.is_empty() {
-                                    cx.notify();
-                                }
-                                m.error.clear();
-                                for page in pages {
-                                    let id = &page.conversation.id;
-                                    let index =
-                                        m.chats.iter().position(|t| &t.id == id).unwrap_or_else(
-                                            || {
-                                                m.chats.push(Chat {
-                                                    id: id.clone(),
-                                                    ..Default::default()
-                                                });
-                                                m.chats.len() - 1
-                                            },
-                                        );
-                                    m.chats[index].page(page);
-                                }
-                                if m.chats.is_empty() {
-                                    m.add();
-                                }
-                            }
-                        }
-                        m.chats.iter().any(|c| c.state() == State::Working)
+                        m.open
+                            && m.error.is_empty()
+                            && m.chats.get(m.active).is_some_and(|t| {
+                                t.before.is_none() && (!t.latest() || t.state() == State::Working)
+                            })
                     }) else {
                         break;
                     };
-                    if !working {
+                    if !fast {
                         delay = limits::MASTER_IDLE;
                     }
                 }
@@ -209,7 +335,7 @@ impl Master {
     fn add(&mut self) {
         match shepr_platform::unpredictable_token() {
             Ok(id) => {
-                self.active = self.chats.len();
+                self.select(self.chats.len());
                 self.chats.push(Chat {
                     id: format!("gui-{id:016x}"),
                     ..Default::default()
@@ -239,7 +365,12 @@ impl Master {
         let Some(chat) = self.chats.get_mut(self.active) else {
             return;
         };
-        if chat.state() != State::Idle || chat.draft.trim().is_empty() || !self.error.is_empty() {
+        if !chat.latest()
+            || chat.submitted.is_some()
+            || chat.state() != State::Idle
+            || chat.draft.trim().is_empty()
+            || !self.error.is_empty()
+        {
             return;
         }
         if chat.draft.len() > 16384 {
@@ -250,9 +381,10 @@ impl Master {
         chat.warning.clear();
         chat.caret = 0;
         chat.scroll.scroll_to_bottom();
+        chat.submitted = Some((chat.end, chat.draft.clone()));
         let _result = self.tx.send(Command::Say {
             id: chat.id.clone(),
-            revision: chat.events.len(),
+            revision: chat.end,
             text: std::mem::take(&mut chat.draft),
         });
     }
@@ -305,6 +437,7 @@ impl Master {
 impl Desktop {
     pub(crate) fn show_master(&mut self, open: bool, cx: &mut Context<'_, Self>) {
         self.master.open = open;
+        self.master.select(self.master.active);
         self.marked.clear();
         self.painted.replace(None);
         self.pressed = None;
@@ -316,6 +449,93 @@ impl Desktop {
 mod tests {
     use super::*;
 
+    fn master() -> Master {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Master {
+            open: true,
+            chats: vec![Chat {
+                id: "chat".into(),
+                ..Default::default()
+            }],
+            active: 0,
+            tabs: ScrollHandle::default(),
+            error: String::new(),
+            tx,
+        }
+    }
+
+    #[test]
+    fn refused_and_ambiguous_messages_keep_subsequent_typing() {
+        for (sent, uncertain) in [(false, false), (false, true), (true, false)] {
+            let mut m = master();
+            m.commit("order");
+            m.send();
+            m.commit("later");
+            m.update(
+                Some("chat".into()),
+                Poll {
+                    sent,
+                    uncertain,
+                    error: "failure".into(),
+                    ..Poll::default()
+                },
+            );
+            let t = &mut m.chats[0];
+            assert_eq!(
+                t.draft,
+                if sent || uncertain {
+                    "later"
+                } else {
+                    "order\nlater"
+                }
+            );
+            assert_eq!(t.submitted.is_some(), uncertain);
+            if uncertain {
+                let page = Page {
+                    conversation: Conversation {
+                        id: "chat".into(),
+                        revision: 1,
+                        state: State::Working,
+                    },
+                    events: vec![Event::Owner {
+                        text: "order".into(),
+                    }],
+                    draft: String::new(),
+                };
+                assert!(t.page(1, page.clone()));
+                assert!(!t.page(1, page));
+                assert!(t.submitted.is_none());
+                assert_eq!(t.draft, "later");
+            }
+        }
+    }
+
+    #[test]
+    fn closed_chats_need_no_pages_and_failed_reads_keep_badges() {
+        let mut m = master();
+        let summaries: Vec<_> = (0..500)
+            .map(|i| Conversation {
+                id: i.to_string(),
+                revision: 999,
+                state: State::Blocked,
+            })
+            .collect();
+        assert!(cursor(None, &summaries).is_none());
+        assert_eq!(
+            cursor(Some(("12".into(), 0, None)), &summaries),
+            Some(("12".into(), 999, false))
+        );
+        m.update(
+            None,
+            Poll {
+                summaries,
+                error: "page failed".into(),
+                ..Poll::default()
+            },
+        );
+        assert_eq!(m.chats[13].state(), State::Blocked);
+        assert!(m.chats.iter().all(|t| t.events.is_empty()));
+    }
     #[test]
     fn a_late_insert_stays_with_the_original_draft() {
         let (tx, _rx) = mpsc::unbounded_channel();

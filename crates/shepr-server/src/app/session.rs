@@ -854,6 +854,13 @@ impl App {
     /// Normal async shutdown moves the writer's join off the runtime. Drop
     /// retains the synchronous backstop for errors and unwinding.
     pub(crate) async fn retire_session_writer_async(&mut self) -> Result<(), std::io::Error> {
+        // The master shares the data lease. A blocked history write may
+        // delay retirement, but never the final workspace save.
+        if let Some(worker) = self.master.take() {
+            tokio::task::spawn_blocking(move || drop(worker))
+                .await
+                .map_err(std::io::Error::other)?;
+        }
         if let Some(save) = self.session_saver.in_flight.take() {
             let result = wait_off_the_runtime(save.pending).await;
             self.finish_session_save(save.kind, result);
@@ -876,6 +883,7 @@ impl App {
     /// is moot, the deadline is cleared below), then the persister releases
     /// the data directory lease. A `shepr stop` waits for that release.
     pub(crate) fn retire_session_writer(&mut self) {
+        self.master.take();
         if let Some(save) = self.session_saver.in_flight.take() {
             let result = save.pending.wait();
             self.finish_session_save(save.kind, result);

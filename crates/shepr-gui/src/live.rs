@@ -69,6 +69,10 @@ fn replace(path: &Path, source: &str) -> io::Result<()> {
 #[derive(Clone)]
 struct Files(PathBuf);
 
+fn stage_file(path: &Path, text: &str) -> io::Result<()> {
+    create_private_file(path)?.write_all(text.as_bytes())
+}
+
 impl Files {
     fn local() -> Result<Self, String> {
         let paths = shepr_paths::AppPaths::resolve().map_err(|e| e.to_string())?;
@@ -121,9 +125,63 @@ impl Files {
         if old.as_deref() == Some(&next) {
             return Ok(old);
         }
-        replace(&previous, old.as_deref().unwrap_or(DEFAULT))?;
-        replace(&self.path(), &next)?;
+        self.publish_pair(
+            old.as_deref().unwrap_or(DEFAULT),
+            &next,
+            stage_file,
+            |from, to| fs::rename(from, to),
+        )?;
         Ok(Some(next))
+    }
+
+    // Stage both files under the edit lock. Keep the original inode
+    // until the active rename succeeds, including when undoing.
+    fn publish_pair(
+        &self,
+        old: &str,
+        next: &str,
+        stage: impl Fn(&Path, &str) -> io::Result<()>,
+        rename: impl Fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let previous = self.0.join("previous.lua");
+        let directory = self
+            .0
+            .join(format!("edit-{}", shepr_platform::unpredictable_token()?));
+        fs::create_dir(&directory)?;
+        let backup = directory.join("backup");
+        let active = directory.join("active");
+        let saved = directory.join("saved");
+        let mut rollback_failed = false;
+        let result = (|| {
+            stage(&backup, old)?;
+            stage(&active, next)?;
+            let had_backup = match fs::hard_link(&previous, &saved) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            rename(&backup, &previous)?;
+            if let Err(e) = rename(&active, &self.path()) {
+                let restore = if had_backup {
+                    fs::rename(&saved, &previous)
+                } else {
+                    fs::remove_file(&previous)
+                };
+                if let Err(rollback) = restore {
+                    rollback_failed = true;
+                    return Err(io::Error::other(format!(
+                        "{e}. Restore failed ({rollback}), inspect {}",
+                        directory.display()
+                    )));
+                }
+                return Err(e);
+            }
+            Ok(())
+        })();
+        if !rollback_failed {
+            let _cleanup = fs::remove_dir_all(&directory);
+        }
+        result
     }
 
     fn check(&self, source: &str) -> io::Result<()> {
@@ -413,6 +471,51 @@ impl Desktop {
 mod tests {
     use super::*;
     use shepr_test_support::ScratchDir;
+
+    #[test]
+    fn failed_second_publish_preserves_both_scripts() {
+        let root = ScratchDir::new("layout-rollback");
+        let files = Files(root.path().to_owned());
+        let backup = root.join("previous.lua");
+        fs::write(files.path(), "current").expect("active");
+        fs::write(&backup, "prior").expect("backup");
+        assert!(
+            files
+                .publish_pair(
+                    "current",
+                    "prior",
+                    |path, text| {
+                        if text == "prior" {
+                            return Err(io::Error::other("second write"));
+                        }
+                        stage_file(path, text)
+                    },
+                    |from, to| fs::rename(from, to)
+                )
+                .is_err()
+        );
+        assert_eq!(files.read(), Ok(Some("current".into())));
+        assert_eq!(read(&backup), Ok(Some("prior".into())));
+        assert!(
+            files
+                .publish_pair("current", "prior", stage_file, |from, to| {
+                    if to == files.path() {
+                        return Err(io::Error::other("second rename"));
+                    }
+                    fs::rename(from, to)
+                })
+                .is_err()
+        );
+        assert_eq!(files.read(), Ok(Some("current".into())));
+        assert_eq!(read(&backup), Ok(Some("prior".into())));
+        files
+            .publish_pair("current", "prior", stage_file, |from, to| {
+                fs::rename(from, to)
+            })
+            .expect("retry");
+        assert_eq!(files.read(), Ok(Some("prior".into())));
+        assert_eq!(read(&backup), Ok(Some("current".into())));
+    }
 
     #[test]
     fn bad_edits_are_bounded_and_reset_keeps_the_original() {

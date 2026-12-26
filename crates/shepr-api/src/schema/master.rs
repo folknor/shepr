@@ -30,7 +30,7 @@
 //! holds an offset index. The log contains plaintext and has no automatic
 //! expiry. The server stops the worker before releasing the data lease.
 //! Recovery discards a torn final line. An interrupted turn ends with a fault
-//! on reopen. It never replays an action. Pending decisions survive.
+//! on reopen. It never replays an action. Pending decisions expire with the checked routes.
 //!
 //! The worker runs Claude Code in that directory with tools, hooks, slash
 //! commands and session persistence disabled and strict MCP configuration.
@@ -51,6 +51,11 @@ use shepr_protocol::PublicPaneId;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     List,
+    /// One bounded page ending just before this event count.
+    Recent {
+        id: String,
+        before: usize,
+    },
     Read {
         id: String,
         after: usize,

@@ -17,6 +17,30 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 const START: &str = "start fire launch spawn open run create spin lag åpne kjør fyr";
 const PROMPT: &str = "prompt tell ask send follow si be spør fortell gi";
 
+fn pane_references(text: &str) -> impl Iterator<Item = shepr_protocol::PublicPaneId> + '_ {
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, ':' | '_' | '-'))
+        .filter_map(|w| w.trim_matches(':').parse().ok())
+}
+
+pub(super) fn accepted(action: &Action, event: &Event) -> bool {
+    let (
+        Action::Wait {
+            machine,
+            pane_id,
+            submission,
+        },
+        Event::Report { output, .. },
+    ) = (action, event)
+    else {
+        return false;
+    };
+    output["machine"] == *machine
+        && output["pane_id"] == pane_id.to_string()
+        && output["submission"] == *submission
+        && output["outcome"] == "accepted"
+        && output.get("error").is_none()
+}
+
 fn routine(order: &str, action: &Action) -> bool {
     let text = match action {
         Action::Start {
@@ -29,7 +53,14 @@ fn routine(order: &str, action: &Action) -> bool {
             }
             text
         }
-        Action::Prompt { text, .. } => text,
+        Action::Prompt { text, pane_id, .. } => {
+            if pane_references(order).next().is_some()
+                && !pane_references(order).any(|p| p == *pane_id)
+            {
+                return false;
+            }
+            text
+        }
         _ => return false,
     };
     // A backstop, not a language classifier. The model must also positively
@@ -165,6 +196,11 @@ pub(super) fn check(
                 };
                 *offer = token.into();
                 *directory = path.into();
+                // Public pane numbers are local to a machine. Require a
+                // unique label when another launch shares this number.
+                let named = |label: &str| words(order).any(|w| w == label);
+                ask |= context.iter().any(|e| matches!(e, Event::Report { started: Some(link), .. }
+                    if link.pane_id == *pane_id && link.machine != *machine && (!named(machine) || named(&link.machine))));
                 ask |= !context.iter().any(|e| matches!(e, Event::Report { started: Some(link), .. }
                     if link.machine == *machine && link.pane_id == *pane_id && row["origin"] == link.submission));
                 None
@@ -253,38 +289,43 @@ pub(super) fn freeze(order: &str, first: &Event, orders: &[Action]) -> Vec<Event
             .filter(|w| list.split_whitespace().any(|verb| verb == **w))
             .count()
     };
-    let starts = verbs(START);
-    let prompts = verbs(PROMPT);
     let mut seen = vec![action];
     let mut plan = vec![];
     for a in orders.iter().rev() {
-        let named = match a {
+        let same = || {
+            seen.iter()
+                .copied()
+                .filter(|prev| std::mem::discriminant(*prev) == std::mem::discriminant(a))
+        };
+        let n = same().count();
+        let ask = match a {
             Action::Start {
                 machine, project, ..
             } => {
-                seen.iter()
-                    .all(|prev| !matches!(prev,Action::Start{machine:m,..} if m==machine))
-                    || seen
-                        .iter()
-                        .all(|prev| !matches!(prev,Action::Start{project:p,..} if p==project))
+                let named = words(&instruction).any(|w| w == machine)
+                    && words(&instruction).any(|w| w == project)
+                    && (same()
+                        .all(|prev| !matches!(prev,Action::Start{machine:m,..} if m==machine))
+                        || same()
+                            .all(|prev| !matches!(prev,Action::Start{project:p,..} if p==project)));
+                count.map_or(n >= verbs(START) && !named, |c| n >= c)
             }
-            Action::Prompt { pane_id, .. } => {
-                instruction.contains(&pane_id.to_string())
-                    && seen
-                        .iter()
-                        .all(|prev| !matches!(prev,Action::Prompt{pane_id:p,..} if p==pane_id))
+            Action::Prompt {
+                machine, pane_id, ..
+            } => {
+                let named = pane_references(&instruction).any(|p| p == *pane_id);
+                let mixed = seen.iter().any(|prev| matches!(prev, Action::Start { .. }));
+                let duplicate=same().any(|prev|matches!(prev,Action::Prompt{machine:m,pane_id:p,..} if m==machine && p==pane_id));
+                duplicate
+                    || if mixed {
+                        !named || n >= verbs(PROMPT)
+                    } else {
+                        count.map_or(!named && n >= verbs(PROMPT), |c| n >= c)
+                    }
             }
-            _ => false,
+            _ => true,
         };
-        let allowance = count.unwrap_or(starts.max(prompts).max(1));
-        let mixed = std::mem::discriminant(a) != std::mem::discriminant(action);
-        let extra = if mixed {
-            // "start ... tell it ..." is one start, not also a prompt.
-            !matches!(a,Action::Prompt{pane_id,..} if instruction.contains(&pane_id.to_string()) && named)
-        } else {
-            seen.len() >= allowance && (count.is_some() || !named)
-        };
-        plan.push(invoke(a.clone(), extra));
+        plan.push(invoke(a.clone(), ask));
         seen.push(a);
     }
     plan.reverse();

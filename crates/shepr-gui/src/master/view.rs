@@ -126,6 +126,7 @@ impl Desktop {
             .iter()
             .find(|m| m.label == link.machine)
             .and_then(|m| m.target.clone());
+        let link = link.clone();
         let pane = link.pane_id;
         div()
             .id(("agent", i))
@@ -147,13 +148,33 @@ impl Desktop {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(0x315660)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_master(false, cx);
-                        let _result =
-                            this.actions
-                                .send(crate::Action::Dispatch(WindowAction::Navigate(
-                                    t.clone(),
-                                    LocationTarget::Pane(pane),
-                                )));
+                        let Some(id) = this.master.active_id() else { return };
+                        let target = t.clone();
+                        let check = link.clone();
+                        let machine = link.machine.clone();
+                        cx.spawn(async move |this, cx| {
+                            let valid = cx.background_executor()
+                                .spawn(async move { live_link(&check) }).await;
+                            let _result = this.update(cx, |this, cx| {
+                                if !this.master.open || this.master.active_id().as_ref() != Some(&id) {
+                                    return;
+                                }
+                                let current = this.display.nav.machines.iter()
+                                    .find(|m| m.label == machine)
+                                    .and_then(|m| m.target.as_ref());
+                                if valid && current == Some(&target) {
+                                    let go = WindowAction::Navigate(target, LocationTarget::Pane(pane));
+                                    if this.actions.send(crate::Action::Dispatch(go)).is_ok() {
+                                        this.show_master(false, cx);
+                                        return;
+                                    }
+                                }
+                                let m = &mut this.master;
+                                m.chats[m.active].warning =
+                                    "Historical link. Could not verify the original agent on this connection.".into();
+                                cx.notify();
+                            });
+                        }).detach();
                     }))
             })
     }
@@ -169,7 +190,7 @@ impl Desktop {
         let (label, prompt) = describe(action);
         let style = self.layout.style;
         let next = t.events.get(i + 1);
-        let pending = approval && next.is_none();
+        let pending = approval && next.is_none() && t.latest();
         let color = if pending {
             style.blocked
         } else {
@@ -208,7 +229,7 @@ impl Desktop {
             let mut buttons = line();
             for (name, approve) in [("Approve", true), ("Deny", false)] {
                 let id = t.id.clone();
-                let revision = t.events.len();
+                let revision = t.end;
                 buttons = buttons.child(
                     div()
                         .id(name)
@@ -223,7 +244,8 @@ impl Desktop {
                             let m = &mut this.master;
                             if let Some(t) = m.chats.get_mut(m.active)
                                 && t.id == id
-                                && t.events.len() == revision
+                                && t.latest()
+                                && t.end == revision
                                 && t.state() == State::Blocked
                             {
                                 t.pending = true;
@@ -298,7 +320,36 @@ impl Desktop {
             .gap_3()
             .px_5()
             .py_4();
-        if t.events.is_empty() && !t.pending {
+        let start = t.end - t.events.len();
+        if start > 0 {
+            list = list.child(
+                muted(style)
+                    .id("older")
+                    .cursor_pointer()
+                    .child("Earlier messages")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let m = &mut this.master;
+                        m.chats[m.active].before = Some(start);
+                        m.select(m.active);
+                        cx.notify();
+                    })),
+            );
+        }
+        if t.before.is_some() {
+            list = list.child(
+                div()
+                    .id("latest")
+                    .cursor_pointer()
+                    .child("Back to latest")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let m = &mut this.master;
+                        m.chats[m.active].before = None;
+                        m.select(m.active);
+                        cx.notify();
+                    })),
+            );
+        }
+        if t.events.is_empty() && !t.pending && t.summary.is_none() {
             list = list
                 .child(
                     div()
@@ -322,7 +373,13 @@ impl Desktop {
                         .bg(rgb(0x273d55))
                         .child(text.clone()),
                 ),
-                Event::Answer { text } => markdown::answer(text, self.accent()),
+                Event::Answer { text } => markdown::answer(
+                    t.answers
+                        .borrow_mut()
+                        .entry(t.end - t.events.len() + i)
+                        .or_insert_with(|| markdown::parse(text)),
+                    self.accent(),
+                ),
                 Event::Approval { .. }
                     if matches!(t.events.get(i + 1), Some(Event::Running { .. })) =>
                 {
@@ -342,7 +399,8 @@ impl Desktop {
             list = list.child(block().child(body));
         }
         if !t.stream.is_empty() {
-            list = list.child(block().child(markdown::answer(&t.stream, self.accent())));
+            list = list
+                .child(block().child(markdown::answer(&markdown::parse(&t.stream), self.accent())));
         }
         if t.state() == State::Working {
             list = list.child(
@@ -369,9 +427,10 @@ impl Desktop {
             .overflow_x_scroll()
             .track_scroll(&m.tabs);
         for (i, t) in m.chats.iter().enumerate() {
-            let label = match t.events.first() {
-                Some(Event::Owner { text }) => text.lines().next().unwrap_or_default().to_owned(),
-                _ => format!("New chat {}", i + 1),
+            let label = if t.label.is_empty() {
+                format!("Chat {}", i + 1)
+            } else {
+                t.label.clone()
             };
             tabs = tabs.child(
                 line()
@@ -390,7 +449,7 @@ impl Desktop {
                     .child(dot(style, status(t.state())))
                     .child(title(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.master.active = i;
+                        this.master.select(i);
                         this.marked.clear();
                         cx.notify();
                     })),
@@ -477,6 +536,19 @@ impl Desktop {
             );
         let ready = t.state() == State::Idle && !t.draft.trim().is_empty();
         root = root.child(self.transcript(t, cx));
+        if t.submitted.is_some() && !t.pending {
+            root = root.child(
+                div()
+                    .id("restore")
+                    .cursor_pointer()
+                    .child("Restore a copy to draft")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let m = &mut this.master;
+                        m.chats[m.active].recover();
+                        cx.notify();
+                    })),
+            );
+        }
         if !t.warning.is_empty() {
             root = root.child(
                 div()
@@ -522,5 +594,59 @@ impl Desktop {
                         .child("Enter to send    Shift+Enter for a new line    Esc for panes"),
                 ),
         )
+    }
+}
+
+fn same_agent(link: &AgentLink, row: &serde_json::Value) -> bool {
+    row["machine"] == link.machine
+        && row["pane_id"] == link.pane_id.to_string()
+        && row["origin"] == link.submission
+        && !link.submission.is_empty()
+        && row["outcome"] != "failed"
+        && row.get("error").is_none()
+}
+
+fn live_link(link: &AgentLink) -> bool {
+    let Ok(executable) = shepr_platform::launch_executable() else {
+        return false;
+    };
+    let Some(parent) = executable.parent() else {
+        return false;
+    };
+    let Ok(output) = shepr_platform::child_command(parent.join("shepr"), parent)
+        .args([
+            "drive",
+            "read",
+            "--",
+            &link.machine,
+            &link.pane_id.to_string(),
+        ])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && serde_json::from_slice(&output.stdout).is_ok_and(|row| same_agent(link, &row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replaced_or_removed_agents_are_historical() {
+        let link = AgentLink {
+            machine: "desk".into(),
+            pane_id: "w2:p1".parse().expect("pane"),
+            submission: "original".into(),
+        };
+        for (origin, valid) in [
+            (Some("original"), true),
+            (Some("other"), false),
+            (None, false),
+        ] {
+            let row = serde_json::json!({"machine":"desk","pane_id":"w2:p1","origin":origin});
+            assert_eq!(same_agent(&link, &row), valid);
+        }
+        assert!(!same_agent(&link, &serde_json::json!({"error":"no pane"})));
     }
 }

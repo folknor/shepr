@@ -2,7 +2,11 @@
 use gpui::{Div, FontStyle, FontWeight, HighlightStyle, StyledText, div, prelude::*, px, rgb};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
-pub(super) fn answer(text: &str, accent: u32) -> Div {
+pub(super) type Answer = Vec<Event<'static>>;
+pub(super) fn parse(text: &str) -> Answer {
+    Parser::new(text).map(Event::into_static).collect()
+}
+pub(super) fn answer(events: &[Event<'_>], accent: u32) -> Div {
     let mut body = div().flex().flex_col().gap_1().w_full();
     let mut line = String::new();
     let mut runs = vec![];
@@ -12,7 +16,11 @@ pub(super) fn answer(text: &str, accent: u32) -> Div {
     let mut code = false;
     let mut quote = false;
     let mut link = None;
-    for event in Parser::new(text).chain(std::iter::once(Event::End(TagEnd::Paragraph))) {
+    for event in events
+        .iter()
+        .cloned()
+        .chain(std::iter::once(Event::End(TagEnd::Paragraph)))
+    {
         match event {
             Event::Start(Tag::List(n)) => lists.push(n),
             Event::End(TagEnd::List(_)) => {

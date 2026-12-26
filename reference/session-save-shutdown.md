@@ -128,6 +128,11 @@ which includes a scan allowance based on the signal steps. `/proc` session
 scans and system calls are not time-bounded, so this wait can expire with pane
 sessions still running; the server logs those pane identities and continues.
 
+Shutdown signals the master worker before client flushes. After the
+final workspace save and pane teardown, retirement joins the master
+before releasing the shared data lease. That wait has no deadline if
+history storage or process creation stalls.
+
 The session writer is retired after pane teardown. Retirement drains queued
 work, joins the persister thread, and releases the data-directory lease. The
 server removes its socket only after the lease is released. Writer retirement

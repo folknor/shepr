@@ -189,6 +189,7 @@ async fn response(
     }
     if let Ok(Orders { mut orders }) = serde_json::from_str(&text)
         && !orders.is_empty()
+        && orders.len() <= crate::limits::MASTER_STEPS
         && orders
             .iter()
             .all(|a| matches!(a, Action::Start { .. } | Action::Prompt { .. }))
@@ -267,21 +268,31 @@ fn args(action: &Action) -> Vec<String> {
 
 // Keep execution separate from the provider. Future non-drive actions
 // need an explicit route here and their own admission in policy.
-pub(super) async fn execute(location: &Location, action: Action) -> io::Result<Event> {
+pub(super) async fn execute(
+    location: &Location,
+    action: Action,
+    routes: &super::routes::Routes,
+) -> io::Result<Event> {
     match action {
         Action::List { .. }
         | Action::Project { .. }
         | Action::Read { .. }
         | Action::Wait { .. }
         | Action::Start { .. }
-        | Action::Prompt { .. } => drive(location, action).await,
+        | Action::Prompt { .. } => drive(location, action, routes).await,
     }
 }
 
-async fn drive(location: &Location, action: Action) -> io::Result<Event> {
+async fn drive(
+    location: &Location,
+    action: Action,
+    routes: &super::routes::Routes,
+) -> io::Result<Event> {
     let executable = shepr_platform::launch_executable()?.with_file_name("shepr");
     let argv = args(&action);
-    let mut child = child(location, executable)
+    let mut command = child(location, executable);
+    let _snapshot = routes.pin(&mut command)?;
+    let mut child = command
         .env(EnvVar::SheprSocketPath, &location.socket)
         .args(["drive", &argv[0], "--"])
         .args(&argv[1..])
@@ -340,5 +351,21 @@ mod tests {
                 assert_eq!(*rx.borrow(), "draft");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_order_lists_never_reach_admission() {
+        let start = json!({"drive":"start","machine":"desk","project":"shepr","text":"review"});
+        let orders = vec![start; crate::limits::MASTER_STEPS + 1];
+        let replay = json!({"type":"user","isReplay":true,"message":{"content":"order"}});
+        let result = json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn","result":json!({"orders":orders}).to_string()});
+        let stream = format!("{replay}\n{result}\n");
+        let (tx, _rx) = watch::channel(String::new());
+        let (event, plan) = response(stream.as_bytes(), "order", tx)
+            .await
+            .expect("reply");
+        assert!(matches!(event, Event::Fault { .. }));
+        assert!(plan.is_empty());
     }
 }
