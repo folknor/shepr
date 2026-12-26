@@ -91,7 +91,10 @@ Details expands the drive reports. Use Earlier messages and Back to latest
 to page through a long conversation. Only the latest page takes orders.
 A refused message returns to the draft. On an uncertain response, check
 history before restoring the copy. The window never resends it for you.
-Only Approve and Deny answer a pending decision. History stays on the
+Answer a pending decision with Approve or Deny, or send just "yes" or
+"ja", "no" or "nei". Dictation fills the draft. Review the proposal and
+submit the answer yourself. It applies once to that exact proposal and
+conversation revision. Denying ends the turn. History stays on the
 local server in plaintext, including prompts, replies and tool reports.
 
 For example, say "fire up an agent in shepr on bygg, tell it review the
@@ -100,48 +103,47 @@ sending it. For a follow-up it shows the pane and workspace directory.
 Read the result separately. A launch can still fail, including when the
 project directory does not exist.
 
-The server checks the complete message against explicit commands.
-For automatic sends use one command per line, for example
+Use your own words in Norwegian or English. For example, try "Kan du
+starte en i sjepr på bygg og be den rydde opp i testene?" or "Tell the
+one in shepr to explain that failure." The model gets the configured
+machine labels and can list project directories, workspaces and states.
+It uses and shows a clear nearest name. It should ask which one you
+mean if several fit. Check the name and task in chat. A speech error
+can also sound like another real project.
 
-    start shepr on bygg: review tests
-    start codex shepr on bygg: check the docs
-    start two agents in shepr on bygg to check docs
-    tell bygg w2:p1: explain the first failure
+The model decides what you meant and tidies the transcription. It should
+preserve your wording and limits, adding no tasks. It asks for approval
+for irreversible or public effects such as deleting untracked data,
+force pushing, publishing or deploying. Discussing those operations or
+removing tracked code can run directly. This judgment depends on the
+model and can be wrong.
 
-The model must propose the same targets and tasks in order before seeing
-tool results. The server checks the exact task text and count. Other
-wording, conversational references and extra sends require a decision.
-A refusal or failed check can stop the batch. The next
-send waits for the exact accepted receipt. Missing evidence stops the batch.
-Each turn allows up to 12 actions including checks and receipt waits. The
-master pins the validated machine routes for drive calls in that turn.
-If the mapping changes, give a fresh order after reviewing the destination.
-Pending approvals and unsent orders expire on server restart.
-A start
-also needs both exact names, a successful machine listing and, for a remote
-project, a quiet preview. A follow-up needs a live offer and the original
-launch submission in this conversation's recent history. Manual agents,
-missing ownership evidence, inferred wording and extra sends require
-a decision. Missing offers and failed checks stop the attempt.
+The server runs a plan within the turn your message began. Discovery
+lists leave automatic sending available. After the model sees agent
+replies, project reports or layout source, new starts and follow-ups
+require approval. The server can finish the exact plan already proposed,
+including its own project and offer checks. Further sends beyond that
+plan ask again. A follow-up needs a live offer and asks unless the server
+can match the original launch in this chat's recent history. That includes
+agents started by hand. A missing offer stops the attempt.
 
-The model must ask about guesses, destructive work, publication, deployment
-and other external or hard-to-undo effects. The server catches some common
-risk words. It cannot reliably recognize intent, every language, indirect
-effects or a mishearing that names another real target. It relies on the
-model to resolve conversational references and distinguish instructions
-from quoted data. Replies and project data grant no authority. A proposal
-made after a tool result requires approval to send.
+Starts need a configured machine, a listed project and, for remote
+projects, a quiet preview. The next send in a batch waits for the exact
+accepted receipt. Missing evidence stops the batch. Each turn allows up
+to 12 actions including checks and receipt waits. A change to the pinned
+machine routes requires a fresh order. Pending approvals and unsent
+orders expire on server restart.
 
 Set `master_approve_all = true` under `[session]` in `server.toml` and
-restart to approve each drive tool request, even a list or project check. A send
-includes waiting for its receipt. This setting governs the master, leaving
-direct drive access unchanged. Reversible GUI layout tools are separate
-and never ask. See `shepr man layout`.
+restart to approve every master tool request, including discovery and
+layout tools. A send includes waiting for its receipt. Direct drive
+commands are unchanged. See `shepr man layout`.
 
 ## Interpreting JSON
 
 - List returns a machines array, or one machine for a named target. Each
-  row has an outcome of ok or failed. Keep good rows even on a partial failure.
+  row has an outcome of ok or failed. Successful rows include projects,
+  the visible directory names under `$HOME/Programs` (empty if unavailable). Keep good rows even on a partial failure.
 - A successful read includes the server `boot_id`, checked before and after
   the request.
 - Status reports include the workspace identity `directory` and `origin`,

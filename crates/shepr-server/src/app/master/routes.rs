@@ -12,7 +12,7 @@ use tokio::process::Command;
 #[derive(Default)]
 pub(super) struct Routes(OnceLock<String>);
 
-fn current() -> io::Result<String> {
+fn current() -> io::Result<(String, serde_json::Value)> {
     let paths = shepr_paths::AppPaths::resolve_with_config().map_err(io::Error::other)?;
     let config = shepr_config::load_client_validated(&paths)
         .map_err(|_| io::Error::other("invalid client configuration"))?;
@@ -27,7 +27,10 @@ fn current() -> io::Result<String> {
             serde_json::json!(m.ssh.as_str())
         ));
     }
-    Ok(text)
+    let labels = std::iter::once(config.local_label().as_str())
+        .chain(config.machines().iter().map(|m| m.label.as_str()))
+        .collect::<Vec<_>>();
+    Ok((text, serde_json::json!(labels)))
 }
 
 pub(super) struct Snapshot(PathBuf);
@@ -38,6 +41,11 @@ impl Drop for Snapshot {
 }
 
 impl Routes {
+    pub(super) fn labels(&self) -> io::Result<serde_json::Value> {
+        let (text, labels) = current()?;
+        self.check(&text)?;
+        Ok(labels)
+    }
     fn check(&self, text: &str) -> io::Result<()> {
         if self.0.get_or_init(|| text.to_owned()) != text {
             return Err(io::Error::other(
@@ -47,7 +55,7 @@ impl Routes {
         Ok(())
     }
     pub(super) fn pin(&self, command: &mut Command) -> io::Result<Snapshot> {
-        let text = current()?;
+        let (text, _) = current()?;
         self.check(&text)?;
         let paths = shepr_paths::AppPaths::resolve_with_config().map_err(io::Error::other)?;
         let root = paths.runtime_dir().join(format!(
@@ -101,7 +109,7 @@ mod tests {
         assert!(routes.pin(&mut command).is_err());
         env.set(EnvVar::XdgConfigHome, &preview.0);
         assert_eq!(
-            current().expect("pinned"),
+            current().expect("pinned").0,
             *routes.0.get().expect("snapshot")
         );
     }

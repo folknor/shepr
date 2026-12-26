@@ -9,15 +9,15 @@
 //! - List gives conversation ids, states and revisions. A revision counts
 //!   committed events. To begin, Say with a fresh random id (1 to 64 ASCII
 //!   letters, digits or hyphens) and revision zero. Say takes nonblank text
-//!   up to 16384 bytes and requires Idle.
+//!   up to 16384 bytes when Idle. When Blocked only a decision is valid.
 //! - Read from zero or the number of events already held. Append events in
 //!   order until caught up to the returned revision. Replace the draft,
 //!   including when empty. Poll during Working even at the same revision.
 //!   Serialize reads per conversation. Drafts are tentative and can contain
 //!   a proposed action. Only committed events describe actions.
 //! - Blocked means the last event is Approval. Display the exact machine,
-//!   project or pane and complete proposed text. Use a deliberate control
-//!   separate from speech and chat to Decide at that revision. Denial ends
+//!   project or pane and complete proposed text. Decide or send a standalone
+//!   yes, ja, no or nei at that revision. Denial ends
 //!   the turn. A second decision or stale order fails. On any lost response,
 //!   read again and never blindly repeat a mutation.
 //! - Running records an attempt before execution. Report carries the drive
@@ -222,6 +222,20 @@ opaque!(
     Action
 );
 
+/// A submitted answer never doubles as a new order.
+pub fn decision(text: &str) -> Option<bool> {
+    match text
+        .trim()
+        .trim_end_matches(['.', '!', ','])
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "yes" | "ja" => Some(true),
+        "no" | "nei" => Some(false),
+        _ => None,
+    }
+}
+
 impl Conversation {
     /// A decision refers only to the exact proposal that was displayed.
     pub fn decide(&self, approve: bool) -> Command {
@@ -236,6 +250,13 @@ impl Conversation {
 impl Action {
     /// Target and literal task to display for either an attempt or approval.
     pub fn description(&self) -> (String, Option<&str>) {
+        let pane = |id: &PublicPaneId| {
+            format!(
+                "workspace {}, pane {}",
+                id.workspace_id().number(),
+                id.number().get()
+            )
+        };
         match self {
             Action::Layout { tool } => (
                 match tool {
@@ -265,7 +286,7 @@ impl Action {
                 text,
                 ..
             } => (
-                format!("Follow up   {machine} / {pane_id}   {directory}"),
+                format!("Follow up on {machine}, {}   {directory}", pane(pane_id)),
                 Some(text),
             ),
             Action::List { machine } => (
@@ -275,13 +296,13 @@ impl Action {
             Action::Project { machine, project } => {
                 (format!("Check project   {machine} / {project}"), None)
             }
-            Action::Read { machine, pane_id } => (format!("Read   {machine} / {pane_id}"), None),
+            Action::Read { machine, pane_id } => {
+                (format!("Read on {machine}, {}", pane(pane_id)), None)
+            }
             Action::Wait {
-                machine,
-                pane_id,
-                submission,
+                machine, pane_id, ..
             } => (
-                format!("Receipt   {machine} / {pane_id}   {submission}"),
+                format!("Check receipt on {machine}, {}", pane(pane_id)),
                 None,
             ),
         }
@@ -291,6 +312,19 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_standalone_answer_decides() {
+        for word in ["Yes", "ja.", " JA! "] {
+            assert_eq!(decision(word), Some(true));
+        }
+        for word in ["No", "nei."] {
+            assert_eq!(decision(word), Some(false));
+        }
+        for word in ["yes?", "not yet", "ja og nei", "yes, then publish"] {
+            assert_eq!(decision(word), None);
+        }
+    }
 
     #[test]
     fn diagnostics_omit_requests_responses_and_inner_actions() {

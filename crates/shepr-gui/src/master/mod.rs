@@ -26,6 +26,7 @@ struct Chat {
     label: String,
     stream: String,
     draft: String,
+    decision_revision: Option<usize>,
     caret: usize,
     pending: bool,
     scroll: ScrollHandle,
@@ -131,6 +132,10 @@ impl Chat {
         true
     }
     fn insert(&mut self, text: &str) {
+        if self.draft.is_empty() {
+            self.decision_revision =
+                (self.latest() && self.state() == State::Blocked).then_some(self.end);
+        }
         self.draft.insert_str(self.caret, text);
         self.caret = repair_caret(&self.draft, self.caret + text.len());
     }
@@ -407,10 +412,27 @@ impl Master {
         };
         if !chat.latest()
             || chat.submitted.is_some()
-            || chat.state() != State::Idle
+            || chat.state() == State::Working
             || chat.draft.trim().is_empty()
             || !self.error.is_empty()
         {
+            return;
+        }
+        if chat.state() == State::Blocked {
+            let Some(approve) = shepr_api::schema::master::decision(&chat.draft) else {
+                chat.warning = "Answer yes, ja, no or nei.".into();
+                return;
+            };
+            if chat.decision_revision != Some(chat.end) {
+                chat.warning = "The proposal changed. Clear the draft and answer again.".into();
+                return;
+            }
+            let id = chat.id.clone();
+            let revision = chat.end;
+            chat.draft.clear();
+            chat.warning.clear();
+            chat.caret = 0;
+            self.decide(&id, revision, approve);
             return;
         }
         if chat.draft.len() > 16384 {
@@ -603,9 +625,15 @@ mod tests {
         };
         m.chats = vec![chat("first"), chat("second")];
         m.active = 1;
+        m.insert("second", "ja");
+        m.chats[1].decision_revision = Some(4);
+        m.send();
+        assert!(rx.try_recv().is_err());
         assert!(!m.decide("first", 5, true));
         assert!(!m.decide("second", 4, true));
-        assert!(m.decide("second", 5, false));
+        m.chats[1] = chat("second");
+        m.insert("second", "Nei.");
+        m.send();
         assert!(!m.decide("second", 5, true));
         assert_eq!(
             rx.try_recv().expect("decision"),

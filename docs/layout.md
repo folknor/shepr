@@ -24,9 +24,9 @@ shepr-gui layout reset
 
 Check evaluates the candidate at 960 by 600 and each reported window
 size. Without a file, it checks the installed layout. Apply checks before
-atomic replacement. Undo swaps in the previous script after checking it.
+atomic replacement. Undo restores the previous script after checking it.
 Undo to the shipped source removes the override.
-One backup, previous.lua, is shared by apply, undo and reset. Direct edits
+Apply and reset keep up to eight shared undo steps, newest in previous.lua. Direct edits
 have no automatic backup. Save atomically to avoid intermediate changes.
 
 Windows poll for edits about every 160 ms. Removing the file or pressing
@@ -51,7 +51,7 @@ a successful change confirms only a save.
 ## Asking the master
 
 Try "move the sidebar to the right", "hide the workspace list" or
-"undo the layout change". Use a separate message for drive orders.
+"undo the layout change". Use your own words in English or Norwegian.
 The master reads the installed source (the embedded layout when there
 is no override), this guide, window reports and backup revision. That
 information enters conversation history and model context. Keep secrets
@@ -59,12 +59,12 @@ out of layout files, including comments.
 
 The master can check or apply a sequence of exact text replacements,
 inspect status, undo or reset. It can attempt one change per message,
-without approval even when drive approvals are enabled. Apply checks the
+without approval unless master_approve_all is enabled. Apply checks the
 result at the same sizes as the command line. Changes require the inspected
 revision. Undo also checks the backup and active window revisions. If an
 edit races another window, inspect status before requesting a new change.
-Changes affect every local window of this profile and share the single
-command-line backup. The server needs matching sibling shepr-gui and
+Changes affect every local window of this profile and share the
+command-line undo history. The server needs matching sibling shepr-gui and
 shepr-layout executables and the same local state directory as the GUI.
 
 **Ctrl+Shift+M** toggles chat unless you bound the shortcut in client.toml.

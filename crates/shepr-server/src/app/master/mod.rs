@@ -141,10 +141,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
         let had_ready = service.ready.is_some();
         tokio::select! {
             Some((id, event, orders)) = service.jobs.next(), if !service.jobs.is_empty() => {
-                if !orders.is_empty() && let Some(Event::Owner { text }) = service.history.last(&id) {
-                    service.turns.entry(id.clone()).or_default().orders=Some(policy::freeze(text,&event,&orders));
-                }
-                if service.finish(&id, event).is_err() { break; }
+                if service.complete(&id, event, orders).is_err() { break; }
             }
             request = requests.recv() => {
                 let Some((command, reply)) = request else { break };
@@ -227,6 +224,16 @@ impl Service {
                 {
                     return Ok(invalid("invalid conversation id or order"));
                 }
+                if self.history.summary(&id).state == State::Blocked {
+                    let Some(approve) = shepr_api::schema::master::decision(&text) else {
+                        return Ok(invalid("Answer yes, ja, no or nei."));
+                    };
+                    return self.request(Command::Decide {
+                        id,
+                        revision,
+                        approve,
+                    });
+                }
                 if self.history.summary(&id).state != State::Idle {
                     return Ok(invalid("conversation busy"));
                 }
@@ -264,7 +271,7 @@ impl Service {
         )?)))
     }
 
-    fn finish(&mut self, id: &str, mut event: Event) -> io::Result<()> {
+    fn complete(&mut self, id: &str, mut event: Event, orders: Vec<Action>) -> io::Result<()> {
         // Preflight resumes its exact proposal. Advance the batch only
         // after the send and its receipt wait have both finished.
         let turn = self.turns.entry(id.into()).or_default();
@@ -281,22 +288,49 @@ impl Service {
             }
             plan = turn.orders.as_mut().and_then(Vec::pop);
         }
+        let resumed = plan.is_some();
         if let Some(plan) = plan
-            && matches!(event, Event::Report { .. })
+            && let Event::Report { output, .. } = &event
         {
+            // Give the model the real choices if it skipped discovery
+            // and supplied a transcription absent from this machine.
+            if let Event::Running {
+                action: Action::Start { project, .. },
+            }
+            | Event::Approval {
+                action: Action::Start { project, .. },
+            } = &plan
+                && let Some(names) = output["projects"].as_array()
+                && !names.iter().any(|name| name == project)
+            {
+                return self.advance(id, event);
+            }
             self.history.record(id, event)?;
             event = plan;
-        } else if !matches!(self.history.last(id), Some(Event::Owner { .. }))
-            && let Event::Running {
-                action: action @ (Action::Start { .. } | Action::Prompt { .. }),
-            } = event
-        {
-            event = Event::Approval { action };
         }
         if matches!(event, Event::Running { .. } | Event::Approval { .. }) {
+            let context = self.history.context(id)?;
+            if !resumed {
+                let ask = policy::needs_decision(&context);
+                if ask
+                    && let Event::Running {
+                        action: action @ (Action::Start { .. } | Action::Prompt { .. }),
+                    } = event
+                {
+                    event = Event::Approval { action };
+                }
+                if !orders.is_empty() {
+                    turn.orders = Some(
+                        orders
+                            .into_iter()
+                            .map(|action| policy::invoke(action, ask))
+                            .collect(),
+                    );
+                }
+            }
             event = policy::check(
                 event,
-                &self.history.context(id)?,
+                &context,
                 self.location.strict,
                 &mut turn.pending,
                 turn.orders.is_some(),
@@ -367,7 +401,11 @@ impl Service {
                         Some(mut child) => if child.try_wait()?.is_none() { child } else { process::prepare(&location)? },
                         _ => process::prepare(&location)?,
                     };
-                    process::claude(child, serde_json::to_string(&context)?, draft).await
+                    let mut input = serde_json::to_value(&context)?;
+                    if let Some(owner)=input.as_array_mut().and_then(|rows|rows.iter_mut().rev().find(|e|e["kind"]=="owner")) {
+                        owner["machines"]=routes.labels()?;
+                    }
+                    process::claude(child, input.to_string(), draft).await
                 }
             };
             let (event, orders) = match tokio::time::timeout(MASTER_CALL, call).await {

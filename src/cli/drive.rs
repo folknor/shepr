@@ -83,7 +83,7 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
 #[derive(Serialize, Deserialize)]
 enum Report {
     Directory { host: String, present: bool },
-    List(Vec<DriveWorkspace>),
+    List(Vec<DriveWorkspace>, Vec<String>),
     Status(DriveStatus),
     Read(DriveStatus, shepr_protocol::BootId),
     Error { unknown: bool, message: String },
@@ -117,7 +117,11 @@ impl Report {
             Self::Directory { host, present } => {
                 (json!({"host": host, "present": present}), "ok", false)
             }
-            Self::List(workspaces) => (json!({"workspaces": workspaces}), "ok", false),
+            Self::List(workspaces, projects) => (
+                json!({"workspaces": workspaces,"projects":projects}),
+                "ok",
+                false,
+            ),
             Self::Status(status) => {
                 let failed = status.launch == DriveLaunch::Failed;
                 let outcome = if failed {
@@ -228,6 +232,23 @@ fn project_path(home: &std::path::Path, name: &str) -> Option<String> {
     home.join("Programs").join(name).to_str().map(str::to_owned)
 }
 
+fn projects(paths: &AppPaths) -> Vec<String> {
+    let Some(home) = paths.home_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(home.join("Programs")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = entries
+        .flatten()
+        .filter(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.contains(char::is_control))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 fn local(paths: &AppPaths, action: &Action) -> Report {
     if let Action::Project(name) = action {
         let Some(path) = paths
@@ -275,7 +296,9 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
             Err(error) => return Report::lost(action, error.to_string()),
         };
         match result {
-            ResponseResult::DriveList { workspaces } => return Report::List(workspaces),
+            ResponseResult::DriveList { workspaces } => {
+                return Report::List(workspaces, projects(paths));
+            }
             ResponseResult::Drive(status) => {
                 if matches!(action, Action::Read(_)) {
                     return match client.ping() {

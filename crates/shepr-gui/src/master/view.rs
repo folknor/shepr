@@ -99,7 +99,7 @@ impl Desktop {
             .bg(rgb(0x203c43))
             .text_color(rgb(0x86e3cc))
             .child(format!(
-                "{}   {} / {pane}",
+                "{} on {}",
                 if target.is_some() {
                     "Open pane"
                 } else {
@@ -187,6 +187,16 @@ impl Desktop {
             )
             .when_some(prompt, |d, text| d.child(text.to_owned()));
         if pending && !t.pending && self.master.error.is_empty() {
+            if let Action::Layout {
+                tool:
+                    shepr_api::schema::master::LayoutTool::Apply { edits, .. }
+                    | shepr_api::schema::master::LayoutTool::Check { edits, .. },
+            } = action
+            {
+                for edit in edits {
+                    row = row.child(format!("- {}\n+ {}", edit.find, edit.replace));
+                }
+            }
             let mut buttons = line();
             for (name, approve) in [("Approve", true), ("Deny", false)] {
                 let id = t.id.clone();
@@ -251,11 +261,6 @@ impl Desktop {
                             })),
                     ),
             );
-            if matches!(action, Action::Layout { .. })
-                && let Some(status) = output["status"].as_str()
-            {
-                row = row.child(muted(style).child(status.to_owned()));
-            }
             if expanded {
                 row = row.child(muted(style).child(format!("{output:#}")));
                 if let Some((_, r)) = pair {
@@ -519,12 +524,12 @@ impl Desktop {
         if let Some(Event::Approval { action }) = t.events.last()
             && t.latest()
         {
-            return root.child(self.transcript(t, cx)).child(
+            root = root.child(self.transcript(t, cx)).child(
                 div()
                     .id(("review", t.end))
                     .flex_none()
                     .w_full()
-                    .max_h(self.live.viewport.height * 0.65)
+                    .max_h(self.live.viewport.height * 0.50)
                     .overflow_y_scroll()
                     .px_5()
                     .py_3()
@@ -539,11 +544,15 @@ impl Desktop {
                             .child(self.action_row(t, t.events.len() - 1, action, true, cx)),
                     ),
             );
+        } else {
+            root = root.child(self.transcript(t, cx));
         }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let empty = t.draft.is_empty() && self.marked.is_empty();
-        let text = if empty {
+        let text = if empty && self.reviewing() {
+            "Reply yes or ja to approve, no or nei to deny".to_owned()
+        } else if empty {
             "Message the master...".to_owned()
         } else {
             format!(
@@ -576,8 +585,7 @@ impl Desktop {
                 .absolute()
                 .size_full(),
             );
-        let ready = t.state() == State::Idle && !t.draft.trim().is_empty();
-        root = root.child(self.transcript(t, cx));
+        let ready = t.state() != State::Working && !t.draft.trim().is_empty();
         if t.submitted.is_some() && !t.pending {
             root = root.child(
                 div()

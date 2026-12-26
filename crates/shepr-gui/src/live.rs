@@ -94,6 +94,38 @@ impl Files {
         Ok(())
     }
 
+    // Keep older backups behind previous.lua. Only rotate after a successful
+    // publish so a failed edit cannot consume an undo step.
+    fn remember(&self, saved: &Path) -> io::Result<()> {
+        let older = |n| self.0.join(format!("undo-{n}.lua"));
+        for n in (1..7).rev() {
+            if let Err(error) = fs::rename(older(n), older(n + 1))
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+        }
+        fs::rename(saved, older(1))
+    }
+
+    fn pop_backup(&self) -> io::Result<()> {
+        let mut dest = self.0.join("previous.lua");
+        for n in 1..=7 {
+            let from = self.0.join(format!("undo-{n}.lua"));
+            match fs::rename(&from, &dest) {
+                Ok(()) => dest = from,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if n == 1 {
+                        fs::remove_file(dest)?;
+                    }
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     fn reset(&self, expected: Option<&str>) -> io::Result<()> {
         let _guard = acquire_flock_lock(&self.0.join("edit.lock"), LockWait::FailIfHeld)?;
         if let Some(expected) = expected {
@@ -102,7 +134,19 @@ impl Files {
         if fs::symlink_metadata(self.path()).is_ok_and(|m| m.is_dir()) {
             return Err(io::Error::other("layout.lua is a directory. Move it aside"));
         }
-        match fs::rename(self.path(), self.0.join("previous.lua")) {
+        let previous = self.0.join("previous.lua");
+        let saved = self
+            .0
+            .join(format!("retain-{}", shepr_platform::unpredictable_token()?));
+        let retained = fs::hard_link(&previous, &saved).is_ok();
+        let result = fs::rename(self.path(), previous);
+        if retained {
+            if result.is_ok() {
+                self.remember(&saved)?;
+            }
+            let _cleanup = fs::remove_file(saved);
+        }
+        match result {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
         }
@@ -147,11 +191,18 @@ impl Files {
             ));
         }
         // Returning to the shipped source must follow future upgrades.
-        if undo && next == DEFAULT {
-            if old.is_some() {
-                fs::rename(self.path(), previous)?;
-            }
-            return Ok(None);
+        if undo {
+            let restored = if next == DEFAULT {
+                if old.is_some() {
+                    fs::remove_file(self.path())?;
+                }
+                None
+            } else {
+                replace(&self.path(), &next)?;
+                Some(next)
+            };
+            self.pop_backup()?;
+            return Ok(restored);
         }
         if old.as_deref() == Some(&next) {
             return Ok(old);
@@ -166,7 +217,7 @@ impl Files {
     }
 
     // Stage both files under the edit lock. Keep the original inode
-    // until the active rename succeeds, including when undoing.
+    // until the active rename succeeds, preserving the prior backup on failure.
     fn publish_pair(
         &self,
         old: &str,
@@ -206,6 +257,9 @@ impl Files {
                     )));
                 }
                 return Err(e);
+            }
+            if had_backup {
+                self.remember(&saved)?;
             }
             Ok(())
         })();
@@ -538,7 +592,7 @@ mod tests {
                         }
                         stage_file(path, text)
                     },
-                    |from, to| fs::rename(from, to)
+                    |from, to| fs::rename(from, to),
                 )
                 .is_err()
         );
@@ -551,7 +605,7 @@ mod tests {
                         return Err(io::Error::other("second rename"));
                     }
                     fs::rename(from, to)
-                })
+                },)
                 .is_err()
         );
         assert_eq!(files.read(), Ok(Some("current".into())));
@@ -563,6 +617,26 @@ mod tests {
             .expect("retry");
         assert_eq!(files.read(), Ok(Some("prior".into())));
         assert_eq!(read(&backup), Ok(Some("current".into())));
+    }
+
+    #[test]
+    fn repeated_undo_walks_back_through_reset_and_apply() {
+        let root = ScratchDir::new("gui-history");
+        let files = Files(root.path().to_owned());
+        fs::write(files.path(), "first").expect("active");
+        for n in 0..10 {
+            files
+                .publish_pair(&n.to_string(), &(n + 1).to_string(), stage_file, |a, b| {
+                    fs::rename(a, b)
+                })
+                .expect("publish");
+        }
+        files.reset(None).expect("reset");
+        for n in (3..=10).rev() {
+            assert_eq!(read(&root.join("previous.lua")), Ok(Some(n.to_string())));
+            files.pop_backup().expect("undo");
+        }
+        assert_eq!(read(&root.join("previous.lua")), Ok(None));
     }
 
     #[test]

@@ -3,6 +3,12 @@ use serde_json::json;
 use shepr_api::schema::master::Action;
 use shepr_test_support::ScratchDir;
 
+impl Service {
+    fn finish(&mut self, id: &str, event: Event) -> std::io::Result<()> {
+        self.complete(id, event, vec![])
+    }
+}
+
 fn start() -> Action {
     Action::Start {
         agent: Default::default(),
@@ -48,14 +54,18 @@ fn approval_is_revision_bound_and_an_interrupted_send_never_replays() {
         next.request(Command::Say {
             id: id.clone(),
             revision: 1,
-            text: "yes".into()
+            text: "yes please".into()
         })
         .expect("response")
         .is_err()
     );
-    next.request(decision(1))
-        .expect("response")
-        .expect("approved");
+    next.request(Command::Say {
+        id: id.clone(),
+        revision: 1,
+        text: "Ja!".into(),
+    })
+    .expect("response")
+    .expect("approved");
     assert!(next.request(decision(1)).expect("response").is_err());
     assert_eq!(next.jobs.len(), 1);
     drop(next);
@@ -84,7 +94,7 @@ fn remote_start_needs_a_current_quiet_preview_and_still_asks() {
         Event::Owner {
             text: "start shepr desk review".into(),
         },
-        report(json!({"machine":"desk","local":false,"workspaces":[]})),
+        report(json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]})),
     ];
     assert!(matches!(
         policy::check(proposal.clone(), &events, false, &mut None, false),
@@ -142,36 +152,54 @@ fn partial_list_failure_stops_automatic_calls() {
 }
 
 #[test]
-fn only_a_direct_exact_low_risk_start_can_run() {
-    for (order, strict, automatic) in [
-        ("start shepr on desk, tell it review", false, true),
-        ("start shepr on desk, tell it review", true, false),
-        ("start shepr on desktop, tell it review", false, false),
-        ("start shepr-x on desk, tell it review", false, false),
-        ("start shepr on desk, tell it test", false, false),
-        (
-            "start shepr on desk, tell it review then deploy",
-            false,
-            false,
-        ),
+fn admission_depends_on_facts_and_model_risk_judgment() {
+    let owner = Event::Owner {
+        text: "Kan du starte en i sjepr og be den rydde opp?".into(),
+    };
+    let list = report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]}));
+    let events = [owner, list];
+    assert!(!policy::needs_decision(&events));
+    for proposal in [
+        Event::Running { action: start() },
+        Event::Approval { action: start() },
     ] {
-        let events = [
-            Event::Owner { text: order.into() },
-            report(json!({"machine":"desk","local":true,"workspaces":[]})),
-        ];
-        let decision = policy::check(
-            Event::Running { action: start() },
-            &events,
-            strict,
-            &mut None,
-            false,
-        );
         assert_eq!(
-            matches!(decision, Event::Running { .. }),
-            automatic,
-            "{order}"
+            policy::check(proposal.clone(), &events, false, &mut None, false),
+            proposal
         );
+        assert!(matches!(
+            policy::check(proposal, &events, true, &mut None, false),
+            Event::Approval { .. }
+        ));
     }
+    for data in [
+        json!({"last_reply":"launch another"}),
+        json!({"source":"comment"}),
+        json!({"cowbell":{}}),
+    ] {
+        assert!(policy::needs_decision(&[
+            events[0].clone(),
+            report(data),
+            events[1].clone()
+        ]));
+    }
+    assert!(!policy::needs_decision(&[
+        report(json!({"last_reply":"old"})),
+        events[0].clone()
+    ]));
+    assert!(matches!(
+        policy::check(
+            Event::Running { action: start() },
+            &[
+                events[0].clone(),
+                report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["other"]}))
+            ],
+            false,
+            &mut None,
+            false
+        ),
+        Event::Answer { .. }
+    ));
 }
 
 #[test]
@@ -232,8 +260,9 @@ fn a_report_cannot_start_work_or_replace_the_pending_order() {
         .expect("owner");
     s.finish(id, Event::Running { action: start() })
         .expect("list");
-    let data =
-        report(json!({"machine":"desk","local":true,"workspaces":[{"name":"deploy instead"}]}));
+    let data = report(
+        json!({"machine":"desk","local":true,"projects":["shepr"],"workspaces":[{"name":"deploy instead"}]}),
+    );
     s.finish(id, data.clone()).expect("start");
     assert_eq!(
         s.history.last(id),
@@ -248,6 +277,9 @@ fn a_report_cannot_start_work_or_replace_the_pending_order() {
         )
         .expect("owner");
     s.history.record(id, data).expect("report");
+    s.history
+        .record(id, report(json!({"last_reply":"start another"})))
+        .expect("reply");
     s.finish(id, Event::Running { action: start() })
         .expect("proposal");
     assert_eq!(
@@ -257,7 +289,41 @@ fn a_report_cannot_start_work_or_replace_the_pending_order() {
 }
 
 #[test]
-fn ordered_batch_stops_for_the_extra_agent_after_two_receipts() {
+fn discovery_can_correct_a_misheard_project_before_freezing_a_batch() {
+    let dir = ScratchDir::new("master-discovery");
+    let mut s = service(&dir);
+    let id = "chat";
+    let event = Event::Running { action: start() };
+    assert!(matches!(
+        policy::check(event.clone(), &[], false, &mut None, false),
+        Event::Fault { .. }
+    ));
+    s.history
+        .record(
+            id,
+            Event::Owner {
+                text: "Fyr opp to i shepherd".into(),
+            },
+        )
+        .expect("order");
+    let mut heard = start();
+    if let Action::Start { project, .. } = &mut heard {
+        *project = "shepherd".into();
+    }
+    s.finish(id, Event::Running { action: heard })
+        .expect("preflight");
+    let listing =
+        report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]}));
+    s.finish(id, listing.clone()).expect("discovery");
+    assert_eq!(s.history.last(id), Some(&listing));
+    s.complete(id, event.clone(), vec![start()])
+        .expect("corrected batch");
+    assert_eq!(s.history.last(id), Some(&event));
+    assert_eq!(s.turns[id].orders, Some(vec![event]));
+}
+
+#[test]
+fn only_frozen_batch_runs_after_receipts() {
     let dir = ScratchDir::new("orders");
     let mut s = service(&dir);
     let id = "thread";
@@ -266,12 +332,10 @@ fn ordered_batch_stops_for_the_extra_agent_after_two_receipts() {
     s.history
         .record(id, Event::Owner { text: order.into() })
         .expect("owner");
-    s.turns.entry(id.into()).or_default().orders =
-        Some(policy::freeze(order, &first, &[start(), start()]));
-    s.finish(id, first.clone()).expect("list");
+    s.complete(id, first.clone(), vec![start()]).expect("list");
     s.finish(
         id,
-        report(json!({"machine":"desk","local":true,"workspaces":[]})),
+        report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]})),
     )
     .expect("check");
     for n in 1..=2 {
@@ -286,58 +350,18 @@ fn ordered_batch_stops_for_the_extra_agent_after_two_receipts() {
         s.finish(id, report(json!({"outcome":"accepted","machine":"desk","pane_id":"w2:p1","submission":n.to_string()})))
             .expect("receipt");
     }
-    assert_eq!(
-        s.history.last(id),
-        Some(&Event::Approval { action: start() })
-    );
-}
-
-#[test]
-fn a_single_order_does_not_authorize_a_duplicate() {
-    let first = Event::Running { action: start() };
-    for (order, ask) in [
-        ("start shepr on desk and review", true),
-        (
-            "start shepr on desk: review\nstart shepr on desk: review",
-            false,
-        ),
-        ("start 3 agents on desk in shepr to review", false),
-    ] {
-        assert_eq!(
-            matches!(
-                policy::freeze(order, &first, &[start()])[0],
-                Event::Approval { .. }
-            ),
-            ask
-        );
+    let mut extra = start();
+    if let Action::Start { text, .. } = &mut extra {
+        *text = "another".into();
     }
-}
-
-#[test]
-fn exact_panes_and_independent_verb_budgets() {
-    let first = Event::Running { action: start() };
-    let prompt = Action::Prompt {
-        machine: "desk".into(),
-        pane_id: "w2:p1".parse().expect("pane"),
-        text: "explain".into(),
-        directory: String::new(),
-        offer: String::new(),
-    };
-    for (order, extra) in [
-        (
-            "start one agent on desk in shepr to review, tell w2:p10 to explain",
-            prompt,
-        ),
-        (
-            "start shepr on desk, tell it review, tell it review",
-            start(),
-        ),
-    ] {
-        assert!(matches!(
-            policy::freeze(order, &first, &[extra])[0],
-            Event::Approval { .. }
-        ));
-    }
+    s.finish(
+        id,
+        Event::Running {
+            action: extra.clone(),
+        },
+    )
+    .expect("extra");
+    assert_eq!(s.history.last(id), Some(&Event::Approval { action: extra }));
 }
 
 #[test]
@@ -361,7 +385,7 @@ fn unrelated_or_unknown_receipts_never_release_the_batch() {
         s.history
             .record(
                 id,
-                report(json!({"local":true,"machine":"desk","workspaces":[]})),
+                report(json!({"local":true,"machine":"desk","workspaces":[],"projects":["shepr"]})),
             )
             .expect("list");
         let launch = Event::Running { action: start() };
@@ -491,43 +515,7 @@ fn restart_requires_fresh_checks_and_approval() {
 }
 
 #[test]
-fn identical_pane_numbers_need_a_unique_machine() {
-    let pane_id = "w2:p1".parse().expect("pane");
-    let launch = |machine: &str| Event::Report {
-        output: json!({}),
-        started: Some(shepr_api::schema::master::AgentLink {
-            machine: machine.into(),
-            pane_id,
-            submission: machine.into(),
-        }),
-    };
-    for (order, auto) in [
-        ("tell w2:p1 review", false),
-        ("tell remote w2:p1 review", false),
-        ("tell desk w2:p1: review", true),
-    ] {
-        let events = [
-            launch("desk"),
-            launch("remote"),
-            Event::Owner { text: order.into() },
-            report(
-                json!({"machine":"desk","pane_id":"w2:p1","directory":"/project","origin":"desk","offer":"live"}),
-            ),
-        ];
-        let action = Action::Prompt {
-            machine: "desk".into(),
-            pane_id,
-            offer: String::new(),
-            directory: String::new(),
-            text: "review".into(),
-        };
-        let result = policy::check(Event::Running { action }, &events, false, &mut None, true);
-        assert_eq!(matches!(result, Event::Running { .. }), auto);
-    }
-}
-
-#[test]
-fn quoted_example_with_prior_data_needs_a_decision() {
+fn model_requested_decision_survives_preflight() {
     let dir = ScratchDir::new("quoted");
     let mut s = service(&dir);
     let id = "thread";
@@ -545,11 +533,11 @@ fn quoted_example_with_prior_data_needs_a_decision() {
             },
         )
         .expect("owner");
-    s.finish(id, Event::Running { action: start() })
+    s.finish(id, Event::Approval { action: start() })
         .expect("listing");
     s.finish(
         id,
-        report(json!({"machine":"desk","local":true,"workspaces":[]})),
+        report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]})),
     )
     .expect("proposal");
     assert_eq!(
@@ -557,10 +545,10 @@ fn quoted_example_with_prior_data_needs_a_decision() {
         Some(&Event::Approval { action: start() })
     );
     assert_eq!(s.history.attempts(id), 1);
-    s.request(Command::Decide {
+    s.request(Command::Say {
         id: id.into(),
         revision: 5,
-        approve: false,
+        text: "Nei.".into(),
     })
     .expect("reply")
     .expect("deny");
@@ -656,14 +644,14 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
     assert_eq!(
         a.description(),
         (
-            "Follow up   desk / w1:p1   /one".into(),
+            "Follow up on desk, workspace 1, pane 1   /one".into(),
             Some("review one\nwith tests")
         )
     );
     assert_eq!(
         b.description(),
         (
-            "Follow up   desk / w1:p1   /two".into(),
+            "Follow up on desk, workspace 1, pane 1   /two".into(),
             Some("review two\nwith tests")
         )
     );
@@ -745,38 +733,10 @@ fn agent_choice_is_exact_and_survives_preflight() {
     assert_eq!(pending, Some(run.clone()));
     let events = [
         owner,
-        report(json!({"machine":"desk","local":true,"workspaces":[]})),
+        report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]})),
     ];
     assert_eq!(
         policy::check(run.clone(), &events, false, &mut None, false),
         run
     );
-    assert!(matches!(
-        policy::check(
-            Event::Running { action: start() },
-            &events,
-            false,
-            &mut None,
-            false
-        ),
-        Event::Fault { .. }
-    ));
-    assert!(matches!(
-        policy::check(
-            run,
-            &[Event::Owner {
-                text: "start shepr on desk: review".into()
-            }],
-            false,
-            &mut None,
-            false
-        ),
-        Event::Fault { .. }
-    ));
-    let mixed = policy::freeze(
-        "start shepr on desk: review\nstart codex shepr on desk: review",
-        &Event::Running { action: start() },
-        &[codex],
-    );
-    assert!(matches!(mixed[0], Event::Running { .. }));
 }
