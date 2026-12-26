@@ -55,11 +55,13 @@ and ignore the primary one. shepr cannot observe either.
 
 - **Into a pane.** Paste with your terminal's own paste shortcut. The terminal
   sends the text to shepr, which passes it to the focused pane.
-- **Middle-click.** Because shepr captures the mouse, a middle-click in a pane
-  goes to shepr, not to the terminal's paste. shepr forwards it only to a
-  program that asked for mouse events, and otherwise ignores it. Most terminals
-  still paste the primary selection on shift+middle-click while an application
-  captures the mouse.
+- **Middle-click.** When shepr captures the mouse, middle-clicking pane
+  content focuses that pane. If the application requested mouse events it
+  receives the click. Otherwise shepr pastes the primary selection into
+  that pane when it can read it.
+- **In the native window.** Use Ctrl+Shift+V or Shift+Insert to paste.
+  Ctrl+V also pastes into prompt editors. The window uses the desktop
+  clipboard and primary selection directly.
 - **Into shepr's own prompts.** In copy-mode search and in overlay prompts,
   `ctrl+v` reads through the same clipboard route selected when shepr starts.
   A local helper route reads with `wl-paste`, `xclip` or `xsel`. An SSH or VS

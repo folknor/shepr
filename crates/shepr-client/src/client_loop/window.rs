@@ -20,6 +20,7 @@ pub struct WindowUpdate {
 }
 
 struct Window {
+    bindings: std::sync::Arc<shepr_config::LiveKeybindConfig>,
     detached: bool,
     mouse_capture: bool,
     capture_active: bool,
@@ -106,6 +107,7 @@ impl WindowSession {
         let mut state = prepared.state(
             shell_config,
             Window {
+                bindings: std::sync::Arc::new(config.live_keybinds().clone()),
                 detached: false,
                 mouse_capture,
                 capture_active: mouse_capture,
@@ -122,6 +124,11 @@ impl WindowSession {
             },
             events,
         )))
+    }
+
+    /// Share the validated launch bindings with the window shortcut handler.
+    pub fn bindings(&self) -> std::sync::Arc<shepr_config::LiveKeybindConfig> {
+        std::sync::Arc::clone(&self.0.state.host.bindings)
     }
 
     pub fn endpoints(&self) -> impl Iterator<Item = EndpointView<'_>> {

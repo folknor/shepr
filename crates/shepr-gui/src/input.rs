@@ -57,8 +57,9 @@ fn key(k: &Keystroke, kind: Kind) -> Option<TerminalKey> {
         "right" => Code::Right,
         "up" => Code::Up,
         "down" => Code::Down,
-        name if let Some(n @ 1..=12) =
-            name.strip_prefix('f').and_then(|s| s.parse::<u8>().ok()) =>
+        name if let Some(n @ 1..=35) = name
+            .strip_prefix(['f', 'F'])
+            .and_then(|s| s.parse::<u8>().ok()) =>
         {
             Code::F(n)
         }
@@ -90,6 +91,12 @@ impl Desktop {
         }
     }
 
+    fn configured(&self, k: &Keystroke, kind: Kind) -> bool {
+        self.display.nav.bindings.as_ref().is_some_and(|keys| {
+            key(k, kind).is_some_and(|key| shepr_client::WindowFrame::bound(keys, &key))
+        })
+    }
+
     fn keyboard(&mut self, k: &Keystroke, kind: Kind, cx: &mut Context<'_, Self>) {
         let m = modifiers(k.modifiers);
         if k.key == "l" && m == (Mods::CONTROL | Mods::SHIFT) {
@@ -99,7 +106,10 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if k.key == "m" && m == (Mods::CONTROL | Mods::SHIFT) {
+        if k.key == "m"
+            && m == (Mods::CONTROL | Mods::SHIFT)
+            && (self.master.open || !self.configured(k, kind))
+        {
             if kind == Kind::Press {
                 self.show_master(!self.master.open, cx);
             }
@@ -119,10 +129,11 @@ impl Desktop {
             .borrow()
             .as_ref()
             .is_some_and(|s| s.modal_paste);
-        if (k.key == "v" && (m == (Mods::CONTROL | Mods::SHIFT) || (modal && m == Mods::CONTROL)))
+        let paste = (k.key == "v"
+            && (m == (Mods::CONTROL | Mods::SHIFT) || (modal && m == Mods::CONTROL)))
             || (k.key == "insert" && m == Mods::SHIFT)
-            || k.key == "paste"
-        {
+            || k.key == "paste";
+        if paste && (modal || !self.configured(k, kind)) {
             if kind == Kind::Press
                 && let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
             {
@@ -387,7 +398,14 @@ mod tests {
             key(&k, Kind::Repeat).expect("function").kind,
             Kind::Repeat.to_host()
         );
-        k.key = "f13".into();
+        k.modifiers.control = true;
+        for n in 1..=35 {
+            k.key = format!("f{n}");
+            let chord = key(&k, Kind::Press).expect("function");
+            assert_eq!(chord.code, Code::F(n).to_host());
+            assert_eq!(chord.modifiers, (Mods::CONTROL | Mods::SHIFT).to_host());
+        }
+        k.key = "f36".into();
         assert!(key(&k, Kind::Press).is_none());
     }
 }

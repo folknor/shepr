@@ -111,11 +111,18 @@ impl Desktop {
             index,
             name: w.name.clone(),
         };
+        let context_target = target.clone();
         let click = target.clone();
         let close = target.clone();
         let hint = format!("{}\nDouble-click to rename, drag to reorder", w.name);
         div()
             .id(("tab", id.number()))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.workspace_menu(context_target.clone(), id, cx);
+                }),
+            )
             .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.clone())).into())
             .flex_none()
             .h_full()

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct Navigation {
+    pub bindings: Option<std::sync::Arc<shepr_config::LiveKeybindConfig>>,
     pub machines: Vec<Machine>,
     agents: Vec<Agent>,
 }
@@ -99,7 +100,10 @@ impl Navigation {
     }
 
     pub(super) fn read(session: &WindowSession) -> Self {
-        let mut nav = Self::default();
+        let mut nav = Self {
+            bindings: Some(session.bindings()),
+            ..Self::default()
+        };
         let mut agents = HashMap::new();
         let presented = session.view().presented;
         for endpoint in session.endpoints() {
@@ -256,6 +260,18 @@ impl Desktop {
             .map_or(0x80b8ff, |s| terminal::color(s.accent, 0x80b8ff))
     }
 
+    pub(super) fn workspace_menu(
+        &mut self,
+        target: WindowTarget,
+        id: WorkspaceId,
+        cx: &mut gpui::Context<'_, Self>,
+    ) {
+        self.show_master(false, cx);
+        let _result = self
+            .actions
+            .send(Action::Dispatch(WindowAction::WorkspaceMenu(target, id)));
+    }
+
     fn row(
         &self,
         cx: &gpui::Context<'_, Self>,
@@ -266,6 +282,7 @@ impl Desktop {
         hint: String,
     ) -> impl IntoElement {
         let sender = self.actions.clone();
+        let context = m.target.clone();
         let target = m.target.clone();
         let endpoint = m.id.clone();
         let action = m
@@ -274,6 +291,17 @@ impl Desktop {
             .filter(|_| id == LocationTarget::Machine);
         div()
             .id(gpui::SharedString::from(format!("{}-{id:?}", m.label)))
+            .when(m.selected, |d| {
+                d.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        if let (Some(target), LocationTarget::Workspace(workspace)) = (&context, id)
+                        {
+                            this.workspace_menu(target.clone(), workspace, cx);
+                        }
+                    }),
+                )
+            })
             .when(!hint.is_empty(), |d| {
                 d.tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
             })

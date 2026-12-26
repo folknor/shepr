@@ -50,9 +50,20 @@ pub struct WindowFrame {
     pub receipt: WindowReceipt,
 }
 
+impl WindowFrame {
+    pub fn bound(
+        config: &shepr_config::LiveKeybindConfig,
+        key: &shepr_term::key::TerminalKey,
+    ) -> bool {
+        config.prefix.matches(key)
+            || shepr_termio::input::resolve_direct_binding(&config.keybinds, key).is_some()
+    }
+}
+
 pub struct WindowReceipt(WindowTarget, Box<super::view::FrameCommit>);
 
 pub enum WindowAction {
+    WorkspaceMenu(WindowTarget, shepr_protocol::WorkspaceId),
     Drawn(WindowReceipt),
     Host(WindowDestination, WindowInput),
     SelectMachine(ClientEndpointId),
@@ -287,6 +298,10 @@ impl ClientShellState {
             {
                 return self.native_input(event);
             }
+            WindowAction::WorkspaceMenu(target, id) if shown(&target) && self.overlay.is_none() => {
+                self.open_workspace_context_menu(id, 0, 0);
+                outcome.repaint = true;
+            }
             WindowAction::SelectMachine(id) => {
                 self.activate_endpoint(id, &mut outcome);
             }
@@ -405,6 +420,7 @@ mod tests {
         connect(&mut shell, 2);
         let workspace = shepr_protocol::WorkspaceId::FIRST;
         for action in [
+            WindowAction::WorkspaceMenu(target.clone(), workspace),
             WindowAction::NewWorkspace(target.clone()),
             WindowAction::RenameWorkspace(target.clone(), workspace),
             WindowAction::CloseWorkspace(target.clone(), workspace),

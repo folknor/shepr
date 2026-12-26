@@ -26,7 +26,7 @@ Each file is read and validated once, when its program starts. There is no
 reload and no option to point at another file.
 
 - To apply a change to `client.toml`, quit the TUI (`detach`, `prefix+q` by
-  default) and run `shepr` again.
+  default) and run `shepr` again. Restart an open GUI separately.
 - To apply a change to `server.toml`, the server has to restart. `shepr stop`
   stops the local server, ending every pane process in it; the next `shepr`
   starts a new server, which restores the saved layout with fresh shells and
@@ -46,6 +46,18 @@ Other CLI subcommands read neither file, except that `shepr status --all` and `s
 without prompting, use whatever build of `shepr` is installed there, and
 report a machine that needs a login or does not answer instead of waiting on
 it.
+
+## Sharing client.toml with the window
+
+The window uses the same prefix, action bindings, navigation keys, machine
+list, fleet policy, mouse capture and copy-on-select setting. Keep terminal
+sidebar column widths and row templates in this file. Window widget sizes,
+positions and styles belong in the local Lua layout (see `shepr man layout`).
+No extra TOML section is needed. When sharing a file across builds, use only
+settings understood by the oldest reader, even on hosts without a display.
+
+A desktop or keyboard layout can intercept function keys before they reach
+the window. In particular Ctrl+Alt+function keys can switch virtual terminals.
 
 ## Errors fail the launch
 
