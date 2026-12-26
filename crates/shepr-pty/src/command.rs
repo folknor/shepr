@@ -18,7 +18,7 @@ use crate::limits::{
 use shepr_core::absolute_path::AbsolutePath;
 use shepr_core::env::{ChildEnv, EnvVar, RegisteredEnv};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PtyCommand {
     program: shepr_core::shell::ResolvedShell,
     login: bool,
@@ -28,9 +28,19 @@ pub struct PtyCommand {
     cwd_required: bool,
 }
 
+// Agent arguments can carry prompts and the inherited environment can contain credentials.
+impl std::fmt::Debug for PtyCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PtyCommand")
+            .field("login", &self.login)
+            .field("agent", &self.agent.is_some())
+            .field("cwd_required", &self.cwd_required)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where the child may start, in order, with the environment for each: `PWD`
 /// names the directory the child actually entered.
-#[derive(Debug)]
 pub(crate) struct LaunchCandidate {
     pub(crate) path: AbsolutePath,
     pub(crate) dir: CString,
@@ -39,7 +49,6 @@ pub(crate) struct LaunchCandidate {
 
 /// Every byte the forked child needs, built before the fork: the child may
 /// not allocate.
-#[derive(Debug)]
 pub(crate) struct LaunchSpec {
     pub(crate) programs: Vec<CString>,
     pub(crate) argv: Vec<CString>,
@@ -455,6 +464,18 @@ mod tests {
                 env_of(candidate).get(OsStr::new("SHELL")),
                 Some(&OsString::from(fixture::path_str()))
             );
+        }
+    }
+
+    #[test]
+    fn command_debug_omits_agent_arguments_and_environment() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let mut cmd = PtyCommand::interactive_shell(&test_shell(fixture::path_str()), true);
+        cmd.env(EnvVar::Path, "/private-value");
+        cmd.agent("claude", vec!["private-prompt".into()]);
+        for output in [format!("{cmd:?}"), format!("{cmd:#?}")] {
+            assert!(!output.contains("private-value"));
+            assert!(!output.contains("private-prompt"));
         }
     }
 
