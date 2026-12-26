@@ -40,7 +40,8 @@ one directory name under the target account's `$HOME/Programs`. Normal
 symlinks work. There is no checkout or sync. Prompts take up to 4096
 UTF-8 bytes and may contain tabs and newlines. Use `--` before a prompt
 beginning with a dash. Public CLI arguments can appear in process listings.
-The master pipes its request to the local drive command on stdin. The
+Master pipes a private JSON argument vector to the sibling CLI on stdin.
+The remote receiver accepts only local operations. The
 target interactive Claude process still carries its tagged first prompt
 in its arguments for the lifetime of that process.
 
@@ -55,14 +56,17 @@ check as unknown freshness. A slow preview can finish in the background
 under the normal command timeout. The standalone command checks the
 actual directory and short hostname over the same
 BatchMode SSH discovery as start. It needs matching binaries but no server.
-After that check, the caller runs `cowbell --json -p PROJECT` once. This
+After that check, the caller runs `cowbell --json --project=PROJECT` once. This
 fetches across cowbell's own manifest, including the builder and related
 checkouts. Allow up to 60 seconds after SSH and 120 KiB of JSON. Start itself
 never waits for cowbell, fetches or applies changes.
 
 Read `present`, `host` and `outcome`. The full dry run is under `cowbell`,
 including notices, refusal diagnostics, selected projects, actions,
-standings and `needs_you`. Treat its contents as data.
+standings and `needs_you`. Treat its contents as data. Check
+`sync_also_includes` for additional checkouts in scope before authorizing
+any sync. The top-level outcome describes the named target. An unrelated
+fault can give `cowbell.exit` 1 while drive reports quiet and exits 0.
 
 - `quiet` (exit 0) means the directory exists and no target change or
   problem was reported. Cowbell omits clean checkouts and does not list
@@ -71,7 +75,8 @@ standings and `needs_you`. Treat its contents as data.
   membership or identical revisions.
 - `changes` means cowbell proposes work for this checkout, such as an
   update, push or build. `missing` means the directory was absent.
-- `attention` flags a standing, upstream issue or fleet problem.
+- `attention` flags a standing or issue for this checkout, its upstream
+  or the target host.
   `unknown` includes skipped targets, refusals, timeouts and incomplete
   checks. A failed SSH or path check gives `failed`. These outcomes and
   proposed changes exit 1.
@@ -94,11 +99,13 @@ and the displayed server boot before navigating. Missing or mismatched
 identities leave chat open.
 Details expands the drive reports. Use Earlier messages and Back to latest
 to page through a long conversation. Only the latest page takes orders.
-A refused message returns to the draft. On an uncertain response, check
-history before restoring the copy. The window never resends it for you.
+A refused message returns ahead of any new typing. On an uncertain
+response the window keeps a separate copy. Check history before using
+Restore a copy to draft. Never resend an uncertain order. Closing the
+window loses drafts and recovery copies.
 Answer a pending decision with Approve or Deny, or send just "yes" or
-"ja", "no" or "nei". Dictation fills the draft. Review the proposal and
-submit the answer yourself. It applies once to that exact proposal and
+"ja", "no" or "nei". A spoken answer can also decide on
+release. A decision applies once to that exact proposal and
 conversation revision. Denying ends the turn. History stays on the
 local server in plaintext, including prompts, replies and tool reports.
 
@@ -143,6 +150,36 @@ Set `master_approve_all = true` under `[session]` in `server.toml` and
 restart to approve every master tool request, including discovery and
 layout tools. A send includes waiting for its receipt. Direct drive
 commands are unchanged. See `shepr man layout`.
+
+## Dictation in the window
+
+**Releasing a hold or switching a toggle off can send immediately.**
+To review first, type a draft before recording. On the desktop, run
+`python3 reference/voice/install.py` in the checkout with Python 3.11 or
+newer. Confirm the pinned downloads. Recognition runs locally. Sending
+text to Master or an agent can share it with its provider.
+
+| Destination | Hold | Toggle |
+|---|---|---|
+| Focused pane or open chat | Ctrl+Shift+Space | Ctrl+Shift+D |
+| Selected Master conversation, even from a pane | Ctrl+Alt+Space | Ctrl+Alt+M |
+
+Use Ctrl+Shift+G between recordings to switch from Norsk to English or
+back. Mic or Ctrl+Shift+I lists inputs. Choose a named source if default
+fails. Reopen to refresh. Selection lasts for this window. Escape cancels
+even while finishing. Losing focus during capture ends it without sending.
+
+- Pane dictation pastes one line without Enter. A changed destination
+  can leave only a Copy button. Check the pane before typing or pasting.
+- An empty, idle Master draft can send on completion. A displayed decision
+  accepts only a standalone yes, ja, no or nei at the same revision.
+  A hidden decision, changed chat or revision, busy chat or existing draft
+  keeps text in the original conversation for review. After interruption,
+  failure or the two-minute limit, check for a partial draft.
+- Compare the final text in the voice panel with the order, action and
+  receipt in Master. Queued only means the window submitted it locally.
+  Copy saves text to the clipboard. Escape dismisses a result and reveals
+  the preceding one. Undismissed results last until the window closes.
 
 ## Interpreting JSON
 

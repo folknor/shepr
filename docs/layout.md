@@ -67,7 +67,7 @@ Changes affect every local window of this profile and share the
 command-line undo history. The server needs matching sibling shepr-gui and
 shepr-layout executables and the same local state directory as the GUI.
 
-**Ctrl+Shift+M** toggles chat unless you bound the shortcut in client.toml.
+**Ctrl+Shift+M** opens chat unless bound in client.toml and always closes an open chat.
 **Ctrl+Shift+L** always recovers the default layout and also opens chat
 when the previous layout left no usable master slot. Finish any login
 prompt first.
@@ -127,7 +127,10 @@ widget in this layout. Rust owns widget contents and input.
 Use either `sidebar` or any subset of `machines`, `workspaces` and `agents`.
 Each list scrolls independently. Empty usage and groups with no visible
 children collapse along with their gaps. Startup notices default to an
-overlay. Disconnects, login, restart and errors stay outside Lua control.
+overlay. While in chat the terminal disconnect overlay is hidden. Keep
+`machines` or `sidebar` and `status` visible to follow connections.
+Master reports its own local connection errors. Return to panes to see
+terminal messages. Login, restart and layout recovery work without widgets.
 If panes would get less than 160 by 84, the grid takes the whole window.
 
 ## Presentation

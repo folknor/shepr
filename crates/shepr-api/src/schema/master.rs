@@ -38,7 +38,8 @@
 //! The worker prepares one unused process ahead of the next request.
 //! Older history remains readable. Only an exact input replay and successful
 //! final result can request an action. Model text never becomes shell code.
-//! The worker invokes the sibling `shepr drive` with separate arguments.
+//! The worker pipes a JSON argument vector to the sibling CLI on private
+//! stdin. Interactive agent arguments can still expose prompt text.
 //! See `docs/drive.md` for automatic sends and `session.master_approve_all`.
 //! Display Running even without Approval. Prompt includes the directory
 //! from the server that supplied the offer. Remote sync checks are advisory.

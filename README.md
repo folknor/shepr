@@ -3,6 +3,21 @@
 Linux terminal multiplexer for coding agents. The TUI and the native window
 (development preview) share a server and its running panes.
 
+## First window
+
+Select a machine to see its workspaces as tabs. Double-click to rename,
+drag to reorder or use Commands to find actions. Click Master or press
+Ctrl+Shift+M for the local server's Claude Code chat. Ask it to start
+Claude or Codex in a project under `~/Programs`, review the receipt and
+choose Open pane. Attach the TUI to take over the same session. Closing
+the window leaves the server running. Dev restores shells without agents.
+
+Master can send orders automatically. For review before each tool set
+`master_approve_all = true` under `[session]` in server.toml before launch.
+Read `shepr man drive` for approvals, follow-ups and remote checkout checks.
+For a live Lua edit ask Master to move the sidebar. Ctrl+Shift+L restores
+the default. See `shepr man layout`.
+
 ## Install
 
 From a stable checkout on each host, run `brokkr install`. Open **shepr**
@@ -70,4 +85,7 @@ Queueing and installation are extra.
 
 Speech models are separate. On the desktop only, run
 `python3 reference/voice/install.py` with Python 3.11 or later if you
-want dictation, then select an input in the desktop sound settings.
+want dictation. Choose Mic or Ctrl+Shift+I in the window. Hold
+Ctrl+Shift+Space for the current pane or chat, Ctrl+Alt+Space for Master.
+Release can send or approve immediately in Master. Pane paste waits for
+Enter. Escape cancels.

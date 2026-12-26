@@ -1,6 +1,6 @@
 # Clipboard
 
-shepr captures the mouse (`mouse_capture = true` under `[ui]`, the default),
+The TUI captures the mouse (`mouse_capture = true` under `[ui]`, the default),
 so the host terminal does not make its own text selections inside the shepr
 window. shepr selects text itself and copies it to the clipboard of the machine
 you are sitting at: directly when the TUI runs there, through the host terminal
@@ -24,7 +24,7 @@ when it runs over SSH (see below).
 
 ## Both selections
 
-Every copy sets both the clipboard and the primary selection. The clipboard is
+Pane copies target both the clipboard and the primary selection. The clipboard is
 what `ctrl+v` pastes, and what a remote desktop session such as RDP syncs to the
 remote side. The primary selection is what middle-click pastes. One selection in
 shepr is therefore ready for either kind of paste, with no separate copy step.
@@ -61,7 +61,11 @@ and ignore the primary one. shepr cannot observe either.
   that pane when it can read it.
 - **In the native window.** Use Ctrl+Shift+V or Shift+Insert to paste.
   Ctrl+V also pastes into prompt editors. The window uses the desktop
-  clipboard and primary selection directly.
+  clipboard and primary selection directly. Configured pane shortcuts
+  take priority. In Master use Ctrl+V. Dictation Copy writes only the
+  clipboard. Successful pane dictation pastes without changing either
+  selection or pressing Enter. Master dictation can send immediately
+  (see `shepr man drive`).
 - **Into shepr's own prompts.** In copy-mode search and in overlay prompts,
   `ctrl+v` reads through the same clipboard route selected when shepr starts.
   A local helper route reads with `wl-paste`, `xclip` or `xsel`. An SSH or VS

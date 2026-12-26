@@ -1,10 +1,10 @@
 # Configuration
 
-shepr is configured with two TOML files, one for each of its two programs:
+shepr reads two TOML files.
 
 | File | Read by | Holds |
 |---|---|---|
-| `client.toml` | the TUI, GUI and fleet commands | keys, the sidebar, mouse and copy behaviour, prompts, the machines shown, the colours of everything the client draws |
+| `client.toml` | the TUI, GUI and fleet commands | keys, the sidebar, mouse and copy behaviour, prompts, the machines shown, machine hues and TUI styling |
 | `server.toml` | `shepr-server` | the pane shell and working directory, session restore, scrollbars and split divider drawing, scrollback |
 
 Every setting is optional. An empty or missing file means that program's
@@ -62,6 +62,12 @@ binding for that chord takes priority. Use Go to (the `goto` binding) to
 search for a machine, workspace or pane. In the window, `toggle_sidebar`
 hides the machine, workspace, agent, Master and usage widgets together.
 It keeps the tab strip and status visible if the layout includes them.
+
+Login dialogs take over the window. Otherwise dictation shortcuts and
+Ctrl+Shift+L (reset layout) are reserved. See `shepr man drive` before
+using speech. In panes the prefix and configured shortcuts win over
+Ctrl+Shift+M (Master), Commands and pane paste. Chat has its own editor.
+Ctrl+Shift+M closes it even with a conflicting pane binding.
 
 A desktop or keyboard layout can intercept function keys before they reach
 the window. In particular Ctrl+Alt+function keys can switch virtual terminals.
@@ -444,6 +450,11 @@ need you to authenticate are prompted for at startup, one at a time, before
 the TUI takes the terminal; host keys are never accepted automatically. A
 machine that cannot be reached does not stop the client.
 
+The window tries without prompting. Choose Log in to open
+a dialog. Check an unfamiliar host key independently before accepting.
+A changed key requires attention outside shepr. After a refusal, retry
+explicitly. Master and drive cannot answer login questions.
+
 The client never starts a server on a machine by itself: it attaches to a
 server that is running there, at startup and whenever the connection drops,
 and leaves a machine with no server as it is. While a machine is not
@@ -518,7 +529,7 @@ file there.
 `purple` or `magenta`, written in lowercase. A missing or unknown value fails
 the launch.
 
-The expanded sidebar draws each machine's workspace and agent entries in its
+The expanded TUI sidebar draws each machine's workspace and agent entries in its
 hue. The colours are derived from the background and foreground your terminal
 reports, so they fit whatever theme your terminal uses:
 
@@ -536,7 +547,11 @@ entries lose the colour while it reconnects. Token styles from
 
 ## Colours
 
-There is no colour theme to choose. The client derives every colour it
+The window reports its own dark terminal palette. The selected machine
+supplies the focused border colour and default native accent. Lua can
+override native chrome colours (see `shepr man layout`).
+
+The TUI derives every colour it
 draws (the sidebar, overlays, menus, prompts, navigate mode and copy mode,
 and the pane borders and scrollbars each server draws, on every machine
 shown) from the background, foreground and ANSI colours your terminal
@@ -612,7 +627,11 @@ release server installs into each agent's own config at launch, for every
 agent present on that host. Dev builds do not install them, so dev panes do
 not resume agents.
 
-Command hooks in a shared agent config resolve their script under the host's
+Drive uses inline Python for Claude Stop feedback (registered in release,
+process-local for dev starts) and Codex completion (process-local in both).
+These need /usr/bin/python3 on the agent host.
+
+File-based command hooks in a shared agent config resolve their script under the host's
 `HOME`, `XDG_CONFIG_HOME` or agent-specific config directory variable when
 the agent runs them. Each host therefore uses its own installed hook file even
 when the registration is shared with other machines that have different home

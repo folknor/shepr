@@ -2,9 +2,8 @@
 
 A personal, Linux-only fork of [herdr](https://github.com/herdrdev/herdr): a
 terminal multiplexer for AI coding agents. Workspaces and panes run in a
-headless server. A workspace is one pane layout. The native client presents
-the selected machine's workspaces as tabs. Both clients show agent states
-across panes in a sidebar. The TUI also reaches other hosts over SSH.
+headless server. The GPUI window shows the selected machine's workspaces
+as tabs, one pane layout each. Both clients share servers, SSH and agent states.
 
 The goal is the smallest code surface that does what the owner uses, not parity
 with upstream. There is no compatibility with herdr installs. Remove legacy
@@ -12,12 +11,20 @@ fields and migration code freely.
 
 ## Scope
 
-The master launches ordinary interactive agents in real workspace panes.
+Master lives in the window sidebar. Its Claude Code chats run on the local
+server and launch interactive agents in workspace panes. Bind decisions
+to the displayed revision. Keep drafts per chat in the window. Lua arranges native widgets
+live. Keep the last good layout and Ctrl+Shift+L recovery outside Lua.
+
+Dictation stays local and pins its target at press. Pane paste omits Enter.
+Release can send from an empty draft or decide a visible approval.
+Keep uncertain text for review. Cancellation must never send or paste.
+
 The owner can watch, type and take over through either client. The JSON
 drive API starts Claude Code (default) or Codex in a project, reads its state
 and last reply, and sends follow-ups through Claude Stop feedback or the
-Codex thread queue. Only matching conversation
-evidence counts as acceptance. Missing evidence means unknown.
+Codex thread queue. Require matching conversation evidence for acceptance.
+Missing evidence means unknown.
 
 These are deliberately not kept, so do not add them or file them as gaps:
 
@@ -81,9 +88,9 @@ against: do not add machinery for them or file their absence as a gap.
   it: the client owns keys, the sidebar, mouse, copy and every colour; the
   server owns what it runs and renders into pane cells.
 - A server names the role of each chrome cell (`shepr_protocol::ChromeRole`),
-  never a colour. The client derives its whole palette from what the host
-  terminal reports (`host_tint::UiPalette`); the only colour setting is each
-  machine's hue in the TUI. The GUI styles native chrome through Lua.
+  never a colour. The TUI derives colours from host
+  reports. The GUI supplies a dark palette. Machine hues apply to both.
+  Lua styles native chrome.
 
 ### Machines
 
@@ -91,10 +98,9 @@ against: do not add machinery for them or file their absence as a gap.
 - shepr never starts a server on another host by itself. The client only
   attaches, at startup and after a drop alike; starting one takes the
   operator's Connect or Restart entry. So `shepr stop` leaves a machine stopped.
-- The TUI connects without prompting. Machines that need authentication are
-  prompted for at startup, before it takes the terminal. After that a refused
-  login is never retried by itself: repeated refusals can get the client's
-  address banned. Host keys are never accepted automatically.
+- The TUI prompts at startup before taking the terminal. The window
+  prompts on request. Never retry a refused login automatically or accept a
+  host key silently.
 - A machine with no server is not polled: `shepr remote-wait-for-server` runs
   there over the shared SSH connection and exits once a server answers.
 - An entry whose label is this host's own is skipped, so every host can share
@@ -110,8 +116,8 @@ A release server installs or updates hooks at launch in the config of every
 agent present on its host. They report state and session ids, each under its own
 `shepr:<agent>` source; any other source is refused. Dev servers install none
 and rely on screen detection, so dev panes have no reported session ids,
-hook-only states or agent resume. Drive supplies a process-local Claude Stop
-hook in dev and a Codex completion notification in both profiles. Only the
+hook-only states or agent resume. Drive uses inline Python for
+Claude Stop (process-local in dev) and Codex notify (both profiles). Only the
 original drive-launched Codex thread can offer a follow-up. Queue insertion
 is never a receipt and a queued message can outlive its pane.
 
@@ -160,7 +166,8 @@ rules hold the layering, and their comments say why. From low to high:
 - `shepr-server`: application state, pane UI and serving.
 - `shepr-client`: shared endpoint loop, window session and TUI presentation.
 - `shepr-layout`: supervised Lua window layout evaluator and worker.
-- `shepr-gui`: native GPUI desktop executable, currently a development preview.
+- `shepr-voice`: local models, ALSA capture and dictation.
+- `shepr-gui`: GPUI window, tabs, Master chat, layout and voice controls.
 - `shepr-daemon`: the `shepr-server` executable, a thin `main`, kept apart so
   the client links no server-only crate.
 
@@ -178,13 +185,8 @@ inside a production type, that crate offers a trait or a public constructor.
 brokkr invocations at once. `brokkr man` lists its docs; read those rather than
 guessing at flags.
 
-| instead of | run |
-|---|---|
-| `cargo build` / `cargo clippy` / `cargo test` | `brokkr check` (the gate) |
-| `cargo test -p <pkg> <name>` | `brokkr test -p <pkg> <name>` |
-| `cargo run -- <args>` | `brokkr run -- <args>` |
-| `cargo fmt` | `brokkr fmt` |
-| `cargo install --path .` | `brokkr install` |
+Use `brokkr fmt`, `brokkr check`, `brokkr test -p PACKAGE FILTER`,
+`brokkr run -- ARGS` and `brokkr install`.
 
 - Run `brokkr check` before every commit. Its tests run under nextest: each in a
   process of its own, many at once. A test may not depend on another having run
