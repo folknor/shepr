@@ -70,6 +70,12 @@ impl AppPaths {
         server_log_path(self.data_dir())
     }
 
+    /// Machine-local native layout and per-window reports. They follow the
+    /// client profile, independently of the target server and shared TOML.
+    pub fn gui_directory(&self) -> PathBuf {
+        self.client_state_dir.join("gui")
+    }
+
     /// The client log in this build profile's client-owned state directory.
     pub fn client_log(&self) -> PathBuf {
         client_log_path(&self.client_state_dir)

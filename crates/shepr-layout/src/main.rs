@@ -43,7 +43,8 @@ fn run() -> Result<Layout> {
         "layout.lua exceeds {} bytes",
         limits::SOURCE_BYTES
     );
-    let program = Program::compile(source, Some(b"layout.lua"))?;
+    let program = Program::compile(&source, Some(b"layout.lua"))
+        .map_err(|e| anyhow::anyhow!("{e}. Check commas, quotes, closing braces and end"))?;
     for access in program.globals() {
         ensure!(
             access.kind == AccessKind::Read && matches!(&*access.name, b"width" | b"height"),
@@ -55,11 +56,59 @@ fn run() -> Result<Layout> {
     }
     lua.set_cost_budget(limits::COST)?;
     lua.load(&program)?;
-    lua.call(ArgCount::Fixed(0), RetCount::All)?;
+    lua.call(ArgCount::Fixed(0), RetCount::All)
+        .map_err(|e| anyhow::anyhow!("{e}. Check value types and loop bounds"))?;
     ensure!(
         lua.get_top() == 1,
-        "layout.lua must return exactly one node, got {}",
+        "layout.lua:{}: must return exactly one node, got {}",
+        source.lines().count().max(1),
         lua.get_top()
     );
-    decode::layout(&mut lua)
+    decode::layout(&mut lua).map_err(|e| anyhow::anyhow!(diagnostic(&source, &e.to_string())))
+}
+
+// Dellingr gives exact positions for syntax, globals and runtime faults.
+// Returned values have no source map. Point to literal candidates and keep
+// the structural path authoritative for generated nodes and repeated keys.
+fn diagnostic(source: &str, message: &str) -> String {
+    let path = message.split(':').next().unwrap_or_default();
+    let field = path.rsplit('.').next().unwrap_or_default();
+    let quoted = message
+        .split_once('\'')
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(word, _)| word);
+    let literal = if message.contains("unknown widget")
+        || message.contains("duplicate '")
+        || message.contains("unknown field")
+    {
+        quoted
+    } else if field == "root" || field.contains('[') {
+        None
+    } else {
+        Some(field)
+    };
+    let mut lines = Vec::new();
+    let mut fallback = 1;
+    for (index, line) in source.lines().enumerate() {
+        let code = line.split("--").next().unwrap_or_default();
+        if code.contains("return") {
+            fallback = index + 1;
+        }
+        if let Some(name) = literal
+            && !name.is_empty()
+            && code
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|s| s == name)
+        {
+            lines.push(index + 1);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(fallback);
+    }
+    let mut at = format!("layout.lua:{}", lines[0]);
+    for line in lines.iter().skip(1).take(5) {
+        at.push_str(&format!(", {line}"));
+    }
+    format!("{at} (possible source) {message}")
 }

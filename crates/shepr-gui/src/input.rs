@@ -92,6 +92,13 @@ impl Desktop {
 
     fn keyboard(&mut self, k: &Keystroke, kind: Kind, cx: &mut Context<'_, Self>) {
         let m = modifiers(k.modifiers);
+        if k.key == "l" && m == (Mods::CONTROL | Mods::SHIFT) {
+            if kind == Kind::Press {
+                self.reset_layout();
+            }
+            cx.stop_propagation();
+            return;
+        }
         let modal = self
             .painted
             .borrow()

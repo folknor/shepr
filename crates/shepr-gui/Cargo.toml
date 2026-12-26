@@ -15,11 +15,15 @@ shepr-core = { path = "../shepr-core" }
 shepr-launch = { path = "../shepr-launch" }
 shepr-layout = { path = "../shepr-layout" }
 shepr-paths = { path = "../shepr-paths" }
+shepr-platform = { path = "../shepr-platform" }
 shepr-protocol = { path = "../shepr-protocol" }
 shepr-remote = { path = "../shepr-remote" }
 shepr-surface = { path = "../shepr-surface" }
 shepr-term = { path = "../shepr-term" }
 tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+shepr-test-support = { path = "../shepr-test-support" }
 
 [lints]
 workspace = true

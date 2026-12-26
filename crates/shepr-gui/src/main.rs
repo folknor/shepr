@@ -3,6 +3,7 @@ mod fonts;
 mod input;
 mod layout;
 mod limits;
+mod live;
 mod login;
 mod session;
 mod sidebar;
@@ -11,7 +12,6 @@ mod terminal;
 mod usage;
 use gpui::{
     App, Bounds, Context, Point, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
-    size,
 };
 use session::{Action, Display};
 use shepr_core::geometry::HostGeometry;
@@ -25,9 +25,7 @@ struct Desktop {
     strip: tabs::Strip,
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
     layout: Layout,
-    viewport: layout::Viewport,
-    pending: Option<gpui::Task<()>>,
-    error: Option<String>,
+    live: live::Live,
     origin: std::rc::Rc<std::cell::Cell<Point<gpui::Pixels>>>,
     pressed: Option<gpui::MouseButton>,
     painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
@@ -45,7 +43,7 @@ struct Desktop {
 
 impl Desktop {
     fn new(
-        (layout, error): (Layout, Option<String>),
+        (layout, live, source): (Layout, live::Live, live::Source),
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -62,7 +60,7 @@ impl Desktop {
                 .send(Action::Dispatch(shepr_client::WindowAction::Focus(active)));
         })
         .detach();
-        let viewport = size(px(960.), px(600.));
+        Self::watch_layout(cx, source);
         let grid = Grid::new(window).geometry(
             Plan::new(&layout, window.viewport_size(), false, false)
                 .panes
@@ -120,9 +118,7 @@ impl Desktop {
             strip: Default::default(),
             scrolls: Default::default(),
             layout,
-            error,
-            viewport,
-            pending: None,
+            live,
             origin: Default::default(),
             pressed: None,
             painted: Default::default(),
@@ -144,28 +140,7 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let metrics = Grid::new(window);
         let viewport = window.viewport_size();
-        if viewport != self.viewport {
-            self.viewport = viewport;
-            self.pending = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(limits::LAYOUT_SETTLE).await;
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { layout::evaluate(layout::DEFAULT, viewport) })
-                    .await;
-                let _result = this.update(cx, |this, cx| {
-                    if this.viewport == viewport {
-                        match result {
-                            Ok(layout) => {
-                                this.layout = layout;
-                                this.error = None;
-                            }
-                            Err(e) => this.error = Some(e),
-                        }
-                        cx.notify();
-                    }
-                });
-            }));
-        }
+        self.live.viewport = viewport;
         let plan = Plan::new(
             &self.layout,
             viewport,
@@ -181,7 +156,8 @@ impl Render for Desktop {
             return self.dialog(dialog, cx);
         }
         if self.display.nav.machines.is_empty() || self.display.question.is_some() {
-            return self.panes(metrics, cx, true);
+            let root = self.panes(metrics, cx, true);
+            return self.with_layout_error(root, viewport);
         }
         let style = self.layout.style;
         let mut root = div()
@@ -238,7 +214,13 @@ impl Render for Desktop {
             root = root.child(child);
         }
         root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
-        if let Some(error) = &self.error {
+        self.with_layout_error(root, viewport)
+    }
+}
+
+impl Desktop {
+    fn with_layout_error(&self, mut root: gpui::Div, viewport: layout::Viewport) -> gpui::Div {
+        if let Some(error) = &self.live.error {
             root = root.child(
                 div()
                     .absolute()
@@ -247,15 +229,22 @@ impl Render for Desktop {
                     .right_0()
                     .p_2()
                     .bg(rgb(0x652633))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
                     .text_color(rgb(0xffffff))
-                    .child(error.clone()),
+                    .child(
+                        div()
+                            .id("layout-error")
+                            .max_h(viewport.height * 0.45)
+                            .overflow_y_scroll()
+                            .child("Layout rejected. Ctrl+Shift+L restores the default.")
+                            .child(div().child(error.clone())),
+                    ),
             );
         }
         root
     }
-}
 
-impl Desktop {
     fn notice(&self, cx: &Context<'_, Self>) -> gpui::Div {
         div()
             .flex()
@@ -414,10 +403,13 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         };
     }
-    let initial = layout::initial();
+    if let Some(code) = live::cli() {
+        return code;
+    }
+    let initial = live::initial();
     gpui_platform::application().run(move |cx: &mut App| {
         fonts::install(cx);
-        let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
+        let bounds = Bounds::centered(None, layout::opening_size(), cx);
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

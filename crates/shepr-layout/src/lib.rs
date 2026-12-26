@@ -97,10 +97,19 @@ pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<
             "shepr-layout failed ({status}), possible {} MiB memory limit",
             limits::MEMORY_MIB
         )),
-        ChildEnd::TimedOut => Err(format!(
-            "layout.lua exceeded {:?}, check for loops",
-            limits::DEADLINE
-        )),
+        ChildEnd::TimedOut => {
+            let line = source
+                .lines()
+                .position(|line| {
+                    line.split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|s| matches!(s, "while" | "repeat" | "for"))
+                })
+                .map_or(1, |i| i + 1);
+            Err(format!(
+                "layout.lua:{line} (possible source) exceeded {:?}, check loop termination or simplify the script",
+                limits::DEADLINE
+            ))
+        }
         ChildEnd::Overflowed => Err("oversized shepr-layout reply".into()),
         ChildEnd::Exhausted => Err("layout workers busy, retry the latest layout".into()),
         ChildEnd::Spawn(e) | ChildEnd::Supervision(e) => {

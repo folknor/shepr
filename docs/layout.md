@@ -2,8 +2,56 @@
 
 The GUI runs the embedded default.lua through its sibling shepr-layout. Use `shepr man layout` for the guide matching your build.
 
+## Live editing
+
+Run the matching `shepr-gui` with `shepr-layout` beside it. All commands
+below run locally on the desktop host, without a server or SSH. The file
+belongs to the client profile at
+`$XDG_STATE_HOME/shepr-client/gui/layout.lua` (normally under
+`~/.local/state`, use `shepr-dev-client` in debug). Sharing client.toml
+does not share this file. All windows of this profile see the same edits.
+
+```sh
+shepr-gui layout path
+shepr-gui layout default > candidate.lua
+# Edit candidate.lua or use examples/layout/right.lua
+shepr-gui layout check candidate.lua
+shepr-gui layout apply candidate.lua
+shepr-gui layout status
+shepr-gui layout undo
+shepr-gui layout reset
+```
+
+Check evaluates the candidate at 960 by 600 and each reported window
+size. Without a file, it checks the installed layout. Apply checks before
+atomic replacement. Undo swaps in the previous script after checking it.
+Undo to the shipped source removes the override.
+One backup, previous.lua, is shared by apply, undo and reset. Direct edits
+have no automatic backup. Save atomically to avoid intermediate changes.
+
+Windows poll for edits about every 160 ms. Removing the file or pressing
+**Ctrl+Shift+L** in the terminal view restores the embedded default.
+The key and reset command move the file aside even if it cannot run.
+Fix a broken file in place or reset before applying a new candidate.
+
+On failure the last accepted tree stays in memory. A fresh launch falls
+back to the shipped layout. Diagnostics give a Lua line or, for returned
+values, possible source lines and a tree path. Generated values may point
+back to the return statement. Worker failures can lack a location.
+
+Status prints each live window's process ID, logical width and height,
+requested revision, active revision and result. Revisions identify source
+within a build. A matching active revision and `ok` confirm acceptance
+by the layout host. Painting can follow later. Status fails without a live
+window. Changes wait
+up to two seconds for live windows and report rejection or timeout with
+nonzero exit status. Check status again after timeout. Without a window
+a successful change confirms only a save.
+
+## Writing a layout
+
 Return one node. The smallest complete script is `return "panes"`. This
-example puts the master above the machines on the left. Move the first
+example reserves a master slot above the machines on the left. Move the first
 column after the second to put the sidebar on the right.
 
 ```lua

@@ -7,3 +7,6 @@ pub(crate) const BLINK_STEP: Duration = Duration::from_millis(250);
 pub(crate) const SSH_CLEANUP: Duration = Duration::from_secs(1);
 pub(crate) const WORKER_SHUTDOWN: Duration = Duration::from_millis(100);
 pub(crate) const LAYOUT_SETTLE: Duration = Duration::from_millis(60);
+pub(crate) const LAYOUT_POLL: Duration = Duration::from_millis(160);
+pub(crate) const LAYOUT_ACK: Duration = Duration::from_secs(2);
+pub(crate) const LAYOUT_RETRY: Duration = Duration::from_millis(50);

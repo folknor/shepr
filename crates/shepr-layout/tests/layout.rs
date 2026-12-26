@@ -101,6 +101,15 @@ fn layout_reports_paths_and_shape_errors() {
 #[test]
 fn layout_vm_reports_locations_and_rejects_globals() {
     rejects("return {", "layout.lua");
+    rejects(
+        "return {row={\n'panes',\n{widget='agents',px=-1}}}",
+        "layout.lua:3",
+    );
+    rejects("return {column={\n'panes',\n'bad'}}", "layout.lua:3");
+    rejects(
+        "return {widget='panes',style={\ntext='red'}}",
+        "layout.lua:2",
+    );
     rejects("local x=nil\nreturn x.y", "layout.lua:2");
     rejects("if false then print(1) end", "forbidden global");
     rejects("width = 10", "read-only");

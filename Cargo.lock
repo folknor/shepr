@@ -5198,10 +5198,12 @@ dependencies = [
  "shepr-launch",
  "shepr-layout",
  "shepr-paths",
+ "shepr-platform",
  "shepr-protocol",
  "shepr-remote",
  "shepr-surface",
  "shepr-term",
+ "shepr-test-support",
  "tokio",
 ]
 

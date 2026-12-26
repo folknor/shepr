@@ -120,8 +120,12 @@ fn present(node: &Node, visible: &impl Fn(Widget) -> bool) -> bool {
     }
 }
 
+pub(super) fn opening_size() -> Viewport {
+    size(px(960.), px(600.))
+}
+
 pub(super) fn initial() -> (Layout, Option<String>) {
-    match evaluate(DEFAULT, size(px(960.), px(600.))) {
+    match evaluate(DEFAULT, opening_size()) {
         Ok(layout) => (layout, None),
         Err(e) => (
             Layout {

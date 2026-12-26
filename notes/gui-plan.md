@@ -112,8 +112,6 @@ requirements must be met.
 
 In order. Later ones may be reordered or split as the work shows more.
 
-13. `LUA-LIVE`. User layout, reloaded live, last good one kept, errors shown,
-    and a way back to the shipped one that works when the layout is broken.
 14. `GUI-CONFIG`. Keys and settings in the existing config model, and the
     context menus, dialogs and notices the TUI has and the GUI still lacks.
 18. `MASTER-UI`. The pinned sidebar entry, its state, and its view with tabs
@@ -129,6 +127,10 @@ In order. Later ones may be reordered or split as the work shows more.
     `docs/`, `reference/` and `AGENTS.md` in line.
 
 ## Findings
+
+- In Xvfb with the US international keymap, a synthetic Ctrl+Shift+F12
+  did not trigger the GUI shortcut. Recheck function key delivery for
+  `GUI-CONFIG`. Ctrl+Shift+L worked for layout recovery.
 
 - During the two-host usage check the private plantasjen server logged only
   one measured account, Codex. No Claude reading after two sample intervals.
@@ -726,3 +728,41 @@ In order. Later ones may be reordered or split as the work shows more.
 - Saw Bash and Nano on the private Xvfb preview. Evaluator tests cover
   all shipped scripts at four sizes. Visual trials of the examples follow
   with live switching in `LUA-LIVE`. No desktop or real account trial.
+
+### `LUA-LIVE`
+
+- Use shepr-gui layout path on the desktop host. AppPaths::gui_directory
+  is under the profile's local client state, separate from the server and
+  shared TOML. No config transfer. The GUI and worker stay siblings.
+  See shepr man layout for commands, examples and bounds. Like herdr-app,
+  keep the shipped layout separate from the editable copy and report live
+  status even when a failed edit looks like a success. No code copied.
+- The watcher compares bounded contents every 160 ms, waits another 60 ms
+  on changes, checks again after evaluation and drops stale viewport results.
+  Only the accepted layout changes. The same Desktop, focus, scroll handles,
+  surface and grid survive. A bad edit on startup shows the embedded default.
+  Ctrl+Shift+L or layout reset moves the override to previous.lua. If the
+  move fails the key can still restore this window. Keep that key available
+  in future master and voice views. Login dialogs take precedence.
+- For `MASTER-LAYOUT`, run the sibling shepr-gui layout check FILE, apply
+  FILE, status and undo locally. Read stdout and exit code. Use the same
+  profile, serialize proposals and verify the active revision before undo.
+  The command checks opening and live window sizes and waits for per-process
+  reports protected by the window's file lock. They confirm acceptance,
+  not paint. No live window means saved only. Recheck after timeout. Only
+  one backup shared by apply, undo and reset. Raw saves bypass backup and
+  command locking. No authorization granted by the layout feature itself.
+- Dellingr supplies syntax and execution locations. Returned tables have
+  no source map. Semantic errors show candidate lines and a precise tree
+  path. Generated values, repeated names and timeout locations are estimates.
+  Resource and file errors can lack lines.
+- Inspected Xvfb Bash and Nano, three simulated agents, three examples,
+  narrow mode, syntax and size errors, timeout, cold fallback, key reset
+  from panes alone, CLI apply, undo, reset and oversized file. Two windows
+  rejected a narrow-only error before replacement and accepted the next
+  edit. Checked a shell command typed across a rail and tab move with a
+  `SIGWINCH` trap, no resize. Twelve workspaces retained list and tab offsets
+  after moving, hiding and restoring them. See .reports/gui/lua-right.png,
+  lua-compact.png, lua-error.png, lua-scroll-left.png and lua-scroll-right.png.
+  lua-usage.png uses two synthetic readings in an ignored source copy.
+  No frame-by-frame flicker measurement, real usage, Wayland or GPU trial.
