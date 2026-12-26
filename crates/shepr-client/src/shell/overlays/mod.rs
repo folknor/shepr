@@ -117,6 +117,7 @@ pub(in crate::shell) struct MenuView {
 }
 
 /// The scroll position a laid-out overlay resolved, for the commit step to store.
+#[derive(PartialEq, Eq)]
 pub(in crate::shell) enum OverlayScroll {
     Navigator(usize),
     Help(usize),

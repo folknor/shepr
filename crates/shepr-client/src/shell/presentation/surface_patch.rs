@@ -139,7 +139,7 @@ impl ClientShellState {
             };
         }
         // Only a committed terminal composition can take the row fast path.
-        // A window has no such view. It consumes the paired surface directly.
+        // Windows commit hit geometry but consume the paired surface directly.
         let fast_path_area = self.view().and_then(|view| {
             let (cols, rows) = view.size;
             let area = self.layout(cols, rows).pane_surface;
@@ -147,7 +147,9 @@ impl ClientShellState {
         });
         // Composition metadata can be stale between a shell change and its redraw.
         // A dirty presentation discards Rows and composes the current shell.
-        let composed_patch = fast_path_area.map(|area| self.compose_patch(patch, area));
+        let composed_patch = fast_path_area
+            .filter(|_| !self.config.native_window)
+            .map(|area| self.compose_patch(patch, area));
         if let Some(area) = fast_path_area {
             if let Err(reason) = self.presentation.surfaces.apply_validated(patch) {
                 return ClientPaneSurfacePatchOutcome::Rejected(reason);
@@ -371,6 +373,25 @@ mod tests {
             panes: Vec::new(),
             cursor,
         }
+    }
+
+    #[test]
+    fn native_patch_advances_the_pair_without_building_terminal_rows() {
+        let (mut state, _) = state_with_copy_pane_focus(false);
+        state.config.native_window = true;
+        let patch = cursor_patch(&state, Some(cursor(2)));
+        let generation = state
+            .endpoints
+            .active
+            .generation()
+            .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST);
+        assert!(matches!(
+            state.apply_pane_surface_patch_from(&patch, generation),
+            super::ClientPaneSurfacePatchOutcome::Applied(super::PatchPresentation::Compose)
+        ));
+        let surface = state.pane_surface().expect("pair remains available");
+        assert_eq!(surface.surface_revision, patch.surface_revision);
+        assert_eq!(surface.frame.cursor(), patch.cursor.as_ref());
     }
 
     #[test]

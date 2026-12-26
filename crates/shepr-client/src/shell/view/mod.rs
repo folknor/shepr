@@ -485,6 +485,7 @@ pub(crate) struct ComposedFrame {
 /// What a composition decided (the view, scroll positions and drawing effects), held
 /// until the frame it belongs to reaches the host.
 pub(crate) struct FrameCommit {
+    notice_revision: u64,
     resolved: ResolvedFrame,
     effects: LastComposition,
 }
@@ -508,6 +509,7 @@ impl ClientShellState {
         Some(ComposedFrame {
             frame: drawn.frame,
             commit: FrameCommit {
+                notice_revision: self.notices.revision,
                 resolved,
                 effects: drawn.effects,
             },
@@ -517,19 +519,42 @@ impl ClientShellState {
     /// Keeps what a composition decided, once its frame is on screen. The one place a
     /// composition writes shell state.
     pub(crate) fn commit_frame(&mut self, commit: FrameCommit) {
-        let FrameCommit { resolved, effects } = commit;
+        let FrameCommit {
+            resolved,
+            effects,
+            notice_revision,
+        } = commit;
         self.sidebar_scroll.commit(&resolved.sidebar);
         if resolved.carry_selected_reveal {
             self.sidebar_scroll.reveal_selected_workspace();
         }
         // The scroll an overlay resolved is stored with the frame, so input moves from what
         // was drawn. An overlay that did not fit resolved nothing and keeps its scroll.
-        if let (Some(scroll), Some(overlay)) = (resolved.overlay_scroll, self.overlay.as_mut()) {
+        // A delayed window receipt may refer to a different overlay. Only
+        // accept a scroll the current overlay would still resolve itself.
+        if let Some(scroll) = resolved.overlay_scroll
+            && (!self.config.native_window
+                || self.overlay.as_ref().is_some_and(|overlay| {
+                    let (cols, rows) = resolved.view.size;
+                    overlay
+                        .layout(Rect::new(0, 0, cols, rows), &resolve::overlay_context(self))
+                        .and_then(|(_, position)| position)
+                        .as_ref()
+                        == Some(&scroll)
+                }))
+            && let Some(overlay) = self.overlay.as_mut()
+        {
             overlay.commit_scroll(scroll);
         }
         // Both pane layers pass through the notice stage, so its lifetime starts here.
-        self.notices.drawn(self.now);
-        self.mouse_selection.frame_drawn();
+        if self.notices.revision == notice_revision {
+            self.notices.drawn(self.now);
+        }
+        // Several drags can share one deadline. In the asynchronous
+        // window only the timer knows that all of them have been seen.
+        if !self.config.native_window {
+            self.mouse_selection.frame_drawn();
+        }
         self.presentation.commit(resolved.view, effects, self.now);
     }
 
@@ -777,6 +802,49 @@ mod tests {
             "Server unavailable",
             "x".repeat(300),
         ));
+    }
+
+    #[test]
+    fn a_delayed_paint_does_not_start_the_replacement_notice_or_clear_a_new_selection_timer() {
+        let mut state = shell_beside_a_sidebar(true);
+        state.config.native_window = true;
+        state.mouse_selection.repaint_deadline = Some(state.now);
+        push_wide_notice(&mut state);
+        let old = state.compose_frame(80, 24).expect("first frame");
+        state.notices.advance();
+        push_wide_notice(&mut state);
+        state.mouse_selection.repaint_deadline = Some(state.now);
+        state.commit_frame(old.commit);
+        assert!(state.notices.deadline().is_none());
+        assert_eq!(state.mouse_selection.repaint_deadline, Some(state.now));
+        assert!(state.drawn().has_surface);
+        assert!(state.tick_selection_autoscroll(state.now).repaint);
+        state.compose(80, 24).expect("replacement frame");
+        assert!(state.notices.deadline().is_some());
+        assert!(state.mouse_selection.repaint_deadline.is_none());
+    }
+
+    #[test]
+    fn a_delayed_paint_does_not_rewind_help_scroll() {
+        use crate::shell::overlays::{Overlay, OverlayScroll};
+        let mut state = shell_beside_a_sidebar(true);
+        state.config.native_window = true;
+        state.overlay = Some(Overlay::Help(Default::default()));
+        let old = state.compose_frame(80, 24).expect("help");
+        assert!(matches!(
+            old.commit.resolved.overlay_scroll,
+            Some(OverlayScroll::Help(0))
+        ));
+        state
+            .overlay
+            .as_mut()
+            .expect("help")
+            .commit_scroll(OverlayScroll::Help(1));
+        state.commit_frame(old.commit);
+        let Some(Overlay::Help(help)) = state.overlay else {
+            panic!("help closed")
+        };
+        assert_eq!(help.scroll(), 1);
     }
 
     #[test]
