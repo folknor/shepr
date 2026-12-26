@@ -467,7 +467,7 @@ pub(super) struct Opening {
     chat: Option<String>,
     target: WindowTarget,
     pane: PublicPaneId,
-    failed: bool,
+    pub(super) failed: bool,
     _deadline: gpui::Task<()>,
 }
 

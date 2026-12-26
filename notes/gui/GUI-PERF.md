@@ -73,14 +73,10 @@ server 119.2 and 116.8 MiB, 15853 MiB written. No all-day trial.
   decoder baseline. Tests cover an old receipt, help scroll and a native
   cursor patch with a committed view.
 
-## Remaining shared edits
+## Hidden panes
 
-- `GUI-CONFIG` owns main.rs. The receipt gate stops repeated hidden paints,
-  but it can show one old frame on return. Send a visibility transition
-  from Desktop when Master or a login dialog covers the canvas. Park the
-  last image in the worker, suppress composition while covered, then
-  compose the latest pair on return, retaining the old image through a
-  pairing gap. Forward focus only for an active window with visible panes.
-  A proposed patch is in .reports/gui/GUI-PERF/visibility.patch.
-- Remove unused WindowSession::drawn and ClientShellState::window_drawn
-  in the two window.rs files once free. They bypass the paint receipt.
+The window parks the last surface under Master or a login dialog. The
+worker still pairs incoming updates and publishes navigation and clipboard
+changes. Returning composes the newest pair, retaining the parked frame
+through a gap. Open pane requests a frame while chat still owns focus so
+it can check the destination before closing chat.

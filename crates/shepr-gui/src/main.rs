@@ -37,6 +37,7 @@ struct Desktop {
     pressed: Option<gpui::MouseButton>,
     painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
     pane_focused: bool,
+    panes_visible: bool,
     focus: gpui::FocusHandle,
     marked: String,
     secret: String,
@@ -150,6 +151,7 @@ impl Desktop {
             pressed: None,
             painted: Default::default(),
             pane_focused: true,
+            panes_visible: true,
             focus,
             marked: String::new(),
             secret: String::new(),
@@ -168,6 +170,15 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let message = self.check_chat_pane(cx);
         self.sync_pane_focus(window.is_window_active());
+        // Open pane waits for a paired frame before yielding chat input.
+        let visible = self.display.dialog.is_none()
+            && (!self.master.open || self.opening.as_ref().is_some_and(|o| !o.failed));
+        if visible != self.panes_visible {
+            self.panes_visible = visible;
+            self.painted.replace(None);
+            self.blink = None;
+            let _result = self.actions.send(Action::Panes(visible));
+        }
         let metrics = Grid::new(window);
         let viewport = window.viewport_size();
         self.live.viewport = viewport;

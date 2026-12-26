@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 pub(super) enum Action {
     Resize(HostGeometry),
+    Panes(bool),
     Decide(String, RestartDecision),
     Dispatch(WindowAction),
     Machine(ClientEndpointId, MachineAction),
@@ -166,6 +167,8 @@ async fn drive(
     let mut pending = None;
     let mut fleet = None;
     let mut deferred = false;
+    let mut visible = true;
+    let mut parked = None;
     loop {
         tokio::select! {
             result = async { match &mut pending {
@@ -182,6 +185,19 @@ async fn drive(
                     }
                 }
                 Some(Action::Resize(grid)) => session.resize(grid, Instant::now())?,
+                Some(Action::Panes(show)) if show != visible => {
+                    visible = show;
+                    deferred = false;
+                    let mut display = updates.borrow().clone();
+                    if show {
+                        // Retain the last image through a pairing gap.
+                        display.surface = parked.take();
+                        display.compose(session);
+                    } else {
+                        parked = display.surface.take();
+                    }
+                    updates.send_replace(display);
+                }
                 Some(Action::Dispatch(action)) => {
                     let painted = matches!(action, WindowAction::Drawn(_));
                     session.dispatch(action,Instant::now())?;
@@ -238,7 +254,7 @@ async fn drive(
                     // on its first paint. Never suppress fleet or clipboard work.
                     deferred = !changed && display.surface.as_ref().is_some_and(|s|
                         s.receipt.lock().is_ok_and(|slot| slot.is_some()));
-                    if !deferred {
+                    if visible && !deferred {
                         changed |= display.compose(session);
                     }
                 }
