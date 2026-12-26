@@ -36,6 +36,7 @@ struct Desktop {
     origin: std::rc::Rc<std::cell::Cell<Point<gpui::Pixels>>>,
     pressed: Option<gpui::MouseButton>,
     painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
+    pane_focused: bool,
     focus: gpui::FocusHandle,
     marked: String,
     secret: String,
@@ -49,6 +50,19 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn sync_pane_focus(&mut self, active: bool) {
+        let focused = active
+            && !self.master.open
+            && self.display.dialog.is_none()
+            && self.display.question.is_none();
+        if self.pane_focused != focused {
+            self.pane_focused = focused;
+            let _result = self
+                .actions
+                .send(Action::Dispatch(shepr_client::WindowAction::Focus(focused)));
+        }
+    }
+
     fn new(
         reaper: std::sync::mpsc::Sender<std::thread::JoinHandle<()>>,
         (layout, live, source): (Layout, live::Live, live::Source),
@@ -64,9 +78,7 @@ impl Desktop {
                 this.marked.clear();
                 cx.notify();
             }
-            let _result = this
-                .actions
-                .send(Action::Dispatch(shepr_client::WindowAction::Focus(active)));
+            this.sync_pane_focus(active);
         })
         .detach();
         Self::watch_layout(cx, source);
@@ -137,6 +149,7 @@ impl Desktop {
             origin: Default::default(),
             pressed: None,
             painted: Default::default(),
+            pane_focused: true,
             focus,
             marked: String::new(),
             secret: String::new(),
@@ -154,6 +167,7 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let message = self.check_chat_pane(cx);
+        self.sync_pane_focus(window.is_window_active());
         let metrics = Grid::new(window);
         let viewport = window.viewport_size();
         self.live.viewport = viewport;
