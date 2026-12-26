@@ -329,7 +329,8 @@ impl Desktop {
                             if this.master.open
                                 && let (Some(t), LocationTarget::Pane(pane)) = (&target, id)
                             {
-                                this.open_chat_pane(t.clone(), pane, cx);
+                                let navigation = this.master.navigate();
+                                this.open_chat_pane(navigation, t.clone(), pane, cx);
                                 return;
                             }
                             this.show_master(false, cx);
@@ -464,7 +465,7 @@ impl Desktop {
 }
 
 pub(super) struct Opening {
-    chat: Option<String>,
+    navigation: u64,
     target: WindowTarget,
     pane: PublicPaneId,
     pub(super) failed: bool,
@@ -491,13 +492,14 @@ fn arrival(present: bool, focused: bool, paired: bool) -> Arrival {
 impl Desktop {
     pub(crate) fn open_chat_pane(
         &mut self,
+        navigation: u64,
         target: WindowTarget,
         pane: PublicPaneId,
         cx: &mut gpui::Context<'_, Self>,
     ) {
         let action = WindowAction::Navigate(target.clone(), LocationTarget::Pane(pane));
         self.opening = Some(Opening {
-            chat: self.master.active_id(),
+            navigation,
             target,
             pane,
             failed: self.actions.send(Action::Dispatch(action)).is_err(),
@@ -518,7 +520,7 @@ impl Desktop {
 
     pub(super) fn check_chat_pane(&mut self, cx: &mut gpui::Context<'_, Self>) -> Option<String> {
         let opening = self.opening.as_mut()?;
-        if !self.master.open || opening.chat != self.master.active_id() {
+        if !self.master.current_navigation(opening.navigation) {
             self.opening = None;
             return None;
         }

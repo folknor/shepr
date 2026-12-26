@@ -111,7 +111,8 @@ impl Desktop {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(0x315660)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(id) = this.master.active_id() else { return };
+                        let navigation = this.master.navigate();
+                        cx.notify();
                         let target = t.clone();
                         let check = link.clone();
                         let boot = target.boot_id().to_owned();
@@ -120,14 +121,14 @@ impl Desktop {
                             let valid = cx.background_executor()
                                 .spawn(async move { live_link(&check, &boot) }).await;
                             let _result = this.update(cx, |this, cx| {
-                                if !this.master.open || this.master.active_id().as_ref() != Some(&id) {
+                                if !this.master.current_navigation(navigation) {
                                     return;
                                 }
                                 let current = this.display.nav.machines.iter()
                                     .find(|m| m.label == machine)
                                     .and_then(|m| m.target.as_ref());
                                 if valid && current == Some(&target) {
-                                    this.open_chat_pane(target, pane, cx);
+                                    this.open_chat_pane(navigation, target, pane, cx);
                                     return;
                                 }
                                 let m = &mut this.master;

@@ -144,6 +144,7 @@ impl Chat {
 }
 pub(crate) struct Master {
     pub open: bool,
+    navigation: u64,
     chats: Vec<Chat>,
     active: usize,
     tabs: ScrollHandle,
@@ -230,7 +231,19 @@ fn poll(
 }
 
 impl Master {
+    // Both the drive read and the subsequent frame wait belong to one click.
+    // A conversation id alone survives leaving and reopening the same tab.
+    pub(super) fn navigate(&mut self) -> u64 {
+        self.navigation += 1;
+        self.navigation
+    }
+
+    pub(super) fn current_navigation(&self, navigation: u64) -> bool {
+        self.open && self.navigation == navigation
+    }
+
     fn select(&mut self, index: usize) {
+        self.navigate();
         if self.active != index
             && let Some(t) = self.chats.get_mut(self.active)
         {
@@ -355,6 +368,7 @@ impl Master {
             open: false,
             chats: vec![],
             active: 0,
+            navigation: 0,
             tabs: ScrollHandle::default(),
             error: String::new(),
         }
@@ -506,7 +520,6 @@ impl Master {
         };
         let m = k.modifiers;
         match k.key.as_str() {
-            "escape" => self.open = false,
             "enter" | "return" if m.shift => chat.insert("\n"),
             "enter" | "return" if !repeat => self.send(),
             "v" if m.control => {
@@ -550,10 +563,30 @@ mod tests {
                 ..Default::default()
             }],
             active: 0,
+            navigation: 0,
             tabs: ScrollHandle::default(),
             error: String::new(),
             tx,
         }
+    }
+
+    #[test]
+    fn only_the_latest_navigation_in_this_visit_can_leave_chat() {
+        let mut m = master();
+        let slow = m.navigate();
+        let fast = m.navigate();
+        assert!(m.current_navigation(fast));
+        assert!(!m.current_navigation(slow));
+
+        m.open = false;
+        m.select(0);
+        m.open = true;
+        m.select(0);
+        assert!(!m.current_navigation(fast));
+        let pending = m.navigate();
+        m.add();
+        m.select(0);
+        assert!(!m.current_navigation(pending));
     }
 
     #[test]
@@ -699,6 +732,7 @@ mod tests {
                 },
             ],
             active: 0,
+            navigation: 0,
             tabs: ScrollHandle::default(),
             error: String::new(),
             tx,

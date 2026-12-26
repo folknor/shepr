@@ -121,7 +121,9 @@ impl Desktop {
             return;
         }
         if self.master.open {
-            if kind != Kind::Release {
+            if k.key == "escape" && kind == Kind::Press {
+                self.show_master(false, cx);
+            } else if kind != Kind::Release {
                 self.marked.clear();
                 self.master.key(k, kind == Kind::Repeat, cx);
             }
