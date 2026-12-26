@@ -192,6 +192,7 @@ macro_rules! opaque {
         }
     )+};
 }
+pub(super) use opaque;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]

@@ -28,15 +28,21 @@ fn failed_piece_invalidates_even_a_nonempty_result() -> Result<()> {
 
     let mut text = FinalText::default();
     assert!(final_text(&text)? == Outcome::NoSpeech);
-    text.pieces.push(PieceText::Text("start".into()));
+    text.pieces.push(PieceText::Text("opaque-speech".into()));
     text.pieces.push(PieceText::Text("again".into()));
-    assert!(final_text(&text)? == Outcome::Text("start again".into()));
-    text.pieces.push(PieceText::Failed(Arc::new(Error::Scores {
-        window_start: roest::roest_whisper::Frames::ZERO,
-        step: 0,
-        row: 0,
-    })));
-    assert!(final_text(&text).is_err());
+    assert!(final_text(&text)? == Outcome::Text("opaque-speech again".into()));
+    text.pieces
+        .push(PieceText::Failed(Arc::new(Error::UnknownLanguage(
+            "opaque-backend".into(),
+        ))));
+    let Some(error) = final_text(&text).err() else {
+        bail!("accepted an incomplete transcript");
+    };
+    assert_eq!(
+        format!("{error:#}"),
+        "transcription failed in piece 3: unknown language"
+    );
+    assert!(!format!("{error:?} {error:#?}").contains("opaque-"));
     Ok(())
 }
 
@@ -82,7 +88,7 @@ fn replay_speech() -> Result<()> {
             bail!("no text from {name}");
         };
         eprintln!(
-            "{name} {:?}, first {first:?}, release to final {:?}: {text}",
+            "{name} {:?}, first {first:?}, release to final {:?}",
             roest::audio::duration(audio.len()),
             release.elapsed()
         );

@@ -241,7 +241,19 @@ impl Session {
 // A missing word can reverse a command. Never offer an incomplete result.
 fn final_text(text: &FinalText) -> Result<Outcome> {
     if let Some((piece, error)) = text.failures().next() {
-        bail!("transcription failed in piece {}: {error}", piece + 1);
+        use roest::roest_whisper::Error;
+
+        // The window displays the entire error chain. Keep decoder data out of it.
+        let class = match error {
+            Error::Io { .. } => "I/O error",
+            Error::ModelFile { .. } => "invalid model",
+            Error::UnknownLanguage(_) => "unknown language",
+            Error::Options(_) => "invalid options",
+            Error::Threads { .. } => "worker startup failed",
+            Error::Scores { .. } => "invalid decoder scores",
+            Error::Cancelled => "cancelled",
+        };
+        bail!("transcription failed in piece {}: {class}", piece + 1);
     }
     Ok(if text.has_text() {
         Outcome::Text(text.render(""))

@@ -10,7 +10,7 @@ pub enum DriveAgent {
     Codex,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveStart {
     #[serde(default)]
@@ -19,7 +19,7 @@ pub struct DriveStart {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrivePrompt {
     pub pane_id: String,
@@ -29,7 +29,7 @@ pub struct DrivePrompt {
 }
 
 /// Claude Stop hook or Codex turn completion notification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveObservation {
     pub pane_id: String,
@@ -41,7 +41,7 @@ pub struct DriveObservation {
     pub receipt: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveStatus {
     pub agent: Option<shepr_agent::Agent>,
     pub directory: String,
@@ -79,7 +79,7 @@ pub enum Acceptance {
 #[serde(deny_unknown_fields)]
 pub struct DriveList {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveWorkspace {
     pub workspace_id: shepr_protocol::WorkspaceId,
     pub name: String,
@@ -87,7 +87,7 @@ pub struct DriveWorkspace {
     pub panes: Vec<DrivePane>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrivePane {
     pub pane_id: PublicPaneId,
     pub label: Option<String>,
@@ -95,9 +95,64 @@ pub struct DrivePane {
     pub state: Option<AgentStatus>,
 }
 
+super::master::opaque!(
+    DriveStart,
+    DrivePrompt,
+    DriveObservation,
+    DriveStatus,
+    DriveWorkspace,
+    DrivePane
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_diagnostics_omit_drive_payloads_but_json_keeps_them() {
+        use crate::schema::{Request, SuccessResponse};
+        use serde_json::json;
+
+        fn check<T: serde::de::DeserializeOwned + Serialize + std::fmt::Debug>(
+            wire: &serde_json::Value,
+        ) {
+            let value: T = T::deserialize(wire).expect("decode");
+            assert!(!format!("{value:?} {value:#?}").contains("opaque-"));
+            assert_eq!(&serde_json::to_value(value).expect("encode"), wire);
+        }
+
+        for (method, params) in [
+            (
+                "drive.start",
+                json!({"agent":"claude", "project":"/project", "text":"opaque-start"}),
+            ),
+            (
+                "drive.prompt",
+                json!({"pane_id":"w1:p1", "offer":"opaque-offer", "text":"opaque-prompt"}),
+            ),
+            (
+                "drive.observe",
+                json!({
+                    "pane_id":"w1:p1", "source":"shepr:claude", "session":"opaque-session",
+                    "offer":"opaque-offer", "seq":1, "reply":"opaque-reply", "receipt":"opaque-receipt"
+                }),
+            ),
+        ] {
+            check::<Request>(&json!({"id":"drive", "method":method, "params":params}));
+        }
+        check::<SuccessResponse>(&json!({"id":"drive", "result":{
+            "type":"drive_list", "workspaces":[{
+                "workspace_id":"w1", "name":"opaque-name", "directory":"/project",
+                "panes":[{"pane_id":"w1:p1", "label":"opaque-label", "agent":null, "state":null}]
+            }]
+        }}));
+        check::<SuccessResponse>(&json!({"id":"drive", "result":{
+            "type":"drive", "agent":null, "directory":"/project", "pane_id":"w1:p1",
+            "launch":"started", "state":null, "acceptance":"accepted",
+            "origin":"opaque-origin", "offer":"opaque-offer",
+            "submission":"opaque-submission", "last_reply":"opaque-reply"
+        }}));
+    }
 
     #[test]
     fn start_defaults_to_claude_and_rejects_unknown_agents() {

@@ -36,6 +36,19 @@ fn load() -> Result<Voice, String> {
     ))
 }
 
+fn remember_preview(heard: &mut String, progress: &Progress) {
+    if let Progress::Preview {
+        committed,
+        tentative,
+    } = progress
+    {
+        let preview = super::single_line(&format!("{committed} {tentative}"));
+        if !preview.is_empty() {
+            *heard = preview;
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn new() -> Self {
         let (tx, rx) = mpsc::channel::<Job>();
@@ -49,10 +62,7 @@ impl Worker {
                 let result = match &mut voice {
                     Ok(engine) => engine
                         .record(&job.device, job.language, &job.control, |p| {
-                            if let Progress::Preview {committed, tentative} = &p {
-                                let preview = super::single_line(&format!("{committed} {tentative}"));
-                                if !preview.is_empty() {heard = preview;}
-                            }
+                            remember_preview(&mut heard, &p);
                             job.progress.send_replace(Update::Live(p));
                         })
                         .map_err(|e| {
@@ -102,5 +112,28 @@ impl Drop for Worker {
         if let Some(thread) = self.thread.take() {
             let _result = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_decode_keeps_preview_separate_from_window_error() {
+        let mut heard = String::new();
+        for (committed, tentative) in [("opaque-first", "opaque-last"), ("", "")] {
+            remember_preview(
+                &mut heard,
+                &Progress::Preview {
+                    committed: committed.into(),
+                    tentative: tentative.into(),
+                },
+            );
+        }
+        let failure = "transcription failed in piece 3: unknown language";
+        let (text, reason) = super::super::transcript(Err(failure.into()), heard);
+        assert_eq!(text, "opaque-first opaque-last");
+        assert_eq!(reason, Some(format!("Recognition stopped: {failure}")));
     }
 }
