@@ -49,6 +49,8 @@ impl Control {
 #[derive(Clone)]
 pub enum Progress {
     Recording,
+    /// RMS amplitude of a captured block, normalized to full scale.
+    Level(f32),
     /// Replace the entire displayed draft. Never send previews to a pane.
     Preview {
         committed: String,

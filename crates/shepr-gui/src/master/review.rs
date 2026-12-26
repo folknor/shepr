@@ -59,8 +59,13 @@ impl Chat {
 }
 
 impl Desktop {
-    pub(super) fn review(&self, t: &Chat, action: &Action, cx: &Context<'_, Self>) -> Div {
-        let size = self.live.viewport;
+    pub(super) fn review(
+        &self,
+        t: &Chat,
+        action: &Action,
+        size: crate::layout::Viewport,
+        cx: &Context<'_, Self>,
+    ) -> Div {
         t.painted_approval.set(None);
         if size.width < px(300.) || size.height < px(320.) {
             return div()

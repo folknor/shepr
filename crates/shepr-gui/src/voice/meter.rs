@@ -1,0 +1,105 @@
+//! Like T3 Code's VoiceLevelLine, keep a short history on the recording
+//! and draw centered bars only as new samples arrive. No timer or PCM here.
+use crate::Desktop;
+use gpui::{
+    Bounds, Context, Entity, Pixels, Render, Window, canvas, div, fill, point, prelude::*, px, rgb,
+    size,
+};
+use std::{cell::Cell, rc::Rc};
+use tokio::sync::watch;
+
+pub(super) type Levels = [f32; 64];
+
+pub(super) struct Meter {
+    slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    levels: Levels,
+}
+
+impl Meter {
+    pub(super) fn start(cx: &mut Context<'_, Desktop>) -> (Entity<Self>, watch::Sender<Levels>) {
+        let (tx, mut rx) = watch::channel([0.; 64]);
+        let view = cx.new(|cx: &mut Context<'_, Self>| {
+            cx.spawn(async move |this, cx| {
+                while rx.changed().await.is_ok() {
+                    let levels = *rx.borrow_and_update();
+                    if this
+                        .update(cx, |meter, cx| {
+                            meter.levels = levels;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            Self {
+                slot: Rc::default(),
+                levels: [0.; 64],
+            }
+        });
+        (view, tx)
+    }
+
+    pub(super) fn space(&self) -> impl IntoElement + use<> {
+        let slot = Rc::clone(&self.slot);
+        canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, (), _, _| ()).size_full()
+    }
+}
+
+impl Render for Meter {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        let slot = Rc::clone(&self.slot);
+        let levels = self.levels;
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let Some(bounds) = slot.get() else { return };
+                let mut x = bounds.right() - px(3.);
+                for level in levels.into_iter().rev() {
+                    if x < bounds.left() {
+                        break;
+                    }
+                    let height = px(2.) + (bounds.size.height - px(2.)) * level;
+                    let top = bounds.center().y - height * 0.5;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(x, top), size(px(2.), height)),
+                            rgb(0xc2e8f7).opacity(0.42 + 0.58 * level),
+                        )
+                        .corner_radii(px(1.)),
+                    );
+                    x -= px(4.);
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+}
+
+// GPUI dirties ancestors too. Keep the audio-driven canvas beside the
+// cached desktop so a level update reuses the terminal and chat paint.
+pub(crate) struct Root(pub(crate) Entity<Desktop>);
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let desktop = self.0.read(cx);
+        let meter = desktop
+            .voice
+            .recording
+            .as_ref()
+            .filter(|r| !r.ending && desktop.display.dialog.is_none())
+            .map(|r| r.meter.clone());
+        div()
+            .relative()
+            .size_full()
+            .child(
+                self.0
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
+            .children(meter)
+    }
+}

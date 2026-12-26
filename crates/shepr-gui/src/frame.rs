@@ -38,7 +38,17 @@ impl Frame {
         }
     }
 
-    pub(super) fn draw(self, content: Div, window: &Window, cx: &gpui::App) -> Div {
+    pub(super) fn has_title(&self) -> bool {
+        self.tiling.is_some()
+    }
+
+    pub(super) fn draw(
+        self,
+        content: Div,
+        voice: Option<&crate::Desktop>,
+        window: &Window,
+        cx: &gpui::Context<'_, crate::Desktop>,
+    ) -> Div {
         let Some(t) = self.tiling else {
             return content;
         };
@@ -108,6 +118,28 @@ impl Frame {
                     w.show_window_menu(e.position);
                 }
             });
+        let left = layout
+            .left
+            .into_iter()
+            .flatten()
+            .filter_map(button)
+            .collect::<Vec<_>>();
+        let right = layout
+            .right
+            .into_iter()
+            .flatten()
+            .filter_map(button)
+            .collect::<Vec<_>>();
+        let tools = voice.map(|desktop| {
+            let buttons = left.iter().chain(&right).fold(px(0.), |n, _| n + px(36.));
+            let width = (self.size.width - buttons - px(72.)).max(px(0.));
+            let width = if desktop.voice.idle() {
+                width.min(px(300.))
+            } else {
+                width
+            };
+            div().w(width).h_full().child(desktop.voice_bar(width, cx))
+        });
         let bar = div()
             .flex()
             .h(px(HEIGHT))
@@ -115,9 +147,10 @@ impl Frame {
             .text_color(rgb(0xbad1e6))
             .text_size(px(14.))
             .font_family(crate::terminal::FAMILY)
-            .children(layout.left.into_iter().flatten().filter_map(button))
+            .children(left)
             .child(grip)
-            .children(layout.right.into_iter().flatten().filter_map(button));
+            .children(tools)
+            .children(right);
         div()
             .size_full()
             .relative()

@@ -63,11 +63,18 @@ pub(super) fn capture(
             continue;
         }
         last = Instant::now();
+        let samples = buffer.map(from_pcm16);
+        publish(Progress::Level(level(&samples[..count])));
         session
-            .push(&buffer.map(from_pcm16)[..count], publish)
+            .push(&samples[..count], publish)
             .context("process microphone input")?;
     }
     Ok(())
+}
+
+fn level(samples: &[f32]) -> f32 {
+    let sum = samples.iter().map(|s| s * s).sum::<f32>();
+    (sum / f32::from(u16::try_from(samples.len()).unwrap_or(u16::MAX).max(1))).sqrt()
 }
 
 /// Retain the exact ALSA operation even when capture adds context.
@@ -103,6 +110,12 @@ fn card_input(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_tracks_signal_even_on_short_reads() {
+        assert_eq!(level(&[0.; limits::BLOCK]), 0.);
+        assert!((level(&[-0.5, 0.5]) - 0.5).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn picker_keeps_only_converting_card_inputs() {

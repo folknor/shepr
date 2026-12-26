@@ -1,3 +1,4 @@
+-- Omit voice to share the native title bar where available.
 local main = { column = { { widget = "tabs", px = 38 }, "panes" } }
 if height < 200 then return "panes" end
 if width < 540 then return main end

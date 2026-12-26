@@ -96,7 +96,7 @@ impl Desktop {
         .detach();
         Self::watch_layout(cx, source);
         let grid = Grid::new(window).geometry(
-            Plan::new(&layout, frame::Frame::new(window).size, false, false)
+            window_plan(&layout, &frame::Frame::new(window), false, false)
                 .panes
                 .size,
         );
@@ -180,6 +180,39 @@ impl Desktop {
     }
 }
 
+// Layouts without a usable voice slot share the title grip. Fullscreen
+// and server decorations need a permanent row of their own instead.
+fn window_plan(layout: &Layout, frame: &frame::Frame, usage: bool, notices: bool) -> Plan {
+    let mut plan = Plan::new(layout, frame.size, usage, notices);
+    let usable = plan.widgets.iter().any(|(w, r)| {
+        *w == Widget::Voice && r.size.width >= px(180.) && r.size.height >= px(limits::TITLE_HEIGHT)
+    });
+    if usable {
+        return plan;
+    }
+    if frame.has_title() {
+        plan.widgets.retain(|(w, _)| *w != Widget::Voice);
+        return plan;
+    }
+    let height = px(limits::TITLE_HEIGHT).min(frame.size.height);
+    let mut size = frame.size;
+    size.height -= height;
+    plan = Plan::new(layout, size, usage, notices);
+    plan.widgets.retain(|(w, _)| *w != Widget::Voice);
+    plan.panes.origin.y += height;
+    for (_, r) in &mut plan.widgets {
+        r.origin.y += height;
+    }
+    plan.widgets.push((
+        Widget::Voice,
+        Bounds::new(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(frame.size.width, height),
+        ),
+    ));
+    plan
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if self.display.detached {
@@ -187,8 +220,21 @@ impl Render for Desktop {
             return div();
         }
         let frame = frame::Frame::new(window);
-        let content = self.content(&frame, window, cx);
-        frame.draw(content, window, cx)
+        let compact = self
+            .display
+            .destination()
+            .filter(|d| d.collapsed)
+            .map(|_| menus::compact_layout(&self.layout));
+        let plan = window_plan(
+            compact.as_ref().unwrap_or(&self.layout),
+            &frame,
+            !self.display.accounts.is_empty(),
+            !self.dismissed_startup && !self.display.startup.is_empty(),
+        );
+        let title_voice =
+            !plan.widgets.iter().any(|(w, _)| *w == Widget::Voice) && self.display.dialog.is_none();
+        let content = self.content(&frame, plan, window, cx);
+        frame.draw(content, title_voice.then_some(self), window, cx)
     }
 }
 
@@ -196,6 +242,7 @@ impl Desktop {
     fn content(
         &mut self,
         frame: &frame::Frame,
+        mut plan: Plan,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> gpui::Div {
@@ -219,17 +266,6 @@ impl Desktop {
         let metrics = Grid::new(window);
         let viewport = frame.size;
         self.live.viewport = viewport;
-        let compact = self
-            .display
-            .destination()
-            .filter(|d| d.collapsed)
-            .map(|_| menus::compact_layout(&self.layout));
-        let plan = Plan::new(
-            compact.as_ref().unwrap_or(&self.layout),
-            viewport,
-            !self.display.accounts.is_empty(),
-            !self.dismissed_startup && !self.display.startup.is_empty(),
-        );
         let grid = metrics.geometry(plan.panes.size);
         if grid != self.grid {
             self.grid = grid;
@@ -238,12 +274,8 @@ impl Desktop {
         if let Some(dialog) = &self.display.dialog {
             return self.dialog(dialog, cx);
         }
-        if (self.display.nav.machines.is_empty() && !self.master.open)
-            || self.display.question.is_some()
-        {
-            let root = self.panes(metrics, cx, true);
-            return self.with_voice(self.with_layout_error(root, viewport), cx);
-        }
+        let prompt = (self.display.nav.machines.is_empty() && !self.master.open)
+            || self.display.question.is_some();
         let style = self.layout.style;
         let mut root = div()
             .size_full()
@@ -263,6 +295,19 @@ impl Desktop {
                 .overflow_hidden()
                 .bg(rgb(style.chrome))
         };
+        // Approval and connection prompts replace the Lua tree, including
+        // any custom voice placement. Keep a fixed row above their content.
+        if prompt || (self.master.open && self.reviewing()) {
+            plan.widgets.retain(|(w, _)| *w == Widget::Voice);
+            plan.panes = Bounds::new(gpui::point(px(0.), px(0.)), viewport);
+            if let Some((_, bounds)) = plan.widgets.first_mut() {
+                let height = px(limits::TITLE_HEIGHT).min(viewport.height);
+                *bounds = Bounds::new(plan.panes.origin, gpui::size(viewport.width, height));
+                plan.panes.origin.y += height;
+                plan.panes.size.height -= height;
+            }
+        }
+        let mut chat_tabs = false;
         let mut startup = true;
         for (widget, bounds) in plan.widgets {
             if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
@@ -273,6 +318,18 @@ impl Desktop {
                 Widget::Sidebar | Widget::Agents | Widget::Machines | Widget::Workspaces => {
                     let scroll = self.scrolls.entry(widget).or_default().clone();
                     d.child(self.sidebar(cx, widget, &scroll))
+                }
+                Widget::Voice => d.child(self.voice_bar(bounds.size.width, cx)),
+                Widget::Tabs
+                    if self.master.open
+                        && bounds.size.width >= px(300.)
+                        && bounds.size.height >= px(28.) =>
+                {
+                    chat_tabs = true;
+                    d.flex()
+                        .items_center()
+                        .child(self.chat_tabs(cx).flex_1().min_w_0())
+                        .child(self.command_launcher(cx))
                 }
                 Widget::Tabs => d.child(self.tabs(bounds.size.width, cx)),
                 Widget::Usage => d.child(usage::usage(
@@ -300,8 +357,17 @@ impl Desktop {
             };
             root = root.child(child);
         }
+        if prompt {
+            root = root.child(slot(plan.panes).child(self.panes(metrics, cx, true)));
+            return self.with_voice(self.with_layout_error(root, viewport), cx);
+        }
         if self.master.open {
-            root = root.child(slot(plan.panes).child(self.chat(frame.origin, cx)));
+            root = root.child(slot(plan.panes).child(self.chat(
+                frame.origin + plan.panes.origin,
+                chat_tabs,
+                plan.panes.size,
+                cx,
+            )));
             if let Some(text) = message {
                 root = root.child(
                     div()
@@ -550,7 +616,8 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             },
             move |window, cx| {
                 window.set_window_title("shepr");
-                cx.new(|cx| Desktop::new(startup, reaper, initial, window, cx))
+                let desktop = cx.new(|cx| Desktop::new(startup, reaper, initial, window, cx));
+                cx.new(|_| voice::Root(desktop))
             },
         );
         cx.spawn(async move |_| {

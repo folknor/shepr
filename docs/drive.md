@@ -180,7 +180,12 @@ text to Master or an agent can share it with its provider.
 | Focused pane or open chat | Ctrl+Shift+Space | Ctrl+Shift+D |
 | Selected Master conversation, even from a pane | Ctrl+Alt+Space | Ctrl+Alt+M |
 
-Use Ctrl+Shift+G between recordings to switch from Norsk to English or
+The waveform follows microphone level. The destination is fixed at press.
+In the selected target chat an empty message box shows tentative words.
+It follows the latest words. Typing hides this preview. Existing drafts
+and panes receive no interim text.
+
+Click the language or use Ctrl+Shift+G between recordings to switch from Norsk to English or
 back. Mic or Ctrl+Shift+I lists inputs. Choose a named source if default
 fails. System default and named PipeWire sources come first. ALSA card
 inputs can be busy while the desktop holds the card. Reopen to refresh.
@@ -194,13 +199,15 @@ even while finishing. Losing focus during capture ends it without sending.
   A hidden decision, changed chat or revision, busy chat or existing draft
   keeps text in the original conversation for review. After interruption,
   failure or the two-minute limit, check for a partial draft.
-- Compare the final text in the voice panel with the order, action and
-  receipt in Master. Queued only means the window submitted it locally.
-  Copy saves text to the clipboard. Copy status copies the message,
-  including any error, separately. Escape dismisses a result and reveals
-  the preceding one. Undismissed results last until the window closes.
+- Check the pane or Master history after finishing. The strip clears
+  on local submission, before any remote confirmation. Check the order,
+  action and receipt in Master.
+- Scroll the strip for long errors and recovery text. Copy takes only
+  the words. Copy status (Copy err in a narrow window) takes the full
+  diagnostic. Escape dismisses the latest result and reveals any earlier
+  one. Undismissed results last until the window closes.
 
-Scroll long messages in the voice panel. For capture or input list
+For capture or input list
 failures look for `client.dictation` in
 `$XDG_STATE_HOME/shepr-client/gui/shepr-gui.log`. The state home defaults
 to `~/.local/state`. Debug builds use `shepr-dev-client` instead.

@@ -1,11 +1,14 @@
 //! Window-local dictation. A single press owns its destination, control
 //! and update channel. Only a complete, uncancelled result can leave here.
+mod bar;
 mod devices;
+mod meter;
+pub(crate) use meter::Root;
 mod worker;
 use devices::Device;
 
 use crate::{Action, Desktop};
-use gpui::{ClipboardItem, Context, Div, Keystroke, div, prelude::*, px, rgb};
+use gpui::{Context, Div, Keystroke, prelude::*};
 use shepr_client::{WindowAction, WindowDestination, WindowInput};
 use shepr_protocol::ClientKeyKind as Kind;
 use shepr_voice::{Control, Language, Outcome, Progress};
@@ -20,9 +23,10 @@ enum Target {
 impl Target {
     fn label(&self) -> String {
         match self {
-            Self::Master((_, Some(_))) => "Master   Finish to send".into(),
-            Self::Master(_) => "Master   Draft only".into(),
-            Self::Pane(_, label) => format!("Pane on {label}"),
+            Self::Master((_, Some(_))) => "Master send".into(),
+            Self::Master(_) => "Master draft".into(),
+            Self::Pane(None, _) => "Copy only".into(),
+            Self::Pane(Some(_), label) => format!("Pane {label}"),
         }
     }
 }
@@ -31,6 +35,8 @@ struct Recording {
     target: Target,
     control: Arc<Control>,
     held: bool,
+    master_key: bool,
+    meter: gpui::Entity<meter::Meter>,
     ending: bool,
     cancelled: bool,
 }
@@ -97,6 +103,11 @@ fn single_line(text: &str) -> String {
         .join(" ")
 }
 
+struct ResultText {
+    text: String,
+    problem: Option<String>,
+}
+
 pub(super) struct Dictation {
     worker: Worker,
     device: Device,
@@ -104,10 +115,11 @@ pub(super) struct Dictation {
     scan: Option<gpui::Task<()>>,
     recording: Option<Recording>,
     english: bool,
-    status: String,
+
     text: String,
-    // Keep undismissed results if a later recording takes over the panel.
-    saved: Vec<(String, String)>,
+    scroll: gpui::ScrollHandle,
+    // Only problems and drafts for review survive the recording.
+    saved: Vec<ResultText>,
     // Suppress repeats and the matching key-up even if modifiers lift first.
     pressed: std::collections::HashMap<String, bool>,
 }
@@ -121,11 +133,28 @@ impl Dictation {
             scan: None,
             recording: None,
             english: false,
-            status: String::new(),
+
             text: String::new(),
+            scroll: Default::default(),
             saved: vec![],
             pressed: Default::default(),
         }
+    }
+
+    pub(crate) fn preview(&self, id: &str) -> Option<&str> {
+        let r = self.recording.as_ref()?;
+        match &r.target {
+            Target::Master((target, _))
+                if !r.cancelled && target == id && !self.text.is_empty() =>
+            {
+                Some(&self.text)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.recording.is_none() && self.saved.is_empty()
     }
 
     pub(super) fn cancel(&mut self) {
@@ -160,12 +189,14 @@ impl Dictation {
     fn stop(&mut self, cancel: bool) {
         if let Some(r) = &mut self.recording {
             r.stop(cancel);
-            self.status = if cancel {
-                "Cancelling".into()
-            } else {
-                format!("Finishing   {}", r.target.label())
-            };
         }
+    }
+
+    fn retain_result(&mut self, problem: Option<String>) {
+        self.saved.push(ResultText {
+            text: std::mem::take(&mut self.text),
+            problem,
+        });
     }
 
     fn dismiss(&mut self) {
@@ -174,7 +205,8 @@ impl Dictation {
         } else if self.recording.is_some() {
             self.stop(true);
         } else {
-            (self.status, self.text) = self.saved.pop().unwrap_or_default();
+            self.scroll = Default::default();
+            self.saved.pop();
         }
     }
 
@@ -254,10 +286,7 @@ impl Desktop {
         if action == Shortcut::Dismiss && self.menus.open() && self.voice.recording.is_none() {
             return false;
         }
-        if action == Shortcut::Dismiss
-            && self.voice.status.is_empty()
-            && self.voice.picker.is_none()
-        {
+        if action == Shortcut::Dismiss && self.voice.idle() && self.voice.picker.is_none() {
             return false;
         }
         if kind != Kind::Press {
@@ -270,15 +299,12 @@ impl Desktop {
             Shortcut::Language => {
                 if self.voice.recording.is_none() {
                     self.voice.english = !self.voice.english;
-                    if self.voice.text.is_empty() {
-                        self.voice.status = "Dictation language".into();
-                    }
                 }
             }
             Shortcut::Hold(master) | Shortcut::Toggle(master) => {
                 let held = matches!(action, Shortcut::Hold(_));
                 if self.voice.recording.is_none() {
-                    self.start_voice(master || self.master.open, held, cx);
+                    self.start_voice(master, held, cx);
                 } else if !held
                     && self
                         .voice
@@ -310,11 +336,11 @@ impl Desktop {
         .then(|| shown.destination.clone())
     }
 
-    fn start_voice(&mut self, master: bool, held: bool, cx: &mut Context<'_, Self>) {
+    fn start_voice(&mut self, master_key: bool, held: bool, cx: &mut Context<'_, Self>) {
         if self.voice.picker.is_some() {
             self.voice.dismiss();
         }
-        let target = if master {
+        let target = if master_key || self.master.open {
             self.master.speech_target().map(Target::Master)
         } else {
             let pane = self.pane_destination();
@@ -327,13 +353,15 @@ impl Desktop {
             pane.zip(machine)
                 .map(|(destination, m)| Target::Pane(Some(destination), m.label.clone()))
         };
+        self.voice.scroll = Default::default();
         let Some(target) = target else {
             worker::failure(
                 &self.voice.device.pcm,
                 "select target",
                 "No draft or pane available",
             );
-            self.voice.status = "No draft or pane available".into();
+            self.voice
+                .retain_result(Some("No draft or pane available".into()));
             return;
         };
         let control = Arc::new(Control::default());
@@ -343,21 +371,18 @@ impl Desktop {
             Language::NORWEGIAN
         };
         let device = self.voice.device.pcm.clone();
-        let mut rx = self
-            .voice
-            .worker
-            .start(Arc::clone(&control), device.clone(), language);
-        if !self.voice.text.is_empty() {
-            self.voice.saved.push((
-                std::mem::take(&mut self.voice.status),
-                std::mem::take(&mut self.voice.text),
-            ));
-        }
-        self.voice.status = format!("Starting   {}", target.label());
+        let (meter, levels) = meter::Meter::start(cx);
+        let mut rx =
+            self.voice
+                .worker
+                .start(Arc::clone(&control), device.clone(), language, levels);
+
         self.voice.recording = Some(Recording {
             target,
             control,
             held,
+            meter,
+            master_key,
             ending: false,
             cancelled: false,
         });
@@ -396,17 +421,13 @@ impl Desktop {
             return;
         };
         match update {
-            Update::Starting => {}
+            Update::Starting | Update::Live(Progress::Level(_) | Progress::Recording) => {}
             Update::Live(_) if r.ending => {}
-            Update::Live(Progress::Recording) => {
-                v.status = format!("Recording   {}", r.target.label());
-            }
             Update::Live(Progress::Finalizing) => v.stop(false),
             Update::Live(Progress::Preview {
                 committed,
                 tentative,
             }) => {
-                v.status = format!("Recording   {}", r.target.label());
                 v.text = single_line(&format!("{committed} {tentative}"));
             }
             Update::Done(result, heard) => {
@@ -415,79 +436,78 @@ impl Desktop {
                 };
                 if r.cancelled || matches!(result, Ok(Outcome::Cancelled)) {
                     v.text.clear();
-                    v.dismiss();
+                    v.scroll = Default::default();
                     return;
                 }
-                if let Target::Master((id, revision)) = r.target {
-                    let (text, reason) = transcript(
-                        result,
-                        if heard.is_empty() {
-                            std::mem::take(&mut v.text)
-                        } else {
-                            heard
-                        },
-                    );
-                    v.text = text;
-                    v.status = if v.text.is_empty() {
-                        format!("{}   Nothing sent", reason.unwrap_or_default())
-                    } else if self.master.speech(
-                        &id,
-                        revision.filter(|_| {
-                            r.ending && reason.is_none() && self.display.dialog.is_none()
-                        }),
-                        &v.text,
-                    ) {
-                        "Master   Queued".into()
+                let (text, reason) = transcript(
+                    result,
+                    if heard.is_empty() {
+                        std::mem::take(&mut v.text)
                     } else {
-                        format!(
-                            "{}   Master draft kept. Review and send with Enter.",
-                            reason.unwrap_or_default()
-                        )
-                    };
+                        heard
+                    },
+                );
+                v.text = text;
+                v.scroll = Default::default();
+                if v.text.is_empty() {
+                    v.retain_result(reason);
                     return;
                 }
-                v.text.clear();
-                match result {
-                    Ok(Outcome::Cancelled) => v.dismiss(),
-                    Ok(Outcome::NoSpeech) => v.status = "No speech".into(),
-                    Err(error) => v.status = error,
-                    Ok(Outcome::Text(text)) => {
-                        v.text = single_line(&text);
-                        if v.text.is_empty() {
-                            v.dismiss();
+                match r.target {
+                    Target::Master((id, revision)) => {
+                        if !self.master.speech(
+                            &id,
+                            revision.filter(|_| {
+                                r.ending && reason.is_none() && self.display.dialog.is_none()
+                            }),
+                            &v.text,
+                        ) {
+                            // A visible draft is already editable and scrollable.
+                            // Keep a recovery copy for hidden targets and failures.
+                            if reason.is_none()
+                                && self.master.open
+                                && self.master.active_id().as_ref() == Some(&id)
+                            {
+                                v.text.clear();
+                            } else {
+                                v.retain_result(
+                                    reason.map(|message| format!("{message}. Review Master draft")),
+                                );
+                            }
                             return;
                         }
-                        v.status = match r.target {
-                            Target::Master(_) => unreachable!("handled above"),
-                            Target::Pane(destination, label) => {
-                                // A queued paste has no receipt. Never infer delivery
-                                // from the local channel accepting the action.
-                                if let Some(destination) = destination
-                                    && current.as_ref() == Some(&destination)
-                                    && self.display.nav.machines.iter().any(|m| {
-                                        m.selected && m.label == label && m.target.is_some()
-                                    })
-                                    && self
-                                        .actions
-                                        .send(Action::Dispatch(WindowAction::Host(
-                                            destination,
-                                            WindowInput::Paste(v.text.clone()),
-                                        )))
-                                        .is_ok()
-                                {
-                                    format!("Pane on {label}   Check paste before sending")
-                                } else {
-                                    worker::failure(
-                                        &v.device.pcm,
-                                        "paste",
-                                        "Pane changed or unavailable",
-                                    );
-                                    "Pane changed or unavailable   Copy to recover".into()
-                                }
-                            }
-                        };
+                    }
+                    Target::Pane(destination, label) => {
+                        if let Some(message) = reason {
+                            v.retain_result(Some(format!("{message}. Nothing pasted")));
+                            return;
+                        }
+                        if !destination.is_some_and(|destination| {
+                            current.as_ref() == Some(&destination)
+                                && self
+                                    .display
+                                    .nav
+                                    .machines
+                                    .iter()
+                                    .any(|m| m.selected && m.label == label && m.target.is_some())
+                                && self
+                                    .actions
+                                    .send(Action::Dispatch(WindowAction::Host(
+                                        destination,
+                                        WindowInput::Paste(v.text.clone()),
+                                    )))
+                                    .is_ok()
+                        }) {
+                            worker::failure(&v.device.pcm, "paste", "Pane changed or unavailable");
+                            v.retain_result(Some(
+                                "Pane changed or unavailable. Copy to recover".into(),
+                            ));
+                            return;
+                        }
                     }
                 }
+                // Submission is local. The chat and pane show what actually arrived.
+                v.text.clear();
             }
         }
     }
@@ -505,180 +525,36 @@ impl Desktop {
                     cx.stop_propagation();
                 }
             }));
-        let v = &self.voice;
-        if v.status.is_empty() && v.picker.is_none() {
-            return root;
+        if self.voice.picker.is_some() {
+            root.child(gpui::deferred(self.microphone_menu(cx)).with_priority(1))
+        } else {
+            root
         }
-        let live = v.recording.is_some();
-        let accent = if live { 0xff857a } else { 0x83cfed };
-        let button = |id: &'static str| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(0x334155))
-                .hover(|s| s.bg(rgb(0x475569)))
-        };
-        let mut controls = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .child(div().flex_1().text_color(rgb(accent)).child(v.language()));
-        if !v.saved.is_empty() {
-            controls = controls.child(format!("{} saved", v.saved.len()));
-        }
-        if !live {
-            controls = controls.child(
-                button("mic")
-                    .child(if v.picker.is_some() { "Back" } else { "Mic" })
-                    .on_click(cx.listener(|d, _, _, cx| d.microphones(cx))),
-            );
-        }
-        if live {
-            controls = controls.child(button("voice-stop").child("Finish").on_click(cx.listener(
-                |d, _, _, cx| {
-                    d.voice.stop(false);
-                    cx.notify();
-                },
-            )));
-        } else if !v.text.is_empty() && v.picker.is_none() {
-            controls = controls.child(button("voice-copy").child("Copy").on_click(cx.listener(
-                |d, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(d.voice.text.clone()));
-                },
-            )));
-        }
-        if !live && v.picker.is_none() {
-            let status = v.status.clone();
-            controls = controls.child(button("voice-status-copy").child("Copy status").on_click(
-                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(status.clone())),
-            ));
-        }
-        if v.picker.is_none() {
-            controls = controls.child(
-                button("voice-close")
-                    .child(if live { "Cancel  Esc" } else { "Dismiss  Esc" })
-                    .on_click(cx.listener(|d, _, _, cx| {
-                        d.voice.dismiss();
-                        cx.notify();
-                    })),
-            );
-        }
-        let mut inputs = div();
-        if let Some(choices) = &v.picker {
-            if choices.is_empty() {
-                inputs = inputs.child("Looking for microphones...");
-            } else if choices.len() == 1 {
-                inputs = inputs.child("No named inputs found. Check PipeWire and ALSA.");
-            }
-            for (index, device) in choices.iter().enumerate() {
-                let selected = v.device.pcm == device.pcm;
-                let choice = device.clone();
-                inputs = inputs.child(
-                    div()
-                        .id(("input", index))
-                        .cursor_pointer()
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .when(selected, |row| row.bg(rgb(0x334155)))
-                        .hover(|row| row.bg(rgb(0x475569)))
-                        .child(div().child(device.label.clone()))
-                        .when(device.pcm.starts_with("pipewire:"), |row| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xaec2d5))
-                                    .child(device.pcm.clone()),
-                            )
-                        })
-                        .on_click(cx.listener(move |d, _, _, cx| {
-                            d.voice.device = choice.clone();
-                            d.voice.dismiss();
-                            if d.voice.text.is_empty() {
-                                d.voice.status = "Microphone selected".into();
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
-        }
-        // Review is deferred above the Lua tree. Keep recording status
-        // and cancellation controls visible during an approval as well.
-        root.child(
-            gpui::deferred(
-                div()
-                    .absolute()
-                    .when(self.master.open, |panel| {
-                        panel.top((self.live.viewport.height - px(240.)).clamp(px(8.), px(96.)))
-                    })
-                    .when(!self.master.open, Div::bottom_4)
-                    .right_4()
-                    .left_4()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("dictation")
-                            .occlude()
-                            .w(px(520.))
-                            .max_w_full()
-                            .rounded_lg()
-                            .shadow_lg()
-                            .border_1()
-                            .border_color(rgb(accent))
-                            .bg(rgb(0x182331))
-                            .text_color(rgb(0xe5edf5))
-                            .text_size(px(14.))
-                            .line_height(px(21.))
-                            .p_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id(if v.picker.is_some() {
-                                        "microphones"
-                                    } else {
-                                        "voice-body"
-                                    })
-                                    .max_h(self.live.viewport.height * 0.48)
-                                    .overflow_y_scroll()
-                                    .overflow_x_scroll()
-                                    .child(div().text_color(rgb(accent)).child(
-                                        if v.picker.is_some() {
-                                            "Choose a microphone".into()
-                                        } else {
-                                            v.status.clone()
-                                        },
-                                    ))
-                                    .when(v.picker.is_some(), |panel| panel.child(inputs))
-                                    .when(v.picker.is_none(), |panel| {
-                                        panel.child(
-                                            div()
-                                                .truncate()
-                                                .text_color(rgb(0xaec2d5))
-                                                .child(v.device.label.clone()),
-                                        )
-                                    })
-                                    .when(!v.text.is_empty() && v.picker.is_none(), |panel| {
-                                        panel.child(div().child(v.text.clone()))
-                                    }),
-                            )
-                            .child(controls),
-                    ),
-            )
-            .with_priority(1),
-        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_and_review_text_survive_picker_and_newer_results() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let mut voice = Dictation::new();
+        voice.retain_result(Some("missing device".into()));
+        voice.text = "review".into();
+        voice.retain_result(None);
+        voice.picker = Some(vec![]);
+        voice.dismiss();
+        assert_eq!(voice.saved.len(), 2);
+        assert_eq!(voice.saved[1].text, "review");
+        assert!(voice.text.is_empty());
+        voice.dismiss();
+        assert_eq!(voice.saved[0].problem.as_deref(), Some("missing device"));
+        assert!(!voice.idle());
+        voice.dismiss();
+        assert!(voice.idle());
+    }
 
     #[test]
     fn only_complete_speech_can_send() {

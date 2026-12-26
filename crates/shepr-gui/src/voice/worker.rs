@@ -20,6 +20,7 @@ struct Job {
     control: Arc<Control>,
     language: Language,
     progress: watch::Sender<Update>,
+    levels: watch::Sender<super::meter::Levels>,
 }
 
 pub(super) struct Worker {
@@ -75,6 +76,17 @@ impl Worker {
                 let result = match &mut voice {
                     Ok(engine) => engine
                         .record(&job.device, job.language, &job.control, |p| {
+                            if let Progress::Level(level) = p {
+                                // Compress peaks and smooth the release. A separate
+                                // channel cannot displace a preview or final result.
+                                job.levels.send_modify(|history| {
+                                    let previous = history[history.len() - 1];
+                                    let next = (level * 6.).min(1.).sqrt();
+                                    history.rotate_left(1);
+                                    history[history.len() - 1] = next.max(previous * 0.82);
+                                });
+                                return;
+                            }
                             remember_preview(&mut heard, &p);
                             job.progress.send_replace(Update::Live(p));
                         })
@@ -117,6 +129,7 @@ impl Worker {
         control: Arc<Control>,
         device: String,
         language: Language,
+        levels: watch::Sender<super::meter::Levels>,
     ) -> watch::Receiver<Update> {
         let (progress, rx) = watch::channel(Update::Starting);
         if let Some(jobs) = &self.jobs {
@@ -125,6 +138,7 @@ impl Worker {
                 control,
                 language,
                 progress,
+                levels,
             });
         }
         rx

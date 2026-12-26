@@ -114,7 +114,7 @@ return {
 ## Widgets
 
 Use each name at most once. Only `panes` is required. Omission hides a
-widget in this layout. Rust owns widget contents and input.
+widget except for automatic placement of voice. Rust owns widget contents and input.
 
 | Name | Contents |
 |---|---|
@@ -123,11 +123,23 @@ widget in this layout. Rust owns widget contents and input.
 | `workspaces` | Workspaces with their host names |
 | `agents` | Ordered agents across all machines |
 | `master` | Master entry and combined state (Ctrl+Shift+M also opens it) |
-| `tabs` | Tabs for the selected machine |
+| `tabs` | Workspace tabs or, in Master, conversation tabs and Commands |
+| `voice` | Dictation level, destination, language, microphone and recovery |
 | `panes` | Active content, either the pane grid or master conversations |
 | `status` | Window and connection status |
 | `usage` | Account limits |
 | `notices` | Startup notice with Dismiss, otherwise collapsed |
+
+With no `voice` widget, dictation shares the title bar where shepr draws
+one. Otherwise it reserves a fixed row at the top. To move it, put
+`{ widget = "voice", px = 28 }` in a wide column. Allow at least 180 by
+28 pixels. Smaller slots use automatic placement. Full-window review
+and restart prompts keep dictation at the top. Recording never resizes
+the grid. See `shepr man drive` for keys and delivery rules.
+
+In Master a tab slot at least 300 by 28 replaces the chat's own tab row.
+Panes returns to the selected workspace. Commands opens the pane menu.
+Without a usable slot, chat still has conversation tabs.
 
 Use either `sidebar` or any subset of `machines`, `workspaces` and `agents`.
 Each list scrolls independently. Empty usage and groups with no visible
@@ -136,7 +148,8 @@ overlay. While in chat the terminal disconnect overlay is hidden. Keep
 `machines` or `sidebar` and `status` visible to follow connections.
 Master reports its own local connection errors. Return to panes to see
 terminal messages. Login, restart and layout recovery work without widgets.
-If panes would get less than 160 by 84, the grid takes the whole window.
+If panes would get less than 160 by 84, the grid takes the space below
+the automatic voice controls.
 
 ## Choosing a workspace
 
@@ -190,10 +203,10 @@ They cannot change terminal cells, fonts in panes, key bindings or prompts.
 Try these complete scripts in the source tree under `examples/layout/`.
 
 - `right.lua` moves navigation to the right with agents above workspaces
-  and puts tabs below the grid. Below 700 pixels only grid and tabs remain.
-- `compact.lua` uses tight rows, no workspace list, a status line and a
-  panes-only view on narrow or short windows.
-- `strip.lua` puts usage across the top and tabs below, without a sidebar.
+  and puts tabs below the grid. Below 700 pixels only grid, tabs and automatic voice remain.
+- `compact.lua` uses tight rows, no workspace list, a status line and the
+  grid with automatic voice on narrow or short windows.
+- `strip.lua` puts usage across the top and voice and tabs below, without a sidebar.
 
 ## Node rules
 

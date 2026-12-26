@@ -68,6 +68,10 @@ fn layout_reports_paths_and_shape_errors() {
             "root.row[2]: unknown widget",
         ),
         ("return {row={'panes','panes'}}", "already at root.row[1]"),
+        (
+            "return {column={'voice','panes','voice'}}",
+            "duplicate 'voice'",
+        ),
         ("return {row={}}", "at least one"),
         ("return {row={[2]='panes'}}", "root.row[1]: missing"),
         ("return {column={'panes',x=true}}", "numeric keys"),

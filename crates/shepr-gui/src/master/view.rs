@@ -347,7 +347,7 @@ impl Desktop {
         list
     }
 
-    fn reviewing(&self) -> bool {
+    pub(crate) fn reviewing(&self) -> bool {
         self.master
             .chats
             .get(self.master.active)
@@ -365,12 +365,18 @@ impl Desktop {
     // The parent slot is clipped to Lua geometry. Defer this layer so
     // review gets the entire window, above diagnostics. A login dialog
     // replaces the window tree before the chat is even constructed.
-    pub(crate) fn chat(&self, origin: gpui::Point<gpui::Pixels>, cx: &Context<'_, Self>) -> Div {
-        let chat = self.conversation(cx);
+    pub(crate) fn chat(
+        &self,
+        origin: gpui::Point<gpui::Pixels>,
+        tabs: bool,
+        size: crate::layout::Viewport,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let chat = self.conversation(tabs, size, cx);
         if !self.reviewing() {
             return chat;
         }
-        let size = self.live.viewport;
+
         div().child(gpui::deferred(
             gpui::anchored().position(origin).child(
                 chat.w(size.width)
@@ -381,7 +387,7 @@ impl Desktop {
         ))
     }
 
-    fn conversation(&self, cx: &Context<'_, Self>) -> Div {
+    pub(crate) fn chat_tabs(&self, cx: &Context<'_, Self>) -> Div {
         let m = &self.master;
         let style = self.chat_style();
         let mut tabs = div()
@@ -402,7 +408,7 @@ impl Desktop {
                     .id(("chat", i))
                     .flex_none()
                     .w(px(174.))
-                    .h(px(38.))
+                    .h(px(34.))
                     .px_3()
                     .cursor_pointer()
                     .when(m.active == i, |d| {
@@ -420,7 +426,7 @@ impl Desktop {
                     })),
             );
         }
-        let bar = line()
+        line()
             .flex_none()
             .bg(rgb(style.chrome))
             .child(tabs)
@@ -444,7 +450,17 @@ impl Desktop {
                     .cursor_pointer()
                     .child("Panes")
                     .on_click(cx.listener(|this, _, _, cx| this.show_master(false, cx))),
-            );
+            )
+    }
+
+    fn conversation(
+        &self,
+        tabs: bool,
+        size: crate::layout::Viewport,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let m = &self.master;
+        let style = self.chat_style();
         let mut root = self
             .keys(
                 div()
@@ -456,46 +472,13 @@ impl Desktop {
                     .line_height(px(22.)),
                 cx,
             )
-            .child(bar);
+            .when(!tabs, |root| root.child(self.chat_tabs(cx)));
         if !m.error.is_empty() {
             root = root.child(div().text_color(rgb(style.blocked)).child(m.error.clone()));
         }
         let Some(t) = m.chats.get(m.active) else {
             return root;
         };
-        if !self.reviewing() && !m.runtime.directory.is_empty() {
-            let report = m.runtime.reports.get(&t.id);
-            let model = report
-                .and_then(|r| r.model.as_deref())
-                .unwrap_or("Model not reported");
-            let effort = if let Some(level) = report.and_then(|r| r.effort.as_deref()) {
-                format!("Effort {level}")
-            } else if let Some(level) = &m.runtime.requested_effort {
-                format!("Effort requested: {level}")
-            } else {
-                "Effort from Claude Code settings".into()
-            };
-            root = root.child(
-                muted(style)
-                    .id("master-runtime")
-                    .flex_none()
-                    .px_5()
-                    .py_1()
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(style.text)))
-                    .child(format!(
-                        "{model}    {effort}    {} folder",
-                        if m.show_folder { "Hide" } else { "Show" }
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.master.show_folder = !this.master.show_folder;
-                        cx.notify();
-                    })),
-            );
-            if m.show_folder {
-                root = root.child(muted(style).px_5().child(m.runtime.directory.clone()));
-            }
-        }
         if !t.warning.is_empty() {
             root = root.child(
                 div()
@@ -520,13 +503,16 @@ impl Desktop {
         if let Some(Event::Approval { action }) = t.events.last()
             && t.latest()
         {
-            root = root.child(self.review(t, action, cx));
+            root = root.child(self.review(t, action, size, cx));
         }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let empty = t.draft.is_empty() && self.marked.is_empty();
         // Keep a final line for the caret even after a trailing newline.
-        let text = if empty && self.reviewing() {
+        let preview = self.voice.preview(&t.id).filter(|_| empty);
+        let text = if let Some(words) = preview {
+            words.to_owned()
+        } else if empty && self.reviewing() {
             "Reply yes or no".to_owned()
         } else if empty {
             "Message the master...".to_owned()
@@ -542,11 +528,22 @@ impl Desktop {
         let layout = text.layout().clone();
         let hit = layout.clone();
         let caret = t.caret + self.marked.len();
+        // Interim words are a one-line placeholder, never editor input.
+        // The real caret and per-chat scroll position stay untouched.
         let scroll = t.editor.clone();
+        let showing_preview = preview.is_some();
 
         let editor = div()
-            .id("draft")
-            .track_scroll(&scroll)
+            .id(if showing_preview { "preview" } else { "draft" })
+            .when_else(
+                showing_preview,
+                |d| {
+                    d.overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
+                },
+                |d| d.track_scroll(&scroll).overflow_y_scroll(),
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
@@ -566,7 +563,6 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .max_h(px(if self.reviewing() { 44. } else { 132. }))
-            .overflow_y_scroll()
             .when(empty, |d| d.text_color(rgb(style.muted)))
             .child(text)
             .child(
@@ -574,7 +570,7 @@ impl Desktop {
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
                         let mut input = bounds;
-                        if let Some(pos) = layout.position_for_index(caret) {
+                        if !showing_preview && let Some(pos) = layout.position_for_index(caret) {
                             input =
                                 gpui::Bounds::new(pos, gpui::size(px(2.), layout.line_height()));
                             window.paint_quad(gpui::fill(input, rgb(0x89d7ff)));
@@ -617,6 +613,55 @@ impl Desktop {
                     })),
             );
         }
+        let mut footer = div().mt_1();
+        let runtime = !self.reviewing() && !m.runtime.directory.is_empty();
+        if runtime {
+            let report = m.runtime.reports.get(&t.id);
+            let model = report
+                .and_then(|r| r.model.as_deref())
+                .unwrap_or("Model not reported");
+            let effort = if let Some(level) = report.and_then(|r| r.effort.as_deref()) {
+                format!("Effort {level}")
+            } else if let Some(level) = &m.runtime.requested_effort {
+                format!("Effort requested: {level}")
+            } else {
+                "Effort from Claude Code settings".into()
+            };
+            footer = footer.child(
+                muted(style)
+                    .id("master-runtime")
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(style.text)))
+                    .child(format!(
+                        "{model}    {effort}    {} folder",
+                        if m.show_folder { "Hide" } else { "Show" }
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.master.show_folder = !this.master.show_folder;
+                        cx.notify();
+                    })),
+            );
+            if m.show_folder {
+                footer = footer.child(muted(style).child(m.runtime.directory.clone()));
+            }
+        }
+        let hint = if self.reviewing() {
+            Some("Yes / ja or no / nei")
+        } else if !m.error.is_empty() {
+            Some("Master unavailable. You can keep typing here.")
+        } else if t.state() == State::Working {
+            Some("Master is working. You can draft the next message.")
+        } else if t.before.is_some() {
+            Some("History only. Back to latest to send.")
+        } else if !runtime {
+            Some("Enter to send    Shift+Enter for a new line    Esc for panes")
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            footer = footer.child(muted(style).child(hint));
+        }
         root.child(
             div()
                 .flex_none()
@@ -640,6 +685,9 @@ impl Desktop {
                         .child(
                             div()
                                 .id("send")
+                                .tooltip(|_, cx| cx.new(|_| crate::sidebar::Hint(
+                                    "Enter to send    Shift+Enter for a new line    Esc for panes".into()
+                                )).into())
                                 .px_3()
                                 .py_1()
                                 .rounded_md()
@@ -656,17 +704,7 @@ impl Desktop {
                                 })),
                         ),
                 )
-                .child(muted(style).mt_1().child(if self.reviewing() {
-                    "Yes / ja or no / nei"
-                } else if !m.error.is_empty() {
-                    "Master unavailable. You can keep typing here."
-                } else if t.state() == State::Working {
-                    "Master is working. You can draft the next message."
-                } else if t.before.is_some() {
-                    "History only. Back to latest to send."
-                } else {
-                    "Enter to send    Shift+Enter for a new line    Esc for panes"
-                })),
+                .child(footer),
         )
     }
 }
