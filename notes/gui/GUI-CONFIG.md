@@ -45,3 +45,11 @@
   and Commands for actions, as in herdr-app. No code copied.
 - On Xvfb with US intl, xdotool key ctrl+shift+F12 adds Alt. Verified
   with xev. Use ctrl+shift+96 for that chord and 74 and 75 for F8 and F9.
+
+## Command palette
+
+Commands on the tab strip or Ctrl+Shift+P in terminal mode. A configured
+shortcut wins. The shared binding table supplies commands and labels,
+including unbound actions. Indexed destinations stay in navigation. The
+palette pins the displayed pane and connection and dispatches only from
+terminal mode. Keep layout recovery and the master independent of Lua.

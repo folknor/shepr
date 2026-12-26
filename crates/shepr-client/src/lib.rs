@@ -39,7 +39,8 @@ pub use endpoint::{ClientEndpointId, ClientEndpointStatus};
 pub use errors::LoopExit;
 pub use shell::{
     AgentView, EndpointView, LocationTarget, MachineAction, MachineState, WindowAction,
-    WindowDestination, WindowFrame, WindowInput, WindowReceipt, WindowTarget, WindowView,
+    WindowCommand, WindowDestination, WindowFrame, WindowInput, WindowReceipt, WindowTarget,
+    WindowView,
 };
 
 #[cfg(test)]

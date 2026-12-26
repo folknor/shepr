@@ -13,3 +13,4 @@ pub(crate) const LAYOUT_RETRY: Duration = Duration::from_millis(50);
 pub(crate) const MASTER_STREAM: Duration = Duration::from_millis(100);
 pub(crate) const MASTER_IDLE: Duration = Duration::from_secs(2);
 pub(crate) const MASTER_LABEL: usize = 64;
+pub(crate) const COMMAND_QUERY: usize = 48;

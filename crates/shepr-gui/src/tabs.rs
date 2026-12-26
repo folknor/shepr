@@ -74,7 +74,7 @@ impl Desktop {
             strip = strip.child(self.tab(target.clone(), w, i, next, cx));
         }
         let target = target.clone();
-        root.child(strip).child(
+        root.child(strip).child(self.command_launcher(cx)).child(
             div()
                 .id("add-tab")
                 .flex_none()

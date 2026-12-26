@@ -56,6 +56,11 @@ positions and styles belong in the local Lua layout (see `shepr man layout`).
 No extra TOML section is needed. When sharing a file across builds, use only
 settings understood by the oldest reader, even on hosts without a display.
 
+Choose Commands on the tab strip or press Ctrl+Shift+P in a pane to search
+actions by name or shortcut, including actions with no shortcut. A configured
+binding for that chord takes priority. Use Go to (the `goto` binding) to
+search for a machine, workspace or pane.
+
 A desktop or keyboard layout can intercept function keys before they reach
 the window. In particular Ctrl+Alt+function keys can switch virtual terminals.
 

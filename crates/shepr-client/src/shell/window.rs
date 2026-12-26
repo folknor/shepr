@@ -11,6 +11,38 @@ use shepr_protocol::{
 };
 use shepr_termio::input::raw_input::RawInputEvent as Raw;
 
+use super::state::ClientShellMode;
+use shepr_termio::input::KeybindAction;
+/// A command is a binding, even when the owner has left its shortcut unset.
+#[derive(Clone)]
+pub struct WindowCommand {
+    pub label: &'static str,
+    pub keys: String,
+    binding: KeybindAction,
+}
+
+impl WindowCommand {
+    pub fn list(config: &shepr_config::LiveKeybindConfig) -> Vec<WindowCommand> {
+        let keys = &config.keybinds;
+        let commands;
+        shepr_config::keybinding_rows! {
+            $ window_commands;
+            actions(field = $field, variant = $variant, label = $label)
+            => {
+                commands = vec![$(WindowCommand {
+                    label: $label,
+                    keys: keys.$field.label().unwrap_or_default(),
+                    binding: KeybindAction::$variant,
+                },)*];
+            }
+        }
+        commands
+    }
+    pub fn run(&self, destination: WindowDestination) -> WindowAction {
+        WindowAction::Binding(destination, self.binding)
+    }
+}
+
 /// An action queued on another thread must still name the server and
 /// connection that owned the ids when the user saw them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +57,7 @@ pub struct WindowTarget {
 pub struct WindowDestination {
     target: WindowTarget,
     pane: Option<PublicPaneId>,
+    pub terminal: bool,
 }
 
 pub enum WindowInput {
@@ -63,6 +96,7 @@ impl WindowFrame {
 pub struct WindowReceipt(WindowTarget, Box<super::view::FrameCommit>);
 
 pub enum WindowAction {
+    Binding(WindowDestination, KeybindAction),
     WorkspaceMenu(WindowTarget, shepr_protocol::WorkspaceId),
     Drawn(WindowReceipt),
     Host(WindowDestination, WindowInput),
@@ -188,6 +222,7 @@ impl ClientShellState {
             destination: WindowDestination {
                 target,
                 pane: self.focused_pane_id(),
+                terminal: self.overlay.is_none() && self.mode.is(ClientShellMode::Terminal),
             },
             modal_paste: self.modal_paste_target_active(),
         })
@@ -298,6 +333,14 @@ impl ClientShellState {
             {
                 return self.native_input(event);
             }
+            WindowAction::Binding(destination, binding)
+                if shown(&destination.target)
+                    && destination.pane == self.focused_pane_id()
+                    && self.mode.is(ClientShellMode::Terminal)
+                    && self.overlay.is_none() =>
+            {
+                self.record_binding(&binding, &mut outcome);
+            }
             WindowAction::WorkspaceMenu(target, id) if shown(&target) && self.overlay.is_none() => {
                 self.open_workspace_context_menu(id, 0, 0);
                 outcome.repaint = true;
@@ -393,6 +436,22 @@ mod tests {
     use crate::tests::{endpoints::snapshot, test_generation};
     use shepr_protocol::command::{EndpointAppCommand, PaneTarget};
     use shepr_test_fixtures::ValidatedClientConfigFixture as _;
+
+    #[test]
+    fn palette_includes_actions_without_shortcuts() {
+        let config = shepr_config::ValidatedClientConfig::test_default();
+        let commands = WindowCommand::list(config.live_keybinds());
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.binding == KeybindAction::ClearPane && c.keys.is_empty())
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.binding == KeybindAction::Help && !c.keys.is_empty())
+        );
+    }
 
     #[test]
     fn an_old_window_action_cannot_cross_a_reconnect_to_the_same_boot() {

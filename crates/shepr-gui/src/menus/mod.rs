@@ -1,0 +1,335 @@
+//! Rust-owned popovers stay reachable even when Lua hides the sidebar.
+//! Only the command query lives here. Shell dialogs keep the same editors,
+//! selection, confirmation and endpoint checks as terminal input.
+use crate::{Action, Desktop, terminal};
+use gpui::{
+    Context, Div, FontWeight, Keystroke, MouseButton, ScrollHandle, div, prelude::*, px, rgb, rgba,
+};
+use shepr_client::WindowDestination;
+use shepr_protocol::ClientKeyKind as Kind;
+
+#[derive(Default)]
+pub(super) struct Menus {
+    destination: Option<WindowDestination>,
+    commands: Vec<shepr_client::WindowCommand>,
+    query: String,
+    selected: usize,
+    scroll: ScrollHandle,
+    revealed: Option<usize>,
+}
+
+impl Menus {
+    pub(super) fn open(&self) -> bool {
+        self.destination.is_some()
+    }
+
+    pub(super) fn insert(&mut self, text: &str) {
+        self.query.extend(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .take(crate::limits::COMMAND_QUERY.saturating_sub(self.query.chars().count())),
+        );
+        self.selected = 0;
+    }
+
+    fn reveal(&mut self, index: Option<usize>) {
+        if self.revealed != index {
+            self.revealed = index;
+            if let Some(i) = index {
+                self.scroll.scroll_to_item(i);
+            }
+        }
+    }
+}
+
+fn matches_query(label: &str, keys: &str, query: &str) -> bool {
+    let haystack = format!("{label} {keys}").to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| haystack.contains(word))
+}
+
+impl Desktop {
+    fn open_commands(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(surface) = &self.display.surface
+            && surface.destination.terminal
+            && let Some(keys) = &self.display.nav.bindings
+        {
+            self.menus = Menus {
+                commands: shepr_client::WindowCommand::list(keys),
+                destination: Some(surface.destination.clone()),
+                ..Default::default()
+            };
+            self.marked.clear();
+            cx.notify();
+        }
+    }
+
+    fn run_command(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if let Some(destination) = self.menus.destination.take()
+            && let Some(command) = self.menus.commands.get(index)
+        {
+            let _result = self
+                .actions
+                .send(Action::Dispatch(command.run(destination)));
+        }
+        self.marked.clear();
+        cx.notify();
+    }
+
+    pub(super) fn menu_key(
+        &mut self,
+        k: &Keystroke,
+        kind: Kind,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let m = k.modifiers;
+        if !self.menus.open() {
+            if !(m.control && m.shift && !m.alt && !m.platform && k.key == "p") {
+                return false;
+            }
+            if self
+                .display
+                .surface
+                .as_ref()
+                .is_none_or(|s| !s.destination.terminal)
+                || self.configured(k, kind)
+            {
+                return false;
+            }
+            if kind == Kind::Press {
+                self.open_commands(cx);
+            }
+            return true;
+        }
+        if kind == Kind::Release {
+            return true;
+        }
+        let mut matching = self
+            .menus
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches_query(c.label, &c.keys, &self.menus.query));
+        match k.key.as_str() {
+            "escape" => self.menus = Menus::default(),
+            "enter" | "return" if kind == Kind::Press => {
+                if let Some((index, _)) = matching.nth(self.menus.selected) {
+                    self.run_command(index, cx);
+                }
+            }
+            "up" => self.menus.selected = self.menus.selected.saturating_sub(1),
+            "down" => {
+                self.menus.selected =
+                    (self.menus.selected + 1).min(matching.count().saturating_sub(1));
+            }
+            "backspace" => {
+                self.menus.query.pop();
+                self.menus.selected = 0;
+            }
+            "v" if m.control => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.menus.insert(&text);
+                }
+            }
+            _ if !m.control && !m.platform && !m.alt => {
+                if let Some(text) = &k.key_char {
+                    self.menus.insert(text);
+                }
+            }
+            _ => {}
+        }
+        self.marked.clear();
+        cx.notify();
+        true
+    }
+
+    pub(super) fn command_launcher(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let accent = self.accent();
+        div()
+            .id("commands")
+            .flex_none()
+            .px_2()
+            .cursor_pointer()
+            .text_color(rgb(self.layout.style.muted))
+            .hover(move |s| s.text_color(rgb(accent)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_master(false, cx);
+                this.open_commands(cx);
+            }))
+            .child("Commands")
+    }
+
+    pub(super) fn with_menus(&mut self, root: Div, cx: &Context<'_, Self>) -> Div {
+        let Some(surface) = &self.display.surface else {
+            return root;
+        };
+        if self.master.open {
+            self.menus = Menus::default();
+            return root;
+        }
+        if self
+            .menus
+            .destination
+            .as_ref()
+            .is_some_and(|d| *d != surface.destination || !surface.destination.terminal)
+        {
+            self.menus = Menus::default();
+        }
+        let style = self.layout.style;
+        let accent = self.accent();
+        let card = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .shadow_lg()
+                .bg(rgb(style.chrome))
+                .border_1()
+                .border_color(rgb(style.hover))
+                .max_w_full()
+        };
+        if !self.menus.open() {
+            self.menus.revealed = None;
+            return root;
+        }
+        let mut panel = card().w(px(560.)).max_h_full().overflow_hidden();
+        let mut list = div()
+            .id("menu-list")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .track_scroll(&self.menus.scroll);
+        let mut buttons = div().flex().flex_wrap().justify_end().gap_2();
+        let heading = |title: String| {
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(16.))
+                .child(title)
+        };
+        let row = |i: usize, label: String, detail: String, selected: bool| {
+            div()
+                .id(("choice", i))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .when(selected, |d| {
+                    d.bg(rgb(style.selected)).text_color(rgb(accent))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .max_w(px(250.))
+                        .truncate()
+                        .text_color(rgb(style.muted))
+                        .child(detail),
+                )
+        };
+        self.menus.reveal(Some(self.menus.selected));
+        panel = panel.child(heading("Commands".into())).child(field(
+            &self.menus.query,
+            shepr_term::width::text_width(&self.menus.query)
+                .try_into()
+                .unwrap_or_default(),
+            &self.marked,
+            accent,
+        ));
+        let mut count = 0;
+        for (index, command) in self
+            .menus
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches_query(c.label, &c.keys, &self.menus.query))
+        {
+            list = list.child(
+                row(
+                    index,
+                    command.label.into(),
+                    command.keys.clone(),
+                    self.menus.selected == count,
+                )
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(style.hover)))
+                .on_click(cx.listener(move |this, _, _, cx| this.run_command(index, cx))),
+            );
+            count += 1;
+        }
+        let empty = count == 0;
+        buttons = buttons
+            .text_color(rgb(style.muted))
+            .child("Type to filter    Up / Down    Enter to run    Esc to close");
+        if empty {
+            list = list.child("No matches");
+        }
+        panel = panel.child(list).child(buttons);
+        root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x080e1677))
+                .p_3()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.menus = Menus::default();
+                        cx.notify();
+                    }),
+                )
+                .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())),
+        )
+    }
+}
+
+fn field(text: &str, cursor: u16, marked: &str, accent: u32) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .p_2()
+        .bg(rgb(terminal::BACKGROUND))
+        .rounded_md()
+        .text_size(px(15.))
+        .line_height(px(22.))
+        .overflow_hidden()
+        .child(text.to_owned())
+        .child(
+            div()
+                .absolute()
+                .top(px(8.))
+                .left(px(8. + f32::from(cursor) * 9.))
+                .h(px(20.))
+                .border_l_2()
+                .border_color(rgb(accent))
+                .bg(rgb(terminal::BACKGROUND))
+                .child(marked.to_owned()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_combines_shortcut_and_command_words() {
+        assert!(matches_query("split right", "F12", "f12  SPLIT"));
+        assert!(!matches_query("split down", "F12", "right f12"));
+        let mut menu = Menus::default();
+        menu.insert("s\np\tlit");
+        assert_eq!(menu.query, "split");
+        menu.insert(&"a".repeat(crate::limits::COMMAND_QUERY));
+        assert_eq!(menu.query.chars().count(), crate::limits::COMMAND_QUERY);
+    }
+}

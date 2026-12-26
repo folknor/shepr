@@ -91,7 +91,7 @@ impl Desktop {
         }
     }
 
-    fn configured(&self, k: &Keystroke, kind: Kind) -> bool {
+    pub(super) fn configured(&self, k: &Keystroke, kind: Kind) -> bool {
         self.display.nav.bindings.as_ref().is_some_and(|keys| {
             key(k, kind).is_some_and(|key| shepr_client::WindowFrame::bound(keys, &key))
         })
@@ -103,6 +103,10 @@ impl Desktop {
             if kind == Kind::Press {
                 self.reset_layout();
             }
+            cx.stop_propagation();
+            return;
+        }
+        if !self.master.open && self.menu_key(k, kind, cx) {
             cx.stop_propagation();
             return;
         }
@@ -263,7 +267,9 @@ impl Desktop {
 
     fn commit(&mut self, text: &str, cx: &mut Context<'_, Self>) {
         self.marked.clear();
-        if self.master.open {
+        if self.menus.open() {
+            self.menus.insert(text);
+        } else if self.master.open {
             self.master.commit(text);
         } else if !text.is_empty() {
             self.send_input(WindowInput::Commit(text.to_owned()));
@@ -307,7 +313,7 @@ impl EntityInputHandler for Desktop {
     }
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(text) = item.text() {
-            if self.master.open {
+            if self.master.open || self.menus.open() {
                 self.commit(&text, cx);
             } else {
                 self.send_input(WindowInput::Paste(text));

@@ -6,6 +6,7 @@ mod limits;
 mod live;
 mod login;
 mod master;
+mod menus;
 mod session;
 mod sidebar;
 mod tabs;
@@ -24,6 +25,7 @@ use layout::Plan;
 use shepr_layout::{Layout, Widget};
 
 struct Desktop {
+    menus: menus::Menus,
     voice: voice::Dictation,
     master: master::Master,
     strip: tabs::Strip,
@@ -124,6 +126,7 @@ impl Desktop {
         .detach();
         Self {
             voice: voice::Dictation::new(),
+            menus: Default::default(),
             master: master::Master::new(cx),
             strip: Default::default(),
             scrolls: Default::default(),
@@ -229,6 +232,7 @@ impl Render for Desktop {
         } else {
             root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
         }
+        let root = self.with_menus(root, cx);
         self.with_voice(self.with_layout_error(root, viewport), cx)
     }
 }
@@ -337,7 +341,7 @@ impl Desktop {
                     )
                     .size_full(),
                 );
-            if !self.marked.is_empty() {
+            if !self.marked.is_empty() && !self.menus.open() {
                 root = root.child(
                     div()
                         .absolute()

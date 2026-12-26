@@ -34,8 +34,8 @@ pub(crate) use view::ComposedFrame;
 
 mod window;
 pub use window::{
-    AgentView, EndpointView, WindowAction, WindowDestination, WindowFrame, WindowInput,
-    WindowReceipt, WindowTarget, WindowView,
+    AgentView, EndpointView, WindowAction, WindowCommand, WindowDestination, WindowFrame,
+    WindowInput, WindowReceipt, WindowTarget, WindowView,
 };
 
 #[cfg(test)]
