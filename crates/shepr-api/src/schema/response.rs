@@ -60,6 +60,7 @@ impl DetectionCapture {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseResult {
     MasterList {
+        runtime: super::master::Runtime,
         conversations: Vec<super::master::Conversation>,
     },
     MasterPage(super::master::Page),

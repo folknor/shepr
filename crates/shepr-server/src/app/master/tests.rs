@@ -21,6 +21,7 @@ fn start() -> Action {
 fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
     Service {
+        reports: HashMap::new(),
         ready: None,
         turns: HashMap::new(),
         history: History::open(&directory).expect("open"),
@@ -29,6 +30,8 @@ fn service(dir: &ScratchDir) -> Service {
             drive: |loc| Ok(loc.directory.join("shepr")),
             directory,
             strict: false,
+            model: None,
+            effort: None,
             socket: dir.path().join("socket"),
         }),
         jobs: FuturesUnordered::new(),

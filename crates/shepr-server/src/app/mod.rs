@@ -96,7 +96,7 @@ pub(crate) enum DefaultWorkspace {
 pub(crate) struct App {
     state: AppState,
     master: Option<master::Worker>,
-    master_approve_all: bool,
+    master_session: shepr_config::ValidatedSessionConfig,
     /// Resolve once, so launching a pane never stats the install directory.
     claude_launcher: Option<String>,
     drive: drive::Sessions,
@@ -241,7 +241,7 @@ impl App {
             claude_launcher: shepr_platform::launch_executable()
                 .ok()
                 .and_then(|path| path.into_os_string().into_string().ok()),
-            master_approve_all: config.session().master_approve_all,
+            master_session: config.session().clone(),
             paths,
             restore_notice,
             usage: None,

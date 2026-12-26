@@ -665,6 +665,15 @@ says why.
 | `resume_agents_on_restore` | boolean | `true` | When the server restarts and restores its layout, resume supported agent panes into their own conversations. |
 | `agent_resume_spacing_ms` | integer (milliseconds) | 100 | Time between automatic agent resumes on restore. Fresh shells start together; `0` resumes agents without spacing. |
 | `master_approve_all` | boolean | false | Ask before every master tool request, including observations and layout changes. A send includes its receipt check. See `shepr man drive`. |
+| `master_model` | string | unset | Claude Code model alias or ID for Master, e.g. `"opus"`. Use printable ASCII without spaces or a leading dash. |
+| `master_effort` | string | unset | Master effort, one of `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` or `"ultracode"`. |
+
+Restart the local server to change these options. Each omitted value leaves
+Claude Code's own settings in effect. Only Master receives these flags.
+Support depends on the installed Claude Code and model. Master chat shows
+the model Claude reports and labels the effort source when no level is
+reported. Click the model line to see the fixed working folder, `master`
+under the server data directory.
 
 Resuming needs the agent's session, which shepr learns from the hooks a
 release server installs into each agent's own config at launch, for every

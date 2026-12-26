@@ -45,6 +45,10 @@ pub struct TerminalConfig {
 #[serde(default)]
 pub struct SessionConfig {
     pub master_approve_all: bool,
+    #[serde(deserialize_with = "master_model")]
+    pub master_model: Option<String>,
+    #[serde(deserialize_with = "master_effort")]
+    pub master_effort: Option<String>,
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Shepr session. Default: true.
     pub resume_agents_on_restore: bool,
@@ -57,11 +61,33 @@ pub struct SessionConfig {
     pub agent_resume_spacing: std::time::Duration,
 }
 
+fn master_model<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let name = String::deserialize(d)?;
+    if name.is_empty() || name.starts_with('-') || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(de::Error::custom(
+            "expected a Claude model alias or ID without spaces or a leading dash",
+        ));
+    }
+    Ok(Some(name))
+}
+
+fn master_effort<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let level = String::deserialize(d)?;
+    match level.as_str() {
+        "low" | "medium" | "high" | "xhigh" | "max" | "ultracode" => Ok(Some(level)),
+        _ => Err(de::Error::custom(
+            "expected low, medium, high, xhigh, max or ultracode",
+        )),
+    }
+}
+
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             resume_agents_on_restore: true,
             master_approve_all: false,
+            master_model: None,
+            master_effort: None,
             agent_resume_spacing: crate::limits::DEFAULT_AGENT_RESUME_SPACING,
         }
     }
@@ -579,6 +605,25 @@ copy_on_select = false
 "#;
         let config: ClientConfig = toml::from_str(toml).expect("test precondition");
         assert!(!config.ui.copy_on_select);
+    }
+
+    #[test]
+    fn master_options_are_optional_and_checked() {
+        for setting in [
+            "master_model = ''",
+            "master_model = ' opus'",
+            "master_model = '--help'",
+            "master_effort = 'auto'",
+            "master_effort = 2",
+        ] {
+            assert!(toml::from_str::<ServerConfig>(&format!("[session]\n{setting}")).is_err());
+        }
+        let parsed = toml::from_str::<ServerConfig>(
+            "[session]\nmaster_model = 'opus[1m]'\nmaster_effort = 'xhigh'",
+        )
+        .expect("valid");
+        assert_eq!(parsed.session.master_model.as_deref(), Some("opus[1m]"));
+        assert_eq!(parsed.session.master_effort.as_deref(), Some("xhigh"));
     }
 
     #[test]

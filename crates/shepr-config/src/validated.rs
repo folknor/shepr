@@ -630,6 +630,8 @@ pub struct ValidatedServerUiConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedSessionConfig {
     pub master_approve_all: bool,
+    pub master_model: Option<String>,
+    pub master_effort: Option<String>,
     /// Resume supported agent panes into their own conversations on restore.
     pub resume_agents_on_restore: bool,
     /// The spacing between automatic agent resumes; zero disables spacing.
@@ -699,6 +701,8 @@ fn validate_server_with_fixture_default_shell(
             session: ValidatedSessionConfig {
                 resume_agents_on_restore: config.session.resume_agents_on_restore,
                 master_approve_all: config.session.master_approve_all,
+                master_model: config.session.master_model.clone(),
+                master_effort: config.session.master_effort.clone(),
                 agent_resume_spacing: config.session.agent_resume_spacing,
             },
             scrollback: shepr_core::scrollback::ScrollbackBudget::new(

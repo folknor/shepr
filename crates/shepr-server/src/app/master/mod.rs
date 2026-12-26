@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::limits::{MASTER_ACTIVE, MASTER_CALL, MASTER_STEPS};
 use history::History;
+use shepr_api::schema::master::{ProcessReport, Runtime};
 
 type Request = (Command, std::sync::mpsc::Sender<ApiResult>);
 type Job = BoxFuture<'static, (String, Event, Vec<Action>)>;
@@ -29,6 +30,8 @@ struct Location {
     directory: PathBuf,
     socket: PathBuf,
     strict: bool,
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 pub(super) struct Worker {
@@ -59,7 +62,9 @@ impl super::App {
                     .as_ref()
                     .map_or_else(super::usage::ReplyLimits::default, |u| u.limits.clone()),
                 drive: |_| Ok(shepr_platform::launch_executable()?.with_file_name("shepr")),
-                strict: self.master_approve_all,
+                strict: self.master_session.master_approve_all,
+                model: self.master_session.master_model.clone(),
+                effort: self.master_session.master_effort.clone(),
                 directory: self.paths.data_dir().join("master"),
                 socket: self.paths.server_address().socket().into(),
             };
@@ -121,6 +126,7 @@ struct Turn {
 }
 
 struct Service {
+    reports: HashMap<String, watch::Receiver<ProcessReport>>,
     location: Arc<Location>,
     history: History,
     ready: Option<tokio::process::Child>,
@@ -136,6 +142,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
         return;
     };
     let mut service = Service {
+        reports: HashMap::new(),
         ready: process::prepare(&location).ok(),
         turns: HashMap::new(),
         location: Arc::new(location),
@@ -189,6 +196,15 @@ impl Service {
             Command::List => {
                 return Ok(Ok(ResponseResult::MasterList {
                     conversations: self.history.list(),
+                    runtime: Runtime {
+                        directory: self.location.directory.display().to_string(),
+                        requested_effort: self.location.effort.clone(),
+                        reports: self
+                            .reports
+                            .iter()
+                            .map(|(id, rx)| (id.clone(), rx.borrow().clone()))
+                            .collect(),
+                    },
                 }));
             }
             Command::Recent { id, before } => {
@@ -446,10 +462,12 @@ impl Service {
         turn.draft = Some(rx);
         let location = Arc::clone(&self.location);
         let context = self.history.context(id)?;
-        let ready = if matches!(context.last(), Some(Event::Running { .. })) {
+        let model_call = if matches!(context.last(), Some(Event::Running { .. })) {
             None
         } else {
-            self.ready.take()
+            let (report, rx) = watch::channel(ProcessReport::default());
+            self.reports.insert(id.to_owned(), rx);
+            Some((self.ready.take(), report))
         };
         let routes = Arc::clone(&turn.routes);
         let id = id.to_owned();
@@ -461,6 +479,7 @@ impl Service {
                     if !context.iter().any(|event| matches!(event, Event::Owner { .. })) {
                         return Ok((Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() },vec![]));
                     }
+                    let (ready, report) = model_call.ok_or_else(|| io::Error::other("missing model call"))?;
                     let child = match ready {
                         Some(mut child) => if child.try_wait()?.is_none() { child } else { process::prepare(&location)? },
                         _ => process::prepare(&location)?,
@@ -469,7 +488,7 @@ impl Service {
                     if let Some(owner)=input.as_array_mut().and_then(|rows|rows.iter_mut().rev().find(|e|e["kind"]=="owner")) {
                         owner["machines"]=routes.labels()?;
                     }
-                    process::claude(child, input.to_string(), draft, &location.limits).await
+                    process::claude(child, input.to_string(), draft, report, &location.limits).await
                 }
             };
             let (event, orders) = match tokio::time::timeout(MASTER_CALL, call).await {

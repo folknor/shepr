@@ -8,7 +8,7 @@ use shepr_api::{
     client::{ApiClient, ApiClientError},
     schema::{
         Method, Request, ResponseResult,
-        master::{Command, Conversation, Event, Page, State},
+        master::{Command, Conversation, Event, Page, Runtime, State},
     },
 };
 use shepr_termio::text_editor::{next_caret, previous_caret, repair_caret};
@@ -151,6 +151,8 @@ impl Chat {
 pub(crate) struct Master {
     pub open: bool,
     navigation: u64,
+    runtime: Runtime,
+    show_folder: bool,
     chats: Vec<Chat>,
     active: usize,
     tabs: ScrollHandle,
@@ -169,6 +171,7 @@ fn request(api: &ApiClient, command: Command) -> Result<ResponseResult, String> 
 
 #[derive(Default)]
 struct Poll {
+    runtime: Runtime,
     sent: bool,
     uncertain: bool,
     summaries: Vec<Conversation>,
@@ -216,9 +219,14 @@ fn poll(
             }
         }
     }
-    let ResponseResult::MasterList { conversations } = request(&api, Command::List)? else {
+    let ResponseResult::MasterList {
+        conversations,
+        runtime,
+    } = request(&api, Command::List)?
+    else {
         return Err("Missing master list".into());
     };
+    out.runtime = runtime;
     out.summaries = conversations;
     if let Some((id, before, draft_only)) = cursor(selected, &out.summaries) {
         let cmd = if draft_only {
@@ -274,6 +282,10 @@ impl Master {
             }
         }
         self.error = out.error;
+        if self.runtime != out.runtime {
+            self.runtime = out.runtime;
+            changed = true;
+        }
         let mut indices: HashMap<_, _> = self
             .chats
             .iter()
@@ -375,6 +387,8 @@ impl Master {
             chats: vec![],
             active: 0,
             navigation: 0,
+            runtime: Runtime::default(),
+            show_folder: false,
             tabs: ScrollHandle::default(),
             error: String::new(),
         }
@@ -584,6 +598,8 @@ mod tests {
             }],
             active: 0,
             navigation: 0,
+            runtime: Runtime::default(),
+            show_folder: false,
             tabs: ScrollHandle::default(),
             error: String::new(),
             tx,
@@ -785,6 +801,8 @@ mod tests {
             ],
             active: 0,
             navigation: 0,
+            runtime: Runtime::default(),
+            show_folder: false,
             tabs: ScrollHandle::default(),
             error: String::new(),
             tx,

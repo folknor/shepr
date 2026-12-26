@@ -215,7 +215,23 @@ pub struct Edit {
     pub replace: String,
 }
 
+/// Last process report per chat in this server boot. Requests are not evidence.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Runtime {
+    pub directory: String,
+    pub requested_effort: Option<String>,
+    pub reports: std::collections::HashMap<String, ProcessReport>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessReport {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 opaque!(
+    Runtime,
+    ProcessReport,
     LayoutTool,
     Edit,
     Command,

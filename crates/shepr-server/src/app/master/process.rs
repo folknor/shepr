@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use super::Location;
+use super::{Location, ProcessReport};
 use crate::limits::{MASTER_OUTPUT, MASTER_STREAM_LINE};
 use shepr_api::schema::drive::DriveAgent;
 
@@ -128,8 +128,15 @@ fn child(location: &Location, program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 pub(super) fn prepare(location: &Location) -> io::Result<tokio::process::Child> {
-    child(location, shepr_platform::launch_executable()?)
-        .arg(crate::claude::MASTER)
+    let mut command = child(location, shepr_platform::launch_executable()?);
+    command.arg(crate::claude::MASTER);
+    if let Some(model) = &location.model {
+        command.arg("--model").arg(model);
+    }
+    if let Some(effort) = &location.effort {
+        command.arg("--effort").arg(effort);
+    }
+    command
         .args([
             "-p",
             "--verbose",
@@ -159,6 +166,7 @@ pub(super) async fn claude(
     mut child: tokio::process::Child,
     context: String,
     draft: watch::Sender<String>,
+    report: watch::Sender<ProcessReport>,
     limits: &super::super::usage::ReplyLimits,
 ) -> io::Result<(Event, Vec<Action>)> {
     let input = json!({"type":"user","message":{"role":"user","content":context}});
@@ -179,7 +187,7 @@ pub(super) async fn claude(
     };
     let (_, result) = tokio::try_join!(
         write,
-        response(stdout, &context, draft, |info| {
+        response(stdout, &context, draft, report, |info| {
             if digest != crate::claude::NO_EXTERNAL_LOGIN {
                 // clock-io-ok: timestamp the actual arrival on the model pipe.
                 limits.record(digest, info, std::time::SystemTime::now());
@@ -192,10 +200,25 @@ pub(super) async fn claude(
     Ok(result)
 }
 
+fn reported(report: &mut ProcessReport, row: &Value) {
+    let field = |key: &str| {
+        row[key]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    };
+    if let Some(model) = field("model").filter(|s| *s != "<synthetic>") {
+        report.model = Some(model.into());
+    }
+    if let Some(level) = field("effort").or_else(|| field("effortLevel")) {
+        report.effort = Some(level.into());
+    }
+}
+
 async fn response(
     stream: impl tokio::io::AsyncRead + Unpin,
     context: &str,
     draft: watch::Sender<String>,
+    report: watch::Sender<ProcessReport>,
     mut on_limits: impl FnMut(&Value),
 ) -> io::Result<(Event, Vec<Action>)> {
     let mut reader = BufReader::new(stream);
@@ -218,6 +241,13 @@ async fn response(
         let row: Value =
             serde_json::from_str(&line).map_err(|_| io::Error::other("invalid model event"))?;
         match row["type"].as_str() {
+            Some("system") if row["subtype"] == "init" => {
+                report.send_modify(|r| reported(r, &row));
+            }
+            Some("assistant") => report.send_modify(|r| reported(r, &row["message"])),
+            Some("stream_event") if row["event"]["type"] == "message_start" => {
+                report.send_modify(|r| reported(r, &row["event"]["message"]));
+            }
             // The owner accepts old or missing figures. Never prompt Claude
             // just to measure limits because that spends the usage we measure.
             Some("rate_limit_event") => on_limits(&row["rate_limit_info"]),
@@ -514,13 +544,18 @@ mod tests {
             let delta = json!({"type":"stream_event","event":{"delta":{"type":"text_delta","text":"draft"}}});
             let result = json!({"type":"result","subtype":"success","is_error":error,"stop_reason":"end_turn","result":action});
             let limits = json!({"type":"rate_limit_event","rate_limit_info":{"utilization":0.92}});
-            let stream = format!("{replay}\n{delta}\n{limits}\n{result}\n");
+            let init = json!({"type":"system","subtype":"init","model":"alias","effort":"medium"});
+            let assistant = json!({"type":"assistant","message":{"model":"resolved"}});
+            let stream = format!("{init}\n{replay}\n{assistant}\n{delta}\n{limits}\n{result}\n");
             let (tx, rx) = watch::channel(String::new());
             let mut seen = None;
-            let answer = response(stream.as_bytes(), "order", tx, |info| {
+            let (report, status) = watch::channel(ProcessReport::default());
+            let answer = response(stream.as_bytes(), "order", tx, report, |info| {
                 seen = info["utilization"].as_f64();
             })
             .await;
+            assert_eq!(status.borrow().model.as_deref(), Some("resolved"));
+            assert_eq!(status.borrow().effort.as_deref(), Some("medium"));
             assert_eq!(seen, Some(0.92));
             assert_eq!(matches!(answer, Ok((Event::Approval { .. }, _))), expected);
             if expected {
@@ -538,9 +573,15 @@ mod tests {
             "stop_reason":"end_turn","result":json!({"orders":orders}).to_string()});
         let stream = format!("{replay}\n{result}\n");
         let (tx, _rx) = watch::channel(String::new());
-        let (event, plan) = response(stream.as_bytes(), "order", tx, |_| {})
-            .await
-            .expect("reply");
+        let (event, plan) = response(
+            stream.as_bytes(),
+            "order",
+            tx,
+            watch::channel(ProcessReport::default()).0,
+            |_| {},
+        )
+        .await
+        .expect("reply");
         assert!(matches!(event, Event::Fault { .. }));
         assert!(plan.is_empty());
     }

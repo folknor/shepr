@@ -195,6 +195,8 @@ mod tests {
         // The shell is unset by default; the template shows an example value.
         assert!(documented.terminal.default_shell.is_some());
         documented.terminal.default_shell = None;
+        assert!(documented.session.master_model.take().is_some());
+        assert!(documented.session.master_effort.take().is_some());
         let defaults = ServerConfig::default();
         assert_eq!(documented, defaults);
     }
@@ -249,7 +251,10 @@ mod tests {
 
             // The effective shell default is supplied by the process
             // environment, so it has no raw ServerConfig value to compare.
-            if path == "terminal.default_shell" {
+            if matches!(
+                path.as_str(),
+                "terminal.default_shell" | "session.master_model" | "session.master_effort"
+            ) {
                 continue;
             }
 
@@ -489,6 +494,8 @@ mod tests {
         record_config_fields!(fields, session, "session", SessionConfig {
             resume_agents_on_restore => _,
             master_approve_all => _,
+            master_model => _,
+            master_effort => _,
             agent_resume_spacing as "agent_resume_spacing_ms" => _,
         });
         record_config_fields!(fields, server, "server", HeadlessConfig {

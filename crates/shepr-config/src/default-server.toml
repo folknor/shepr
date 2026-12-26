@@ -43,6 +43,11 @@
 [session]
 # Require a decision for every master tool request, including observations and layout changes.
 # master_approve_all = false
+
+# Optional Claude Code overrides for Master only. Omit to use Claude Code settings.
+# Use a model alias or ID. Effort can be low, medium, high, xhigh, max or ultracode.
+# master_model = "opus"
+# master_effort = "high"
 # Resume supported AI-agent panes into their native conversation sessions after
 # a shepr server restart. Needs the agent's hooks, which the server installs at
 # launch for every agent present on its host.

@@ -463,6 +463,39 @@ impl Desktop {
         let Some(t) = m.chats.get(m.active) else {
             return root;
         };
+        if !self.reviewing() && !m.runtime.directory.is_empty() {
+            let report = m.runtime.reports.get(&t.id);
+            let model = report
+                .and_then(|r| r.model.as_deref())
+                .unwrap_or("Model not reported");
+            let effort = if let Some(level) = report.and_then(|r| r.effort.as_deref()) {
+                format!("Effort {level}")
+            } else if let Some(level) = &m.runtime.requested_effort {
+                format!("Effort requested: {level}")
+            } else {
+                "Effort from Claude Code settings".into()
+            };
+            root = root.child(
+                muted(style)
+                    .id("master-runtime")
+                    .flex_none()
+                    .px_5()
+                    .py_1()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(style.text)))
+                    .child(format!(
+                        "{model}    {effort}    {} folder",
+                        if m.show_folder { "Hide" } else { "Show" }
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.master.show_folder = !this.master.show_folder;
+                        cx.notify();
+                    })),
+            );
+            if m.show_folder {
+                root = root.child(muted(style).px_5().child(m.runtime.directory.clone()));
+            }
+        }
         if !t.warning.is_empty() {
             root = root.child(
                 div()
