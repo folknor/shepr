@@ -684,13 +684,25 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
         assert_eq!(id, "two");
         assert_eq!(event, report(row));
         let actual = std::fs::read_to_string(&capture).expect("capture");
+        let input = actual
+            .strip_prefix("drive\nmaster\n")
+            .expect("only static argv");
+        let args: Vec<String> = serde_json::from_str(input).expect("one stdin request");
         if outcome == "unknown" {
             assert_eq!(
-                actual,
-                "drive\nprompt\n--\ndesk\nw1:p1\noffer-two\nreview two\nwith tests\n"
+                args,
+                [
+                    "drive",
+                    "prompt",
+                    "--",
+                    "desk",
+                    "w1:p1",
+                    "offer-two",
+                    "review two\nwith tests"
+                ]
             );
         } else {
-            assert_eq!(actual, "drive\nwait\n--\ndesk\nw1:p1\nreceipt\n");
+            assert_eq!(args, ["drive", "wait", "--", "desk", "w1:p1", "receipt"]);
         }
         s.finish(&id, event).expect("advance");
     }

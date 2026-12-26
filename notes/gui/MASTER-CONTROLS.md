@@ -19,3 +19,8 @@ card. Two chats reach equal revisions with distinct offers and prompts.
 The test polls real jobs against a stand-in sibling including strict
 reads and the last reserved receipt slot. It denies the other card and
 tries stale and duplicate clicks.
+
+Private drive master reads one JSON argument vector on stdin and uses
+the ordinary caller parser. Invalid input gets a fixed diagnostic, and
+only a caller action is accepted. Remote receive remains local-only.
+The simultaneous test captures the static argv separately from stdin.

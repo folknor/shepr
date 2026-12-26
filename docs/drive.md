@@ -24,7 +24,10 @@ Start opens interactive Claude Code in a new workspace. The project is
 one directory name under the target account's `$HOME/Programs`. Normal
 symlinks work. There is no checkout or sync. Prompts take up to 4096
 UTF-8 bytes and may contain tabs and newlines. Use `--` before a prompt
-beginning with a dash. Command arguments can be visible in process listings.
+beginning with a dash. Public CLI arguments can appear in process listings.
+The master pipes its request to the local drive command on stdin. The
+target interactive Claude process still carries its tagged first prompt
+in its arguments for the lifetime of that process.
 
 ## Before starting on another host
 

@@ -133,7 +133,7 @@ fn man_command() -> Command {
         .arg(super::man::topic_argument())
 }
 
-fn drive_command() -> Command {
+pub(super) fn drive_command() -> Command {
     use shepr_launch::invocation::{COMMAND_DRIVE, DRIVE_RECEIVE};
     let machine = Arg::new("machine")
         .required(true)
@@ -207,6 +207,11 @@ read or wait only on an idle agent. See shepr man drive.",
                     .default_value("30")
                     .value_parser(clap::value_parser!(u64).range(1..=shepr_launch::limits::DRIVE_WAIT_SECONDS))
                     .help("Polling budget in seconds (1-300)")),
+        )
+        .subcommand(
+            Command::new("master")
+                .about("Read one master drive call from stdin")
+                .hide(true),
         )
         .subcommand(
             Command::new(DRIVE_RECEIVE)

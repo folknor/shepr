@@ -289,14 +289,22 @@ async fn drive(
     routes: &super::routes::Routes,
 ) -> io::Result<Event> {
     let executable = (location.drive)(location)?;
-    let argv = args(&action);
+    let mut request = args(&action);
+    request.insert(1, "--".into());
+    request.insert(0, "drive".into());
     let mut command = child(location, executable);
     let _snapshot = routes.pin(&mut command)?;
     let mut child = command
         .env(EnvVar::SheprSocketPath, &location.socket)
-        .args(["drive", &argv[0], "--"])
-        .args(&argv[1..])
+        .args(["drive", "master"])
+        .stdin(Stdio::piped())
         .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing drive input"))?;
+    input.write_all(&serde_json::to_vec(&request)?).await?;
+    drop(input);
     let mut bytes = Vec::new();
     child
         .stdout

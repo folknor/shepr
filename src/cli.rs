@@ -73,6 +73,7 @@ pub(crate) enum CliCommand {
     Detect(detect::Command),
     Man(man::Command),
     Drive(drive::Command),
+    MasterDrive,
 }
 
 impl CliCommand {
@@ -84,6 +85,11 @@ impl CliCommand {
             },
             COMMAND_STOP => Self::Stop(stop::parse(matches)?),
             COMMAND_DETECT => Self::Detect(detect::parse(matches)?),
+            shepr_launch::invocation::COMMAND_DRIVE
+                if matches.subcommand_name() == Some("master") =>
+            {
+                Self::MasterDrive
+            }
             shepr_launch::invocation::COMMAND_DRIVE => Self::Drive(drive::parse(matches)?),
             COMMAND_MAN => Self::Man(man::parse(matches)?),
             _ => return None,
@@ -264,6 +270,20 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
         CliCommand::Detect(command) => run_with_paths(false, |paths| {
             detect::run_detect_command(command.clone(), paths)
         }),
+        CliCommand::MasterDrive => {
+            // Local caller only. Reuse public parsing without printing any
+            // arguments on errors or allowing a nested receive operation.
+            let invalid = || std::io::Error::other("invalid master drive request");
+            let args: Vec<String> =
+                serde_json::from_reader(std::io::stdin().lock()).map_err(|_| invalid())?;
+            let matches = spec::drive_command()
+                .try_get_matches_from(args)
+                .map_err(|_| invalid())?;
+            let Some(command @ drive::Command::Call { .. }) = drive::parse(&matches) else {
+                return Err(invalid().into());
+            };
+            drive::run(&command)
+        }
         CliCommand::Drive(command) => drive::run(command),
         CliCommand::Man(command) => man::run(command),
     }
