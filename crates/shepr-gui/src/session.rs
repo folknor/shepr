@@ -3,6 +3,8 @@
 use shepr_client::WindowSession;
 use shepr_core::geometry::HostGeometry;
 use shepr_launch::{guidance, restart::RestartDecision};
+use shepr_protocol::PaneSurfaceFrame;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
@@ -15,6 +17,7 @@ pub(super) enum Action {
 
 #[derive(Clone, Default)]
 pub(super) struct Display {
+    pub surface: Option<Arc<PaneSurfaceFrame>>,
     pub status: String,
     pub startup: String,
     pub question: Option<String>,
@@ -38,6 +41,7 @@ pub(super) fn start(
     let worker = std::thread::spawn(move || {
         let result = connect(grid, rx, &updates);
         updates.send_modify(|d| {
+            d.surface = None;
             d.question = None;
             d.notice = None;
             d.status = match result {
@@ -137,15 +141,18 @@ async fn drive(
                 let Some(update) = update? else { return Ok(()); };
                 if !update.redraw { continue; }
                 let view = session.view();
-                updates.send_modify(|d| {
-                    d.notice = notice(session);
-                    if let Some(error) = view.error {
-                        d.status = error.into();
-                    } else if let Some((_, surface)) = view.paired {
-                        let label = session.endpoints().find(|e| e.id == view.presented).map_or("Local", |e| e.label);
-                        d.status = format!("{label}   /   Panes {}   /   {} x {}", surface.panes.len(), surface.frame.width(), surface.frame.height());
-                    }
-                });
+                // Do the cell copy outside the watch lock. A notice-only
+                // update or a gap in pairing keeps the previous Arc.
+                let mut display = updates.borrow().clone();
+                display.notice = notice(session);
+                display.status = view.error.unwrap_or_default().into();
+                if let Some((_, surface)) = view.paired
+                    && display.surface.as_ref().is_none_or(|last| {
+                        last.boot_id != surface.boot_id || last.surface_revision != surface.surface_revision
+                    }) {
+                    display.surface = Some(Arc::new(surface.clone()));
+                }
+                updates.send_replace(display);
             }
         }
     }

@@ -68,8 +68,9 @@ requirements must be met.
 - Run `scripts/preview_gui.py` on bygg from the working tree, before committing.
   It builds the debug binary through brokkr, starts a private Xvfb display with
   Mesa lavapipe (software Vulkan), and captures the shepr window with
-  ImageMagick. Look at `.reports/gui/preview.png` after a successful run.
-  It needs Xvfb, xauth, xwininfo, import, identify and the lavapipe ICD.
+  ImageMagick. Look at `.reports/gui/preview.png` and
+  `.reports/gui/fullscreen.png` after a successful run.
+  It needs Bash, Nano, Xvfb, xauth, xwininfo, import, identify and the lavapipe ICD.
   Never commit a screenshot. A UI change is done when it has been seen working.
 - For Wayland, fractional scale, real GPU, IME or microphone checks, use
   `scripts/preview_gui.py --desktop`. It sends matching debug binaries over SSH
@@ -106,8 +107,6 @@ requirements must be met.
 
 In order. Later ones may be reordered or split as the work shows more.
 
-4. `GUI-TERM`. Draw a live pane surface: cells, colours, attributes, cursor,
-   wide characters, glyph fallback, box drawing, crisp at fractional scale.
 5. `GUI-INPUT`. Keyboard, mouse, paste, IME, selection, copy and scrollback in
    a pane, matching what the TUI gives an agent.
 6. `GUI-PANES`. A workspace's whole pane layout: splits, borders, focus,
@@ -272,3 +271,40 @@ In order. Later ones may be reordered or split as the work shows more.
   24, closed normally with WM_DELETE_WINDOW, attached again to the same
   server PID, stopped the server and saw the shutdown reason. Both windows
   exited cleanly. Did not exercise an actual build mismatch or restart.
+
+### `GUI-TERM`
+
+- The GPUI canvas paints the entire server-rendered frame, chrome included.
+  The worker publishes a shared immutable copy on a new paired surface,
+  retaining it through gaps. No change to the codec or TUI. Exposed the
+  existing glyph repair width rule for both terminal and chrome cells.
+- Use Grid's physical cell size and canvas origin for hit testing. Metrics
+  round once in device pixels before computing the grid, also at fractional
+  scale. The PTY gets exact cell pixels. `GUI-INPUT` should publish a
+  WindowTarget alongside the matching surface, dispatch against that target
+  and handle clipboard updates independently of redraw. When adding remote
+  reconnects include generation in the cache key: revisions are per link.
+- DejaVu Sans Mono at 15 logical pixels on 20 pixel lines and the palette
+  are provisional for `GUI-THEME`. Default cursor is steady block. Explicit
+  blinking shapes and blinking cells arm a timer only when needed. GPUI
+  shapes each distinct cluster and style per frame with installed fallbacks.
+  No bundled fonts. Unknown glyphs use the replacement character.
+  herdr-app, sheprd and tty7 informed placement and shaping, rex-rune the
+  distinction between layout reuse and atlas lifetime, tern the use of
+  pixel strokes. No copied code. The box table encodes Unicode arm weights.
+  Diagonals use font glyphs and rounded corners currently use square joins.
+- `GUI-PERF` should measure the single frame copy on each new revision,
+  full canvas paint, per-cluster clipping and blink redraw on busy panes.
+  No throughput measurements yet.
+- Saw real Bash PTY output and Nano on Xvfb with lavapipe at 125% using
+  `GPUI_X11_SCALE_FACTOR=1.25 scripts/preview_gui.py`. Saved both in
+  `.reports/gui/fractional.png` and `.reports/gui/fractional-nano.png`.
+  The local preview writes a private .bashrc and sample.txt. Bash waits
+  for the harness marker before execing Nano. The desktop path leaves the
+  shell interactive. CJK, combining accents and monochrome emoji worked
+  here. No Wayland, hardware GPU or colour emoji check.
+- Also saw the TUI's typed command and output appear in the open GUI and
+  survive TUI detach and reattach. Tested the build mismatch prompt with
+  another private debug server, confirmed Restart, saw that server exit
+  cleanly and the new shell appear. Added Dismiss for startup notices so
+  the prompt underneath is reachable.

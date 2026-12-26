@@ -1,37 +1,27 @@
 //! Desktop entry point. Keep GPUI and its event loop on this side of the client boundary.
+mod limits;
 mod session;
+mod terminal;
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use session::{Action, Display};
-use shepr_core::geometry::{GridSize, HostCell, HostGeometry};
+use shepr_core::geometry::HostGeometry;
 use shepr_launch::restart::RestartDecision;
+use terminal::Grid;
 
 struct Desktop {
     actions: session::Sender,
     display: Display,
     grid: HostGeometry,
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "count only whole cells, saturating to the wire dimensions"
-)]
-fn geometry(window: &Window) -> HostGeometry {
-    let size = window.viewport_size();
-    HostGeometry::new(
-        GridSize::clamped(
-            (f32::from(size.width) / 9.) as u16,
-            (f32::from(size.height) / 20.) as u16,
-        ),
-        HostCell::Unknown,
-    )
+    blink: Option<gpui::Task<()>>,
+    phase: u8,
+    dismissed_startup: bool,
 }
 
 impl Desktop {
     fn new(window: &Window, cx: &mut Context<'_, Self>) -> Self {
-        let grid = geometry(window);
+        let grid = Grid::new(window).geometry(window.viewport_size());
         let (actions, mut updates, worker) = session::start(grid);
         cx.on_release(move |this, _| {
             let _result = this.actions.send(Action::Close);
@@ -58,13 +48,17 @@ impl Desktop {
             actions,
             display,
             grid,
+            blink: None,
+            phase: 0,
+            dismissed_startup: false,
         }
     }
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let grid = geometry(window);
+        let metrics = Grid::new(window);
+        let grid = metrics.geometry(window.viewport_size());
         if grid != self.grid {
             self.grid = grid;
             let _result = self.actions.send(Action::Resize(grid));
@@ -72,23 +66,76 @@ impl Render for Desktop {
         let d = &self.display;
         let mut root = div()
             .size_full()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .items_center()
-            .p_6()
-            .gap_3()
-            .bg(rgb(0x14181e))
-            .text_color(rgb(0xe5ecf3))
-            .child(div().text_3xl().child("shepr"))
-            .child(d.status.clone())
-            .child(d.startup.clone());
+            .bg(rgb(terminal::BACKGROUND))
+            .text_color(rgb(0xe5ecf3));
+        if let Some(surface) = &d.surface {
+            let surface = std::sync::Arc::clone(surface);
+            let phase = self.phase;
+            if self.blink.is_none() && terminal::blinks(&surface.frame) {
+                self.blink = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(limits::BLINK_STEP).await;
+                    let _result = this.update(cx, |this, cx| {
+                        this.phase = (this.phase + 1) % 4;
+                        this.blink = None;
+                        cx.notify();
+                    });
+                }));
+            }
+            root = root.relative().overflow_hidden().child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        metrics.paint(&surface.frame, bounds, phase, window);
+                    },
+                )
+                .size_full(),
+            );
+        } else {
+            root = root
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .p_6()
+                .gap_3()
+                .child(div().text_3xl().child("shepr"));
+        }
+        let mut messages = div().flex().flex_col().gap_2();
+        if d.surface.is_some() {
+            messages = messages
+                .absolute()
+                .top_4()
+                .left_4()
+                .right_4()
+                .p_3()
+                .bg(rgb(0x304353));
+        }
+        if !d.status.is_empty() {
+            messages = messages.child(d.status.clone());
+        }
+        let startup = !self.dismissed_startup && !d.startup.is_empty();
+        if startup {
+            messages = messages.child(d.startup.clone()).child(
+                div()
+                    .id("dismiss-startup")
+                    .cursor_pointer()
+                    .text_color(rgb(0x78d5bd))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismissed_startup = true;
+                        cx.notify();
+                    }))
+                    .child("Dismiss"),
+            );
+        }
         if let Some(text) = d.notice.clone() {
             let actions = self.actions.clone();
-            root = root.child(text.clone());
+            messages = messages.child(text.clone());
             window.on_next_frame(move |_, _| {
                 let _result = actions.send(Action::Drawn(text));
             });
+        }
+        if d.notice.is_some() || !d.status.is_empty() || startup {
+            root = root.child(messages);
         }
         if let Some(question) = &d.question {
             root = root.child(question.clone());

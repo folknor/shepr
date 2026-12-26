@@ -35,7 +35,7 @@ pub fn blank(cell: &mut CellData) {
 }
 
 /// The columns a glyph with `symbol` covers, at least one.
-fn columns(symbol: &str, grid_width: GridCellWidth) -> usize {
+pub fn columns(symbol: &str, grid_width: GridCellWidth) -> usize {
     match grid_width {
         GridCellWidth::Grapheme => text_width(symbol).max(1),
         GridCellWidth::One | GridCellWidth::WideTail => 1,

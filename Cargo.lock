@@ -5033,6 +5033,9 @@ dependencies = [
  "shepr-core",
  "shepr-launch",
  "shepr-paths",
+ "shepr-protocol",
+ "shepr-surface",
+ "shepr-term",
  "tokio",
 ]
 

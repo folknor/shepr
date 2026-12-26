@@ -59,7 +59,41 @@ def display(directory):
         yield env
 
 
+
+def sample(directory):
+    # This is bash startup in the disposable server's first real PTY. A
+    # marker lets the same pane enter the alternate screen after capture.
+    (directory / "sample.txt").write_text(
+        "shepr   /   terminal rendering\n\n"
+        "Wide cells    \u6771\u4eac   \u4e16\u754c   \U0001f600   e\u0301\n"
+        "Box drawing   \u250c\u2500\u2500\u252c\u2500\u2500\u2510\n"
+        "              \u2514\u2500\u2500\u2534\u2500\u2500\u2518\n"
+    )
+    (directory / ".bashrc").write_text(r"""
+cd "$HOME"
+printf '\033[2J\033[H\n  \033[1;36mshepr\033[0m   /   terminal rendering\n\n'
+for base in 0 8; do
+    printf '  '
+    for ((i=base; i<base+8; i++)); do printf '\033[48;5;%dm      ' "$i"; done
+    printf '\033[0m\n'
+done
+printf '\n  '
+for ((i=0; i<48; i++)); do printf '\033[48;2;%d;%d;210m ' "$((72+i*3))" "$((210-i*2))"; done
+printf '\033[0m\n\n  \033[1mBold\033[0m   \033[3mItalic\033[0m   \033[2mDim\033[0m   \033[7m Reverse \033[0m   \033[9mStrike\033[0m\n'
+printf '  \033[4mSingle\033[0m  \033[4:2mDouble\033[0m  \033[4:3mCurly\033[0m  \033[4:4mDotted\033[0m  \033[4:5mDashed\033[0m\n\n'
+tail -n +3 sample.txt | sed 's/^/  /'
+printf '\n  \033[38;5;114m\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557\n'
+printf '  \u2551 \u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588 \u2551\n'
+printf '  \u255a\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255d\033[0m\n\n'
+printf '  \033[36m$\033[0m nano sample.txt\033[2 q'
+touch ready
+while [[ ! -f fullscreen ]]; do sleep 0.1; done
+exec nano --ignorercfiles sample.txt
+""")
+
+
 def capture(binary, env, output):
+    sample(output.parent)
     with running([binary], env=env) as gui:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -67,13 +101,17 @@ def capture(binary, env, output):
                 raise SystemExit(f"GUI exited before capture ({gui.returncode})")
             info = subprocess.run(["xwininfo", "-name", "shepr"], env=env, timeout=3,
                                   capture_output=True, text=True)
-            if "Map State: IsViewable" in info.stdout:
+            if "Map State: IsViewable" in info.stdout and (output.parent / "ready").exists():
                 # Mapping precedes the first software-rendered frame.
                 time.sleep(1)
                 subprocess.run(["import", "-silent", "-window", "shepr", str(output)],
                                env=env, check=True, timeout=10)
                 colors = subprocess.check_output(["identify", "-format", "%k", output])
                 if int(colors) > 1:
+                    (output.parent / "fullscreen").touch()
+                    time.sleep(1)
+                    subprocess.run(["import", "-silent", "-window", "shepr", str(REPORTS / "fullscreen.png")],
+                                   env=env, check=True, timeout=10)
                     return
             time.sleep(0.15)
         raise SystemExit("No painted shepr window within 30 seconds")
