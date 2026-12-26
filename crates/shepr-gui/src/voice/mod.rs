@@ -1,6 +1,8 @@
 //! Window-local dictation. A single press owns its destination, control
 //! and update channel. Only a complete, uncancelled result can leave here.
+mod devices;
 mod worker;
+use devices::Device;
 
 use crate::{Action, Desktop};
 use gpui::{ClipboardItem, Context, Div, Keystroke, div, prelude::*, px, rgb};
@@ -49,6 +51,7 @@ enum Shortcut {
     Hold(bool),
     Toggle(bool),
     Language,
+    Microphone,
     Dismiss,
 }
 
@@ -63,6 +66,7 @@ fn shortcut(k: &Keystroke) -> Option<Shortcut> {
         (true, true, false, "d") => Some(Shortcut::Toggle(false)),
         (true, false, true, "m") => Some(Shortcut::Toggle(true)),
         (true, true, false, "g") => Some(Shortcut::Language),
+        (true, true, false, "i") => Some(Shortcut::Microphone),
         (_, _, _, "escape") => Some(Shortcut::Dismiss),
         _ => None,
     }
@@ -78,6 +82,9 @@ fn single_line(text: &str) -> String {
 
 pub(super) struct Dictation {
     worker: Worker,
+    device: Device,
+    picker: Option<Vec<Device>>,
+    scan: Option<gpui::Task<()>>,
     recording: Option<Recording>,
     english: bool,
     status: String,
@@ -92,6 +99,9 @@ impl Dictation {
     pub(super) fn new() -> Self {
         Self {
             worker: Worker::new(),
+            device: Device::default(),
+            picker: None,
+            scan: None,
             recording: None,
             english: false,
             status: String::new(),
@@ -126,7 +136,9 @@ impl Dictation {
     }
 
     fn dismiss(&mut self) {
-        if self.recording.is_some() {
+        if self.picker.take().is_some() {
+            self.scan = None;
+        } else if self.recording.is_some() {
             self.stop(true);
         } else {
             (self.status, self.text) = self.saved.pop().unwrap_or_default();
@@ -145,6 +157,28 @@ impl Drop for Dictation {
 }
 
 impl Desktop {
+    fn microphones(&mut self, cx: &mut Context<'_, Self>) {
+        if self.voice.recording.is_some() {
+            return;
+        }
+        if self.voice.picker.is_some() {
+            self.voice.dismiss();
+        } else {
+            self.voice.picker = Some(vec![]);
+            self.voice.scan = Some(cx.spawn(async move |this, cx| {
+                let choices = cx
+                    .background_executor()
+                    .spawn(async { devices::list() })
+                    .await;
+                let _result = this.update(cx, |d, cx| {
+                    d.voice.picker = Some(choices);
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
     fn voice_key(
         &mut self,
         k: &Keystroke,
@@ -180,7 +214,10 @@ impl Desktop {
         let Some(action) = shortcut(k) else {
             return false;
         };
-        if action == Shortcut::Dismiss && self.voice.status.is_empty() {
+        if action == Shortcut::Dismiss
+            && self.voice.status.is_empty()
+            && self.voice.picker.is_none()
+        {
             return false;
         }
         if kind != Kind::Press {
@@ -188,6 +225,7 @@ impl Desktop {
         }
         self.voice.pressed.insert(k.key.clone(), false);
         match action {
+            Shortcut::Microphone => self.microphones(cx),
             Shortcut::Dismiss => self.voice.dismiss(),
             Shortcut::Language => {
                 if self.voice.recording.is_none() {
@@ -221,6 +259,9 @@ impl Desktop {
     }
 
     fn start_voice(&mut self, master: bool, held: bool, cx: &mut Context<'_, Self>) {
+        if self.voice.picker.is_some() {
+            self.voice.dismiss();
+        }
         let target = if master {
             self.master.active_id().map(Target::Master)
         } else {
@@ -244,7 +285,11 @@ impl Desktop {
         } else {
             Language::NORWEGIAN
         };
-        let mut rx = self.voice.worker.start(Arc::clone(&control), language);
+        let mut rx = self.voice.worker.start(
+            Arc::clone(&control),
+            self.voice.device.pcm.clone(),
+            language,
+        );
         if !self.voice.text.is_empty() {
             self.voice.saved.push((
                 std::mem::take(&mut self.voice.status),
@@ -371,7 +416,7 @@ impl Desktop {
                 }
             }));
         let v = &self.voice;
-        if v.status.is_empty() {
+        if v.status.is_empty() && v.picker.is_none() {
             return root;
         }
         let live = v.recording.is_some();
@@ -394,6 +439,13 @@ impl Desktop {
         if !v.saved.is_empty() {
             controls = controls.child(format!("{} saved", v.saved.len()));
         }
+        if !live {
+            controls = controls.child(
+                button("mic")
+                    .child(if v.picker.is_some() { "Back" } else { "Mic" })
+                    .on_click(cx.listener(|d, _, _, cx| d.microphones(cx))),
+            );
+        }
         if live {
             controls = controls.child(button("voice-stop").child("Finish").on_click(cx.listener(
                 |d, _, _, cx| {
@@ -408,14 +460,55 @@ impl Desktop {
                 },
             )));
         }
-        controls = controls.child(
-            button("voice-close")
-                .child(if live { "Cancel  Esc" } else { "Dismiss  Esc" })
-                .on_click(cx.listener(|d, _, _, cx| {
-                    d.voice.dismiss();
-                    cx.notify();
-                })),
-        );
+        if v.picker.is_none() {
+            controls = controls.child(
+                button("voice-close")
+                    .child(if live { "Cancel  Esc" } else { "Dismiss  Esc" })
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.voice.dismiss();
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut inputs = div().id("microphones").max_h(px(210.)).overflow_y_scroll();
+        if let Some(choices) = &v.picker {
+            if choices.is_empty() {
+                inputs = inputs.child("Looking for microphones...");
+            } else if choices.len() == 1 {
+                inputs = inputs.child("No named inputs found. Check PipeWire and ALSA.");
+            }
+            for (index, device) in choices.iter().enumerate() {
+                let selected = v.device.pcm == device.pcm;
+                let choice = device.clone();
+                inputs = inputs.child(
+                    div()
+                        .id(("input", index))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .when(selected, |row| row.bg(rgb(0x334155)))
+                        .hover(|row| row.bg(rgb(0x475569)))
+                        .child(div().child(device.label.clone()))
+                        .when(device.pcm != device.label, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xaec2d5))
+                                    .child(device.pcm.clone()),
+                            )
+                        })
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.voice.device = choice.clone();
+                            d.voice.dismiss();
+                            if d.voice.text.is_empty() {
+                                d.voice.status = "Microphone selected".into();
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+        }
         root.child(
             div()
                 .absolute()
@@ -443,8 +536,21 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(div().text_color(rgb(accent)).child(v.status.clone()))
-                        .when(!v.text.is_empty(), |panel| {
+                        .child(div().text_color(rgb(accent)).child(if v.picker.is_some() {
+                            "Choose a microphone".into()
+                        } else {
+                            v.status.clone()
+                        }))
+                        .when(v.picker.is_some(), |panel| panel.child(inputs))
+                        .when(v.picker.is_none(), |panel| {
+                            panel.child(
+                                div()
+                                    .truncate()
+                                    .text_color(rgb(0xaec2d5))
+                                    .child(v.device.label.clone()),
+                            )
+                        })
+                        .when(!v.text.is_empty() && v.picker.is_none(), |panel| {
                             panel.child(
                                 div()
                                     .id("voice-text")

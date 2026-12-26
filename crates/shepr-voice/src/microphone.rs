@@ -61,3 +61,26 @@ pub(super) fn capture(
     }
     Ok(())
 }
+
+/// ALSA reports a missing device at open or, for PipeWire, during setup.
+pub fn microphone_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<alsa::Error>()
+        .is_some_and(|e| std::io::Error::from_raw_os_error(e.errno()).kind() == ErrorKind::NotFound)
+}
+
+/// Enumerate configured capture PCMs without opening any of them.
+/// PipeWire sources are named separately by the desktop.
+pub fn capture_devices() -> Result<Vec<String>> {
+    let mut names = alsa::device_name::HintIter::new(None, c"pcm")?
+        .filter(|hint| hint.direction != Some(Direction::Playback))
+        .filter_map(|hint| hint.name)
+        .filter(|name| {
+            !matches!(name.as_str(), "default" | "null" | "pipewire" | "pulse")
+                && !name.starts_with("hw:")
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}

@@ -25,16 +25,16 @@ No Enter, approval or retry. The pane input queue gives no receipt.
 Keep every undismissed result in window memory. Copy is explicit and
 Escape reveals the previous one. Closing the window clears them all.
 
-On plantasjen PipeWire had an analog source but no default input.
-The default nonblocking ALSA capture opened but failed to set hardware
-parameters. Selecting the analog input for the test process only via
-`PIPEWIRE_NODE` allowed start, drop and close with the engine settings.
-No system change. Select an input in desktop sound settings for normal use.
+Ctrl+Shift+I or Mic lists named sources for this window. Selecting one
+never starts capture or changes desktop settings. Reopen to refresh.
+PipeWire names come from `pw-dump Node` and go to the ALSA plugin via
+`pipewire:NODE=...`. ALSA hints also work without PipeWire. On plantasjen
+the default failed at hardware setup. Its named analog source passed
+open, setup, start, drop and close through this PCM syntax without
+reading samples. No live desktop GUI or spoken microphone trial.
 
-Xvfb with a private server and paced ALSA file input exercised Norwegian
-pane paste, English master dictation from a pane, toggle, preview, cancel
-and recovery after closing the target pane. X11 repeat cut held speech
-short. The new release handler defers to the next frame to let a synthetic
-press rescind release. Replay with matching binaries is still needed after
-that change. Installer tests used local model bytes and a corrupt response.
-No live download, Wayland or spoken microphone trial.
+Matching Xvfb binaries with paced virtual ALSA input replayed both full
+clips through key repeat. Verified partial text, Norwegian pane paste,
+English master draft from a pane, toggle, cancel, recovery after closing
+the target pane and named selection with no default. Installer tests
+used local model bytes and a corrupt response. No live download.

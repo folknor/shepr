@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 mod limits;
 mod microphone;
+pub use microphone::{capture_devices, microphone_missing};
 
 /// Share a fresh one with the worker for each press. Cancellation takes
 /// precedence over release, including while the final decode runs.

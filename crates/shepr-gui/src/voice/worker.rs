@@ -16,6 +16,7 @@ pub(super) enum Update {
 }
 
 struct Job {
+    device: String,
     control: Arc<Control>,
     language: Language,
     progress: watch::Sender<Update>,
@@ -46,11 +47,19 @@ impl Worker {
                 }
                 let result = match &mut voice {
                     Ok(engine) => engine
-                        .record("default", job.language, &job.control, |p| {
+                        .record(&job.device, job.language, &job.control, |p| {
                             job.progress.send_replace(Update::Live(p));
                         })
                         .map_err(|e| {
-                            format!("{e:#}. Check the default microphone in system sound settings.")
+                            if shepr_voice::microphone_missing(&e) {
+                                if job.device == "default" {
+                                    "No default microphone. Choose one with Mic or Ctrl+Shift+I.".into()
+                                } else {
+                                    "Microphone unavailable. Choose another with Mic or Ctrl+Shift+I.".into()
+                                }
+                            } else {
+                                format!("{e:#}")
+                            }
                         }),
                     Err(error) => Err(error.clone()),
                 };
@@ -66,11 +75,13 @@ impl Worker {
     pub(super) fn start(
         &self,
         control: Arc<Control>,
+        device: String,
         language: Language,
     ) -> watch::Receiver<Update> {
         let (progress, rx) = watch::channel(Update::Starting);
         if let Some(jobs) = &self.jobs {
             let _result = jobs.send(Job {
+                device,
                 control,
                 language,
                 progress,
