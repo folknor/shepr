@@ -30,21 +30,21 @@ const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/shepr-agent-state.ts"
 const SHELL_HOOK_INSTALL_NAME: &str = "shepr-agent-state.sh";
 /// Only this interactive invocation gets the completion reporter.
 pub fn codex_drive_notify() -> String {
-    let command = serde_json::json!([
-        "/usr/bin/python3",
-        "-I",
-        "-c",
+    let code = concat!(
+        include_str!("drive_common.py"),
         include_str!("codex_notify.py")
-    ]);
+    );
+    let command = serde_json::json!(["/usr/bin/python3", "-I", "-c", code]);
     format!("notify={command}")
 }
 
 /// Claude executes this hook without terminal input. Dev launches carry it
 /// in process-local settings, leaving the user's config untouched.
 pub fn claude_drive_hook(profile: &str) -> serde_json::Value {
+    let code = concat!(include_str!("drive_common.py"), include_str!("drive.py"));
     serde_json::json!([{"hooks":[{
         "type":"command",
-        "command": format!("# shepr:claude-drive\nexec /usr/bin/python3 -I -c {} {}", shepr_core::shell_quote::quote(include_str!("drive.py")), shepr_core::shell_quote::quote(profile)),
+        "command": format!("# shepr:claude-drive\nexec /usr/bin/python3 -I -c {} {}", shepr_core::shell_quote::quote(code), shepr_core::shell_quote::quote(profile)),
         "asyncRewake":true,
         "timeout":86400
     }]}])

@@ -3392,3 +3392,19 @@ fn rejected_dev_shell_hooks_drain_large_input() {
         assert!(child.wait().expect("hook exit").success(), "{target:?}");
     }
 }
+
+#[test]
+fn drive_hooks_validate_observation_replies_and_tagged_submissions() {
+    let _env = IsolatedEnv::new();
+    let hook = claude_drive_hook("release");
+    let notify = codex_drive_notify();
+    // host-program-ok: run the embedded Python hooks against a local socket.
+    let status = shepr_test_support::command_in_scratch("python3", "drive-hooks")
+        .arg("-I")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/drive_test.py"))
+        .arg(hook[0]["hooks"][0]["command"].as_str().expect("command"))
+        .arg(notify.strip_prefix("notify=").expect("notify command"))
+        .status()
+        .expect("run drive hooks");
+    assert!(status.success());
+}

@@ -560,7 +560,11 @@ mod tests {
     fn only_exact_correlated_conversation_evidence_confirms() {
         let mut prompt = Submission::new("two\nlines").expect("valid prompt");
         let expected = prompt.message();
+        let other = Submission::new("two\nlines")
+            .expect("another send")
+            .message();
         for wrong in [
+            Some(other.as_str()),
             None,
             Some("two\nlines"),
             Some(expected.trim_end_matches("lines")),
