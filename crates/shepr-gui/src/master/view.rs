@@ -405,21 +405,19 @@ impl Desktop {
     // The parent slot is clipped to Lua geometry. Defer this layer so
     // review gets the entire window, above diagnostics. A login dialog
     // replaces the window tree before the chat is even constructed.
-    pub(crate) fn chat(&self, cx: &Context<'_, Self>) -> Div {
+    pub(crate) fn chat(&self, origin: gpui::Point<gpui::Pixels>, cx: &Context<'_, Self>) -> Div {
         let chat = self.conversation(cx);
         if !self.reviewing() {
             return chat;
         }
         let size = self.live.viewport;
         div().child(gpui::deferred(
-            gpui::anchored()
-                .position(gpui::point(px(0.), px(0.)))
-                .child(
-                    chat.w(size.width)
-                        .h(size.height)
-                        .occlude()
-                        .text_color(rgb(0xdce5ef)),
-                ),
+            gpui::anchored().position(origin).child(
+                chat.w(size.width)
+                    .h(size.height)
+                    .occlude()
+                    .text_color(rgb(0xdce5ef)),
+            ),
         ))
     }
 

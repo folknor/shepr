@@ -17,3 +17,6 @@ pub(crate) const COMMAND_QUERY: usize = 48;
 pub(crate) const MIC_SCAN: Duration = Duration::from_secs(4);
 pub(crate) const MIC_NODE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const OPEN_PANE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) const FRAME_EDGE: f32 = 6.;
+pub(crate) const TITLE_HEIGHT: f32 = 28.;

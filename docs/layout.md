@@ -1,6 +1,11 @@
 # Lua window layouts
 
 The GUI runs the embedded default.lua through its sibling shepr-layout. Use `shepr man layout` for the guide matching your build.
+On desktops without compositor decorations, drag the title bar to move,
+double-click to maximize or restore, and right-click for the window menu.
+Drag an untiled edge or corner to resize. Lua receives the remaining
+content area. The title bar stays available even in a panes-only layout.
+
 
 ## Live editing
 

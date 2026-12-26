@@ -1,5 +1,6 @@
 //! Desktop entry point. Keep GPUI and its event loop on this side of the client boundary.
 mod fonts;
+mod frame;
 mod input;
 mod layout;
 mod limits;
@@ -74,6 +75,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        window
+            .observe_button_layout_changed(|window, _| window.refresh())
+            .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
@@ -88,7 +92,7 @@ impl Desktop {
         .detach();
         Self::watch_layout(cx, source);
         let grid = Grid::new(window).geometry(
-            Plan::new(&layout, window.viewport_size(), false, false)
+            Plan::new(&layout, frame::Frame::new(window).size, false, false)
                 .panes
                 .size,
         );
@@ -176,6 +180,19 @@ impl Render for Desktop {
             window.remove_window();
             return div();
         }
+        let frame = frame::Frame::new(window);
+        let content = self.content(&frame, window, cx);
+        frame.draw(content, window, cx)
+    }
+}
+
+impl Desktop {
+    fn content(
+        &mut self,
+        frame: &frame::Frame,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui::Div {
         let message = self.check_chat_pane(cx);
         self.sync_pane_focus(window.is_window_active());
         // Open pane waits for a paired frame before yielding chat input.
@@ -188,7 +205,7 @@ impl Render for Desktop {
             let _result = self.actions.send(Action::Panes(visible));
         }
         let metrics = Grid::new(window);
-        let viewport = window.viewport_size();
+        let viewport = frame.size;
         self.live.viewport = viewport;
         let compact = self
             .display
@@ -269,7 +286,7 @@ impl Render for Desktop {
             root = root.child(child);
         }
         if self.master.open {
-            root = root.child(slot(plan.panes).child(self.chat(cx)));
+            root = root.child(slot(plan.panes).child(self.chat(frame.origin, cx)));
             if let Some(text) = message {
                 root = root.child(
                     div()
@@ -498,6 +515,7 @@ fn main() -> std::process::ExitCode {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("shepr-gui".into()),
+                window_min_size: Some(gpui::size(px(360.), px(240.))),
                 ..WindowOptions::default()
             },
             move |window, cx| {
