@@ -69,6 +69,33 @@ impl Routes {
         }
     }
 
+    // A model call pins the complete mapping before seeing any labels.
+    // Refused logins remain configured and have their own explanation.
+    pub(super) fn missing(&self, action: &shepr_api::schema::master::Action) -> Option<String> {
+        use shepr_api::schema::master::Action;
+        let name = match action {
+            Action::List {
+                machine: Some(name),
+            }
+            | Action::Read { machine: name, .. }
+            | Action::Wait { machine: name, .. }
+            | Action::Project { machine: name, .. }
+            | Action::Start { machine: name, .. }
+            | Action::Prompt { machine: name, .. } => name,
+            Action::List { machine: None } | Action::Layout { .. } => return None,
+        };
+        let mapping = self.mapping.get()?;
+        let labels = std::iter::once(mapping.local.as_str())
+            .chain(mapping.machines.iter().map(|(label, _)| label.as_str()))
+            .collect::<Vec<_>>();
+        (!labels.contains(&name.as_str())).then(|| {
+            format!(
+                "{name} is not configured. The configured machines are {}.",
+                labels.join(", ")
+            )
+        })
+    }
+
     pub(super) fn refused(&self, label: &str) -> bool {
         self.refused.contains(label)
     }
@@ -184,6 +211,14 @@ mod tests {
         std::fs::write(paths.client_config_file().expect("client"), config).expect("config");
         let mut routes = Routes::default();
         routes.labels().expect("freeze");
+        let list = |name: &str| shepr_api::schema::master::Action::List {
+            machine: Some(name.into()),
+        };
+        assert_eq!(
+            routes.missing(&list("bygg")).as_deref(),
+            Some("bygg is not configured. The configured machines are local, away, alias, desk.")
+        );
+        assert_eq!(routes.missing(&list("desk")), None);
         routes.observe(&serde_json::json!({"machines":[
             {"machine":"away","login_refused":true},
             {"machine":"desk","error":"Permission denied","outcome":"failed"}

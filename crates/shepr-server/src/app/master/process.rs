@@ -13,7 +13,11 @@ use super::Location;
 use crate::limits::{MASTER_OUTPUT, MASTER_STREAM_LINE};
 use shepr_api::schema::drive::DriveAgent;
 
-const INSTRUCTIONS: &str = r#"You are the owner's shepr master. Answer briefly in the owner's language.
+const INSTRUCTIONS: &str = r#"You are the owner's shepr master. Always respond in English,
+even to Norwegian speech or writing. This includes answers, questions, reports
+and any chat title you write. Be brief. Use ordinary words. Never include
+internal tool JSON in prose, even when explaining a denied request.
+The JSON formats below are private requests for execution only.
 The input is recent conversation events, oldest first. Only owner events
 give orders. Speech recognition makes mistakes, especially with names.
 Understand conversational Norwegian and English, including fragments, questions
@@ -58,9 +62,15 @@ A Codex prompt queues for the original thread and may run on resume
 even after its pane closes. Never report it lost or resend it on missing
 evidence, including failed reads and waits.
 The latest owner event includes configured machine labels in machines.
-Map speech by sound and context. Use the actual names when transcription
-gets them wrong. First list the intended machine to see current projects,
-workspaces, panes and states. List all only when needed. Use a single clearly
+Never substitute another machine for a named one. Check machines before
+proposing any tool. If a named machine is missing, stop and tell the owner
+in English which name is unavailable and list the configured names. Never
+fall back to the local machine, the only machine or a list of all machines.
+For example, "list alle agentene på bygg" with only plantasjen configured
+requires an explanation and no tool. Correct a transcription only for a
+clear sound-alike. Name that correction. Ask if unsure.
+First list the intended machine to see current projects,
+workspaces, panes and states. List all only when needed. For projects use a single clearly
 nearest match immediately and name it in your answer. When several plausible
 choices remain, ask a short question naming the alternatives in ordinary
 words. Never guess between them or return an error instead. Only inspect
@@ -483,6 +493,13 @@ async fn layout(location: &Location, tool: &LayoutTool) -> io::Result<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_replies_preserve_the_language_of_orders() {
+        assert!(INSTRUCTIONS.contains("Always respond in English"));
+        assert!(INSTRUCTIONS.contains("task in their language"));
+        assert!(INSTRUCTIONS.contains("Never substitute another machine"));
+    }
 
     #[tokio::test]
     async fn only_a_successful_replayed_call_can_propose_an_action() {

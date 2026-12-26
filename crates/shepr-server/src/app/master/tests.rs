@@ -933,3 +933,54 @@ fn refused_login_blocks_other_panes_and_previews_until_a_new_order() {
     s.finish(id, read("w2:p2")).expect("retry");
     assert_eq!(s.history.last(id), Some(&read("w2:p2")));
 }
+
+#[test]
+fn missing_machine_stops_even_the_first_order_before_discovery() {
+    let _env = shepr_test_support::IsolatedEnv::new();
+    let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths");
+    shepr_platform::create_private_directory_all(paths.config_dir().expect("directory"))
+        .expect("config");
+    std::fs::write(
+        paths.client_config_file().expect("client"),
+        "[local]\nlabel='plantasjen'\n",
+    )
+    .expect("config");
+    let dir = ScratchDir::new("master-target");
+    let mut s = service(&dir);
+    let id = "chat";
+    s.history
+        .record(
+            id,
+            Event::Owner {
+                text: "List agents on bygg".into(),
+            },
+        )
+        .expect("order");
+    s.turns
+        .entry(id.into())
+        .or_default()
+        .routes
+        .labels()
+        .expect("freeze");
+    let order = |machine: &str| Action::Start {
+        agent: Default::default(),
+        machine: machine.into(),
+        project: "shepr".into(),
+        text: "review".into(),
+    };
+    s.complete(
+        id,
+        Event::Running {
+            action: order("plantasjen"),
+        },
+        vec![order("bygg")],
+    )
+    .expect("response");
+    assert_eq!(
+        s.history.last(id),
+        Some(&Event::Answer {
+            text: "bygg is not configured. The configured machines are plantasjen.".into()
+        })
+    );
+    assert!(s.jobs.is_empty());
+}

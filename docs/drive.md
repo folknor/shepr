@@ -125,11 +125,17 @@ sending it. For a follow-up it shows the pane and workspace directory.
 Read the result separately. A launch can still fail, including when the
 project directory does not exist.
 
-Use your own words in Norwegian or English. For example, try "Kan du
+Use your own words in Norwegian or English. Master answers in English,
+including questions and reports. It keeps the task in your language.
+For example, try "Kan du
 starte en i sjepr på bygg og be den rydde opp i testene?" or "Tell the
 one in shepr to explain that failure." The model gets the configured
 machine labels and can list project directories, workspaces and states.
-It uses and shows a clear nearest name. It should ask which one you
+It can correct a clear sound-alike. If the named machine is missing,
+Master should tell you which machines are configured before proposing
+anything. The server rejects unconfigured targets across the whole batch.
+Recognizing the spoken name still depends on the model.
+It should ask which one you
 mean if several fit. Check the name and task in chat. A speech error
 can also sound like another real project.
 

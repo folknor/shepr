@@ -306,6 +306,13 @@ impl Service {
         if let Event::Report { output, .. } = &event {
             Arc::make_mut(&mut turn.routes).observe(output);
         }
+        if let Event::Running { action } | Event::Approval { action } = &event
+            && let Some(text) = std::iter::once(action)
+                .chain(&orders)
+                .find_map(|a| turn.routes.missing(a))
+        {
+            return self.advance(id, Event::Answer { text });
+        }
         let mut plan = turn.pending.take();
         if plan.is_none()
             && turn.orders.as_ref().is_some_and(|v| !v.is_empty())
@@ -327,7 +334,7 @@ impl Service {
         {
             if output["outcome"] == "failed" && turn.orders.as_ref().is_none_or(Vec::is_empty) {
                 // No send was attempted. Let the model explain the failed
-                // lookup in the owner's language or use another healthy row.
+                // lookup or use another healthy row.
                 return self.advance(id, event);
             }
             // Give the model the real choices if it skipped discovery
