@@ -156,6 +156,14 @@ reports and login advice. **Ctrl+Shift+Y** opens details even if the
 layout hides usage, unless bound in client.toml. Up and Down switch
 accounts, Page Up and Page Down scroll details and Escape closes them.
 
+A single account shows just the provider, such as Codex. With several,
+the name includes a connected machine, such as Claude bygg. For a shared
+account the clients prefer the machine with the fewest accounts of that
+provider, breaking ties alphabetically. Details list all reporting machines.
+If names still coincide, short words such as pine distinguish the rows.
+These tags are display hints. Only verified identities merge across
+machines. Changing logins or disconnecting can change the names.
+
 A highlighted ! marks a login problem such as an expired login or a
 failed token command, even if another host has a reading. A quiet
 "Sign in" means no login file. "After Master reply" means this Claude

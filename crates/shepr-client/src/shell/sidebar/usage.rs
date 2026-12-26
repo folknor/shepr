@@ -32,7 +32,7 @@ pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
                 return true;
             }
             failures.push(Account {
-                label: account.label.clone(),
+                label: format!("{} @ {host}", account.label),
                 hosts: vec![(host.clone(), *health)],
                 reading: Reading {
                     health: *health,
@@ -154,17 +154,10 @@ impl Panel {
                 break;
             }
             let r = &account.reading;
-            let provider = account.provider();
-            let id = &account.label;
-            let hosts = account
-                .hosts
-                .iter()
-                .map(|(host, _)| host.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut title = format!("{provider} {id} {hosts}");
+            let mut title = account.label.clone();
             if display_width(&title) > width {
-                title = format!("{} {id} {hosts}", &provider[..2]);
+                let provider = account.provider();
+                title.replace_range(..provider.len(), &provider[..2]);
             }
             line(y, &title, inputs.palette.text);
             if r.health == Health::AwaitingReply {
@@ -255,18 +248,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_labels_distinguish_accounts_with_a_shared_prefix() {
-        let mut id = [1; 32];
-        id[2] = 2;
-        let mut b = sample(1, 10);
-        b.identity = Some(id);
-        let samples = [sample(1, 10), b];
-        let rows = merge([("a", samples.as_slice())].into_iter());
-        assert_eq!(rows[0].label, "010101");
-        assert_eq!(rows[1].label, "010102");
-    }
-
-    #[test]
     fn usage_sidebar_keeps_reply_ages_on_their_own_hosts_and_windows() {
         let (mut state, remote) = state_with_remote();
         let mut r = sample(1, 600);
@@ -306,9 +287,8 @@ mod tests {
         let rows = frame_rows(&state.compose(120, 40).expect("frame"));
         assert!(rows.iter().any(|r| r.contains("left 7d 81%")));
         assert!(
-            rows.windows(2).any(
-                |pair| pair[0].contains("Build") && pair[1].contains("expired - sign in again")
-            ),
+            rows.windows(2).any(|pair| pair[0].contains("Codex @ Build")
+                && pair[1].contains("expired - sign in again")),
             "{rows:?}"
         );
     }
@@ -325,14 +305,11 @@ mod tests {
         }
         let frame = state.compose(120, 40).expect("frame");
         let rows = frame_rows(&frame).join("\n");
+        assert!(rows.contains("Claude Build"), "{rows}");
+        assert!(rows.contains("Claude Desk"), "{rows}");
+        assert_eq!(rows.matches("Codex").count(), 1, "{rows}");
         assert!(
-            rows.contains("Claude 0101") && rows.contains("Claude 0202"),
-            "{rows}"
-        );
-        assert_eq!(rows.matches("0303").count(), 1, "{rows}");
-        assert!(
-            rows.lines()
-                .any(|l| l.contains("0303") && l.contains("Build")),
+            !rows.contains("Codex Desk") && !rows.contains("Codex Build"),
             "{rows}"
         );
         assert_eq!(rows.matches("left 7d 81% 2h").count(), 3, "{rows}");

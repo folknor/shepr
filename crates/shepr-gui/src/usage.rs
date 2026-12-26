@@ -93,11 +93,11 @@ fn explanation(health: Health) -> String {
 
 fn details(a: &Account, style: Style) -> Div {
     let sample = &a.reading;
-    let mut body = div().py_2().border_t_1().border_color(rgb(0x34404e)).child(
-        div()
-            .font_weight(FontWeight::BOLD)
-            .child(format!("{} {}", a.provider(), a.label)),
-    );
+    let mut body = div()
+        .py_2()
+        .border_t_1()
+        .border_color(rgb(0x34404e))
+        .child(div().font_weight(FontWeight::BOLD).child(a.label.clone()));
     for (host, health) in &a.hosts {
         body = body.child(
             div()
@@ -170,7 +170,18 @@ fn summary(a: &Account, style: Style) -> Div {
         .border_color(rgb(0x34404e))
         .child(
             line()
-                .child(title(format!("{} {}", a.provider(), a.label)))
+                .flex_wrap()
+                .justify_between()
+                .gap_y_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w_full()
+                        .text_size(px(style.small.into()))
+                        .font_weight(FontWeight::BOLD)
+                        .overflow_hidden()
+                        .child(a.label.clone()),
+                )
                 .when_some(notice(a), |d, (label, alert)| {
                     d.child(
                         muted(style)
@@ -328,7 +339,7 @@ mod tests {
     fn account_notice_distinguishes_login_failure_from_waiting_for_reply() {
         use shepr_protocol::usage::{Provider, Reading};
         let mut a = Account {
-            label: "?1".into(),
+            label: "Claude".into(),
             hosts: vec![("one".into(), Health::AwaitingReply)],
             reading: Reading {
                 provider: Provider::Claude,

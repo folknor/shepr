@@ -6,7 +6,7 @@ use shepr_protocol::usage::{Health, Provider, Reading, Scope, Window};
 /// withdrawals. Keep failures on individual machines visible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
-    /// Short identity for display, extended when prefixes collide.
+    /// Complete display name, never an identity key.
     pub label: String,
     pub reading: Reading,
     pub hosts: Vec<(String, Health)>,
@@ -57,31 +57,66 @@ pub(crate) fn merge<'a>(hosts: impl Iterator<Item = (&'a str, &'a [Reading])>) -
         }
     }
     accounts.sort_by_key(|a| (a.reading.provider, a.reading.identity));
-    // Sorted neighbours suffice to find the shortest unique prefix.
-    for index in 0..accounts.len() {
-        let account = &accounts[index];
-        let Some(id) = account.reading.identity else {
-            accounts[index].label = format!("?{}", index + 1);
-            continue;
-        };
-        let mut len = 2;
-        for other in [
-            index.checked_sub(1).and_then(|i| accounts.get(i)),
-            accounts.get(index + 1),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if other.reading.provider == account.reading.provider
-                && let Some(next) = other.reading.identity
-            {
-                let common = id.iter().zip(next).take_while(|(a, b)| **a == *b).count();
-                len = len.max(common + 1);
-            }
-        }
-        accounts[index].label = id[..len].iter().map(|byte| format!("{byte:02x}")).collect();
+    for group in accounts.chunk_by_mut(|a, b| a.reading.provider == b.reading.provider) {
+        name_accounts(group);
     }
     accounts
+}
+
+fn name_accounts(group: &mut [Account]) {
+    if let [only] = group {
+        only.label = only.provider().into();
+        return;
+    }
+
+    // Prefer a machine exclusive to this account. Break ties by name so
+    // neither connection order nor which host supplied the sample matters.
+    let mut counts = std::collections::BTreeMap::new();
+    for (host, _) in group.iter().flat_map(|a| &a.hosts) {
+        *counts.entry(host.as_str()).or_insert(0) += 1;
+    }
+    let names: Vec<_> = group
+        .iter()
+        .map(|a| {
+            let (host, _) = a
+                .hosts
+                .iter()
+                .min_by_key(|(host, _)| (counts[host.as_str()], host))
+                .expect("every account has a reporting host");
+            format!("{} {host}", a.provider())
+        })
+        .collect();
+
+    // Reserve literal machine names too: a machine can be called "bygg oak".
+    let mut used: std::collections::BTreeSet<_> = names.iter().cloned().collect();
+    for (account, name) in group.iter_mut().zip(&names).rev() {
+        account.label.clone_from(name);
+        if names.iter().filter(|n| *n == name).count() == 1 {
+            continue;
+        }
+        // No login names cross the wire. Give verified accounts a repeatable
+        // word, resolving ties in identity order. Unknowns have no durable key.
+        const WORDS: &[&str] = &[
+            "ash", "bay", "elm", "fir", "ivy", "oak", "pine", "yew", "birch", "cedar", "fern",
+            "lime", "maple", "moss", "palm", "rose",
+        ];
+        let start = account.reading.identity.map_or(0, |id| usize::from(id[31]));
+        'choose: loop {
+            for word in WORDS
+                .iter()
+                .cycle()
+                .skip(start % WORDS.len())
+                .take(WORDS.len())
+            {
+                let candidate = format!("{} {word}", account.label);
+                if used.insert(candidate.clone()) {
+                    account.label = candidate;
+                    break 'choose;
+                }
+            }
+            account.label.push_str(" ash");
+        }
+    }
 }
 
 impl Account {
@@ -119,5 +154,85 @@ pub fn scope_label(scope: Scope) -> &'static str {
         Scope::Opus => "Opus",
         Scope::Sonnet => "Sonnet",
         Scope::Other => "Other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claude(id: Option<u8>) -> Reading {
+        Reading {
+            provider: Provider::Claude,
+            identity: id.map(|byte| [byte; 32]),
+            health: Health::AwaitingReply,
+            observed_at: None,
+            minute: 0,
+            windows: vec![],
+        }
+    }
+
+    #[test]
+    fn usage_names_follow_connected_membership_and_login() {
+        let a = [claude(Some(1))];
+        let b = [claude(Some(2))];
+        let bygg = ("bygg", a.as_slice());
+        let desk = ("plantasjen", b.as_slice());
+        let other = ("loft", a.as_slice());
+        assert_eq!(merge([bygg, other].into_iter())[0].label, "Claude");
+        for hosts in [[bygg, desk, other], [other, desk, bygg]] {
+            let rows = merge(hosts.into_iter());
+            assert_eq!(rows[0].label, "Claude bygg");
+            assert_eq!(rows[0].hosts.len(), 2);
+            assert_eq!(rows[1].label, "Claude plantasjen");
+        }
+        let rows = merge([desk, other].into_iter());
+        assert_eq!(rows[0].label, "Claude loft");
+        assert_eq!(rows[1].label, "Claude plantasjen");
+        let rows = merge([bygg, ("plantasjen", a.as_slice())].into_iter());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Claude");
+    }
+
+    #[test]
+    fn usage_names_prefer_an_exclusive_host_and_keep_unknowns_separate() {
+        let both = [claude(Some(1)), claude(None)];
+        let rows = merge([("bygg", both.as_slice()), ("loft", &both[..1])].into_iter());
+        assert_eq!(rows[0].label, "Claude bygg");
+        assert_eq!(rows[1].label, "Claude loft");
+        let rows = merge([("bygg", &both[1..]), ("loft", &both[1..])].into_iter());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "Claude bygg");
+        assert_eq!(rows[1].label, "Claude loft");
+    }
+
+    #[test]
+    fn usage_tags_survive_reordering_and_avoid_literal_machine_names() {
+        let mut both = [claude(Some(1)), claude(Some(17))];
+        let first = merge([("bygg", both.as_slice())].into_iter());
+        assert_ne!(first[0].label, first[1].label);
+        both.reverse();
+        let reordered = merge([("bygg", both.as_slice())].into_iter());
+        assert_eq!(first, reordered);
+        let literal = first[0].label.strip_prefix("Claude ").expect("provider");
+        let unknown = [claude(None), claude(None)];
+        let rows = merge(
+            [
+                ("bygg", both.as_slice()),
+                (literal, &unknown[..1]),
+                ("loft", &unknown),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].label, first[0].label);
+        for (i, row) in rows.iter().enumerate() {
+            assert!(
+                row.label
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == ' ')
+            );
+            assert!(rows[..i].iter().all(|a| a.label != row.label));
+        }
     }
 }
