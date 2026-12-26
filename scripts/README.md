@@ -34,6 +34,7 @@ Three standings:
 | `regenerate_bundled_assets.py` | tool | regenerates committed integration assets after a successful read-only generator test; test filters alone never write assets |
 | `notes_drop.py` | tool | removes whole findings entries by ID from a notes document, or with `--bullet` single top-level bullets by the start of their first line (each prefix must match exactly one bullet) |
 | `preview_gui.py` | tool | builds the dev GUI and captures its window on a private Xvfb display |
+| `bench_gui.py` | tool | measures the dev window and server on a private Xvfb display |
 | `upstream_watch.py` | tool | reports what upstream herdr changed in its watched paths since the recorded baseline, mapped to our files, to spot fixes worth taking; `--advance` moves the baseline, `--fork-point` checks it |
 | `upstream_baseline.txt` | tool | data for `upstream_watch.py`: the upstream herdr commit shepr has caught up to |
 | `compare_tests.py` | diagnostic | test functions under the given paths in HEAD against the working tree: tests gone or new by name, and tests whose count of assertion-like calls or whose body changed, to check that moved tests kept their strength |

@@ -65,7 +65,7 @@ def sample(directory):
     # marker lets the same pane enter the alternate screen after capture.
     (directory / "sample.txt").write_text(
         "shepr   /   terminal rendering\n\n"
-        "Wide cells    \u6771\u4eac   \u4e16\u754c   \U0001f600   e\u0301\n"
+        "Wide cells    \u6771\u4eac   \u4e16\u754c   \U0001f600   \U0001f469\u200d\U0001f4bb   e\u0301\n"
         "Box drawing   \u250c\u2500\u2500\u252c\u2500\u2500\u2510\n"
         "              \u2514\u2500\u2500\u2534\u2500\u2500\u2518\n"
     )
@@ -118,7 +118,7 @@ def capture(binary, env, output):
 
 
 @contextmanager
-def private_server(directory, env):
+def private_server(directory, env, *, stop_on_exit=True):
     # The GUI launches its own sibling. Only this launch and the matching
     # local stop command see the private socket, config and saved session.
     env = {k: v for k, v in env.items() if not k.startswith("SHEPR_")}
@@ -130,9 +130,10 @@ def private_server(directory, env):
     try:
         yield env
     finally:
-        stop = subprocess.run([directory / "shepr", "stop"], env=env, timeout=15)
-        if stop.returncode != 4:  # Already stopped.
-            stop.check_returncode()
+        if stop_on_exit:
+            stop = subprocess.run([directory / "shepr", "stop"], env=env, timeout=15)
+            if stop.returncode != 4:  # Already stopped.
+                stop.check_returncode()
 
 
 def on_desktop(directory):
