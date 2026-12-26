@@ -220,6 +220,7 @@ pub(crate) const USAGE_STALE_MINUTES: u64 = 12;
 // Master sessions. Limit a single model or drive call and the chain of
 // automatic observations it may trigger before returning to the owner.
 pub(crate) const MASTER_CALL: Duration = Duration::from_secs(180);
+pub(crate) const MASTER_PREVIEW: Duration = Duration::from_secs(5);
 pub(crate) const MASTER_STEPS: usize = 12;
 pub(crate) const MASTER_CONTEXT: usize = 256 * 1024;
 pub(crate) const MASTER_OUTPUT: usize = 128 * 1024;

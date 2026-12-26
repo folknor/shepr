@@ -284,7 +284,9 @@ impl Service {
         {
             if !policy::accepted(action, &event) {
                 self.history.record(id, event)?;
-                return self.advance(id,Event::Fault{message:"Batch paused. No matching accepted receipt. Review the submission before giving new orders.".into()});
+                return self.advance(id, Event::Fault {
+                    message: "I couldn't confirm the last delivery, so I stopped the batch. Check the pane before sending anything again.".into(),
+                });
             }
             plan = turn.orders.as_mut().and_then(Vec::pop);
         }
@@ -292,6 +294,11 @@ impl Service {
         if let Some(plan) = plan
             && let Event::Report { output, .. } = &event
         {
+            if output["outcome"] == "failed" && turn.orders.as_ref().is_none_or(Vec::is_empty) {
+                // No send was attempted. Let the model explain the failed
+                // lookup in the owner's language or use another healthy row.
+                return self.advance(id, event);
+            }
             // Give the model the real choices if it skipped discovery
             // and supplied a transcription absent from this machine.
             if let Event::Running {
@@ -328,6 +335,12 @@ impl Service {
                     );
                 }
             }
+            while let Some(explanation) = policy::unavailable(&event, &context) {
+                let Some(next) = turn.orders.as_mut().and_then(Vec::pop) else {
+                    return self.advance(id, explanation);
+                };
+                event = next;
+            }
             event = policy::check(
                 event,
                 &context,
@@ -353,7 +366,7 @@ impl Service {
                     > MASTER_STEPS =>
             {
                 Event::Fault {
-                    message: "Action limit reached. Review the latest report.".into(),
+                    message: "I reached the action limit for this message. Check what ran before asking for the rest.".into(),
                 }
             }
             _ => event,
@@ -363,6 +376,9 @@ impl Service {
         } else if let Some(turn) = self.turns.get_mut(id) {
             turn.draft = None;
         }
+        let check_projects = matches!(event, Event::Report { .. })
+            && self.history.attempts(id) < MASTER_STEPS
+            && matches!(self.history.last(id),Some(Event::Running{action}) if policy::accepted(action,&event) || matches!(action,Action::Project{..}));
         let wait = match self.history.last(id) {
             Some(Event::Running { action }) => policy::wait(action, &event),
             _ => None,
@@ -370,6 +386,10 @@ impl Service {
         self.history.record(id, event)?;
         if let Some(action) = wait {
             self.history.record(id, Event::Running { action })?;
+        }
+        if check_projects && let Some(project) = policy::preview(&self.history.context(id)?) {
+            self.history
+                .record(id, policy::invoke(project, self.location.strict))?;
         }
         if self.history.summary(id).state != State::Working {
             return Ok(());

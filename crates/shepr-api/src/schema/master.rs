@@ -41,7 +41,7 @@
 //! The worker invokes the sibling `shepr drive` with separate arguments.
 //! See `docs/drive.md` for automatic sends and `session.master_approve_all`.
 //! Display Running even without Approval. Prompt includes the directory
-//! from the server that supplied the offer. A remote start needs a quiet preview.
+//! from the server that supplied the offer. Remote sync checks are advisory.
 //! Layout tools call the local sibling shepr-gui with typed stdin and no model paths.
 //! The master cannot apply a sync or answer a pane dialog.
 

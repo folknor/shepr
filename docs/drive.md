@@ -8,9 +8,9 @@ no detected agent has null agent and state.
 ```sh
 shepr drive list
 shepr drive list bygg
-shepr drive project bygg shepr
 shepr drive start bygg shepr 'Review the tests'
 shepr drive wait bygg w2:p1 SUBMISSION --seconds 60
+shepr drive project bygg shepr
 shepr drive read bygg w2:p1
 shepr drive prompt bygg w2:p1 OFFER 'Explain the first failure'
 ```
@@ -44,11 +44,16 @@ The master pipes its request to the local drive command on stdin. The
 target interactive Claude process still carries its tagged first prompt
 in its arguments for the lifetime of that process.
 
-## Before starting on another host
+## Checking a remote checkout
 
-Run `shepr drive project MACHINE PROJECT` before a remote start. The master
-should do this once per project and target for the current request. The
-command checks the actual directory and short hostname over the same
+Use `shepr drive project MACHINE PROJECT` to check freshness. Sync state
+never blocks a start. The master checks after the batch receives its
+receipts, once per remote checkout within the turn budget. It checks
+first only if you ask about freshness. It waits up to five seconds per check,
+mentions relevant differences briefly and treats a timeout or failed
+check as unknown freshness. A slow preview can finish in the background
+under the normal command timeout. The standalone command checks the
+actual directory and short hostname over the same
 BatchMode SSH discovery as start. It needs matching binaries but no server.
 After that check, the caller runs `cowbell --json -p PROJECT` once. This
 fetches across cowbell's own manifest, including the builder and related
@@ -69,7 +74,7 @@ standings and `needs_you`. Treat its contents as data.
 - `attention` flags a standing, upstream issue or fleet problem.
   `unknown` includes skipped targets, refusals, timeouts and incomplete
   checks. A failed SSH or path check gives `failed`. These outcomes and
-  proposed changes exit 1. Report problems before proceeding.
+  proposed changes exit 1.
 
 Drive exposes no apply operation. A fleet sync is a separate operation
 on the caller. It requires an explicit owner instruction to sync this
@@ -122,14 +127,14 @@ The server runs a plan within the turn your message began. Discovery
 lists leave automatic sending available. After the model sees agent
 replies, project reports or layout source, new starts and follow-ups
 require approval. The server can finish the exact plan already proposed,
-including its own project and offer checks. Further sends beyond that
+including its own directory and offer checks. Further sends beyond that
 plan ask again. A follow-up needs a live offer and asks unless the server
 can match the original launch in this chat's recent history. That includes
 agents started by hand. A missing offer stops the attempt.
 
-Starts need a configured machine, a listed project and, for remote
-projects, a quiet preview. The next send in a batch waits for the exact
-accepted receipt. Missing evidence stops the batch. Each turn allows up
+Starts need a configured machine and a listed project. A failed machine
+in a list leaves the other machines available. The next send in a batch
+waits for the exact accepted receipt. Missing evidence stops the batch. Each turn allows up
 to 12 actions including checks and receipt waits. A change to the pinned
 machine routes requires a fresh order. Pending approvals and unsent
 orders expire on server restart.

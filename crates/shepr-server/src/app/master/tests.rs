@@ -88,7 +88,7 @@ fn report(output: serde_json::Value) -> Event {
 }
 
 #[test]
-fn remote_start_needs_a_current_quiet_preview_and_still_asks() {
+fn remote_start_needs_only_a_current_listing_and_preserves_model_approval() {
     let proposal = Event::Approval { action: start() };
     let mut events = vec![
         Event::Owner {
@@ -96,19 +96,20 @@ fn remote_start_needs_a_current_quiet_preview_and_still_asks() {
         },
         report(json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]})),
     ];
-    assert!(matches!(
-        policy::check(proposal.clone(), &events, false, &mut None, false),
-        Event::Running {
-            action: Action::Project { .. }
-        }
-    ));
-    events.push(report(
-        json!({"machine":"desk","project":"shepr","outcome":"quiet"}),
-    ));
     assert_eq!(
         policy::check(proposal.clone(), &events, false, &mut None, false),
         proposal
     );
+    let go = Event::Running { action: start() };
+    for outcome in ["changes", "attention", "unknown", "failed"] {
+        events.push(report(
+            json!({"machine":"desk","project":"shepr","outcome":outcome,"error":"preview"}),
+        ));
+        assert_eq!(
+            policy::check(go.clone(), &events, false, &mut None, false),
+            go
+        );
+    }
     events.push(Event::Owner {
         text: "new order".into(),
     });
@@ -138,17 +139,71 @@ fn wait_uses_only_returned_identity() {
 }
 
 #[test]
-fn partial_list_failure_stops_automatic_calls() {
-    let events = [report(
-        json!({"machines":[{"outcome":"ok"},{"outcome":"failed"}]}),
-    )];
-    let repeat = Event::Running {
-        action: Action::List { machine: None },
-    };
+fn partial_list_failure_only_skips_that_machine() {
+    let dir = ScratchDir::new("partial");
+    let mut s = service(&dir);
+    let id = "chat";
+    s.history
+        .record(
+            id,
+            Event::Owner {
+                text: "both".into(),
+            },
+        )
+        .expect("order");
+    s.history
+        .record(
+            id,
+            Event::Running {
+                action: Action::List { machine: None },
+            },
+        )
+        .expect("list");
+    s.history.record(id,report(json!({"machines":[{"machine":"desk","outcome":"ok","workspaces":[],"projects":["shepr"]},{"machine":"away","outcome":"failed","error":"offline"}]}))).expect("partial");
+    let mut away = start();
+    if let Action::Start { machine, .. } = &mut away {
+        *machine = "away".into();
+    }
+    s.complete(id, Event::Running { action: away }, vec![start()])
+        .expect("batch");
+    assert_eq!(
+        s.history.last(id),
+        Some(&Event::Running { action: start() })
+    );
+}
+
+#[test]
+fn remote_preview_follows_receipt_and_failure_is_advisory() {
+    let dir = ScratchDir::new("preview");
+    let mut s = service(&dir);
+    let id = "chat";
+    s.history
+        .record(id, Event::Owner { text: "go".into() })
+        .expect("order");
+    s.finish(id, Event::Running { action: start() })
+        .expect("plan");
+    s.finish(
+        id,
+        report(json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]})),
+    )
+    .expect("list");
+    assert_eq!(
+        s.history.last(id),
+        Some(&Event::Running { action: start() })
+    );
+    for outcome in ["unknown", "accepted"] {
+        s.finish(id,report(json!({"local":false,"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":outcome}))).expect("receipt");
+    }
     assert!(matches!(
-        policy::check(repeat, &events, false, &mut None, false),
-        Event::Fault { .. }
+        s.history.last(id),
+        Some(Event::Running {
+            action: Action::Project { .. }
+        })
     ));
+    s.finish(id, report(json!({"outcome":"unknown","error":"timeout"})))
+        .expect("preview");
+    assert!(matches!(s.history.last(id), Some(Event::Report { .. })));
+    assert_eq!(s.history.attempts(id), 4);
 }
 
 #[test]

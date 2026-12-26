@@ -55,6 +55,97 @@ pub(super) fn invoke(action: Action, ask: bool) -> Event {
     }
 }
 
+// Only after the last receipt, so a slow fleet never delays another
+// launch in the batch. An explicit check earlier in the turn counts too.
+pub(super) fn preview(context: &[Event]) -> Option<Action> {
+    let owner = context
+        .iter()
+        .rposition(|e| matches!(e, Event::Owner { .. }))?;
+    let turn = &context[owner + 1..];
+    for pair in turn.windows(2) {
+        let [
+            Event::Running {
+                action: Action::Start {
+                    machine, project, ..
+                },
+            },
+            Event::Report { output, .. },
+        ] = pair
+        else {
+            continue;
+        };
+        if output["local"] != false
+            || output["machine"] != *machine
+            || !output["submission"].is_string()
+        {
+            continue;
+        }
+        let preview = Action::Project {
+            machine: machine.clone(),
+            project: project.clone(),
+        };
+        if !turn
+            .iter()
+            .any(|e| matches!(e, Event::Running { action } if *action == preview))
+        {
+            return Some(preview);
+        }
+    }
+    None
+}
+
+fn answer(text: String) -> Event {
+    Event::Answer { text }
+}
+
+pub(super) fn unavailable(event: &Event, context: &[Event]) -> Option<Event> {
+    let (Event::Running { action } | Event::Approval { action }) = event else {
+        return None;
+    };
+    let machine = match action {
+        Action::List { machine: Some(m) }
+        | Action::Read { machine: m, .. }
+        | Action::Prompt { machine: m, .. }
+        | Action::Start { machine: m, .. }
+        | Action::Project { machine: m, .. }
+        | Action::Wait { machine: m, .. } => m,
+        _ => return None,
+    };
+    for pair in context.windows(2).rev() {
+        if matches!(pair[1], Event::Owner { .. }) {
+            break;
+        }
+        if let [
+            Event::Running {
+                action: prior @ (Action::List { .. } | Action::Read { .. }),
+            },
+            Event::Report { output, .. },
+        ] = pair
+        {
+            if let Action::Read { pane_id, .. } = prior
+                && !matches!(action, Action::Read{pane_id:target,..}|Action::Prompt{pane_id:target,..} if target == pane_id)
+            {
+                continue;
+            }
+            let row = machine_row(output, machine);
+            if row["machine"] == *machine && row["outcome"] == "failed" {
+                let reason = row["error"].as_str().unwrap_or("no response");
+                return Some(answer(format!(
+                    "I couldn't complete that request on {machine} ({reason})."
+                )));
+            }
+        }
+    }
+    None
+}
+
+fn machine_row<'a>(output: &'a serde_json::Value, machine: &str) -> &'a serde_json::Value {
+    output["machines"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["machine"] == machine))
+        .unwrap_or(output)
+}
+
 pub(super) fn check(
     event: Event,
     context: &[Event],
@@ -73,15 +164,6 @@ pub(super) fn check(
             Err(reason) => fault(reason),
         };
     }
-    if let Some(Event::Report { output, .. }) = context.last()
-        && (output.get("error").is_some()
-            || output["outcome"] == "failed"
-            || output["machines"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["outcome"] == "failed")))
-    {
-        return fault("Drive reported a failure. Review the report before continuing.");
-    }
     let current = context
         .iter()
         .rev()
@@ -95,7 +177,7 @@ pub(super) fn check(
             .clone()
             .any(|prior| matches!(prior, Event::Running { action: earlier } if earlier == &action))
     {
-        return fault("Already attempted. Review the result before giving new orders.");
+        return answer("I already tried that in this turn. I won't repeat it.".into());
     }
     if !context.iter().any(|e| matches!(e, Event::Owner { .. })) {
         return fault("Order outside recent history. Give a new order.");
@@ -104,46 +186,28 @@ pub(super) fn check(
         Action::Start {
             machine, project, ..
         } => {
-            let mut local = None;
-            let mut preview = None;
-            for e in current {
-                let Event::Report { output, .. } = e else {
-                    continue;
-                };
-                if output["machine"] == *machine && output["project"] == *project {
-                    preview = preview.or_else(|| output["outcome"].as_str());
-                }
-                let row = output["machines"]
-                    .as_array()
-                    .and_then(|rows| rows.iter().find(|row| row["machine"] == *machine))
-                    .unwrap_or(output);
-                if local.is_none() && row["machine"] == *machine && row["workspaces"].is_array() {
-                    if !row["projects"]
-                        .as_array()
-                        .is_some_and(|projects| projects.iter().any(|p| p == project.as_str()))
-                    {
-                        return Event::Answer {
-                            text: format!(
-                                "I couldn't find {project} on {machine}. Which project did you mean?"
-                            ),
-                        };
-                    }
-                    local = row["local"].as_bool();
-                    if local == Some(true) {
-                        break;
-                    }
-                }
-            }
-            match (local, preview) {
-                (None, _) => Some(Action::List {
+            let listing = current
+                .filter_map(|e| match e {
+                    Event::Report { output, .. } => Some(machine_row(output, machine)),
+                    _ => None,
+                })
+                .find(|row| row["machine"] == *machine && row["workspaces"].is_array());
+            match listing {
+                None => Some(Action::List {
                     machine: Some(machine.clone()),
                 }),
-                (Some(false), None) => Some(Action::Project {
-                    machine: machine.clone(),
-                    project: project.clone(),
-                }),
-                (Some(true), _) | (_, Some("quiet")) => None,
-                _ => return fault("Remote project check was not quiet. Review the report."),
+                Some(row)
+                    if row["projects"]
+                        .as_array()
+                        .is_some_and(|projects| projects.iter().any(|p| p == project.as_str())) =>
+                {
+                    None
+                }
+                Some(_) => {
+                    return answer(format!(
+                        "I couldn't find {project} on {machine}. Which project did you mean?"
+                    ));
+                }
             }
         }
         Action::Prompt {
@@ -165,7 +229,9 @@ pub(super) fn check(
             if let Some(row) = read {
                 let (Some(token), Some(path)) = (row["offer"].as_str(), row["directory"].as_str())
                 else {
-                    return fault("No live follow-up offer. Check the pane.");
+                    return answer(format!(
+                        "The agent on {machine} can't take a follow-up yet. I haven't sent anything. Check the pane for a question or wait for the agent to finish."
+                    ));
                 };
                 *offer = token.into();
                 *directory = path.into();

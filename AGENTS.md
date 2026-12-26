@@ -55,9 +55,11 @@ against: do not add machinery for them or file their absence as a gap.
   under the target account's `$HOME/Programs`. Trust follows socket access,
   including over SSH. Any such caller can read observations and use an idle
   agent's current single-use offer. Only drive owner-authorized targets.
-  Before a remote start the master checks `drive project MACHINE PROJECT`
-  and reports problems. Only this separate preview invokes cowbell, on the
-  caller. Apply requires explicit owner authorization for a fleet sync.
+  Start in a listed remote directory regardless of sync state. The master
+  checks `drive project MACHINE PROJECT` after the batch, or before starting
+  only when the owner asks about freshness. Mention relevant differences
+  briefly. Only this advisory preview invokes cowbell, on the caller.
+  Apply requires explicit owner authorization for a fleet sync.
   Wait for the exact submission. Never retry a send with unknown delivery.
 - The JSON and `key: value` forms of `status`, `status server` and `status
   client` are read by SSH discovery, the conditional stop and `--all`: they are
@@ -150,7 +152,10 @@ rules hold the layering, and their comments say why. From low to high:
   `agy usage --json` with a disposable private copy of the selected file
   login. The CLI may renew Google access and write inside that copy because
   it owns the quota query. Never replace the live login or use this flow
-  for a rotating refresh grant.
+  for a rotating refresh grant. Google is strict about this: its agents are
+  used only through `agy` or their ACP, so shepr never contacts Google with
+  agy's login itself, for usage or anything else. t3code's way is known to be
+  accepted; stay with it.
 - `shepr-mux`: terminals, panes, workspaces, events and persistence.
 - `shepr-server`: application state, pane UI and serving.
 - `shepr-client`: shared endpoint loop, window session and TUI presentation.
