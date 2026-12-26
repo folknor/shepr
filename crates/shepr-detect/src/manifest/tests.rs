@@ -664,7 +664,7 @@ fn claude_background_agent_list_keeps_the_pane_working_without_a_title_spinner()
         ("\u{25d1} Open bz tickets review", "osc_title_working"),
         (
             "\u{2733} Open bz tickets review",
-            "background_agent_list_working",
+            "background_footer_working",
         ),
     ] {
         let input = DetectionInput {
@@ -681,27 +681,17 @@ fn claude_background_agent_list_keeps_the_pane_working_without_a_title_spinner()
         );
     }
 
-    let done = DetectionInput {
-        screen: CLAUDE_BACKGROUND_AGENT_DONE,
-        osc_title: Some("\u{2733} Open bz tickets review"),
-        osc_progress: None,
-    };
-    let result = explain_loaded_manifest(Agent::Claude, done, &claude);
-    assert_eq!(result.verdict.state(), AgentState::Idle, "{result:?}");
-    assert_eq!(
-        result.matched_rule.map(|matched| matched.id).as_deref(),
-        Some("live_prompt_box")
-    );
-
     // A newer Claude draws the main row as a record glyph; the subagent row
     // still decides.
-    let record_main = CLAUDE_BACKGROUND_AGENT_RUNNING.replace("  ● main", "  \u{23fa} main");
+    let record_main = CLAUDE_BACKGROUND_AGENT_RUNNING
+        .replace(" · 1 shell", "")
+        .replace("  ● main", "  \u{23fa} main");
     let result = explain_loaded_manifest(Agent::Claude, screen_input(&record_main), &claude);
     assert_eq!(result.verdict.state(), AgentState::Working, "{result:?}");
 
     // A subagent row above the prompt box is transcript, not the live list.
     let transcript_row = "  ◯ general-purpose  Scout the flaky tests\n\
-        ────────────────────\n\u{276f}\n────────────────────\n  ⏵⏵ don't ask on · 1 shell\n";
+        ────────────────────\n\u{276f}\n────────────────────\n  ⏵⏵ don't ask on\n";
     let result = explain_loaded_manifest(Agent::Claude, screen_input(transcript_row), &claude);
     assert_eq!(result.verdict.state(), AgentState::Idle, "{result:?}");
 
@@ -711,6 +701,59 @@ fn claude_background_agent_list_keeps_the_pane_working_without_a_title_spinner()
           ● main\n  ◯ general-purpose  Scout the flaky tests   34s\n";
     let result = explain_loaded_manifest(Agent::Claude, screen_input(dialog), &claude);
     assert_eq!(result.verdict.state(), AgentState::Blocked, "{result:?}");
+}
+
+#[test]
+fn claude_background_shell_count_keeps_an_idle_prompt_working_until_the_last_exit() {
+    let claude = bundled_loaded(Agent::Claude);
+    let check = |screen: &str, state, rule: &str| {
+        let input = DetectionInput {
+            screen,
+            osc_title: Some("\u{2733} Open bz tickets review"),
+            osc_progress: None,
+        };
+        let result = explain_loaded_manifest(Agent::Claude, input, &claude);
+        assert_eq!(result.verdict.state(), state, "{screen}");
+        assert_eq!(
+            result.matched_rule.map(|matched| matched.id).as_deref(),
+            Some(rule),
+            "{screen}"
+        );
+    };
+
+    // Captured after the main turn returned to an empty prompt.
+    let prompt = "────────────────────\n\u{276f}\n────────────────────\n";
+    let footer = "  ⏵⏵ auto mode on · 3 shells · ↓ to manage";
+    check(
+        &format!("{prompt}{footer}"),
+        AgentState::Working,
+        "background_footer_working",
+    );
+    check(
+        CLAUDE_BACKGROUND_AGENT_DONE,
+        AgentState::Working,
+        "background_footer_working",
+    );
+
+    // Old footer text and an unsent draft cannot keep a finished shell busy.
+    let done = prompt.replace("\u{276f}", "\u{276f} 1 shell");
+    check(
+        &format!("{footer}\n{done}"),
+        AgentState::Idle,
+        "live_prompt_box",
+    );
+    for text in ["0 shells", "1 shell script", "reported · 2 shells"] {
+        check(
+            &format!("{prompt}  {text}"),
+            AgentState::Idle,
+            "live_prompt_box",
+        );
+    }
+    let no_prompt = format!("────────────────────\nOutput\n────────────────────\n{footer}");
+    let result = explain_loaded_manifest(Agent::Claude, screen_input(&no_prompt), &claude);
+    assert_ne!(result.verdict.state(), AgentState::Working);
+    let dialog = format!("{prompt}Enter to confirm · Esc to cancel\n{footer}");
+    check(&dialog, AgentState::Blocked, "live_blocked_form");
 }
 
 #[test]

@@ -48,15 +48,20 @@ line_regex = ['^\s*{claude_background_glyph}\s+Waiting for [1-9]\d* background a
 # one finishes. Without this the pane reads idle through live_prompt_box
 # whenever the title spinner is down. The footer around the list has changed
 # between releases (`↓ to manage` comes and goes) while the row has not, so the
-# row is the signal. Background shells alone have no row and stay idle: the
-# session waits only on its own command and takes input. The guards keep a
-# dialog drawn with the list blocked.
+# row is the signal. Shells have only a count in the footer below the prompt
+# box. Require the prompt and a positive count in its own field, with or
+# without a mode prefix or management hint. Dialogs still take precedence.
 [[rules]]
-id = "background_agent_list_working"
+id = "background_footer_working"
 state = "working"
 priority = 966
 region = "after_last_horizontal_rule"
-line_regex = ['^\s{0,4}◯\s+[\w.:-]+\s{2,}\S']
+any = [
+  { line_regex = ['^\s{0,4}◯\s+[\w.:-]+\s{2,}\S'] },
+  { line_regex = ['^\s*(?:[⏸⏵].*·\s+)?[1-9]\d* shells?(?:\s+·|\s*$)'], all = [
+    { rule = "claude.live_prompt_box" },
+  ] },
+]
 not = [
   { contains = ["do you want to proceed?"] },
   { contains = ["esc to cancel"] },
