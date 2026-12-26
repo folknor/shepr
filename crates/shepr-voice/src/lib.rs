@@ -2,6 +2,8 @@
 //! there per key press. Only the controls belong on the window thread.
 //! Distribute both notice files in `reference/voice/` alongside binaries linking this crate.
 
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc::RecvTimeoutError};
@@ -15,6 +17,8 @@ pub use roest::roest_whisper::Language;
 use roest::roest_whisper::{Engine, EngineOptions};
 use roest::transcribe::{FinalText, policy::Policy};
 use roest::vad::{Silero, Threshold};
+
+use sha2::{Digest, Sha256};
 
 mod limits;
 mod microphone;
@@ -41,6 +45,7 @@ impl Control {
     }
 }
 
+#[derive(Clone)]
 pub enum Progress {
     Recording,
     /// Replace the entire displayed draft. Never send previews to a pane.
@@ -51,7 +56,7 @@ pub enum Progress {
     Finalizing,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Outcome {
     Cancelled,
     NoSpeech,
@@ -63,11 +68,53 @@ pub struct Voice {
     engine: Arc<Engine>,
 }
 
+// Check local rost installs too, before either model parser sees the file.
+fn verify(path: &Path, bytes: u64, expected: &str) -> Result<()> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() == bytes,
+        "wrong size for {}",
+        path.display()
+    );
+    let mut reader = BufReader::new(file);
+    let mut hash = Sha256::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let count = chunk.len();
+        hash.update(chunk);
+        reader.consume(count);
+    }
+    let mut digest = String::new();
+    for byte in hash.finalize() {
+        write!(digest, "{byte:02x}")?;
+    }
+    ensure!(
+        digest == expected,
+        "SHA-256 mismatch for {}",
+        path.display()
+    );
+    Ok(())
+}
+
 impl Voice {
     /// The directory contains stt/ and vad/ as laid out by rost.
     pub fn load(models: &Path) -> Result<Self> {
         let vad = models.join("vad/silero_vad.onnx");
         let model = models.join("stt/nb-whisper-small-q5_0.bin");
+        verify(
+            &vad,
+            2_327_524,
+            "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
+        )?;
+        verify(
+            &model,
+            175_209_680,
+            "2a9025afb6e825fc4ae6a46671e0cb2f43e62f1dec87270deea6fe61b5285a20",
+        )?;
         Ok(Self {
             vad: Silero::load(&vad).with_context(|| format!("load {}", vad.display()))?,
             engine: Arc::new(

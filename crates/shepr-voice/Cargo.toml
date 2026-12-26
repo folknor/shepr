@@ -8,6 +8,7 @@ publish = false
 alsa = "0.11"
 anyhow = { workspace = true }
 roest = { version = "=0.1.0", default-features = false, features = ["live"] }
+sha2.workspace = true
 
 [dev-dependencies]
 roest = { version = "=0.1.0", default-features = false, features = ["wav"] }

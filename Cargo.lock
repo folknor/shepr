@@ -5207,6 +5207,7 @@ dependencies = [
  "shepr-surface",
  "shepr-term",
  "shepr-test-support",
+ "shepr-voice",
  "tokio",
 ]
 
@@ -5482,6 +5483,7 @@ dependencies = [
  "alsa",
  "anyhow",
  "roest",
+ "sha2",
 ]
 
 [[package]]

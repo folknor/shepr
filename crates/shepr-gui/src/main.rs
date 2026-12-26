@@ -11,6 +11,7 @@ mod sidebar;
 mod tabs;
 mod terminal;
 mod usage;
+mod voice;
 use gpui::{
     App, Bounds, Context, Point, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
 };
@@ -23,6 +24,7 @@ use layout::Plan;
 use shepr_layout::{Layout, Widget};
 
 struct Desktop {
+    voice: voice::Dictation,
     master: master::Master,
     strip: tabs::Strip,
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
@@ -54,6 +56,7 @@ impl Desktop {
         cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             if !active {
+                this.voice.interrupted();
                 this.marked.clear();
                 cx.notify();
             }
@@ -70,6 +73,7 @@ impl Desktop {
         );
         let (actions, mut updates, worker) = session::start(grid);
         cx.on_release(move |this, _| {
+            this.voice.cancel();
             let _result = this.actions.send(Action::Close);
             let _result = worker.join();
         })
@@ -103,6 +107,7 @@ impl Desktop {
                             != display.dialog.as_ref().map(std::sync::Arc::as_ptr)
                         {
                             this.secret.clear();
+                            this.voice.interrupted();
                             this.marked.clear();
                             this.painted.replace(None);
                         }
@@ -117,6 +122,7 @@ impl Desktop {
         })
         .detach();
         Self {
+            voice: voice::Dictation::new(),
             master: master::Master::new(cx),
             strip: Default::default(),
             scrolls: Default::default(),
@@ -160,7 +166,7 @@ impl Render for Desktop {
         }
         if self.display.nav.machines.is_empty() || self.display.question.is_some() {
             let root = self.panes(metrics, cx, true);
-            return self.with_layout_error(root, viewport);
+            return self.with_voice(self.with_layout_error(root, viewport), cx);
         }
         let style = self.layout.style;
         let mut root = div()
@@ -222,7 +228,7 @@ impl Render for Desktop {
         } else {
             root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
         }
-        self.with_layout_error(root, viewport)
+        self.with_voice(self.with_layout_error(root, viewport), cx)
     }
 }
 
@@ -344,6 +350,7 @@ impl Desktop {
         } else {
             self.painted.replace(None);
             root = root
+                .track_focus(&self.focus)
                 .flex()
                 .flex_col()
                 .justify_center()

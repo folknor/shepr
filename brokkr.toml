@@ -904,17 +904,16 @@ build_packages = ["shepr-test-support", "shepr-daemon"]
 # or a dev-dependency contributes. It is a `cargo check` (no codegen) in the
 # profile `brokkr install` uses; it builds and runs nothing.
 #
-# The client `shepr` (the root package) and the server executable
-# `shepr-server` (package `shepr-daemon`) are installed together: `brokkr
-# install` runs `cargo install --path` once per listed package, in order. Both
-# take their build id from the one shepr-protocol they link. `brokkr run` runs
-# a single named target and builds only that one, so the default is the client;
-# the client launches its sibling `shepr-server` from its own directory, which
-# a dev run must have built first.
+# Install all siblings from one checkout before publishing the menu entry.
+# The daemon package provides shepr-server. A dev run builds just one target.
 [bin]
 default = "shepr"
-install = ["shepr", "shepr-daemon"]
+install = ["shepr", "shepr-daemon", "shepr-layout", "shepr-gui"]
 install_feature_check = "always"
+
+[[install]]
+name = "shepr-desktop"
+run = { command = "python3 desktop/install.py" }
 
 [manifest]
 sort_dependencies = true
@@ -1175,7 +1174,7 @@ kinds = ["normal", "build"]
 [[dependency_rule]]
 name = "shepr-voice-layer"
 from = "shepr-voice"
-allow = ["alsa", "anyhow", "roest"]
+allow = ["alsa", "anyhow", "roest", "sha2"]
 kinds = ["normal"]
 
 # A sibling of the CLI/TUI binary. GPUI stays here, above shared client
@@ -1183,7 +1182,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-gui-layer"
 from = "shepr-gui"
-allow = ["gpui", "gpui_platform", "pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "tokio"]
+allow = ["gpui", "gpui_platform", "pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-voice", "tokio"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument

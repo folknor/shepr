@@ -104,3 +104,12 @@ fn replay_speech() -> Result<()> {
     assert!(session.finish(&control, &mut |_| control.cancel())? == Outcome::Cancelled);
     Ok(())
 }
+
+#[test]
+fn matching_size_is_not_enough_to_load_a_model() -> Result<()> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let size = file.metadata()?.len();
+    let error = verify(&file, size, &"0".repeat(64)).expect_err("wrong digest");
+    assert!(error.to_string().contains("SHA-256 mismatch"));
+    Ok(())
+}

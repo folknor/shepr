@@ -108,23 +108,72 @@ requirements must be met.
   handoff log: what exists now, decisions later items must respect, traps.
 - Findings outside your item go under Findings below, not into your diff.
 
+## Working side by side
+
+Many agents work in this tree at the same time, each on its own item. This
+section replaces anything above that says you are alone in the tree, that your
+commit takes whatever else is in it, or that you edit this file.
+
+- `.reports/gui-owners.md` says who owns which files. It is live: read it again
+  before touching a file you have not touched yet and before committing. Do not
+  edit what another agent owns. If your item needs it, finish everything else
+  and list the exact edit in your report; the orchestrator wakes you to make it
+  once the file is free.
+- Do not edit this plan. Your handoff goes in a file of your own,
+  `notes/gui/<ITEM>.md`, committed with your code: what exists now, decisions
+  later work must respect, traps, and findings outside your item. Read the
+  handoffs already there.
+- Keep your own files compiling and free of lints at every step, not only at the
+  end: a red gate in them holds up everyone. Prefer several small landings to
+  one large one.
+- Commit only your own paths, named to `git commit` itself, never `git add -A` or
+  `git add .`. If a shared file holds hunks that are not yours, leave it out and
+  list your edits to it in your report, unless your code does not build without
+  them: then commit it and say what else it carried.
+- A gate failure in a file you did not touch is another agent at work, not yours
+  to fix. It holds up the commit, never your next piece of work. Try again a few
+  times at the end, then stop uncommitted and list every path you would have
+  committed and the gate result as it stood. That is finished work, not failed.
+- brokkr runs queue behind a lock, so waiting is normal. Never kill a brokkr run
+  or any process you did not start. Several previews may run at once: use a
+  directory of your own, `.reports/gui/<ITEM>/`, and your own display.
+- One agent at a time may open a window on the plantasjen desktop, and only for
+  what Xvfb cannot show.
+
 ## Items
 
-In order. Later ones may be reordered or split as the work shows more.
-
-14. `GUI-CONFIG`. Keys and settings in the existing config model, and the
-    context menus, dialogs and notices the TUI has and the GUI still lacks.
-18. `MASTER-UI`. The pinned sidebar entry, its state, and its view with tabs
-    for several conversations.
-19. `MASTER-LAYOUT`. The master changes the Lua layout live on request, can
-    see whether it loaded, and can undo it.
-22. `VOICE-UI`. Push-to-talk into the focused pane or the master, with
-    recording state, partial text if røst can give it, and cancel.
-23. `GUI-PERF`. Measure and fix: many panes with busy output, idle cost, memory,
-    input latency, slow remote links.
-24. `GUI-E2E`. Use the whole thing on plantasjen as the owner would, from launch
-    to speaking a request that starts an agent on bygg. Fix what fails, and bring
-    `docs/`, `reference/` and `AGENTS.md` in line.
+- `GUI-CONFIG`. Keys and settings in the existing config model, and the context
+  menus, dialogs and notices the TUI has and the GUI still lacks.
+- `MASTER-UI`. The pinned sidebar entry, its state, and its view with tabs for
+  several conversations.
+- `MASTER-LAYOUT`. The master changes the Lua layout live on request, can see
+  whether it loaded, and can undo it.
+- `VOICE-UI`. Push-to-talk into the focused pane or the master, with recording
+  state, partial text and cancel.
+- `GUI-PERF`. Measure and fix: many panes with busy output, idle cost, memory,
+  input latency, slow remote links. Joined emoji that span cells also belong
+  here, being in the same code.
+- `DRIVE-CODEX`. Start and prompt Codex agents as `shepr drive` does Claude, with
+  the same truthfulness about delivery.
+- `USAGE-CHECK`. Why plantasjen gives no Claude reading, and saying in both
+  clients why an account shows none.
+- `GUI-INSTALL`. The window as an installed program: built and installed with the
+  rest on every host, its layout worker and server found, a desktop entry and
+  icon, and a clear answer on hosts with no display. A release build of it runs
+  beside the installed shepr.
+- `REMOTE-HARDEN`. What real life does to connections: changed host keys, wrong
+  passwords, a laptop that sleeps, a network that changes, a server that is
+  replaced, slow links, many machines of which most are off.
+- `TUI-AUDIT`. The TUI against how it was at `a96ba851`: everything it did then it
+  does now. Fix what does not.
+- `SECURITY-AUDIT`. A cold read of what was added since `a96ba851` that acts on the
+  owner's behalf: driving, the master, layouts, login dialogs, hooks, speech.
+- `CODE-AUDIT`. A cold read of everything since `a96ba851` against `AGENTS.md`:
+  layering, dead or doubled code, god objects, hot paths, tests that prove
+  nothing, documents that are not true.
+- `GUI-E2E`, last. Use the whole thing on plantasjen as the owner would, from
+  launch to speaking a request that starts an agent on bygg. Fix what fails, and
+  bring `docs/`, `reference/` and `AGENTS.md` in line.
 
 ## Findings
 
