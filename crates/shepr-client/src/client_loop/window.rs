@@ -1,0 +1,306 @@
+//! Window adapter. No terminal setup, preference files, ANSI, stdin threads,
+//! signal handlers, global panic hook or GPUI objects on the session worker.
+use super::{ClientLoop, ClientLoopAction, LoopSignals};
+use crate::attach::Prepared;
+use crate::events::{ClientLoopEvent, ParsedHostInput};
+use crate::host::{Host, HostEffect};
+use crate::shell::{ClientShellConfig, ClientShellInput};
+use crate::shell_runtime::finish_client_shell_input;
+use crate::state::{ClientState, PresentationDirty};
+use crate::{ClientRunError, EndpointView, LoopExit, WindowAction, WindowView};
+use shepr_config::ValidatedClientConfig;
+use shepr_core::geometry::HostGeometry;
+use shepr_protocol::ClientSurfaceSize;
+use std::time::Instant;
+
+#[derive(Default)]
+pub struct WindowUpdate {
+    pub redraw: bool,
+    pub clipboard: Option<Vec<u8>>,
+}
+
+struct Window {
+    mouse_capture: bool,
+    pending: WindowUpdate,
+}
+
+fn size(grid: HostGeometry) -> ClientSurfaceSize {
+    ClientSurfaceSize {
+        cols: grid.cols(),
+        rows: grid.rows(),
+    }
+    .clamped()
+}
+
+impl Host for ClientState<Window> {
+    fn surface_size(_: &crate::shell::ClientShellState, grid: HostGeometry) -> ClientSurfaceSize {
+        size(grid)
+    }
+    fn mouse_capture(&self) -> bool {
+        self.host.mouse_capture
+    }
+    fn effect(&mut self, effect: HostEffect) -> Result<(), LoopExit> {
+        match effect {
+            HostEffect::Clipboard(bytes) | HostEffect::Copy(bytes) => {
+                self.host.pending.clipboard = Some(bytes);
+            }
+            // These ask an outer terminal to change its input encoding.
+            HostEffect::Clear
+            | HostEffect::Mouse(_)
+            | HostEffect::Keyboard(_)
+            | HostEffect::Resize => {}
+        }
+        Ok(())
+    }
+    fn present(&mut self) {
+        self.host.pending.redraw |= self.take_presentation_dirty() != PresentationDirty::Clean;
+    }
+    fn update_pending(&self) -> bool {
+        self.host.pending.redraw || self.host.pending.clipboard.is_some()
+    }
+    fn stdin(&mut self, _: Vec<ParsedHostInput>, _: Instant) -> ClientShellInput {
+        unreachable!("only the terminal host starts a stdin reader")
+    }
+}
+
+/// A single owner drives this on a Tokio worker. Grid dimensions always mean
+/// the pane area, with the window's chrome already subtracted.
+pub struct WindowSession(ClientLoop<Window>);
+
+impl WindowSession {
+    /// Blocking handshake with an existing local server. Ignores all remotes,
+    /// including for the decision whether losing Local ends this session.
+    pub fn local(
+        config: &ValidatedClientConfig,
+        grid: HostGeometry,
+    ) -> Result<Self, ClientRunError> {
+        Self::attach(config, grid, &[], Vec::new())
+    }
+
+    /// Use the connectors returned by startup preflight, in config order.
+    pub fn fleet(
+        config: &ValidatedClientConfig,
+        grid: HostGeometry,
+        connectors: Vec<shepr_remote::MachineSshConnector>,
+    ) -> Result<Self, ClientRunError> {
+        Self::attach(config, grid, config.machines(), connectors)
+    }
+
+    fn attach(
+        config: &ValidatedClientConfig,
+        grid: HostGeometry,
+        machines: &[shepr_config::MachineConfig],
+        connectors: Vec<shepr_remote::MachineSshConnector>,
+    ) -> Result<Self, ClientRunError> {
+        let grid = crate::terminal_geometry::bounded_cell_geometry(grid);
+        let mouse_capture = config.ui().mouse_capture;
+        let (prepared, ()) =
+            Prepared::connect(config.paths(), machines, connectors, mouse_capture, || {
+                Ok(((), grid, size(grid)))
+            })?;
+        let mut state = prepared.state(
+            ClientShellConfig::from_validated_config(config),
+            Window {
+                mouse_capture,
+                pending: WindowUpdate::default(),
+            },
+        );
+        let (hub, events) = prepared.activate(&mut state);
+        Ok(Self(ClientLoop::new(
+            state,
+            hub,
+            LoopSignals {
+                should_quit: Default::default(),
+                fatal: Default::default(),
+            },
+            events,
+        )))
+    }
+
+    pub fn endpoints(&self) -> impl Iterator<Item = EndpointView<'_>> {
+        self.0.state.shell.window_endpoints()
+    }
+    pub fn agents(&self) -> impl Iterator<Item = crate::AgentView<'_>> {
+        self.0.state.shell.window_agents()
+    }
+    pub fn view(&self) -> WindowView<'_> {
+        self.0.state.shell.window_view()
+    }
+    /// Acknowledge presentation to start visible notice lifetimes.
+    pub fn drawn(&mut self, now: Instant) {
+        self.0.state.shell.window_drawn(now);
+    }
+
+    /// Cancel safe in select with window actions. Reconciliation can itself
+    /// publish an update, even if the server never sends another byte.
+    pub async fn next_update(&mut self) -> Result<Option<WindowUpdate>, LoopExit> {
+        loop {
+            if self.0.step().await? != ClientLoopAction::NextEvent {
+                return Ok(None);
+            }
+            if self.0.state.update_pending() {
+                return Ok(Some(std::mem::take(&mut self.0.state.host.pending)));
+            }
+        }
+    }
+
+    /// False for a stale target. Success means dispatched, not acknowledged.
+    pub fn dispatch(&mut self, action: WindowAction, now: Instant) -> Result<bool, LoopExit> {
+        let state = &mut self.0.state;
+        state.shell.now = now;
+        let Some(outcome) = state.shell.window_action(action) else {
+            return Ok(false);
+        };
+        finish_client_shell_input(state, outcome, &mut self.0.hub, now)?;
+        state.present();
+        Ok(true)
+    }
+    pub fn resize(&mut self, grid: HostGeometry, now: Instant) -> Result<(), LoopExit> {
+        self.0.handle_event(ClientLoopEvent::Resize(grid), now)?;
+        Ok(())
+    }
+    pub fn detach(mut self) {
+        self.0.hub.detach(&self.0.state.shell);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::endpoints::{snapshot, surface};
+    use crate::{ClientEndpointId, ClientEndpointStatus};
+    use shepr_core::geometry::{GridSize, HostCell};
+    use shepr_protocol::{
+        ClientMessage, ServerMessage,
+        command::{EndpointAppCommand, EndpointCommand, PaneTarget},
+        read_message, write_message,
+    };
+    use shepr_test_fixtures::{AppPathsFixture as _, ValidatedClientConfigFixture as _};
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn window_drives_the_protocol_without_a_terminal_or_remote_preflight() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let scratch = shepr_test_support::ScratchDir::new("window");
+        let paths = shepr_paths::AppPaths::test_at(&scratch);
+        let socket = paths.server_address().socket();
+        std::fs::create_dir_all(socket.parent().expect("runtime")).expect("create runtime");
+        let listener = shepr_platform::ipc::bind_local_listener(socket).expect("bind");
+        let config = ValidatedClientConfig::test_from_config_with_paths(
+            shepr_config::ClientConfig {
+                machines: vec![shepr_config::MachineConfig {
+                    label: shepr_config::MachineLabel::parse("other").expect("machine"),
+                    ssh: shepr_config::SshTarget::parse("other").expect("target"),
+                    palette: shepr_config::DEFAULT_LOCAL_HUE,
+                }],
+                ..Default::default()
+            },
+            None,
+            paths,
+        );
+        let grid = HostGeometry::new(GridSize::clamped(82, 26), HostCell::Unknown);
+        let local = ClientEndpointId::Local;
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            shepr_protocol::preamble::read_preamble(&mut stream).expect("build");
+            let ClientMessage::EndpointHello(hello) = read_message(&mut stream).expect("hello")
+            else {
+                panic!("expected hello")
+            };
+            assert_eq!(hello.geometry.grid(), grid.grid());
+            assert!(hello.surface_active);
+            stream
+                .write_all(&shepr_protocol::preamble::local_preamble())
+                .expect("preamble");
+            for message in [
+                ServerMessage::EndpointWelcome(
+                    shepr_protocol::endpoint::EndpointServerWelcome::Accepted,
+                ),
+                ServerMessage::PaneSurface(surface(&local, 1, size(grid), "OK")),
+                ServerMessage::EndpointSnapshot(snapshot(&local, 1)),
+            ] {
+                write_message(&mut stream, &message).expect("server message");
+            }
+            assert!(matches!(
+                read_message(&mut stream),
+                Ok(ClientMessage::ClientShellFocus { focused: true })
+            ));
+            let ClientMessage::ClientShellEndpointRequest {
+                boot_id,
+                request_id,
+                command: EndpointCommand::PaneClear(_),
+            } = read_message(&mut stream).expect("command")
+            else {
+                panic!("expected pane clear")
+            };
+            write_message(
+                &mut stream,
+                &ServerMessage::ClientShellEndpointResponse {
+                    boot_id,
+                    request_id,
+                    result: Ok(shepr_protocol::command::EndpointReply::Done),
+                },
+            )
+            .expect("reply");
+            write_message(
+                &mut stream,
+                &ServerMessage::Clipboard {
+                    data: b"copy".to_vec(),
+                },
+            )
+            .expect("clipboard");
+            write_message(&mut stream, &ServerMessage::server_shutdown()).expect("shutdown");
+        });
+        let mut session = WindowSession::local(&config, grid).expect("attach");
+        assert_eq!(session.endpoints().count(), 1);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let update = session.next_update().await.expect("surface").expect("open");
+            assert!(update.redraw);
+            assert!(session.view().paired.is_none());
+            session
+                .next_update()
+                .await
+                .expect("snapshot")
+                .expect("open");
+            let (snapshot, frame) = session.view().paired.expect("paired");
+            assert_eq!(frame.projection_revision, snapshot.revision);
+            let pane_id = snapshot.focused_pane_id.expect("pane");
+            let entry = session.endpoints().next().expect("local");
+            assert_eq!(entry.status, ClientEndpointStatus::Online);
+            assert!(
+                session
+                    .dispatch(
+                        WindowAction::Command(
+                            entry.target.expect("live"),
+                            EndpointAppCommand::PaneClear(PaneTarget { pane_id })
+                        ),
+                        Instant::now()
+                    )
+                    .expect("dispatch")
+            );
+            loop {
+                if let Some(data) = session
+                    .next_update()
+                    .await
+                    .expect("event")
+                    .expect("open")
+                    .clipboard
+                {
+                    assert_eq!(data, b"copy");
+                    break;
+                }
+            }
+            assert!(matches!(
+                session.next_update().await,
+                Err(LoopExit::ServerShutdown { .. })
+            ));
+        })
+        .await
+        .expect("session progressed");
+        peer.join().expect("peer");
+    }
+}

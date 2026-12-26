@@ -36,7 +36,7 @@ pub(crate) struct ClientShellEndpoint {
 /// ([`MachineState::after_failure`]); an entry that offers an action changes only
 /// after its request is accepted by the endpoint supervisor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MachineState {
+pub enum MachineState {
     /// Being reached: the first attempt, a retry after a transient failure, or
     /// a connection waiting for its first snapshot.
     Connecting,
@@ -62,7 +62,7 @@ pub(crate) enum MachineState {
 
 /// What activating a machine's entry, or its machine row, does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::shell) enum MachineAction {
+pub enum MachineAction {
     /// Start the machine's server and attach.
     Connect,
     /// Ask, then stop the server of another build and start this build's.
@@ -98,7 +98,7 @@ impl MachineState {
         }
     }
 
-    pub(in crate::shell) fn action(self) -> Option<MachineAction> {
+    pub fn action(self) -> Option<MachineAction> {
         match self {
             Self::NotRunning => Some(MachineAction::Connect),
             Self::DifferentBuild => Some(MachineAction::Restart),
@@ -445,21 +445,20 @@ impl ClientShellEndpoint {
         }
     }
 
+    pub(in crate::shell) fn machine_state(&self) -> Option<MachineState> {
+        (!self.endpoint_id.is_local() && !self.state.usable()).then_some(self.machine)
+    }
+
     /// The entry a configured machine shows in place of its workspaces, `None`
     /// while it is connected and for the Local endpoint.
     pub(in crate::shell) fn machine_entry(&self) -> Option<MachineEntry> {
-        if self.endpoint_id.is_local() || self.state.usable() {
-            return None;
-        }
+        let state = self.machine_state()?;
         let hint = self
             .ssh_check
             .as_ref()
             .filter(|_| self.machine == MachineState::NeedsLogin)
             .map(|ssh| shepr_launch::guidance::machine_login_hint(operator_entrypoint(), ssh));
-        Some(MachineEntry {
-            state: self.machine,
-            hint,
-        })
+        Some(MachineEntry { state, hint })
     }
 
     /// The glyph and colour the machine row shows: the connection status for

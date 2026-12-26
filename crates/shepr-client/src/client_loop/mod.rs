@@ -1,17 +1,16 @@
 mod dispatch;
+mod window;
+use crate::host::{Host, HostEffect};
+pub use window::{WindowSession, WindowUpdate};
 
 use crate::endpoint::{HostBaseline, HubEffect};
 use crate::errors::{LoopEnd, LoopExit};
 use crate::events::{ClientLoopEvent, ParsedHostInput};
 use crate::shell::ClientShellState;
 use crate::shell_runtime::{
-    ShellInputDisposition, clear_endpoint_host_effects, finish_client_shell_input, resize_views,
-    sync_client_shell_keyboard_report_all, view_geometry,
+    ShellInputDisposition, finish_client_shell_input, resize_views, view_geometry,
 };
 use crate::state::ClientState;
-use crate::terminal_geometry::{
-    AtomicCellSize, reported_cell_size_from_events, store_reported_cell_size,
-};
 use crate::{endpoint, fatal_panic, terminal_geometry};
 use std::io;
 use std::sync::Arc;
@@ -49,20 +48,13 @@ pub(crate) struct EventQueue {
     pub(crate) rx: tokio::sync::mpsc::Receiver<ClientLoopEvent>,
 }
 
-/// The host's cell size as it reports it, and whether launch asked it to.
-pub(crate) struct HostCellReport {
-    pub(crate) size: Arc<AtomicCellSize>,
-    pub(crate) queried: crate::input::ProbeAvailability,
-}
-
-pub(crate) struct ClientLoop {
-    state: ClientState,
+pub(crate) struct ClientLoop<H = crate::terminal_output::Terminal> {
+    state: ClientState<H>,
     /// Connections, supervisors, command lanes and the endpoint move; the shell's endpoint
     /// choice decides only what is shown.
     hub: endpoint::EndpointHub,
     signals: LoopSignals,
     events: EventQueue,
-    cell: HostCellReport,
     /// Queue events handled in a row while the timer deadline had already passed. Ready
     /// events go first, but only for `EXPIRED_TIMER_EVENT_ALLOWANCE` of them, so an
     /// endpoint that keeps the queue full cannot hold off the timers indefinitely.
@@ -84,25 +76,26 @@ async fn wait_for_client_timer(deadline: Option<std::time::Instant>) {
     }
 }
 
-impl ClientLoop {
+impl<H> ClientLoop<H>
+where
+    ClientState<H>: Host,
+{
     /// The one construction launch and the loop tests share. It takes
     /// what the caller has already wired up (the event channel host helpers,
-    /// endpoint readers, supervisors and the signal handler share, the cell size,
+    /// endpoint readers, supervisors and the signal handler share,
     /// the endpoints) and starts the loop's own state itself, so a test drives
     /// a loop that begins exactly as production's does.
     pub(crate) fn new(
-        state: ClientState,
+        state: ClientState<H>,
         hub: endpoint::EndpointHub,
         signals: LoopSignals,
         events: EventQueue,
-        cell: HostCellReport,
     ) -> Self {
         Self {
             state,
             hub,
             signals,
             events,
-            cell,
             events_past_deadline: 0,
         }
     }
@@ -111,7 +104,7 @@ impl ClientLoop {
         earliest_client_timer_deadline([
             self.state.shell.next_timer_deadline(),
             self.hub.next_deadline(&self.state.shell, now),
-            self.state.refused_output_retry_deadline(),
+            self.state.retry_deadline(),
         ])
     }
 
@@ -151,62 +144,57 @@ impl ClientLoop {
         wake
     }
 
-    pub(crate) async fn run(&mut self) -> Result<LoopEnd, LoopExit> {
-        let result = self.run_until_exit().await;
-        // A detach, a quit and terminal loss all end the loop here; flush
-        // regardless of which condition ended it.
-        self.state.output_writer.flush().ok();
-        // Every way out, an error included, reports a latched panic instead.
-        if self.signals.fatal.is_latched() {
-            return Err(LoopExit::Panicked);
-        }
-        result
-    }
-
     async fn run_until_exit(&mut self) -> Result<LoopEnd, LoopExit> {
         while !self.signals.should_quit.load(Ordering::Acquire) {
-            if self.signals.fatal.is_latched() {
-                return Err(LoopExit::Panicked);
-            }
-            // client-clock-sample-ok: the pre-wait sample for supervisors and timers.
-            let loop_now = std::time::Instant::now();
-            self.reconcile(loop_now)?;
-            if self.signals.fatal.is_latched() {
-                return Err(LoopExit::Panicked);
-            }
-            let host_geometry = self.state.reported_geometry;
-            let shell = &self.state.shell;
-            let mouse_capture = self.state.host_modes.mouse_shell_preference();
-            self.hub.spawn_due(
-                loop_now,
-                || endpoint::EndpointConnectOptions {
-                    geometry: view_geometry(
-                        host_geometry,
-                        shell.surface_size(host_geometry.cols(), host_geometry.rows()),
-                    ),
-                    mouse_capture,
-                },
-                &self.events.tx,
-            );
-            let wake = self.wait_for_next_event(loop_now).await;
-            if self.signals.fatal.is_latched() {
-                return Err(LoopExit::Panicked);
-            }
-            let event = match wake {
-                ClientLoopWake::Event(event) => event,
-                ClientLoopWake::Deadline => ClientLoopEvent::Timer,
-                ClientLoopWake::FatalPanic => return Err(LoopExit::Panicked),
-                ClientLoopWake::QueueClosed => return Ok(LoopEnd::Quit),
-            };
-            // client-clock-sample-ok: sample after waiting for the event to arrive.
-            let now = std::time::Instant::now();
-            match self.handle_event(event, now)? {
+            match self.step().await? {
                 ClientLoopAction::NextEvent => {}
                 ClientLoopAction::Exit => break,
                 ClientLoopAction::Detach => return Ok(LoopEnd::Detached),
             }
         }
         Ok(LoopEnd::Quit)
+    }
+
+    pub(crate) async fn step(&mut self) -> Result<ClientLoopAction, LoopExit> {
+        if self.signals.fatal.is_latched() {
+            return Err(LoopExit::Panicked);
+        }
+        // client-clock-sample-ok: the pre-wait sample for supervisors and timers.
+        let loop_now = std::time::Instant::now();
+        self.reconcile(loop_now)?;
+        if self.signals.fatal.is_latched() {
+            return Err(LoopExit::Panicked);
+        }
+        if self.state.update_pending() {
+            return Ok(ClientLoopAction::NextEvent);
+        }
+        let host_geometry = self.state.reported_geometry;
+
+        let mouse_capture = self.state.mouse_capture();
+        self.hub.spawn_due(
+            loop_now,
+            || endpoint::EndpointConnectOptions {
+                geometry: view_geometry(
+                    host_geometry,
+                    ClientState::<H>::surface_size(&self.state.shell, host_geometry),
+                ),
+                mouse_capture,
+            },
+            &self.events.tx,
+        );
+        let wake = self.wait_for_next_event(loop_now).await;
+        if self.signals.fatal.is_latched() {
+            return Err(LoopExit::Panicked);
+        }
+        let event = match wake {
+            ClientLoopWake::Event(event) => event,
+            ClientLoopWake::Deadline => ClientLoopEvent::Timer,
+            ClientLoopWake::FatalPanic => return Err(LoopExit::Panicked),
+            ClientLoopWake::QueueClosed => return Ok(ClientLoopAction::Exit),
+        };
+        // client-clock-sample-ok: sample after waiting for the event to arrive.
+        let now = std::time::Instant::now();
+        self.handle_event(event, now)
     }
 
     pub(crate) fn handle_event(
@@ -236,17 +224,8 @@ impl ClientLoop {
             ClientLoopEvent::Timer => self.handle_timer(now),
         }?;
         if action == ClientLoopAction::NextEvent {
-            if self.state.retry_host_modes {
-                self.state.retry_host_modes = false;
-                let mouse = self.state.host_modes.reassert_mouse(
-                    &mut self.state.output_writer,
-                    self.state.reported_geometry.cell(),
-                );
-                self.state
-                    .record_host_mode_write("mouse mode retry", mouse)?;
-                sync_client_shell_keyboard_report_all(&mut self.state)?;
-            }
-            self.state.present_pending();
+            self.state.after_event()?;
+            self.state.present();
         }
         Ok(action)
     }
@@ -260,13 +239,13 @@ impl ClientLoop {
         let baseline = |shell: &ClientShellState| HostBaseline {
             geometry: view_geometry(
                 host_geometry,
-                shell.surface_size(host_geometry.cols(), host_geometry.rows()),
+                ClientState::<H>::surface_size(shell, host_geometry),
             ),
             theme,
         };
         let effects = self.hub.reconcile(&mut self.state.shell, baseline, now)?;
         self.apply_hub_effects(effects)?;
-        self.state.present_pending();
+        self.state.present();
         Ok(())
     }
 
@@ -275,7 +254,7 @@ impl ClientLoop {
         for effect in effects {
             match effect {
                 HubEffect::Notice(notice) => self.state.present_notice(&notice),
-                HubEffect::ClearHostEffects => clear_endpoint_host_effects(&mut self.state)?,
+                HubEffect::ClearHostEffects => self.state.effect(HostEffect::Clear)?,
                 HubEffect::ChromeDirty => self.state.mark_chrome_dirty(),
                 HubEffect::Committed => {
                     self.state.request_repaint();
@@ -291,27 +270,8 @@ impl ClientLoop {
         inputs: Vec<ParsedHostInput>,
         now: std::time::Instant,
     ) -> Result<ClientLoopAction, LoopExit> {
-        let Self {
-            state, hub, cell, ..
-        } = self;
-        let raw_events = inputs.iter().map(|input| &input.event);
-        if cell.queried == crate::input::ProbeAvailability::Armed
-            && let Some(reported) = reported_cell_size_from_events(raw_events)
-        {
-            store_reported_cell_size(&cell.size, reported);
-        }
-        if shepr_termio::input::raw_input::events_require_host_mode_refresh(
-            inputs.iter().map(|input| &input.event),
-        ) && let Err(error) = state
-            .host_modes
-            .reassert_mouse(&mut state.output_writer, state.reported_geometry.cell())
-        {
-            // Reassertion repeats a mode the host already accepted after a host event that
-            // may have reset it; a failure here is logged and never ends the session.
-            shepr_platform::structured_log!(WARN, event = host_terminal.mouse_capture, outcome = Error, %error, "failed to re-assert host mouse capture");
-        }
-        let shell = &mut state.shell;
-        let outcome = shell.handle_host_input(inputs, now);
+        let Self { state, hub, .. } = self;
+        let outcome = state.stdin(inputs, now);
         if finish_client_shell_input(state, outcome, hub, now)? == ShellInputDisposition::Detach {
             return Ok(ClientLoopAction::Detach);
         }
@@ -334,10 +294,7 @@ impl ClientLoop {
         let geometry = terminal_geometry::bounded_cell_geometry(geometry);
         state.reported_geometry = geometry;
         state.shell.set_host_cell(geometry.cell());
-        let mouse = state
-            .host_modes
-            .apply_mouse(&mut state.output_writer, geometry.cell());
-        state.record_host_mode_write("mouse mode resize", mouse)?;
+        state.effect(HostEffect::Resize)?;
         // Resizing invalidates the host-side blit baseline. The retained pane surface
         // stays: until the resized one arrives, `compose_frame` draws it clipped to the new
         // pane area (with pane hits clipped to match) instead of dropping to the
@@ -374,7 +331,7 @@ impl ClientLoop {
     fn handle_timer(&mut self, now: std::time::Instant) -> Result<ClientLoopAction, LoopExit> {
         let Self { state, hub, .. } = self;
         // Presented after this event with everything else it dirtied.
-        state.retry_refused_output(now);
+        state.retry(now);
         hub.tick_health(now);
         let mut outcome = state.shell.tick_timers(now);
         outcome.merge(hub.settle_expired(&mut state.shell, now));
@@ -385,6 +342,19 @@ impl ClientLoop {
     }
 }
 
+impl ClientLoop {
+    pub(crate) async fn run(&mut self) -> Result<LoopEnd, LoopExit> {
+        let result = self.run_until_exit().await;
+        // A detach, a quit and terminal loss all end the loop here; flush
+        // regardless of which condition ended it.
+        self.state.host.output_writer.flush().ok();
+        // Every way out, an error included, reports a latched panic instead.
+        if self.signals.fatal.is_latched() {
+            return Err(LoopExit::Panicked);
+        }
+        result
+    }
+}
 #[cfg(test)]
 impl ClientLoop {
     pub(crate) fn state(&self) -> &ClientState {
@@ -456,10 +426,6 @@ mod client_timer_tests {
                 EventQueue {
                     tx: event_tx.clone(),
                     rx: event_rx,
-                },
-                HostCellReport {
-                    size: Arc::new(AtomicCellSize::new()),
-                    queried: crate::input::ProbeAvailability::NotArmed,
                 },
             ),
             event_tx,
@@ -815,7 +781,7 @@ mod client_timer_tests {
         let now = tokio::time::Instant::now().into_std();
         let (mut client_loop, _event_tx) = test_client_loop(endpoint::EndpointRegistry::empty());
         let host = FlakyHost::default();
-        client_loop.state.output_writer = Box::new(host.clone());
+        client_loop.state.host.output_writer = Box::new(host.clone());
         host.refusing.store(true, Ordering::Relaxed);
         client_loop.state.mark_chrome_dirty();
         client_loop.state.present_pending();
@@ -837,7 +803,7 @@ mod client_timer_tests {
         let now = tokio::time::Instant::now().into_std();
         let (mut client_loop, _event_tx) = test_client_loop(endpoint::EndpointRegistry::empty());
         let host = FlakyHost::default();
-        client_loop.state.output_writer = Box::new(host.clone());
+        client_loop.state.host.output_writer = Box::new(host.clone());
         client_loop.state.mark_chrome_dirty();
         client_loop.state.present_pending();
         assert!(!client_loop.state.repaint_pending, "test precondition");
@@ -872,7 +838,7 @@ mod client_timer_tests {
     async fn a_host_that_keeps_refusing_is_retried_with_a_growing_delay() {
         let (mut client_loop, _event_tx) = test_client_loop(endpoint::EndpointRegistry::empty());
         let host = FlakyHost::default();
-        client_loop.state.output_writer = Box::new(host.clone());
+        client_loop.state.host.output_writer = Box::new(host.clone());
         host.refusing.store(true, Ordering::Relaxed);
         client_loop.state.mark_chrome_dirty();
         client_loop.state.present_pending();

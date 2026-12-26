@@ -6,7 +6,11 @@ use crate::{endpoint, shell};
 use shepr_surface::decode::{DecodedClientServerMessage, DecodedWireServerMessage};
 use std::io;
 
-impl ClientLoop {
+use crate::host::{Host, HostEffect};
+impl<H> ClientLoop<H>
+where
+    crate::state::ClientState<H>: Host,
+{
     /// Applies one inbound message to the host and the shell. The hub admits it first: the
     /// generation check and the presentation gate precede every message effect, including
     /// endpoint requests to change host modes or write the clipboard, and move evidence
@@ -115,28 +119,13 @@ impl ClientLoop {
                 }
             }
             DecodedWireServerMessage::Clipboard { data } => {
-                // Pane programs can issue OSC 52 repeatedly. Keep helper waits
-                // and terminal output off this shared event loop; a newer
-                // pending copy replaces the older one in the worker.
-                if let Some(worker) = &state.clipboard_write_worker {
-                    worker.submit(data);
-                }
+                state.effect(HostEffect::Clipboard(data))?;
             }
             DecodedWireServerMessage::MouseCapture { mode } => {
-                state.host_modes.set_mouse_endpoint_request(mode);
-                let result = state
-                    .host_modes
-                    .apply_mouse(&mut state.output_writer, state.reported_geometry.cell());
-                state.record_host_mode_write("endpoint mouse capture", result)?;
+                state.effect(HostEffect::Mouse(mode))?;
             }
             DecodedWireServerMessage::ClientShellKeyboardReportAll { enabled } => {
-                let shell_requests_report_all = state.shell.host_keyboard_report_all_requested();
-                state.host_modes.set_pane_keyboard_report_all(enabled);
-                let result = state.host_modes.sync_shell_keyboard_report_all(
-                    &mut state.output_writer,
-                    shell_requests_report_all,
-                );
-                state.record_host_mode_write("keyboard report-all request", result)?;
+                state.effect(HostEffect::Keyboard(enabled))?;
             }
             DecodedWireServerMessage::HealthPong => {
                 return Ok(ClientLoopAction::NextEvent);

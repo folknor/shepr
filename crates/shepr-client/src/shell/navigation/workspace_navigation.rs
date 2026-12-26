@@ -191,8 +191,8 @@ impl ClientShellState {
         self.endpoints
             .iter()
             .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
-            .and_then(ClientShellEndpoint::machine_entry)
-            .and_then(|entry| entry.state.action())
+            .and_then(ClientShellEndpoint::machine_state)
+            .and_then(crate::shell::MachineState::action)
     }
 
     /// The workspaces and machine entries navigate mode steps through, in sidebar
@@ -233,6 +233,20 @@ impl ClientShellState {
             self.reveal_navigate_selection(next);
         }
         self.mode.set_preview(next);
+    }
+
+    pub(in crate::shell) fn confirm_machine_restart(
+        &self,
+        endpoint_id: ClientEndpointId,
+        outcome: &mut ClientShellInput,
+    ) {
+        // The question was asked for this state; a machine that left it while
+        // the question was open restarts nothing.
+        if self.machine_entry_action(&endpoint_id) == Some(MachineAction::Restart) {
+            outcome
+                .actions
+                .push(ClientShellAction::RestartMachine(endpoint_id));
+        }
     }
 
     /// Activates a configured machine's entry, as Enter on it in navigate mode or a

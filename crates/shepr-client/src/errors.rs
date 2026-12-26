@@ -265,7 +265,7 @@ pub(crate) enum LoopEnd {
 
 /// An established client loop's reason for ending.
 #[derive(Debug)]
-pub(crate) enum LoopExit {
+pub enum LoopExit {
     HostTerminal(io::Error),
     ServerShutdown {
         reason: shepr_protocol::ShutdownReason,

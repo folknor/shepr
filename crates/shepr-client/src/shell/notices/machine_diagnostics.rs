@@ -169,6 +169,12 @@ impl ClientShellState {
 }
 
 impl MachineDiagnostics {
+    pub(in crate::shell) fn message(&self, id: &ClientEndpointId) -> Option<&str> {
+        self.errors
+            .get(id)
+            .map(|diagnostic| diagnostic.message.as_str())
+    }
+
     /// Whether `id` has a diagnostic to show.
     pub(in crate::shell) fn has(&self, id: &ClientEndpointId) -> bool {
         self.errors.contains_key(id)

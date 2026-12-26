@@ -12,7 +12,6 @@ mod word_selection;
 use crate::shell::state::{
     ClientInputContext, ClientShellInput, ClientShellMode, ClientShellRequest, ClientShellState,
 };
-use shepr_protocol::ClientMessage;
 
 use crate::shell::input::events::PaneInputBatchAccounting;
 
@@ -368,28 +367,18 @@ impl ClientShellState {
                 self.handle_mouse_with_accounting(mouse, now, outcome, accounting);
             }
             RawInputEvent::OuterFocusGained => {
-                self.outer_focused = Some(true);
                 outcome.query_host_appearance = true;
                 outcome.repaint = true;
                 outcome.full_redraw = true;
-                outcome
-                    .requests
-                    .push(ClientShellRequest::Shown(ClientMessage::ClientShellFocus {
-                        focused: true,
-                    }));
+                self.report_focus(true, outcome);
             }
             RawInputEvent::OuterFocusLost => {
-                self.outer_focused = Some(false);
                 // A drag's release may or may not arrive once focus is gone,
                 // so the drag stays recorded; a sidebar drag's owed resize and
                 // persistence are done now in case it never does.
                 self.settle_sidebar_drag_in_place(outcome);
                 self.release_input_leases(outcome, accounting);
-                outcome
-                    .requests
-                    .push(ClientShellRequest::Shown(ClientMessage::ClientShellFocus {
-                        focused: false,
-                    }));
+                self.report_focus(false, outcome);
             }
             RawInputEvent::HostDefaultColor {
                 kind: shepr_term::host::DefaultColorKind::Background,

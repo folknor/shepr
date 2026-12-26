@@ -2,13 +2,12 @@
 //! launch, the endpoint readers and host input drive it: reconcile turns, server messages,
 //! host events and shell output.
 
-use super::{ClientLoop, EventQueue, HostCellReport, LoopSignals};
+use super::{ClientLoop, EventQueue, LoopSignals};
 use crate::endpoint::{self, ClientEndpointId, EndpointRegistry};
 use crate::events::ClientLoopEvent;
 use crate::shell;
 use crate::shell_runtime::finish_client_shell_input;
 use crate::state::ClientState;
-use crate::terminal_geometry::AtomicCellSize;
 use crate::tests::endpoints::{RecordingTransport, boot, remote, snapshot, surface};
 use crate::tests::test_generation;
 use shepr_protocol::{
@@ -65,7 +64,7 @@ impl Fixture {
         let mut state = ClientState::test_new();
         state.shell.set_machines(&machines);
         let output = Output::default();
-        state.output_writer = Box::new(output.clone());
+        state.host.output_writer = Box::new(output.clone());
         state
             .shell
             .endpoint_connected(&ClientEndpointId::Local, test_generation(1));
@@ -111,10 +110,6 @@ impl Fixture {
                 fatal: Arc::default(),
             },
             EventQueue { tx, rx },
-            HostCellReport {
-                size: Arc::new(AtomicCellSize::new()),
-                queried: crate::input::ProbeAvailability::NotArmed,
-            },
         );
         Self {
             client,

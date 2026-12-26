@@ -299,6 +299,14 @@ macro_rules! define_endpoint_commands {
             $($loop_variant($loop_params),)+
         }
 
+        impl From<EndpointAppCommand> for EndpointCommand {
+            fn from(command: EndpointAppCommand) -> Self {
+                match command {
+                    $(EndpointAppCommand::$app_variant(params) => Self::$app_variant(params),)+
+                }
+            }
+        }
+
         impl EndpointCommand {
             pub fn kind(&self) -> CommandKind {
                 match self {

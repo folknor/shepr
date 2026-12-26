@@ -153,7 +153,7 @@ message = "classify the /proc deleted marker through the shared platform helper"
 name = "client-clock-is-injected"
 pattern = '\b(?:Instant|SystemTime)::now\b'
 paths = ["crates/shepr-client/src/**/*.rs"]
-exclude = ["crates/shepr-client/src/client_loop/mod.rs", "crates/shepr-client/src/launch.rs", "**/tests.rs", "**/tests/**", "**/*_tests.rs"]
+exclude = ["crates/shepr-client/src/client_loop/mod.rs", "crates/shepr-client/src/attach.rs", "**/tests.rs", "**/tests/**", "**/*_tests.rs"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'
 region = "code"
 allow_marker = "clock-io-ok"
@@ -177,7 +177,7 @@ message = "shell features hold the ledger's Ticket, not a RequestId; only ledger
 [[textlint]]
 name = "client-loop-clock-is-sampled"
 pattern = '\b(?:Instant|SystemTime)::now\b'
-paths = ["crates/shepr-client/src/client_loop/mod.rs", "crates/shepr-client/src/launch.rs"]
+paths = ["crates/shepr-client/src/client_loop/mod.rs", "crates/shepr-client/src/attach.rs"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'
 region = "code"
 allow_marker = "client-clock-sample-ok"
@@ -1165,7 +1165,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-gui-layer"
 from = "shepr-gui"
-allow = ["gpui", "gpui_platform"]
+allow = ["gpui", "gpui_platform", "shepr-client"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument

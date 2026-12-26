@@ -85,7 +85,13 @@ fn target_host_effects_are_dropped_until_commit_and_the_replay_applies_after() {
         f.inbound(&remote(), message);
     }
     assert!(f.output().is_empty());
-    assert!(!f.client.state().host_modes.keyboard_report_all_active());
+    assert!(
+        !f.client
+            .state()
+            .host
+            .host_modes
+            .keyboard_report_all_active()
+    );
     f.commit();
     f.clear_output();
     f.inbound(
@@ -93,7 +99,13 @@ fn target_host_effects_are_dropped_until_commit_and_the_replay_applies_after() {
         ServerMessage::ClientShellKeyboardReportAll { enabled: true },
     );
     assert!(!f.output().is_empty());
-    assert!(f.client.state().host_modes.keyboard_report_all_active());
+    assert!(
+        f.client
+            .state()
+            .host
+            .host_modes
+            .keyboard_report_all_active()
+    );
 }
 #[test]
 fn a_failed_move_releases_the_target() {

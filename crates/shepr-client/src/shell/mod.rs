@@ -10,8 +10,9 @@ mod sidebar;
 mod view;
 
 mod endpoints;
-pub(crate) use endpoints::MachineState;
-pub(crate) use navigation::location::{Location, LocationTarget};
+pub use endpoints::{MachineAction, MachineState};
+pub(crate) use navigation::location::Location;
+pub use navigation::location::LocationTarget;
 mod ledger;
 pub(crate) use ledger::{ClientShellEndpointRequest, DropReason};
 mod mode;
@@ -30,6 +31,9 @@ pub(crate) use state::{
     ClientShellRequest, Repaint,
 };
 pub(crate) use view::ComposedFrame;
+
+mod window;
+pub use window::{AgentView, EndpointView, WindowAction, WindowTarget, WindowView};
 
 #[cfg(test)]
 pub(crate) mod tests;

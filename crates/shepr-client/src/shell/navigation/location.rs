@@ -3,7 +3,7 @@ use crate::endpoint::ClientEndpointId;
 /// What a shell destination names inside its endpoint. `Machine` is the endpoint itself:
 /// selecting it navigates nowhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LocationTarget {
+pub enum LocationTarget {
     Machine,
     Workspace(shepr_protocol::WorkspaceId),
     Pane(shepr_protocol::PublicPaneId),

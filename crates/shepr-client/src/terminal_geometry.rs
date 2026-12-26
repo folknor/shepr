@@ -7,7 +7,7 @@ use tracing::debug;
 use crate::events::ClientLoopEvent;
 use crate::input::ProbeAvailability;
 use crate::limits::{DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, TERMINAL_RESIZE_POLL_INTERVAL};
-use crate::state::{HostWriteAction, HostWritePurpose, host_write_failure_action};
+use crate::terminal_output::{HostWriteAction, HostWritePurpose, host_write_failure_action};
 
 /// Average cell size derived from a terminal ioctl pixel extent.
 ///

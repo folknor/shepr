@@ -532,17 +532,7 @@ impl ClientShellState {
             }
             OverlayCommand::RestartMachine(endpoint_id) => {
                 self.overlay = None;
-                // The question was asked for this state; a machine that left it while
-                // the question was open restarts nothing.
-                if self.machine_entry_action(&endpoint_id)
-                    == Some(crate::shell::endpoints::MachineAction::Restart)
-                {
-                    outcome
-                        .actions
-                        .push(crate::shell::state::ClientShellAction::RestartMachine(
-                            endpoint_id,
-                        ));
-                }
+                self.confirm_machine_restart(endpoint_id, outcome);
                 outcome.repaint = true;
             }
             OverlayCommand::GlobalMenu(action) => {

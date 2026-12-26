@@ -1,6 +1,6 @@
 use crate::errors::LoopExit;
+use crate::host::{Host, HostEffect};
 use crate::state::ClientState;
-use crate::terminal_geometry::{query_host_terminal_appearance, query_host_terminal_theme};
 use crate::{endpoint, shell};
 use shepr_protocol::ClientMessage;
 
@@ -18,45 +18,15 @@ pub(super) fn view_geometry(
 }
 
 /// Sends the current geometry to every viewed connection through the hub.
-pub(super) fn resize_views(state: &mut ClientState, hub: &mut endpoint::EndpointHub) {
+pub(super) fn resize_views<H>(state: &mut ClientState<H>, hub: &mut endpoint::EndpointHub)
+where
+    ClientState<H>: Host,
+{
     let geometry = view_geometry(
         state.reported_geometry,
-        state.shell.surface_size(
-            state.reported_geometry.cols(),
-            state.reported_geometry.rows(),
-        ),
+        ClientState::<H>::surface_size(&state.shell, state.reported_geometry),
     );
     hub.resize_views(&mut state.shell, geometry);
-}
-
-pub(super) fn sync_client_shell_keyboard_report_all(
-    state: &mut ClientState,
-) -> Result<(), LoopExit> {
-    let result = state.host_modes.sync_shell_keyboard_report_all(
-        &mut state.output_writer,
-        state.shell.host_keyboard_report_all_requested(),
-    );
-    state.record_host_mode_write("keyboard report-all", result)
-}
-
-/// Drops host terminal effects requested by a lost or retired endpoint. Every step runs even
-/// after one fails, so a failed mouse reset still clears report-all. Each result passes
-/// through the shared policy: a transient failure queues a retry, while a permanent
-/// stateful-mode failure ends the client after all resets have been attempted. The window
-/// title is the client's own, not an endpoint's, so it stays.
-pub(super) fn clear_endpoint_host_effects(state: &mut ClientState) -> Result<(), LoopExit> {
-    state.host_modes.clear_mouse_endpoint_request();
-    let mouse = state
-        .host_modes
-        .apply_mouse(&mut state.output_writer, state.reported_geometry.cell());
-    let shell_requests_report_all = state.shell.host_keyboard_report_all_requested();
-    state.host_modes.set_pane_keyboard_report_all(false);
-    let report_all = state
-        .host_modes
-        .sync_shell_keyboard_report_all(&mut state.output_writer, shell_requests_report_all);
-    let mouse = state.record_host_mode_write("mouse capture reset", mouse);
-    let report_all = state.record_host_mode_write("keyboard report-all reset", report_all);
-    mouse.and(report_all)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +35,15 @@ pub(super) enum ShellInputDisposition {
     Detach,
 }
 
-pub(super) fn finish_client_shell_input(
-    state: &mut ClientState,
+pub(super) fn finish_client_shell_input<H>(
+    state: &mut ClientState<H>,
     outcome: shell::ClientShellInput,
     hub: &mut endpoint::EndpointHub,
     now: std::time::Instant,
-) -> Result<ShellInputDisposition, LoopExit> {
+) -> Result<ShellInputDisposition, LoopExit>
+where
+    ClientState<H>: Host,
+{
     if outcome.detach {
         hub.detach(&state.shell);
         return Ok(ShellInputDisposition::Detach);
@@ -84,29 +57,10 @@ pub(super) fn finish_client_shell_input(
         // host may have lost or garbled what we last drew while unfocused.
         state.request_repaint();
     }
-    if outcome.query_host_appearance {
-        query_host_terminal_appearance(&mut state.output_writer).map_err(LoopExit::HostTerminal)?;
-    }
-    if outcome.query_host_theme {
-        query_host_terminal_theme(&mut state.output_writer).map_err(LoopExit::HostTerminal)?;
-    }
-    sync_client_shell_keyboard_report_all(state)?;
+    state.before_dispatch(&outcome)?;
     let dispatched = hub.dispatch(&mut state.shell, outcome.actions, now);
     for bytes in dispatched.clipboard {
-        // User copies stay synchronous. The helper route has its own deadline;
-        // diagnostics include only the byte count and error.
-        if let Err(error) = shepr_termio::host_term::title::write_clipboard_bytes(
-            &bytes,
-            state.settings.clipboard_route(),
-            &mut state.output_writer,
-        ) {
-            shepr_platform::structured_log!(
-                WARN, event = clipboard.copy, outcome = Error,
-                bytes = bytes.len(),
-                %error,
-                "clipboard copy did not reach the host clipboard"
-            );
-        }
+        state.effect(HostEffect::Copy(bytes))?;
     }
     for request in outcome.requests {
         match request {
@@ -155,17 +109,20 @@ mod tests {
         let state = ClientState::test_new();
         let mut output = Vec::new();
         state
+            .host
             .host_modes
             .reset_window_title(&mut output)
             .expect("write to a Vec");
         assert!(output.is_empty(), "an untouched host title must stay");
 
         state
+            .host
             .host_modes
             .write_window_title(&mut output, Some("agent"))
             .expect("write to a Vec");
         output.clear();
         state
+            .host
             .host_modes
             .reset_window_title(&mut output)
             .expect("write to a Vec");
@@ -173,6 +130,7 @@ mod tests {
 
         output.clear();
         state
+            .host
             .host_modes
             .reset_window_title(&mut output)
             .expect("write to a Vec");

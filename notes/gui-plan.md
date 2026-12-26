@@ -20,7 +20,12 @@ for a sequence of agents, each working one item, one at a time in the tree.
 
 Those marked (assumed) are the orchestrator's and the owner may overturn them.
 
-- The TUI stays, and keeps working after every item. (assumed)
+- The TUI stays, and works functionally as it does now after every item. Its
+  code and small details may change.
+- Everything in the core of shepr may change as an item needs: server, protocol,
+  crates, layering. Make the proper change rather than working around today's
+  structure. Hosts are updated at different moments, so the small surface over
+  which different builds recognise and stop each other stays readable.
 - A tab is one of the machine's existing workspaces, not a new level above
   them. The selected machine's workspaces are the tab strip. (assumed)
 - The master is an entry in the sidebar, not a machine in the machine model:
@@ -47,6 +52,8 @@ Clones in `research/`, which git ignores. Read them, never edit them.
 - `t3code`: agent GUI with voice dictation. `fylgja`: the owner's, also with
   dictation.
 - `rost`, `kvakk`, `bz`, `orchestrate`, `cowbell`, `dellingr`: the owner's.
+- `straumr`: the owner's pure-Rust TLS, HTTP, WebSocket and SFTP stack. Prefer
+  it to a third-party crate where new code needs one of those.
 
 If code is taken from a project, its licence must allow it and its notice
 requirements must be met.
@@ -94,9 +101,6 @@ requirements must be met.
 
 In order. Later ones may be reordered or split as the work shows more.
 
-2. `GUI-SEAM`. Decide what of `shepr-client` is presentation for a terminal
-   and what is endpoint management the GUI shares, and split it so both clients
-   use one implementation of connections, machines, commands and state.
 3. `GUI-ATTACH`. The GUI attaches to the local server, starting it as the TUI
    does, and holds a live connection with the same failure handling.
 4. `GUI-TERM`. Draw a live pane surface: cells, colours, attributes, cursor,
@@ -108,12 +112,24 @@ In order. Later ones may be reordered or split as the work shows more.
 7. `GUI-THEME`. Palette and type. The TUI derives colours from the host
    terminal, which a window does not have: settle the source and keep the
    character of the TUI's look, machine hues included.
-8. `GUI-SIDEBAR`. Machines, workspaces and agents with their states and usage,
-   as the TUI's sidebar shows them, for the local machine.
+- `BUSY-STATE`, before `GUI-SIDEBAR`. Resolve bz ticket shepr#11: the sidebar
+   shows an agent as busy while it has background shell commands running. Fix it
+   in the shared state so the TUI and the GUI both get it, see it working in the
+   TUI, and close the ticket after the commit.
+8. `GUI-SIDEBAR`. Machines, workspaces and agents with their states, as the
+   TUI's sidebar shows them, for the local machine.
 9. `GUI-REMOTE`. Remote machines over SSH: connect, reconnect, stopped
    servers, build mismatch, and authentication prompts, which a window must ask
    for differently from a terminal. The rules on refused logins and host keys in
-   `AGENTS.md` hold.
+   `AGENTS.md` hold. bz ticket shepr#2 bears on this.
+- `USAGE`, after `GUI-REMOTE`. Usage limits for all of the owner's accounts in
+   the UI at a glance, one entry per account whatever number of hosts use it,
+   naming the hosts. The owner believes one codex account serves every host while
+   bygg and plantasjen have different Claude accounts. Match on the account's
+   real identity, never on host or on equal numbers, and never expose a token.
+   The owner thinks t3code does usage better than shepr: start by comparing it
+   with `shepr-usage`, both how the numbers are got and how they are shown, and
+   take what is better. bz tickets shepr#6 and shepr#8 bear on this.
 10. `GUI-TABS`. The tab strip per machine: switch, create, close, rename,
     reorder, agent state on each tab, remembered selection per machine.
 11. `LUA-HOST`. Embed dellingr: what a layout script can see and return, its
@@ -152,6 +168,15 @@ In order. Later ones may be reordered or split as the work shows more.
 
 ## Findings
 
+- bz shepr#2 is still open. The validated machine list drops this host but
+  has no policy for a host that must never originate fleet SSH. The TUI runs
+  preflight before the loop, and the CLI fleet commands take their own path.
+  A host policy needs to filter before any of those paths build connectors.
+  The local-only window path skips the fleet even with a shared config.
+- The Xvfb preview reported a socket directory ownership warning and xkbcomp
+  warnings about FK23/FK24 and several unknown keysyms. It still captured
+  the window successfully.
+
 - In the agent sandbox, plain SSH rejects the owner of the systemd SSH
   config fragment. Selecting the user config explicitly works. Cowbell's
   dry run also refuses because the Programs parent is not writable. No
@@ -181,3 +206,46 @@ In order. Later ones may be reordered or split as the work shows more.
 - `GUI-ATTACH` must stage the matching debug shepr-server beside the binary
   for both previews. brokkr build returns individual snapshots in different
   directories. Isolate preview data and stop only a preview server you own.
+
+### `GUI-SEAM`
+
+- Kept the shared session in `shepr-client`. The TUI and `WindowSession`
+  drive the same `Prepared` attachment, `ClientLoop`, hub, supervisors,
+  generation checks, command lanes, ledger, timers, snapshot cache, agent
+  ordering and surface pairing. The host interface separates terminal modes,
+  stdin, clipboard helpers, output retries and blitting from window updates.
+  The shell still contains TUI features and the crate still builds its
+  terminal dependencies. A window never takes the terminal, probes chrome
+  preferences, composes ANSI or installs signal or panic handlers.
+- Like sheprd, keep blocking work off the GPUI thread and pin actions to the
+  observed server. Unlike herdr-app's separate terminal byte streams, shepr
+  already has typed, server-rendered surfaces. Preserve their pairing.
+  No code copied from the clones. No wire or build recognition changes.
+- `GUI-ATTACH` adds the actual manifest dependency when the preview first
+  uses it. The brokkr rule already permits it. Add the dependencies needed
+  for validated config, geometry and the worker there too. Stage matching
+  debug binaries as described above. Load config once. On a worker, use
+  `offer_local_restart` with a decision callback only when the operator can
+  be asked, then `ensure_local(config.paths(), &[])` and show any notice.
+  `WindowSession::local(&config, grid)` only attaches. Pass the pane area's
+  HostGeometry. No machine preflight on this path.
+- Drive `next_update()` in a Tokio select with window actions and close.
+  Keep driving it for health and retries. On updates read `view()`,
+  `endpoints()` and `agents()` by borrow. Keep the last image through a
+  pairing gap. Acknowledge a displayed notice with `drawn`. Pass the
+  WindowTarget from the displayed endpoint with input and commands.
+  `dispatch` accepting work says nothing about its eventual reply. Use
+  `resize` for grid changes and consume the session with `detach` on close.
+  Handle LoopExit and join the worker. GPUI still owns the preview only.
+- For remote use, check connector admission before authentication, then use
+  shepr-remote preflight and pass its connectors in config order to
+  `WindowSession::fleet`. Pass the same machines to `ensure_local`. Only
+  confirmed Restart actions may be dispatched. Keep process-wide SSH
+  cleanup at final exit as the terminal launcher does.
+- A private socket test exercised the window handshake with a configured
+  remote excluded, surface before snapshot, a typed pane command and reply,
+  clipboard and shutdown. Another rejects stale actions across a reconnect
+  to the same boot. Exercised the TUI on a PTY with a private dev server,
+  typed into two panes after a split, resized, detached and reattached,
+  verified both outputs and stopped that server. Inspected the unchanged
+  Xvfb preview. No live SSH, desktop or window-to-dev-server trial.

@@ -247,6 +247,16 @@ pub(crate) struct ClientShellState {
 }
 
 impl ClientShellState {
+    /// The next endpoint activated gets this same focus baseline.
+    pub(in crate::shell) fn report_focus(&mut self, focused: bool, outcome: &mut ClientShellInput) {
+        self.outer_focused = Some(focused);
+        outcome
+            .requests
+            .push(ClientShellRequest::Shown(ClientMessage::ClientShellFocus {
+                focused,
+            }));
+    }
+
     /// Records the host cell after each resize and at startup.
     pub(crate) fn set_host_cell(&mut self, cell: shepr_core::geometry::HostCell) {
         self.host_cell = cell;

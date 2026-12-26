@@ -123,7 +123,7 @@ rules hold the layering, and their comments say why. From low to high:
   server only. It never refreshes a token or writes an agent file.
 - `shepr-mux`: terminals, panes, workspaces, events and persistence.
 - `shepr-server`: application state, pane UI and serving.
-- `shepr-client`: endpoint management and TUI presentation.
+- `shepr-client`: shared endpoint loop, window session and TUI presentation.
 - `shepr-gui`: native GPUI desktop executable, currently a development preview.
 - `shepr-daemon`: the `shepr-server` executable, a thin `main`, kept apart so
   the client links no server-only crate.

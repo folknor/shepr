@@ -48,7 +48,7 @@ pub(crate) fn mark_local_unavailable(shell: &mut crate::shell::ClientShellState)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum ClientEndpointId {
+pub enum ClientEndpointId {
     Local,
     Ssh(MachineLabel),
 }
@@ -80,7 +80,7 @@ impl ClientEndpointId {
         }
     }
 
-    pub(crate) fn is_local(&self) -> bool {
+    pub fn is_local(&self) -> bool {
         self.policy().is_local()
     }
 
@@ -88,7 +88,7 @@ impl ClientEndpointId {
     /// this host's short name) for the local endpoint, and the configured label for a machine.
     /// A machine entry whose label matches the local label is treated as this host's own entry
     /// and skipped, so it does not create a second endpoint with the same displayed label.
-    pub(crate) fn display_label<'a>(&'a self, local: &'a MachineLabel) -> &'a str {
+    pub fn display_label<'a>(&'a self, local: &'a MachineLabel) -> &'a str {
         match self {
             Self::Local => local.as_str(),
             Self::Ssh(label) => label.as_str(),
@@ -136,7 +136,7 @@ impl EndpointPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClientEndpointStatus {
+pub enum ClientEndpointStatus {
     Connecting,
     Online,
     Reconnecting,

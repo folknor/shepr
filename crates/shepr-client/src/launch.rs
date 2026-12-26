@@ -1,48 +1,28 @@
-use crate::client_loop::{ClientLoop, EventQueue, HostCellReport, LoopSignals};
+use crate::attach::Prepared;
+use crate::client_loop::{ClientLoop, LoopSignals};
 use crate::clipboard_forwarding::{ClipboardWriteWorker, SharedHostWriter};
-use crate::endpoint::connection_io::{
-    EndpointConnectionIo, LocalAttachFailure, attach_local_endpoint,
-};
-use crate::errors::{ClientExit, ClientRunError, LoopEnd, LoopExit, endpoint_setup_launch_error};
+use crate::errors::{ClientExit, ClientRunError, LoopEnd, LoopExit};
 use crate::events::ClientLoopEvent;
-use crate::limits::{
-    CLIENT_EVENT_QUEUE_CAPACITY, CLIENT_RUNTIME_SHUTDOWN_TIMEOUT, SSH_RESOURCE_RELEASE_TIMEOUT,
-};
+use crate::limits::{CLIENT_RUNTIME_SHUTDOWN_TIMEOUT, SSH_RESOURCE_RELEASE_TIMEOUT};
 use crate::loop_config::ClientSettings;
-use crate::shell_runtime::view_geometry;
-use crate::state::{ClientState, HostWriteFailure};
 use crate::terminal_geometry::{
     AtomicCellSize, HostGeometrySnapshot, SharedHostGeometry, initial_terminal_geometry,
     query_host_cell_size, query_host_terminal_appearance, query_host_terminal_theme,
     resize_poll_loop,
 };
+use crate::terminal_output::{HostWriteFailure, RefusedOutputRetry, Terminal};
 use crate::terminal_setup::{TerminalGuard, setup_terminal};
-use crate::{endpoint, fatal_panic, input, shell, state, terminal_geometry, terminal_setup};
-use shepr_protocol::ClientMessage;
+use crate::{fatal_panic, input, shell, terminal_geometry, terminal_setup};
 use shepr_termio::blit as render_ansi;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// What launch prepares before taking the terminal: settings, supervisors, the event channel
-/// and the first Local attachment. Every launch-fatal configuration and endpoint check runs
-/// while building it; runtime creation and terminal setup follow.
 struct Launched {
-    launch_now: std::time::Instant,
-    initial: LocalAtLaunch,
-    supervisors: endpoint::EndpointSupervisors,
-    machines: Vec<shepr_config::MachineConfig>,
-    local_failure_policy: endpoint::LocalFailurePolicy,
+    prepared: Prepared,
     initial_host_geometry: HostGeometrySnapshot,
-    /// `initial_host_geometry`'s geometry, bounded once
-    /// (`terminal_geometry::bounded_cell_geometry`) for the first attach and the client state.
-    initial_geometry: terminal_geometry::TerminalGeometry,
-    event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
-    event_rx: tokio::sync::mpsc::Receiver<ClientLoopEvent>,
     settings: ClientSettings,
     shell_config: shell::ClientShellConfig,
-    paths: shepr_paths::AppPaths,
-    local_mismatch_guidance: Arc<str>,
 }
 
 impl Launched {
@@ -56,96 +36,28 @@ impl Launched {
         let shell_config = shell::ClientShellConfig::from_validated_config(config)
             .with_local_endpoint(paths.state_dir(), &socket_path)
             .map_err(io::Error::from)?;
-        let mismatch_guidance: Arc<str> =
-            shepr_launch::guidance::build_mismatch_guidance(paths.server_address()).into();
 
-        crate::logging::startup();
-        shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Started, path = %socket_path.display(), "connecting to server");
+        let (prepared, initial_host_geometry) = Prepared::connect(
+            paths,
+            config.machines(),
+            connectors,
+            settings.mouse_capture_active(),
+            || {
+                // Get the terminal geometry before handshake (before raw mode).
+                let initial_host_geometry = initial_terminal_geometry()?;
+                let initial_geometry =
+                    terminal_geometry::bounded_cell_geometry(initial_host_geometry.geometry);
+                let shell_surface_size = shell_config
+                    .initial_surface_size(initial_geometry.cols(), initial_geometry.rows());
 
-        let machines = config.machines().to_vec();
-        let local_failure_policy = endpoint::LocalFailurePolicy::for_machines(&machines);
-        // A machine whose connector cannot be built fails the launch here, before the Local
-        // handshake and before the terminal is taken.
-        // client-clock-sample-ok: supervisor creation time, before terminal ownership.
-        let launch_now = std::time::Instant::now();
-        let supervisors = endpoint::EndpointSupervisors::new(connectors, launch_now)
-            .map_err(|error| endpoint_setup_launch_error(&error))?;
-        let (event_tx, event_rx) =
-            tokio::sync::mpsc::channel::<ClientLoopEvent>(CLIENT_EVENT_QUEUE_CAPACITY);
-
-        // Get the terminal geometry before handshake (before raw mode).
-        let initial_host_geometry = initial_terminal_geometry()?;
-        let initial_geometry =
-            terminal_geometry::bounded_cell_geometry(initial_host_geometry.geometry);
-        let shell_surface_size =
-            shell_config.initial_surface_size(initial_geometry.cols(), initial_geometry.rows());
-        // Healthy Local attaches directly; only an actual failure enters background recovery.
-        let local_generation = endpoint::EndpointSupervisors::initial_local_generation();
-        let initial_attach = attach_local_endpoint(
-            &socket_path,
-            shepr_protocol::endpoint::EndpointClientHello {
-                geometry: view_geometry(initial_geometry, shell_surface_size),
-                mouse_capture: settings.mouse_capture_active(),
-                // Local is the first shown endpoint; it can render as soon as the handshake completes.
-                surface_active: true,
+                Ok((initial_host_geometry, initial_geometry, shell_surface_size))
             },
-            &mismatch_guidance,
-        )
-        .and_then(|accepted| {
-            EndpointConnectionIo::start(
-                accepted,
-                &event_tx,
-                endpoint::ClientEndpointId::Local,
-                local_generation,
-            )
-            .map_err(LocalAttachFailure::Setup)
-        });
-        let reconnect_local = local_failure_policy.reconnects_local();
-        let initial = match initial_attach {
-            Ok(endpoint) => LocalAtLaunch::Attached {
-                endpoint,
-                generation: local_generation,
-            },
-            Err(failure) if reconnect_local => {
-                match &failure {
-                    LocalAttachFailure::Connection(error) => {
-                        shepr_platform::structured_log!(WARN, event = client.local_probe, outcome = Unavailable, %error, "the local server is unavailable; keeping configured machines available");
-                    }
-                    LocalAttachFailure::Handshake(error) => {
-                        shepr_platform::structured_log!(WARN, event = client.local_handshake, outcome = Error, %error, "the local server handshake failed; keeping configured machines available");
-                    }
-                    LocalAttachFailure::Setup(error) => {
-                        shepr_platform::structured_log!(WARN, event = client.local_transport, outcome = Error, %error, "the local server transport setup failed; keeping configured machines available");
-                    }
-                }
-                // The Local endpoint's first status comes from this real
-                // attach, not from the launch's `LaunchError`: the binary
-                // prints a launch failure taken with machines configured as a
-                // notice before the terminal is taken, and the attach here
-                // yields its own typed `LocalAttachFailure`, so the status is
-                // not seeded from `LaunchError`.
-                LocalAtLaunch::Failed {
-                    failure: failure.initial_failure(),
-                    generation: local_generation,
-                }
-            }
-            Err(failure) => return Err(failure.into_launch_error()),
-        };
-
+        )?;
         Ok(Self {
-            launch_now,
-            initial,
-            supervisors,
-            machines,
-            local_failure_policy,
+            prepared,
             initial_host_geometry,
-            initial_geometry,
-            event_tx,
-            event_rx,
             settings,
             shell_config,
-            paths: paths.clone(),
-            local_mismatch_guidance: mismatch_guidance,
         })
     }
 }
@@ -188,7 +100,7 @@ pub(crate) fn run_launched_client(
         // ctrlc's "termination" feature also catches SIGTERM/SIGHUP so direct
         // termination signals wake the event loop so it restores the terminal.
         let quit_flag = Arc::clone(&should_quit);
-        let quit_event_tx = launched.event_tx.clone();
+        let quit_event_tx = launched.prepared.event_tx.clone();
         if let Err(err) = ctrlc::set_handler(move || {
             quit_flag.store(true, Ordering::Release);
             quit_event_tx.try_send(ClientLoopEvent::Quit).ok();
@@ -260,34 +172,12 @@ impl Launched {
         start_host_helpers: impl FnOnce(HostHelpers),
     ) -> Result<ClientLoop, LoopExit> {
         let Self {
-            launch_now,
-            initial,
-            mut supervisors,
-            machines,
-            local_failure_policy,
+            prepared,
             initial_host_geometry,
-            initial_geometry,
-            event_tx,
-            event_rx,
             settings,
             shell_config,
-            paths,
-            local_mismatch_guidance,
         } = self;
-        let (initial, local_generation, local_launch_state) = match initial {
-            LocalAtLaunch::Attached {
-                endpoint,
-                generation,
-            } => (Some(endpoint), generation, LocalLaunchState::Attached),
-            LocalAtLaunch::Failed {
-                failure,
-                generation,
-            } => (
-                None,
-                generation,
-                failure.map_or(LocalLaunchState::Unreached, LocalLaunchState::Failed),
-            ),
-        };
+        let initial_geometry = prepared.initial_geometry;
         let host_geometry = SharedHostGeometry::new(initial_host_geometry);
 
         let host_modes = terminal_guard.host_modes();
@@ -308,53 +198,26 @@ impl Launched {
                     None
                 }
             };
-        let mut state = ClientState {
-            blit_encoder: render_ansi::BlitEncoder::new(),
-            output_writer: Box::new(shared_output_writer),
-            clipboard_write_worker,
-            host_modes,
-            host_theme_updates: Vec::new(),
-            reported_geometry: initial_geometry,
-            settings,
-            shell: Box::new(shell::ClientShellState::new_at(shell_config, launch_now)),
-            repaint_pending: false,
-            presentation_dirty: state::PresentationDirty::Clean,
-            pending_surface_patch: None,
-            frame_write_failure: HostWriteFailure::default(),
-            mode_write_failure: HostWriteFailure::default(),
-            retry_host_modes: false,
-            refused_output_retry: state::RefusedOutputRetry::default(),
-        };
-        if !matches!(&local_launch_state, LocalLaunchState::Attached) {
-            endpoint::mark_local_unavailable(&mut state.shell);
-        }
-        state.shell.set_host_cell(initial_geometry.cell());
-        state.shell.set_machines(&machines);
-        if let LocalLaunchState::Failed(failure) = &local_launch_state {
-            let status = endpoint::EndpointFailureStatus::after_failure(failure);
-            state
-                .shell
-                .set_endpoint_status(&endpoint::ClientEndpointId::Local, status);
-        }
         // Cell size reported by the host terminal, packed as width<<32 | height.
         // Zero means the host has not reported one.
         let reported_cell_size = Arc::new(AtomicCellSize::new());
 
+        let mut output_writer = Box::new(shared_output_writer);
         // Arm reply tracking only after the corresponding query was written successfully.
         let color_scheme_query =
-            query_host_terminal_theme(&mut state.output_writer).map_err(LoopExit::HostTerminal)?;
-        query_host_terminal_appearance(&mut state.output_writer).map_err(LoopExit::HostTerminal)?;
+            query_host_terminal_theme(&mut output_writer).map_err(LoopExit::HostTerminal)?;
+        query_host_terminal_appearance(&mut output_writer).map_err(LoopExit::HostTerminal)?;
         // Terminals that report no pixel size through the ioctl are asked directly
         // instead of falling back to an assumed cell size.
         let cell_size_query = if initial_geometry.cell().is_exact() {
             input::ProbeAvailability::NotArmed
         } else {
-            query_host_cell_size(&mut state.output_writer).map_err(LoopExit::HostTerminal)?
+            query_host_cell_size(&mut output_writer).map_err(LoopExit::HostTerminal)?
         };
         let probe = input::HostInputProbe {
             color_scheme_query,
             cell_size_query,
-            mouse: state.host_modes.mouse_input_probe(),
+            mouse: host_modes.mouse_input_probe(),
             escape_disambiguation: terminal_guard.escape_disambiguation(),
         };
 
@@ -363,116 +226,41 @@ impl Launched {
         // They share the event channel with the endpoint readers, supervisors and the
         // signal handler.
         start_host_helpers(HostHelpers {
-            event_tx: event_tx.clone(),
+            event_tx: prepared.event_tx.clone(),
             should_quit: Arc::clone(&should_quit),
             probe,
             host_geometry,
-            host_modes: state.host_modes.clone(),
+            host_modes: host_modes.clone(),
             initial_host_input: terminal_guard.take_buffered_host_input(),
             initial_host_geometry,
             reported_cell_size: Arc::clone(&reported_cell_size),
         });
 
-        let write_stream = if let Some(attached) = initial {
-            state
-                .shell
-                .endpoint_connected(&endpoint::ClientEndpointId::Local, local_generation);
-            let mut registry = endpoint::EndpointRegistry::new_at(
-                attached.activate(),
-                local_generation,
-                launch_now,
-            );
-            registry.send_to(
-                &endpoint::ClientEndpointId::Local,
-                &ClientMessage::ClientShellFocus {
-                    focused: state.shell.host_focus_baseline(),
-                },
-            );
-            registry
-        } else {
-            endpoint::EndpointRegistry::empty()
-        };
         // The host helpers are running now and can latch a panic; stop before
         // setting up the remaining endpoints or drawing.
         if fatal.is_latched() {
             return Err(LoopExit::Panicked);
         }
-        if local_failure_policy.reconnects_local() {
-            // A connection or a failed handshake or setup occupies the first generation, and
-            // a failure is recorded as its outcome so the retry follows the normal backoff. An
-            // unreached socket used no generation, so the supervisor attempts at once.
-            let generation = match &local_launch_state {
-                LocalLaunchState::Attached | LocalLaunchState::Failed(_) => Some(local_generation),
-                LocalLaunchState::Unreached => None,
-            };
-            supervisors.add_local(
-                paths.server_address().socket().to_path_buf(),
-                Arc::clone(&local_mismatch_guidance),
-                generation,
-                launch_now,
-            );
-            if let LocalLaunchState::Failed(failure) = &local_launch_state {
-                let status = endpoint::EndpointFailureStatus::after_failure(failure);
-                supervisors.record_status(
-                    &endpoint::ClientEndpointId::Local,
-                    local_generation,
-                    status.into(),
-                    launch_now,
-                );
-            }
-        }
-        match &local_launch_state {
-            LocalLaunchState::Failed(failure) => {
-                if failure.disposition().needs_attention() {
-                    shepr_platform::structured_log!(WARN, event = endpoint.attempt, outcome = NeedsAttention, endpoint = "local", error = %failure, "endpoint needs attention");
-                }
-                state.present_notice(&shell::EndpointNotice::new(
-                    endpoint::ClientEndpointId::Local,
-                    shell::EndpointNoticeKind::StatusFailure(failure.to_string()),
-                ));
-            }
-            LocalLaunchState::Unreached => state.mark_chrome_dirty(),
-            LocalLaunchState::Attached => {}
-        }
-        state.present_pending();
-        let hub = endpoint::EndpointHub::new(write_stream, supervisors, local_failure_policy);
-        let client_loop = ClientLoop::new(
-            state,
-            hub,
-            LoopSignals { should_quit, fatal },
-            EventQueue {
-                tx: event_tx,
-                rx: event_rx,
-            },
-            HostCellReport {
-                size: reported_cell_size,
-                queried: cell_size_query,
+        let mut state = prepared.state(
+            shell_config,
+            Terminal {
+                blit_encoder: render_ansi::BlitEncoder::new(),
+                output_writer,
+                reported_cell_size,
+                cell_query: cell_size_query,
+                clipboard_write_worker,
+                host_modes,
+                settings,
+                frame_write_failure: HostWriteFailure::default(),
+                mode_write_failure: HostWriteFailure::default(),
+                retry_host_modes: false,
+                refused_output_retry: RefusedOutputRetry::default(),
             },
         );
+        let (hub, events) = prepared.activate(&mut state);
+        let client_loop = ClientLoop::new(state, hub, LoopSignals { should_quit, fatal }, events);
         Ok(client_loop)
     }
-}
-
-// The local socket is always attempted before the event loop; there is no launch state where
-// Local was deliberately omitted. A socket that refused the connection leaves no failure to
-// report (the supervisor simply retries it), while a failed handshake or setup carries one.
-enum LocalAtLaunch {
-    Attached {
-        endpoint: EndpointConnectionIo,
-        generation: shepr_protocol::ConnectionGeneration,
-    },
-    Failed {
-        failure: Option<shepr_launch::EndpointFailure>,
-        generation: shepr_protocol::ConnectionGeneration,
-    },
-}
-
-enum LocalLaunchState {
-    Attached,
-    /// The socket could not be reached; no attempt outcome is recorded, so the supervisor
-    /// starts its first attempt at once.
-    Unreached,
-    Failed(shepr_launch::EndpointFailure),
 }
 
 /// What the host helpers start with: the stdin reader and the resize poller, both reading
@@ -567,6 +355,7 @@ fn launch_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoint;
     use shepr_test_fixtures::{AppPathsFixture as _, ValidatedClientConfigFixture as _};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::PermissionsExt as _;
@@ -587,7 +376,6 @@ mod tests {
             None,
             paths.clone(),
         );
-        let launch_now = std::time::Instant::now();
         // The SSH control socket's staging path does not fit under any directory in the
         // build tree, so the connectors take a runtime directory as short as a real
         // `/run/user/<uid>` that does not exist. These tests never connect: the missing
@@ -601,9 +389,7 @@ mod tests {
         .expect("short test root");
         let connectors =
             endpoint::EndpointSupervisors::fresh_connectors(&short_paths, config.machines());
-        let supervisors =
-            endpoint::EndpointSupervisors::new(connectors, launch_now).expect("test supervisors");
-        let machines = config.machines().to_vec();
+        let shell_config = shell::ClientShellConfig::from_validated_config(&config);
         let initial_host_geometry = HostGeometrySnapshot {
             geometry: terminal_geometry::TerminalGeometry::new(
                 shepr_core::geometry::GridSize::clamped(80, 24),
@@ -611,27 +397,19 @@ mod tests {
             ),
             pixel_extent: None,
         };
-        let (event_tx, event_rx) =
-            tokio::sync::mpsc::channel::<ClientLoopEvent>(CLIENT_EVENT_QUEUE_CAPACITY);
-        Launched {
-            launch_now,
-            initial: LocalAtLaunch::Failed {
-                failure: None,
-                generation: endpoint::EndpointSupervisors::initial_local_generation(),
-            },
-            supervisors,
-            local_failure_policy: endpoint::LocalFailurePolicy::for_machines(&machines),
-            machines,
-            initial_host_geometry,
-            initial_geometry: terminal_geometry::bounded_cell_geometry(
+        let (prepared, ()) = Prepared::connect(paths, config.machines(), connectors, false, || {
+            Ok((
+                (),
                 initial_host_geometry.geometry,
-            ),
-            event_tx,
-            event_rx,
+                shell_config.initial_surface_size(80, 24),
+            ))
+        })
+        .expect("prepare with absent local socket");
+        Launched {
+            prepared,
+            initial_host_geometry,
             settings: ClientSettings::resolve(&config).expect("test settings"),
-            shell_config: shell::ClientShellConfig::from_validated_config(&config),
-            paths: paths.clone(),
-            local_mismatch_guidance: "test guidance".into(),
+            shell_config,
         }
     }
 

@@ -85,31 +85,13 @@ fn fast_path_blocker(
 }
 
 impl ClientShellState {
-    /// A patch from the shown connection `generation`; it must follow that
-    /// connection's own baseline.
-    pub(crate) fn apply_pane_surface_patch_from(
-        &mut self,
+    fn compose_patch(
+        &self,
         patch: &shepr_protocol::PaneSurfacePatch,
-        generation: shepr_protocol::ConnectionGeneration,
-    ) -> ClientPaneSurfacePatchOutcome {
-        if let Err(reason) = self.presentation.surfaces.validate(patch, generation) {
-            return ClientPaneSurfacePatchOutcome::Rejected(reason);
-        }
-        if !self.presentation.surfaces.is_paired() {
-            return match self.presentation.surfaces.apply_validated(patch) {
-                Ok(()) => ClientPaneSurfacePatchOutcome::Applied(PatchPresentation::Held),
-                Err(reason) => ClientPaneSurfacePatchOutcome::Rejected(reason),
-            };
-        }
-        let (cols, rows) = self.view().map_or_else(Default::default, |view| view.size);
-        let area = self.layout(cols, rows).pane_surface;
-        // Composition metadata can be stale between a shell change and its redraw. A
-        // change that needs recomposition leaves presentation dirty, so the client drops
-        // any `Rows` result and composes the current shell before writing it.
-        let fast_path_blocker = fast_path_blocker(self, patch, area);
-        let fast_path_area = (!fast_path_blocker).then_some(area);
+        area: ratatui::layout::Rect,
+    ) -> ClientComposedSurfacePatch {
         let chrome = crate::shell::view::chrome_palette(self);
-        let composed_patch = fast_path_area.map(|area| ClientComposedSurfacePatch {
+        ClientComposedSurfacePatch {
             rows: patch
                 .rows
                 .iter()
@@ -137,7 +119,35 @@ impl ClientShellState {
                     visible: cursor.visible,
                     shape: cursor.shape,
                 }),
+        }
+    }
+
+    /// A patch from the shown connection `generation`; it must follow that
+    /// connection's own baseline.
+    pub(crate) fn apply_pane_surface_patch_from(
+        &mut self,
+        patch: &shepr_protocol::PaneSurfacePatch,
+        generation: shepr_protocol::ConnectionGeneration,
+    ) -> ClientPaneSurfacePatchOutcome {
+        if let Err(reason) = self.presentation.surfaces.validate(patch, generation) {
+            return ClientPaneSurfacePatchOutcome::Rejected(reason);
+        }
+        if !self.presentation.surfaces.is_paired() {
+            return match self.presentation.surfaces.apply_validated(patch) {
+                Ok(()) => ClientPaneSurfacePatchOutcome::Applied(PatchPresentation::Held),
+                Err(reason) => ClientPaneSurfacePatchOutcome::Rejected(reason),
+            };
+        }
+        // Only a committed terminal composition can take the row fast path.
+        // A window has no such view. It consumes the paired surface directly.
+        let fast_path_area = self.view().and_then(|view| {
+            let (cols, rows) = view.size;
+            let area = self.layout(cols, rows).pane_surface;
+            (!fast_path_blocker(self, patch, area)).then_some(area)
         });
+        // Composition metadata can be stale between a shell change and its redraw.
+        // A dirty presentation discards Rows and composes the current shell.
+        let composed_patch = fast_path_area.map(|area| self.compose_patch(patch, area));
         if let Some(area) = fast_path_area {
             if let Err(reason) = self.presentation.surfaces.apply_validated(patch) {
                 return ClientPaneSurfacePatchOutcome::Rejected(reason);
