@@ -223,8 +223,21 @@ fn summary(a: &Account, style: Style) -> Div {
     body
 }
 
+// Verified accounts survive label, host and sample changes. Without an
+// identity even two logins on the same host can trade places, so keep
+// those cards only while the account snapshot is unchanged.
+pub(super) fn relocate(index: usize, old: &[Account], new: &[Account]) -> Option<usize> {
+    let reading = &old.get(index)?.reading;
+    let Some(identity) = reading.identity else {
+        return (old == new).then_some(index);
+    };
+    new.iter().position(|a| {
+        a.reading.provider == reading.provider && a.reading.identity == Some(identity)
+    })
+}
+
 pub(super) fn usage(
-    accounts: &[Account],
+    accounts: &std::sync::Arc<Vec<Account>>,
     style: Style,
     scroll: &gpui::ScrollHandle,
     cx: &gpui::Context<'_, Desktop>,
@@ -253,6 +266,7 @@ pub(super) fn usage(
             )
         })
         .children(accounts.iter().enumerate().map(|(i, a)| {
+            let shown = std::sync::Arc::clone(accounts);
             summary(a, style)
                 .when(style.strip, |d| {
                     d.flex_none().w(px(f32::from(style.font) * 17.))
@@ -260,7 +274,11 @@ pub(super) fn usage(
                 .id(("account", i))
                 .cursor_pointer()
                 .hover(move |d| d.bg(rgb(style.hover)))
-                .on_click(cx.listener(move |d, _, _, cx| d.open_usage(i, cx)))
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    if let Some(index) = relocate(i, &shown, &d.display.accounts) {
+                        d.open_usage(index, cx);
+                    }
+                }))
         }))
 }
 
@@ -279,7 +297,10 @@ impl Desktop {
         };
         let style = self.layout.style;
         let accounts = &self.display.accounts;
-        let index = index.min(accounts.len().saturating_sub(1));
+        let Some(account) = accounts.get(index) else {
+            self.usage_detail = None;
+            return root;
+        };
         let card = div()
             .w_full()
             .max_w(px(480.))
@@ -313,7 +334,7 @@ impl Desktop {
                     .id(("usage-detail", index))
                     .track_scroll(&self.usage_scroll)
                     .overflow_y_scroll()
-                    .when_some(accounts.get(index), |d, a| d.child(details(a, style))),
+                    .child(details(account, style)),
             )
             .child(muted(style).flex_none().child("Up / Down   Switch account"));
         root.child(
@@ -334,6 +355,36 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_card_follows_provider_and_identity_or_closes() {
+        use shepr_protocol::usage::{Provider, Reading};
+        let mut a = Account {
+            label: "Claude".into(),
+            hosts: vec![("one".into(), Health::Current)],
+            reading: Reading {
+                provider: Provider::Claude,
+                identity: Some([1; 32]),
+                health: Health::Current,
+                minute: 0,
+                observed_at: None,
+                windows: vec![],
+            },
+        };
+        let before = [a.clone()];
+        let mut other = a.clone();
+        other.reading.provider = Provider::Codex;
+        a.label = "Claude two".into();
+        a.reading.minute += 1;
+        assert_eq!(relocate(0, &before, &[other, a.clone()]), Some(1));
+        a.reading.identity = Some([2; 32]);
+        assert_eq!(relocate(0, &before, &[a.clone()]), None);
+        a.reading.identity = None;
+        let pending = [a.clone()];
+        assert_eq!(relocate(0, &pending, &pending), Some(0));
+        a.hosts.clear();
+        assert_eq!(relocate(0, &pending, &[a]), None);
+    }
 
     #[test]
     fn account_notice_distinguishes_login_failure_from_waiting_for_reply() {

@@ -140,6 +140,12 @@ impl Desktop {
                             this.marked.clear();
                             this.painted.replace(None);
                         }
+                        if let Some(index) = this.usage_detail
+                            && !std::sync::Arc::ptr_eq(&this.display.accounts, &display.accounts)
+                        {
+                            this.usage_detail =
+                                usage::relocate(index, &this.display.accounts, &display.accounts);
+                        }
                         this.display = display;
                         cx.notify();
                     })
