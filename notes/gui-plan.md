@@ -47,7 +47,9 @@ Those marked (assumed) are the orchestrator's and the owner may overturn them.
   retry an uncertain send. Claude follow-ups are Stop feedback. Codex queues
   on the original thread. Neither mechanism types into a pane.
 - Bind dictation at press to the displayed pane and connection or master draft.
-  Keep recognition local. Never submit or approve by voice.
+  Keep recognition local. Pane speech waits for Enter. Master speech sends
+  on release or toggle off. Only answer a displayed approval at the same
+  revision. Keep existing drafts for review.
 - Keep login, restart and layout recovery available independently of Lua.
   A live status report confirms acceptance, not paint. Ctrl+Shift+L resets.
 - Trust, host policy and the build and test rules in `AGENTS.md` apply.
@@ -148,7 +150,12 @@ latest commits before starting.
   selection, queued follow-ups and live layout changes with status and undo.
 - Finish the connection, dictation, usage, installation, performance and
   drive checks in the individual handoffs.
-- `GUI-E2E` comes last. On plantasjen go from opening the window to speaking
-  a request that starts an agent on bygg. Check takeover in both clients,
-  receipt, reconnect and recovery. Fix failures and reconcile `docs/`,
-  `reference/` and `AGENTS.md` with the finished behavior.
+- `GUI-E2E` comes last. The agent does everything except speaking. Open the
+  window on plantasjen and type orders to Master to start Claude and Codex
+  on bygg. Verify each exact receipt, follow-ups, approvals, takeover in
+  both clients, reconnect, restore and layout recovery. Check the desktop
+  input paths, model setup and microphone picker. Fix failures and reconcile
+  `docs/`, `reference/` and `AGENTS.md` with the finished behavior.
+  Leave the owner a repeatable trial on plantasjen with a real microphone.
+  Only the owner speaks and judges recognition and understanding. Do not
+  invent or synthesize speech for this trial.

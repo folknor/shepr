@@ -562,6 +562,8 @@ impl Desktop {
                 &t.draft[t.caret..]
             )
         };
+        let painted = std::rc::Rc::clone(&t.painted_approval);
+        let approval = self.reviewing().then_some(t.end);
         let editor = div()
             .id("draft")
             .relative()
@@ -575,6 +577,7 @@ impl Desktop {
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
+                        painted.set(approval);
                         window.handle_input(
                             &focus,
                             gpui::ElementInputHandler::new(bounds, entity),

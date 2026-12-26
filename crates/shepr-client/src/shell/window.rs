@@ -237,10 +237,35 @@ impl ClientShellState {
             Overlay::Help(help) => {
                 let keys = &self.config.keybinds;
                 let mut panel = WindowPanel::new("Keybindings", &Subject::Help);
-                let groups = shepr_termio::input::filter_keybind_help_groups(
-                    shepr_termio::input::keybind_help_groups(&keys.keybinds, keys.prefix),
-                    help.query().as_str(),
-                );
+                let mut groups =
+                    shepr_termio::input::keybind_help_groups(&keys.keybinds, keys.prefix);
+                groups.push((
+                    shepr_config::HelpGroup::Global,
+                    [
+                        (
+                            "Ctrl+Shift+Space",
+                            "voice hold: paste in pane, send in Master on release",
+                        ),
+                        ("Ctrl+Shift+D", "voice toggle: finish on second press"),
+                        ("Ctrl+Alt+Space", "voice to Master: release to send"),
+                        ("Ctrl+Alt+M", "voice to Master: press again to send"),
+                        (
+                            "yes / ja / no / nei",
+                            "voice answer for the displayed approval",
+                        ),
+                        ("Esc", "cancel voice before sending"),
+                        ("Ctrl+Shift+G", "voice language"),
+                        ("Ctrl+Shift+I", "voice microphone"),
+                    ]
+                    .into_iter()
+                    .map(|(keys, label)| shepr_termio::input::HelpRow {
+                        keys: keys.into(),
+                        label,
+                    })
+                    .collect(),
+                ));
+                let groups =
+                    shepr_termio::input::filter_keybind_help_groups(groups, help.query().as_str());
                 panel.body = format!(
                     "Prefix   {}      / Search by command or shortcut",
                     shepr_config::format_key_chord(keys.prefix)

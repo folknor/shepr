@@ -27,6 +27,7 @@ struct Chat {
     stream: String,
     draft: String,
     decision_revision: Option<usize>,
+    painted_approval: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     caret: usize,
     pending: bool,
     scroll: ScrollHandle,
@@ -46,6 +47,7 @@ impl Chat {
         self.before.is_none() && self.end == self.summary.as_ref().map_or(0, |c| c.revision)
     }
     fn clear_page(&mut self) {
+        self.painted_approval.set(None);
         self.events.clear();
         self.end = 0;
         self.stream.clear();
@@ -372,7 +374,38 @@ impl Master {
         }
     }
 
-    // Dictation captures this id on press and inserts only on final text.
+    // A closed chat has a summary but no loaded page. Bind speech to
+    // the summary revision on press, even when talking from a pane.
+    pub(super) fn speech_target(&self) -> Option<(String, Option<usize>)> {
+        let chat = self.chats.get(self.active)?;
+        let ready = chat.draft.is_empty()
+            && match chat.state() {
+                State::Idle => true,
+                State::Working => false,
+                State::Blocked => {
+                    self.open
+                        && chat.painted_approval.get() == Some(chat.end)
+                        && matches!(chat.events.last(), Some(Event::Approval { .. }))
+                }
+            }
+            && chat.submitted.is_none()
+            && self.error.is_empty()
+            && (!self.open || chat.latest());
+        Some((
+            chat.id.clone(),
+            ready.then(|| chat.summary.as_ref().map_or(0, |c| c.revision)),
+        ))
+    }
+
+    pub(super) fn speech(&mut self, id: &str, revision: Option<usize>, text: &str) -> bool {
+        let send = revision.is_some()
+            && self
+                .speech_target()
+                .is_some_and(|(current, rev)| current == id && rev == revision);
+        self.insert(id, text);
+        send && self.send_at(revision)
+    }
+
     pub(crate) fn insert(&mut self, id: &str, text: &str) {
         if let Some(chat) = self.chats.iter_mut().find(|t| t.id == id) {
             chat.insert(text);
@@ -407,48 +440,64 @@ impl Master {
     }
 
     fn send(&mut self) {
+        self.send_at(None);
+    }
+
+    fn send_at(&mut self, speech: Option<usize>) -> bool {
         let Some(chat) = self.chats.get_mut(self.active) else {
-            return;
+            return false;
         };
-        if !chat.latest()
+        if (speech.is_none() && !chat.latest())
             || chat.submitted.is_some()
             || chat.state() == State::Working
             || chat.draft.trim().is_empty()
             || !self.error.is_empty()
         {
-            return;
+            return false;
         }
         if chat.state() == State::Blocked {
             let Some(approve) = shepr_api::schema::master::decision(&chat.draft) else {
                 chat.warning = "Answer yes, ja, no or nei.".into();
-                return;
+                return false;
             };
             if chat.decision_revision != Some(chat.end) {
                 chat.warning = "The proposal changed. Clear the draft and answer again.".into();
-                return;
+                return false;
             }
             let id = chat.id.clone();
             let revision = chat.end;
+            if !self.decide(&id, revision, approve) {
+                return false;
+            }
+            let chat = &mut self.chats[self.active];
             chat.draft.clear();
             chat.warning.clear();
             chat.caret = 0;
-            self.decide(&id, revision, approve);
-            return;
+            return true;
         }
         if chat.draft.len() > 16384 {
             chat.warning = "Shorten the message to 16384 bytes".into();
-            return;
+            return false;
+        }
+        let revision = speech.unwrap_or(chat.end);
+        if self
+            .tx
+            .send(Command::Say {
+                id: chat.id.clone(),
+                revision,
+                text: chat.draft.clone(),
+            })
+            .is_err()
+        {
+            chat.warning = "Master unavailable. Draft kept.".into();
+            return false;
         }
         chat.pending = true;
         chat.warning.clear();
         chat.caret = 0;
         chat.scroll.scroll_to_bottom();
-        chat.submitted = Some((chat.end, chat.draft.clone()));
-        let _result = self.tx.send(Command::Say {
-            id: chat.id.clone(),
-            revision: chat.end,
-            text: std::mem::take(&mut chat.draft),
-        });
+        chat.submitted = Some((revision, std::mem::take(&mut chat.draft)));
+        true
     }
 
     pub(super) fn key(&mut self, k: &Keystroke, repeat: bool, cx: &mut Context<'_, Desktop>) {
@@ -511,6 +560,8 @@ mod tests {
     fn refused_and_ambiguous_messages_keep_subsequent_typing() {
         for (sent, uncertain) in [(false, false), (false, true), (true, false)] {
             let mut m = master();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            m.tx = tx;
             m.commit("order");
             m.send();
             m.commit("later");
@@ -580,6 +631,59 @@ mod tests {
         assert!(m.chats.iter().all(|t| t.events.is_empty()));
     }
     #[test]
+    fn speech_uses_the_closed_chat_revision_and_leaves_existing_text_for_review() {
+        let mut m = master();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.tx = tx;
+        m.open = false;
+        m.chats[0].summary = Some(Conversation {
+            id: "chat".into(),
+            revision: 9,
+            state: State::Idle,
+        });
+        let (id, revision) = m.speech_target().expect("chat");
+        assert!(m.speech(&id, revision, "final"));
+        assert!(
+            matches!(rx.try_recv(),Ok(Command::Say {id, revision:9, text}) if id=="chat" && text=="final")
+        );
+        assert!(rx.try_recv().is_err());
+        for before in [true, false] {
+            let mut m = master();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            m.tx = tx;
+            if before {
+                m.commit("typed ");
+            }
+            let (id, revision) = m.speech_target().expect("chat");
+            if !before {
+                m.commit("typed ");
+            }
+            assert!(!m.speech(&id, revision, "final"));
+            assert_eq!(m.chats[0].draft, "typed final");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn speech_cannot_cross_a_revision_change() {
+        for state in [State::Idle, State::Working, State::Blocked] {
+            let mut m = master();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            m.tx = tx;
+            let (id, revision) = m.speech_target().expect("chat");
+            m.chats[0].summary = Some(Conversation {
+                id: id.clone(),
+                revision: 1,
+                state,
+            });
+            m.chats[0].end = 1;
+            assert!(!m.speech(&id, revision, "yes"));
+            assert_eq!(m.chats[0].draft, "yes");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn a_late_insert_stays_with_the_original_draft() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut master = Master {
@@ -606,6 +710,53 @@ mod tests {
         master.insert(&id, " test");
         assert_eq!(master.chats[0].draft, "ø test!");
         assert!(master.chats[1].draft.is_empty());
+    }
+
+    #[test]
+    fn speech_answers_only_the_painted_proposal() {
+        for (text, approve) in [("Yes.", true), ("ja", true), ("No!", false), ("nei", false)] {
+            let mut m = master();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            m.tx = tx;
+            for id in ["first", "second"] {
+                m.chats.push(Chat {
+                    id: id.into(),
+                    end: 5,
+                    summary: Some(Conversation {
+                        id: id.into(),
+                        revision: 5,
+                        state: State::Blocked,
+                    }),
+                    events: vec![Event::Approval {
+                        action: shepr_api::schema::master::Action::List {
+                            machine: Some(id.into()),
+                        },
+                    }],
+                    ..Default::default()
+                });
+            }
+            m.active = 2;
+            assert!(m.speech_target().expect("unpainted").1.is_none());
+            m.chats[2].painted_approval.set(Some(5));
+            let (id, revision) = m.speech_target().expect("shown");
+            m.open = false;
+            assert!(m.speech_target().expect("hidden").1.is_none());
+            m.open = true;
+            assert!(m.speech(&id, revision, text));
+            assert_eq!(
+                rx.try_recv().expect("decision"),
+                Command::Decide {
+                    id: id.clone(),
+                    revision: 5,
+                    approve
+                }
+            );
+            assert!(m.chats[2].draft.is_empty());
+            m.active = 1;
+            m.chats[1].painted_approval.set(Some(5));
+            assert!(!m.speech(&id, revision, text));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

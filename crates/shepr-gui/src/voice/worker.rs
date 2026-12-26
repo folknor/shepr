@@ -12,7 +12,7 @@ use tokio::sync::watch;
 pub(super) enum Update {
     Starting,
     Live(Progress),
-    Done(Result<Outcome, String>),
+    Done(Result<Outcome, String>, String),
 }
 
 struct Job {
@@ -45,9 +45,14 @@ impl Worker {
                 if voice.is_err() {
                     voice = load();
                 }
+                let mut heard = String::new();
                 let result = match &mut voice {
                     Ok(engine) => engine
                         .record(&job.device, job.language, &job.control, |p| {
+                            if let Progress::Preview {committed, tentative} = &p {
+                                let preview = super::single_line(&format!("{committed} {tentative}"));
+                                if !preview.is_empty() {heard = preview;}
+                            }
                             job.progress.send_replace(Update::Live(p));
                         })
                         .map_err(|e| {
@@ -63,7 +68,7 @@ impl Worker {
                         }),
                     Err(error) => Err(error.clone()),
                 };
-                job.progress.send_replace(Update::Done(result));
+                job.progress.send_replace(Update::Done(result, heard));
             }
         });
         Self {
