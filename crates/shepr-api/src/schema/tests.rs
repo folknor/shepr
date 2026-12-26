@@ -103,6 +103,10 @@ fn request_refuses_unknown_top_level_keys() {
 #[test]
 fn every_api_params_type_except_state_reports_refuses_unknown_fields() {
     for request in [
+        r#"{"id":"d","method":"drive.start","params":{"project":"/","text":"x","extra":1}}"#,
+        r#"{"id":"d","method":"drive.prompt","params":{"pane_id":"w1:p1","offer":"s","text":"x","extra":1}}"#,
+        r#"{"id":"d","method":"drive.read","params":{"pane_id":"w1:p1","extra":1}}"#,
+        r#"{"id":"d","method":"drive.observe","params":{"session":"s","source":"shepr:claude","seq":1,"offer":"o","pane_id":"w1:p1","extra":1}}"#,
         r#"{"id":"p","method":"ping","params":{"extra":1}}"#,
         r#"{"id":"s","method":"server.stop","params":{"extra":1}}"#,
         r#"{"id":"s","method":"server.stop_if_boot","params":{"expected_boot_id":"17-23","extra":1}}"#,

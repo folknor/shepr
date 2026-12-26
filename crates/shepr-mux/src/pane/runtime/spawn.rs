@@ -316,7 +316,16 @@ impl PaneLauncher {
     /// this side of the launch touches the user's filesystem, and the child
     /// reports its chdir and exec through the launch settlement.
     pub fn launch(&self, request: PaneLaunchRequest<'_>) -> std::io::Result<PaneRuntime> {
-        self.launch_inner(request, None)
+        self.launch_inner(request, None, None)
+    }
+
+    pub fn launch_agent(
+        &self,
+        request: PaneLaunchRequest<'_>,
+        program: &str,
+        args: Vec<String>,
+    ) -> std::io::Result<PaneRuntime> {
+        self.launch_inner(request, None, Some((program, args)))
     }
 
     /// Starts a deferred agent-resume pane and gives its detector the saved
@@ -340,6 +349,7 @@ impl PaneLauncher {
                 presentation,
             },
             Some(session_ref),
+            None,
         )
     }
 
@@ -347,6 +357,7 @@ impl PaneLauncher {
         &self,
         request: PaneLaunchRequest<'_>,
         resume_session_ref: Option<&shepr_agent::resume::AgentSessionRef>,
+        agent: Option<(&str, Vec<String>)>,
     ) -> std::io::Result<PaneRuntime> {
         let PaneLaunchRequest {
             pane_id,
@@ -374,6 +385,9 @@ impl PaneLauncher {
         let render_notify = &self.handles.render_notify;
         let render_dirty = &self.handles.render_dirty;
         let mut cmd = self.shell_command(launch_kind);
+        if let Some((program, args)) = agent {
+            cmd.agent(program, args);
+        }
         cmd.cwd(cwd);
         apply_pane_terminal_env(&mut cmd);
         apply_pane_launch_env(&mut cmd, &launch_env);

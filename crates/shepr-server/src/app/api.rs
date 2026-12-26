@@ -46,7 +46,7 @@ impl App {
     }
 
     /// [`Self::json_pane`], also returning the parsed public id.
-    fn json_pane_with_id(
+    pub(super) fn json_pane_with_id(
         &self,
         raw: &str,
     ) -> Result<
@@ -98,6 +98,10 @@ impl App {
         use shepr_api::schema::AppMethod;
 
         match request.method {
+            AppMethod::DriveStart(params) => self.drive_start(params),
+            AppMethod::DrivePrompt(params) => self.drive_prompt(&params),
+            AppMethod::DriveRead(target) => self.drive_read(&target.pane_id),
+            AppMethod::DriveObserve(report) => self.drive_observe(report),
             AppMethod::ServerSummary(_) => Ok(self.server_summary()),
             AppMethod::DetectCapture(target) => self.handle_detect_capture(&target),
             AppMethod::DetectExplain(target) => self.handle_detect_explain(&target),

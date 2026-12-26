@@ -208,3 +208,8 @@ pub(crate) const SHUTDOWN_RECONNECT_INITIAL_DELAY: Duration = Duration::from_sec
 pub(crate) const SHUTDOWN_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 /// A watch must stay connected this long before its reconnect failure streak resets.
 pub(crate) const SHUTDOWN_RECONNECT_STABLE_TIME: Duration = Duration::from_secs(60);
+
+/// Leave space for Claude's notification framing and hook output limits.
+pub(crate) const DRIVE_PROMPT_BYTES: usize = 4096;
+/// Bound unresponsive hook connections and writes.
+pub(crate) const DRIVE_IO: Duration = Duration::from_secs(3);

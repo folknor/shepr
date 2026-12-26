@@ -36,6 +36,7 @@ impl App {
                 candidate_index,
                 first_candidate_error,
             } => {
+                self.drive.launched(pane_id);
                 if let Some(error) = first_candidate_error {
                     shepr_platform::structured_log!(
                         WARN, event = pane.cwd, outcome = Fallback,

@@ -115,19 +115,36 @@ impl App {
         initial_cwd: &AbsolutePath,
         geometry: SpawnGeometry,
     ) -> std::io::Result<super::actions::WorkspaceCreationOutcome> {
+        self.create_workspace_with_agent(initial_cwd, geometry, None)
+    }
+
+    pub(super) fn create_workspace_with_agent(
+        &mut self,
+        initial_cwd: &AbsolutePath,
+        geometry: SpawnGeometry,
+        agent: Option<(&str, Vec<String>)>,
+    ) -> std::io::Result<super::actions::WorkspaceCreationOutcome> {
         let chrome = self.state.settings().chrome_in(geometry.area);
         let prepared = self
             .state
             .prepare_workspace(initial_cwd)
             .ok_or_else(|| std::io::Error::other("workspace ID space exhausted"))?;
         let public_id = prepared.root_public_id();
-        let runtime = self.launch_pane(
-            prepared.root_pane(),
-            prepared.root_public_id(),
-            chrome.sole_pane_spawn_geometry(geometry.cell),
-            initial_cwd,
-            shepr_mux::pane::LaunchKind::Fresh,
-        )?;
+        let request = shepr_mux::pane::PaneLaunchRequest {
+            pane_id: prepared.root_pane(),
+            public_id,
+            geometry: chrome.sole_pane_spawn_geometry(geometry.cell),
+            cwd: initial_cwd,
+            kind: shepr_mux::pane::LaunchKind::Fresh,
+            presentation: shepr_mux::pane::LaunchPresentation::Live {
+                theme: self.state.host_terminal_theme(),
+                appearance: self.state.host_terminal_appearance(),
+            },
+        };
+        let runtime = match agent {
+            Some((program, args)) => self.pane_launcher.launch_agent(request, program, args),
+            None => self.pane_launcher.launch(request),
+        }?;
         let Some(outcome) = self.state.commit_workspace_creation(prepared, geometry) else {
             drop(runtime);
             return Err(std::io::Error::other(

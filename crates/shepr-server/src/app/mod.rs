@@ -9,6 +9,7 @@ mod agents;
 mod api;
 pub(crate) mod api_helpers;
 mod creation;
+mod drive;
 mod events;
 mod git_refresh;
 mod host_theme;
@@ -93,6 +94,7 @@ pub(crate) enum DefaultWorkspace {
 /// `App::open` returns, which the loop owns.
 pub(crate) struct App {
     state: AppState,
+    drive: drive::Sessions,
     clock: AppClock,
     terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry,
     git_refresh: git_refresh::GitRefreshScheduler,
@@ -219,6 +221,7 @@ impl App {
         let mut app = Self {
             state,
             clock,
+            drive: drive::Sessions::default(),
             terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry::default(),
             git_refresh,
             resume_schedule: resume_schedule::ResumeSchedule::new(

@@ -22,6 +22,7 @@ use shepr_core::env::{ChildEnv, EnvVar, RegisteredEnv};
 pub struct PtyCommand {
     program: shepr_core::shell::ResolvedShell,
     login: bool,
+    agent: Option<(String, Vec<String>)>,
     envs: BTreeMap<OsString, OsString>,
     cwd: Option<AbsolutePath>,
     cwd_required: bool,
@@ -40,7 +41,7 @@ pub(crate) struct LaunchCandidate {
 /// not allocate.
 #[derive(Debug)]
 pub(crate) struct LaunchSpec {
-    pub(crate) program: CString,
+    pub(crate) programs: Vec<CString>,
     pub(crate) argv: Vec<CString>,
     pub(crate) candidates: Vec<LaunchCandidate>,
 }
@@ -55,6 +56,7 @@ impl PtyCommand {
         Self {
             program: default_shell.clone(),
             login,
+            agent: None,
             envs: base_env(),
             cwd: None,
             cwd_required: false,
@@ -101,6 +103,13 @@ impl PtyCommand {
 
     pub fn get_env<K: AsRef<OsStr>>(&self, key: K) -> Option<&OsStr> {
         self.envs.get(key.as_ref()).map(OsString::as_os_str)
+    }
+
+    /// Replace the shell with a direct exec. Resolve only absolute PATH
+    /// entries, and only try them in the child, after the required chdir.
+    pub fn agent(&mut self, name: &str, args: Vec<String>) {
+        self.agent = Some((name.to_owned(), args));
+        self.require_cwd();
     }
 
     /// Working directory. Unless [`Self::require_cwd`] is set, a directory the
@@ -169,7 +178,22 @@ impl PtyCommand {
         } else {
             program_path.as_os_str().to_owned()
         };
-        let argv = vec![c_string(&argv0, "pane shell argv0")?];
+        let (programs, argv) = if let Some((name, args)) = &self.agent {
+            let programs = std::env::split_paths(self.get_env(EnvVar::Path).unwrap_or_default())
+                .filter(|path| path.is_absolute())
+                .map(|path| c_string(path.join(name).as_os_str(), "agent path"))
+                .collect::<io::Result<Vec<_>>>()?;
+            if programs.is_empty() {
+                return Err(io::Error::other("no absolute PATH entry for agent"));
+            }
+            let argv = std::iter::once(name)
+                .chain(args)
+                .map(|arg| c_string(OsStr::new(arg), "agent argument"))
+                .collect::<io::Result<Vec<_>>>()?;
+            (programs, argv)
+        } else {
+            (vec![program], vec![c_string(&argv0, "pane shell argv0")?])
+        };
         let mut base = self.envs.clone();
         base.remove(ChildEnv::Oldpwd.as_ref());
         base.insert(
@@ -203,7 +227,7 @@ impl PtyCommand {
             })
             .collect::<io::Result<Vec<_>>>()?;
         Ok(LaunchSpec {
-            program,
+            programs,
             argv,
             candidates,
         })
@@ -432,6 +456,32 @@ mod tests {
                 Some(&OsString::from(fixture::path_str()))
             );
         }
+    }
+
+    #[test]
+    fn agent_argv_is_literal_and_only_the_project_is_a_candidate() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let mut cmd = PtyCommand::interactive_shell(&test_shell(fixture::path_str()), true);
+        cmd.env(EnvVar::Path, ".:/first:relative::/last");
+        cmd.cwd(&abs("/project"));
+        let text = "--option\n$(echo hi)";
+        cmd.agent("claude", vec!["--".into(), text.into()]);
+        let spec = cmd.launch_spec(Some(OsStr::new("/home"))).expect("launch");
+        assert_eq!(candidate_paths(&spec), vec![Path::new("/project")]);
+        assert_eq!(
+            spec.programs
+                .iter()
+                .map(|p| p.to_str().expect("path"))
+                .collect::<Vec<_>>(),
+            ["/first/claude", "/last/claude"]
+        );
+        assert_eq!(
+            spec.argv
+                .iter()
+                .map(|a| a.to_str().expect("argument"))
+                .collect::<Vec<_>>(),
+            ["claude", "--", text]
+        );
     }
 
     #[test]

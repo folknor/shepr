@@ -2,12 +2,14 @@ use serde::{Deserialize, Serialize};
 
 pub mod common;
 pub mod detection;
+pub mod drive;
 pub mod panes;
 pub mod response;
 pub mod server;
 
 pub use common::*;
 pub use detection::*;
+pub use drive::*;
 pub use panes::*;
 pub use response::*;
 pub use server::*;
@@ -408,6 +410,22 @@ define_methods! {
         };
     }
     app {
+        DriveStart(DriveStart) => "drive.start" {
+            mutates_ui: true,
+            routine: true,
+        };
+        DriveRead(PaneTarget) => "drive.read" {
+            mutates_ui: false,
+            routine: true,
+        };
+        DrivePrompt(DrivePrompt) => "drive.prompt" {
+            mutates_ui: false,
+            routine: true,
+        };
+        DriveObserve(DriveObservation) => "drive.observe" {
+            mutates_ui: false,
+            routine: true,
+        };
         ServerSummary(ServerSummaryParams) => "server.summary" {
             mutates_ui: false,
             routine: false,

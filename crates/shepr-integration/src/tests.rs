@@ -476,7 +476,10 @@ fn install_claude_writes_hook_and_updates_settings() {
     assert!(settings["hooks"].get("PostToolUse").is_none());
     assert!(settings["hooks"].get("PostToolUseFailure").is_none());
     assert!(settings["hooks"].get("SubagentStop").is_none());
-    assert!(settings["hooks"].get("Stop").is_none());
+    assert_eq!(
+        settings["hooks"]["Stop"],
+        crate::claude_drive_hook("release")
+    );
     assert!(settings["hooks"].get("SessionEnd").is_none());
 }
 
@@ -587,7 +590,10 @@ fn install_claude_is_idempotent_for_hook_entries() {
     assert!(settings["hooks"].get("PostToolUse").is_none());
     assert!(settings["hooks"].get("PostToolUseFailure").is_none());
     assert!(settings["hooks"].get("SubagentStop").is_none());
-    assert!(settings["hooks"].get("Stop").is_none());
+    assert_eq!(
+        settings["hooks"]["Stop"],
+        crate::claude_drive_hook("release")
+    );
     assert!(settings["hooks"].get("SessionEnd").is_none());
 }
 

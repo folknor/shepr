@@ -59,6 +59,7 @@ impl DetectionCapture {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseResult {
+    Drive(super::DriveStatus),
     Pong {
         version: String,
         build_id: shepr_protocol::BuildIdentity,

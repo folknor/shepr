@@ -12,12 +12,16 @@ fields and migration code freely.
 
 ## Scope
 
-shepr is for overseeing agents across machines, not for driving them. These are
-deliberately not kept, so do not add them or file them as gaps:
+The master launches ordinary interactive agents in real workspace panes.
+The owner can watch, type and take over through either client. The JSON
+drive API starts Claude Code in a project, reads its state and last reply,
+and sends follow-ups through an agent hook. Only matching conversation
+evidence counts as acceptance. Missing evidence means unknown.
 
-- Launching or steering agents, and driving panes: no CLI command or API method
-  sends text or keys to a pane, waits for its output or reads its history. The
-  one exception is the TUI's own `pane.input.set`, for its context menu.
+These are deliberately not kept, so do not add them or file them as gaps:
+
+- Arbitrary terminal input through the CLI or JSON API. Drive prompts never
+  use PTY input. The TUI's own `pane.input.set` is for its context menu.
 - CLI commands for workspaces, panes, machines or a single remote host, and an
   integration install or uninstall command.
 - Local detection manifest overrides: a detection change ships as a new build.
@@ -84,8 +88,9 @@ Agent states are Working, Blocked and Idle; Unknown presents as Idle.
 A release server installs or updates hooks at launch in the config of every
 agent present on its host. They report state and session ids, each under its own
 `shepr:<agent>` source; any other source is refused. Dev servers install none
-and rely on screen detection, so dev panes have no session ids, hook-only states
-or agent resume.
+and rely on screen detection, so dev panes have no reported session ids,
+hook-only states or agent resume. A drive launch supplies a process-local
+Stop hook in dev for receipts, replies and follow-ups only.
 
 ## Workspace layout
 

@@ -353,7 +353,7 @@ fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
 /// which outlives it: the child of a multithreaded process may not allocate.
 struct ChildPlan<'a> {
     slave: RawFd,
-    program: *const c_char,
+    programs: Vec<*const c_char>,
     argv: Vec<*const c_char>,
     dirs: Vec<*const c_char>,
     envps: Vec<Vec<*const c_char>>,
@@ -379,7 +379,7 @@ impl<'a> ChildPlan<'a> {
         };
         Self {
             slave,
-            program: spec.program.as_ptr(),
+            programs: spec.programs.iter().map(|path| path.as_ptr()).collect(),
             argv: terminated(&spec.argv),
             dirs: spec
                 .candidates
@@ -571,11 +571,17 @@ unsafe fn run_child(plan: &ChildPlan<'_>) -> ! {
         // Refuse an inconsistent pre-fork plan without unwinding in the child.
         child_exit(EXIT_LAUNCH_FAILED);
     };
-    // SAFETY: program, argv and the selected envp are NUL-terminated strings
-    // and null-terminated pointer arrays the fork copied. execve only returns
-    // on failure.
-    unsafe { libc::execve(plan.program, plan.argv.as_ptr(), envp.as_ptr()) };
-    send_record(status, &launch::exec_failed_record(errno()));
+    let mut error = libc::ENOENT;
+    for &program in &plan.programs {
+        // SAFETY: the fork copied these terminated strings and pointer arrays.
+        // Unlike execvp, execve never hands an unrecognized file to a shell.
+        unsafe { libc::execve(program, plan.argv.as_ptr(), envp.as_ptr()) };
+        error = errno();
+        if !matches!(error, libc::ENOENT | libc::ENOTDIR | libc::EACCES) {
+            break;
+        }
+    }
+    send_record(status, &launch::exec_failed_record(error));
     child_exit(EXIT_LAUNCH_FAILED)
 }
 

@@ -821,7 +821,7 @@ impl IntegrationDescriptor {
         session_policy: HookSessionPolicy,
         events: &'static [IntegrationHookEvent],
     ) -> Self {
-        // Claude's source-preserving editor supports only its SessionStart group.
+        // Claude has a dedicated session policy. Its Stop hook carries drive offers separately.
         assert!(!matches!(target, IntegrationTarget::Claude));
         Self {
             target,

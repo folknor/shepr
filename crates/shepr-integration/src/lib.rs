@@ -28,6 +28,17 @@ const PI_EXTENSION_ASSET: &str = include_str!("assets/pi/shepr-agent-state.ts");
 const OMP_EXTENSION_INSTALL_NAME: &str = "shepr-omp-agent-state.ts";
 const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/shepr-agent-state.ts");
 const SHELL_HOOK_INSTALL_NAME: &str = "shepr-agent-state.sh";
+/// Claude executes this hook without terminal input. Dev launches carry it
+/// in process-local settings, leaving the user's config untouched.
+pub fn claude_drive_hook(profile: &str) -> serde_json::Value {
+    serde_json::json!([{"hooks":[{
+        "type":"command",
+        "command": format!("# shepr:claude-drive\nexec /usr/bin/python3 -I -c {} {}", shepr_core::shell_quote::quote(include_str!("drive.py")), shepr_core::shell_quote::quote(profile)),
+        "asyncRewake":true,
+        "timeout":86400
+    }]}])
+}
+
 const CLAUDE_HOOK_INSTALL_NAME: &str = SHELL_HOOK_INSTALL_NAME;
 const CLAUDE_HOOK_ASSET: &str = include_str!("assets/claude/shepr-agent-state.sh");
 const CODEX_HOOK_INSTALL_NAME: &str = SHELL_HOOK_INSTALL_NAME;
