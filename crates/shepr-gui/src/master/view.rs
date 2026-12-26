@@ -5,7 +5,6 @@ use crate::{
 };
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use shepr_api::schema::master::{Action, AgentLink};
-use shepr_client::{LocationTarget, WindowAction};
 use shepr_protocol::AgentStatus;
 
 fn status(state: State) -> AgentStatus {
@@ -127,11 +126,8 @@ impl Desktop {
                                     .find(|m| m.label == machine)
                                     .and_then(|m| m.target.as_ref());
                                 if valid && current == Some(&target) {
-                                    let go = WindowAction::Navigate(target, LocationTarget::Pane(pane));
-                                    if this.actions.send(crate::Action::Dispatch(go)).is_ok() {
-                                        this.show_master(false, cx);
-                                        return;
-                                    }
+                                    this.open_chat_pane(target, pane, cx);
+                                    return;
                                 }
                                 let m = &mut this.master;
                                 m.chats[m.active].warning =
@@ -225,6 +221,12 @@ impl Desktop {
                 } else {
                     "Report"
                 });
+            if matches!(action, Action::Prompt { .. })
+                && result != "accepted"
+                && output["agent"] == "codex"
+            {
+                row = row.child(muted(style).child("Receipt unknown. Codex may pick up queued text later, even on resume. Do not resend."));
+            }
             row = row.child(
                 line()
                     .flex_wrap()

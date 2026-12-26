@@ -5,6 +5,7 @@ use shepr_test_support::ScratchDir;
 
 fn start() -> Action {
     Action::Start {
+        agent: Default::default(),
         machine: "desk".into(),
         project: "shepr".into(),
         text: "review".into(),
@@ -709,4 +710,73 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
     assert_eq!(s.history.attempts("two"), MASTER_STEPS);
     assert!(matches!(s.history.last("two"), Some(Event::Fault { .. })));
     assert!(s.jobs.is_empty());
+}
+
+#[test]
+fn agent_choice_is_exact_and_survives_preflight() {
+    let old: Action = serde_json::from_value(
+        json!({"drive":"start","machine":"desk","project":"shepr","text":"review"}),
+    )
+    .expect("old history");
+    assert_eq!(old, start());
+    let mut codex = start();
+    if let Action::Start { agent, .. } = &mut codex {
+        *agent = shepr_api::schema::DriveAgent::Codex;
+    }
+    let owner = Event::Owner {
+        text: "start Codex shepr on desk: review".into(),
+    };
+    let mut pending = None;
+    let run = Event::Running {
+        action: codex.clone(),
+    };
+    assert!(matches!(
+        policy::check(
+            run.clone(),
+            std::slice::from_ref(&owner),
+            false,
+            &mut pending,
+            false
+        ),
+        Event::Running {
+            action: Action::List { .. }
+        }
+    ));
+    assert_eq!(pending, Some(run.clone()));
+    let events = [
+        owner,
+        report(json!({"machine":"desk","local":true,"workspaces":[]})),
+    ];
+    assert_eq!(
+        policy::check(run.clone(), &events, false, &mut None, false),
+        run
+    );
+    assert!(matches!(
+        policy::check(
+            Event::Running { action: start() },
+            &events,
+            false,
+            &mut None,
+            false
+        ),
+        Event::Fault { .. }
+    ));
+    assert!(matches!(
+        policy::check(
+            run,
+            &[Event::Owner {
+                text: "start shepr on desk: review".into()
+            }],
+            false,
+            &mut None,
+            false
+        ),
+        Event::Fault { .. }
+    ));
+    let mixed = policy::freeze(
+        "start shepr on desk: review\nstart codex shepr on desk: review",
+        &Event::Running { action: start() },
+        &[codex],
+    );
+    assert!(matches!(mixed[0], Event::Running { .. }));
 }

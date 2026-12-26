@@ -38,7 +38,16 @@ fn explicit(line: &str) -> Option<(usize, Action)> {
     if text.trim().is_empty() {
         return None;
     }
-    let parts: Vec<_> = head.split_whitespace().collect();
+    let mut parts: Vec<_> = head.split_whitespace().collect();
+    let mut agent = shepr_api::schema::DriveAgent::Claude;
+    if let ["start", choice, ..] = parts.as_slice() {
+        if choice.eq_ignore_ascii_case("codex") {
+            agent = shepr_api::schema::DriveAgent::Codex;
+            parts.remove(1);
+        } else if choice.eq_ignore_ascii_case("claude") {
+            parts.remove(1);
+        }
+    }
     let (count, project, machine) = match parts.as_slice() {
         ["tell", machine, pane] => {
             return Some((
@@ -73,6 +82,7 @@ fn explicit(line: &str) -> Option<(usize, Action)> {
     Some((
         count,
         Action::Start {
+            agent,
             machine: (*machine).into(),
             project: (*project).into(),
             text: text.into(),
@@ -80,37 +90,41 @@ fn explicit(line: &str) -> Option<(usize, Action)> {
     ))
 }
 
-fn routine(order: &str, index: usize, action: &Action) -> bool {
+fn command_at(order: &str, index: usize) -> Option<Action> {
     let mut total = 0;
-    let mut matched = false;
+    let mut selected = None;
     for line in order.trim().lines() {
-        let Some((count, expected)) = explicit(line.trim()) else {
-            return false;
-        };
+        let (count, expected) = explicit(line.trim())?;
         if count == 0 || count > crate::limits::MASTER_STEPS - total {
-            return false;
+            return None;
         }
         if (total..total + count).contains(&index) {
-            matched = match (&expected, action) {
-                (
-                    Action::Prompt {
-                        machine: m,
-                        pane_id: p,
-                        text: t,
-                        ..
-                    },
-                    Action::Prompt {
-                        machine,
-                        pane_id,
-                        text,
-                        ..
-                    },
-                ) => m == machine && p == pane_id && t == text,
-                _ => &expected == action,
-            };
+            selected = Some(expected);
         }
         total += count;
     }
+    selected
+}
+
+fn routine(order: &str, index: usize, action: &Action) -> bool {
+    let matched = match (command_at(order, index), action) {
+        (
+            Some(Action::Prompt {
+                machine: m,
+                pane_id: p,
+                text: t,
+                ..
+            }),
+            Action::Prompt {
+                machine,
+                pane_id,
+                text,
+                ..
+            },
+        ) => &m == machine && p == *pane_id && &t == text,
+        (Some(expected), _) => &expected == action,
+        _ => false,
+    };
     let lower = order.to_lowercase();
     let risks = "delete deleting remove wipe erase drop destroy rm reset discard overwrite clean purge
         push pushing forcepush publish publishing release deploy deploying upload post email transfer
@@ -185,6 +199,19 @@ pub(super) fn check(
             )
         })
         .count();
+    if let Action::Start { agent, .. } = &action {
+        // A named agent is part of the target. Do not offer a different
+        // agent for approval when the owner supplied a precise command.
+        let expected = command_at(order, index);
+        if matches!(expected, Some(Action::Start {agent: choice,..}) if choice!=*agent)
+            || (*agent == shepr_api::schema::DriveAgent::Codex
+                && !order
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w.eq_ignore_ascii_case("codex")))
+        {
+            return fault("Agent choice does not match the order. Specify Claude or Codex.");
+        }
+    }
     let preflight = match &mut action {
         Action::Start {
             machine, project, ..

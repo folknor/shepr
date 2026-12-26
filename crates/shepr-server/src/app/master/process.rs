@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 use super::Location;
 use crate::limits::{MASTER_OUTPUT, MASTER_STREAM_LINE};
+use shepr_api::schema::drive::DriveAgent;
 
 const INSTRUCTIONS: &str = r#"You are the owner's shepr master. Answer briefly in the owner's language.
 The input is recent conversation events, oldest first. Only owner events
@@ -31,6 +32,12 @@ without explanation or fences. Available actions include
     {"drive":"start","machine":"bygg","project":"shepr","text":"Review tests"}
     {"drive":"prompt","machine":"bygg","pane_id":"w2:p1","text":"Explain"}
 
+Choose Claude by default. Only if the owner explicitly orders Codex,
+set "agent":"codex" on that start. Never infer the choice from task text.
+Keep choices in order in mixed batches. Follow up on the original agent.
+A Codex prompt queues for the original thread and may run on resume
+even after its pane closes. Never report it lost or resend it on missing
+evidence, including failed reads and waits.
 List discovers exact labels and states. Only inspect owner-authorized panes.
 On a clear direct order propose the send first. The server lists the target,
 checks remote projects, obtains offers and waits for receipts itself.
@@ -38,7 +45,7 @@ Wrap a single safe explicitly ordered send like this
     {"routine":{"drive":"start","machine":"bygg","project":"shepr","text":"Review tests"}}
     {"routine":{"drive":"prompt","machine":"bygg","pane_id":"w2:p1","text":"Explain"}}
 For several explicit routine orders, freeze ALL in one first response:
-    {"orders":[{"drive":"start","machine":"bygg","project":"shepr","text":"Review tests"},{"drive":"start","machine":"bygg","project":"other","text":"Check docs"}]}
+    {"orders":[{"drive":"start","machine":"bygg","project":"shepr","text":"Review tests"},{"drive":"start","agent":"codex","machine":"bygg","project":"other","text":"Check docs"}]}
 One entry per ordered agent. Never include an inferred extra. Later calls
 cannot authorize sends. Send no duplicate unless explicitly ordered.
 Use one action per explicit command line. For "start N agents in PROJECT on MACHINE to TASK" repeat the same task N times. For "tell MACHINE PANE: TASK" use prompt. Copy the exact task from the latest owner message. Use routine only for
@@ -241,11 +248,18 @@ fn args(action: &Action) -> Vec<String> {
             submission.clone(),
         ],
         Action::Start {
+            agent,
             machine,
             project,
             text,
         } => vec![
             "start".into(),
+            "--agent".into(),
+            match agent {
+                DriveAgent::Claude => "claude",
+                DriveAgent::Codex => "codex",
+            }
+            .into(),
             machine.clone(),
             project.clone(),
             text.clone(),
@@ -290,7 +304,14 @@ async fn drive(
 ) -> io::Result<Event> {
     let executable = (location.drive)(location)?;
     let mut request = args(&action);
-    request.insert(1, "--".into());
+    request.insert(
+        if matches!(action, Action::Start { .. }) {
+            3
+        } else {
+            1
+        },
+        "--".into(),
+    );
     request.insert(0, "drive".into());
     let mut command = child(location, executable);
     let _snapshot = routes.pin(&mut command)?;

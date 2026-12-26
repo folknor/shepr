@@ -160,6 +160,8 @@ pub enum Action {
         submission: String,
     },
     Start {
+        #[serde(default)]
+        agent: super::drive::DriveAgent,
         machine: String,
         project: String,
         text: String,
@@ -205,10 +207,14 @@ impl Action {
     pub fn description(&self) -> (String, Option<&str>) {
         match self {
             Action::Start {
+                agent,
                 machine,
                 project,
                 text,
-            } => (format!("Start Claude   {machine} / {project}"), Some(text)),
+            } => (
+                format!("Start {agent:?}   {machine} / {project}"),
+                Some(text),
+            ),
             Action::Prompt {
                 machine,
                 pane_id,
