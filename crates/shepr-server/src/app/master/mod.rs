@@ -24,6 +24,7 @@ type Request = (Command, std::sync::mpsc::Sender<ApiResult>);
 type Job = BoxFuture<'static, (String, Event, Vec<Action>)>;
 
 struct Location {
+    drive: fn(&Location) -> io::Result<PathBuf>,
     directory: PathBuf,
     socket: PathBuf,
     strict: bool,
@@ -52,6 +53,7 @@ impl super::App {
     ) {
         if self.master.is_none() {
             let location = Location {
+                drive: |_| Ok(shepr_platform::launch_executable()?.with_file_name("shepr")),
                 strict: self.master_approve_all,
                 directory: self.paths.data_dir().join("master"),
                 socket: self.paths.server_address().socket().into(),

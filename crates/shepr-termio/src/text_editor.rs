@@ -56,6 +56,26 @@ impl From<&str> for TextEditor {
     }
 }
 
+pub fn repair_caret(text: &str, caret: usize) -> usize {
+    // Insertion/deletion can join clusters across the edit. Snap forward, never
+    // leave an insertion offset inside the newly formed grapheme.
+    text.grapheme_indices(true)
+        .map(|(index, _)| index)
+        .find(|index| *index >= caret)
+        .unwrap_or(text.len())
+}
+
+pub fn previous_caret(text: &str, caret: usize) -> usize {
+    text[..caret]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(index, _)| index)
+}
+
+pub fn next_caret(text: &str, caret: usize) -> usize {
+    caret + text[caret..].graphemes(true).next().map_or(0, str::len)
+}
+
 impl TextEditor {
     pub fn new(text: &str, replace_on_type: bool) -> Self {
         let mut editor = Self::default();
@@ -75,14 +95,7 @@ impl TextEditor {
     }
 
     fn repair_cursor(&mut self) {
-        // Insertion/deletion can join clusters across the edit. Snap forward, never
-        // leave an insertion offset inside the newly formed grapheme.
-        self.cursor = self
-            .text
-            .grapheme_indices(true)
-            .map(|(index, _)| index)
-            .find(|index| *index >= self.cursor)
-            .unwrap_or(self.text.len());
+        self.cursor = repair_caret(&self.text, self.cursor);
     }
 
     pub fn insert(&mut self, text: &str) -> bool {
@@ -115,18 +128,11 @@ impl TextEditor {
     }
 
     fn previous(&self) -> usize {
-        self.text[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(index, _)| index)
+        previous_caret(&self.text, self.cursor)
     }
 
     fn next(&self) -> usize {
-        self.cursor
-            + self.text[self.cursor..]
-                .graphemes(true)
-                .next()
-                .map_or(0, str::len)
+        next_caret(&self.text, self.cursor)
     }
 
     /// Word motion for the prompt editor. This edits text the user types into

@@ -189,6 +189,56 @@ macro_rules! opaque {
 
 opaque!(Command, Conversation, Page, Event, AgentLink, Action);
 
+impl Conversation {
+    /// A decision refers only to the exact proposal that was displayed.
+    pub fn decide(&self, approve: bool) -> Command {
+        Command::Decide {
+            id: self.id.clone(),
+            revision: self.revision,
+            approve,
+        }
+    }
+}
+
+impl Action {
+    /// Target and literal task to display for either an attempt or approval.
+    pub fn description(&self) -> (String, Option<&str>) {
+        match self {
+            Action::Start {
+                machine,
+                project,
+                text,
+            } => (format!("Start Claude   {machine} / {project}"), Some(text)),
+            Action::Prompt {
+                machine,
+                pane_id,
+                directory,
+                text,
+                ..
+            } => (
+                format!("Follow up   {machine} / {pane_id}   {directory}"),
+                Some(text),
+            ),
+            Action::List { machine } => (
+                format!("List   {}", machine.as_deref().unwrap_or("all machines")),
+                None,
+            ),
+            Action::Project { machine, project } => {
+                (format!("Check project   {machine} / {project}"), None)
+            }
+            Action::Read { machine, pane_id } => (format!("Read   {machine} / {pane_id}"), None),
+            Action::Wait {
+                machine,
+                pane_id,
+                submission,
+            } => (
+                format!("Receipt   {machine} / {pane_id}   {submission}"),
+                None,
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

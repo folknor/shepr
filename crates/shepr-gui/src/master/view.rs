@@ -16,42 +16,6 @@ fn status(state: State) -> AgentStatus {
     }
 }
 
-fn describe(action: &Action) -> (String, Option<&str>) {
-    match action {
-        Action::Start {
-            machine,
-            project,
-            text,
-        } => (format!("Start Claude   {machine} / {project}"), Some(text)),
-        Action::Prompt {
-            machine,
-            pane_id,
-            directory,
-            text,
-            ..
-        } => (
-            format!("Follow up   {machine} / {pane_id}   {directory}"),
-            Some(text),
-        ),
-        Action::List { machine } => (
-            format!("List   {}", machine.as_deref().unwrap_or("all machines")),
-            None,
-        ),
-        Action::Project { machine, project } => {
-            (format!("Check project   {machine} / {project}"), None)
-        }
-        Action::Read { machine, pane_id } => (format!("Read   {machine} / {pane_id}"), None),
-        Action::Wait {
-            machine,
-            pane_id,
-            submission,
-        } => (
-            format!("Receipt   {machine} / {pane_id}   {submission}"),
-            None,
-        ),
-    }
-}
-
 // A wait belongs to a send only when all three identifiers agree.
 fn receipt(events: &[Event]) -> Option<(&serde_json::Value, &serde_json::Value)> {
     let [
@@ -187,7 +151,7 @@ impl Desktop {
         approval: bool,
         cx: &Context<'_, Self>,
     ) -> Div {
-        let (label, prompt) = describe(action);
+        let (label, prompt) = action.description();
         let style = self.chat_style();
         let next = t.events.get(i + 1);
         let pending = approval && next.is_none() && t.latest();

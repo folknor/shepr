@@ -5206,6 +5206,7 @@ dependencies = [
  "shepr-remote",
  "shepr-surface",
  "shepr-term",
+ "shepr-termio",
  "shepr-test-support",
  "shepr-voice",
  "tokio",

@@ -23,6 +23,7 @@ shepr-protocol = { path = "../shepr-protocol" }
 shepr-remote = { path = "../shepr-remote" }
 shepr-surface = { path = "../shepr-surface" }
 shepr-term = { path = "../shepr-term" }
+shepr-termio = { path = "../shepr-termio" }
 shepr-voice = { path = "../shepr-voice" }
 tokio = { workspace = true, features = ["net"] }
 

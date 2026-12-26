@@ -10,6 +10,7 @@ use shepr_api::{
         master::{Command, Conversation, Event, Page, State},
     },
 };
+use shepr_termio::text_editor::{next_caret, previous_caret, repair_caret};
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
@@ -57,7 +58,7 @@ impl Chat {
                 self.caret += 1;
             }
             self.draft.insert_str(0, &text);
-            self.caret += text.len();
+            self.caret = repair_caret(&self.draft, self.caret + text.len());
         }
     }
     fn page(&mut self, end: usize, page: Page) -> bool {
@@ -109,9 +110,29 @@ impl Chat {
         self.stream = page.draft;
         true
     }
+    fn edit(&mut self, key: &str) -> bool {
+        match key {
+            "left" => self.caret = previous_caret(&self.draft, self.caret),
+            "right" => self.caret = next_caret(&self.draft, self.caret),
+            "home" => self.caret = 0,
+            "end" => self.caret = self.draft.len(),
+            "backspace" | "delete" => {
+                let range = if key == "backspace" {
+                    previous_caret(&self.draft, self.caret)..self.caret
+                } else {
+                    self.caret..next_caret(&self.draft, self.caret)
+                };
+                let start = range.start;
+                self.draft.drain(range);
+                self.caret = repair_caret(&self.draft, start);
+            }
+            _ => return false,
+        }
+        true
+    }
     fn insert(&mut self, text: &str) {
         self.draft.insert_str(self.caret, text);
-        self.caret += text.len();
+        self.caret = repair_caret(&self.draft, self.caret + text.len());
     }
 }
 pub(crate) struct Master {
@@ -373,14 +394,10 @@ impl Master {
         {
             return false;
         }
-        t.pending = self
-            .tx
-            .send(Command::Decide {
-                id: id.to_owned(),
-                revision,
-                approve,
-            })
-            .is_ok();
+        let Some(summary) = &t.summary else {
+            return false;
+        };
+        t.pending = self.tx.send(summary.decide(approve)).is_ok();
         t.pending
     }
 
@@ -417,15 +434,6 @@ impl Master {
             return;
         };
         let m = k.modifiers;
-        let prev = chat.draft[..chat.caret]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(n, _)| n);
-        let next = chat.caret
-            + chat.draft[chat.caret..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8);
         match k.key.as_str() {
             "escape" => self.open = false,
             "enter" | "return" if m.shift => chat.insert("\n"),
@@ -435,17 +443,7 @@ impl Master {
                     chat.insert(&text);
                 }
             }
-            "left" => chat.caret = prev,
-            "right" => chat.caret = next,
-            "home" => chat.caret = 0,
-            "end" => chat.caret = chat.draft.len(),
-            "backspace" => {
-                chat.draft.drain(prev..chat.caret);
-                chat.caret = prev;
-            }
-            "delete" => {
-                chat.draft.drain(chat.caret..next);
-            }
+            key if chat.edit(key) => {}
             _ if !m.control && !m.alt && !m.platform => {
                 if let Some(text) = &k.key_char {
                     chat.insert(text);
@@ -618,5 +616,28 @@ mod tests {
             }
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn edits_preserve_clusters_across_lines_and_joins() {
+        let mut chat = Chat::default();
+        chat.insert("e\u{301}\n\u{1f469}\u{1f4bb}");
+        chat.edit("left");
+        chat.insert("\u{200d}");
+        assert_eq!(chat.caret, chat.draft.len());
+        chat.edit("backspace");
+        assert_eq!(chat.draft, "e\u{301}\n");
+        chat.edit("home");
+        chat.edit("right");
+        assert_eq!(chat.caret, "e\u{301}".len());
+        chat.edit("home");
+        chat.edit("delete");
+        assert_eq!(chat.draft, "\n");
+        chat.insert("a");
+        chat.edit("end");
+        chat.insert("\u{301}");
+        chat.edit("left");
+        chat.edit("backspace");
+        assert_eq!(chat.caret, "a\u{301}".len());
     }
 }

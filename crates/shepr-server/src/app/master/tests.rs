@@ -18,6 +18,7 @@ fn service(dir: &ScratchDir) -> Service {
         turns: HashMap::new(),
         history: History::open(&directory).expect("open"),
         location: Arc::new(Location {
+            drive: |loc| Ok(loc.directory.join("shepr")),
             directory,
             strict: false,
             socket: dir.path().join("socket"),
@@ -563,4 +564,137 @@ fn quoted_example_with_prior_data_needs_a_decision() {
     .expect("reply")
     .expect("deny");
     assert_eq!(s.history.attempts(id), 1);
+}
+
+fn card(s: &mut Service, id: &str) -> (shepr_api::schema::master::Conversation, Action) {
+    let ResponseResult::MasterPage(page) = s
+        .request(Command::Recent {
+            id: id.into(),
+            before: s.history.summary(id).revision,
+        })
+        .expect("read")
+        .expect("page")
+    else {
+        panic!("missing page")
+    };
+    let Some(Event::Approval { action }) = page.events.last() else {
+        panic!("missing card")
+    };
+    (page.conversation, action.clone())
+}
+
+#[tokio::test]
+async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
+    use shepr_test_support::fixture::{self, Step};
+    let _env = shepr_test_support::IsolatedEnv::new();
+    let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths");
+    shepr_platform::create_private_directory_all(paths.runtime_dir()).expect("runtime");
+    let dir = ScratchDir::new("decisions");
+    let mut s = service(&dir);
+    Arc::get_mut(&mut s.location).expect("location").strict = true;
+    let reply = dir.join("reply");
+    let capture = dir.join("capture");
+    let _cli = fixture::stand_in(
+        &s.location.directory,
+        "shepr",
+        &[
+            Step::PrintFile(reply.clone()),
+            Step::To(capture.clone()),
+            Step::PrintArgs,
+            Step::Cat,
+        ],
+    );
+    let read = |id: &str| json!({"machine":"desk","pane_id":"w1:p1","directory":format!("/{id}"),"offer":format!("offer-{id}")});
+    for id in ["one", "two"] {
+        s.history
+            .record(
+                id,
+                Event::Owner {
+                    text: "send a follow-up".into(),
+                },
+            )
+            .expect("order");
+        for _ in 0..MASTER_STEPS - 3 {
+            s.history
+                .record(
+                    id,
+                    Event::Running {
+                        action: Action::List { machine: None },
+                    },
+                )
+                .expect("prior work");
+        }
+        s.turns.entry(id.into()).or_default().orders =
+            Some(vec![Event::Running { action: start() }]);
+        let action = Action::Prompt {
+            machine: "desk".into(),
+            pane_id: "w1:p1".parse().expect("pane"),
+            text: format!("review {id}\nwith tests"),
+            offer: String::new(),
+            directory: String::new(),
+        };
+        s.finish(id, Event::Running { action })
+            .expect("strict preflight");
+        let (c, a) = card(&mut s, id);
+        assert!(matches!(a, Action::Read { .. }));
+        assert!(s.jobs.is_empty());
+        s.request(c.decide(true))
+            .expect("reply")
+            .expect("allow read");
+        std::fs::write(&reply, read(id).to_string()).expect("fixture");
+        let (actual, event, _) = s.jobs.next().await.expect("read job");
+        assert_eq!(actual, id);
+        assert_eq!(event, report(read(id)));
+        s.finish(id, event).expect("card");
+        assert!(s.request(c.decide(true)).expect("stale").is_err());
+        assert!(s.jobs.is_empty());
+    }
+    let (first, a) = card(&mut s, "one");
+    let (second, b) = card(&mut s, "two");
+    assert_eq!(first.revision, second.revision);
+    assert_eq!(
+        a.description(),
+        (
+            "Follow up   desk / w1:p1   /one".into(),
+            Some("review one\nwith tests")
+        )
+    );
+    assert_eq!(
+        b.description(),
+        (
+            "Follow up   desk / w1:p1   /two".into(),
+            Some("review two\nwith tests")
+        )
+    );
+    s.request(first.decide(false))
+        .expect("reply")
+        .expect("deny");
+    assert!(s.request(first.decide(true)).expect("stale").is_err());
+    assert!(s.jobs.is_empty());
+    s.request(second.decide(true))
+        .expect("reply")
+        .expect("approve");
+    assert!(s.request(second.decide(true)).expect("repeat").is_err());
+    for outcome in ["unknown", "accepted"] {
+        assert_eq!(s.jobs.len(), 1);
+        let row =
+            json!({"machine":"desk","pane_id":"w1:p1","submission":"receipt","outcome":outcome});
+        std::fs::write(&reply, row.to_string()).expect("fixture");
+        let (id, event, _) = s.jobs.next().await.expect("drive job");
+        assert_eq!(id, "two");
+        assert_eq!(event, report(row));
+        let actual = std::fs::read_to_string(&capture).expect("capture");
+        if outcome == "unknown" {
+            assert_eq!(
+                actual,
+                "drive\nprompt\n--\ndesk\nw1:p1\noffer-two\nreview two\nwith tests\n"
+            );
+        } else {
+            assert_eq!(actual, "drive\nwait\n--\ndesk\nw1:p1\nreceipt\n");
+        }
+        s.finish(&id, event).expect("advance");
+    }
+    assert_eq!(s.history.attempts("two"), MASTER_STEPS);
+    assert!(matches!(s.history.last("two"), Some(Event::Fault { .. })));
+    assert!(s.jobs.is_empty());
 }

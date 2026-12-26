@@ -288,7 +288,7 @@ async fn drive(
     action: Action,
     routes: &super::routes::Routes,
 ) -> io::Result<Event> {
-    let executable = shepr_platform::launch_executable()?.with_file_name("shepr");
+    let executable = (location.drive)(location)?;
     let argv = args(&action);
     let mut command = child(location, executable);
     let _snapshot = routes.pin(&mut command)?;
