@@ -116,6 +116,8 @@ pub struct ClientConfig {
     pub keys: KeysConfig,
     pub ui: ClientUiConfig,
     pub local: super::LocalConfig,
+    /// Local labels allowed to initiate fleet connections. Unset permits all.
+    pub fleet_clients: Option<Vec<super::MachineLabel>>,
     pub machines: Vec<super::MachineConfig>,
 }
 

@@ -129,6 +129,9 @@ mod tests {
             let Some((key, _)) = setting.split_once(" = ") else {
                 continue;
             };
+            if key == "fleet_clients" {
+                continue; // Example allowlist, unset by default.
+            }
             if !key
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -428,6 +431,7 @@ mod tests {
             keys => keys,
             ui => ui,
             local => local,
+            fleet_clients => _,
             machines => machines,
         });
         record_config_fields!(fields, local, "local", LocalConfig {

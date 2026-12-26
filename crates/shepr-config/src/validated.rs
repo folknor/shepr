@@ -518,11 +518,18 @@ pub(crate) fn validate_client(
         (Some(live_keybinds), Some(sidebar_bounds), Some(sidebar_width), Ok(local_label)) => {
             // This host's own entry is dropped; its palette is the local
             // server's hue.
-            let (own, machines): (Vec<_>, Vec<_>) = config
+            let (own, mut machines): (Vec<_>, Vec<_>) = config
                 .machines
                 .iter()
                 .cloned()
                 .partition(|machine| is_local_entry(machine, &local_label));
+            // Resolve before any consumer can build SSH connectors, including
+            // preflight and the fleet commands. Still validate every entry.
+            if let Some(clients) = &config.fleet_clients
+                && !clients.iter().any(|label| local_label.same_name(label))
+            {
+                machines.clear();
+            }
             let local_hue = own
                 .first()
                 .map_or(super::DEFAULT_LOCAL_HUE, |machine| machine.palette);
@@ -601,7 +608,7 @@ impl ValidatedClientConfig {
         &self.local_label
     }
 
-    /// The configured machines, in config order. Labels are unique ignoring
+    /// The machines permitted from this host, in config order. Labels are unique ignoring
     /// ASCII case, and none is the local server's.
     pub fn machines(&self) -> &[super::MachineConfig] {
         &self.machines

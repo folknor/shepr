@@ -13,6 +13,12 @@
 # that never does, shepr uses the terminal's own ANSI colours. The accent is
 # the local server's palette hue (see [[machines]] below).
 
+# Optional list of local labels allowed to contact other machines. Compared
+# ignoring ASCII case. Omit for every host, use [] for local only everywhere.
+# Put this before the first table. Other hosts keep their own palette and
+# remain reachable from the listed clients.
+# fleet_clients = ["desk", "build"]
+
 [keys]
 # Prefix key to enter prefix mode (default: "ctrl+a")
 # Examples: "ctrl+a", "f12", "esc", "-"

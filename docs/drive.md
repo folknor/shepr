@@ -1,6 +1,6 @@
 # Driving agents
 
-Run `shepr drive list` to see this host and every machine in `client.toml`.
+Run `shepr drive list` to see this host and the machines allowed by `fleet_clients` in `client.toml`.
 Use the exact machine label in subsequent commands. Add a label to list
 just that machine. Each workspace has a directory and panes. A pane with
 no detected agent has null agent and state.

@@ -41,7 +41,7 @@ reload and no option to point at another file.
 `shepr drive` reads the caller's `client.toml` for machine labels and SSH
 targets. It needs matching builds and running servers (see `shepr man drive`).
 Other CLI subcommands read neither file, except that `shepr status --all` and `shepr stop --all` read
-`client.toml` for its `[[machines]]`. They reach each machine over SSH
+`client.toml` for its `[[machines]]`. They reach each allowed machine over SSH
 without prompting, use whatever build of `shepr` is installed there, and
 report a machine that needs a login or does not answer instead of waiting on
 it.
@@ -378,6 +378,23 @@ The client shows the local server and, next to it, the servers of every
 machine listed as a `[[machines]]` entry. Machines are read once at launch;
 there are no commands to add or remove them. shepr has to be installed on
 each machine.
+
+### Which hosts may connect
+
+Set `fleet_clients` at the top of the shared file, before any table, to
+allow only specific local labels to initiate fleet connections.
+
+```toml
+fleet_clients = ["desk", "build"]
+```
+
+The comparison uses the resolved local label (normally the short hostname)
+and ignores ASCII case. Omit the key to allow every host. An empty list
+makes every host local only. On other hosts like `gpu`, both clients,
+`status --all`, `stop --all` and `drive` see only the local server. There
+are no remote checks, prompts or retries. All entries are still validated,
+and the local hue still applies. Allowed clients can still reach `gpu`.
+This setting governs shepr clients only. It does not restrict SSH access.
 
 ### [[machines]]
 

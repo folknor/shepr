@@ -634,6 +634,33 @@ palette = "cyan"
         assert_eq!(none.local_hue(), crate::DEFAULT_LOCAL_HUE);
     }
 
+    #[test]
+    fn fleet_clients_limits_origins_without_hiding_destinations() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let shared = r#"
+fleet_clients = ["DESK"]
+[local]
+label = "edge"
+[[machines]]
+label = "desk"
+ssh = "desk"
+palette = "blue"
+[[machines]]
+label = "edge"
+ssh = "edge"
+palette = "green"
+"#;
+        let edge = client_from_str(shared).expect("isolated host");
+        assert!(edge.machines().is_empty());
+        assert_eq!(edge.local_hue(), shepr_term::host_tint::HostHue::Green);
+        let desk = client_from_str(&shared.replace("label = \"edge\"\n[[", "label = \"desk\"\n[["))
+            .expect("fleet client");
+        assert_eq!(desk.machines().len(), 1);
+        assert_eq!(desk.machines()[0].label.as_str(), "edge");
+        assert!(client_from_str(&shared.replace("DESK", " ")).is_err());
+        assert!(client_from_str(&shared.replace("green", "invalid")).is_err());
+    }
+
     /// The local server is named by `local.label`, or by this host's short
     /// hostname, which at most one machine label may match apart from ASCII
     /// case. "Local" is an ordinary name.

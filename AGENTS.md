@@ -85,7 +85,8 @@ Agent states are Working, Blocked and Idle; Unknown presents as Idle.
 - A machine with no server is not polled: `shepr remote-wait-for-server` runs
   there over the shared SSH connection and exits once a server answers.
 - An entry whose label is this host's own is skipped, so every host can share
-  one `client.toml`.
+  one `client.toml`. Optional top-level `fleet_clients` limits outbound fleet
+  access to the listed local labels. All callers use the validated list.
 - Restarting a server of another build always asks first, and names the boot it
   observed, so a server that replaced it is never stopped by mistake.
 - With machines configured, losing the local server does not end the client.
