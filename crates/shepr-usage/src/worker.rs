@@ -277,6 +277,7 @@ enum SourceReadState {
     LoggedOut,
     ApiKey,
     Unsupported,
+    MissingProfileScope,
     Failed(ReadFailure),
 }
 
@@ -806,6 +807,7 @@ impl Worker {
                 source.failing_since = None;
                 source.state = match other {
                     ParsedCredentials::LoggedOut => SourceReadState::LoggedOut,
+                    ParsedCredentials::MissingProfileScope => SourceReadState::MissingProfileScope,
                     ParsedCredentials::ApiKey => SourceReadState::ApiKey,
                     ParsedCredentials::Unsupported | ParsedCredentials::Usable(_) => {
                         SourceReadState::Unsupported
@@ -1658,6 +1660,7 @@ impl Worker {
             SourceReadState::NotYetRead => Availability::NotYetRead,
             SourceReadState::Missing => Availability::Missing,
             SourceReadState::LoggedOut => Availability::LoggedOut,
+            SourceReadState::MissingProfileScope => Availability::MissingProfileScope,
             SourceReadState::ApiKey => Availability::ApiKey,
             SourceReadState::Unsupported => Availability::Unsupported,
             SourceReadState::Failed(reason) => Availability::Unreadable { reason, persistent },

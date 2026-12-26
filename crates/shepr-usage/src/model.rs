@@ -242,6 +242,7 @@ pub enum Availability {
     ApiKey,
     /// A credential shape or token kind this cannot use.
     Unsupported,
+    MissingProfileScope,
     /// No credentials file.
     Missing,
     /// The file could not be read or parsed. Requests stopped at the first

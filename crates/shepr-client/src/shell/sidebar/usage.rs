@@ -86,6 +86,30 @@ pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
                 ))
             }),
     );
+    // The terminal has no room for inline host diagnostics. Give each
+    // differing failure its own host heading and reason below the sample.
+    let mut rows = Vec::new();
+    for mut account in accounts {
+        let mut failures = Vec::new();
+        account.hosts.retain(|(host, health)| {
+            if *health == Health::Current || *health == account.reading.health {
+                return true;
+            }
+            failures.push(Account {
+                label: account.label.clone(),
+                hosts: vec![(host.clone(), *health)],
+                reading: Reading {
+                    health: *health,
+                    windows: vec![],
+                    ..account.reading
+                },
+            });
+            false
+        });
+        rows.push(account);
+        rows.extend(failures);
+    }
+    let accounts = rows;
     // Leave the agent header and at least one agent row reachable.
     let available = area
         .height
@@ -110,6 +134,21 @@ fn limit_label(window: &Window) -> String {
             Some(s) if s > 0 && s % 3600 == 0 => return format!("{}h", s / 3600),
             _ => "limit",
         },
+        Scope::Gemini | Scope::ThirdParty => {
+            let kind = if window.scope == Scope::Gemini {
+                "Gem"
+            } else {
+                "3p"
+            };
+            return format!(
+                "{kind}{}",
+                match window.seconds {
+                    Some(18000) => "5h",
+                    Some(604800) => "7d",
+                    _ => "",
+                }
+            );
+        }
         Scope::Opus => "Opus",
         Scope::Sonnet => "Sonnet",
         Scope::Other => "other",
@@ -119,16 +158,11 @@ fn limit_label(window: &Window) -> String {
 
 fn summary(reading: &Reading) -> String {
     let mut text = String::from("left");
-    match reading.health {
-        Health::Current => {}
-        Health::Pending => return "checking".into(),
-        Health::Login => return "check login".into(),
-        Health::Failed => return "usage unavailable".into(),
-        Health::Throttled => return "rate limited".into(),
-        Health::Stale => return "stale".into(),
+    if reading.health != Health::Current {
+        return reading.health.message();
     }
-    if reading.windows.is_empty() {
-        return "no limits reported".into();
+    if let Some(reason) = reading.missing_percent_reason() {
+        return reason.into();
     }
     for window in &reading.windows {
         text.push(' ');
@@ -178,6 +212,7 @@ impl Panel {
             let provider = match r.provider {
                 Provider::Claude => "Claude",
                 Provider::Codex => "Codex",
+                Provider::Agy => "agy",
             };
             let id = &account.label;
             let hosts = account
@@ -247,6 +282,25 @@ mod tests {
         let rows = merge([("a", samples.as_slice())].into_iter());
         assert_eq!(rows[0].label, "010101");
         assert_eq!(rows[1].label, "010102");
+    }
+
+    #[test]
+    fn usage_sidebar_names_the_host_with_an_expired_login() {
+        let (mut state, remote) = state_with_remote();
+        state.edit_endpoint_snapshot(&ClientEndpointId::Local, |s| s.usage = vec![sample(3, 500)]);
+        state.edit_endpoint_snapshot(&remote, |s| {
+            let mut expired = sample(3, 400);
+            expired.health = Health::Expired;
+            s.usage = vec![expired];
+        });
+        let rows = frame_rows(&state.compose(120, 40).expect("frame"));
+        assert!(rows.iter().any(|r| r.contains("left 7d 81%")));
+        assert!(
+            rows.windows(2).any(
+                |pair| pair[0].contains("Build") && pair[1].contains("expired - sign in again")
+            ),
+            "{rows:?}"
+        );
     }
 
     #[test]

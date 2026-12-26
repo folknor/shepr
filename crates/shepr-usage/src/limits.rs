@@ -94,3 +94,6 @@ pub(crate) const MAX_TOMBSTONES: usize = 256;
 /// Gates kept before idle ones (not in backoff) are forgotten. A gate in
 /// backoff is never dropped.
 pub(crate) const MAX_GATES: usize = 512;
+
+/// Both attempts share the deadline when the selected login changes.
+pub(crate) const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(30);

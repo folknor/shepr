@@ -201,6 +201,8 @@ env_vocabulary! {
         PiConfigDir => "PI_CONFIG_DIR", PaneEnvPolicy::Allowed,
         /// `CLAUDE_CONFIG_DIR`: Claude Code's config directory override.
         ClaudeConfigDir => "CLAUDE_CONFIG_DIR", PaneEnvPolicy::Allowed,
+        /// `AGY_UNIFIED_LOGIN`: allow the unified Antigravity login selector.
+        AgyUnifiedLogin => "AGY_UNIFIED_LOGIN", PaneEnvPolicy::Allowed,
         /// `CODEX_HOME`: Codex's config directory override.
         CodexHome => "CODEX_HOME", PaneEnvPolicy::Allowed,
         /// `KIMI_CODE_HOME`: Kimi Code's config directory override.
@@ -470,6 +472,7 @@ impl EnvVar {
             | Self::NoColor => EnvKind::Presence,
             Self::SheprStartupCwd | Self::SheprAskpass => EnvKind::Handoff,
             Self::Shell
+            | Self::AgyUnifiedLogin
             | Self::Path
             | Self::GitCeilingDirectories
             | Self::GitDiscoveryAcrossFilesystem
@@ -944,6 +947,7 @@ mod tests {
             (EnvVar::PiCodingAgentDir, "PI_CODING_AGENT_DIR", Path),
             (EnvVar::PiConfigDir, "PI_CONFIG_DIR", Path),
             (EnvVar::ClaudeConfigDir, "CLAUDE_CONFIG_DIR", Path),
+            (EnvVar::AgyUnifiedLogin, "AGY_UNIFIED_LOGIN", Raw),
             (EnvVar::CodexHome, "CODEX_HOME", Path),
             (EnvVar::KimiCodeHome, "KIMI_CODE_HOME", Path),
             (EnvVar::CopilotHome, "COPILOT_HOME", Path),

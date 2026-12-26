@@ -2,7 +2,7 @@
 //! remaining five-hour and weekly limits, read from the providers' usage
 //! endpoints with the credentials the agents themselves keep.
 //!
-//! The crate never refreshes a token, never logs in and never writes an
+//! For Claude and Codex it never refreshes a token, logs in or writes an
 //! agent file. A credential that expires or is rejected stops being used
 //! until the agent renews it. Requests use straumr.
 //! Only the server links this crate; it knows nothing of
@@ -14,6 +14,9 @@
 //! flag is never false, and a window absent from a newer response is
 //! withdrawn rather than carried over.
 
+/// Antigravity quota requires the CLI, which may renew Google access
+/// inside a private copy of the selected file login.
+pub mod agy;
 mod claude_api;
 mod codex_api;
 mod credentials;

@@ -788,3 +788,31 @@ fn throttled_profile_is_visible_before_the_account_is_known() {
     assert!(snapshot.accounts.is_empty());
     assert_eq!(io.requests().len(), 1);
 }
+
+#[test]
+fn claude_zero_expiry_and_missing_profile_access_never_poll() {
+    let io = Arc::new(FakeIo::default());
+    let claude = source(Provider::Claude, "/home/u/.claude");
+    io.write(
+        &claude.locator,
+        br#"{"claudeAiOauth":{"accessToken":"test","expiresAt":0}}"#,
+    );
+    let worker = start(&io);
+    worker.set_sources(vec![claude.clone()]);
+    worker.set_active(true);
+    let check = |expected| {
+        wait_for(&worker, "login problem", |snapshot| {
+            snapshot
+                .sources
+                .first()
+                .is_some_and(|s| s.availability == expected)
+        });
+        assert!(io.requests().is_empty());
+    };
+    check(Availability::Expired);
+    io.write(
+        &claude.locator,
+        br#"{"claudeAiOauth":{"accessToken":"test","expiresAt":0,"scopes":["user:inference"]}}"#,
+    );
+    check(Availability::MissingProfileScope);
+}

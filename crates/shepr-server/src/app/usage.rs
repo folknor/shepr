@@ -41,6 +41,7 @@ use crate::limits::{
 
 pub(crate) struct UsageTracking {
     worker: UsageWorker,
+    agy: Option<shepr_usage::agy::Worker>,
     latest: Arc<UsageSnapshot>,
     readings: Vec<Reading>,
     server_sources: Vec<DiscoveredSource>,
@@ -135,7 +136,30 @@ impl App {
             }
         };
         let (results_tx, results) = mpsc::channel();
+        use shepr_core::env::{EnvVar, read_os};
+        let agy = self.paths.home_dir().and_then(|home| {
+            let selection = read_os(EnvVar::AgyUnifiedLogin)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            shepr_usage::agy::Probe {
+                home: home.as_path().to_owned(),
+                runtime: self.paths.runtime_dir().to_owned(),
+                path: read_os(EnvVar::Path).ok().flatten().unwrap_or_default(),
+                unified: matches!(
+                    selection
+                        .to_string_lossy()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "" | "1" | "true" | "on"
+                ),
+            }
+            .start()
+            .ok()
+        });
         self.usage = Some(UsageTracking {
+            agy,
             worker,
             readings: Vec::new(),
             latest: Arc::new(UsageSnapshot::default()),
@@ -187,7 +211,8 @@ impl App {
                 usage.latest = snapshot;
             }
             if active {
-                let readings = readings::project(&usage.latest, self.clock.wall_now);
+                let mut readings = readings::project(&usage.latest, self.clock.wall_now);
+                readings.push(readings::agy(usage.agy.as_mut(), self.clock.wall_now));
                 if usage.readings != readings {
                     usage.readings = readings;
                     self.state.mark_shell_projection_dirty();
@@ -201,7 +226,7 @@ impl App {
     pub(crate) fn usage_readings(&self) -> &[Reading] {
         self.usage
             .as_ref()
-            .map_or(&[], |usage| usage.readings.as_slice())
+            .map_or(&readings::WORKER_FAILED, |usage| usage.readings.as_slice())
     }
 
     /// When the loop must next run usage tracking, if it is on.

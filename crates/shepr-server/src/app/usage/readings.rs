@@ -2,7 +2,8 @@
 //! provider labels, raw ids, generations and credential paths stay private.
 use shepr_protocol::usage::{Health, Provider, Reading, Scope, Window};
 use shepr_usage::{
-    AccountView, Availability, CodexGroupId, EndpointHealth, Measurement, UsageSnapshot,
+    AccountView, Availability, CodexGroupId, EndpointHealth, FailureClass, Measurement,
+    ReadFailure, SourceView, UsageSnapshot,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,12 +77,57 @@ fn windows(measurement: &Measurement) -> Vec<Window> {
     }
 }
 
-fn account(a: &AccountView, minute: u64) -> Reading {
+fn failure_health(failure: FailureClass) -> Health {
+    match failure {
+        FailureClass::Timeout => Health::Timeout,
+        FailureClass::Response => Health::InvalidResponse,
+        FailureClass::Status(code) => Health::Http(code),
+        FailureClass::Dns | FailureClass::Connect | FailureClass::Tls | FailureClass::Transport => {
+            Health::Network
+        }
+    }
+}
+
+fn source_health(source: &SourceView) -> Health {
+    match source.availability {
+        Availability::Expired => Health::Expired,
+        Availability::Rejected => Health::Rejected,
+        Availability::Denied => Health::Denied,
+        Availability::LoggedOut => Health::LoggedOut,
+        Availability::ApiKey => Health::ApiKey,
+        Availability::Unsupported => Health::Unsupported,
+        Availability::MissingProfileScope => Health::MissingProfileScope,
+        Availability::Missing => Health::Missing,
+        Availability::Unreadable {
+            persistent: true,
+            reason: ReadFailure::NotJson,
+        } => Health::InvalidFile,
+        Availability::Unreadable {
+            persistent: true, ..
+        } => Health::Unreadable,
+        Availability::NotYetRead
+        | Availability::Unreadable {
+            persistent: false, ..
+        } => Health::Pending,
+        Availability::Usable { .. } => match source.identity_health {
+            Some(EndpointHealth::Throttled { .. }) => Health::Throttled,
+            Some(EndpointHealth::Failing { failure, .. }) => failure_health(failure),
+            _ => Health::Pending,
+        },
+    }
+}
+
+fn account(a: &AccountView, minute: u64, sources: &[SourceView]) -> Reading {
     let observed_at = a.measurement.as_ref().and_then(|m| epoch(m.observed_at()));
     let health = match a.usage {
-        _ if !a.has_usable_credential => Health::Login,
+        _ if !a.has_usable_credential => sources
+            .iter()
+            .filter(|s| s.account.as_ref() == Some(&a.key))
+            .map(source_health)
+            .find(|h| *h != Health::Pending)
+            .unwrap_or(Health::Pending),
         EndpointHealth::Pending => Health::Pending,
-        EndpointHealth::Failing { .. } => Health::Failed,
+        EndpointHealth::Failing { failure, .. } => failure_health(failure),
         EndpointHealth::Throttled { .. } => Health::Throttled,
         EndpointHealth::Ok { .. }
             if observed_at.is_none_or(|at| {
@@ -109,6 +155,83 @@ fn account(a: &AccountView, minute: u64) -> Reading {
     }
 }
 
+const fn unavailable(provider: Provider, health: Health, minute: u64) -> Reading {
+    Reading {
+        provider,
+        identity: None,
+        health,
+        observed_at: None,
+        minute,
+        windows: vec![],
+    }
+}
+
+pub(super) static WORKER_FAILED: [Reading; 3] = [
+    unavailable(Provider::Agy, Health::WorkerFailed, 0),
+    unavailable(Provider::Claude, Health::WorkerFailed, 0),
+    unavailable(Provider::Codex, Health::WorkerFailed, 0),
+];
+
+pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime) -> Reading {
+    use shepr_usage::agy::{Family, Problem};
+    let minute = epoch(now).unwrap_or_default() / 60;
+    let Some(worker) = worker else {
+        return unavailable(Provider::Agy, Health::WorkerFailed, minute);
+    };
+    let sample = match worker.tick() {
+        Ok(sample) => sample,
+        Err(problem) => {
+            return unavailable(
+                Provider::Agy,
+                match problem {
+                    Problem::Missing => Health::Missing,
+                    Problem::SignIn => Health::LoggedOut,
+                    Problem::Update => Health::UpdateAgy,
+                    Problem::Install => Health::InstallAgy,
+                    Problem::Admin => Health::AskAdmin,
+                    Problem::Failed => Health::ProbeFailed,
+                    Problem::Changed => Health::Pending,
+                    Problem::Timeout => Health::Timeout,
+                },
+                minute,
+            );
+        }
+    };
+    let observed_at = epoch(sample.at);
+    let stale = observed_at
+        .is_none_or(|at| minute.saturating_sub(at / 60) >= crate::limits::USAGE_STALE_MINUTES);
+    let windows = sample
+        .buckets
+        .iter()
+        .map(|b| {
+            let reset_at = b.reset.and_then(epoch);
+            Window {
+                scope: match b.family {
+                    Family::Gemini => Scope::Gemini,
+                    Family::ThirdParty => Scope::ThirdParty,
+                    Family::Other => Scope::Other,
+                },
+                seconds: b.seconds,
+                reset_at,
+                remaining_percent: remaining(Some(100. - b.remaining))
+                    .filter(|_| reset_at.is_none_or(|at| at > minute * 60)),
+            }
+        })
+        .collect();
+    Reading {
+        provider: Provider::Agy,
+        identity: sample.identity,
+        health: if stale {
+            Health::Stale
+        } else {
+            Health::Current
+        },
+        observed_at,
+        minute,
+        windows,
+    }
+}
+
 pub(super) fn project(snapshot: &UsageSnapshot, now: SystemTime) -> Vec<Reading> {
     let minute = epoch(now).unwrap_or_default() / 60;
     // A previous login's cached sample no longer describes this host.
@@ -116,32 +239,31 @@ pub(super) fn project(snapshot: &UsageSnapshot, now: SystemTime) -> Vec<Reading>
         .accounts
         .iter()
         .filter(|a| !a.sources.is_empty())
-        .map(|a| account(a, minute))
+        .map(|a| account(a, minute, &snapshot.sources))
         .collect();
     for source in &snapshot.sources {
         if source.account.is_some() {
             continue;
         }
-        let health = match source.availability {
-            Availability::Expired | Availability::Rejected | Availability::Denied => Health::Login,
-            Availability::Unreadable {
-                persistent: true, ..
-            } => Health::Failed,
-            Availability::Usable { .. } => match source.identity_health {
-                Some(EndpointHealth::Throttled { .. }) => Health::Throttled,
-                Some(EndpointHealth::Failing { .. }) => Health::Failed,
-                _ => Health::Pending,
-            },
-            _ => continue,
-        };
-        readings.push(Reading {
-            provider: provider(source.locator.provider),
-            identity: None,
-            health,
-            observed_at: None,
-            minute,
-            windows: vec![],
-        });
+        // An unused default directory beside a configured login is not
+        // another account. Report missing files once per absent provider.
+        if source.availability != Availability::Missing {
+            readings.push(unavailable(
+                provider(source.locator.provider),
+                source_health(source),
+                minute,
+            ));
+        }
+    }
+    for kind in [Provider::Claude, Provider::Codex] {
+        if !readings.iter().any(|r| r.provider == kind) {
+            let health = if snapshot.revision == 0 {
+                Health::Pending
+            } else {
+                Health::Missing
+            };
+            readings.push(unavailable(kind, health, minute));
+        }
     }
     readings
 }
@@ -151,6 +273,42 @@ mod tests {
     use super::*;
     use shepr_usage::{AccountKey, CodexGroup, CodexMeasurement, CodexWindow};
     use std::time::Duration;
+
+    #[test]
+    fn missing_default_does_not_hide_or_duplicate_a_login_problem() {
+        let source = |dir: &str, availability| SourceView {
+            locator: shepr_usage::SourceLocator {
+                provider: shepr_usage::Provider::Claude,
+                directory: dir.into(),
+            },
+            origin: shepr_usage::SourceOrigin::Server,
+            availability,
+            identity_health: None,
+            account: None,
+        };
+        let mut snapshot = UsageSnapshot {
+            revision: 1,
+            sources: vec![
+                source("default", Availability::Missing),
+                source("override", Availability::MissingProfileScope),
+            ],
+            ..UsageSnapshot::default()
+        };
+        assert_eq!(
+            project(&snapshot, UNIX_EPOCH),
+            [
+                unavailable(Provider::Claude, Health::MissingProfileScope, 0),
+                unavailable(Provider::Codex, Health::Missing, 0),
+            ]
+        );
+        snapshot.sources[1].availability = Availability::Usable { expires_at: None };
+        snapshot.sources[1].identity_health = Some(EndpointHealth::Failing {
+            failure: FailureClass::Status(503),
+            retry_at: UNIX_EPOCH,
+            streak: 1,
+        });
+        assert_eq!(project(&snapshot, UNIX_EPOCH)[0].health, Health::Http(503));
+    }
 
     #[test]
     fn usage_projection_uses_real_duration_relative_reset_and_whitelisted_data() {
@@ -185,19 +343,24 @@ mod tests {
             sources: vec![],
             identity_problem: None,
         };
-        let r = account(&a, 10);
+        let r = account(&a, 10, &[]);
         assert!(r.identity.is_some());
         assert!(!format!("{r:?}").contains(private));
         assert_eq!(r.windows[0].remaining_percent, Some(81));
         assert_eq!(r.windows[0].seconds, Some(604800));
         assert_eq!(r.windows[0].reset_at, Some(720));
-        assert_eq!(account(&a, 12).windows[0].remaining_percent, None);
-        assert_eq!(account(&a, 30).health, Health::Stale);
+        let reset = account(&a, 12, &[]);
+        assert_eq!(reset.windows[0].remaining_percent, None);
+        assert_eq!(
+            reset.missing_percent_reason(),
+            Some("reset - awaiting update")
+        );
+        assert_eq!(account(&a, 30, &[]).health, Health::Stale);
         a.key = AccountKey::Codex {
             principal: private.into(),
             account_id: "another".into(),
         };
-        assert_ne!(account(&a, 10).identity, r.identity);
+        assert_ne!(account(&a, 10, &[]).identity, r.identity);
         assert_eq!(remaining(None), None);
         assert_eq!(remaining(Some(-1.0)), None);
         assert_eq!(remaining(Some(101.0)), None);

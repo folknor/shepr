@@ -5,17 +5,6 @@ use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 use shepr_layout::Style;
 use shepr_protocol::usage::{Account, Health, Provider, Scope, Window};
 
-fn health(value: Health) -> &'static str {
-    match value {
-        Health::Current => "",
-        Health::Pending => "checking",
-        Health::Login => "check login",
-        Health::Throttled => "rate limited",
-        Health::Failed => "unavailable",
-        Health::Stale => "stale",
-    }
-}
-
 fn duration(seconds: u64) -> String {
     if seconds > 0 && seconds.is_multiple_of(86400) {
         format!("{}d", seconds / 86400)
@@ -29,6 +18,8 @@ fn duration(seconds: u64) -> String {
 fn limit(window: &Window, minute: u64) -> (String, Option<u8>, String) {
     let scope = match window.scope {
         Scope::Main => "",
+        Scope::Gemini => "Gemini",
+        Scope::ThirdParty => "Claude/GPT",
         Scope::Opus => "Opus",
         Scope::Sonnet => "Sonnet",
         Scope::Other => "Other",
@@ -56,6 +47,7 @@ fn account(a: &Account, style: Style) -> Div {
     let provider = match sample.provider {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Agy => "agy",
     };
     let hosts = a
         .hosts
@@ -64,7 +56,7 @@ fn account(a: &Account, style: Style) -> Div {
             if *h == Health::Current || (a.hosts.len() == 1 && *h == sample.health) {
                 name.clone()
             } else {
-                format!("{name} ({})", health(*h))
+                format!("{name} ({})", h.message())
             }
         })
         .collect::<Vec<_>>()
@@ -90,11 +82,11 @@ fn account(a: &Account, style: Style) -> Div {
         return body.child(
             div()
                 .text_color(rgb(style.working))
-                .child(health(sample.health)),
+                .child(sample.health.message()),
         );
     }
-    if sample.windows.is_empty() {
-        return body.child(muted(style).child("No limits reported"));
+    if let Some(reason) = sample.missing_percent_reason() {
+        body = body.child(muted(style).child(reason));
     }
     for w in &sample.windows {
         let (name, left, reset) = limit(w, sample.minute);

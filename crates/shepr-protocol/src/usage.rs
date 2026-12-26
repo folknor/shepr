@@ -5,21 +5,73 @@ use serde::{Deserialize, Serialize};
 pub enum Provider {
     Claude,
     Codex,
+    Agy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Health {
     Current,
     Pending,
-    Login,
+    Missing,
+    LoggedOut,
+    Expired,
+    Rejected,
+    Denied,
+    ApiKey,
+    Unsupported,
+    MissingProfileScope,
+    Unreadable,
+    InvalidFile,
+    Network,
+    Timeout,
+    InvalidResponse,
+    Http(u16),
     Throttled,
-    Failed,
+    WorkerFailed,
+    UpdateAgy,
+    InstallAgy,
+    AskAdmin,
+    ProbeFailed,
     Stale,
+}
+
+impl Health {
+    /// Short enough for the default terminal sidebar. The heading names the host.
+    pub fn message(self) -> String {
+        match self {
+            Self::Current => "",
+            Self::Pending => "checking usage",
+            Self::Missing => "no login file - sign in",
+            Self::LoggedOut => "signed out - sign in",
+            Self::Expired => "expired - sign in again",
+            Self::Rejected => "rejected - sign in again",
+            Self::Denied => "denied - check access",
+            Self::ApiKey => "API key - no subscription",
+            Self::Unsupported => "unsupported login format",
+            Self::MissingProfileScope => "no profile - sign in",
+            Self::Unreadable => "cannot read login file",
+            Self::InvalidFile => "invalid login file",
+            Self::Network => "check network - retrying",
+            Self::Timeout => "timed out - retrying",
+            Self::InvalidResponse => "bad response - retrying",
+            Self::Http(code) => return format!("HTTP {code} - retrying"),
+            Self::Throttled => "rate limited - waiting",
+            Self::InstallAgy => "install agy",
+            Self::UpdateAgy => "update agy to 1.5.22+",
+            Self::AskAdmin => "ask admin for quota",
+            Self::ProbeFailed => "check agy usage --json",
+            Self::WorkerFailed => "check server log",
+            Self::Stale => "stale - awaiting update",
+        }
+        .into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     Main,
+    Gemini,
+    ThirdParty,
     Opus,
     Sonnet,
     Other,
@@ -45,6 +97,24 @@ pub struct Reading {
     /// Server wall clock in whole minutes for countdowns.
     pub minute: u64,
     pub windows: Vec<Window>,
+}
+
+impl Reading {
+    pub fn missing_percent_reason(&self) -> Option<&'static str> {
+        if self.windows.is_empty() {
+            Some("no limits reported")
+        } else if self.windows.iter().any(|w| w.remaining_percent.is_some()) {
+            None
+        } else if self
+            .windows
+            .iter()
+            .all(|w| w.reset_at.is_some_and(|at| at.div_ceil(60) <= self.minute))
+        {
+            Some("reset - awaiting update")
+        } else {
+            Some("no percentage reported")
+        }
+    }
 }
 
 /// One client's merged view. The entire newest sample wins, including

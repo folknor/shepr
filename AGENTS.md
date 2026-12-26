@@ -14,8 +14,9 @@ fields and migration code freely.
 
 The master launches ordinary interactive agents in real workspace panes.
 The owner can watch, type and take over through either client. The JSON
-drive API starts Claude Code in a project, reads its state and last reply,
-and sends follow-ups through an agent hook. Only matching conversation
+drive API starts Claude Code (default) or Codex in a project, reads its state
+and last reply, and sends follow-ups through Claude Stop feedback or the
+Codex thread queue. Only matching conversation
 evidence counts as acceptance. Missing evidence means unknown.
 
 These are deliberately not kept, so do not add them or file them as gaps:
@@ -33,6 +34,13 @@ These are deliberately not kept, so do not add them or file them as gaps:
 
 Agent states are Working, Blocked and Idle; Unknown presents as Idle.
 
+### Trust
+
+shepr only runs on hosts the owner trusts. The owner is the only user on those
+hosts, and secures and monitors them with separate devops. So other local users,
+a hostile host in the fleet and a compromised account are not shepr's to defend
+against: do not add machinery for them or file their absence as a gap.
+
 ### CLI and API
 
 `shepr` attaches the TUI; the subcommands are `status`, `stop`, `detect`, `drive` and
@@ -46,7 +54,7 @@ Agent states are Working, Blocked and Idle; Unknown presents as Idle.
   requires matching builds and never starts a server. Project names resolve
   under the target account's `$HOME/Programs`. Trust follows socket access,
   including over SSH. Any such caller can read observations and use an idle
-  Claude's current single-use offer. Only drive owner-authorized targets.
+  agent's current single-use offer. Only drive owner-authorized targets.
   Before a remote start the master checks `drive project MACHINE PROJECT`
   and reports problems. Only this separate preview invokes cowbell, on the
   caller. Apply requires explicit owner authorization for a fleet sync.
@@ -100,8 +108,10 @@ A release server installs or updates hooks at launch in the config of every
 agent present on its host. They report state and session ids, each under its own
 `shepr:<agent>` source; any other source is refused. Dev servers install none
 and rely on screen detection, so dev panes have no reported session ids,
-hook-only states or agent resume. A drive launch supplies a process-local
-Stop hook in dev for receipts, replies and follow-ups only.
+hook-only states or agent resume. Drive supplies a process-local Claude Stop
+hook in dev and a Codex completion notification in both profiles. Only the
+original drive-launched Codex thread can offer a follow-up. Queue insertion
+is never a receipt and a queued message can outlive its pane.
 
 ## Workspace layout
 
@@ -135,8 +145,12 @@ rules hold the layering, and their comments say why. From low to high:
   and both ends of the SSH bridge.
 - `shepr-git`: Git status, from discovery to its worker thread; knows nothing of
   workspaces.
-- `shepr-usage`: Claude and Codex subscription usage, through straumr;
-  server only. It never refreshes a token or writes an agent file.
+- `shepr-usage`: server only. Claude and Codex use straumr and never
+  refresh tokens or write agent files. For Google OAuth quota only, run
+  `agy usage --json` with a disposable private copy of the selected file
+  login. The CLI may renew Google access and write inside that copy because
+  it owns the quota query. Never replace the live login or use this flow
+  for a rotating refresh grant.
 - `shepr-mux`: terminals, panes, workspaces, events and persistence.
 - `shepr-server`: application state, pane UI and serving.
 - `shepr-client`: shared endpoint loop, window session and TUI presentation.
@@ -173,9 +187,10 @@ guessing at flags.
 - `brokkr test` is a substring filter over one package, so `-p` is required
   (`-p shepr` for the root binary). It runs matches in shared processes, one at
   a time, and includes ignored tests.
-- `shepr` and `shepr-server` make one installation, and the client launches the
-  `shepr-server` beside it. `brokkr install` installs both; `brokkr run` builds
-  only the one it names, so build the sibling first.
+- `brokkr install` installs `shepr`, `shepr-server`, `shepr-layout` and
+  `shepr-gui` together, then publishes the menu entry, icon and notices.
+  Both clients launch their sibling server. The GUI also needs the sibling
+  layout worker. `brokkr run` builds only the named target.
 
 ### Running a dev build next to the installed one
 

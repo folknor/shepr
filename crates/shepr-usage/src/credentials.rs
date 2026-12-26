@@ -71,6 +71,7 @@ pub(crate) enum ParsedCredentials {
     ApiKey,
     /// The file is well formed JSON but not a shape this reads.
     Unsupported,
+    MissingProfileScope,
 }
 
 /// Why a credential file could not be parsed. A parse failure may be a
@@ -187,7 +188,7 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
     // A token minted without the profile scope (`claude setup-token`) cannot
     // read usage; it is not a credential this tracker can use.
     if !scopes.is_empty() && !scopes.contains(&"user:profile") {
-        return ParsedCredentials::Unsupported;
+        return ParsedCredentials::MissingProfileScope;
     }
     let routing = Routing::default();
     let generation = generation(Provider::Claude, access_token.expose(), &routing, "oauth");
@@ -378,7 +379,7 @@ mod tests {
                 Provider::Claude,
                 br#"{"claudeAiOauth":{"accessToken":"t","scopes":["user:inference"]}}"#
             ),
-            Ok(ParsedCredentials::Unsupported)
+            Ok(ParsedCredentials::MissingProfileScope)
         ));
         assert_eq!(
             parse(Provider::Claude, b"{\"claudeAiOauth\":").err(),
