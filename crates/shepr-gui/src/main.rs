@@ -25,6 +25,7 @@ use layout::Plan;
 use shepr_layout::{Layout, Widget};
 
 struct Desktop {
+    opening: Option<sidebar::Opening>,
     menus: menus::Menus,
     voice: voice::Dictation,
     master: master::Master,
@@ -126,6 +127,7 @@ impl Desktop {
         .detach();
         Self {
             voice: voice::Dictation::new(),
+            opening: None,
             menus: Default::default(),
             master: master::Master::new(cx),
             strip: Default::default(),
@@ -151,6 +153,7 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let message = self.check_chat_pane(cx);
         let metrics = Grid::new(window);
         let viewport = window.viewport_size();
         self.live.viewport = viewport;
@@ -229,6 +232,18 @@ impl Render for Desktop {
         }
         if self.master.open {
             root = root.child(slot(plan.panes).child(self.chat(cx)));
+            if let Some(text) = message {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .p_2()
+                        .bg(rgb(0x203c43))
+                        .text_color(rgb(0xffffff))
+                        .child(text),
+                );
+            }
         } else {
             root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
         }

@@ -18,6 +18,8 @@ pub(crate) struct Navigation {
 
 pub(crate) struct Machine {
     pub target: Option<WindowTarget>,
+    focused: Option<PublicPaneId>,
+    panes: Vec<PublicPaneId>,
     pub selected: bool,
     id: ClientEndpointId,
     state: Option<MachineState>,
@@ -119,10 +121,13 @@ impl Navigation {
                 preview: endpoint.preview,
                 selected: endpoint.id == presented,
                 target: endpoint.target,
+                focused: endpoint.snapshot.and_then(|s| s.focused_pane_id),
+                panes: vec![],
                 spaces: vec![],
             };
             if let Some(snapshot) = endpoint.snapshot {
                 let panes: HashMap<_, _> = snapshot.panes.iter().map(|p| (p.pane_id, p)).collect();
+                machine.panes.extend(panes.keys().copied());
                 let mut counts = HashMap::<_, usize>::new();
                 for id in panes.keys() {
                     *counts.entry(*id.workspace_id()).or_default() += 1;
@@ -321,6 +326,12 @@ impl Desktop {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            if this.master.open
+                                && let (Some(t), LocationTarget::Pane(pane)) = (&target, id)
+                            {
+                                this.open_chat_pane(t.clone(), pane, cx);
+                                return;
+                            }
                             this.show_master(false, cx);
                             if let Some(action) = action {
                                 let _result =
@@ -449,5 +460,108 @@ impl Desktop {
             ));
         }
         list
+    }
+}
+
+pub(super) struct Opening {
+    chat: Option<String>,
+    target: WindowTarget,
+    pane: PublicPaneId,
+    failed: bool,
+    _deadline: gpui::Task<()>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Arrival {
+    Removed,
+    Waiting,
+    Ready,
+}
+
+fn arrival(present: bool, focused: bool, paired: bool) -> Arrival {
+    if !present {
+        Arrival::Removed
+    } else if focused && paired {
+        Arrival::Ready
+    } else {
+        Arrival::Waiting
+    }
+}
+
+impl Desktop {
+    pub(crate) fn open_chat_pane(
+        &mut self,
+        target: WindowTarget,
+        pane: PublicPaneId,
+        cx: &mut gpui::Context<'_, Self>,
+    ) {
+        let action = WindowAction::Navigate(target.clone(), LocationTarget::Pane(pane));
+        self.opening = Some(Opening {
+            chat: self.master.active_id(),
+            target,
+            pane,
+            failed: self.actions.send(Action::Dispatch(action)).is_err(),
+            _deadline: cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::limits::OPEN_PANE_TIMEOUT)
+                    .await;
+                let _result = this.update(cx, |this, cx| {
+                    if let Some(opening) = &mut this.opening {
+                        opening.failed = true;
+                        cx.notify();
+                    }
+                });
+            }),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn check_chat_pane(&mut self, cx: &mut gpui::Context<'_, Self>) -> Option<String> {
+        let opening = self.opening.as_mut()?;
+        if !self.master.open || opening.chat != self.master.active_id() {
+            self.opening = None;
+            return None;
+        }
+        let pane = opening.pane;
+        let machine = self
+            .display
+            .nav
+            .machines
+            .iter()
+            .find(|m| m.target.as_ref() == Some(&opening.target));
+        let state = arrival(
+            machine.is_some_and(|m| m.panes.contains(&pane)),
+            machine.is_some_and(|m| m.selected && m.focused == Some(pane) && m.preview.is_none()),
+            self.display
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.destination.reached(&opening.target, pane)),
+        );
+        opening.failed |= state == Arrival::Removed;
+        if opening.failed {
+            return Some(format!(
+                "Could not reach {pane}. Check the connection and try again."
+            ));
+        }
+        if state == Arrival::Ready && self.display.dialog.is_none() {
+            self.opening = None;
+            // show_master clears the input destination until the canvas paints.
+            self.show_master(false, cx);
+            return None;
+        }
+        Some(format!("Opening {pane}..."))
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    #[test]
+    fn delayed_activation_and_removed_panes_keep_chat() {
+        assert_eq!(arrival(true, false, false), Arrival::Waiting);
+        assert_eq!(arrival(true, true, false), Arrival::Waiting);
+        assert_eq!(arrival(true, false, true), Arrival::Waiting);
+        assert_eq!(arrival(true, true, true), Arrival::Ready);
+        assert_eq!(arrival(false, true, true), Arrival::Removed);
     }
 }

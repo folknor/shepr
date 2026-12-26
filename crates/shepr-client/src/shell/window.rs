@@ -52,6 +52,18 @@ pub struct WindowTarget {
     generation: ConnectionGeneration,
 }
 
+impl WindowTarget {
+    pub fn boot_id(&self) -> &str {
+        self.boot.as_str()
+    }
+}
+
+impl WindowDestination {
+    pub fn reached(&self, target: &WindowTarget, pane: PublicPaneId) -> bool {
+        self.terminal && &self.target == target && self.pane == Some(pane)
+    }
+}
+
 /// Identity of the pane and connection shown when the window accepted input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowDestination {
