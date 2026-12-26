@@ -44,6 +44,19 @@ mod tests {
 
     fn snapshot() -> ClientShellSnapshot {
         ClientShellSnapshot {
+            usage: vec![crate::usage::Reading {
+                provider: crate::usage::Provider::Claude,
+                identity: Some([42; 32]),
+                health: crate::usage::Health::Current,
+                observed_at: Some(3600),
+                minute: 60,
+                windows: vec![crate::usage::Window {
+                    scope: crate::usage::Scope::Main,
+                    seconds: Some(18000),
+                    remaining_percent: Some(10),
+                    reset_at: Some(4000),
+                }],
+            }],
             boot_id: "1-1".into(),
             restore_notice: None,
             session_save_status: crate::SessionSaveStatus::Ready,

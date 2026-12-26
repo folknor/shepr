@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 
 use base64::Engine as _;
 
-/// A double for the filesystem and curl: credential files by locator, and
+/// A double for the filesystem and straumr: credential files by locator, and
 /// queued outcomes by URL (the last one repeats).
 #[derive(Default)]
 struct FakeIo {
@@ -50,10 +50,6 @@ impl UsageIo for FakeIo {
         }
     }
 
-    fn probe(&self) -> Result<(), CurlProblem> {
-        Ok(())
-    }
-
     fn fetch(&self, request: Request) -> Outcome {
         self.requests.lock().expect("requests").push(SeenRequest {
             url: request.url,
@@ -88,9 +84,7 @@ fn fast_timing() -> Timing {
         reread: Duration::from_millis(40),
         read_deadline: Duration::from_secs(5),
         unreadable_grace: Duration::from_millis(200),
-        probe_retry: Duration::from_secs(3600),
         idle_wake: Duration::from_millis(20),
-        host_blocked_retry: Duration::from_millis(50),
     }
 }
 
@@ -253,7 +247,6 @@ fn claude_identity_comes_from_profile_before_usage_is_asked() {
             organization_uuid: "org".into()
         }
     );
-    assert_eq!(account.label.as_deref(), Some("a@example.com"));
     assert_eq!(account.plan.kind.as_deref(), Some("claude_max"));
     let urls: Vec<&str> = io.requests().iter().map(|request| request.url).collect();
     assert_eq!(urls[0], claude_api::PROFILE_URL);
@@ -584,9 +577,6 @@ impl UsageIo for SlowIo {
         std::thread::sleep(Duration::from_millis(delay));
         self.inner.read(locator)
     }
-    fn probe(&self) -> Result<(), CurlProblem> {
-        Ok(())
-    }
     fn fetch(&self, request: Request) -> Outcome {
         self.inner.fetch(request)
     }
@@ -737,9 +727,6 @@ fn an_idle_active_worker_does_not_spin() {
             self.reads.fetch_add(1, Ordering::SeqCst);
             self.inner.read(locator)
         }
-        fn probe(&self) -> Result<(), CurlProblem> {
-            Ok(())
-        }
         fn fetch(&self, request: Request) -> Outcome {
             self.inner.fetch(request)
         }
@@ -773,4 +760,31 @@ fn an_idle_active_worker_does_not_spin() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(io.reads.load(Ordering::SeqCst), 1);
     assert_eq!(io.inner.requests().len(), 1);
+}
+
+#[test]
+fn throttled_profile_is_visible_before_the_account_is_known() {
+    let io = Arc::new(FakeIo::default());
+    let claude = source(Provider::Claude, "/home/u/.claude");
+    io.write(&claude.locator, &claude_file("example"));
+    io.respond(
+        claude_api::PROFILE_URL,
+        vec![Outcome::Status {
+            status: 429,
+            retry_after: RetryAfter::None,
+        }],
+    );
+    let worker = start(&io);
+    worker.set_sources(vec![claude]);
+    worker.set_active(true);
+    let snapshot = wait_for(&worker, "throttled profile", |snapshot| {
+        snapshot.sources.iter().any(|source| {
+            matches!(
+                source.identity_health,
+                Some(EndpointHealth::Throttled { .. })
+            )
+        })
+    });
+    assert!(snapshot.accounts.is_empty());
+    assert_eq!(io.requests().len(), 1);
 }

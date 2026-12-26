@@ -4,8 +4,8 @@
 //!
 //! The crate never refreshes a token, never logs in and never writes an
 //! agent file. A credential that expires or is rejected stops being used
-//! until the agent renews it. Requests go through the system `curl`; nothing
-//! TLS is compiled in. Only the server links this crate; it knows nothing of
+//! until the agent renews it. Requests use straumr.
+//! Only the server links this crate; it knows nothing of
 //! panes, workspaces or clients. The server hands it discovered sources and
 //! whether anyone is attached, and reads back [`UsageSnapshot`]s.
 //!
@@ -32,7 +32,7 @@ pub use credentials::Generation;
 pub use model::{
     AccountKey, AccountView, Availability, ClaudeLimit, ClaudeMeasurement, CodexGroup,
     CodexGroupId, CodexMeasurement, CodexWindow, EndpointHealth, FailureClass, IdentityProblem,
-    Measurement, Plan, ReadFailure, RegistryHealth, SourceView, TransportHealth, UsageSnapshot,
+    Measurement, Plan, ReadFailure, RegistryHealth, SourceView, UsageSnapshot,
 };
 pub use source::{
     DiscoveredSource, Provider, SourceLocator, SourceOrigin, Unresolved, resolve_config_directory,

@@ -21,10 +21,7 @@ pub(crate) struct Timing {
     pub(crate) reread: Duration,
     pub(crate) read_deadline: Duration,
     pub(crate) unreadable_grace: Duration,
-    pub(crate) probe_retry: Duration,
     pub(crate) idle_wake: Duration,
-    /// How long a host stays untried after its request slot was found held.
-    pub(crate) host_blocked_retry: Duration,
 }
 
 impl Default for Timing {
@@ -42,9 +39,7 @@ impl Default for Timing {
             reread: CREDENTIAL_REREAD_INTERVAL,
             read_deadline: CREDENTIAL_READ_DEADLINE,
             unreadable_grace: UNREADABLE_GRACE,
-            probe_retry: CURL_PROBE_RETRY,
             idle_wake: WORKER_IDLE_WAKE,
-            host_blocked_retry: HOST_REQUEST_SPACING.saturating_mul(6),
         }
     }
 }

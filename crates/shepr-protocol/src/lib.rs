@@ -25,6 +25,7 @@ pub use remote_path::RemotePath;
 mod status;
 mod style;
 mod surface;
+pub mod usage;
 pub use limits::{
     BUILD_ID, InputBatchCharge, MAX_CELL_SIZE_PX, MAX_CLIENT_MESSAGE_SIZE,
     MAX_CLIENT_REQUEST_BYTES, MAX_FRAME_SIZE, MAX_INITIAL_REQUEST_BYTES, MAX_INPUT_EVENT_BATCH,

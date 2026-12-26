@@ -1,6 +1,6 @@
 //! The usage worker: one scheduler thread that owns every source, credential
 //! generation and account, and short-lived threads for everything that
-//! blocks (credential reads, the registry load, the curl probe, requests).
+//! blocks (credential reads, the registry load, requests).
 //! The scheduler itself never touches the filesystem or the network.
 //!
 //! Every completion is checked against what it captured when it started:
@@ -14,7 +14,7 @@
 //!   outlives the credential; throttling, failures and measurements are
 //!   evidence about the account and apply to it.
 //!
-//! Every thread delivers a completion even if it panics, so no slot, probe
+//! Every thread delivers a completion even if it panics, so no slot
 //! or host stays held by a thread that died.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,41 +30,31 @@ use crate::limits::{
 use crate::model::{
     AccountKey, AccountView, Availability, ClaudeMeasurement, CodexMeasurement, EndpointHealth,
     FailureClass, IdentityProblem, Measurement, Plan, ReadFailure, RegistryHealth, SourceView,
-    TransportHealth, UsageSnapshot,
+    UsageSnapshot,
 };
 use crate::reader::ReadResult;
 use crate::registry::RegistryWriter;
 use crate::schedule::{Backoff, Gate, Timing};
 use crate::secret::Secret;
 use crate::source::{DiscoveredSource, Provider, SourceLocator, SourceOrigin};
-use crate::transport::{CurlProblem, Host, Outcome, Request, RetryAfter};
+use crate::transport::{Host, Outcome, Request, RetryAfter};
 use crate::{claude_api, codex_api};
 
 /// The blocking operations the worker delegates. Production uses the real
-/// filesystem and curl; tests stand a double in.
+/// filesystem and straumr; tests stand a double in.
 pub(crate) trait UsageIo: Send + Sync + 'static {
     fn read(&self, locator: &SourceLocator) -> ReadResult;
-    fn probe(&self) -> Result<(), CurlProblem>;
     fn fetch(&self, request: Request) -> Outcome;
 }
 
-/// The real filesystem and the system curl.
+/// The real filesystem and straumr.
 pub(crate) struct SystemIo {
-    curl: Mutex<Option<crate::transport::Curl>>,
     user_agent: String,
 }
 
 impl SystemIo {
     pub(crate) fn new(user_agent: String) -> Self {
-        Self {
-            curl: Mutex::new(None),
-            user_agent,
-        }
-    }
-
-    fn curl(&self) -> MutexGuard<'_, Option<crate::transport::Curl>> {
-        // The value is replaced whole, so a panic cannot leave it torn.
-        self.curl.lock().unwrap_or_else(PoisonError::into_inner)
+        Self { user_agent }
     }
 }
 
@@ -73,18 +63,8 @@ impl UsageIo for SystemIo {
         crate::reader::read_source(locator)
     }
 
-    fn probe(&self) -> Result<(), CurlProblem> {
-        let curl = crate::transport::find_curl()?;
-        *self.curl() = Some(curl);
-        Ok(())
-    }
-
     fn fetch(&self, request: Request) -> Outcome {
-        let curl = self.curl().clone();
-        match curl {
-            Some(curl) => curl.fetch(request, &self.user_agent),
-            None => Outcome::Failed(FailureClass::Transport),
-        }
+        crate::transport::fetch(&request, &self.user_agent)
     }
 }
 
@@ -117,7 +97,6 @@ enum Event {
         attempt: u64,
         result: ReadResult,
     },
-    ProbeDone(Result<(), CurlProblem>),
     FetchDone {
         attempt: u64,
         outcome: Outcome,
@@ -319,7 +298,7 @@ enum Identity {
 struct GenerationState {
     provider: Provider,
     identity: Identity,
-    email: Option<String>,
+    identity_health: EndpointHealth,
     plan: Option<String>,
 }
 
@@ -346,7 +325,6 @@ impl GenerationState {
 }
 
 struct AccountState {
-    label: Option<String>,
     plan: Plan,
     measurement: Option<Measurement>,
     usage: EndpointHealth,
@@ -357,7 +335,6 @@ struct AccountState {
 impl AccountState {
     fn new(key: &AccountKey, identity_problem: Option<IdentityProblem>) -> Self {
         Self {
-            label: None,
             plan: Plan::default(),
             measurement: None,
             usage: EndpointHealth::Pending,
@@ -404,16 +381,6 @@ struct Pending {
     host: Host,
     job: Job,
     generation: Generation,
-}
-
-enum Transport {
-    Unprobed,
-    Probing,
-    Ready,
-    Failed {
-        problem: CurlProblem,
-        retry: Instant,
-    },
 }
 
 enum RegistryLoad {
@@ -491,7 +458,6 @@ struct Worker {
     accounts: BTreeMap<AccountKey, AccountState>,
     hosts: HashMap<Host, HostState>,
     pending: HashMap<u64, Pending>,
-    transport: Transport,
 }
 
 impl Worker {
@@ -582,7 +548,6 @@ impl Worker {
             accounts: BTreeMap::new(),
             hosts: HashMap::new(),
             pending: HashMap::new(),
-            transport: Transport::Unprobed,
         }
     }
 
@@ -635,24 +600,6 @@ impl Worker {
                 attempt,
                 result,
             } => self.read_done(&locator, incarnation, attempt, result, now),
-            Event::ProbeDone(result) => {
-                self.transport = match result {
-                    Ok(()) => Transport::Ready,
-                    Err(problem) => {
-                        shepr_platform::structured_log!(
-                            WARN,
-                            event = usage.transport,
-                            outcome = Unavailable,
-                            error = ?problem,
-                            "no usable curl for usage requests; retrying later"
-                        );
-                        Transport::Failed {
-                            problem,
-                            retry: now + self.timing.probe_retry,
-                        }
-                    }
-                };
-            }
             Event::FetchDone {
                 attempt,
                 outcome,
@@ -914,9 +861,6 @@ impl Worker {
             return;
         };
         let provider = first.provider;
-        let email = holders
-            .iter()
-            .find_map(|credential| credential.identity.email.clone());
         let plan = holders
             .iter()
             .find_map(|credential| credential.identity.plan.clone());
@@ -937,10 +881,9 @@ impl Worker {
             .or_insert_with(|| GenerationState {
                 provider,
                 identity: Identity::Pending,
-                email: None,
+                identity_health: EndpointHealth::Pending,
                 plan: None,
             });
-        state.email = email;
         state.plan = plan;
         if let Some(identity) = codex_identity {
             state.identity = identity;
@@ -959,7 +902,6 @@ impl Worker {
             Identity::Unresolved(problem) => Some(*problem),
             Identity::Pending | Identity::Known(_) => None,
         };
-        let email = state.email.clone();
         let plan = state.plan.clone();
         let account = self
             .accounts
@@ -968,13 +910,8 @@ impl Worker {
         account.identity_problem = problem;
         // Codex hints come from the credential; Claude's come from
         // `/profile` and are not overwritten here.
-        if key.provider() == Provider::Codex {
-            if email.is_some() {
-                account.label = email;
-            }
-            if plan.is_some() && account.plan.kind.is_none() {
-                account.plan.kind = plan;
-            }
+        if key.provider() == Provider::Codex && account.plan.kind.is_none() {
+            account.plan.kind = plan;
         }
     }
 
@@ -1078,20 +1015,8 @@ impl Worker {
             return;
         }
         self.start_reads(now);
-        // curl is probed only once there is something to ask: a host with no
-        // usable Claude or Codex credential never runs it.
-        let has_work = [Host::Anthropic, Host::ChatGpt]
-            .into_iter()
-            .any(|host| !self.candidate_jobs(host, now, wall).is_empty());
-        match &self.transport {
-            Transport::Unprobed if has_work => self.start_probe(now),
-            Transport::Failed { retry, .. } if has_work && now >= *retry => self.start_probe(now),
-            Transport::Ready => {
-                for host in [Host::Anthropic, Host::ChatGpt] {
-                    self.start_request(host, now, wall);
-                }
-            }
-            Transport::Unprobed | Transport::Probing | Transport::Failed { .. } => {}
+        for host in [Host::Anthropic, Host::ChatGpt] {
+            self.start_request(host, now, wall);
         }
     }
 
@@ -1167,30 +1092,6 @@ impl Worker {
                 Err(_) => source.readers_exhausted = true,
             }
         }
-    }
-
-    fn start_probe(&mut self, now: Instant) {
-        let io = Arc::clone(&self.io);
-        let events = self.events.clone();
-        let started = std::thread::Builder::new()
-            .name("usage-probe".into())
-            .spawn(move || {
-                let unwind_events = events.clone();
-                let guard = OnUnwind(Some(move || {
-                    unwind_events
-                        .send(Event::ProbeDone(Err(CurlProblem::Unusable)))
-                        .ok();
-                }));
-                events.send(Event::ProbeDone(io.probe())).ok();
-                guard.defuse();
-            });
-        self.transport = match started {
-            Ok(_) => Transport::Probing,
-            Err(_) => Transport::Failed {
-                problem: CurlProblem::Unusable,
-                retry: now + self.timing.probe_retry,
-            },
-        };
     }
 
     fn gate(&self, key: &GateKey) -> Option<&Gate> {
@@ -1412,21 +1313,10 @@ impl Worker {
                 }
         );
         if !bound && !credential_refusal {
-            if matches!(outcome, Outcome::HostBlocked) {
-                let retry = now + self.timing.host_blocked_retry;
-                let host = self.hosts.entry(pending.host).or_default();
-                host.not_before = Some(host.not_before.map_or(retry, |at| at.max(retry)));
-            }
             self.collect_garbage();
             return;
         }
         match outcome {
-            Outcome::HostBlocked => {
-                let retry = now + self.timing.host_blocked_retry;
-                let host = self.hosts.entry(pending.host).or_default();
-                host.not_before = Some(host.not_before.map_or(retry, |at| at.max(retry)));
-                self.set_health(&pending.job, EndpointHealth::HostBlocked);
-            }
             // Credential-specific refusals mark that generation only, never
             // the account: another generation of it may still be fine.
             Outcome::Refused(_) | Outcome::Status { status: 403, .. } => {
@@ -1515,7 +1405,11 @@ impl Worker {
     /// one endpoint's outcome never touches the other's.
     fn set_health(&mut self, job: &Job, health: EndpointHealth) {
         match job {
-            Job::Identity(_) => {}
+            Job::Identity(generation) => {
+                if let Some(state) = self.generations.get_mut(generation) {
+                    state.identity_health = health;
+                }
+            }
             Job::Usage(key) => {
                 if let Some(account) = self.accounts.get_mut(key) {
                     account.usage = health;
@@ -1568,9 +1462,6 @@ impl Worker {
                 };
                 self.ensure_account_for(generation);
                 if let Some(account) = self.accounts.get_mut(&key) {
-                    if profile.email.is_some() {
-                        account.label = profile.email;
-                    }
                     account.plan = profile.plan;
                     if matches!(key, AccountKey::Claude { .. }) {
                         account.profile = Some(EndpointHealth::Ok { at: received_at });
@@ -1602,8 +1493,10 @@ impl Worker {
                 let gate = self.gates.entry(job.gate()).or_default();
                 gate.succeeded(now, &timing, key);
                 for reset in resets(&measurement) {
-                    if let Ok(until) = reset.duration_since(wall) {
-                        gate.follow_reset(now + until, &timing);
+                    if let Ok(until) = reset.duration_since(wall)
+                        && let Some(at) = now.checked_add(until)
+                    {
+                        gate.follow_reset(at, &timing);
                     }
                 }
                 let account = self
@@ -1644,9 +1537,6 @@ impl Worker {
                 None => {}
             }
         }
-        if let Transport::Failed { retry, .. } = &self.transport {
-            consider(*retry);
-        }
         // A failing streak's grace ends in active time; while active, that
         // is real time from now.
         for source in self.sources.values() {
@@ -1657,7 +1547,7 @@ impl Worker {
                 consider(now + self.timing.unreadable_grace.saturating_sub(elapsed));
             }
         }
-        if matches!(self.transport, Transport::Ready) {
+        {
             // clock-io-ok: expiry is judged against the wall clock.
             let wall = SystemTime::now();
             for host in [Host::Anthropic, Host::ChatGpt] {
@@ -1709,6 +1599,12 @@ impl Worker {
                     locator: locator.clone(),
                     origin: source.origin,
                     availability: self.availability(source, now, wall),
+                    identity_health: source
+                        .credential
+                        .as_ref()
+                        .and_then(|credential| self.generations.get(&credential.generation))
+                        .filter(|state| matches!(state.identity, Identity::Pending))
+                        .map(|state| state.identity_health.clone()),
                     account,
                 }
             })
@@ -1718,7 +1614,6 @@ impl Worker {
             .iter()
             .map(|(key, account)| AccountView {
                 key: key.clone(),
-                label: account.label.clone(),
                 plan: account.plan.clone(),
                 measurement: account.measurement.clone(),
                 has_usable_credential: self.generation_for_account(key, now, wall).is_some(),
@@ -1737,18 +1632,6 @@ impl Worker {
             revision: 0,
             accounts,
             sources,
-            transport: match &self.transport {
-                Transport::Unprobed | Transport::Probing => TransportHealth::Unprobed,
-                Transport::Ready => TransportHealth::Ready,
-                Transport::Failed {
-                    problem: CurlProblem::Missing,
-                    ..
-                } => TransportHealth::Missing,
-                Transport::Failed {
-                    problem: CurlProblem::Unusable,
-                    ..
-                } => TransportHealth::Unusable,
-            },
             registry: self.registry_health,
         }
     }
@@ -1820,14 +1703,12 @@ fn build_request(job: &Job, credential: &Credential) -> Request {
     let bearer = Secret::new(credential.access_token.expose().to_vec());
     match job {
         Job::Identity(_) | Job::Profile(_) => Request {
-            host: Host::Anthropic,
             url: claude_api::PROFILE_URL,
             bearer,
             headers: Vec::new(),
         },
         Job::Usage(key) => match key.provider() {
             Provider::Claude => Request {
-                host: Host::Anthropic,
                 url: claude_api::USAGE_URL,
                 bearer,
                 headers: vec![(
@@ -1847,7 +1728,6 @@ fn build_request(job: &Job, credential: &Credential) -> Request {
                     ));
                 }
                 Request {
-                    host: Host::ChatGpt,
                     url: codex_api::USAGE_URL,
                     bearer,
                     headers,
@@ -1872,13 +1752,7 @@ fn resets(measurement: &Measurement) -> Vec<SystemTime> {
             .iter()
             .flat_map(|group| [&group.primary, &group.secondary])
             .flatten()
-            .filter_map(|window| {
-                window.reset_at.or_else(|| {
-                    window
-                        .reset_after
-                        .and_then(|after| observed_at.checked_add(after))
-                })
-            })
+            .filter_map(|window| window.resets_at(*observed_at))
             .collect(),
     }
 }

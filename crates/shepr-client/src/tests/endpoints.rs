@@ -70,6 +70,7 @@ pub(crate) fn boot(id: &ClientEndpointId) -> shepr_protocol::BootId {
 /// One workspace `w1` with one focused pane `w1:p1`, at projection revision `revision`.
 pub(crate) fn snapshot(id: &ClientEndpointId, revision: u64) -> Box<ClientShellSnapshot> {
     Box::new(ClientShellSnapshot {
+        usage: Vec::new(),
         boot_id: boot(id),
         revision: counter_at(revision),
         restore_notice: None,

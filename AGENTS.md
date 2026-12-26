@@ -124,7 +124,7 @@ rules hold the layering, and their comments say why. From low to high:
   and both ends of the SSH bridge.
 - `shepr-git`: Git status, from discovery to its worker thread; knows nothing of
   workspaces.
-- `shepr-usage`: Claude and Codex subscription usage, through the system `curl`;
+- `shepr-usage`: Claude and Codex subscription usage, through straumr;
   server only. It never refreshes a token or writes an agent file.
 - `shepr-mux`: terminals, panes, workspaces, events and persistence.
 - `shepr-server`: application state, pane UI and serving.

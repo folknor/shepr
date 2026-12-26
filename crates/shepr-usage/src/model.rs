@@ -16,7 +16,6 @@ pub struct UsageSnapshot {
     pub revision: u64,
     pub accounts: Vec<AccountView>,
     pub sources: Vec<SourceView>,
-    pub transport: TransportHealth,
     /// Whether remembered sources reach disk.
     pub registry: RegistryHealth,
 }
@@ -68,8 +67,6 @@ impl AccountKey {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountView {
     pub key: AccountKey,
-    /// An email or display name, when one is known. Never part of the key.
-    pub label: Option<String>,
     /// Plan facts as the provider reports them.
     pub plan: Plan,
     pub measurement: Option<Measurement>,
@@ -127,7 +124,7 @@ pub struct ClaudeMeasurement {
 /// One limit of a Claude usage response.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeLimit {
-    /// `limits[].kind` verbatim, or `five_hour`/`seven_day` for a legacy block.
+    /// `limits[].kind` verbatim, or the top-level key for a legacy block.
     pub kind: String,
     pub model: Option<String>,
     pub surface: Option<String>,
@@ -197,9 +194,6 @@ pub enum EndpointHealth {
         retry_at: SystemTime,
         streak: u32,
     },
-    /// A request to this host is still held by a child that has not been
-    /// reaped, so no new one starts.
-    HostBlocked,
 }
 
 /// Why a poll failed, without any response or error text.
@@ -214,7 +208,7 @@ pub enum FailureClass {
     /// The response could not be used: oversize, bad framing, unexpected
     /// encoding, or a body that is not the expected JSON.
     Response,
-    /// curl failed in some other way.
+    /// The request failed in some other way.
     Transport,
 }
 
@@ -224,6 +218,8 @@ pub struct SourceView {
     pub locator: SourceLocator,
     pub origin: SourceOrigin,
     pub availability: Availability,
+    /// Health of the initial profile lookup while account identity is pending.
+    pub identity_health: Option<EndpointHealth>,
     /// The account its current credential supplies, once known.
     pub account: Option<AccountKey>,
 }
@@ -279,15 +275,38 @@ pub enum IdentityProblem {
     ProfileIncomplete,
 }
 
-/// Whether requests can be made at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum TransportHealth {
-    /// Not probed yet (nothing has needed a request).
-    #[default]
-    Unprobed,
-    Ready,
-    /// No acceptable curl executable was found.
-    Missing,
-    /// A curl was found but its probe failed or it lacks a needed capability.
-    Unusable,
+impl AccountKey {
+    /// Stable across hosts and token rotations. Never export the unresolved
+    /// generation, even hashed: it is derived from a credential.
+    pub fn fingerprint(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest as _, Sha256};
+        let (principal, context) = match self {
+            Self::Claude {
+                account_uuid,
+                organization_uuid,
+            } => (account_uuid, organization_uuid),
+            Self::Codex {
+                principal,
+                account_id,
+            } => (principal, account_id),
+            Self::Unresolved { .. } => return None,
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"shepr-account-v1");
+        for field in [self.provider().tag(), principal, context] {
+            if field.trim().is_empty() {
+                return None;
+            }
+            hash.update(u64::try_from(field.len()).ok()?.to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        Some(hash.finalize().into())
+    }
+}
+
+impl CodexWindow {
+    pub fn resets_at(&self, observed_at: SystemTime) -> Option<SystemTime> {
+        self.reset_at
+            .or_else(|| observed_at.checked_add(self.reset_after?))
+    }
 }

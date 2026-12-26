@@ -44,34 +44,12 @@ pub(crate) const RETRY_AFTER_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 /// window shows without waiting for the cadence. Backoff still applies.
 pub(crate) const RESET_FOLLOW_UP: Duration = Duration::from_secs(15);
 
-/// Total budget of one HTTP request: curl's own `--max-time` and the
-/// supervisor's deadline both derive from it.
+/// Total budget of one https request.
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(10);
 
 /// Largest response body accepted. Real usage and profile bodies are a few
 /// kilobytes; anything bigger is refused, not parsed as a prefix.
-pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
-
-/// Largest response header stream accepted, every block included.
-pub(crate) const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
-
-/// Most response blocks (interim 1xx plus the final one) in a header stream.
-pub(crate) const MAX_RESPONSE_BLOCKS: usize = 8;
-
-/// Longest single header line accepted.
-pub(crate) const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
-
-/// Bytes of curl's stderr kept for diagnostics; it is never logged verbatim.
-pub(crate) const MAX_CURL_STDERR_BYTES: usize = 4 * 1024;
-
-/// Bytes of `curl --version` output read by the capability probe.
-pub(crate) const MAX_CURL_VERSION_BYTES: usize = 16 * 1024;
-
-/// Budget of the capability probe run.
-pub(crate) const CURL_PROBE_BUDGET: Duration = Duration::from_secs(5);
-
-/// How long the worker waits before probing curl again after a failed probe.
-pub(crate) const CURL_PROBE_RETRY: Duration = Duration::from_secs(10 * 60);
+pub(crate) const MAX_RESPONSE_BODY_BYTES: u64 = 256 * 1024;
 
 /// Largest credential file read. Agent credential files are small JSON
 /// documents; a larger one is refused, not parsed as a prefix.

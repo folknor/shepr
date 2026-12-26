@@ -8,6 +8,7 @@ pub use shepr_agent::StateChangeSeq;
 /// Initial resource projection used by the client-owned shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientShellSnapshot {
+    pub usage: Vec<usage::Reading>,
     /// Changes whenever the endpoint process restarts.
     pub boot_id: BootId,
     /// Monotonic replacement revision within one endpoint boot.

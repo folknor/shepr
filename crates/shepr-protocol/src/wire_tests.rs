@@ -454,6 +454,7 @@ mod tests {
     #[test]
     fn client_shell_snapshot_roundtrip() -> TestResult {
         let msg = ClientShellSnapshot {
+            usage: Vec::new(),
             boot_id: "1-1".into(),
             restore_notice: Some(SessionRestoreNotice {
                 loss: crate::SessionRestoreLoss::Damaged(crate::SessionRestoreDamage {

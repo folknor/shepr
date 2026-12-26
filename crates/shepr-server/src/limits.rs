@@ -213,3 +213,6 @@ pub(crate) const SHUTDOWN_RECONNECT_STABLE_TIME: Duration = Duration::from_secs(
 pub(crate) const DRIVE_PROMPT_BYTES: usize = 4096;
 /// Bound unresponsive hook connections and writes.
 pub(crate) const DRIVE_IO: Duration = Duration::from_secs(3);
+
+/// Mark cached usage stale after two missed polling cycles.
+pub(crate) const USAGE_STALE_MINUTES: u64 = 12;

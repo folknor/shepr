@@ -26,7 +26,6 @@ const SEVEN_DAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub(crate) struct Profile {
     pub(crate) account_uuid: Option<String>,
     pub(crate) organization_uuid: Option<String>,
-    pub(crate) email: Option<String>,
     pub(crate) plan: Plan,
 }
 
@@ -45,7 +44,6 @@ pub(crate) fn parse_profile(body: &Value) -> Option<Profile> {
     Some(Profile {
         account_uuid: text(account, "uuid"),
         organization_uuid: org_text("uuid"),
-        email: text(account, "email").or_else(|| text(account, "email_address")),
         plan: Plan {
             kind: org_text("organization_type"),
             tier: org_text("rate_limit_tier"),
@@ -103,9 +101,9 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
         }
     }
     let has = |limits: &[ClaudeLimit], kind: &str| {
-        limits
-            .iter()
-            .any(|limit| !limit.legacy && limit.kind == kind && limit.model.is_none())
+        limits.iter().any(|limit| {
+            !limit.legacy && limit.kind == kind && limit.model.is_none() && limit.surface.is_none()
+        })
     };
     for (legacy, modern, duration) in [
         (LEGACY_FIVE_HOUR, SESSION_KIND, FIVE_HOURS),
@@ -128,14 +126,34 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
             legacy: true,
         });
     }
-    // A recognized shape with no windows is a real, empty measurement: it
-    // withdraws whatever the last one showed. Only a body with neither
-    // `limits` nor a legacy block is unrecognizable.
-    let recognized = object.get("limits").is_some_and(Value::is_array)
-        || [LEGACY_FIVE_HOUR, LEGACY_SEVEN_DAY]
-            .iter()
-            .any(|key| object.get(*key).is_some_and(Value::is_object));
-    if !recognized {
+    // Older responses can carry weekly model limits alongside the
+    // overall budget. Never duplicate a modern model window.
+    for (key, model) in [("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")] {
+        let Some(block) = object.get(key).filter(|value| value.is_object()) else {
+            continue;
+        };
+        if limits.iter().any(|limit| {
+            limit.duration == Some(SEVEN_DAYS)
+                && limit
+                    .model
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(model))
+        }) {
+            continue;
+        }
+        limits.push(ClaudeLimit {
+            kind: key.into(),
+            model: Some(model.into()),
+            surface: None,
+            duration: Some(SEVEN_DAYS),
+            used_percent: percent(block.get("utilization")),
+            resets_at: reset(block.get("resets_at")),
+            is_active: None,
+            legacy: true,
+        });
+    }
+    // An explicit empty array withdraws the last reading.
+    if limits.is_empty() && !object.get("limits").is_some_and(Value::is_array) {
         return None;
     }
     Some(ClaudeMeasurement {
@@ -160,12 +178,16 @@ mod tests {
                 {"kind": "session", "percent": 42.5, "resets_at": "2026-10-07T13:00:00Z", "is_active": true},
                 {"kind": "weekly_scoped", "percent": 10, "scope": {"model": {"display_name": "Opus"}}}
             ],
+            "seven_day_opus": {"utilization": 99},
+            "seven_day_sonnet": {"utilization": 23},
             "five_hour": {"utilization": 99, "resets_at": "2026-10-07T14:00:00Z"},
             "seven_day": {"utilization": 30, "resets_at": "2026-10-10T00:00:00Z"}
         });
         let measurement = parse_usage(&body, at(5)).expect("limits");
         assert_eq!(measurement.observed_at, at(5));
-        assert_eq!(measurement.limits.len(), 3);
+        assert_eq!(measurement.limits.len(), 4);
+        assert_eq!(measurement.limits[3].model.as_deref(), Some("Sonnet"));
+        assert_eq!(measurement.limits[3].used_percent, Some(23.0));
         let session = &measurement.limits[0];
         assert_eq!(session.kind, "session");
         assert_eq!(session.used_percent, Some(42.5));
@@ -213,7 +235,6 @@ mod tests {
         let profile = parse_profile(&body).expect("profile");
         assert_eq!(profile.account_uuid.as_deref(), Some("acc"));
         assert_eq!(profile.organization_uuid.as_deref(), Some("org"));
-        assert_eq!(profile.email.as_deref(), Some("a@example.com"));
         assert_eq!(profile.plan.kind.as_deref(), Some("claude_max"));
         assert_eq!(profile.plan.tier.as_deref(), Some("default_claude_max_5x"));
     }

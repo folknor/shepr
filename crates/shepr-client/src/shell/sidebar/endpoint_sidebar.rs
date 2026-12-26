@@ -315,6 +315,7 @@ pub(in crate::shell) fn draw_expanded(
         );
     }
     if let Some(panel) = &view.agents {
+        panel.usage.draw(buffer, inputs);
         crate::shell::sidebar::endpoint_agents::draw_agent_panel(buffer, panel, inputs);
     }
 }

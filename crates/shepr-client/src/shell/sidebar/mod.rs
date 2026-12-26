@@ -9,6 +9,7 @@ pub(in crate::shell) mod preferences;
 pub(in crate::shell) mod scroll;
 pub(in crate::shell) mod sidebar_tokens;
 mod token_definitions;
+mod usage;
 
 use ratatui::buffer::Buffer;
 use shepr_protocol::ClientShellWorkspace;

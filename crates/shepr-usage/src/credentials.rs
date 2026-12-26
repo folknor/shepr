@@ -53,7 +53,6 @@ pub(crate) struct Routing {
 /// claims; for Claude identity comes from `/profile` instead.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct IdentityHints {
-    pub(crate) email: Option<String>,
     /// Codex: the principal the access token's claims name.
     pub(crate) principal: Option<String>,
     /// Codex: whether the id token names the same principal as the access
@@ -206,7 +205,6 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
 }
 
 const OPENAI_AUTH_CLAIM: &str = "https://api.openai.com/auth";
-const OPENAI_PROFILE_CLAIM: &str = "https://api.openai.com/profile";
 
 fn parse_codex(file: CodexFile) -> ParsedCredentials {
     let auth_mode = scalar_text(file.auth_mode.as_ref());
@@ -258,12 +256,6 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         (Some(access), Some(id)) => Some(access == id),
         _ => None,
     };
-    let email = id_claims.as_ref().and_then(|claims| {
-        claims
-            .get(OPENAI_PROFILE_CLAIM)
-            .and_then(|profile| text(profile, "email"))
-            .or_else(|| text(claims, "email"))
-    });
     let expires_at = access_claims
         .as_ref()
         .and_then(|claims| claims.get("exp"))
@@ -288,7 +280,6 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         expires_at,
         routing,
         identity: IdentityHints {
-            email,
             principal,
             id_token_bound,
             plan,
@@ -417,7 +408,6 @@ mod tests {
         assert!(credential.routing.fedramp);
         assert_eq!(credential.identity.principal.as_deref(), Some("user-1"));
         assert_eq!(credential.identity.id_token_bound, Some(true));
-        assert_eq!(credential.identity.email.as_deref(), Some("a@example.com"));
         assert_eq!(credential.identity.plan.as_deref(), Some("pro"));
         assert_eq!(
             credential.expires_at,

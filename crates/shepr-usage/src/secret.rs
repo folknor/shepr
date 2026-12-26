@@ -32,8 +32,7 @@ impl Drop for Secret {
     }
 }
 
-/// A byte buffer holding secrets in transit (a raw credential file, a curl
-/// config), wiped on drop like [`Secret`].
+/// A raw credential file, wiped on drop like [`Secret`].
 pub(crate) struct SecretBuffer(pub(crate) Vec<u8>);
 
 impl Drop for SecretBuffer {

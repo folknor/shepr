@@ -79,6 +79,7 @@ pub(in crate::shell) struct SidebarFooter {
 }
 
 pub(in crate::shell) struct AgentPanelView {
+    pub(super) usage: super::usage::Panel,
     pub(in crate::shell) area: Rect,
     /// `None` when the panel is too short for its header row.
     pub(in crate::shell) sort_toggle: Option<Rect>,
@@ -721,7 +722,7 @@ fn resolve_expanded(
 /// start to commit and whether the agent reveal was consumed. `implied_selected_reveal`
 /// also reveals a selected agent, as it does a selected workspace.
 fn resolve_agent_panel(
-    area: Rect,
+    mut area: Rect,
     inputs: &SidebarInputs<'_>,
     scroll: &SidebarScroll,
     implied_selected_reveal: bool,
@@ -729,9 +730,11 @@ fn resolve_agent_panel(
     if area.height == 0 {
         return (None, None, false);
     }
+    let usage = super::usage::reserve(&mut area, inputs);
     if area.height < 2 {
         return (
             Some(AgentPanelView {
+                usage,
                 area,
                 sort_toggle: None,
                 list: None,
@@ -802,6 +805,7 @@ fn resolve_agent_panel(
     }
     (
         Some(AgentPanelView {
+            usage,
             area,
             sort_toggle: Some(sort_toggle),
             list: Some(ListView {

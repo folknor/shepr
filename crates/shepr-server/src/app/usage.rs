@@ -18,6 +18,8 @@
 //! with backoff. A scan that outlives its deadline keeps its slot until its
 //! thread ends. The worker remembers every agent directory it is given.
 
+mod readings;
+use shepr_protocol::usage::Reading;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, mpsc};
@@ -40,6 +42,7 @@ use crate::limits::{
 pub(crate) struct UsageTracking {
     worker: UsageWorker,
     latest: Arc<UsageSnapshot>,
+    readings: Vec<Reading>,
     server_sources: Vec<DiscoveredSource>,
     panes: HashMap<PaneId, PaneDiscovery>,
     sent: Option<Vec<DiscoveredSource>>,
@@ -134,6 +137,7 @@ impl App {
         let (results_tx, results) = mpsc::channel();
         self.usage = Some(UsageTracking {
             worker,
+            readings: Vec::new(),
             latest: Arc::new(UsageSnapshot::default()),
             server_sources: server_sources(),
             panes: HashMap::new(),
@@ -148,19 +152,23 @@ impl App {
         });
     }
 
+    /// Returns whether a new usage projection needs sending.
     /// One pass of usage tracking on the event loop: the active flag, scan
     /// results, new scans, the source set and the latest snapshot. Its only
     /// blocking work is reading one short `/proc` stat record per scan
     /// scheduled or accepted, the pane shell's start time.
-    pub(crate) fn service_usage(&mut self, active: bool) {
+    pub(crate) fn service_usage(&mut self, active: bool) -> bool {
         let now = self.clock.now;
         let hinted = self.usage_hinted_panes();
         let Some(usage) = self.usage.as_mut() else {
-            return;
+            return false;
         };
         if usage.active != Some(active) {
             usage.active = Some(active);
             usage.worker.set_active(active);
+            if active {
+                usage.next_snapshot_read = now;
+            }
         }
         usage.refresh_panes(&hinted, now);
         usage.take_results(now);
@@ -178,7 +186,22 @@ impl App {
                 log_snapshot(&snapshot);
                 usage.latest = snapshot;
             }
+            if active {
+                let readings = readings::project(&usage.latest, self.clock.wall_now);
+                if usage.readings != readings {
+                    usage.readings = readings;
+                    self.state.mark_shell_projection_dirty();
+                    return true;
+                }
+            }
         }
+        false
+    }
+
+    pub(crate) fn usage_readings(&self) -> &[Reading] {
+        self.usage
+            .as_ref()
+            .map_or(&[], |usage| usage.readings.as_slice())
     }
 
     /// When the loop must next run usage tracking, if it is on.
@@ -567,7 +590,6 @@ fn log_snapshot(snapshot: &UsageSnapshot) {
         accounts = snapshot.accounts.len(),
         measured,
         sources = snapshot.sources.len(),
-        transport = ?snapshot.transport,
         "usage tracking updated"
     );
 }
