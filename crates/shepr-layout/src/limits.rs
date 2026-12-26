@@ -24,3 +24,5 @@ pub const NODES: usize = 48;
 pub const PIXELS: u16 = 4096;
 pub const WEIGHT: u16 = 100;
 pub const GAP: u16 = 64;
+/// JSON edits may contain both the escaped old and new scripts.
+pub const EDIT_BYTES: u64 = 256 * 1024;

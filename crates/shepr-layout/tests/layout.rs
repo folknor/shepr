@@ -119,6 +119,11 @@ fn layout_vm_reports_locations_and_rejects_globals() {
 
 #[test]
 fn layout_limits_do_not_poison_the_next_run() {
+    // Grow a single string beyond the worker address space in a few
+    // operations, below the instruction limit. A fresh worker must run.
+    let doubles = limits::MEMORY_MIB.ilog2() + 20;
+    let source = format!("local x='a' for i=1,{doubles} do x=x..x end return 'panes'");
+    assert!(run(&source, 800, 600).is_err());
     rejects("local x=0 while true do x=x+1 end", "budget");
     rejects("while true do end", "500ms");
     let root = run(

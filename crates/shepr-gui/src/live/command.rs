@@ -1,8 +1,9 @@
 //! The layout command runs before GPUI and waits for the requested
 //! revision from each live window. A saved file alone proves no acceptance.
 use super::{DEFAULT, Files, limits, read, revision};
+use shepr_api::schema::master::{Edit, LayoutTool};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -14,6 +15,10 @@ fn command(args: &[std::ffi::OsString]) -> io::Result<String> {
         return Err(io::Error::other(usage));
     };
     let source = match (cmd.to_str(), rest) {
+        (Some("master"), []) => {
+            let input = io::stdin().lock().take(shepr_layout::limits::EDIT_BYTES);
+            return master(&files, serde_json::from_reader(input)?);
+        }
         (Some("path"), []) => return Ok(files.path().display().to_string()),
         (Some("default"), []) => return Ok(DEFAULT.into()),
         (Some("check"), [] | [_]) | (Some("apply"), [_]) => {
@@ -31,22 +36,26 @@ fn command(args: &[std::ffi::OsString]) -> io::Result<String> {
                 files.check(&source)?;
                 return Ok("ok".into());
             }
-            Ok(files.change(Some(source))?)
+            Ok(files.change(Some(source), None)?)
         }
-        (Some("undo"), []) => Ok(files.change(None)?),
+        (Some("undo"), []) => Ok(files.change(None, None)?),
         (Some("reset"), []) => {
-            files.reset()?;
+            files.reset(None)?;
             Ok(None)
         }
         (Some("status"), []) => files.read(),
         _ => return Err(io::Error::other(usage)),
     };
     let requested = revision(&source);
+    status(&files, &requested, cmd == "status")
+}
+
+fn status(files: &Files, requested: &str, query: bool) -> io::Result<String> {
     let deadline = std::time::Instant::now() + limits::LAYOUT_ACK;
     loop {
         let windows = files.windows()?;
         if windows.is_empty() {
-            return if cmd == "status" {
+            return if query {
                 Err(io::Error::other("no live window"))
             } else {
                 Ok(format!("saved {requested}, no live window"))
@@ -98,4 +107,103 @@ pub(crate) fn cli() -> Option<std::process::ExitCode> {
     } else {
         std::process::ExitCode::FAILURE
     })
+}
+fn edit(source: &str, edits: Vec<Edit>) -> io::Result<String> {
+    let mut next = source.to_owned();
+    for e in edits {
+        if e.find.is_empty() || next.matches(&e.find).count() != 1 {
+            return Err(io::Error::other("Each layout edit must match exactly once"));
+        }
+        next = next.replacen(&e.find, &e.replace, 1);
+        if next.len() > shepr_layout::limits::SOURCE_BYTES {
+            return Err(io::Error::other("Layout exceeds the source limit"));
+        }
+    }
+    Ok(next)
+}
+
+fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
+    let source = files.read().map_err(io::Error::other)?;
+    let current = revision(&Ok(source.clone()));
+    let text = source.as_deref().unwrap_or(DEFAULT);
+    let checked = |expected: &str| {
+        if expected == current {
+            Ok(())
+        } else {
+            Err(io::Error::other("Layout changed. Inspect again."))
+        }
+    };
+    let changed = match tool {
+        LayoutTool::Inspect => {
+            let previous = read(&files.0.join("previous.lua")).map_err(io::Error::other)?;
+            return Ok(serde_json::json!({
+                "source":text,"revision":current,"guide":crate::layout::GUIDE,
+                "previous":previous.map(|p|revision(&Ok(Some(p)))),
+                "windows":files.windows()?,
+            })
+            .to_string());
+        }
+        LayoutTool::Reset { revision } => {
+            checked(&revision)?;
+            files.reset(Some(&current))?;
+            None
+        }
+        LayoutTool::Status => return status(files, &current, true),
+        LayoutTool::Check { revision, edits } => {
+            checked(&revision)?;
+            files.check(&edit(text, edits)?)?;
+            return Ok("valid".into());
+        }
+        LayoutTool::Apply { revision, edits } => {
+            checked(&revision)?;
+            let next = edit(text, edits)?;
+            files.change(Some(next), Some((&current, None)))?
+        }
+        LayoutTool::Undo { revision, previous } => {
+            checked(&revision)?;
+            files.change(None, Some((&current, Some(&previous))))?
+        }
+    };
+    status(files, &revision(&Ok(changed)), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shepr_test_support::ScratchDir;
+    #[test]
+    fn edits_preserve_surrounding_source_and_require_one_match() {
+        let change = || {
+            vec![Edit {
+                find: "sidebar".into(),
+                replace: "agents".into(),
+            }]
+        };
+        assert_eq!(
+            edit("-- custom\nsidebar,main", change()).expect("edit"),
+            "-- custom\nagents,main"
+        );
+        assert!(edit("sidebar sidebar", change()).is_err());
+        assert!(edit("main", change()).is_err());
+    }
+    #[test]
+    fn stale_layout_and_replaced_backup_are_refused_under_lock() {
+        let dir = ScratchDir::new("layout-orders");
+        let files = Files(dir.path().to_owned());
+        std::fs::write(files.path(), "custom").expect("write");
+        std::fs::write(dir.join("previous.lua"), "prior").expect("write");
+        let current = revision(&files.read());
+        assert!(
+            files
+                .change(Some("new".into()), Some(("default", None)))
+                .is_err()
+        );
+        assert!(files.reset(Some("default")).is_err());
+        assert!(
+            files
+                .change(None, Some((&current, Some("different"))))
+                .is_err()
+        );
+        assert_eq!(files.read(), Ok(Some("custom".into())));
+    }
 }

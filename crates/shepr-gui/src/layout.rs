@@ -2,6 +2,7 @@
 use gpui::{Bounds, Pixels, Size, point, px, size};
 use shepr_layout::{Axis, Content, Layout, Node, Size as Length, Widget};
 
+pub(super) const GUIDE: &str = include_str!("../../../docs/layout.md");
 pub(super) const DEFAULT: &str = include_str!("default.lua");
 pub(super) type Viewport = Size<Pixels>;
 type Rect = Bounds<Pixels>;

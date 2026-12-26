@@ -251,6 +251,11 @@ impl Desktop {
                             })),
                     ),
             );
+            if matches!(action, Action::Layout { .. })
+                && let Some(status) = output["status"].as_str()
+            {
+                row = row.child(muted(style).child(status.to_owned()));
+            }
             if expanded {
                 row = row.child(muted(style).child(format!("{output:#}")));
                 if let Some((_, r)) = pair {
@@ -491,6 +496,26 @@ impl Desktop {
         let Some(t) = m.chats.get(m.active) else {
             return root;
         };
+        if !t.warning.is_empty() {
+            root = root.child(
+                div()
+                    .text_color(rgb(style.blocked))
+                    .child(t.warning.clone()),
+            );
+        }
+        if self.reviewing()
+            && let Some(opening) = &self.opening
+        {
+            root = root.child(
+                div()
+                    .text_color(rgb(style.blocked))
+                    .child(if opening.failed {
+                        "Could not reach the pane. Check the connection and try again."
+                    } else {
+                        "Opening pane..."
+                    }),
+            );
+        }
         if let Some(Event::Approval { action }) = t.events.last()
             && t.latest()
         {
@@ -564,13 +589,6 @@ impl Desktop {
                         m.chats[m.active].recover();
                         cx.notify();
                     })),
-            );
-        }
-        if !t.warning.is_empty() {
-            root = root.child(
-                div()
-                    .text_color(rgb(style.blocked))
-                    .child(t.warning.clone()),
             );
         }
         root.child(

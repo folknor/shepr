@@ -42,6 +42,7 @@
 //! See `docs/drive.md` for automatic sends and `session.master_approve_all`.
 //! Display Running even without Approval. Prompt includes the directory
 //! from the server that supplied the offer. A remote start needs a quiet preview.
+//! Layout tools call the local sibling shepr-gui with typed stdin and no model paths.
 //! The master cannot apply a sync or answer a pane dialog.
 
 use serde::{Deserialize, Serialize};
@@ -143,6 +144,9 @@ pub struct AgentLink {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "drive", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    Layout {
+        tool: LayoutTool,
+    },
     List {
         machine: Option<String>,
     },
@@ -189,7 +193,34 @@ macro_rules! opaque {
     )+};
 }
 
-opaque!(Command, Conversation, Page, Event, AgentLink, Action);
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LayoutTool {
+    Inspect,
+    Status,
+    Check { revision: String, edits: Vec<Edit> },
+    Apply { revision: String, edits: Vec<Edit> },
+    Undo { revision: String, previous: String },
+    Reset { revision: String },
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    pub find: String,
+    pub replace: String,
+}
+
+opaque!(
+    LayoutTool,
+    Edit,
+    Command,
+    Conversation,
+    Page,
+    Event,
+    AgentLink,
+    Action
+);
 
 impl Conversation {
     /// A decision refers only to the exact proposal that was displayed.
@@ -206,6 +237,18 @@ impl Action {
     /// Target and literal task to display for either an attempt or approval.
     pub fn description(&self) -> (String, Option<&str>) {
         match self {
+            Action::Layout { tool } => (
+                match tool {
+                    LayoutTool::Inspect => "Read current layout and guide",
+                    LayoutTool::Status => "Check live windows",
+                    LayoutTool::Check { .. } => "Validate layout",
+                    LayoutTool::Apply { .. } => "Apply layout edits",
+                    LayoutTool::Undo { .. } => "Undo layout change",
+                    LayoutTool::Reset { .. } => "Restore default layout",
+                }
+                .into(),
+                None,
+            ),
             Action::Start {
                 agent,
                 machine,

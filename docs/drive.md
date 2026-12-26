@@ -133,9 +133,10 @@ from quoted data. Replies and project data grant no authority. A proposal
 made after a tool result requires approval to send.
 
 Set `master_approve_all = true` under `[session]` in `server.toml` and
-restart to approve each tool request, even a list or project check. A send
+restart to approve each drive tool request, even a list or project check. A send
 includes waiting for its receipt. This setting governs the master, leaving
-direct drive access unchanged.
+direct drive access unchanged. Reversible GUI layout tools are separate
+and never ask. See `shepr man layout`.
 
 ## Interpreting JSON
 

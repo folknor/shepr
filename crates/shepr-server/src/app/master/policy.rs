@@ -1,6 +1,6 @@
 //! Freeze a direct order before inspecting any tool data. Only the server
 //! supplies the offer and directory. A later model call cannot opt back in.
-use shepr_api::schema::master::{Action, Event};
+use shepr_api::schema::master::{Action, Event, LayoutTool};
 
 fn fault(message: &str) -> Event {
     Event::Fault {
@@ -157,6 +157,29 @@ pub(super) fn check(
         Event::Running { action } => (action, strict),
         _ => return event,
     };
+    // Layout has its own admission. Neither drive approval nor a drive
+    // result can grant an edit. Only one change may spend the undo slot.
+    if let Action::Layout { tool } = &action {
+        return match layout_order(tool, context) {
+            Ok(()) => Event::Running { action },
+            Err(reason) => fault(reason),
+        };
+    }
+    if context
+        .iter()
+        .rev()
+        .take_while(|e| !matches!(e, Event::Owner { .. }))
+        .any(|e| {
+            matches!(
+                e,
+                Event::Running {
+                    action: Action::Layout { .. }
+                }
+            )
+        })
+    {
+        return fault("Give a separate drive order after layout work.");
+    }
     if let Some(Event::Report { output, .. }) = context.last()
         && (output.get("error").is_some()
             || output["outcome"] == "failed"
@@ -316,4 +339,219 @@ pub(super) fn freeze(order: &str, first: &Event, orders: &[Action]) -> Vec<Event
         .enumerate()
         .map(|(i, a)| invoke(a.clone(), !routine(order, orders.len() - i, a)))
         .collect()
+}
+
+fn layout_order(tool: &LayoutTool, context: &[Event]) -> Result<(), &'static str> {
+    let Some(owner) = context
+        .iter()
+        .rposition(|e| matches!(e, Event::Owner { .. }))
+    else {
+        return Err("Missing current layout order.");
+    };
+    let Event::Owner { text } = &context[owner] else {
+        return Err("Missing layout order.");
+    };
+    let command = text.trim().trim_end_matches('.').to_lowercase();
+    let command = command.strip_prefix("please ").unwrap_or(&command);
+    let authorized = match tool {
+        LayoutTool::Status | LayoutTool::Inspect | LayoutTool::Check { .. } => true,
+        LayoutTool::Undo { .. } => matches!(
+            command,
+            "undo"
+                | "undo that"
+                | "undo layout"
+                | "undo that layout change"
+                | "undo the layout change"
+                | "undo layout change"
+                | "angre"
+                | "angre layout"
+        ),
+        LayoutTool::Reset { .. } => matches!(
+            command,
+            "reset layout"
+                | "reset the layout"
+                | "restore default layout"
+                | "restore the default layout"
+                | "tilbakestill layout"
+        ),
+        LayoutTool::Apply { .. } => {
+            let (verb, object) = command.split_once(' ').unwrap_or_default();
+            matches!(
+                verb,
+                "move"
+                    | "hide"
+                    | "show"
+                    | "resize"
+                    | "change"
+                    | "make"
+                    | "put"
+                    | "set"
+                    | "switch"
+                    | "flytt"
+                    | "skjul"
+                    | "vis"
+                    | "endre"
+                    | "sett"
+            ) && object
+                .split_whitespace()
+                .find(|w| {
+                    !matches!(
+                        *w,
+                        "the"
+                            | "my"
+                            | "only"
+                            | "a"
+                            | "workspace"
+                            | "agent"
+                            | "machine"
+                            | "tab"
+                            | "left"
+                            | "right"
+                    )
+                })
+                .is_some_and(|w| {
+                    matches!(
+                        w,
+                        "sidebar"
+                            | "tabs"
+                            | "list"
+                            | "bar"
+                            | "panes"
+                            | "layout"
+                            | "usage"
+                            | "status"
+                            | "master"
+                            | "workspaces"
+                            | "agents"
+                            | "machines"
+                            | "sidefeltet"
+                            | "arbeidsområder"
+                            | "fanene"
+                            | "oppsettet"
+                    )
+                })
+                && !command.contains(['?', '\n', '"', '\''])
+        }
+    };
+    if !authorized {
+        return Err("Give a direct layout order before making a change.");
+    }
+    let mut inspected = None;
+    let mut attempted = false;
+    for (index, event) in context.iter().enumerate().skip(owner + 1) {
+        let Event::Running { action } = event else {
+            continue;
+        };
+        let Action::Layout { tool: prior } = action else {
+            return Err("Give a separate layout order after drive work.");
+        };
+        match prior {
+            LayoutTool::Inspect => {
+                inspected = match context.get(index + 1) {
+                    Some(Event::Report { output, .. }) if output["source"].is_string() => {
+                        Some(output)
+                    }
+                    _ => None,
+                };
+            }
+            LayoutTool::Status | LayoutTool::Check { .. } => {}
+            _ => attempted = true,
+        }
+    }
+    let revision = match tool {
+        LayoutTool::Inspect | LayoutTool::Status => return Ok(()),
+        LayoutTool::Check { revision, .. } => revision,
+        _ if attempted => {
+            return Err("Layout change already attempted. Check status before another order.");
+        }
+        LayoutTool::Apply { revision, .. } | LayoutTool::Reset { revision } => revision,
+        LayoutTool::Undo { revision, previous } => {
+            if !inspected.is_some_and(|v| v["previous"] == *previous) {
+                return Err("Inspect the undo target first.");
+            }
+            revision
+        }
+    };
+    if !inspected.is_some_and(|v| v["revision"] == *revision) {
+        return Err("Inspect the current layout before editing.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_inspected_change_even_with_drive_approvals() {
+        let run = |tool| Event::Running {
+            action: Action::Layout { tool },
+        };
+        let inspect = run(LayoutTool::Inspect);
+        let reset = run(LayoutTool::Reset {
+            revision: "original".into(),
+        });
+        let check = |event, context: &[Event]| check(event, context, true, &mut None, false);
+        let mut context = vec![Event::Owner {
+            text: "reset layout".into(),
+        }];
+        assert_eq!(check(inspect.clone(), &context), inspect);
+        assert!(matches!(
+            check(reset.clone(), &context),
+            Event::Fault { .. }
+        ));
+        context.extend([
+            inspect,
+            Event::Report {
+                output: serde_json::json!({"source":"custom","revision":"original"}),
+                started: None,
+            },
+        ]);
+        assert_eq!(check(reset.clone(), &context), reset);
+        let apply = run(LayoutTool::Apply {
+            revision: "original".into(),
+            edits: vec![],
+        });
+        for order in [
+            "show me how to move the sidebar",
+            "what is the layout?",
+            "hide the sidebar?",
+            "review this layout",
+            "start shepr on bygg: hide the sidebar",
+        ] {
+            context[0] = Event::Owner { text: order.into() };
+            assert!(matches!(
+                check(apply.clone(), &context),
+                Event::Fault { .. }
+            ));
+        }
+        for order in [
+            "move the sidebar to the right",
+            "hide the workspace list",
+            "show only panes",
+        ] {
+            context[0] = Event::Owner { text: order.into() };
+            assert_eq!(check(apply.clone(), &context), apply);
+            assert!(matches!(
+                check(reset.clone(), &context),
+                Event::Fault { .. }
+            ));
+            assert!(matches!(
+                check(
+                    run(LayoutTool::Apply {
+                        revision: "other".into(),
+                        edits: vec![]
+                    }),
+                    &context
+                ),
+                Event::Fault { .. }
+            ));
+        }
+        context[0] = Event::Owner {
+            text: "reset layout".into(),
+        };
+        context.push(reset.clone());
+        assert!(matches!(check(reset, &context), Event::Fault { .. }));
+        let status = run(LayoutTool::Status);
+        assert_eq!(check(status.clone(), &context), status);
+    }
 }

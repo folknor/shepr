@@ -87,8 +87,18 @@ impl Files {
         read(&self.path())
     }
 
-    fn reset(&self) -> io::Result<()> {
+    fn guard_revision(&self, expected: &str) -> io::Result<()> {
+        if revision(&self.read()) != expected {
+            return Err(io::Error::other("Layout changed. Inspect again."));
+        }
+        Ok(())
+    }
+
+    fn reset(&self, expected: Option<&str>) -> io::Result<()> {
         let _guard = acquire_flock_lock(&self.0.join("edit.lock"), LockWait::FailIfHeld)?;
+        if let Some(expected) = expected {
+            self.guard_revision(expected)?;
+        }
         if fs::symlink_metadata(self.path()).is_ok_and(|m| m.is_dir()) {
             return Err(io::Error::other("layout.lua is a directory. Move it aside"));
         }
@@ -98,7 +108,11 @@ impl Files {
         }
     }
 
-    fn change(&self, source: Option<String>) -> io::Result<Option<String>> {
+    fn change(
+        &self,
+        source: Option<String>,
+        expected: Option<(&str, Option<&str>)>,
+    ) -> io::Result<Option<String>> {
         let _guard = acquire_flock_lock(&self.0.join("edit.lock"), LockWait::FailIfHeld)?;
         let previous = self.0.join("previous.lua");
         let undo = source.is_none();
@@ -109,6 +123,23 @@ impl Files {
                 .ok_or_else(|| io::Error::other("no previous layout"))?,
         };
         let old = self.read().map_err(io::Error::other)?;
+        if let Some((base, backup)) = expected {
+            if revision(&Ok(old.clone())) != base {
+                return Err(io::Error::other("Layout changed. Inspect again."));
+            }
+            if let Some(previous) = backup {
+                if revision(&Ok(Some(next.clone()))) != previous {
+                    return Err(io::Error::other("Undo target changed. Inspect again."));
+                }
+                for (_, report) in self.windows()? {
+                    if report.split_whitespace().nth(3) != Some(format!("active={base}").as_str()) {
+                        return Err(io::Error::other(
+                            "Window has a different active layout. Check status.",
+                        ));
+                    }
+                }
+            }
+        }
         self.check(&next)?;
         if self.read().map_err(io::Error::other)? != old {
             return Err(io::Error::other(
@@ -338,7 +369,7 @@ impl Files {
         viewport: Viewport,
         reset: bool,
     ) -> Option<Update> {
-        let reset_error = if reset { self.reset().err() } else { None };
+        let reset_error = if reset { self.reset(None).err() } else { None };
         let source = self.read();
         if !reset && &source == previous && !resized {
             return None;
@@ -378,6 +409,23 @@ impl Desktop {
     }
 
     fn accept(&mut self, update: Update, reset: bool, cx: &mut Context<'_, Self>) -> Source {
+        // Recovery is reserved even when a user binding takes the
+        // normal chat shortcut. Also reveal chat if Lua hid its button.
+        if reset && !self.master.open {
+            let plan = layout::Plan::new(
+                &self.layout,
+                self.live.viewport,
+                !self.display.accounts.is_empty(),
+                !self.dismissed_startup && !self.display.startup.is_empty(),
+            );
+            if !plan.widgets.iter().any(|(widget, bounds)| {
+                *widget == shepr_layout::Widget::Master
+                    && bounds.size.width >= px(80.)
+                    && bounds.size.height >= px(28.)
+            }) {
+                self.show_master(true, cx);
+            }
+        }
         match update.result {
             Ok(layout) => {
                 self.layout = layout;
@@ -525,7 +573,7 @@ mod tests {
         let huge = "x".repeat(shepr_layout::limits::SOURCE_BYTES + 1);
         fs::write(files.path(), &huge).expect("write");
         assert!(files.read().is_err());
-        files.reset().expect("reset");
+        files.reset(None).expect("reset");
         assert_eq!(files.read(), Ok(None));
         assert_eq!(
             fs::read_to_string(root.join("previous.lua")).expect("saved"),

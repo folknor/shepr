@@ -30,7 +30,7 @@ One backup, previous.lua, is shared by apply, undo and reset. Direct edits
 have no automatic backup. Save atomically to avoid intermediate changes.
 
 Windows poll for edits about every 160 ms. Removing the file or pressing
-**Ctrl+Shift+L** in the terminal view restores the embedded default.
+**Ctrl+Shift+L** in chat or the terminal view restores the embedded default.
 The key and reset command move the file aside even if it cannot run.
 Fix a broken file in place or reset before applying a new candidate.
 
@@ -47,6 +47,30 @@ window. Changes wait
 up to two seconds for live windows and report rejection or timeout with
 nonzero exit status. Check status again after timeout. Without a window
 a successful change confirms only a save.
+
+## Asking the master
+
+Try "move the sidebar to the right", "hide the workspace list" or
+"undo the layout change". Use a separate message for drive orders.
+The master reads the installed source (the embedded layout when there
+is no override), this guide, window reports and backup revision. That
+information enters conversation history and model context. Keep secrets
+out of layout files, including comments.
+
+The master can check or apply a sequence of exact text replacements,
+inspect status, undo or reset. It can attempt one change per message,
+without approval even when drive approvals are enabled. Apply checks the
+result at the same sizes as the command line. Changes require the inspected
+revision. Undo also checks the backup and active window revisions. If an
+edit races another window, inspect status before requesting a new change.
+Changes affect every local window of this profile and share the single
+command-line backup. The server needs matching sibling shepr-gui and
+shepr-layout executables and the same local state directory as the GUI.
+
+**Ctrl+Shift+M** toggles chat unless you bound the shortcut in client.toml.
+**Ctrl+Shift+L** always recovers the default layout and also opens chat
+when the previous layout left no usable master slot. Finish any login
+prompt first.
 
 ## Writing a layout
 

@@ -41,7 +41,7 @@
 # pane_gaps = true
 
 [session]
-# Require a decision for every master tool request, including observations.
+# Require a decision for every master drive request, including observations. Layout tools never ask.
 # master_approve_all = false
 # Resume supported AI-agent panes into their native conversation sessions after
 # a shepr server restart. Needs the agent's hooks, which the server installs at
