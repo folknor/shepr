@@ -47,6 +47,7 @@ struct Desktop {
 
 impl Desktop {
     fn new(
+        reaper: std::sync::mpsc::Sender<std::thread::JoinHandle<()>>,
         (layout, live, source): (Layout, live::Live, live::Source),
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -75,7 +76,7 @@ impl Desktop {
         cx.on_release(move |this, _| {
             this.voice.cancel();
             let _result = this.actions.send(Action::Close);
-            let _result = worker.join();
+            let _result = reaper.send(worker);
         })
         .detach();
         let display = updates.borrow_and_update().clone();
@@ -422,6 +423,7 @@ fn main() -> std::process::ExitCode {
         return code;
     }
     let initial = live::initial();
+    let (reaper, workers) = std::sync::mpsc::channel();
     gpui_platform::application().run(move |cx: &mut App| {
         fonts::install(cx);
         let bounds = Bounds::centered(None, layout::opening_size(), cx);
@@ -433,7 +435,7 @@ fn main() -> std::process::ExitCode {
             },
             move |window, cx| {
                 window.set_window_title("shepr");
-                cx.new(|cx| Desktop::new(initial, window, cx))
+                cx.new(|cx| Desktop::new(reaper, initial, window, cx))
             },
         );
         cx.spawn(async move |_| {
@@ -447,5 +449,8 @@ fn main() -> std::process::ExitCode {
         })
         .detach();
     });
+    for worker in workers.try_iter() {
+        let _result = worker.join();
+    }
     std::process::ExitCode::SUCCESS
 }

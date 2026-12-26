@@ -41,7 +41,6 @@
   Neither server saw authentication on a bad key. With umask 000 the
   prompt socket was 0600. Closing during a password prompt removed the
   socket and exited in 20 ms in the isolated build.
-- Pending main.rs edit while owned by other agents. Keep Close and voice
-  cancellation on release, send the worker handle through a channel and
-  join after the GPUI loop returns. Tested this in the isolated build.
-  See join.patch beside the trial logs.
+- On release, cancel voice, send Close and hand off the session worker.
+  Join after the GPUI event loop returns so detach and SSH cleanup cannot
+  hold up the window.
