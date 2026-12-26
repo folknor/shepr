@@ -19,6 +19,14 @@
 - The agy probe follows t3code's private home and active unified marker,
   CLI quota and auth log lookup. Only a digest crosses the wire. Never
   copy a private renewal back. This assumes reusable Google OAuth grants.
-  Confirm renewal with the loopback stand-in before closing the ticket.
 - Saw synthetic expired Claude, missing Codex and Gemini 5h at 51 percent
-  in both Xvfb captures. The TUI trial was interrupted. No live renewal.
+  in both Xvfb captures. Replayed the two login errors on a private PTY
+  with debug binaries from 87d4b507. A stand-in agy exchanged a synthetic
+  grant with a loopback server and renewed only the private copy. Saw
+  Gemini 5h at 50 percent. A switch to legacy during renewal discarded
+  that result and the retry showed the replacement's weekly 67 percent.
+  Checked source contents, selection and disposable directory removal.
+  No live agy login, rotating grant or real provider renewal tested.
+- t3code asks the Claude SDK and Codex app server for usage. Separately
+  its managed Codex login exchanges and saves rotating credentials under
+  a lease. Keep that out of these read-only Claude and Codex meters.
