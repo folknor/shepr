@@ -161,7 +161,7 @@ impl Desktop {
             .child("Commands")
     }
 
-    pub(super) fn with_menus(&mut self, root: Div, cx: &Context<'_, Self>) -> Div {
+    pub(super) fn with_menus(&mut self, mut root: Div, cx: &Context<'_, Self>) -> Div {
         let Some(surface) = &self.display.surface else {
             return root;
         };
@@ -192,6 +192,37 @@ impl Desktop {
                 .border_color(rgb(style.hover))
                 .max_w_full()
         };
+        if let Some((title, body)) = surface.destination.notice.as_deref() {
+            let dismiss = surface.destination.clone();
+            root = root.child(
+                card()
+                    .absolute()
+                    .top_3()
+                    .right_3()
+                    .w(px(440.))
+                    .max_h_full()
+                    .occlude()
+                    .child(
+                        div().flex().justify_between().child(title.clone()).child(
+                            div()
+                                .id("dismiss-card")
+                                .cursor_pointer()
+                                .text_color(rgb(accent))
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let _result =
+                                        this.actions.send(Action::Dispatch(dismiss.dismiss()));
+                                }))
+                                .child("Dismiss"),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("card-body")
+                            .overflow_y_scroll()
+                            .child(body.clone()),
+                    ),
+            );
+        }
         if !self.menus.open() && surface.destination.panel.is_none() {
             self.menus.revealed = None;
             return root;

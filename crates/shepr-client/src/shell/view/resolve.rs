@@ -231,9 +231,13 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
         // lifecycle banner in its place), which the card stays below.
         1
     };
-    let notice = state.notices.visible().map(|notice| NoticeCard {
-        rect: cards::notice_card_rect(layout.pane_surface, notice, notice_offset),
-    });
+    let notice = state
+        .notices
+        .visible()
+        .filter(|_| !state.config.native_window)
+        .map(|notice| NoticeCard {
+            rect: cards::notice_card_rect(layout.pane_surface, notice, notice_offset),
+        });
 
     // The overlay is laid out before anything is drawn. One that does not fit has no view,
     // and resolves no scroll, so it keeps the one it had.

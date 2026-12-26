@@ -92,6 +92,7 @@ pub(in crate::shell) struct Notices {
     visible: Option<ClientVisibleEndpointNotice>,
     boot_seen: HashSet<ClientEndpointNoticeKey>,
     boot_queue: VecDeque<ClientVisibleEndpointNotice>,
+    pub(in crate::shell) revision: u64,
     drawn_until: Option<std::time::Instant>,
 }
 
@@ -125,6 +126,7 @@ impl Notices {
         if self.visible.as_ref().is_none_or(|current| {
             current.key.endpoint_id == notice.key.endpoint_id && current.key.code == notice.key.code
         }) {
+            self.revision = self.revision.wrapping_add(1);
             self.drawn_until = None;
             self.visible = Some(notice);
             true
@@ -176,6 +178,7 @@ impl Notices {
         {
             self.boot_queue.push_front(notice);
         }
+        self.revision = self.revision.wrapping_add(1);
         self.drawn_until = None;
         self.visible = Some(ClientVisibleEndpointNotice {
             key,
@@ -238,6 +241,7 @@ impl Notices {
     /// Retire the visible card and show the next queued boot card, if any.
     pub(in crate::shell) fn advance(&mut self) {
         self.visible = self.boot_queue.pop_front();
+        self.revision = self.revision.wrapping_add(1);
         self.drawn_until = None;
     }
 

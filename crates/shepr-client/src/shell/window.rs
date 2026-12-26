@@ -326,6 +326,8 @@ pub struct WindowDestination {
     pub panel: Option<std::sync::Arc<WindowPanel>>,
     target: WindowTarget,
     pane: Option<PublicPaneId>,
+    notice_revision: u64,
+    pub notice: Option<std::sync::Arc<(String, String)>>,
     pub terminal: bool,
 }
 
@@ -338,6 +340,12 @@ impl PartialEq for WindowDestination {
     }
 }
 impl Eq for WindowDestination {}
+
+impl WindowDestination {
+    pub fn dismiss(&self) -> WindowAction {
+        WindowAction::DismissNotice(self.target.clone(), self.notice_revision)
+    }
+}
 
 pub enum WindowInput {
     Key(shepr_term::key::TerminalKey),
@@ -375,6 +383,7 @@ impl WindowFrame {
 pub struct WindowReceipt(WindowTarget, Box<super::view::FrameCommit>);
 
 pub enum WindowAction {
+    DismissNotice(WindowTarget, u64),
     Button(WindowDestination, Box<WindowButton>),
     Binding(WindowDestination, KeybindAction),
     WorkspaceMenu(WindowTarget, shepr_protocol::WorkspaceId),
@@ -503,6 +512,11 @@ impl ClientShellState {
                 target,
                 pane: self.focused_pane_id(),
                 panel: self.window_panel().map(std::sync::Arc::new),
+                notice_revision: self.notices.revision,
+                notice: self
+                    .window_view()
+                    .notice
+                    .map(|(a, b)| std::sync::Arc::new((a.to_owned(), b.to_owned()))),
                 terminal: self.overlay.is_none() && self.mode.is(ClientShellMode::Terminal),
             },
             modal_paste: self.modal_paste_target_active(),
@@ -629,6 +643,12 @@ impl ClientShellState {
                 self.open_workspace_context_menu(id, 0, 0);
                 outcome.repaint = true;
             }
+            WindowAction::DismissNotice(target, revision)
+                if shown(&target) && self.notices.revision == revision =>
+            {
+                self.notices.advance();
+                outcome.repaint = true;
+            }
             WindowAction::SelectMachine(id) => {
                 self.activate_endpoint(id, &mut outcome);
             }
@@ -740,6 +760,8 @@ mod tests {
         let dest = WindowDestination {
             target: target.clone(),
             pane: Some(pane),
+            notice_revision: 0,
+            notice: None,
             terminal: false,
             panel: None,
         };
