@@ -199,6 +199,10 @@ env_vocabulary! {
         PiCodingAgentDir => "PI_CODING_AGENT_DIR", PaneEnvPolicy::Allowed,
         /// `PI_CONFIG_DIR`: omp's config directory name under `HOME`.
         PiConfigDir => "PI_CONFIG_DIR", PaneEnvPolicy::Allowed,
+        /// Claude Code authentication inherited by the server.
+        ClaudeOauthToken => "CLAUDE_CODE_OAUTH_TOKEN", PaneEnvPolicy::Allowed,
+        /// Explicit API billing takes precedence over a login helper.
+        AnthropicApiKey => "ANTHROPIC_API_KEY", PaneEnvPolicy::Allowed,
         /// `CLAUDE_CONFIG_DIR`: Claude Code's config directory override.
         ClaudeConfigDir => "CLAUDE_CONFIG_DIR", PaneEnvPolicy::Allowed,
         /// `AGY_UNIFIED_LOGIN`: allow the unified Antigravity login selector.
@@ -471,7 +475,9 @@ impl EnvVar {
             | Self::Display
             | Self::NoColor => EnvKind::Presence,
             Self::SheprStartupCwd | Self::SheprAskpass => EnvKind::Handoff,
-            Self::Shell
+            Self::ClaudeOauthToken
+            | Self::AnthropicApiKey
+            | Self::Shell
             | Self::AgyUnifiedLogin
             | Self::Path
             | Self::GitCeilingDirectories
@@ -946,6 +952,8 @@ mod tests {
             (EnvVar::NoColor, "NO_COLOR", Presence),
             (EnvVar::PiCodingAgentDir, "PI_CODING_AGENT_DIR", Path),
             (EnvVar::PiConfigDir, "PI_CONFIG_DIR", Path),
+            (EnvVar::ClaudeOauthToken, "CLAUDE_CODE_OAUTH_TOKEN", Raw),
+            (EnvVar::AnthropicApiKey, "ANTHROPIC_API_KEY", Raw),
             (EnvVar::ClaudeConfigDir, "CLAUDE_CONFIG_DIR", Path),
             (EnvVar::AgyUnifiedLogin, "AGY_UNIFIED_LOGIN", Raw),
             (EnvVar::CodexHome, "CODEX_HOME", Path),

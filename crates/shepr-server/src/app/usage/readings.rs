@@ -90,6 +90,8 @@ fn failure_health(failure: FailureClass) -> Health {
 
 fn source_health(source: &SourceView) -> Health {
     match source.availability {
+        Availability::HelperFailed => Health::ClaudeHelperFailed,
+        Availability::TokenRefused => Health::TokenRefused,
         Availability::Expired => Health::Expired,
         Availability::Rejected => Health::Rejected,
         Availability::Denied => Health::Denied,
@@ -301,6 +303,13 @@ mod tests {
                 unavailable(Provider::Codex, Health::Missing, 0),
             ]
         );
+        for (problem, message) in [
+            (Availability::TokenRefused, "limits denied for token"),
+            (Availability::HelperFailed, "token command failed"),
+        ] {
+            snapshot.sources[1].availability = problem;
+            assert_eq!(project(&snapshot, UNIX_EPOCH)[0].health.message(), message);
+        }
         snapshot.sources[1].availability = Availability::Usable { expires_at: None };
         snapshot.sources[1].identity_health = Some(EndpointHealth::Failing {
             failure: FailureClass::Status(503),

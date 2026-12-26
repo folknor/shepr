@@ -22,7 +22,11 @@ Read returns the latest observation immediately.
 
 Start opens interactive Claude Code by default. Use
 `shepr drive start --agent codex bygg shepr 'Review the tests'` for Codex.
-Both take the first prompt as an argument. Status includes the agent.
+Master and the target Claude pane each use their own host's login.
+See Claude login in `shepr man config` for the hrafnar token command
+and application menu setup. Drive carries no credentials between hosts.
+
+Both agents take the first prompt as an argument. Status includes the agent.
 Only accepted for the exact submission confirms receipt by that agent.
 The origin identifies the original drive launch. The last_reply comes
 from Claude Stop or Codex turn completion and may predate the send.

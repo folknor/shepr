@@ -1,4 +1,5 @@
 pub(crate) mod app;
+pub mod claude;
 mod limits;
 pub(crate) mod logging;
 pub(crate) mod server;

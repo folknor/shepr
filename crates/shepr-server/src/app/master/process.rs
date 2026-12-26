@@ -112,7 +112,8 @@ fn child(location: &Location, program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 pub(super) fn prepare(location: &Location) -> io::Result<tokio::process::Child> {
-    child(location, "claude")
+    child(location, shepr_platform::launch_executable()?)
+        .arg(crate::claude::LAUNCH)
         .args([
             "-p",
             "--verbose",

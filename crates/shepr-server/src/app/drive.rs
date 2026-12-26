@@ -221,11 +221,20 @@ impl App {
             ),
         };
         args.extend(["--".into(), submission.message()]);
+        let program = if session.agent == Agent::Claude {
+            args.insert(0, crate::claude::LAUNCH.into());
+            self.claude_launcher
+                .as_deref()
+                .ok_or_else(|| invalid("cannot locate Claude launcher"))?
+                .to_owned()
+        } else {
+            session.agent.executable().to_owned()
+        };
         let outcome = self
             .create_workspace_with_agent(
                 &cwd,
                 self.headless_spawn_geometry(),
-                Some((session.agent.executable(), args)),
+                Some((&program, args)),
             )
             .map_err(|_| {
                 ApiError::new(ApiErrorCode::ServerUnavailable, "cannot create agent pane")

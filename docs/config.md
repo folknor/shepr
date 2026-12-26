@@ -574,6 +574,42 @@ shepr draws with the terminal's own default and ANSI colours.
 
 # server.toml
 
+## Claude login
+
+Master uses the local server's Claude Code. Drive starts and restored
+Claude panes use the server on the target host. Each looks for `claude`
+on the absolute entries of PATH, then in `~/.local/bin`. A command you type
+yourself in a shell still uses that shell's setup.
+
+If you already use hrafnar's global `claude_token_command`, there is nothing
+to add to either shepr file. On each host shepr reads
+`$XDG_CONFIG_HOME/hrafnar/config.toml` (normally
+`~/.config/hrafnar/config.toml`). The key in `[_hosts.HOST]` overrides
+`[_defaults]`. HOST is the short hostname, compared without case. An empty
+string in the host table disables the command. Project files never count.
+The hrafnar executable is optional.
+
+An inherited `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` keeps control.
+Otherwise shepr prefers a current saved Claude login. With a missing or
+expired login it runs the configured helper before launching Claude. Without
+a helper Claude handles its own login. A refusal after launch never triggers
+a second send.
+
+Use a noninteractive command that works from the application menu. It runs
+under `/bin/sh -c` in HOME with closed input and four seconds to finish.
+Use absolute paths for tools outside the desktop PATH. Keep the secret out
+of TOML. The command must print just one OAuth token. Only the launched
+Claude gets the result in its environment. A failed command stops that
+launch. Check the global file and helper on the named host.
+
+The limits meter checks the same source on credential reads while attached.
+It tries an external token directly on Anthropic's usage endpoint. A token
+can run Claude while lacking access to limits. "limits denied for token"
+means Anthropic refused that request. Signing in again to the saved account
+does not change the token's permissions. "token command failed" means
+shepr could not get the token. An external token's limits stay separate
+per host because shepr has no verified account identity for it.
+
 ## [terminal]
 
 | Setting | Type | Default | What it does |

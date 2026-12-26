@@ -37,6 +37,7 @@ pub use model::{
     CodexGroupId, CodexMeasurement, CodexWindow, EndpointHealth, FailureClass, IdentityProblem,
     Measurement, Plan, ReadFailure, RegistryHealth, SourceView, UsageSnapshot,
 };
+pub use reader::{ClaudeLogin, active_claude_login};
 pub use source::{
     DiscoveredSource, Provider, SourceLocator, SourceOrigin, Unresolved, resolve_config_directory,
 };

@@ -49,22 +49,21 @@ pub(crate) trait UsageIo: Send + Sync + 'static {
 
 /// The real filesystem and straumr.
 pub(crate) struct SystemIo {
-    user_agent: String,
-}
-
-impl SystemIo {
-    pub(crate) fn new(user_agent: String) -> Self {
-        Self { user_agent }
-    }
+    config: UsageConfig,
 }
 
 impl UsageIo for SystemIo {
     fn read(&self, locator: &SourceLocator) -> ReadResult {
-        crate::reader::read_source(locator)
+        let file = crate::reader::read_source(locator);
+        if locator.provider == Provider::Claude {
+            let login = (self.config.claude_login)(&locator.directory, file.active_login());
+            return file.with_login(login);
+        }
+        file
     }
 
     fn fetch(&self, request: Request) -> Outcome {
-        crate::transport::fetch(&request, &self.user_agent)
+        crate::transport::fetch(&request, &self.config.user_agent)
     }
 }
 
@@ -133,6 +132,8 @@ impl ControlShared {
 
 /// What the server configures.
 pub struct UsageConfig {
+    /// Runs on a bounded reader, with the directory and saved login status.
+    pub claude_login: fn(&std::path::Path, bool) -> crate::ClaudeLogin,
     /// The honest User-Agent sent with every request (`shepr/<version>`).
     pub user_agent: String,
     /// Where remembered sources live; `None` remembers nothing across runs.
@@ -151,8 +152,9 @@ impl UsageWorker {
     /// Starts a worker. `wake` is called, on the worker's thread, after each
     /// new snapshot is published; it must not block (a `try_send`).
     pub fn start(config: UsageConfig, wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
-        let io = Arc::new(SystemIo::new(config.user_agent));
-        Self::start_with(io, config.registry, Timing::default(), Box::new(wake))
+        let registry = config.registry.clone();
+        let io = Arc::new(SystemIo { config });
+        Self::start_with(io, registry, Timing::default(), Box::new(wake))
     }
 
     pub(crate) fn start_with(
@@ -278,6 +280,7 @@ enum SourceReadState {
     ApiKey,
     Unsupported,
     MissingProfileScope,
+    HelperFailed,
     Failed(ReadFailure),
 }
 
@@ -806,8 +809,11 @@ impl Worker {
                     .map(|credential| credential.generation);
                 source.failing_since = None;
                 source.state = match other {
+                    ParsedCredentials::HelperFailed => SourceReadState::HelperFailed,
                     ParsedCredentials::LoggedOut => SourceReadState::LoggedOut,
-                    ParsedCredentials::MissingProfileScope => SourceReadState::MissingProfileScope,
+                    ParsedCredentials::MissingProfileScope(_) => {
+                        SourceReadState::MissingProfileScope
+                    }
                     ParsedCredentials::ApiKey => SourceReadState::ApiKey,
                     ParsedCredentials::Unsupported | ParsedCredentials::Usable(_) => {
                         SourceReadState::Unsupported
@@ -887,7 +893,9 @@ impl Worker {
                 plan: None,
             });
         state.plan = plan;
-        if let Some(identity) = codex_identity {
+        if first.external {
+            state.identity = Identity::Unresolved(IdentityProblem::ExternalToken);
+        } else if let Some(identity) = codex_identity {
             state.identity = identity;
         }
         self.ensure_account_for(generation);
@@ -1659,6 +1667,7 @@ impl Worker {
         match source.state {
             SourceReadState::NotYetRead => Availability::NotYetRead,
             SourceReadState::Missing => Availability::Missing,
+            SourceReadState::HelperFailed => Availability::HelperFailed,
             SourceReadState::LoggedOut => Availability::LoggedOut,
             SourceReadState::MissingProfileScope => Availability::MissingProfileScope,
             SourceReadState::ApiKey => Availability::ApiKey,
@@ -1668,7 +1677,12 @@ impl Worker {
                 let Some(credential) = &source.credential else {
                     return Availability::NotYetRead;
                 };
-                if self.rejected.contains(credential.generation) {
+                if credential.external
+                    && (self.rejected.contains(credential.generation)
+                        || self.denied.contains(credential.generation))
+                {
+                    Availability::TokenRefused
+                } else if self.rejected.contains(credential.generation) {
                     Availability::Rejected
                 } else if self.denied.contains(credential.generation) {
                     Availability::Denied

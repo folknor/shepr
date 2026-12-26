@@ -19,6 +19,43 @@ pub(crate) enum ReadResult {
     Failed(ReadFailure),
 }
 
+/// The server supplies a token only for the active Claude directory.
+pub enum ClaudeLogin {
+    File,
+    Token(Vec<u8>),
+    HelperFailed,
+    ApiKey,
+}
+
+impl ReadResult {
+    pub(crate) fn active_login(&self) -> bool {
+        let expiry = match self {
+            Self::Parsed(ParsedCredentials::Usable(c)) => c.expires_at,
+            Self::Parsed(ParsedCredentials::MissingProfileScope(expiry)) => *expiry,
+            _ => return false,
+        };
+        expiry.is_none_or(|t| t > std::time::SystemTime::now())
+    }
+
+    pub(crate) fn with_login(self, login: ClaudeLogin) -> Self {
+        Self::Parsed(match login {
+            ClaudeLogin::File => return self,
+            ClaudeLogin::Token(bytes) => crate::credentials::external_claude(bytes),
+            ClaudeLogin::HelperFailed => ParsedCredentials::HelperFailed,
+            ClaudeLogin::ApiKey => ParsedCredentials::ApiKey,
+        })
+    }
+}
+
+/// Check the same file and expiry that the meter uses before launching Claude.
+pub fn active_claude_login(directory: std::path::PathBuf) -> bool {
+    read_source(&SourceLocator {
+        provider: crate::Provider::Claude,
+        directory,
+    })
+    .active_login()
+}
+
 /// Reads and parses `locator`'s credentials file. A symlink is followed; the
 /// object opened must be a regular file owned by this user, checked on the
 /// opened object itself, and a FIFO or device there is refused without
@@ -56,6 +93,19 @@ pub(crate) fn read_source(locator: &SourceLocator) -> ReadResult {
 mod tests {
     use super::*;
     use crate::source::Provider;
+
+    #[test]
+    fn inference_and_profile_access_are_separate() {
+        for (bytes, active) in [
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":0}}"#.as_slice(), false),
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:inference"]}}"#.as_slice(), true),
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:inference"],"expiresAt":0}}"#.as_slice(), false),
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:profile"]}}"#.as_slice(), true),
+        ] {
+            let parsed=crate::credentials::parse(Provider::Claude,bytes).expect("fixture");
+            assert_eq!(ReadResult::Parsed(parsed).active_login(),active);
+        }
+    }
 
     #[test]
     fn a_missing_file_a_fifo_and_a_torn_write_are_told_apart() {

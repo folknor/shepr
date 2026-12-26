@@ -97,6 +97,8 @@ pub(crate) struct App {
     state: AppState,
     master: Option<master::Worker>,
     master_approve_all: bool,
+    /// Resolve once, so launching a pane never stats the install directory.
+    claude_launcher: Option<String>,
     drive: drive::Sessions,
     clock: AppClock,
     terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry,
@@ -236,6 +238,9 @@ impl App {
             pane_teardowns,
             pane_launcher,
             master: None,
+            claude_launcher: shepr_platform::launch_executable()
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok()),
             master_approve_all: config.session().master_approve_all,
             paths,
             restore_notice,

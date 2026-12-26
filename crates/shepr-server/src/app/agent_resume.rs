@@ -220,7 +220,17 @@ impl App {
         now: Instant,
     ) -> AttemptOutcome {
         // Quote the planner's validated command before typing it into the shell.
-        let resume_command = plan.to_shell_command();
+        let mut resume_command = plan.to_shell_command();
+        if plan.agent() == shepr_agent::Agent::Claude
+            && let Some(args) = resume_command.strip_prefix("claude ")
+            && let Some(path) = self.claude_launcher.as_deref()
+        {
+            resume_command = format!(
+                "{} {} {args}",
+                shepr_core::shell_quote::quote(path),
+                crate::claude::LAUNCH
+            );
+        }
         shepr_platform::structured_log!(
             INFO, event = agent.resume, outcome = Started,
             public_pane_id = %public_id,

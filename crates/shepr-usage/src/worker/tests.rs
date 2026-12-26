@@ -7,6 +7,7 @@ use base64::Engine as _;
 /// queued outcomes by URL (the last one repeats).
 #[derive(Default)]
 struct FakeIo {
+    external: bool,
     files: Mutex<HashMap<SourceLocator, Vec<u8>>>,
     outcomes: Mutex<HashMap<&'static str, VecDeque<Outcome>>>,
     requests: Mutex<Vec<SeenRequest>>,
@@ -41,6 +42,10 @@ impl FakeIo {
 
 impl UsageIo for FakeIo {
     fn read(&self, locator: &SourceLocator) -> ReadResult {
+        if self.external && locator.provider == Provider::Claude {
+            return ReadResult::Missing
+                .with_login(crate::ClaudeLogin::Token(b"test-external".to_vec()));
+        }
         match self.files.lock().expect("files").get(locator) {
             Some(bytes) => match crate::credentials::parse(locator.provider, bytes) {
                 Ok(parsed) => ReadResult::Parsed(parsed),
@@ -815,4 +820,48 @@ fn claude_zero_expiry_and_missing_profile_access_never_poll() {
         br#"{"claudeAiOauth":{"accessToken":"test","expiresAt":0,"scopes":["user:inference"]}}"#,
     );
     check(Availability::MissingProfileScope);
+}
+
+#[test]
+fn external_claude_goes_straight_to_usage_and_keeps_refusals_local() {
+    for status in [200, 401, 403] {
+        let io = Arc::new(FakeIo {
+            external: true,
+            ..FakeIo::default()
+        });
+        let response = if status == 200 {
+            Outcome::Success(serde_json::json!({"five_hour":{"utilization":24}}))
+        } else {
+            Outcome::Status {
+                status,
+                retry_after: RetryAfter::None,
+            }
+        };
+        io.respond(claude_api::USAGE_URL, vec![response]);
+        let worker = start(&io);
+        worker.set_sources(vec![source(Provider::Claude, "/home/u/.claude")]);
+        worker.set_active(true);
+        let snapshot = wait_for(&worker, "external token result", |s| {
+            if status == 200 {
+                s.accounts.iter().any(|a| a.measurement.is_some())
+            } else {
+                s.sources
+                    .iter()
+                    .any(|s| s.availability == Availability::TokenRefused)
+            }
+        });
+        assert!(
+            snapshot
+                .accounts
+                .iter()
+                .all(|a| a.key.fingerprint().is_none())
+        );
+        let requests = io.requests();
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url == claude_api::USAGE_URL && r.bearer == b"test-external")
+        );
+    }
 }

@@ -243,6 +243,8 @@ pub enum Availability {
     /// A credential shape or token kind this cannot use.
     Unsupported,
     MissingProfileScope,
+    HelperFailed,
+    TokenRefused,
     /// No credentials file.
     Missing,
     /// The file could not be read or parsed. Requests stopped at the first
@@ -274,6 +276,8 @@ pub enum IdentityProblem {
     IdTokenMismatch,
     /// Claude: `/profile` lacked the account or organization uuid.
     ProfileIncomplete,
+    /// An external token is tried directly on usage, without profile access.
+    ExternalToken,
 }
 
 impl AccountKey {

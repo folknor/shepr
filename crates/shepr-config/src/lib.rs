@@ -1,4 +1,5 @@
 mod agent;
+pub mod claude;
 mod diagnostic;
 mod io;
 mod keybinding_table;

@@ -2,6 +2,12 @@
 
 use std::time::Duration;
 
+/// Leave time in the five second usage read for file IO and cleanup.
+pub(crate) const CLAUDE_HELPER_TIMEOUT: Duration = Duration::from_secs(4);
+/// Reject noisy helpers and follow hrafnar's minimum token length.
+pub(crate) const CLAUDE_TOKEN_BYTES: usize = 4096;
+pub(crate) const CLAUDE_TOKEN_MIN: usize = 32;
+
 // ---------------------------------------------------------------------------
 // Session saves and checkpoints
 // ---------------------------------------------------------------------------

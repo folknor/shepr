@@ -1,14 +1,10 @@
 # `USAGE-CHECK`
 
-- The default Claude Code login file on plantasjen was last modified
-  2026-07-22. Its OAuth expiry was zero on 2026-12-26. Even with profile
-  access this is expired by shepr's millisecond comparison. Sign in again
-  in Claude Code on plantasjen with the intended subscription. No live
-  provider requests or changes to either login. Checked file metadata,
-  expected field names and expiry only. The old UI did show expired
-  logins but suppressed signed-out and unsupported ones. A login without
-  profile access takes the unsupported path before the expiry check.
-  The metadata alone cannot distinguish those earlier exits.
+- The zero expiry observed on plantasjen
+  described only the default saved file. It said nothing about the owner's
+  external OAuth token. The host has a hrafnar token command. The earlier
+  recommendation to sign in again was unwarranted. No live request was
+  made in that original investigation.
 - Both clients show host-specific reasons, including profile access,
   and a missing file once per absent provider. An empty default directory
   alongside an override does not create a second account. Keep Claude and Codex

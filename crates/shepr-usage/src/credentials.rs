@@ -31,6 +31,7 @@ impl Generation {
 /// The usable result of parsing a credential file.
 #[derive(Debug, Clone)]
 pub(crate) struct Credential {
+    pub(crate) external: bool,
     pub(crate) provider: Provider,
     pub(crate) generation: Generation,
     pub(crate) access_token: Secret,
@@ -71,7 +72,8 @@ pub(crate) enum ParsedCredentials {
     ApiKey,
     /// The file is well formed JSON but not a shape this reads.
     Unsupported,
-    MissingProfileScope,
+    MissingProfileScope(Option<SystemTime>),
+    HelperFailed,
 }
 
 /// Why a credential file could not be parsed. A parse failure may be a
@@ -166,6 +168,20 @@ fn token(value: Option<String>) -> Option<Secret> {
         .map(|token| Secret::new(token.into_bytes()))
 }
 
+pub(crate) fn external_claude(bytes: Vec<u8>) -> ParsedCredentials {
+    let routing = Routing::default();
+    let generation = generation(Provider::Claude, &bytes, &routing, "external-oauth");
+    ParsedCredentials::Usable(Credential {
+        external: true,
+        provider: Provider::Claude,
+        generation,
+        access_token: Secret::new(bytes),
+        expires_at: None,
+        routing,
+        identity: IdentityHints::default(),
+    })
+}
+
 fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
     let Some(oauth) = file.oauth else {
         return ParsedCredentials::LoggedOut;
@@ -185,14 +201,15 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
         .map_or_else(Vec::new, |scopes| {
             scopes.iter().filter_map(Value::as_str).collect()
         });
-    // A token minted without the profile scope (`claude setup-token`) cannot
-    // read usage; it is not a credential this tracker can use.
+    // A file without profile scope cannot supply our profile lookup.
+    // It may still be a current login for inference.
     if !scopes.is_empty() && !scopes.contains(&"user:profile") {
-        return ParsedCredentials::MissingProfileScope;
+        return ParsedCredentials::MissingProfileScope(expires_at);
     }
     let routing = Routing::default();
     let generation = generation(Provider::Claude, access_token.expose(), &routing, "oauth");
     ParsedCredentials::Usable(Credential {
+        external: false,
         provider: Provider::Claude,
         generation,
         access_token,
@@ -275,6 +292,7 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         auth_mode.as_deref().unwrap_or(""),
     );
     ParsedCredentials::Usable(Credential {
+        external: false,
         provider: Provider::Codex,
         generation,
         access_token,
@@ -379,7 +397,7 @@ mod tests {
                 Provider::Claude,
                 br#"{"claudeAiOauth":{"accessToken":"t","scopes":["user:inference"]}}"#
             ),
-            Ok(ParsedCredentials::MissingProfileScope)
+            Ok(ParsedCredentials::MissingProfileScope(None))
         ));
         assert_eq!(
             parse(Provider::Claude, b"{\"claudeAiOauth\":").err(),

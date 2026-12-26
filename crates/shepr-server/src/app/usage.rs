@@ -119,6 +119,7 @@ impl App {
     /// a worker that cannot start leaves tracking off, logged.
     pub(crate) fn start_usage_tracking(&mut self) {
         let config = UsageConfig {
+            claude_login: crate::claude::meter,
             user_agent: format!("shepr/{}", env!("CARGO_PKG_VERSION")),
             registry: Some(self.paths.usage_sources_path()),
         };

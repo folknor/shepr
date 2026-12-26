@@ -30,6 +30,11 @@ macro_rules! eprintln {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new(shepr_server::claude::LAUNCH)) {
+        eprintln!("{}", shepr_server::claude::exec(args));
+        return ExitCode::FAILURE;
+    }
     // First, before anything can take long: the server outlives the terminal
     // or shell that launched it, so a hangup must not reach its default action
     // before the signal task that logs and ignores it exists.
