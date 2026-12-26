@@ -22,4 +22,13 @@
   The GUI and worker added 53.2 seconds and 49 MiB. A CLI edit took 15.4
   seconds across all four. Separate brokkr build times exclude lock waits,
   stamping and publishing. Portable x86-64, wild, 16 compiler threads.
-  Finish the incremental comparison and report to shepr#10 after landing.
+- At 87d4b507 repeated the isolated menu launch with voice, verified
+  GTK icon loading, server compatibility, live layout and four notices.
+  A paced ALSA file input replayed npsc-short with local models. The
+  Norwegian transcript appeared in the pane without submission. Inspected
+  Bash and Nano too. No microphone trial. Keep the release CLI outside
+  XDG_RUNTIME_DIR or its name collides with the shepr socket directory.
+- Reported to shepr#10. Cold and CLI edit took 95.1 and 15.8 seconds
+  with incremental off, 86.7 and 5.1 with it on. Target space grew from
+  1478 to 2586 MiB. One run each, same portable flags as above. Left
+  the profile and ticket decision to the owner.
