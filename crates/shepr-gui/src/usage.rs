@@ -5,7 +5,7 @@ use crate::{
     sidebar::{line, muted, title},
 };
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
-use shepr_client::usage::{Account, remaining_minutes, scope_label};
+use shepr_client::usage::{Account, remaining_minutes, reply_age, scope_label};
 use shepr_layout::Style;
 use shepr_protocol::usage::{Health, Window};
 
@@ -64,6 +64,7 @@ fn notice(a: &Account) -> Option<(&'static str, bool)> {
         Health::InvalidFile | Health::Unreadable | Health::LoggedOut => "! Login",
         Health::Missing => "Sign in",
         Health::Pending => "Checking",
+        Health::AwaitingReply => "After Master reply",
         Health::Current if a.reading.missing_percent_reason().is_some() => "No limits",
         Health::Current if a.hosts.iter().any(|(_, h)| *h != Health::Current) => "Check host",
         Health::Current => return None,
@@ -74,8 +75,8 @@ fn notice(a: &Account) -> Option<(&'static str, bool)> {
 
 fn explanation(health: Health) -> String {
     let advice = match health {
-        Health::TokenRefused => {
-            "Check usage access for the external token. Claude may still work. Check user:profile or use a login with limits access."
+        Health::AwaitingReply => {
+            return "This login does not report limits by itself. Figures appear when shepr sees them in the next Claude reply to Master.".into();
         }
         Health::MissingProfileScope => "Use a login with user:profile for limits.",
         Health::ClaudeHelperFailed => {
@@ -128,6 +129,9 @@ fn details(a: &Account, style: Style) -> Div {
             .child(
                 line()
                     .child(div().flex_1().child(name))
+                    .when_some(reply_age(w, sample.minute), |d, age| {
+                        d.child(muted(style).mr_2().child(format!("seen {age}")))
+                    })
                     .child(
                         div()
                             .text_color(rgb(color))
@@ -197,6 +201,9 @@ fn summary(a: &Account, style: Style) -> Div {
                             .text_color(rgb(color))
                             .child(left.map_or_else(|| "?".into(), |v| format!("{v}%"))),
                     )
+                    .when_some(reply_age(w, a.reading.minute), |d, age| {
+                        d.child(format!(" {age}"))
+                    })
                     .flex(),
             );
         }
@@ -318,26 +325,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_notice_distinguishes_login_failure_from_usage_refusal() {
+    fn account_notice_distinguishes_login_failure_from_waiting_for_reply() {
         use shepr_protocol::usage::{Provider, Reading};
         let mut a = Account {
             label: "?1".into(),
-            hosts: vec![("one".into(), Health::TokenRefused)],
+            hosts: vec![("one".into(), Health::AwaitingReply)],
             reading: Reading {
                 provider: Provider::Claude,
                 identity: None,
-                health: Health::TokenRefused,
+                health: Health::AwaitingReply,
                 minute: 0,
                 observed_at: None,
                 windows: vec![],
             },
         };
-        assert_eq!(notice(&a), Some(("No limits", false)));
-        assert!(explanation(Health::TokenRefused).contains("Claude may still work"));
+        assert_eq!(notice(&a), Some(("After Master reply", false)));
+        assert!(explanation(Health::AwaitingReply).contains("next Claude reply"));
         a.reading.health = Health::Current;
         a.hosts.push(("two".into(), Health::Current));
         assert_eq!(notice(&a), Some(("No limits", false)));
         a.reading.windows.push(Window {
+            reply_at: None,
             scope: shepr_protocol::usage::Scope::Main,
             seconds: Some(18000),
             remaining_percent: Some(0),
@@ -351,6 +359,7 @@ mod tests {
     #[test]
     fn scoped_budget_expires_without_claiming_a_refill() {
         let w = Window {
+            reply_at: None,
             scope: shepr_protocol::usage::Scope::Sonnet,
             seconds: Some(604800),
             remaining_percent: Some(0),

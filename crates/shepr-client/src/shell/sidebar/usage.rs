@@ -3,7 +3,7 @@ use crate::shell::presentation::text::{display_width, put_text, truncate_end};
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use shepr_protocol::usage::{Health, Reading, Scope, Window};
 
-use crate::usage::{Account, merge, remaining_minutes, scope_label};
+use crate::usage::{Account, merge, remaining_minutes, reply_age, scope_label};
 pub(super) struct Panel {
     area: Rect,
     accounts: Vec<Account>,
@@ -51,9 +51,9 @@ pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
         .height
         .saturating_sub(crate::limits::AGENT_PANEL_HEADER_ROWS + 1);
     let height = available.min(
-        u16::try_from(accounts.len())
-            .unwrap_or(u16::MAX)
-            .saturating_mul(2),
+        accounts
+            .iter()
+            .fold(0u16, |sum, a| sum.saturating_add(rows_for(&a.reading))),
     );
     area.height -= height;
     Panel {
@@ -89,6 +89,16 @@ fn limit_label(window: &Window) -> String {
         Scope::Other => "other",
     };
     label.to_owned()
+}
+
+fn rows_for(reading: &Reading) -> u16 {
+    if reading.health == Health::AwaitingReply
+        || reading.windows.len() > 1 && reading.windows[0].reply_at.is_some()
+    {
+        3
+    } else {
+        2
+    }
 }
 
 fn summary(reading: &Reading) -> String {
@@ -136,7 +146,8 @@ impl Panel {
         for (index, account) in self.accounts.iter().enumerate() {
             let left = self.accounts.len() - index;
             let room = area.bottom().saturating_sub(y);
-            if room < 2 || (room == 2 && left > 1) {
+            let rows = rows_for(&account.reading);
+            if room < rows || (room == rows && left > 1) {
                 if room > 0 {
                     line(y, &format!("+{left} usage"), inputs.palette.overlay0);
                 }
@@ -156,8 +167,25 @@ impl Panel {
                 title = format!("{} {id} {hosts}", &provider[..2]);
             }
             line(y, &title, inputs.palette.text);
-            line(y + 1, &summary(r), inputs.palette.accent);
-            y += 2;
+            if r.health == Health::AwaitingReply {
+                line(y + 1, "No automatic limits", inputs.palette.accent);
+                line(y + 2, "See next Master reply", inputs.palette.accent);
+            } else if r.windows.first().is_some_and(|w| w.reply_at.is_some()) {
+                for (row, w) in (y + 1..y + rows).zip(&r.windows) {
+                    let age = reply_age(w, r.minute).unwrap_or_default();
+                    let left = w
+                        .remaining_percent
+                        .map_or_else(|| "?".into(), |n| format!("{n}%"));
+                    line(
+                        row,
+                        &format!("{} {left} left {age}", limit_label(w)),
+                        inputs.palette.accent,
+                    );
+                }
+            } else {
+                line(y + 1, &summary(r), inputs.palette.accent);
+            }
+            y += rows;
         }
     }
 }
@@ -177,6 +205,7 @@ mod tests {
             observed_at: Some(at),
             health: Health::Current,
             windows: vec![Window {
+                reply_at: None,
                 scope: Scope::Main,
                 seconds: Some(604800),
                 remaining_percent: Some(81),
@@ -235,6 +264,34 @@ mod tests {
         let rows = merge([("a", samples.as_slice())].into_iter());
         assert_eq!(rows[0].label, "010101");
         assert_eq!(rows[1].label, "010102");
+    }
+
+    #[test]
+    fn usage_sidebar_keeps_reply_ages_on_their_own_hosts_and_windows() {
+        let (mut state, remote) = state_with_remote();
+        let mut r = sample(1, 600);
+        r.provider = Provider::Claude;
+        r.identity = None;
+        r.windows[0].reply_at = Some(60);
+        r.windows.push(Window {
+            reply_at: Some(600),
+            seconds: Some(18000),
+            remaining_percent: Some(0),
+            ..r.windows[0].clone()
+        });
+        state.edit_endpoint_snapshot(&ClientEndpointId::Local, |s| s.usage = vec![r.clone()]);
+        r.windows.clear();
+        r.health = Health::AwaitingReply;
+        state.edit_endpoint_snapshot(&remote, |s| s.usage = vec![r]);
+        let rows = frame_rows(&state.compose(120, 40).expect("frame")).join("\n");
+        for text in [
+            "7d 81% left 9m ago",
+            "5h 0% left now",
+            "No automatic limits",
+            "See next Master reply",
+        ] {
+            assert!(rows.contains(text), "{rows}");
+        }
     }
 
     #[test]

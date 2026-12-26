@@ -29,11 +29,9 @@ server does not install resume hooks.
 
 ## Limits
 
-The worker tries an external token at /api/oauth/usage directly. Profile
-lookup could itself require a scope that token lacks. Without a verified
-identity the reading stays separate by host. An HTTP 401 or 403 stops
-polling that generation and both clients say "limits denied for token".
-A helper failure has its own message. Neither diagnoses a saved login.
+`CLAUDE-LIMITS` supersedes the original direct external token probe.
+The worker now skips HTTP for these logins and the server matches
+Master reply windows by the exact launch generation.
 
 t3code's ClaudeProvider requests the SDK's experimental usage operation
 (get_usage) and reads rate_limits_available and rate_limits. Its separate

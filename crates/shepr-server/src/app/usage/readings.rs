@@ -30,6 +30,79 @@ fn remaining(used: Option<f64>) -> Option<u8> {
         .then(|| (100.0 - used).round() as u8)
 }
 
+/// In-memory only. At most two windows per launch generation, including
+/// replies that arrive before the credential reader or while detached.
+#[derive(Clone, Default)]
+pub(in crate::app) struct ReplyLimits(std::sync::Arc<std::sync::Mutex<Vec<ReplyWindow>>>);
+
+struct ReplyWindow {
+    digest: [u8; 32],
+    window: Window,
+}
+
+impl ReplyLimits {
+    pub(in crate::app) fn record(
+        &self,
+        digest: [u8; 32],
+        info: &serde_json::Value,
+        now: SystemTime,
+    ) {
+        let Some(at) = epoch(now) else { return };
+        // As in t3code's claudeUsageLimits.ts (MIT), only stream events
+        // use fractions. get_usage and direct responses use percentages.
+        for (kind, seconds) in [("five_hour", 18000), ("seven_day", 604800)] {
+            let parse = |v: &serde_json::Value| {
+                let fraction = v["utilization"].as_f64()?;
+                let reset = v["resetsAt"].as_u64()?;
+                if !(0.0..=1.0).contains(&fraction) || reset <= at || reset - at > seconds {
+                    return None;
+                }
+                Some(Window {
+                    reply_at: Some(at),
+                    scope: Scope::Main,
+                    seconds: Some(seconds),
+                    remaining_percent: remaining(Some(fraction * 100.0)),
+                    reset_at: Some(reset),
+                })
+            };
+            let Some(window) = parse(&info["unifiedWindows"][kind]).or_else(|| {
+                (info["rateLimitType"] == kind)
+                    .then(|| parse(info))
+                    .flatten()
+            }) else {
+                continue;
+            };
+            let mut cache = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.retain(|entry| {
+                entry.window.reset_at > Some(at)
+                    && !(entry.digest == digest && entry.window.seconds == Some(seconds))
+            });
+            cache.push(ReplyWindow { digest, window });
+            if cache.len() > crate::limits::MASTER_ACTIVE * 2 {
+                cache.remove(0);
+            }
+        }
+    }
+
+    fn windows(&self, digest: [u8; 32], now: u64) -> Vec<Window> {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|entry| entry.window.reset_at > Some(now));
+        let mut result: Vec<_> = cache
+            .iter()
+            .filter(|entry| entry.digest == digest)
+            .map(|entry| entry.window.clone())
+            .collect();
+        result.sort_by_key(|w| w.seconds);
+        result
+    }
+}
+
 fn windows(measurement: &Measurement) -> Vec<Window> {
     match measurement {
         Measurement::Claude(m) => m
@@ -50,6 +123,7 @@ fn windows(measurement: &Measurement) -> Vec<Window> {
                     _ => Scope::Other,
                 };
                 Window {
+                    reply_at: None,
                     scope,
                     seconds: limit.duration.map(|d| d.as_secs()),
                     remaining_percent: remaining(limit.used_percent),
@@ -67,6 +141,7 @@ fn windows(measurement: &Measurement) -> Vec<Window> {
                     Scope::Other
                 };
                 g.primary.iter().chain(&g.secondary).map(move |w| Window {
+                    reply_at: None,
                     scope,
                     seconds: w.limit_window.map(|d| d.as_secs()),
                     remaining_percent: remaining(w.used_percent),
@@ -91,7 +166,6 @@ fn failure_health(failure: FailureClass) -> Health {
 fn source_health(source: &SourceView) -> Health {
     match source.availability {
         Availability::HelperFailed => Health::ClaudeHelperFailed,
-        Availability::TokenRefused => Health::TokenRefused,
         Availability::Expired => Health::Expired,
         Availability::Rejected => Health::Rejected,
         Availability::Denied => Health::Denied,
@@ -208,6 +282,7 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
         .map(|b| {
             let reset_at = b.reset.and_then(epoch);
             Window {
+                reply_at: None,
                 scope: match b.family {
                     Family::Gemini => Scope::Gemini,
                     Family::ThirdParty => Scope::ThirdParty,
@@ -234,14 +309,34 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
     }
 }
 
-pub(super) fn project(snapshot: &UsageSnapshot, now: SystemTime) -> Vec<Reading> {
+pub(super) fn project(
+    snapshot: &UsageSnapshot,
+    now: SystemTime,
+    replies: &ReplyLimits,
+) -> Vec<Reading> {
     let minute = epoch(now).unwrap_or_default() / 60;
     // A previous login's cached sample no longer describes this host.
     let mut readings: Vec<_> = snapshot
         .accounts
         .iter()
         .filter(|a| !a.sources.is_empty())
-        .map(|a| account(a, minute, &snapshot.sources))
+        .map(|a| {
+            let mut reading = account(a, minute, &snapshot.sources);
+            if a.has_usable_credential
+                && a.identity_problem == Some(shepr_usage::IdentityProblem::ExternalToken)
+                && let shepr_usage::AccountKey::Unresolved { generation, .. } = a.key
+            {
+                reading.windows =
+                    replies.windows(generation.local_digest(), epoch(now).unwrap_or_default());
+                reading.observed_at = reading.windows.iter().filter_map(|w| w.reply_at).max();
+                reading.health = if reading.windows.is_empty() {
+                    Health::AwaitingReply
+                } else {
+                    Health::Current
+                };
+            }
+            reading
+        })
         .collect();
     for source in &snapshot.sources {
         if source.account.is_some() {
@@ -277,6 +372,90 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn reply_windows_match_only_the_launch_generation_and_expire_independently() {
+        use serde_json::json;
+        let replies = ReplyLimits::default();
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let generation = shepr_usage::Generation::external_claude(b"fixture");
+        let digest = generation.local_digest();
+        let snapshot = UsageSnapshot {
+            accounts: vec![AccountView {
+                key: AccountKey::Unresolved {
+                    provider: shepr_usage::Provider::Claude,
+                    generation,
+                },
+                plan: Default::default(),
+                measurement: None,
+                has_usable_credential: true,
+                usage: EndpointHealth::Pending,
+                profile: None,
+                sources: vec![shepr_usage::SourceLocator {
+                    provider: shepr_usage::Provider::Claude,
+                    directory: "fixture".into(),
+                }],
+                identity_problem: Some(shepr_usage::IdentityProblem::ExternalToken),
+            }],
+            ..Default::default()
+        };
+        let read = |seconds| project(&snapshot, at(seconds), &replies).remove(0);
+        let weekly = json!({"status":"allowed_warning","rateLimitType":"seven_day",
+            "utilization":0.92, "resetsAt":5001,
+            "unifiedWindows":{"seven_day":{"utilization":0.92,"resetsAt":5001,"status":"allowed_warning"}}});
+        replies.record([1; 32], &weekly, at(20));
+        assert_eq!(read(30).health, Health::AwaitingReply);
+        replies.record(digest, &weekly, at(60));
+        let first = read(60);
+        assert_eq!(first.identity, None);
+        assert_eq!(first.windows.len(), 1);
+        assert_eq!(first.windows[0].remaining_percent, Some(8));
+        replies.record(
+            digest,
+            &json!({"rateLimitType":"five_hour","utilization":1,"resetsAt":301}),
+            at(120),
+        );
+        replies.record(
+            digest,
+            &json!({"unifiedWindows":{"seven_day":{"utilization":92,"resetsAt":5001}}}),
+            at(180),
+        );
+        let both = read(300);
+        assert_eq!(both.windows.len(), 2);
+        assert_eq!(both.windows[0].remaining_percent, Some(0));
+        assert_eq!(both.windows[0].reply_at, Some(120));
+        assert_eq!(both.windows[1].reply_at, Some(60));
+        assert_eq!(read(301).windows, first.windows);
+        assert_eq!(read(4900).health, Health::Current);
+        assert_eq!(read(5001).health, Health::AwaitingReply);
+        assert!(read(5001).windows.is_empty());
+    }
+
+    #[test]
+    fn unified_windows_take_priority_and_omit_unusable_figures() {
+        let cache = ReplyLimits::default();
+        let event = serde_json::json!({
+            "rateLimitType":"seven_day","utilization":0.3,"resetsAt":901,
+            "unifiedWindows":{
+                "seven_day":{"utilization":0.4,"resetsAt":901},
+                "five_hour":{"utilization":0.0,"resetsAt":201},
+                "other":{"utilization":0.8,"resetsAt":201}
+            }
+        });
+        cache.record([1; 32], &event, UNIX_EPOCH);
+        let windows = cache.windows([1; 32], 0);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].remaining_percent, Some(100));
+        assert_eq!(windows[1].remaining_percent, Some(60));
+        cache.record(
+            [1; 32],
+            &serde_json::json!({"unifiedWindows":{
+                "seven_day":{"utilization":0.3},"five_hour":{"resetsAt":400}
+            }}),
+            UNIX_EPOCH,
+        );
+        assert_eq!(windows, cache.windows([1; 32], 0));
+    }
+
+    #[test]
     fn missing_default_does_not_hide_or_duplicate_a_login_problem() {
         let source = |dir: &str, availability| SourceView {
             locator: shepr_usage::SourceLocator {
@@ -297,26 +476,27 @@ mod tests {
             ..UsageSnapshot::default()
         };
         assert_eq!(
-            project(&snapshot, UNIX_EPOCH),
+            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default()),
             [
                 unavailable(Provider::Claude, Health::MissingProfileScope, 0),
                 unavailable(Provider::Codex, Health::Missing, 0),
             ]
         );
-        for (problem, message) in [
-            (Availability::TokenRefused, "limits denied for token"),
-            (Availability::HelperFailed, "token command failed"),
-        ] {
-            snapshot.sources[1].availability = problem;
-            assert_eq!(project(&snapshot, UNIX_EPOCH)[0].health.message(), message);
-        }
+        snapshot.sources[1].availability = Availability::HelperFailed;
+        assert_eq!(
+            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
+            Health::ClaudeHelperFailed
+        );
         snapshot.sources[1].availability = Availability::Usable { expires_at: None };
         snapshot.sources[1].identity_health = Some(EndpointHealth::Failing {
             failure: FailureClass::Status(503),
             retry_at: UNIX_EPOCH,
             streak: 1,
         });
-        assert_eq!(project(&snapshot, UNIX_EPOCH)[0].health, Health::Http(503));
+        assert_eq!(
+            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
+            Health::Http(503)
+        );
     }
 
     #[test]

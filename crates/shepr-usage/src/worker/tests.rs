@@ -823,45 +823,63 @@ fn claude_zero_expiry_and_missing_profile_access_never_poll() {
 }
 
 #[test]
-fn external_claude_goes_straight_to_usage_and_keeps_refusals_local() {
-    for status in [200, 401, 403] {
-        let io = Arc::new(FakeIo {
-            external: true,
-            ..FakeIo::default()
-        });
-        let response = if status == 200 {
-            Outcome::Success(serde_json::json!({"five_hour":{"utilization":24}}))
-        } else {
+fn saved_claude_retries_temporary_usage_throttling() {
+    let io = Arc::new(FakeIo::default());
+    let claude = source(Provider::Claude, "/home/u/.claude");
+    io.write(&claude.locator, &claude_file("fixture"));
+    io.respond(
+        claude_api::PROFILE_URL,
+        vec![Outcome::Success(serde_json::json!({
+            "account":{"uuid":"acc"},"organization":{"uuid":"org"}
+        }))],
+    );
+    io.respond(
+        claude_api::USAGE_URL,
+        vec![
             Outcome::Status {
-                status,
+                status: 429,
                 retry_after: RetryAfter::None,
-            }
-        };
-        io.respond(claude_api::USAGE_URL, vec![response]);
-        let worker = start(&io);
-        worker.set_sources(vec![source(Provider::Claude, "/home/u/.claude")]);
-        worker.set_active(true);
-        let snapshot = wait_for(&worker, "external token result", |s| {
-            if status == 200 {
-                s.accounts.iter().any(|a| a.measurement.is_some())
-            } else {
-                s.sources
-                    .iter()
-                    .any(|s| s.availability == Availability::TokenRefused)
-            }
-        });
-        assert!(
-            snapshot
-                .accounts
-                .iter()
-                .all(|a| a.key.fingerprint().is_none())
-        );
-        let requests = io.requests();
-        assert!(!requests.is_empty());
-        assert!(
-            requests
-                .iter()
-                .all(|r| r.url == claude_api::USAGE_URL && r.bearer == b"test-external")
-        );
-    }
+            },
+            Outcome::Success(serde_json::json!({"seven_day":{"utilization":92}})),
+        ],
+    );
+    let mut timing = fast_timing();
+    timing.throttle_ladder.fill(Duration::from_millis(50));
+    let worker = UsageWorker::start_with(Arc::<FakeIo>::clone(&io), None, timing, Box::new(|| {}))
+        .expect("start");
+    worker.set_sources(vec![claude]);
+    worker.set_active(true);
+    let snapshot = wait_for(&worker, "retry", |s| {
+        s.accounts.iter().any(|a| a.measurement.is_some())
+    });
+    let Some(Measurement::Claude(sample)) = &snapshot.accounts[0].measurement else {
+        panic!("Claude sample")
+    };
+    assert_eq!(sample.limits[0].used_percent, Some(92.0));
+    assert!(
+        io.requests()
+            .iter()
+            .filter(|r| r.url == claude_api::USAGE_URL)
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn external_claude_never_polls_and_has_no_fleet_identity() {
+    let io = Arc::new(FakeIo {
+        external: true,
+        ..FakeIo::default()
+    });
+    let worker = start(&io);
+    worker.set_sources(vec![source(Provider::Claude, "/home/u/.claude")]);
+    worker.set_active(true);
+    let snapshot = wait_for(&worker, "external token", |s| {
+        s.accounts
+            .iter()
+            .any(|a| a.identity_problem == Some(IdentityProblem::ExternalToken))
+    });
+    assert_eq!(snapshot.accounts.len(), 1);
+    assert!(snapshot.accounts[0].key.fingerprint().is_none());
+    assert!(io.requests().is_empty());
 }

@@ -31,8 +31,10 @@ macro_rules! eprintln {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new(shepr_server::claude::LAUNCH)) {
-        eprintln!("{}", shepr_server::claude::exec(args));
+    let mode = args.next();
+    let master = mode.as_deref() == Some(std::ffi::OsStr::new(shepr_server::claude::MASTER));
+    if master || mode.as_deref() == Some(std::ffi::OsStr::new(shepr_server::claude::LAUNCH)) {
+        eprintln!("{}", shepr_server::claude::exec(args, master));
         return ExitCode::FAILURE;
     }
     // First, before anything can take long: the server outlives the terminal

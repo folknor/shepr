@@ -893,7 +893,7 @@ impl Worker {
                 plan: None,
             });
         state.plan = plan;
-        if first.external {
+        if first.access_token.is_none() {
             state.identity = Identity::Unresolved(IdentityProblem::ExternalToken);
         } else if let Some(identity) = codex_identity {
             state.identity = identity;
@@ -1185,8 +1185,10 @@ impl Worker {
                 }
             }
         }
-        for key in self.accounts.keys() {
-            if Self::host_of(key.provider()) != host {
+        for (key, account) in &self.accounts {
+            if account.identity_problem == Some(IdentityProblem::ExternalToken)
+                || Self::host_of(key.provider()) != host
+            {
                 continue;
             }
             let Some(generation) = self.generation_for_account(key, now, wall) else {
@@ -1237,7 +1239,10 @@ impl Worker {
         let Some(credential) = self.credential_for_generation(generation, now, wall) else {
             return;
         };
-        let request = build_request(&job, credential);
+        let Some(bearer) = credential.access_token.clone() else {
+            return;
+        };
+        let request = build_request(&job, credential, bearer);
         self.next_id += 1;
         let attempt = self.next_id;
         let io = Arc::clone(&self.io);
@@ -1300,6 +1305,25 @@ impl Worker {
             host.in_flight = None;
         }
         let generation = pending.generation;
+        let failure = match &outcome {
+            Outcome::Success(_) => None,
+            Outcome::Status { status, .. } => Some((
+                Some(*status),
+                match status {
+                    401 => "rejected",
+                    403 => "denied",
+                    429 => "throttled",
+                    _ => "http",
+                }
+                .to_owned(),
+            )),
+            Outcome::Failed(class) => Some((None, format!("{class:?}"))),
+            Outcome::InvalidBody(class) => Some((Some(200), format!("{class:?}"))),
+            Outcome::Refused(reason) => Some((None, format!("{reason:?}"))),
+        };
+        if let Some((status, class)) = failure {
+            log_failure(&pending.job, status, &class);
+        }
         // The binding the request was made under must still hold for its
         // result to count as this account's evidence. A refusal is about the
         // credential and applies regardless; anything else from a binding
@@ -1330,24 +1354,10 @@ impl Worker {
             // Credential-specific refusals mark that generation only, never
             // the account: another generation of it may still be fine.
             Outcome::Refused(_) | Outcome::Status { status: 403, .. } => {
-                shepr_platform::structured_log!(
-                    WARN,
-                    event = usage.credential,
-                    outcome = Refused,
-                    generation = %generation.short(),
-                    "a usage credential was refused; waiting for it to change"
-                );
                 let held = self.held_generations();
                 self.denied.insert(generation, &held);
             }
             Outcome::Status { status: 401, .. } => {
-                shepr_platform::structured_log!(
-                    WARN,
-                    event = usage.credential,
-                    outcome = Refused,
-                    generation = %generation.short(),
-                    "a usage credential was rejected; waiting for the agent to renew it"
-                );
                 let held = self.held_generations();
                 self.rejected.insert(generation, &held);
             }
@@ -1379,7 +1389,9 @@ impl Worker {
                 now,
                 wall,
             ),
-            Outcome::Failed(class) => self.failed(&pending.job, class, RetryAfter::None, now, wall),
+            Outcome::Failed(class) | Outcome::InvalidBody(class) => {
+                self.failed(&pending.job, class, RetryAfter::None, now, wall);
+            }
             Outcome::Success(body) => {
                 self.succeeded(&pending.job, generation, &body, received_at, now, wall);
             }
@@ -1446,6 +1458,7 @@ impl Worker {
         match job {
             Job::Identity(_) | Job::Profile(_) => {
                 let Some(profile) = claude_api::parse_profile(body) else {
+                    log_failure(job, Some(200), "invalid response");
                     self.failed(job, FailureClass::Response, RetryAfter::None, now, wall);
                     return;
                 };
@@ -1497,6 +1510,7 @@ impl Worker {
                     }
                 };
                 let Some(measurement) = measurement else {
+                    log_failure(job, Some(200), "invalid response");
                     self.failed(job, FailureClass::Response, RetryAfter::None, now, wall);
                     return;
                 };
@@ -1677,12 +1691,7 @@ impl Worker {
                 let Some(credential) = &source.credential else {
                     return Availability::NotYetRead;
                 };
-                if credential.external
-                    && (self.rejected.contains(credential.generation)
-                        || self.denied.contains(credential.generation))
-                {
-                    Availability::TokenRefused
-                } else if self.rejected.contains(credential.generation) {
+                if self.rejected.contains(credential.generation) {
                     Availability::Rejected
                 } else if self.denied.contains(credential.generation) {
                     Availability::Denied
@@ -1716,8 +1725,26 @@ fn codex_identity(credential: &Credential) -> Identity {
     }
 }
 
-fn build_request(job: &Job, credential: &Credential) -> Request {
-    let bearer = Secret::new(credential.access_token.expose().to_vec());
+fn log_failure(job: &Job, status: Option<u16>, class: &str) {
+    let endpoint = match job {
+        Job::Identity(_) | Job::Profile(_) => "claude.profile",
+        Job::Usage(key) => match key.provider() {
+            Provider::Claude => "claude.usage",
+            Provider::Codex => "codex.usage",
+        },
+    };
+    shepr_platform::structured_log!(
+        WARN,
+        event = usage.request,
+        outcome = Error,
+        endpoint = endpoint,
+        status = status,
+        class = class,
+        "usage request failed"
+    );
+}
+
+fn build_request(job: &Job, credential: &Credential, bearer: Secret) -> Request {
     match job {
         Job::Identity(_) | Job::Profile(_) => Request {
             url: claude_api::PROFILE_URL,

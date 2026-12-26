@@ -24,6 +24,7 @@ type Request = (Command, std::sync::mpsc::Sender<ApiResult>);
 type Job = BoxFuture<'static, (String, Event, Vec<Action>)>;
 
 struct Location {
+    limits: super::usage::ReplyLimits,
     drive: fn(&Location) -> io::Result<PathBuf>,
     directory: PathBuf,
     socket: PathBuf,
@@ -53,6 +54,10 @@ impl super::App {
     ) {
         if self.master.is_none() {
             let location = Location {
+                limits: self
+                    .usage
+                    .as_ref()
+                    .map_or_else(super::usage::ReplyLimits::default, |u| u.limits.clone()),
                 drive: |_| Ok(shepr_platform::launch_executable()?.with_file_name("shepr")),
                 strict: self.master_approve_all,
                 directory: self.paths.data_dir().join("master"),
@@ -448,7 +453,7 @@ impl Service {
                     if let Some(owner)=input.as_array_mut().and_then(|rows|rows.iter_mut().rev().find(|e|e["kind"]=="owner")) {
                         owner["machines"]=routes.labels()?;
                     }
-                    process::claude(child, input.to_string(), draft).await
+                    process::claude(child, input.to_string(), draft, &location.limits).await
                 }
             };
             let (event, orders) = match tokio::time::timeout(MASTER_CALL, call).await {

@@ -154,7 +154,9 @@ rules hold the layering, and their comments say why. From low to high:
 - `shepr-git`: Git status, from discovery to its worker thread; knows nothing of
   workspaces.
 - `shepr-usage`: server only. Claude and Codex use straumr and never
-  refresh tokens or write agent files. For Google OAuth quota only, run
+  refresh tokens or write agent files. The owner accepts old or missing
+  figures and forbids prompting Claude solely to measure limits because
+  that spends the usage being measured. For Google OAuth quota only, run
   `agy usage --json` with a disposable private copy of the selected file
   login. The CLI may renew Google access and write inside that copy because
   it owns the quota query. Never replace the live login or use this flow

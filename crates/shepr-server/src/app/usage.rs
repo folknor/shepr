@@ -19,6 +19,7 @@
 //! thread ends. The worker remembers every agent directory it is given.
 
 mod readings;
+pub(super) use readings::ReplyLimits;
 use shepr_protocol::usage::Reading;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
@@ -40,6 +41,7 @@ use crate::limits::{
 };
 
 pub(crate) struct UsageTracking {
+    pub(super) limits: ReplyLimits,
     worker: UsageWorker,
     agy: Option<shepr_usage::agy::Worker>,
     latest: Arc<UsageSnapshot>,
@@ -160,6 +162,7 @@ impl App {
             .ok()
         });
         self.usage = Some(UsageTracking {
+            limits: ReplyLimits::default(),
             agy,
             worker,
             readings: Vec::new(),
@@ -212,7 +215,21 @@ impl App {
                 usage.latest = snapshot;
             }
             if active {
-                let mut readings = readings::project(&usage.latest, self.clock.wall_now);
+                let mut readings =
+                    readings::project(&usage.latest, self.clock.wall_now, &usage.limits);
+                // A reply has no scheduled refresh. Withdraw it at reset
+                // even when the next regular projection would be later.
+                for window in readings.iter().flat_map(|r| &r.windows) {
+                    if window.reply_at.is_some()
+                        && let Some(reset) = window.reset_at
+                        && let Some(at) =
+                            std::time::UNIX_EPOCH.checked_add(Duration::from_secs(reset))
+                        && let Ok(delay) = at.duration_since(self.clock.wall_now)
+                        && delay < USAGE_SNAPSHOT_READ_INTERVAL
+                    {
+                        usage.next_snapshot_read = usage.next_snapshot_read.min(now + delay);
+                    }
+                }
                 readings.push(readings::agy(usage.agy.as_mut(), self.clock.wall_now));
                 if usage.readings != readings {
                     usage.readings = readings;

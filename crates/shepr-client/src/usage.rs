@@ -94,6 +94,17 @@ impl Account {
     }
 }
 
+/// The reporting host supplies both clocks, including on remote machines.
+pub fn reply_age(window: &Window, minute: u64) -> Option<String> {
+    let age = minute.saturating_sub(window.reply_at? / 60);
+    Some(match age {
+        0 => "now".into(),
+        1..60 => format!("{age}m ago"),
+        60..1440 => format!("{}h ago", age / 60),
+        _ => format!("{}d ago", age / 1440),
+    })
+}
+
 pub fn remaining_minutes(window: &Window, minute: u64) -> Option<u64> {
     window
         .reset_at

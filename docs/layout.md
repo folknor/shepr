@@ -158,8 +158,10 @@ accounts, Page Up and Page Down scroll details and Escape closes them.
 
 A highlighted ! marks a login problem such as an expired login or a
 failed token command, even if another host has a reading. A quiet
-"Sign in" means no login file. "No limits" can mean the external token
-was refused for usage even though Claude can run. Open it for the reason.
+"Sign in" means no login file. "After Master reply" means this Claude
+login relies on limits from replies. The age beside each percentage tells
+you when Master last saw that window. It disappears at reset. Open
+"No limits" for the reason.
 SSH login and restart prompts are separate.
 
 ## Presentation

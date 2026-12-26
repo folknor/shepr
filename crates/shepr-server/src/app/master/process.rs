@@ -119,7 +119,7 @@ fn child(location: &Location, program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 pub(super) fn prepare(location: &Location) -> io::Result<tokio::process::Child> {
     child(location, shepr_platform::launch_executable()?)
-        .arg(crate::claude::LAUNCH)
+        .arg(crate::claude::MASTER)
         .args([
             "-p",
             "--verbose",
@@ -149,22 +149,33 @@ pub(super) async fn claude(
     mut child: tokio::process::Child,
     context: String,
     draft: watch::Sender<String>,
+    limits: &super::super::usage::ReplyLimits,
 ) -> io::Result<(Event, Vec<Action>)> {
     let input = json!({"type":"user","message":{"role":"user","content":context}});
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("missing model input"))?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing model stream"))?;
+    let mut digest = crate::claude::NO_EXTERNAL_LOGIN;
+    stdout.read_exact(&mut digest).await?;
     let write = async move {
         stdin.write_all(format!("{input}\n").as_bytes()).await?;
         drop(stdin);
         Ok::<_, io::Error>(())
     };
-    let (_, result) = tokio::try_join!(write, response(stdout, &context, draft))?;
+    let (_, result) = tokio::try_join!(
+        write,
+        response(stdout, &context, draft, |info| {
+            if digest != crate::claude::NO_EXTERNAL_LOGIN {
+                // clock-io-ok: timestamp the actual arrival on the model pipe.
+                limits.record(digest, info, std::time::SystemTime::now());
+            }
+        })
+    )?;
     if !child.wait().await?.success() {
         return Err(io::Error::other("Claude exited unsuccessfully"));
     }
@@ -175,6 +186,7 @@ async fn response(
     stream: impl tokio::io::AsyncRead + Unpin,
     context: &str,
     draft: watch::Sender<String>,
+    mut on_limits: impl FnMut(&Value),
 ) -> io::Result<(Event, Vec<Action>)> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -196,6 +208,9 @@ async fn response(
         let row: Value =
             serde_json::from_str(&line).map_err(|_| io::Error::other("invalid model event"))?;
         match row["type"].as_str() {
+            // The owner accepts old or missing figures. Never prompt Claude
+            // just to measure limits because that spends the usage we measure.
+            Some("rate_limit_event") => on_limits(&row["rate_limit_info"]),
             Some("user") if row["isReplay"] == true && row["message"]["content"] == context => {
                 replayed = true;
             }
@@ -481,9 +496,15 @@ mod tests {
             let replay = json!({"type":"user","isReplay":true,"message":{"content":context}});
             let delta = json!({"type":"stream_event","event":{"delta":{"type":"text_delta","text":"draft"}}});
             let result = json!({"type":"result","subtype":"success","is_error":error,"stop_reason":"end_turn","result":action});
-            let stream = format!("{replay}\n{delta}\n{result}\n");
+            let limits = json!({"type":"rate_limit_event","rate_limit_info":{"utilization":0.92}});
+            let stream = format!("{replay}\n{delta}\n{limits}\n{result}\n");
             let (tx, rx) = watch::channel(String::new());
-            let answer = response(stream.as_bytes(), "order", tx).await;
+            let mut seen = None;
+            let answer = response(stream.as_bytes(), "order", tx, |info| {
+                seen = info["utilization"].as_f64();
+            })
+            .await;
+            assert_eq!(seen, Some(0.92));
             assert_eq!(matches!(answer, Ok((Event::Approval { .. }, _))), expected);
             if expected {
                 assert_eq!(*rx.borrow(), "draft");
@@ -500,7 +521,7 @@ mod tests {
             "stop_reason":"end_turn","result":json!({"orders":orders}).to_string()});
         let stream = format!("{replay}\n{result}\n");
         let (tx, _rx) = watch::channel(String::new());
-        let (event, plan) = response(stream.as_bytes(), "order", tx)
+        let (event, plan) = response(stream.as_bytes(), "order", tx, |_| {})
             .await
             .expect("reply");
         assert!(matches!(event, Event::Fault { .. }));

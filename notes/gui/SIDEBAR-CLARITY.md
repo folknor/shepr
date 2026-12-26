@@ -27,12 +27,9 @@ The TUI has no presentation changes.
 The logged counts describe worker accounts and the subset holding a
 measurement. They exclude the separate agy probe and are not a count
 of current readings. An external token from hrafnar has no verified
-account binding. The worker creates an unresolved account and queries
-usage directly, skipping profile. HTTP 401 and 403 both become
-TokenRefused. A token can allow inference without limits access, for
-example without user:profile. A failed helper command is different and
-can stop a launch. The counts alone prove neither cause nor provider.
-See the synthetic external_claude test in shepr-usage.
+account binding. The worker counts the unresolved account. Master reply
+figures are joined later and do not increment measured. See `CLAUDE-LIMITS`
+for the change from direct token queries and the new TUI rows.
 
 ## Comparisons
 

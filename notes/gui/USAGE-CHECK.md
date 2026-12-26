@@ -11,7 +11,8 @@
   read-only and keep provider text, paths and login data off the wire.
   A failed host of a shared account gets its own TUI lines when its
   failure differs from the selected reading. The newest whole sample
-  still wins. A question mark and number are local display positions.
+  still wins for verified accounts. External Claude logins now use
+  per-window reply events on one host. See `CLAUDE-LIMITS`. A question mark and number are local display positions.
 - The agy probe follows t3code's private home and active unified marker,
   CLI quota and auth log lookup. Only a digest crosses the wire. Never
   copy a private renewal back. This assumes reusable Google OAuth grants.

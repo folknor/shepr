@@ -19,22 +19,28 @@ use crate::source::Provider;
 pub struct Generation([u8; 32]);
 
 impl Generation {
-    /// A short, non-reversible label for logs and diagnostics.
-    pub fn short(self) -> String {
-        self.0[..4]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+    /// For the private Master launcher pipe only. Never a client identity.
+    pub fn external_claude(token: &[u8]) -> Self {
+        generation(
+            Provider::Claude,
+            token,
+            &Routing::default(),
+            "external-oauth",
+        )
+    }
+
+    pub fn local_digest(self) -> [u8; 32] {
+        self.0
     }
 }
 
 /// The usable result of parsing a credential file.
 #[derive(Debug, Clone)]
 pub(crate) struct Credential {
-    pub(crate) external: bool,
     pub(crate) provider: Provider,
     pub(crate) generation: Generation,
-    pub(crate) access_token: Secret,
+    /// External Claude credentials supply only a generation for matching replies.
+    pub(crate) access_token: Option<Secret>,
     /// When the access token stops being accepted, if known.
     pub(crate) expires_at: Option<SystemTime>,
     pub(crate) routing: Routing,
@@ -170,12 +176,12 @@ fn token(value: Option<String>) -> Option<Secret> {
 
 pub(crate) fn external_claude(bytes: Vec<u8>) -> ParsedCredentials {
     let routing = Routing::default();
-    let generation = generation(Provider::Claude, &bytes, &routing, "external-oauth");
+    let token = Secret::new(bytes);
+    let generation = Generation::external_claude(token.expose());
     ParsedCredentials::Usable(Credential {
-        external: true,
         provider: Provider::Claude,
         generation,
-        access_token: Secret::new(bytes),
+        access_token: None,
         expires_at: None,
         routing,
         identity: IdentityHints::default(),
@@ -209,10 +215,9 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
     let routing = Routing::default();
     let generation = generation(Provider::Claude, access_token.expose(), &routing, "oauth");
     ParsedCredentials::Usable(Credential {
-        external: false,
         provider: Provider::Claude,
         generation,
-        access_token,
+        access_token: Some(access_token),
         expires_at,
         routing,
         identity: IdentityHints {
@@ -292,10 +297,9 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         auth_mode.as_deref().unwrap_or(""),
     );
     ParsedCredentials::Usable(Credential {
-        external: false,
         provider: Provider::Codex,
         generation,
-        access_token,
+        access_token: Some(access_token),
         expires_at,
         routing,
         identity: IdentityHints {
@@ -376,7 +380,14 @@ mod tests {
             "expiresAt":1791378000000,"scopes":["user:inference","user:profile"],
             "subscriptionType":"max"}}"#;
         let credential = usable(parse(Provider::Claude, file).expect("parse"));
-        assert_eq!(credential.access_token.expose(), b"at-1");
+        assert_eq!(
+            credential
+                .access_token
+                .as_ref()
+                .expect("saved credential")
+                .expose(),
+            b"at-1"
+        );
         assert_eq!(
             credential.expires_at,
             Some(UNIX_EPOCH + Duration::from_secs(1_791_378_000))

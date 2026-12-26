@@ -21,7 +21,7 @@ pub enum Health {
     Unsupported,
     MissingProfileScope,
     ClaudeHelperFailed,
-    TokenRefused,
+    AwaitingReply,
     Unreadable,
     InvalidFile,
     Network,
@@ -52,7 +52,7 @@ impl Health {
             Self::Unsupported => "unsupported login format",
             Self::MissingProfileScope => "no profile for limits",
             Self::ClaudeHelperFailed => "token command failed",
-            Self::TokenRefused => "limits denied for token",
+            Self::AwaitingReply => "limits after Master reply",
             Self::Unreadable => "cannot read login file",
             Self::InvalidFile => "invalid login file",
             Self::Network => "check network - retrying",
@@ -83,6 +83,8 @@ pub enum Scope {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
+    /// Unix seconds for a partial update from a Claude reply.
+    pub reply_at: Option<u64>,
     pub scope: Scope,
     pub seconds: Option<u64>,
     pub remaining_percent: Option<u8>,

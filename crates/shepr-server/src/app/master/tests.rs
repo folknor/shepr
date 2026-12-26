@@ -25,6 +25,7 @@ fn service(dir: &ScratchDir) -> Service {
         turns: HashMap::new(),
         history: History::open(&directory).expect("open"),
         location: Arc::new(Location {
+            limits: Default::default(),
             drive: |loc| Ok(loc.directory.join("shepr")),
             directory,
             strict: false,

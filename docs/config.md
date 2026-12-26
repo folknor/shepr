@@ -603,12 +603,20 @@ Claude gets the result in its environment. A failed command stops that
 launch. Check the global file and helper on the named host.
 
 The limits meter checks the same source on credential reads while attached.
-It tries an external token directly on Anthropic's usage endpoint. A token
-can run Claude while lacking access to limits. "limits denied for token"
-means Anthropic refused that request. Signing in again to the saved account
-does not change the token's permissions. "token command failed" means
-shepr could not get the token. An external token's limits stay separate
-per host because shepr has no verified account identity for it.
+For a saved login with profile access it asks Anthropic for usage and backs
+off on a temporary rate limit. Verified accounts appear once across hosts.
+
+With an inherited OAuth token or the hrafnar helper, this login does not
+report limits by itself. The meter skips the profile and usage requests.
+Figures appear after the next Claude reply to Master on that host that
+includes them. Ordinary pane replies do not feed the meter. No extra
+prompt is sent. "token command failed" means the helper failed.
+
+Each reported window shows how long ago shepr saw it. A later reply may
+update just one window. Others keep their own ages until reset. An absent
+window is unknown. Restarting the server clears reply figures. A token
+has no verified account identity, so each host shows its own entry and
+a different token cannot inherit the previous token's figures.
 
 ## [terminal]
 

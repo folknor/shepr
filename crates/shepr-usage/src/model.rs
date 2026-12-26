@@ -244,7 +244,6 @@ pub enum Availability {
     Unsupported,
     MissingProfileScope,
     HelperFailed,
-    TokenRefused,
     /// No credentials file.
     Missing,
     /// The file could not be read or parsed. Requests stopped at the first
@@ -276,7 +275,7 @@ pub enum IdentityProblem {
     IdTokenMismatch,
     /// Claude: `/profile` lacked the account or organization uuid.
     ProfileIncomplete,
-    /// An external token is tried directly on usage, without profile access.
+    /// External OAuth has no verified profile. Only matching reply events count.
     ExternalToken,
 }
 

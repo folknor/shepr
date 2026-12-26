@@ -33,6 +33,8 @@ pub(crate) enum Outcome {
     },
     /// No final response could be used.
     Failed(FailureClass),
+    /// Received 200 but could not read its body.
+    InvalidBody(FailureClass),
     /// The request was refused locally, before anything was sent.
     Refused(Refusal),
 }
@@ -76,8 +78,8 @@ fn retry_after(value: Option<&str>, now: SystemTime) -> RetryAfter {
     }
 }
 
-fn failure(error: &straumr_http::Error) -> Outcome {
-    Outcome::Failed(match error.kind() {
+fn failure(error: &straumr_http::Error) -> FailureClass {
+    match error.kind() {
         _ if error.is_timeout() => FailureClass::Timeout,
         ErrorKind::Connect => FailureClass::Connect,
         ErrorKind::OriginCertificate | ErrorKind::OriginTls | ErrorKind::TlsSetup => {
@@ -85,7 +87,7 @@ fn failure(error: &straumr_http::Error) -> Outcome {
         }
         ErrorKind::Protocol | ErrorKind::Limit(_) => FailureClass::Response,
         _ => FailureClass::Transport,
-    })
+    }
 }
 
 fn build(request: &Request, user_agent: &str) -> Option<straumr_http::Request> {
@@ -124,7 +126,7 @@ pub(crate) fn fetch(request: &Request, user_agent: &str) -> Outcome {
     };
     let response = match BlockingClient::try_new(config).and_then(|client| client.send(get)) {
         Ok(response) => response,
-        Err(error) => return failure(&error),
+        Err(error) => return Outcome::Failed(failure(&error)),
     };
     let status = response.status.as_u16();
     if status != 200 {
@@ -144,12 +146,14 @@ pub(crate) fn fetch(request: &Request, user_agent: &str) -> Outcome {
         .iter()
         .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
     {
-        return Outcome::Failed(FailureClass::Response);
+        return Outcome::InvalidBody(FailureClass::Response);
     }
     match response.bytes() {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_or(Outcome::Failed(FailureClass::Response), Outcome::Success),
-        Err(error) => failure(&error),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_or(
+            Outcome::InvalidBody(FailureClass::Response),
+            Outcome::Success,
+        ),
+        Err(error) => Outcome::InvalidBody(failure(&error)),
     }
 }
 

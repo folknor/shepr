@@ -14,6 +14,9 @@ use shepr_usage::ClaudeLogin;
 
 use crate::limits::{CLAUDE_HELPER_TIMEOUT, CLAUDE_TOKEN_BYTES, CLAUDE_TOKEN_MIN};
 
+pub const MASTER: &str = "--exec-master";
+// limits-exempt: fixed SHA-256 prefix on the private Master pipe.
+pub(crate) const NO_EXTERNAL_LOGIN: [u8; 32] = [0; 32];
 pub const LAUNCH: &str = "--exec-claude";
 
 fn directory() -> Option<PathBuf> {
@@ -95,7 +98,7 @@ pub(crate) fn meter(path: &Path, active: bool) -> ClaudeLogin {
 }
 
 /// Called by the daemon before starting any server machinery.
-pub fn exec(args: impl Iterator<Item = std::ffi::OsString>) -> &'static str {
+pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'static str {
     let Ok(cwd) = std::env::current_dir() else {
         return "cannot enter Claude working directory";
     };
@@ -113,7 +116,25 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>) -> &'static str {
     };
     let mut child = shepr_platform::child_command(program, &cwd);
     child.args(args);
-    match login(|| directory().is_some_and(shepr_usage::active_claude_login)) {
+    let selected = login(|| directory().is_some_and(shepr_usage::active_claude_login));
+    if master {
+        // Private prefix before exec, consumed before parsing any model output.
+        // A warm child can predate a login change. Never re-run the helper
+        // to infer which credential that child received.
+        use std::io::Write as _;
+        let digest = match &selected {
+            ClaudeLogin::Token(bytes) => {
+                shepr_usage::Generation::external_claude(bytes).local_digest()
+            }
+            _ => NO_EXTERNAL_LOGIN,
+        };
+        // stdout-handoff-ok: private stream prefix followed by exec into Claude.
+        let mut pipe = std::io::stdout().lock();
+        if pipe.write_all(&digest).and_then(|()| pipe.flush()).is_err() {
+            return "cannot report Master login";
+        }
+    }
+    match selected {
         ClaudeLogin::Token(bytes) => {
             child.env(
                 EnvVar::ClaudeOauthToken,
