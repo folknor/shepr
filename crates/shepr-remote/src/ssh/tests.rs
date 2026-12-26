@@ -469,6 +469,8 @@ fn ssh_modes_override_user_remote_command_and_quiet_logging() {
 
     for args in [&batch_args, &auth_args] {
         for required in [
+            "VerifyHostKeyDNS=no",
+            "UpdateHostKeys=no",
             ssh_options::STRICT_HOST_KEY_CHECKING,
             ssh_options::REMOTE_COMMAND_NONE,
             ssh_options::LOG_LEVEL_ERROR,
@@ -603,6 +605,8 @@ fn window_login_asks_before_trust_and_forces_one_interactive_attempt() {
     let login = window_command_with_config(&target, helper, config);
     let command = &login.command;
     for option in [
+        "VerifyHostKeyDNS=no",
+        "UpdateHostKeys=no",
         "StrictHostKeyChecking=ask",
         "BatchMode=no",
         "NumberOfPasswordPrompts=1",

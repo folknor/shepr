@@ -222,10 +222,8 @@ pub(crate) const SSH_CONTROL_PERSIST: Duration = Duration::from_secs(600);
 pub(crate) const SSH_NO_PASSWORD_PROMPTS: u32 = 0;
 
 /// OpenSSH's `NumberOfPasswordPrompts` for the foreground login command,
-/// enough for ordinary interactive authentication flows.
-pub(crate) const SSH_AUTHENTICATION_PASSWORD_PROMPTS: u32 = 3;
-/// A new window login attempt requires another click.
-pub(crate) const SSH_WINDOW_PASSWORD_PROMPTS: u32 = 1;
+/// one per method. A new login requires an operator action.
+pub(crate) const SSH_AUTHENTICATION_PASSWORD_PROMPTS: u32 = 1;
 
 /// OpenSSH keepalive settings written to the managed SSH config.
 #[derive(Clone, Copy)]

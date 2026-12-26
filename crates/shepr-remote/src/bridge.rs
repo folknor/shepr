@@ -344,7 +344,7 @@ fn bridge_connection(
         child.child()?.stderr.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "ssh bridge stderr missing")
         })?;
-    let stderr_reader = PipeCapture::spawn(child_stderr, SSH_STDERR_CAPTURE_LIMIT)
+    let stderr_reader = PipeCapture::spawn_tail(child_stderr, SSH_STDERR_CAPTURE_LIMIT)
         .with_context(child.child()?.id(), "bridge stderr");
     let stream_to_child = stream.try_clone()?;
     stream.set_nonblocking(true)?;

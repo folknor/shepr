@@ -326,6 +326,7 @@ pub struct MachineSshConnector {
 struct ConnectorState {
     ssh: Option<RemoteSsh>,
     launch_fatal_setup_error: Option<StoredSetupError>,
+    preflight_failure: Option<EndpointFailure>,
     probe: MachineProbe,
 }
 
@@ -362,9 +363,28 @@ impl MachineSshConnector {
 
     pub(crate) fn from_preflight(
         paths: &shepr_paths::AppPaths,
-        machine: &shepr_config::MachineConfig,
+        outcome: &crate::preflight::PreflightOutcome,
         mut probe: MachineProbe,
     ) -> Self {
+        use crate::preflight::MachineCheck;
+        let machine = &outcome.machine;
+        let preflight_failure = match &outcome.check {
+            MachineCheck::HostKey(failure) => Some(failure.clone()),
+            MachineCheck::NeedsAuthentication(failure) if failure.requires_authentication() => {
+                Some(failure.clone())
+            }
+            // A timed-out batch check may have led to a refused foreground
+            // login. Only the operator can safely decide to try again.
+            MachineCheck::NeedsAuthentication(_)
+                if matches!(outcome.authentication, Some(Err(_))) =>
+            {
+                Some(EndpointFailure::ssh(
+                    shepr_launch::SshFailureClass::Authentication,
+                    "SSH login failed",
+                ))
+            }
+            _ => None,
+        };
         let ssh = probe.ssh.take();
         let mut connector = Self {
             paths: paths.clone(),
@@ -374,6 +394,7 @@ impl MachineSshConnector {
                 ssh,
                 probe,
                 launch_fatal_setup_error: None,
+                preflight_failure,
             },
         };
         if connector.state.ssh.is_none() {
@@ -465,6 +486,13 @@ impl MachineSshConnector {
         mode: ConnectMode,
         mut establish: impl FnMut(MachineSshConnection) -> io::Result<T>,
     ) -> io::Result<T> {
+        // The first automatic attach publishes the startup result to the
+        // supervisor without another login. Its normal retry policy now owns it.
+        if let Some(failure) = self.state.preflight_failure.take()
+            && mode == ConnectMode::Attach
+        {
+            return Err(io::Error::other(failure));
+        }
         let metadata_cache = SshMetadataCache::new(&self.paths, &self.target);
         let target = self.target.clone();
         let (ssh, probe) = self.transport(deadline)?;
@@ -536,7 +564,7 @@ impl MachineSshConnector {
         let stderr = child
             .stderr
             .take()
-            .map(|stderr| PipeCapture::spawn(stderr, SSH_STDERR_CAPTURE_LIMIT));
+            .map(|stderr| PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT));
         let status = loop {
             if cancel.load(Ordering::Acquire) {
                 kill_and_reap(&mut child, "ssh server wait");
@@ -725,6 +753,33 @@ mod tests {
     }
 
     #[test]
+    fn startup_refusal_reaches_the_supervisor_without_a_new_login() {
+        use crate::preflight::{MachineCheck, PreflightOutcome};
+        let scratch = shepr_test_support::ScratchDir::new("preflight-denied");
+        let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
+            .expect("scratch paths");
+        let outcome = PreflightOutcome {
+            machine: shepr_config::MachineConfig {
+                label: MachineLabel::parse("build").expect("label"),
+                ssh: SshTarget::parse("build.invalid").expect("target"),
+                palette: shepr_config::DEFAULT_LOCAL_HUE,
+            },
+            check: MachineCheck::NeedsAuthentication(EndpointFailure::ssh(
+                shepr_launch::SshFailureClass::Authentication,
+                "refused",
+            )),
+            authentication: None,
+        };
+        let mut connector =
+            MachineSshConnector::from_preflight(&paths, &outcome, MachineProbe::default());
+        let error = connector
+            .connect(std::time::Instant::now(), ConnectMode::Attach, |_| Ok(()))
+            .expect_err("refused");
+        assert!(EndpointFailure::from_error(&error).requires_authentication());
+        assert!(connector.state.preflight_failure.is_none());
+    }
+
+    #[test]
     fn connector_reuses_the_executable_verified_by_preflight() {
         let scratch = shepr_test_support::ScratchDir::new("preflight-connector");
         let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
@@ -739,7 +794,12 @@ mod tests {
             executable: ProbeExecutable::Verified(executable.clone()),
             ..MachineProbe::default()
         };
-        let mut connector = MachineSshConnector::from_preflight(&paths, &machine, probe);
+        let outcome = crate::preflight::PreflightOutcome {
+            machine: machine.clone(),
+            check: crate::preflight::MachineCheck::Ready,
+            authentication: None,
+        };
+        let mut connector = MachineSshConnector::from_preflight(&paths, &outcome, probe);
         let cache = SshMetadataCache::new(&paths, &machine.ssh);
         let resolved = connector
             .state

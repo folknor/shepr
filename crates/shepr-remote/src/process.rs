@@ -10,12 +10,6 @@ use crate::limits::{
     SSH_STDERR_CAPTURE_LIMIT, SSH_STDOUT_CAPTURE_LIMIT,
 };
 
-#[derive(Clone, Copy)]
-enum CaptureRetention {
-    Head,
-    Tail,
-}
-
 /// Reads a child pipe on its own thread. OpenSSH redirects the detached
 /// ControlPersist master's standard streams, and ProxyCommand stderr, to
 /// `/dev/null` unless debugging is enabled. An enabled user `LocalCommand` runs
@@ -30,20 +24,9 @@ pub(crate) struct PipeCapture {
 }
 
 impl PipeCapture {
-    pub(crate) fn spawn(reader: impl Read + Send + 'static, limit: usize) -> Self {
-        Self::spawn_with_retention(reader, limit, CaptureRetention::Head)
-    }
-
-    /// Retains trailing command output so a large login banner cannot hide its result.
+    /// Keep the end of both streams. OpenSSH reports a refusal after any
+    /// banner or setup warnings, even when those exceed the capture limit.
     pub(crate) fn spawn_tail(reader: impl Read + Send + 'static, limit: usize) -> Self {
-        Self::spawn_with_retention(reader, limit, CaptureRetention::Tail)
-    }
-
-    fn spawn_with_retention(
-        reader: impl Read + Send + 'static,
-        limit: usize,
-        retention: CaptureRetention,
-    ) -> Self {
         // Grows with the output: the stdout limit is 1 MiB and most commands
         // print a few lines, so reserving the limit up front would waste it.
         let captured = Arc::new(Mutex::new(VecDeque::new()));
@@ -52,7 +35,7 @@ impl PipeCapture {
         // one result and must never wait for its consumer to send it.
         let (done_tx, done) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let result = read_into(reader, &worker_captured, limit, retention);
+            let result = read_into(reader, &worker_captured, limit);
             // The receiver is gone only when `finish` gave up on this reader after
             // its grace, or the capture was dropped unfinished; either way nobody
             // is left to want the result.
@@ -96,7 +79,6 @@ fn read_into(
     mut reader: impl Read,
     captured: &Mutex<VecDeque<u8>>,
     limit: usize,
-    retention: CaptureRetention,
 ) -> io::Result<()> {
     let mut buffer = [0_u8; SSH_PIPE_READ_BUFFER_BYTES];
     loop {
@@ -108,25 +90,17 @@ fn read_into(
         };
         {
             let mut captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
-            match retention {
-                CaptureRetention::Head => {
-                    let remaining = limit.saturating_sub(captured.len());
-                    captured.extend(buffer[..read.min(remaining)].iter().copied());
-                }
-                CaptureRetention::Tail => {
-                    let bytes = &buffer[..read];
-                    if bytes.len() >= limit {
-                        captured.clear();
-                        captured.extend(bytes[bytes.len() - limit..].iter().copied());
-                    } else {
-                        let overflow = captured
-                            .len()
-                            .saturating_add(bytes.len())
-                            .saturating_sub(limit);
-                        captured.drain(..overflow);
-                        captured.extend(bytes.iter().copied());
-                    }
-                }
+            let bytes = &buffer[..read];
+            if bytes.len() >= limit {
+                captured.clear();
+                captured.extend(bytes[bytes.len() - limit..].iter().copied());
+            } else {
+                let overflow = captured
+                    .len()
+                    .saturating_add(bytes.len())
+                    .saturating_sub(limit);
+                captured.drain(..overflow);
+                captured.extend(bytes.iter().copied());
             }
         }
     }
@@ -154,7 +128,7 @@ pub(crate) fn wait_with_output_timeout(
             .with_context(running.child.id(), "command stdout"),
     );
     running.stderr = Some(
-        PipeCapture::spawn(stderr, SSH_STDERR_CAPTURE_LIMIT)
+        PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT)
             .with_context(running.child.id(), "command stderr"),
     );
     // clock-io-ok: this deadline measures the running child's wall time.
@@ -342,7 +316,7 @@ mod tests {
     #[test]
     fn capture_is_bounded() {
         let input = vec![b'x'; 64 * 1024];
-        let capture = PipeCapture::spawn(io::Cursor::new(input), 16 * 1024);
+        let capture = PipeCapture::spawn_tail(io::Cursor::new(input), 16 * 1024);
         let captured = capture
             .finish(Duration::from_secs(3))
             .expect("test precondition");

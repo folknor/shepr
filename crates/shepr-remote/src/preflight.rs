@@ -213,10 +213,10 @@ impl<'a> MachineSshPreflight<'a> {
             |machine| self.authenticate(machine),
             before_authentication,
         );
-        let connectors = machines
+        let connectors = outcomes
             .iter()
             .zip(probes)
-            .map(|(machine, probe)| MachineSshConnector::from_preflight(self.paths, machine, probe))
+            .map(|(outcome, probe)| MachineSshConnector::from_preflight(self.paths, outcome, probe))
             .collect();
         (outcomes, connectors)
     }

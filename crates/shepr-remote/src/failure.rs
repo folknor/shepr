@@ -250,7 +250,12 @@ fn classify_ssh_diagnostic(message: &str) -> SshFailureClass {
     }
     // sshd lists the methods that may continue, in its own order, so any
     // method list is a refusal. A Rust io error's "(os error N)" is not one.
-    if (message.contains("permission denied (") && !message.contains("permission denied (os error"))
+    if message
+        .split("permission denied (")
+        .skip(1)
+        .any(|suffix| !suffix.starts_with("os error"))
+        || message.contains("no more auth methods available")
+        || message.contains("no more authentication methods available")
         || message.contains("too many authentication failures")
         || (message.contains("signing failed")
             && (message.contains("sign_and_send_pubkey") || message.contains("agent")))
@@ -444,6 +449,8 @@ mod tests {
             "user@host: Permission denied (hostbased).",
             "user@host: Permission denied (gssapi-with-mic,password).",
             "user@host: Permission denied (",
+            "Permission denied (os error 13)\nuser@host: Permission denied (publickey).",
+            "Received disconnect from h port 22:14: No more auth methods available",
         ] {
             let diagnostic =
                 SshFailureDiagnostic::from_ssh_output(Some(SSH_OWN_FAILURE_EXIT_CODE), message);

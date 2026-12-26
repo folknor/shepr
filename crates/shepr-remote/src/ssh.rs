@@ -48,6 +48,10 @@ mod ssh_options {
                     super::SshMode::Window => "StrictHostKeyChecking=ask",
                     _ => STRICT_HOST_KEY_CHECKING,
                 },
+                // Even an explicit user config must not accept additional
+                // host keys via DNS or learn them from a connected server.
+                "VerifyHostKeyDNS=no",
+                "UpdateHostKeys=no",
                 REMOTE_COMMAND_NONE,
                 LOG_LEVEL_ERROR,
             ],
@@ -504,13 +508,9 @@ pub(crate) fn ssh_invocation(
             ssh_options::BATCH_MODE_YES,
             crate::limits::SSH_NO_PASSWORD_PROMPTS,
         ),
-        SshMode::Interactive => (
+        SshMode::Interactive | SshMode::Window => (
             ssh_options::BATCH_MODE_NO,
             crate::limits::SSH_AUTHENTICATION_PASSWORD_PROMPTS,
-        ),
-        SshMode::Window => (
-            ssh_options::BATCH_MODE_NO,
-            crate::limits::SSH_WINDOW_PASSWORD_PROMPTS,
         ),
     };
     ssh_options::append(
