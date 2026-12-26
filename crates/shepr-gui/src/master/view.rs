@@ -1,4 +1,4 @@
-use super::{Chat, Command, Desktop, Event, State, markdown};
+use super::{Chat, Desktop, Event, State, markdown};
 use crate::{
     sidebar::{dot, line, muted, title},
     terminal,
@@ -188,7 +188,7 @@ impl Desktop {
         cx: &Context<'_, Self>,
     ) -> Div {
         let (label, prompt) = describe(action);
-        let style = self.layout.style;
+        let style = self.chat_style();
         let next = t.events.get(i + 1);
         let pending = approval && next.is_none() && t.latest();
         let color = if pending {
@@ -242,18 +242,7 @@ impl Desktop {
                         .child(name)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let m = &mut this.master;
-                            if let Some(t) = m.chats.get_mut(m.active)
-                                && t.id == id
-                                && t.latest()
-                                && t.end == revision
-                                && t.state() == State::Blocked
-                            {
-                                t.pending = true;
-                                let _result = m.tx.send(Command::Decide {
-                                    id: id.clone(),
-                                    revision,
-                                    approve,
-                                });
+                            if m.decide(&id, revision, approve) {
                                 cx.notify();
                             }
                         })),
@@ -306,7 +295,7 @@ impl Desktop {
     }
 
     fn transcript(&self, t: &Chat, cx: &Context<'_, Self>) -> impl IntoElement {
-        let style = self.layout.style;
+        let style = self.chat_style();
         let mut list = div()
             .id("messages")
             .flex_1()
@@ -385,6 +374,7 @@ impl Desktop {
                 {
                     continue;
                 }
+                Event::Approval { .. } if i + 1 == t.events.len() && t.latest() => continue,
                 Event::Approval { action } => self.action_row(t, i, action, true, cx),
                 Event::Running {
                     action: Action::Wait { .. },
@@ -416,9 +406,45 @@ impl Desktop {
         list
     }
 
+    fn reviewing(&self) -> bool {
+        self.master
+            .chats
+            .get(self.master.active)
+            .is_some_and(|t| t.latest() && matches!(t.events.last(), Some(Event::Approval { .. })))
+    }
+
+    fn chat_style(&self) -> shepr_layout::Style {
+        if self.reviewing() {
+            shepr_layout::Style::default()
+        } else {
+            self.layout.style
+        }
+    }
+
+    // The parent slot is clipped to Lua geometry. Defer this layer so
+    // review gets the entire window, above diagnostics. A login dialog
+    // replaces the window tree before the chat is even constructed.
     pub(crate) fn chat(&self, cx: &Context<'_, Self>) -> Div {
+        let chat = self.conversation(cx);
+        if !self.reviewing() {
+            return chat;
+        }
+        let size = self.live.viewport;
+        div().child(gpui::deferred(
+            gpui::anchored()
+                .position(gpui::point(px(0.), px(0.)))
+                .child(
+                    chat.w(size.width)
+                        .h(size.height)
+                        .occlude()
+                        .text_color(rgb(0xdce5ef)),
+                ),
+        ))
+    }
+
+    fn conversation(&self, cx: &Context<'_, Self>) -> Div {
         let m = &self.master;
-        let style = self.layout.style;
+        let style = self.chat_style();
         let mut tabs = div()
             .id("conversations")
             .flex()
@@ -498,6 +524,30 @@ impl Desktop {
         let Some(t) = m.chats.get(m.active) else {
             return root;
         };
+        if let Some(Event::Approval { action }) = t.events.last()
+            && t.latest()
+        {
+            return root.child(self.transcript(t, cx)).child(
+                div()
+                    .id(("review", t.end))
+                    .flex_none()
+                    .w_full()
+                    .max_h(self.live.viewport.height * 0.65)
+                    .overflow_y_scroll()
+                    .px_5()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(840.))
+                            .flex_none()
+                            .child(self.action_row(t, t.events.len() - 1, action, true, cx)),
+                    ),
+            );
+        }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let empty = t.draft.is_empty() && self.marked.is_empty();

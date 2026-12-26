@@ -361,6 +361,29 @@ impl Master {
         }
     }
 
+    fn decide(&mut self, id: &str, revision: usize, approve: bool) -> bool {
+        let Some(t) = self.chats.get_mut(self.active) else {
+            return false;
+        };
+        if t.id != id
+            || !t.latest()
+            || t.end != revision
+            || t.state() != State::Blocked
+            || !self.error.is_empty()
+        {
+            return false;
+        }
+        t.pending = self
+            .tx
+            .send(Command::Decide {
+                id: id.to_owned(),
+                revision,
+                approve,
+            })
+            .is_ok();
+        t.pending
+    }
+
     fn send(&mut self) {
         let Some(chat) = self.chats.get_mut(self.active) else {
             return;
@@ -563,5 +586,37 @@ mod tests {
         master.insert(&id, " test");
         assert_eq!(master.chats[0].draft, "ø test!");
         assert!(master.chats[1].draft.is_empty());
+    }
+
+    #[test]
+    fn decision_needs_the_same_tab_and_current_revision() {
+        let mut m = master();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.tx = tx;
+        let chat = |id: &str| Chat {
+            id: id.into(),
+            end: 5,
+            summary: Some(Conversation {
+                id: id.into(),
+                revision: 5,
+                state: State::Blocked,
+            }),
+            ..Default::default()
+        };
+        m.chats = vec![chat("first"), chat("second")];
+        m.active = 1;
+        assert!(!m.decide("first", 5, true));
+        assert!(!m.decide("second", 4, true));
+        assert!(m.decide("second", 5, false));
+        assert!(!m.decide("second", 5, true));
+        assert_eq!(
+            rx.try_recv().expect("decision"),
+            Command::Decide {
+                id: "second".into(),
+                revision: 5,
+                approve: false
+            }
+        );
+        assert!(rx.try_recv().is_err());
     }
 }

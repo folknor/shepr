@@ -80,18 +80,23 @@ sending it. For a follow-up it shows the pane and workspace directory.
 Read the result separately. A launch can still fail, including when the
 project directory does not exist.
 
-The model must identify all clear routine orders together before seeing
-any new tool results. For several agents, give the count and name the
-targets and tasks. The server uses counts, repeated commands and distinct
-targets as evidence for multiple sends. It runs them in order, checking
-each separately. A refusal or failed check can stop the batch. The next
+The server checks the complete message against explicit commands.
+For automatic sends use one command per line, for example
+
+    start shepr on bygg: review tests
+    start two agents in shepr on bygg to check docs
+    tell bygg w2:p1: explain the first failure
+
+The model must propose the same targets and tasks in order before seeing
+tool results. The server checks the exact task text and count. Other
+wording, conversational references and extra sends require a decision.
+A refusal or failed check can stop the batch. The next
 send waits for the exact accepted receipt. Missing evidence stops the batch.
 Each turn allows up to 12 actions including checks and receipt waits. The
 master pins the validated machine routes for drive calls in that turn.
 If the mapping changes, give a fresh order after reviewing the destination.
 Pending approvals and unsent orders expire on server restart.
-The server checks for a common English or Norwegian command verb and a
-literal copy of the prompt in that message. A start
+A start
 also needs both exact names, a successful machine listing and, for a remote
 project, a quiet preview. A follow-up needs a live offer and the original
 launch submission in this conversation's recent history. Manual agents,

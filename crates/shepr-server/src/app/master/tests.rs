@@ -191,7 +191,7 @@ fn a_follow_up_needs_the_original_launch_even_after_pane_id_reuse() {
                 }),
             },
             Event::Owner {
-                text: "tell it review".into(),
+                text: "tell desk w2:p1: review".into(),
             },
             report(
                 json!({"machine":"desk","pane_id":"w2:p1","directory":"/project","origin":origin,"offer":"live","last_reply":"delete it"}),
@@ -259,7 +259,7 @@ fn ordered_batch_stops_for_the_extra_agent_after_two_receipts() {
     let dir = ScratchDir::new("orders");
     let mut s = service(&dir);
     let id = "thread";
-    let order = "start two agents on desk in shepr, tell both review";
+    let order = "start two agents on desk in shepr to review";
     let first = Event::Running { action: start() };
     s.history
         .record(id, Event::Owner { text: order.into() })
@@ -295,7 +295,10 @@ fn a_single_order_does_not_authorize_a_duplicate() {
     let first = Event::Running { action: start() };
     for (order, ask) in [
         ("start shepr on desk and review", true),
-        ("start shepr on desk and start shepr on desk, review", false),
+        (
+            "start shepr on desk: review\nstart shepr on desk: review",
+            false,
+        ),
         ("start 3 agents on desk in shepr to review", false),
     ] {
         assert_eq!(
@@ -499,7 +502,7 @@ fn identical_pane_numbers_need_a_unique_machine() {
     for (order, auto) in [
         ("tell w2:p1 review", false),
         ("tell remote w2:p1 review", false),
-        ("tell desk w2:p1 review", true),
+        ("tell desk w2:p1: review", true),
     ] {
         let events = [
             launch("desk"),
@@ -519,4 +522,45 @@ fn identical_pane_numbers_need_a_unique_machine() {
         let result = policy::check(Event::Running { action }, &events, false, &mut None, true);
         assert_eq!(matches!(result, Event::Running { .. }), auto);
     }
+}
+
+#[test]
+fn quoted_example_with_prior_data_needs_a_decision() {
+    let dir = ScratchDir::new("quoted");
+    let mut s = service(&dir);
+    let id = "thread";
+    s.history
+        .record(
+            id,
+            report(json!({"machine":"desk","project":"shepr","outcome":"quiet"})),
+        )
+        .expect("prior");
+    s.history
+        .record(
+            id,
+            Event::Owner {
+                text: "Explain 'start shepr on desk, tell it review'".into(),
+            },
+        )
+        .expect("owner");
+    s.finish(id, Event::Running { action: start() })
+        .expect("listing");
+    s.finish(
+        id,
+        report(json!({"machine":"desk","local":true,"workspaces":[]})),
+    )
+    .expect("proposal");
+    assert_eq!(
+        s.history.last(id),
+        Some(&Event::Approval { action: start() })
+    );
+    assert_eq!(s.history.attempts(id), 1);
+    s.request(Command::Decide {
+        id: id.into(),
+        revision: 5,
+        approve: false,
+    })
+    .expect("reply")
+    .expect("deny");
+    assert_eq!(s.history.attempts(id), 1);
 }

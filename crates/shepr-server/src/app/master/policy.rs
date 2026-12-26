@@ -8,20 +8,6 @@ fn fault(message: &str) -> Event {
     }
 }
 
-fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
-        .map(|s| s.trim_matches('.'))
-        .filter(|s| !s.is_empty())
-}
-
-const START: &str = "start fire launch spawn open run create spin lag åpne kjør fyr";
-const PROMPT: &str = "prompt tell ask send follow si be spør fortell gi";
-
-fn pane_references(text: &str) -> impl Iterator<Item = shepr_protocol::PublicPaneId> + '_ {
-    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, ':' | '_' | '-'))
-        .filter_map(|w| w.trim_matches(':').parse().ok())
-}
-
 pub(super) fn accepted(action: &Action, event: &Event) -> bool {
     let (
         Action::Wait {
@@ -41,51 +27,99 @@ pub(super) fn accepted(action: &Action, event: &Event) -> bool {
         && output.get("error").is_none()
 }
 
-fn routine(order: &str, action: &Action) -> bool {
-    let text = match action {
-        Action::Start {
-            machine,
+// Recognize a complete command independently of the model. One line is
+// one order, or an explicit count with a shared task. Never search a
+// discussion, quotation or project report for a command substring.
+fn explicit(line: &str) -> Option<(usize, Action)> {
+    let (head, text) = [", tell it ", ": ", " to "]
+        .into_iter()
+        .filter_map(|delimiter| line.split_once(delimiter))
+        .min_by_key(|(head, _)| head.len())?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let parts: Vec<_> = head.split_whitespace().collect();
+    let (count, project, machine) = match parts.as_slice() {
+        ["tell", machine, pane] => {
+            return Some((
+                1,
+                Action::Prompt {
+                    machine: (*machine).into(),
+                    pane_id: pane.parse().ok()?,
+                    text: text.into(),
+                    directory: String::new(),
+                    offer: String::new(),
+                },
+            ));
+        }
+        ["start", project, "on", machine]
+        | ["start", "an", "agent", "in", project, "on", machine]
+        | ["fire", "up", "an", "agent", "in", project, "on", machine] => (1, project, machine),
+        ["start", n, "agents", "on", machine, "in", project]
+        | ["start", n, "agents", "in", project, "on", machine] => (
+            match *n {
+                "two" => 2,
+                "three" => 3,
+                "four" => 4,
+                "five" => 5,
+                "six" => 6,
+                n => n.parse().ok()?,
+            },
             project,
-            text,
-        } => {
-            if !words(order).any(|w| w == machine) || !words(order).any(|w| w == project) {
-                return false;
-            }
-            text
-        }
-        Action::Prompt { text, pane_id, .. } => {
-            if pane_references(order).next().is_some()
-                && !pane_references(order).any(|p| p == *pane_id)
-            {
-                return false;
-            }
-            text
-        }
-        _ => return false,
+            machine,
+        ),
+        _ => return None,
     };
-    // A backstop, not a language classifier. The model must also positively
-    // identify a direct, low-risk imperative in the owner's language.
-    if text.trim().is_empty() || !order.contains(text.as_str()) {
-        return false;
+    Some((
+        count,
+        Action::Start {
+            machine: (*machine).into(),
+            project: (*project).into(),
+            text: text.into(),
+        },
+    ))
+}
+
+fn routine(order: &str, index: usize, action: &Action) -> bool {
+    let mut total = 0;
+    let mut matched = false;
+    for line in order.trim().lines() {
+        let Some((count, expected)) = explicit(line.trim()) else {
+            return false;
+        };
+        if count == 0 || count > crate::limits::MASTER_STEPS - total {
+            return false;
+        }
+        if (total..total + count).contains(&index) {
+            matched = match (&expected, action) {
+                (
+                    Action::Prompt {
+                        machine: m,
+                        pane_id: p,
+                        text: t,
+                        ..
+                    },
+                    Action::Prompt {
+                        machine,
+                        pane_id,
+                        text,
+                        ..
+                    },
+                ) => m == machine && p == pane_id && t == text,
+                _ => &expected == action,
+            };
+        }
+        total += count;
     }
     let lower = order.to_lowercase();
-    let tokens = lower.split(|c: char| !c.is_alphanumeric());
-    let verbs = match action {
-        Action::Start { .. } => START,
-        Action::Prompt { .. } => PROMPT,
-        _ => return false,
-    };
     let risks = "delete deleting remove wipe erase drop destroy rm reset discard overwrite clean purge
         push pushing forcepush publish publishing release deploy deploying upload post email transfer
         pay buy sudo uninstall truncate revoke migrate merge mail tweet broadcast share production
-        slett slette fjern publiser rull ikke not never dont";
-    !words(&text.to_lowercase()).any(|w| w == "send")
-        && tokens
-            .clone()
-            .any(|w| verbs.split_whitespace().any(|v| v == w))
+        slett slette fjern publiser rull ikke not never dont send";
+    matched
         && !lower.contains("don't")
-        && !tokens
-            .filter(|w| !w.is_empty())
+        && !lower
+            .split(|c: char| !c.is_alphanumeric())
             .any(|w| risks.split_whitespace().any(|risk| risk == w))
 }
 
@@ -140,6 +174,17 @@ pub(super) fn check(
     else {
         return fault("Order outside recent history. Give a new order.");
     };
+    let index = current
+        .clone()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Running {
+                    action: Action::Start { .. } | Action::Prompt { .. }
+                }
+            )
+        })
+        .count();
     let preflight = match &mut action {
         Action::Start {
             machine, project, ..
@@ -196,11 +241,6 @@ pub(super) fn check(
                 };
                 *offer = token.into();
                 *directory = path.into();
-                // Public pane numbers are local to a machine. Require a
-                // unique label when another launch shares this number.
-                let named = |label: &str| words(order).any(|w| w == label);
-                ask |= context.iter().any(|e| matches!(e, Event::Report { started: Some(link), .. }
-                    if link.pane_id == *pane_id && link.machine != *machine && (!named(machine) || named(&link.machine))));
                 ask |= !context.iter().any(|e| matches!(e, Event::Report { started: Some(link), .. }
                     if link.machine == *machine && link.pane_id == *pane_id && row["origin"] == link.submission));
                 None
@@ -213,7 +253,7 @@ pub(super) fn check(
         }
         _ => return invoke(action, ask),
     };
-    ask |= !routine(order, &action);
+    ask |= !routine(order, index, &action);
     if let Some(check) = preflight {
         *pending = Some(invoke(action, ask));
         return invoke(check, strict);
@@ -239,95 +279,14 @@ pub(super) fn wait(action: &Action, event: &Event) -> Option<Action> {
     })
 }
 
-// The provider identifies intent. Bound its initial list by independent
-// evidence of multiplicity in the order. A second verb inside task text
-// is not a second instruction.
+// The model returns actions in reverse order for popping after each receipt.
 pub(super) fn freeze(order: &str, first: &Event, orders: &[Action]) -> Vec<Event> {
-    let Event::Running { action } = first else {
+    if !matches!(first, Event::Running { .. }) {
         return vec![];
-    };
-    let mut instruction = order.to_owned();
-    for a in std::iter::once(action).chain(orders.iter()) {
-        if let Action::Start { text, .. } | Action::Prompt { text, .. } = a
-            && !text.is_empty()
-        {
-            instruction = instruction.replace(text, " ");
-        }
     }
-    let lower = instruction.to_lowercase();
-    let tokens: Vec<_> = words(&lower).collect();
-    let count = tokens
-        .windows(2)
-        .filter_map(|pair| {
-            if !matches!(pair[1], "agents" | "agent" | "agenter" | "claudes") {
-                return None;
-            }
-            match pair[0] {
-                "one" | "en" | "ett" => Some(1),
-                "two" | "to" => Some(2),
-                "three" | "tre" => Some(3),
-                "four" | "fire" => Some(4),
-                "five" | "fem" => Some(5),
-                "six" | "seks" => Some(6),
-                "seven" | "sju" => Some(7),
-                "eight" | "åtte" => Some(8),
-                "nine" | "ni" => Some(9),
-                "ten" | "ti" => Some(10),
-                n => n.parse::<usize>().ok(),
-            }
-        })
-        .max()
-        .or_else(|| {
-            tokens
-                .iter()
-                .any(|w| matches!(*w, "both" | "begge"))
-                .then_some(2)
-        });
-    let verbs = |list: &str| {
-        tokens
-            .iter()
-            .filter(|w| list.split_whitespace().any(|verb| verb == **w))
-            .count()
-    };
-    let mut seen = vec![action];
-    let mut plan = vec![];
-    for a in orders.iter().rev() {
-        let same = || {
-            seen.iter()
-                .copied()
-                .filter(|prev| std::mem::discriminant(*prev) == std::mem::discriminant(a))
-        };
-        let n = same().count();
-        let ask = match a {
-            Action::Start {
-                machine, project, ..
-            } => {
-                let named = words(&instruction).any(|w| w == machine)
-                    && words(&instruction).any(|w| w == project)
-                    && (same()
-                        .all(|prev| !matches!(prev,Action::Start{machine:m,..} if m==machine))
-                        || same()
-                            .all(|prev| !matches!(prev,Action::Start{project:p,..} if p==project)));
-                count.map_or(n >= verbs(START) && !named, |c| n >= c)
-            }
-            Action::Prompt {
-                machine, pane_id, ..
-            } => {
-                let named = pane_references(&instruction).any(|p| p == *pane_id);
-                let mixed = seen.iter().any(|prev| matches!(prev, Action::Start { .. }));
-                let duplicate=same().any(|prev|matches!(prev,Action::Prompt{machine:m,pane_id:p,..} if m==machine && p==pane_id));
-                duplicate
-                    || if mixed {
-                        !named || n >= verbs(PROMPT)
-                    } else {
-                        count.map_or(!named && n >= verbs(PROMPT), |c| n >= c)
-                    }
-            }
-            _ => true,
-        };
-        plan.push(invoke(a.clone(), ask));
-        seen.push(a);
-    }
-    plan.reverse();
-    plan
+    orders
+        .iter()
+        .enumerate()
+        .map(|(i, a)| invoke(a.clone(), !routine(order, orders.len() - i, a)))
+        .collect()
 }
