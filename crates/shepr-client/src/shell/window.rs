@@ -49,6 +49,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 enum Subject {
     New,
     Help,
+    Navigator,
     Workspace(shepr_protocol::WorkspaceId),
     Pane(PublicPaneId),
     Restart(ClientEndpointId),
@@ -69,11 +70,12 @@ pub struct WindowButton {
 enum Choice {
     Key(KeyCode, KeyModifiers),
     Item(usize),
+    Go(Location, Option<WindowTarget>),
 }
 
 impl WindowButton {
     pub fn press(&self, destination: WindowDestination) -> WindowAction {
-        WindowAction::Button(destination, self.clone())
+        WindowAction::Button(destination, Box::new(self.clone()))
     }
 }
 
@@ -159,6 +161,62 @@ impl ClientShellState {
                     .collect();
                 panel
             }
+            Overlay::Navigator(nav) => {
+                let mut panel = WindowPanel::new("Go to", &Subject::Navigator);
+                let index = &self.endpoints.navigator_index;
+                let rows = index.rows(self.endpoints.presented(), nav);
+                panel.selected =
+                    super::navigation::aggregate_navigation::navigator_selected_index(&rows, nav);
+                let searching = self.modal_paste_target_active();
+                if searching {
+                    let (text, cursor) = nav.query.viewport(42);
+                    panel.editor = Some((text.into(), cursor));
+                    panel.body =
+                        "Up / Down to select    Enter to open    Esc to finish search".into();
+                } else {
+                    panel.body = format!(
+                        "/ Search {}    A All    B Blocked    W Working    I Idle",
+                        nav.query.as_str()
+                    );
+                    if let Some(filter) = nav.filter {
+                        panel.title.push_str(&format!("   {}", filter.label()));
+                    }
+                    panel.key(&Subject::Navigator, "Search", KeyCode::Char('/'));
+                }
+                let targets: std::collections::HashMap<_, _> =
+                    self.window_endpoints().map(|e| (e.id, e.target)).collect();
+                for row in rows {
+                    let target = targets.get(&row.target.endpoint).cloned().flatten();
+                    let state = if row.stale {
+                        "offline"
+                    } else if row.target.target == LocationTarget::Machine {
+                        index.endpoint_status(&row.target.endpoint).map_or("", |s| {
+                            super::endpoints::endpoint_status_presentation(s, &self.palette).1
+                        })
+                    } else {
+                        row.status.map_or("", |s| s.label())
+                    };
+                    let marker = if row.current { "> " } else { "" };
+                    panel.rows.push(WindowButton {
+                        label: format!(
+                            "{}{marker}{}",
+                            "  ".repeat(usize::from(row.depth)),
+                            row.label
+                        ),
+                        detail: format!("{state}  {}  {}", row.detail, row.meta)
+                            .trim()
+                            .to_owned(),
+                        enabled: true,
+                        subject: Subject::Navigator,
+                        choice: Choice::Go(row.target, target),
+                    });
+                }
+                if panel.rows.is_empty() {
+                    panel.body.push_str("    No matches");
+                }
+                panel
+            }
+
             Overlay::Rename(dialog) => {
                 use super::overlays::rename::RenameTarget;
                 let subject = match dialog.target() {
@@ -207,7 +265,7 @@ impl ClientShellState {
                 panel.selected = Some(help.scroll().min(panel.rows.len().saturating_sub(1)));
                 panel
             }
-            Overlay::Navigator(_) | Overlay::GlobalMenu(_) => return None,
+            Overlay::GlobalMenu(_) => return None,
         };
         Some(panel)
     }
@@ -225,6 +283,10 @@ impl ClientShellState {
         let key = match (self.overlay.as_mut()?, button.choice) {
             (Overlay::ContextMenu(menu), Choice::Item(i)) => {
                 menu.highlighted = i;
+                (KeyCode::Enter, KeyModifiers::NONE)
+            }
+            (Overlay::Navigator(nav), Choice::Go(location, _)) => {
+                nav.selected = Some(location);
                 (KeyCode::Enter, KeyModifiers::NONE)
             }
             (_, Choice::Key(code, mods)) => (code, mods),
@@ -313,7 +375,7 @@ impl WindowFrame {
 pub struct WindowReceipt(WindowTarget, Box<super::view::FrameCommit>);
 
 pub enum WindowAction {
-    Button(WindowDestination, WindowButton),
+    Button(WindowDestination, Box<WindowButton>),
     Binding(WindowDestination, KeybindAction),
     WorkspaceMenu(WindowTarget, shepr_protocol::WorkspaceId),
     Drawn(WindowReceipt),
@@ -553,7 +615,7 @@ impl ClientShellState {
                 return self.native_input(event);
             }
             WindowAction::Button(destination, button) if shown(&destination.target) => {
-                self.press_button(button, &mut outcome)?;
+                self.press_button(*button, &mut outcome)?;
             }
             WindowAction::Binding(destination, binding)
                 if shown(&destination.target)
