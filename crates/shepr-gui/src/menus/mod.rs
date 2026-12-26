@@ -423,9 +423,54 @@ fn field(text: &str, cursor: u16, marked: &str, accent: u32) -> Div {
         )
 }
 
+/// Hide a whole navigation rail (including its pinned header and footer).
+/// Groups containing the panes keep their structure and flexible shares.
+pub(super) fn compact_layout(layout: &shepr_layout::Layout) -> shepr_layout::Layout {
+    use shepr_layout::{Content, Node, Widget};
+    fn prune(node: &mut Node) -> bool {
+        match &mut node.content {
+            Content::Widget(w) => matches!(
+                w,
+                Widget::Panes | Widget::Tabs | Widget::Status | Widget::Notices
+            ),
+            Content::Group { children, .. } => {
+                children.retain_mut(prune);
+                !children.is_empty()
+            }
+        }
+    }
+    let mut compact = layout.clone();
+    prune(&mut compact.root);
+    compact
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapse_reclaims_the_rail_without_changing_the_layout() {
+        use shepr_layout::{Axis, Content, Layout, Node, Size, Widget};
+        let widget = |w| Node {
+            size: Size::Weight(1),
+            content: Content::Widget(w),
+        };
+        let layout = Layout {
+            style: Default::default(),
+            root: Node {
+                size: Size::Weight(1),
+                content: Content::Group {
+                    axis: Axis::Row,
+                    gap: 6,
+                    children: vec![widget(Widget::Sidebar), widget(Widget::Panes)],
+                },
+            },
+        };
+        let viewport = gpui::size(px(706.), px(600.));
+        let width = |l: &Layout| crate::Plan::new(l, viewport, true, true).panes.size.width;
+        assert_eq!(width(&compact_layout(&layout)), viewport.width);
+        assert_eq!(width(&layout), px(350.));
+    }
 
     #[test]
     fn query_combines_shortcut_and_command_words() {

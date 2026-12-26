@@ -33,16 +33,16 @@
   warnings. Lifecycle, reconnect, endpoint error, layout and startup
   messages already have window presentation.
 
-## Landing pause
+## Input and presentation
 
 - The shared tree opens the existing workspace context menu from tabs and
   selected-machine workspace rows. It honors configured direct keys and
   prefix ahead of master toggle and pane paste, and accepts F1 through F35.
   No new TOML keys. Keep sizing and chrome in Lua.
-- The native panels, notice cards, sidebar collapse and command palette are
-  parked under `.reports/gui/GUI-CONFIG/tree`. Rebase the integration against
-  current ownership before resuming. Keep Go to for filtered destinations
-  and Commands for actions, as in herdr-app. No code copied.
+- Keep Go to for filtered destinations and Commands for actions, as in
+  herdr-app. No code copied. The shell owns the dialogs, help, menu choices,
+  notice revisions and Go to selection. The window owns the command query
+  and scroll handles. Prefix+b by default toggles navigation as a group.
 - On Xvfb with US intl, xdotool key ctrl+shift+F12 adds Alt. Verified
   with xev. Use ctrl+shift+96 for that chord and 74 and 75 for F8 and F9.
 
@@ -53,3 +53,22 @@ shortcut wins. The shared binding table supplies commands and labels,
 including unbound actions. Indexed destinations stay in navigation. The
 palette pins the displayed pane and connection and dispatches only from
 terminal mode. Keep layout recovery and the master independent of Lua.
+
+## Chat and focus
+
+- The agent sidebar waits for a live matching destination before leaving
+  chat. The requested boot, generation and pane must match, the displayed
+  machine must have that pane focused and there must be a terminal frame.
+  Failure or a ten-second timeout keeps chat open. The next paint supplies
+  the input destination. Keep this path able to receive a new frame even
+  when suppressing hidden paints.
+- For the Open pane button in master/view.rs, compare the drive read boot
+  with target.boot_id() along with the original submission and call
+  this.open_chat_pane(target, pane, cx) on success. The caller needs a
+  boot_id on read results verified across the request. Proposed edits
+  are in `.reports/gui/GUI-CONFIG/Q1.patch`.
+- Xvfb with two windows on a private server and a raw pane reporting focus
+  showed loss on entering chat and gain on Escape. Switching from a second
+  active pane to chat sent loss. Also checked oversized paste, context menus,
+  help, Go to, create, rename, close confirmation and sidebar collapse.
+  Login focus and live remote link activation remain untried.

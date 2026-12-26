@@ -171,8 +171,14 @@ impl Render for Desktop {
         let metrics = Grid::new(window);
         let viewport = window.viewport_size();
         self.live.viewport = viewport;
+        let compact = self
+            .display
+            .surface
+            .as_ref()
+            .filter(|s| s.destination.collapsed)
+            .map(|_| menus::compact_layout(&self.layout));
         let plan = Plan::new(
-            &self.layout,
+            compact.as_ref().unwrap_or(&self.layout),
             viewport,
             !self.display.accounts.is_empty(),
             !self.dismissed_startup && !self.display.startup.is_empty(),

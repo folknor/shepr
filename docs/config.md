@@ -59,7 +59,9 @@ settings understood by the oldest reader, even on hosts without a display.
 Choose Commands on the tab strip or press Ctrl+Shift+P in a pane to search
 actions by name or shortcut, including actions with no shortcut. A configured
 binding for that chord takes priority. Use Go to (the `goto` binding) to
-search for a machine, workspace or pane.
+search for a machine, workspace or pane. In the window, `toggle_sidebar`
+hides the machine, workspace, agent, Master and usage widgets together.
+It keeps the tab strip and status visible if the layout includes them.
 
 A desktop or keyboard layout can intercept function keys before they reach
 the window. In particular Ctrl+Alt+function keys can switch virtual terminals.

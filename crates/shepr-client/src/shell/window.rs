@@ -329,6 +329,7 @@ pub struct WindowDestination {
     notice_revision: u64,
     pub notice: Option<std::sync::Arc<(String, String)>>,
     pub terminal: bool,
+    pub collapsed: bool,
 }
 
 impl PartialEq for WindowDestination {
@@ -517,6 +518,7 @@ impl ClientShellState {
                     .window_view()
                     .notice
                     .map(|(a, b)| std::sync::Arc::new((a.to_owned(), b.to_owned()))),
+                collapsed: self.chrome.collapsed(),
                 terminal: self.overlay.is_none() && self.mode.is(ClientShellMode::Terminal),
             },
             modal_paste: self.modal_paste_target_active(),
@@ -763,6 +765,7 @@ mod tests {
             notice_revision: 0,
             notice: None,
             terminal: false,
+            collapsed: false,
             panel: None,
         };
         shell
