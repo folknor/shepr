@@ -14,7 +14,7 @@ use worker::{Update, Worker};
 
 enum Target {
     Master((String, Option<usize>)),
-    Pane(WindowDestination, String),
+    Pane(Option<WindowDestination>, String),
 }
 
 impl Target {
@@ -132,7 +132,20 @@ impl Dictation {
         self.stop(true);
     }
 
+    // Final decoding can outlive both opening and closing an overlay.
+    // Preserve the transcript for Copy, but revoke its paste destination.
+    pub(super) fn leave_pane(&mut self) {
+        if let Some(Recording {
+            target: Target::Pane(destination, _),
+            ..
+        }) = &mut self.recording
+        {
+            *destination = None;
+        }
+    }
+
     pub(super) fn interrupted(&mut self) {
+        self.leave_pane();
         self.pressed.clear();
         if let Some(r) = &mut self.recording
             && !r.ending
@@ -234,6 +247,9 @@ impl Desktop {
         let Some(action) = shortcut(k) else {
             return false;
         };
+        if action == Shortcut::Dismiss && self.menus.open() && self.voice.recording.is_none() {
+            return false;
+        }
         if action == Shortcut::Dismiss
             && self.voice.status.is_empty()
             && self.voice.picker.is_none()
@@ -277,11 +293,17 @@ impl Desktop {
     // WindowDestination pins pane, endpoint, boot and connection generation.
     // The session checks the destination again when it handles the action.
     fn pane_destination(&self) -> Option<WindowDestination> {
+        if !self.pane_input() {
+            return None;
+        }
         let painted = self.painted.borrow();
         let shown = painted.as_ref()?;
         let latest = self.display.surface.as_ref()?;
-        (!shown.modal_paste && !latest.modal_paste && shown.destination == latest.destination)
-            .then(|| shown.destination.clone())
+        (!shown.modal_paste
+            && !latest.modal_paste
+            && shown.destination == latest.destination
+            && self.display.nav.focused(&shown.destination))
+        .then(|| shown.destination.clone())
     }
 
     fn start_voice(&mut self, master: bool, held: bool, cx: &mut Context<'_, Self>) {
@@ -299,7 +321,7 @@ impl Desktop {
                 .iter()
                 .find(|m| m.selected && m.target.is_some());
             pane.zip(machine)
-                .map(|(destination, m)| Target::Pane(destination, m.label.clone()))
+                .map(|(destination, m)| Target::Pane(Some(destination), m.label.clone()))
         };
         let Some(target) = target else {
             self.voice.status = "No draft or pane available".into();
@@ -430,7 +452,8 @@ impl Desktop {
                             Target::Pane(destination, label) => {
                                 // A queued paste has no receipt. Never infer delivery
                                 // from the local channel accepting the action.
-                                if current.as_ref() == Some(&destination)
+                                if let Some(destination) = destination
+                                    && current.as_ref() == Some(&destination)
                                     && self.display.nav.machines.iter().any(|m| {
                                         m.selected && m.label == label && m.target.is_some()
                                     })

@@ -541,6 +541,10 @@ impl Master {
 
 impl Desktop {
     pub(crate) fn show_master(&mut self, open: bool, cx: &mut Context<'_, Self>) {
+        if open {
+            self.voice.leave_pane();
+            self.menus = Default::default();
+        }
         self.master.open = open;
         self.master.select(self.master.active);
         self.marked.clear();

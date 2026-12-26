@@ -83,7 +83,9 @@ fn button(b: MouseButton) -> Option<Button> {
 
 impl Desktop {
     fn send_input(&self, event: WindowInput) {
-        if let Some(surface) = self.painted.borrow().as_ref() {
+        if self.pane_input()
+            && let Some(surface) = self.painted.borrow().as_ref()
+        {
             let _result = self.actions.send(Action::Dispatch(WindowAction::Host(
                 surface.destination.clone(),
                 event,

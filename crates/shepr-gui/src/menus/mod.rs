@@ -51,22 +51,37 @@ fn matches_query(label: &str, keys: &str, query: &str) -> bool {
 }
 
 impl Desktop {
+    fn command_destination(&self) -> Option<&WindowDestination> {
+        self.display
+            .destination()
+            .filter(|d| self.display.nav.focused(d))
+    }
+
     fn open_commands(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(surface) = &self.display.surface
-            && surface.destination.terminal
+        if let Some(destination) = self.command_destination().cloned()
             && let Some(keys) = &self.display.nav.bindings
         {
             self.menus = Menus {
                 commands: shepr_client::WindowCommand::list(keys),
-                destination: Some(surface.destination.clone()),
+                destination: Some(destination),
                 ..Default::default()
             };
+            self.voice.leave_pane();
+            self.pressed = None;
+            if self.master.open {
+                self.show_master(false, cx);
+            }
             self.marked.clear();
             cx.notify();
         }
     }
 
     fn run_command(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if self.menus.destination.as_ref() != self.command_destination()
+            || self.display.surface.is_none()
+        {
+            return;
+        }
         if let Some(destination) = self.menus.destination.take()
             && let Some(command) = self.menus.commands.get(index)
         {
@@ -151,31 +166,46 @@ impl Desktop {
             .id("commands")
             .flex_none()
             .px_2()
-            .cursor_pointer()
             .text_color(rgb(self.layout.style.muted))
-            .hover(move |s| s.text_color(rgb(accent)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_master(false, cx);
-                this.open_commands(cx);
-            }))
-            .child("Commands")
+            .when_else(
+                self.command_destination().is_some(),
+                |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.text_color(rgb(accent)))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_commands(cx)))
+                        .child("Commands")
+                },
+                |d| d.child("Commands unavailable"),
+            )
     }
 
     pub(super) fn with_menus(&mut self, mut root: Div, cx: &Context<'_, Self>) -> Div {
-        let Some(surface) = &self.display.surface else {
-            return root;
-        };
         if self.master.open {
             self.menus = Menus::default();
             return root;
         }
-        if self
-            .menus
-            .destination
-            .as_ref()
-            .is_some_and(|d| *d != surface.destination || !surface.destination.terminal)
-        {
-            self.menus = Menus::default();
+        let Some(surface) = &self.display.surface else {
+            return root;
+        };
+        // A reconnect cannot redirect a query or turn the next key into
+        // terminal input. Leave dismissal to the user.
+        if self.menus.open() && self.menus.destination.as_ref() != self.command_destination() {
+            return root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x080e1677))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .p_3()
+                            .bg(rgb(self.layout.style.chrome))
+                            .child("Commands unavailable. Press Esc to close."),
+                    ),
+            );
         }
         let style = self.layout.style;
         let accent = self.accent();

@@ -49,6 +49,16 @@ struct Agent {
 }
 
 impl Navigation {
+    pub(super) fn focused(&self, destination: &shepr_client::WindowDestination) -> bool {
+        self.machines.iter().any(|m| {
+            m.selected
+                && m.preview.is_none()
+                && m.target
+                    .as_ref()
+                    .is_some_and(|target| destination.reached(target, m.focused))
+        })
+    }
+
     pub(super) fn status(&self, status: &str) -> String {
         if !status.is_empty() {
             return status.to_owned();
@@ -537,7 +547,7 @@ impl Desktop {
             self.display
                 .surface
                 .as_ref()
-                .is_some_and(|s| s.destination.reached(&opening.target, pane)),
+                .is_some_and(|s| s.destination.reached(&opening.target, Some(pane))),
         );
         opening.failed |= state == Arrival::Removed;
         if opening.failed {

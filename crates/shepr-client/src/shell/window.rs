@@ -338,8 +338,8 @@ impl WindowTarget {
 }
 
 impl WindowDestination {
-    pub fn reached(&self, target: &WindowTarget, pane: PublicPaneId) -> bool {
-        self.terminal && &self.target == target && self.pane == Some(pane)
+    pub fn reached(&self, target: &WindowTarget, pane: Option<PublicPaneId>) -> bool {
+        self.terminal && &self.target == target && self.pane == pane
     }
 }
 
@@ -820,7 +820,30 @@ mod tests {
             .target
             .expect("live");
         let pane_id = crate::tests::test_pane_id("w1:p1");
+        let palette = WindowDestination {
+            target: target.clone(),
+            pane: Some(pane_id),
+            notice_revision: 0,
+            notice: None,
+            terminal: true,
+            collapsed: true,
+            panel: None,
+        };
+        assert!(palette.reached(&target, Some(pane_id)));
+        assert!(!palette.reached(&target, None));
         connect(&mut shell, 2);
+        let reconnected = shell
+            .window_endpoints()
+            .next()
+            .expect("local")
+            .target
+            .expect("live");
+        assert!(!palette.reached(&reconnected, Some(pane_id)));
+        assert!(
+            shell
+                .window_action(WindowAction::Binding(palette, KeybindAction::Help))
+                .is_none()
+        );
         let workspace = shepr_protocol::WorkspaceId::FIRST;
         for action in [
             WindowAction::WorkspaceMenu(target.clone(), workspace),

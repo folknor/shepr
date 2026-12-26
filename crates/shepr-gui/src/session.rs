@@ -33,6 +33,7 @@ pub(super) struct Display {
     pub accounts: Arc<Vec<shepr_client::usage::Account>>,
     pub split_cursor: Option<shepr_protocol::PaneSurfaceSplitDirection>,
     pub surface: Option<Arc<Surface>>,
+    parked: Option<Arc<Surface>>,
     pub status: String,
     pub startup: String,
     pub dialog: Option<Arc<crate::login::Dialog>>,
@@ -155,7 +156,6 @@ async fn drive(
     let mut fleet = None;
     let mut deferred = false;
     let mut visible = true;
-    let mut parked = None;
     loop {
         tokio::select! {
             result = async { match &mut pending {
@@ -178,10 +178,10 @@ async fn drive(
                     let mut display = updates.borrow().clone();
                     if show {
                         // Retain the last image through a pairing gap.
-                        display.surface = parked.take();
+                        display.surface = display.parked.take();
                         display.compose(session);
                     } else {
-                        parked = display.surface.take();
+                        display.parked = display.surface.take();
                     }
                     updates.send_replace(display);
                 }
@@ -254,6 +254,15 @@ async fn drive(
 }
 
 impl Display {
+    // Chrome survives parking. Only an active surface can acknowledge
+    // navigation, paint a receipt or receive terminal input.
+    pub(super) fn destination(&self) -> Option<&WindowDestination> {
+        self.surface
+            .as_ref()
+            .or(self.parked.as_ref())
+            .map(|s| &s.destination)
+    }
+
     fn compose(&mut self, session: &WindowSession) -> bool {
         let Some(frame) = session.frame() else {
             return false;

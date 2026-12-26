@@ -52,16 +52,20 @@ struct Desktop {
 
 impl Desktop {
     fn sync_pane_focus(&mut self, active: bool) {
-        let focused = active
-            && !self.master.open
-            && self.display.dialog.is_none()
-            && self.display.question.is_none();
+        let focused = active && self.pane_input();
         if self.pane_focused != focused {
             self.pane_focused = focused;
             let _result = self
                 .actions
                 .send(Action::Dispatch(shepr_client::WindowAction::Focus(focused)));
         }
+    }
+
+    fn pane_input(&self) -> bool {
+        !self.master.open
+            && !self.menus.open()
+            && self.display.dialog.is_none()
+            && self.display.question.is_none()
     }
 
     fn new(
@@ -184,9 +188,8 @@ impl Render for Desktop {
         self.live.viewport = viewport;
         let compact = self
             .display
-            .surface
-            .as_ref()
-            .filter(|s| s.destination.collapsed)
+            .destination()
+            .filter(|d| d.collapsed)
             .map(|_| menus::compact_layout(&self.layout));
         let plan = Plan::new(
             compact.as_ref().unwrap_or(&self.layout),
@@ -405,6 +408,11 @@ impl Desktop {
             }
         } else {
             self.painted.replace(None);
+            if self.menus.open() {
+                // The palette owns typing as soon as Commands is clicked,
+                // including the frame before the worker returns the canvas.
+                root = self.keys(root, cx);
+            }
             root = root
                 .track_focus(&self.focus)
                 .flex()
