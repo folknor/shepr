@@ -25,7 +25,16 @@ impl crate::WindowSession {
 pub(crate) fn merge<'a>(hosts: impl Iterator<Item = (&'a str, &'a [Reading])>) -> Vec<Account> {
     let mut accounts: Vec<Account> = vec![];
     for (host, readings) in hosts {
+        // Default and override directories can both be awaiting discovery.
+        // Show one check per host and provider until identities resolve.
+        let mut checking = Vec::new();
         for reading in readings {
+            if reading.identity.is_none() && reading.health == Health::Pending {
+                if checking.contains(&reading.provider) {
+                    continue;
+                }
+                checking.push(reading.provider);
+            }
             let found = reading.identity.and_then(|id| {
                 accounts.iter_mut().find(|a| {
                     a.reading.provider == reading.provider && a.reading.identity == Some(id)

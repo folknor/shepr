@@ -186,6 +186,28 @@ mod tests {
     }
 
     #[test]
+    fn pending_directories_share_one_check_per_host_until_identified() {
+        let mut pending = sample(1, 0);
+        pending.identity = None;
+        pending.health = Health::Pending;
+        pending.windows.clear();
+        pending.observed_at = None;
+        let mut sources = [pending.clone(), pending];
+        let rows = merge([("a", sources.as_slice()), ("b", sources.as_slice())].into_iter());
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].hosts, rows[1].hosts);
+
+        let settled = |sources: &[Reading]| merge([("a", sources)].into_iter());
+        sources[0].health = Health::Denied;
+        sources[1].health = Health::InvalidFile;
+        let failures = settled(&sources);
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].reading.health, Health::Denied);
+        assert_eq!(failures[1].reading.health, Health::InvalidFile);
+        assert_eq!(settled(&[sample(1, 10), sample(2, 10)]).len(), 2);
+    }
+
+    #[test]
     fn usage_merges_only_real_identities_and_replaces_whole_samples() {
         let mut unknown = sample(1, 200);
         unknown.identity = None;

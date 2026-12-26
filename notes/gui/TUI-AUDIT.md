@@ -64,3 +64,14 @@ Connect and the saved workspace after restart. Stopped the dev servers
 and removed the remote test directories. No release clients, real
 credentials, provider calls, hardware keyboard or desktop clipboard
 checks in this repeat.
+
+## Duplicate usage checks
+
+Reproduced two Codex checks on bygg in Bash and Nano under Xvfb with
+the default directory and an empty CODEX_HOME override. The server
+projects one reading per unidentified source. Once discovery finishes
+it omits missing sources and reports Missing once if none remain.
+
+Both clients rebuild the list from each snapshot. They now show one
+unidentified pending check per host and provider. Tests cover separate
+hosts, distinct failures after discovery and two identified accounts.
