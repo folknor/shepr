@@ -37,6 +37,7 @@ pub(super) fn command() -> Command {
         .subcommand(status_command())
         .subcommand(stop_command())
         .subcommand(detect_command())
+        .subcommand(drive_command())
         .subcommand(man_command())
         .subcommand(
             Command::new(COMMAND_CLIENT)
@@ -130,6 +131,79 @@ fn man_command() -> Command {
     Command::new(COMMAND_MAN)
         .about("Read a bundled manual, or list them")
         .arg(super::man::topic_argument())
+}
+
+fn drive_command() -> Command {
+    use shepr_launch::invocation::{COMMAND_DRIVE, DRIVE_RECEIVE};
+    let machine = Arg::new("machine")
+        .required(true)
+        .help("Exact machine label from drive list");
+    let pane = Arg::new("pane")
+        .required(true)
+        .help("Public pane_id such as w2:p1");
+    let text = Arg::new("text")
+        .required(true)
+        .help("Quoted prompt, at most 4096 UTF-8 bytes");
+    group(COMMAND_DRIVE)
+        .about("List machines and agents, drive interactive Claude Code and check receipts (JSON)")
+        .after_help(
+            "Use only owner-authorized targets. Choose the local host or a client.toml label.
+SSH never prompts. Servers must already be running.
+
+  shepr drive list
+  shepr drive start bygg shepr 'Review the tests'
+  shepr drive wait bygg w2:p1 SUBMISSION
+  shepr drive read bygg w2:p1
+  shepr drive prompt bygg w2:p1 OFFER 'Explain the first failure'
+
+Copy pane_id and submission from start or prompt. Wait checks that submission.
+Only outcome accepted confirms receipt. Unknown means do not resend. Failed means
+the operation failed. Exit 0 includes unknown. Exit 1 signals an error.
+State and last_reply can reflect other turns. Use a fresh non-null offer from
+read or wait only on an idle Claude. See shepr man drive.",
+        )
+        .subcommand(
+            Command::new("list")
+                .about("List machines, workspaces, panes, agents and states, optionally on one machine")
+                .arg(machine.clone().required(false)),
+        )
+        .subcommand(
+            Command::new("start")
+                .about("Start Claude in a new workspace in $HOME/Programs/PROJECT on MACHINE")
+                .arg(machine.clone())
+                .arg(Arg::new("project").required(true).help("One directory name such as shepr"))
+                .arg(text.clone()),
+        )
+        .subcommand(
+            Command::new("read")
+                .about("Read state, latest receipt, last_reply and single-use offer")
+                .arg(machine.clone())
+                .arg(pane.clone()),
+        )
+        .subcommand(
+            Command::new("prompt")
+                .about("Send one follow-up via an idle Claude's Stop hook")
+                .arg(machine.clone())
+                .arg(pane.clone())
+                .arg(Arg::new("offer").required(true).help("Single-use offer from read or wait"))
+                .arg(text),
+        )
+        .subcommand(
+            Command::new("wait")
+                .about("Poll for matching receipt or launch failure. Timeout leaves acceptance unknown")
+                .arg(machine)
+                .arg(pane)
+                .arg(Arg::new("submission").required(true).help("Submission ID from start or prompt"))
+                .arg(option("seconds","SECONDS")
+                    .default_value("30")
+                    .value_parser(clap::value_parser!(u64).range(1..=shepr_launch::limits::DRIVE_WAIT_SECONDS))
+                    .help("Polling budget in seconds (1-300)")),
+        )
+        .subcommand(
+            Command::new(DRIVE_RECEIVE)
+                .about("Handle one drive request on this host")
+                .hide(true),
+        )
 }
 
 fn detect_command() -> Command {
@@ -551,6 +625,7 @@ mod tests {
             [
                 "client",
                 "detect",
+                "drive",
                 "man",
                 "remote-client-bridge",
                 "remote-wait-for-server",

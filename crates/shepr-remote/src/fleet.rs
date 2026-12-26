@@ -1,8 +1,8 @@
-//! The CLI's `--all`: every configured machine's status, and the stop of its
+//! The CLI's `drive` and `--all`: every configured machine's status, and the stop of its
 //! server, from one host.
 //!
-//! The TUI's discovery accepts only a `shepr` of this build, since it has to
-//! serve the machine. These commands talk to whichever `shepr` is installed
+//! Discovery for drive and the TUI accepts only a `shepr` of this build, since it has to
+//! serve the machine. The `--all` commands talk to whichever `shepr` is installed
 //! there instead, through the cross-build surface that host's `shepr` keeps:
 //! `status --json` and the conditional `stop --expect-boot`. A host left on
 //! an older build is what a fleet stop is most often for.
@@ -23,6 +23,45 @@ use crate::limits::FLEET_STATUS_BUDGET;
 use crate::machine::{MachineConfig, RemoteExecutable};
 use crate::server_lifecycle::stop_remote_server_with_ssh;
 use crate::ssh::{RemoteSsh, command_failed};
+
+/// Resolve a matching installation before sending any drive request. Discovery
+/// may try several candidates. Once sent, a command must never be replayed.
+pub struct DriveReceiver {
+    ssh: RemoteSsh,
+    executable: RemoteExecutable,
+}
+
+impl DriveReceiver {
+    pub fn discover(paths: &shepr_paths::AppPaths, machine: &MachineConfig) -> io::Result<Self> {
+        let ssh = fleet_ssh(paths, machine)?;
+        let executable = crate::discovery::resume_installed_remote_shepr_discovery(
+            &ssh,
+            &mut crate::discovery::DiscoveryProgress::default(),
+        )?;
+        Ok(Self { ssh, executable })
+    }
+
+    /// The script travels on SSH stdin. Quote the complete JSON as one
+    /// printf argument under /bin/sh, never under the account shell.
+    pub fn send(self, request: &str, wait: std::time::Duration) -> io::Result<Vec<u8>> {
+        use crate::shell_command::{PosixScript, shell_quote};
+        use shepr_launch::invocation::{COMMAND_DRIVE, DRIVE_RECEIVE};
+        let receiver = self.executable.command(&[COMMAND_DRIVE, DRIVE_RECEIVE]);
+        let script = PosixScript::new(format!(
+            "printf '%s' {} | {}",
+            shell_quote(request),
+            receiver.as_str()
+        ));
+        let output = self
+            .ssh
+            .sh_output_within(&script, wait + crate::limits::SSH_COMMAND_TIMEOUT)?;
+        if !output.status.success() {
+            // Shell diagnostics may contain parts of the request.
+            return Err(io::Error::other("remote drive command failed"));
+        }
+        Ok(output.stdout)
+    }
+}
 
 /// What a machine's own `shepr` reported, and which `shepr` that was.
 #[derive(Debug, Clone, PartialEq, Eq)]

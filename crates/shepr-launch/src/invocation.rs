@@ -92,7 +92,7 @@ pub const FLAG_EXPECT_BOOT: &str = "--expect-boot";
 pub const FLAG_START: &str = "--start";
 
 /// The `status` and `stop` option that takes in every configured machine as
-/// well as this host: the one place the CLI reaches beyond its own host.
+/// well as this host.
 pub const FLAG_ALL: &str = "--all";
 
 /// The clap argument name of a `--flag`: the flag without its dashes.
@@ -100,6 +100,8 @@ pub fn option_name_from_flag(flag: &'static str) -> &'static str {
     flag.strip_prefix("--").unwrap_or(flag)
 }
 
+pub const COMMAND_DRIVE: &str = "drive";
+pub const DRIVE_RECEIVE: &str = "receive";
 pub const COMMAND_DETECT: &str = "detect";
 pub const COMMAND_STATUS: &str = "status";
 pub const COMMAND_SERVER: &str = "server";

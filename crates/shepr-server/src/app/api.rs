@@ -98,6 +98,7 @@ impl App {
         use shepr_api::schema::AppMethod;
 
         match request.method {
+            AppMethod::DriveList(_) => Ok(self.drive_list()),
             AppMethod::DriveStart(params) => self.drive_start(params),
             AppMethod::DrivePrompt(params) => self.drive_prompt(&params),
             AppMethod::DriveRead(target) => self.drive_read(&target.pane_id),

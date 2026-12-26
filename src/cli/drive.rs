@@ -1,0 +1,336 @@
+//! One request on the named host. Only the caller reads client.toml.
+//! A target can poll its own socket but cannot forward a request again.
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shepr_api::client::{ApiClient, ApiClientError};
+use shepr_api::error::ApiErrorCode;
+use shepr_api::schema::{
+    Acceptance, DriveLaunch, DriveList, DrivePrompt, DriveStart, DriveStatus, DriveWorkspace,
+    Method, PaneTarget, Request, ResponseResult,
+};
+use shepr_launch::limits::{DRIVE_POLL, DRIVE_WAIT_SECONDS};
+use shepr_paths::AppPaths;
+use shepr_remote::fleet::{DriveReceiver, on_every_machine};
+
+use super::{CliResult, fleet, matches};
+
+pub(crate) enum Command {
+    Receive,
+    Call {
+        machine: Option<String>,
+        action: Action,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Action {
+    List,
+    Start(DriveStart),
+    Read(PaneTarget),
+    Prompt(DrivePrompt),
+    Wait {
+        target: PaneTarget,
+        submission: String,
+        seconds: u64,
+    },
+}
+
+pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
+    let (name, args) = group.subcommand()?;
+    let arg = |id| matches::try_string(args, id).ok().flatten();
+    let pane = || {
+        Some(PaneTarget {
+            pane_id: arg("pane")?,
+        })
+    };
+    let action = match name {
+        shepr_launch::invocation::DRIVE_RECEIVE => return Some(Command::Receive),
+        "list" => Action::List,
+        "read" => Action::Read(pane()?),
+        "start" => Action::Start(DriveStart {
+            project: arg("project")?,
+            text: arg("text")?,
+        }),
+        "prompt" => Action::Prompt(DrivePrompt {
+            pane_id: arg("pane")?,
+            offer: arg("offer")?,
+            text: arg("text")?,
+        }),
+        "wait" => Action::Wait {
+            target: pane()?,
+            submission: arg("submission")?,
+            seconds: matches::try_value(args, "seconds").ok()??,
+        },
+        _ => return None,
+    };
+    Some(Command::Call {
+        machine: matches::try_string(args, "machine").ok()?,
+        action,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+enum Report {
+    List(Vec<DriveWorkspace>),
+    Status(DriveStatus),
+    Error { unknown: bool, message: String },
+}
+
+impl Report {
+    fn failed(message: impl Into<String>) -> Self {
+        Self::Error {
+            unknown: false,
+            message: message.into(),
+        }
+    }
+
+    fn lost(action: &Action, message: impl Into<String>) -> Self {
+        Self::Error {
+            unknown: matches!(
+                action,
+                Action::Start(_) | Action::Prompt(_) | Action::Wait { .. }
+            ),
+            message: message.into(),
+        }
+    }
+
+    fn render(self, label: &str, local: bool) -> (Value, bool) {
+        let (mut row, outcome, error) = match self {
+            Self::List(workspaces) => (json!({"workspaces": workspaces}), "ok", false),
+            Self::Status(status) => {
+                let failed = status.launch == DriveLaunch::Failed;
+                let outcome = if failed {
+                    "failed"
+                } else if status.acceptance == Acceptance::Accepted && status.submission.is_some() {
+                    "accepted"
+                } else {
+                    "unknown"
+                };
+                (json!(status), outcome, failed)
+            }
+            Self::Error { unknown, message } => (
+                json!({"error":message}),
+                if unknown { "unknown" } else { "failed" },
+                true,
+            ),
+        };
+        row["machine"] = json!(label);
+        row["local"] = json!(local);
+        row["outcome"] = json!(outcome);
+        (row, error)
+    }
+}
+
+pub(super) fn run(command: &Command) -> CliResult<i32> {
+    let Command::Call { machine, action } = command else {
+        let action =
+            serde_json::from_reader(std::io::stdin().lock()).map_err(std::io::Error::from)?;
+        let result = local(&AppPaths::resolve()?, &action);
+        println!("{}", json!(result));
+        return Ok(0);
+    };
+    let paths = AppPaths::resolve_with_config()?;
+    let fleet = fleet::load(&paths)?;
+    let here = fleet.local_label.as_str();
+    let remote_row =
+        |m: &shepr_config::MachineConfig| remote(&paths, m, action).render(m.label.as_str(), false);
+    let (output, error) = match machine {
+        Some(label) if label == here => local(&paths, action).render(here, true),
+        Some(label) => match fleet.machines.iter().find(|m| m.label.as_str() == label) {
+            Some(m) => remote_row(m),
+            None => Report::failed("unknown machine, use shepr drive list").render(label, false),
+        },
+        None => {
+            let mut rows = vec![local(&paths, action).render(here, true)];
+            rows.extend(on_every_machine(&fleet.machines, remote_row));
+            let error = rows.iter().any(|(_, error)| *error);
+            let machines: Vec<_> = rows.into_iter().map(|(row, _)| row).collect();
+            (json!({"machines": machines}), error)
+        }
+    };
+    println!("{output}");
+    Ok(i32::from(error))
+}
+
+fn remote(paths: &AppPaths, machine: &shepr_config::MachineConfig, action: &Action) -> Report {
+    let receiver = match DriveReceiver::discover(paths, machine) {
+        Ok(receiver) => receiver,
+        Err(error) => return Report::failed(fleet::failure_label(&error)),
+    };
+    match receiver.send(&json!(action).to_string(), action.budget()) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Report::lost(action, "invalid remote drive response")),
+        Err(error) => Report::lost(action, error.to_string()),
+    }
+}
+
+impl Action {
+    fn budget(&self) -> Duration {
+        match self {
+            Self::Wait { seconds, .. } => Duration::from_secs((*seconds).min(DRIVE_WAIT_SECONDS)),
+            _ => Duration::ZERO,
+        }
+    }
+
+    fn method(&self, paths: &AppPaths) -> Result<Method, &'static str> {
+        Ok(match self {
+            Self::List => Method::DriveList(DriveList::default()),
+            Self::Start(params) => {
+                let home = paths.home_dir().ok_or("missing HOME")?;
+                let project = project_path(home.as_path(), &params.project)
+                    .ok_or("expected one project name under $HOME/Programs")?;
+                Method::DriveStart(DriveStart {
+                    project,
+                    text: params.text.clone(),
+                })
+            }
+            Self::Prompt(params) => Method::DrivePrompt(params.clone()),
+            Self::Read(target) | Self::Wait { target, .. } => Method::DriveRead(target.clone()),
+        })
+    }
+}
+
+fn project_path(home: &std::path::Path, name: &str) -> Option<String> {
+    if matches!(name, "" | "." | "..") || name.contains('/') || name.contains(char::is_control) {
+        return None;
+    }
+    home.join("Programs").join(name).to_str().map(str::to_owned)
+}
+
+fn local(paths: &AppPaths, action: &Action) -> Report {
+    let method = match action.method(paths) {
+        Ok(method) => method,
+        Err(error) => return Report::failed(error),
+    };
+    let request = Request {
+        id: "cli:drive".to_owned(),
+        method,
+    };
+    let client = ApiClient::local(paths);
+    let deadline = Instant::now() + action.budget();
+    loop {
+        match client.ping() {
+            Ok(pong) if !pong.build_id.is_this_build() => {
+                return Report::failed("server build mismatch");
+            }
+            Ok(pong) if pong.stopping || pong.starting => {
+                return Report::failed("server is stopping or starting");
+            }
+            Ok(_) => {}
+            Err(error) => return Report::failed(format!("no answering server: {error}")),
+        }
+        let result = match client.request(&request) {
+            Ok(response) => response.result,
+            Err(ApiClientError::ErrorResponse(response))
+                if matches!(
+                    response.error.code,
+                    ApiErrorCode::InvalidRequest
+                        | ApiErrorCode::InvalidPaneId
+                        | ApiErrorCode::PaneNotFound
+                        | ApiErrorCode::EndpointBusy
+                ) && !matches!(action, Action::Wait { .. }) =>
+            {
+                return Report::failed(response.error.message);
+            }
+            Err(error) => return Report::lost(action, error.to_string()),
+        };
+        match result {
+            ResponseResult::DriveList { workspaces } => return Report::List(workspaces),
+            ResponseResult::Drive(status) => {
+                let Action::Wait { submission, .. } = action else {
+                    return Report::Status(status);
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Some(report) = check(status, submission, remaining.is_zero()) {
+                    return report;
+                }
+                std::thread::sleep(DRIVE_POLL.min(remaining));
+            }
+            _ => return Report::lost(action, "unexpected server response"),
+        }
+    }
+}
+
+fn check(status: DriveStatus, submission: &str, expired: bool) -> Option<Report> {
+    if status.submission.as_deref() != Some(submission) {
+        return Some(Report::Error {
+            unknown: true,
+            message: "submission no longer current, use read".into(),
+        });
+    }
+    (expired || status.launch == DriveLaunch::Failed || status.acceptance == Acceptance::Accepted)
+        .then_some(Report::Status(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_are_one_name_under_the_target_home() {
+        let home = std::path::Path::new("/home/target");
+        assert_eq!(
+            project_path(home, "shepr").as_deref(),
+            Some("/home/target/Programs/shepr")
+        );
+        for invalid in ["", ".", "..", "/name", "a/b", "../escape", "a/", "a\nb"] {
+            assert_eq!(project_path(home, invalid), None);
+        }
+    }
+
+    fn observation() -> DriveStatus {
+        DriveStatus {
+            pane_id: "w1:p1".parse().expect("pane"),
+            launch: DriveLaunch::Started,
+            state: Some(shepr_api::schema::AgentStatus::Idle),
+            offer: Some("offer".into()),
+            submission: Some("current".into()),
+            acceptance: Acceptance::Unknown,
+            last_reply: Some("old".into()),
+        }
+    }
+
+    #[test]
+    fn wait_never_uses_idle_reply_or_another_turn_as_acceptance() {
+        let mut status = observation();
+        assert!(check(status.clone(), "current", false).is_none());
+        let render = |s, id, expired| {
+            check(s, id, expired)
+                .expect("finished")
+                .render("bygg", true)
+        };
+        let (row, error) = render(status.clone(), "current", true);
+        assert!(!error);
+        assert_eq!(row["outcome"], "unknown");
+        status.acceptance = Acceptance::Accepted;
+        assert_eq!(
+            render(status.clone(), "current", false).0["outcome"],
+            "accepted"
+        );
+        let (row, error) = render(status, "old", false);
+        assert!(error);
+        assert_eq!(row["outcome"], "unknown");
+        assert!(row.get("acceptance").is_none());
+    }
+
+    #[test]
+    fn launch_failure_ends_wait_and_lost_send_is_unknown() {
+        let mut status = observation();
+        status.launch = DriveLaunch::Failed;
+        let (row, error) = check(status, "current", false)
+            .expect("failed")
+            .render("bygg", true);
+        assert!(error);
+        assert_eq!(row["outcome"], "failed");
+        let action = Action::Start(DriveStart {
+            project: "shepr".into(),
+            text: "private".into(),
+        });
+        let (row, error) = Report::lost(&action, "disconnected").render("plantasjen", false);
+        assert!(error);
+        assert_eq!(row["outcome"], "unknown");
+        assert!(!row.to_string().contains("private"));
+    }
+}

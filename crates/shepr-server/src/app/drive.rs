@@ -120,6 +120,42 @@ fn uuid() -> std::io::Result<String> {
 }
 
 impl App {
+    pub(super) fn drive_list(&self) -> ResponseResult {
+        use shepr_api::schema::{DrivePane, DriveWorkspace};
+        let workspaces = self
+            .state
+            .workspaces()
+            .iter()
+            .map(|ws| DriveWorkspace {
+                workspace_id: ws.id(),
+                name: ws.name().to_owned(),
+                directory: ws.identity_cwd().as_path().display().to_string(),
+                panes: ws
+                    .tree()
+                    .pane_ids()
+                    .into_iter()
+                    .filter_map(|id| self.state.pane(id))
+                    .map(|pane| {
+                        let terminal = pane.terminal();
+                        let owner = terminal.ownership();
+                        let agent = owner.effective_agent();
+                        DrivePane {
+                            pane_id: pane.public_id(),
+                            label: terminal
+                                .manual_label()
+                                .or_else(|| terminal.agent_label())
+                                .map(str::to_owned),
+                            agent,
+                            state: agent
+                                .map(|_| super::api_helpers::pane_agent_status(owner.state())),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        ResponseResult::DriveList { workspaces }
+    }
+
     pub(super) fn drive_start(&mut self, params: DriveStart) -> ApiResult {
         let cwd = AbsolutePath::new(params.project)
             .map_err(|_| invalid("expected absolute project path"))?;
@@ -295,6 +331,30 @@ async fn deliver(address: String, rx: oneshot::Receiver<String>) {
 mod tests {
     use super::*;
     use crate::test_support::*;
+
+    #[test]
+    fn drive_list_includes_shells_and_uses_the_sidebar_state() {
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let first = shepr_mux::workspace::Workspace::test_new("first");
+        let pane = first.tree().root();
+        app.state.test_set_workspaces(vec![
+            first,
+            shepr_mux::workspace::Workspace::test_new("second"),
+        ]);
+        app.state
+            .terminal_mut(pane)
+            .set_detected_state(Some(Agent::Codex), shepr_agent::AgentState::Working);
+        let ResponseResult::DriveList { workspaces } = app.drive_list() else {
+            panic!("expected listing")
+        };
+        assert_eq!(workspaces.len(), 2);
+        let agent = &workspaces[0].panes[0];
+        assert_eq!(agent.agent, Some(Agent::Codex));
+        assert_eq!(agent.state, Some(shepr_protocol::AgentStatus::Working));
+        assert_eq!(agent.pane_id.workspace_id(), &workspaces[0].workspace_id);
+        assert_eq!(workspaces[1].panes[0].agent, None);
+        assert_eq!(workspaces[1].panes[0].state, None);
+    }
 
     #[tokio::test]
     async fn a_follow_up_needs_a_live_idle_claude_and_consumes_the_offer_once() {

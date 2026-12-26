@@ -59,6 +59,9 @@ impl DetectionCapture {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseResult {
+    DriveList {
+        workspaces: Vec<super::DriveWorkspace>,
+    },
     Drive(super::DriveStatus),
     Pong {
         version: String,

@@ -22,7 +22,7 @@ These are deliberately not kept, so do not add them or file them as gaps:
 
 - Arbitrary terminal input through the CLI or JSON API. Drive prompts never
   use PTY input. The TUI's own `pane.input.set` is for its context menu.
-- CLI commands for workspaces, panes, machines or a single remote host, and an
+- General CLI management of workspaces, panes or machines, and an
   integration install or uninstall command.
 - Local detection manifest overrides: a detection change ships as a new build.
 - Colour themes, config reload, and a config path override.
@@ -35,12 +35,19 @@ Agent states are Working, Blocked and Idle; Unknown presents as Idle.
 
 ### CLI and API
 
-`shepr` attaches the TUI; the subcommands are `status`, `stop`, `detect` and
+`shepr` attaches the TUI; the subcommands are `status`, `stop`, `detect`, `drive` and
 `man` (which renders the documents in `docs/`, compiled into the binary).
 
-- The CLI acts on this host only, except that `status --all` and `stop --all`
+- Outside drive, the CLI acts locally except that `status --all` and `stop --all`
   also reach every machine in `client.toml` over BatchMode SSH
   (`shepr_remote::fleet`). Nothing there prompts.
+- `drive list [MACHINE]` shows workspaces, panes and agent states. Drive
+  addresses the local label or a configured machine through BatchMode SSH,
+  requires matching builds and never starts a server. Project names resolve
+  under the target account's `$HOME/Programs`. Trust follows socket access,
+  including over SSH. Any such caller can read observations and use an idle
+  Claude's current single-use offer. Only drive owner-authorized targets.
+  Wait for the exact submission. Never retry a send with unknown delivery.
 - The JSON and `key: value` forms of `status`, `status server` and `status
   client` are read by SSH discovery, the conditional stop and `--all`: they are
   an interface, not just output.
@@ -54,7 +61,7 @@ Agent states are Working, Blocked and Idle; Unknown presents as Idle.
 `docs/config.md` describes every setting, and `default-client.toml` and
 `default-server.toml` in `crates/shepr-config/src/` document them in place.
 
-- `client.toml` is read only by the TUI (and by `--all`, for its machines),
+- `client.toml` is read by the TUI, GUI, `drive` and `--all`,
   `server.toml` only by `shepr-server`; each once, at launch. Any config
   problem, an unknown key included, fails the launch. No fallbacks.
 - Config never crosses hosts. A setting belongs to whoever draws or interprets

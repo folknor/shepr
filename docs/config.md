@@ -4,7 +4,7 @@ shepr is configured with two TOML files, one for each of its two programs:
 
 | File | Read by | Holds |
 |---|---|---|
-| `client.toml` | the TUI (`shepr` with no subcommand) | keys, the sidebar, mouse and copy behaviour, prompts, the machines shown, the colours of everything the client draws |
+| `client.toml` | the TUI, GUI and fleet commands | keys, the sidebar, mouse and copy behaviour, prompts, the machines shown, the colours of everything the client draws |
 | `server.toml` | `shepr-server` | the pane shell and working directory, session restore, scrollbars and split divider drawing, scrollback |
 
 Every setting is optional. An empty or missing file means that program's
@@ -38,8 +38,9 @@ reload and no option to point at another file.
   it with a Connect entry, which starts its server again when you choose it,
   and so does running `shepr` on that machine.
 
-The CLI subcommands (`shepr status`, `shepr stop`, `shepr detect ...`) read
-neither file, except that `shepr status --all` and `shepr stop --all` read
+`shepr drive` reads the caller's `client.toml` for machine labels and SSH
+targets. It needs matching builds and running servers (see `shepr man drive`).
+Other CLI subcommands read neither file, except that `shepr status --all` and `shepr stop --all` read
 `client.toml` for its `[[machines]]`. They reach each machine over SSH
 without prompting, use whatever build of `shepr` is installed there, and
 report a machine that needs a login or does not answer instead of waiting on

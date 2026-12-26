@@ -1,6 +1,6 @@
-//! What `status --all` and `stop --all` share: the configured machines, read
-//! from `client.toml` (the one CLI path that reads it), a plain reason for a
-//! machine that could not be reached, and the per-host lines both print.
+//! What `drive`, `status --all` and `stop --all` share: the configured machines, read
+//! from `client.toml`, a plain reason for a
+//! machine that could not be reached, and the per-host lines the latter two print.
 
 use shepr_launch::{EndpointFailure, FailureDisposition};
 

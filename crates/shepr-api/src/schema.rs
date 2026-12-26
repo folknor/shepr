@@ -410,6 +410,10 @@ define_methods! {
         };
     }
     app {
+        DriveList(DriveList) => "drive.list" {
+            mutates_ui: false,
+            routine: true,
+        };
         DriveStart(DriveStart) => "drive.start" {
             mutates_ui: true,
             routine: true,

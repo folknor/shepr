@@ -126,3 +126,8 @@ pub const START_WORST_CASE: Duration = SERVER_READY_TIMEOUT
     .saturating_mul(3)
     .saturating_add(LAUNCH_LOCK_WAIT_GRACE)
     .saturating_add(STATUS_REQUEST_TIMEOUT.saturating_mul(3));
+
+/// Poll on the target host so one wait needs only one SSH invocation after discovery.
+pub const DRIVE_POLL: Duration = Duration::from_millis(500);
+/// Bound the life of a wait even if the requesting process disappears.
+pub const DRIVE_WAIT_SECONDS: u64 = 300;

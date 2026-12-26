@@ -60,3 +60,23 @@ pub enum Acceptance {
     Unknown,
     Accepted,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DriveList {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveWorkspace {
+    pub workspace_id: shepr_protocol::WorkspaceId,
+    pub name: String,
+    pub directory: String,
+    pub panes: Vec<DrivePane>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrivePane {
+    pub pane_id: PublicPaneId,
+    pub label: Option<String>,
+    pub agent: Option<shepr_agent::Agent>,
+    pub state: Option<AgentStatus>,
+}

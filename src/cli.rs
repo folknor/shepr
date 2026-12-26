@@ -39,6 +39,7 @@ macro_rules! println {
 }
 
 mod detect;
+mod drive;
 mod error;
 mod fleet;
 mod man;
@@ -71,6 +72,7 @@ pub(crate) enum CliCommand {
     Stop(stop::Command),
     Detect(detect::Command),
     Man(man::Command),
+    Drive(drive::Command),
 }
 
 impl CliCommand {
@@ -82,6 +84,7 @@ impl CliCommand {
             },
             COMMAND_STOP => Self::Stop(stop::parse(matches)?),
             COMMAND_DETECT => Self::Detect(detect::parse(matches)?),
+            shepr_launch::invocation::COMMAND_DRIVE => Self::Drive(drive::parse(matches)?),
             COMMAND_MAN => Self::Man(man::parse(matches)?),
             _ => return None,
         })
@@ -261,6 +264,7 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
         CliCommand::Detect(command) => run_with_paths(false, |paths| {
             detect::run_detect_command(command.clone(), paths)
         }),
+        CliCommand::Drive(command) => drive::run(command),
         CliCommand::Man(command) => man::run(command),
     }
 }
@@ -440,7 +444,8 @@ mod tests {
 
     #[test]
     fn every_cli_spec_root_has_typed_parser() {
-        let samples: [(&str, &[&str]); 4] = [
+        let samples: [(&str, &[&str]); 5] = [
+            ("drive", &["drive", "list"]),
             ("status", &["status"]),
             ("stop", &["stop"]),
             ("detect", &["detect", "capture", "w1:p1"]),
