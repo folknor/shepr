@@ -500,7 +500,6 @@ fn changed_if(changed: bool) -> OverlayEffect {
     }
 }
 
-#[cfg(test)]
 impl HelpOverlay {
     pub(in crate::shell) fn query(&self) -> &TextEditor {
         &self.query

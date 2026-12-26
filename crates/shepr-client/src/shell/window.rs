@@ -43,6 +43,198 @@ impl WindowCommand {
     }
 }
 
+use super::overlays::{Overlay, context_menu::ContextMenuTarget};
+use crossterm::event::{KeyCode, KeyModifiers};
+#[derive(Clone, PartialEq, Eq)]
+enum Subject {
+    New,
+    Help,
+    Workspace(shepr_protocol::WorkspaceId),
+    Pane(PublicPaneId),
+    Restart(ClientEndpointId),
+}
+
+/// The payload of a button stays private. A delayed click can never become
+/// a key sent to a pane, or an answer to a different question.
+#[derive(Clone)]
+pub struct WindowButton {
+    pub label: String,
+    pub detail: String,
+    pub enabled: bool,
+    subject: Subject,
+    choice: Choice,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Choice {
+    Key(KeyCode, KeyModifiers),
+    Item(usize),
+}
+
+impl WindowButton {
+    pub fn press(&self, destination: WindowDestination) -> WindowAction {
+        WindowAction::Button(destination, self.clone())
+    }
+}
+
+pub struct WindowPanel {
+    subject: Subject,
+    pub title: String,
+    pub body: String,
+    pub editor: Option<(String, u16)>,
+    pub rows: Vec<WindowButton>,
+    pub selected: Option<usize>,
+    pub buttons: Vec<WindowButton>,
+}
+
+impl WindowPanel {
+    fn new(title: &str, subject: &Subject) -> Self {
+        let mut panel = Self {
+            subject: subject.clone(),
+            title: title.to_owned(),
+            body: String::new(),
+            editor: None,
+            rows: Vec::new(),
+            selected: None,
+            buttons: Vec::new(),
+        };
+        panel.key(subject, "Cancel", KeyCode::Esc);
+        panel
+    }
+
+    fn key(&mut self, subject: &Subject, label: &str, code: KeyCode) {
+        self.buttons.push(WindowButton {
+            label: label.into(),
+            detail: String::new(),
+            enabled: true,
+            subject: subject.clone(),
+            choice: Choice::Key(code, KeyModifiers::NONE),
+        });
+    }
+}
+
+fn menu_subject(target: &ContextMenuTarget) -> Subject {
+    match target {
+        ContextMenuTarget::Workspace { workspace_id } => Subject::Workspace(*workspace_id),
+        ContextMenuTarget::Pane { pane_id, .. } => Subject::Pane(*pane_id),
+    }
+}
+
+impl ClientShellState {
+    fn window_panel(&self) -> Option<WindowPanel> {
+        let panel = match self.overlay.as_ref()? {
+            Overlay::ConfirmClose(dialog) => {
+                let subject = Subject::Workspace(dialog.workspace_id);
+                let mut panel = WindowPanel::new("Close workspace?", &subject);
+                panel.body.clone_from(&dialog.detail);
+                panel.key(&subject, "Close workspace", KeyCode::Enter);
+                panel
+            }
+            Overlay::ConfirmRestart(dialog) => {
+                let subject = Subject::Restart(dialog.endpoint_id.clone());
+                let mut panel = WindowPanel::new("Restart server?", &subject);
+                panel.body = dialog.lines().join(" ");
+                panel.key(&subject, "Restart", KeyCode::Enter);
+                panel
+            }
+            Overlay::ContextMenu(menu) => {
+                let subject = menu_subject(&menu.target);
+                let title = match &menu.target {
+                    ContextMenuTarget::Workspace { .. } => "Workspace",
+                    ContextMenuTarget::Pane { .. } => "Pane",
+                };
+                let mut panel = WindowPanel::new(title, &subject);
+                panel.selected = Some(menu.highlighted);
+                panel.rows = menu
+                    .items()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, item)| WindowButton {
+                        label: item.label.into(),
+                        detail: String::new(),
+                        enabled: item.enabled,
+                        subject: subject.clone(),
+                        choice: Choice::Item(index),
+                    })
+                    .collect();
+                panel
+            }
+            Overlay::Rename(dialog) => {
+                use super::overlays::rename::RenameTarget;
+                let subject = match dialog.target() {
+                    RenameTarget::NewWorkspace { .. } => Subject::New,
+                    RenameTarget::Workspace { workspace_id } => Subject::Workspace(*workspace_id),
+                    RenameTarget::Pane { pane_id } => Subject::Pane(*pane_id),
+                };
+                let mut panel = WindowPanel::new(&dialog.title(u16::MAX), &subject);
+                let (text, cursor) = dialog.input().viewport(48);
+                panel.editor = Some((text.into(), cursor));
+                panel.key(&subject, "Clear", KeyCode::Char('c'));
+                if let Some(clear) = panel.buttons.last_mut() {
+                    clear.choice = Choice::Key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                }
+                panel.key(&subject, "Save", KeyCode::Enter);
+                panel
+            }
+            Overlay::Help(help) => {
+                let keys = &self.config.keybinds;
+                let mut panel = WindowPanel::new("Keybindings", &Subject::Help);
+                let groups = shepr_termio::input::filter_keybind_help_groups(
+                    shepr_termio::input::keybind_help_groups(&keys.keybinds, keys.prefix),
+                    help.query().as_str(),
+                );
+                panel.body = format!(
+                    "Prefix   {}      / Search by command or shortcut",
+                    shepr_config::format_key_chord(keys.prefix)
+                );
+                if help.search_focused() {
+                    let (text, cursor) = help.query().viewport(48);
+                    panel.editor = Some((text.into(), cursor));
+                } else {
+                    panel.key(&Subject::Help, "Search", KeyCode::Char('/'));
+                }
+                for (group, rows) in groups {
+                    for row in rows {
+                        panel.rows.push(WindowButton {
+                            label: format!("{group}    {}", row.label),
+                            detail: row.keys,
+                            enabled: false,
+                            subject: Subject::Help,
+                            choice: Choice::Key(KeyCode::Esc, KeyModifiers::NONE),
+                        });
+                    }
+                }
+                panel.selected = Some(help.scroll().min(panel.rows.len().saturating_sub(1)));
+                panel
+            }
+            Overlay::Navigator(_) | Overlay::GlobalMenu(_) => return None,
+        };
+        Some(panel)
+    }
+
+    fn press_button(&mut self, button: WindowButton, outcome: &mut ClientShellInput) -> Option<()> {
+        let panel = self.window_panel()?;
+        if !panel.rows.iter().chain(&panel.buttons).any(|b| {
+            b.enabled
+                && b.subject == button.subject
+                && b.choice == button.choice
+                && b.label == button.label
+        }) {
+            return None;
+        }
+        let key = match (self.overlay.as_mut()?, button.choice) {
+            (Overlay::ContextMenu(menu), Choice::Item(i)) => {
+                menu.highlighted = i;
+                (KeyCode::Enter, KeyModifiers::NONE)
+            }
+            (_, Choice::Key(code, mods)) => (code, mods),
+            _ => return None,
+        };
+        self.route_overlay_key(&shepr_term::key::TerminalKey::new(key.0, key.1), outcome);
+        Some(())
+    }
+}
+
 /// An action queued on another thread must still name the server and
 /// connection that owned the ids when the user saw them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,12 +257,25 @@ impl WindowDestination {
 }
 
 /// Identity of the pane and connection shown when the window accepted input.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct WindowDestination {
+    /// An open dialog owns input. Keep its observed target with the frame
+    /// so a background pane cannot take a click intended for that dialog.
+    pub panel: Option<std::sync::Arc<WindowPanel>>,
     target: WindowTarget,
     pane: Option<PublicPaneId>,
     pub terminal: bool,
 }
+
+impl PartialEq for WindowDestination {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.pane == other.pane
+            && self.terminal == other.terminal
+            && self.panel.as_ref().map(|p| &p.subject) == other.panel.as_ref().map(|p| &p.subject)
+    }
+}
+impl Eq for WindowDestination {}
 
 pub enum WindowInput {
     Key(shepr_term::key::TerminalKey),
@@ -108,6 +313,7 @@ impl WindowFrame {
 pub struct WindowReceipt(WindowTarget, Box<super::view::FrameCommit>);
 
 pub enum WindowAction {
+    Button(WindowDestination, WindowButton),
     Binding(WindowDestination, KeybindAction),
     WorkspaceMenu(WindowTarget, shepr_protocol::WorkspaceId),
     Drawn(WindowReceipt),
@@ -234,6 +440,7 @@ impl ClientShellState {
             destination: WindowDestination {
                 target,
                 pane: self.focused_pane_id(),
+                panel: self.window_panel().map(std::sync::Arc::new),
                 terminal: self.overlay.is_none() && self.mode.is(ClientShellMode::Terminal),
             },
             modal_paste: self.modal_paste_target_active(),
@@ -345,6 +552,9 @@ impl ClientShellState {
             {
                 return self.native_input(event);
             }
+            WindowAction::Button(destination, button) if shown(&destination.target) => {
+                self.press_button(button, &mut outcome)?;
+            }
             WindowAction::Binding(destination, binding)
                 if shown(&destination.target)
                     && destination.pane == self.focused_pane_id()
@@ -448,6 +658,56 @@ mod tests {
     use crate::tests::{endpoints::snapshot, test_generation};
     use shepr_protocol::command::{EndpointAppCommand, PaneTarget};
     use shepr_test_fixtures::ValidatedClientConfigFixture as _;
+
+    #[test]
+    fn native_menu_keeps_confirmation_and_rejects_late_and_disabled_clicks() {
+        let config = shepr_config::ValidatedClientConfig::test_default();
+        let mut shell = ClientShellState::new(
+            crate::shell::ClientShellConfig::from_validated_config(&config),
+        );
+        let id = ClientEndpointId::Local;
+        shell.endpoint_connected(&id, test_generation(1));
+        shell.set_endpoint_snapshot_for_generation(&id, test_generation(1), snapshot(&id, 1));
+        let target = shell
+            .window_endpoints()
+            .next()
+            .expect("local")
+            .target
+            .expect("live");
+        let pane = shell.focused_pane_id().expect("pane");
+        let dest = WindowDestination {
+            target: target.clone(),
+            pane: Some(pane),
+            terminal: false,
+            panel: None,
+        };
+        shell
+            .window_action(WindowAction::WorkspaceMenu(target, *pane.workspace_id()))
+            .expect("menu");
+        let close = shell.window_panel().expect("menu").rows.remove(1);
+        shell
+            .window_action(close.press(dest.clone()))
+            .expect("choose close");
+        let dialog = shell.window_panel().expect("confirmation");
+        assert!(dialog.body.contains("1 pane"));
+        assert!(shell.window_action(close.press(dest.clone())).is_none());
+        assert!(shell.ledger.is_empty());
+        shell
+            .window_action(dialog.buttons[0].press(dest.clone()))
+            .expect("cancel");
+        assert!(shell.overlay.is_none());
+        shell.open_pane_context_menu(pane, 0, 0);
+        let menu = shell.window_panel().expect("pane");
+        let zoom = menu
+            .rows
+            .iter()
+            .find(|row| row.label == "Zoom in")
+            .expect("zoom");
+        assert!(!zoom.enabled);
+        assert!(shell.window_action(zoom.press(dest.clone())).is_none());
+        assert!(shell.window_action(dialog.buttons[1].press(dest)).is_none());
+        assert!(shell.ledger.is_empty());
+    }
 
     #[test]
     fn palette_includes_actions_without_shortcuts() {

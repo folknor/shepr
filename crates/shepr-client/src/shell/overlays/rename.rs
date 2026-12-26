@@ -111,7 +111,7 @@ impl RenameOverlay {
     /// The prompt's heading, which always follows its target, fitted to `width`
     /// columns. The new-workspace heading names the machine; a label too long
     /// for the prompt is cut with an ellipsis, keeping the words before it.
-    fn title(&self, width: u16) -> String {
+    pub(in crate::shell) fn title(&self, width: u16) -> String {
         match &self.target {
             RenameTarget::NewWorkspace { machine, .. } => {
                 const LEAD: &str = "new workspace on ";
@@ -262,7 +262,6 @@ fn changed_if(changed: bool) -> OverlayEffect {
     }
 }
 
-#[cfg(test)]
 impl RenameOverlay {
     pub(in crate::shell) fn input(&self) -> &TextEditor {
         &self.input

@@ -370,7 +370,12 @@ impl Desktop {
                     )
                     .size_full(),
                 );
-            if !self.marked.is_empty() && !self.menus.open() {
+            if !self.marked.is_empty()
+                && !self.menus.open()
+                && d.surface
+                    .as_ref()
+                    .is_none_or(|s| s.destination.panel.is_none())
+            {
                 root = root.child(
                     div()
                         .absolute()

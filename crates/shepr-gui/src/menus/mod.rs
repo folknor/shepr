@@ -192,7 +192,7 @@ impl Desktop {
                 .border_color(rgb(style.hover))
                 .max_w_full()
         };
-        if !self.menus.open() {
+        if !self.menus.open() && surface.destination.panel.is_none() {
             self.menus.revealed = None;
             return root;
         }
@@ -234,44 +234,112 @@ impl Desktop {
                         .child(detail),
                 )
         };
-        self.menus.reveal(Some(self.menus.selected));
-        panel = panel.child(heading("Commands".into())).child(field(
-            &self.menus.query,
-            shepr_term::width::text_width(&self.menus.query)
-                .try_into()
-                .unwrap_or_default(),
-            &self.marked,
-            accent,
-        ));
-        let mut count = 0;
-        for (index, command) in self
-            .menus
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| matches_query(c.label, &c.keys, &self.menus.query))
-        {
-            list = list.child(
-                row(
-                    index,
-                    command.label.into(),
-                    command.keys.clone(),
-                    self.menus.selected == count,
-                )
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(style.hover)))
-                .on_click(cx.listener(move |this, _, _, cx| this.run_command(index, cx))),
-            );
-            count += 1;
+        let empty;
+        if let Some(model) = &surface.destination.panel {
+            self.menus.reveal(model.selected);
+            panel = panel.child(heading(model.title.clone()));
+            if !model.body.is_empty() {
+                panel = panel.child(
+                    div()
+                        .id("menu-info")
+                        .max_h(px(165.))
+                        .overflow_y_scroll()
+                        .child(model.body.clone()),
+                );
+            }
+            if let Some((text, cursor)) = &model.editor {
+                panel = panel.child(field(text, *cursor, &self.marked, accent));
+            }
+            for (i, choice) in model.rows.iter().enumerate() {
+                let destination = surface.destination.clone();
+                let item = choice.clone();
+                list = list.child(
+                    row(
+                        i,
+                        item.label.clone(),
+                        item.detail.clone(),
+                        model.selected == Some(i),
+                    )
+                    .when(item.enabled, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(style.hover)))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                let _result = this
+                                    .actions
+                                    .send(Action::Dispatch(item.press(destination.clone())));
+                            }))
+                    }),
+                );
+            }
+            empty = model.rows.is_empty() && model.selected.is_some();
+            for (i, button) in model.buttons.iter().enumerate() {
+                let item = button.clone();
+                let destination = surface.destination.clone();
+                buttons = buttons.child(
+                    div()
+                        .id(("button", i))
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(style.selected))
+                        .when(i > 0, |d| d.text_color(rgb(accent)))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(style.hover)))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            let _result = this
+                                .actions
+                                .send(Action::Dispatch(item.press(destination.clone())));
+                        }))
+                        .child(button.label.clone()),
+                );
+            }
+        } else {
+            self.menus.reveal(Some(self.menus.selected));
+            panel = panel.child(heading("Commands".into())).child(field(
+                &self.menus.query,
+                shepr_term::width::text_width(&self.menus.query)
+                    .try_into()
+                    .unwrap_or_default(),
+                &self.marked,
+                accent,
+            ));
+            let mut count = 0;
+            for (index, command) in self
+                .menus
+                .commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches_query(c.label, &c.keys, &self.menus.query))
+            {
+                list = list.child(
+                    row(
+                        index,
+                        command.label.into(),
+                        command.keys.clone(),
+                        self.menus.selected == count,
+                    )
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(style.hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.run_command(index, cx))),
+                );
+                count += 1;
+            }
+            empty = count == 0;
+            buttons = buttons
+                .text_color(rgb(style.muted))
+                .child("Type to filter    Up / Down    Enter to run    Esc to close");
         }
-        let empty = count == 0;
-        buttons = buttons
-            .text_color(rgb(style.muted))
-            .child("Type to filter    Up / Down    Enter to run    Esc to close");
         if empty {
             list = list.child("No matches");
         }
         panel = panel.child(list).child(buttons);
+        let cancel = surface
+            .destination
+            .panel
+            .as_ref()
+            .and_then(|p| p.buttons.first())
+            .cloned();
+        let destination = surface.destination.clone();
         root.child(
             div()
                 .absolute()
@@ -285,8 +353,14 @@ impl Desktop {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        this.menus = Menus::default();
-                        cx.notify();
+                        if let Some(cancel) = &cancel {
+                            let _result = this
+                                .actions
+                                .send(Action::Dispatch(cancel.press(destination.clone())));
+                        } else {
+                            this.menus = Menus::default();
+                            cx.notify();
+                        }
                     }),
                 )
                 .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())),

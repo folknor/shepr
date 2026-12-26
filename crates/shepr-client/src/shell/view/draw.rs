@@ -210,7 +210,10 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
         effects.pane_cells_occluded |= opaque.iter().any(|rect| !rect.is_empty());
         frame.overwrite(&opaque, &scratch);
     }
-    if let Some(overlay) = state.overlay.as_ref() {
+    if let Some(overlay) = state.overlay.as_ref()
+        && (!state.config.native_window
+            || matches!(overlay, crate::shell::overlays::Overlay::Navigator(_)))
+    {
         effects.pane_cells_occluded = true;
         effects.pane_cursor_overridden = true;
         if let Some(overlay_view) = &view.overlay {
