@@ -30,7 +30,7 @@ pub(super) struct Surface {
 #[derive(Clone, Default)]
 pub(super) struct Display {
     pub nav: Arc<crate::sidebar::Navigation>,
-    pub accounts: Arc<Vec<shepr_protocol::usage::Account>>,
+    pub accounts: Arc<Vec<shepr_client::usage::Account>>,
     pub split_cursor: Option<shepr_protocol::PaneSurfaceSplitDirection>,
     pub surface: Option<Arc<Surface>>,
     pub status: String,
@@ -89,20 +89,7 @@ fn connect(
     // The first background attach doubles as the login check. A refusal
     // parks that supervisor until the operator chooses Log in.
     let machines = config.machines();
-    let connectors = machines
-        .iter()
-        .map(|machine| {
-            let connector = shepr_remote::MachineSshConnector::new(
-                config.paths(),
-                &machine.label,
-                &machine.ssh,
-            );
-            match connector.launch_fatal_setup_error() {
-                Some(error) => Err(error),
-                None => Ok(connector),
-            }
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let connectors = shepr_client::admitted_connectors(&config)?;
     let mut closed = false;
     let restart = shepr_client::offer_local_restart(
         config.paths(),

@@ -20,26 +20,47 @@ click can paste primary despite the old clipboard manual.
   notices, Connect, server wait and fleet status and stop. No real password,
   desktop clipboard, physical emulator, release hooks or agent resume trial.
 
-## Shared client handoff
+## Window input and usage
 
-- In shepr-gui session.rs replace the connector map and collect with
-  `let connectors = shepr_client::admitted_connectors(&config)?;`.
-  TUI preflight still keeps its own probe-bearing connectors.
-- In shepr-client shell/window.rs use
-  `self.target_snapshot(&target.endpoint, &target.boot, target.generation).is_some()`
-  in current. Replace the Commit routing after creating outcome with
-  `self.route_committed_text(text, ClientPaneInputEvent::TextCommit, &mut outcome, &mut Default::default());`.
-  Make prepare_committed_text private then. Keep Paste distinct.
-- Remove SelectMachine and Input and their arms. Voice now sends Host
-  Paste. Exercise stale Host input with a painted destination in the
-  reconnect test. In client_loop/window.rs make local test-only and
-  remove drawn and its window_drawn callee. Keep Drawn receipts.
-- Move Account from protocol/usage and merge and WindowSession::usage
-  from shell/sidebar/usage to client/usage. Export through shepr-client,
-  update GUI and sidebar imports and share expiry and scope labels there.
-  Keep the two renderers separate. In gui/master replace scalar cursor
-  and deletion steps with termio grapheme boundaries for multiline text.
-  Test combining accents and joined emoji.
+Both startup paths call admitted_connectors. The TUI retains the
+connectors with preflight probes after checking admission. The GUI
+attaches directly. Both check the same validated machine list.
+Window input now uses the shared target and committed text routing.
+Paste remains distinct, including dictation. Only Drawn carries paint
+receipts. Removed local, drawn, window_drawn, Input and SelectMachine.
+
+The fleet test uses an isolated PATH with no ssh binary and a local
+protocol peer. It changes mouse capture over the socket, disconnects
+after a painted frame, reattaches to the same boot and acknowledges
+activation. The old destination refuses key, commit and paste. The
+fresh one reports an oversized commit and sends a key and paste.
+The master already uses the terminal editor's grapheme boundaries.
+
+Account merging, provider names, scope labels and reset arithmetic live in shepr-client.
+The terminal keeps compact labels and the GUI shows full durations.
 
 The drive start parser accepts --agent claude or --agent codex. Omitting
 it selects Claude. The CLI help and manual index describe both choices.
+
+## Repeat after native input changes
+
+Replayed with portable debug siblings from the Q3 tree on top of
+37058ef9 and the previous audit's a96ba851 binaries. On bygg and again
+over SSH to plantasjen, compared 94 PTY frames per build and route.
+After normalizing private directories, the only changes were new
+usage rows in formerly blank sidebar cells. The OSC 52 sequences
+matched exactly. No TUI regression found.
+
+Repeated the modes, menus, agent fixtures, alternate bindings, split
+and sidebar drag, scrolling, bad configs and signal checks above.
+Used private homes, clipboard doubles and synthetic terminal replies.
+In Xvfb saw Bash, Nano and a delayed shell result on return from Master.
+
+On SSH exercised a different build, cancelling then accepting Restart,
+fleet status including JSON, remote input after local loss, Connect,
+external restart while waiting and stop --all. A fixed two second check
+caught Stopping on the second stop. Repeating with a bounded wait saw
+Connect and the saved workspace after restart. Stopped the dev servers
+and removed the remote test directories. No release clients, real
+credentials, provider calls, hardware keyboard or desktop clipboard
+checks in this repeat.

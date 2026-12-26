@@ -1,73 +1,9 @@
-//! Both clients consume the same online account set. Rebuild from the
-//! current snapshots so a disconnect or login change removes membership.
 use super::layout::SidebarInputs;
 use crate::shell::presentation::text::{display_width, put_text, truncate_end};
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
-use shepr_protocol::usage::{Account, Health, Provider, Reading, Scope, Window};
+use shepr_protocol::usage::{Health, Reading, Scope, Window};
 
-impl crate::WindowSession {
-    /// Current subscription limits across all connected machines.
-    pub fn usage(&self) -> Vec<Account> {
-        merge(self.endpoints().filter_map(|e| {
-            e.target?;
-            Some((e.label, e.snapshot?.usage.as_slice()))
-        }))
-    }
-}
-
-fn merge<'a>(hosts: impl Iterator<Item = (&'a str, &'a [Reading])>) -> Vec<Account> {
-    let mut accounts: Vec<Account> = vec![];
-    for (host, readings) in hosts {
-        for reading in readings {
-            let found = reading.identity.and_then(|id| {
-                accounts.iter_mut().find(|a| {
-                    a.reading.provider == reading.provider && a.reading.identity == Some(id)
-                })
-            });
-            let source = (host.to_owned(), reading.health);
-            if let Some(account) = found {
-                account.hosts.push(source);
-                let rank = |r: &Reading| (r.observed_at, r.health == Health::Current, r.minute);
-                if rank(reading) > rank(&account.reading) {
-                    account.reading.clone_from(reading);
-                }
-            } else {
-                accounts.push(Account {
-                    label: String::new(),
-                    reading: reading.clone(),
-                    hosts: vec![source],
-                });
-            }
-        }
-    }
-    accounts.sort_by_key(|a| (a.reading.provider, a.reading.identity));
-    // Sorted neighbours suffice to find the shortest unique prefix.
-    for index in 0..accounts.len() {
-        let account = &accounts[index];
-        let Some(id) = account.reading.identity else {
-            accounts[index].label = format!("?{}", index + 1);
-            continue;
-        };
-        let mut len = 2;
-        for other in [
-            index.checked_sub(1).and_then(|i| accounts.get(i)),
-            accounts.get(index + 1),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if other.reading.provider == account.reading.provider
-                && let Some(next) = other.reading.identity
-            {
-                let common = id.iter().zip(next).take_while(|(a, b)| **a == *b).count();
-                len = len.max(common + 1);
-            }
-        }
-        accounts[index].label = id[..len].iter().map(|byte| format!("{byte:02x}")).collect();
-    }
-    accounts
-}
-
+use crate::usage::{Account, merge, remaining_minutes, scope_label};
 pub(super) struct Panel {
     area: Rect,
     accounts: Vec<Account>,
@@ -149,8 +85,7 @@ fn limit_label(window: &Window) -> String {
                 }
             );
         }
-        Scope::Opus => "Opus",
-        Scope::Sonnet => "Sonnet",
+        Scope::Opus | Scope::Sonnet => scope_label(window.scope),
         Scope::Other => "other",
     };
     label.to_owned()
@@ -172,9 +107,8 @@ fn summary(reading: &Reading) -> String {
         text.push_str(&format!("{} {percent}", limit_label(window)));
     }
     if let [window] = reading.windows.as_slice()
-        && let Some(reset) = window.reset_at
+        && let Some(minutes) = remaining_minutes(window, reading.minute)
     {
-        let minutes = reset.div_ceil(60).saturating_sub(reading.minute);
         if minutes >= 60 {
             text.push_str(&format!(" {}h", minutes / 60));
         } else if minutes > 0 {
@@ -209,11 +143,7 @@ impl Panel {
                 break;
             }
             let r = &account.reading;
-            let provider = match r.provider {
-                Provider::Claude => "Claude",
-                Provider::Codex => "Codex",
-                Provider::Agy => "agy",
-            };
+            let provider = account.provider();
             let id = &account.label;
             let hosts = account
                 .hosts
@@ -237,6 +167,7 @@ mod tests {
     use super::*;
     use crate::endpoint::ClientEndpointId;
     use crate::shell::tests::{frame_rows, state_with_remote};
+    use shepr_protocol::usage::Provider;
 
     fn sample(id: u8, at: u64) -> Reading {
         Reading {

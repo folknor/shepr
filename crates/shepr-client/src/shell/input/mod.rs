@@ -423,11 +423,7 @@ impl ClientShellState {
         }
     }
 
-    pub(in crate::shell) fn prepare_committed_text(
-        &mut self,
-        text: &str,
-        outcome: &mut ClientShellInput,
-    ) -> bool {
+    fn prepare_committed_text(&mut self, text: &str, outcome: &mut ClientShellInput) -> bool {
         // Copy search owns text only in Copy mode, so Navigate never reaches it.
         if self.insert_copy_search_text(text) {
             outcome.repaint = true;

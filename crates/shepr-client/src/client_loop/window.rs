@@ -71,30 +71,13 @@ impl Host for ClientState<Window> {
 pub struct WindowSession(ClientLoop<Window>);
 
 impl WindowSession {
-    /// Blocking handshake with an existing local server. Ignores all remotes,
-    /// including for the decision whether losing Local ends this session.
-    pub fn local(
-        config: &ValidatedClientConfig,
-        grid: HostGeometry,
-    ) -> Result<Self, ClientRunError> {
-        Self::attach(config, grid, &[], Vec::new())
-    }
-
     /// Use the connectors returned by startup preflight, in config order.
     pub fn fleet(
         config: &ValidatedClientConfig,
         grid: HostGeometry,
         connectors: Vec<shepr_remote::MachineSshConnector>,
     ) -> Result<Self, ClientRunError> {
-        Self::attach(config, grid, config.machines(), connectors)
-    }
-
-    fn attach(
-        config: &ValidatedClientConfig,
-        grid: HostGeometry,
-        machines: &[shepr_config::MachineConfig],
-        connectors: Vec<shepr_remote::MachineSshConnector>,
-    ) -> Result<Self, ClientRunError> {
+        let machines = config.machines();
         let grid = crate::terminal_geometry::bounded_cell_geometry(grid);
         let mouse_capture = config.ui().mouse_capture;
         let (mut prepared, ()) =
@@ -155,11 +138,6 @@ impl WindowSession {
     pub fn view(&self) -> WindowView<'_> {
         self.0.state.shell.window_view()
     }
-    /// Acknowledge presentation to start visible notice lifetimes.
-    pub fn drawn(&mut self, now: Instant) {
-        self.0.state.shell.window_drawn(now);
-    }
-
     /// Cancel safe in select with window actions. Reconciliation can itself
     /// publish an update, even if the server never sends another byte.
     pub async fn next_update(&mut self) -> Result<Option<WindowUpdate>, LoopExit> {
@@ -220,10 +198,21 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn window_drives_the_protocol_without_a_terminal_or_remote_preflight() {
-        let _env = shepr_test_support::IsolatedEnv::new();
+    async fn window_rejects_painted_input_after_same_boot_reconnect() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set(shepr_core::env::EnvVar::Path, env.home());
         let scratch = shepr_test_support::ScratchDir::new("window");
-        let paths = shepr_paths::AppPaths::test_at(&scratch);
+        use std::os::fd::AsRawFd as _;
+        // Keep the expanded OpenSSH control path below the Unix socket limit.
+        let dir = std::fs::File::open(scratch.path()).expect("scratch");
+        let root = std::path::PathBuf::from(format!("/proc/self/fd/{}/r", dir.as_raw_fd()));
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(root.join("runtime"))
+            .expect("runtime");
+        let paths = shepr_paths::AppPaths::test_at(&root);
         let socket = paths.server_address().socket();
         std::fs::create_dir_all(socket.parent().expect("runtime")).expect("create runtime");
         let listener = shepr_platform::ipc::bind_local_listener(socket).expect("bind");
@@ -269,6 +258,12 @@ mod tests {
                 read_message(&mut stream),
                 Ok(ClientMessage::ClientShellFocus { focused: true })
             ));
+            use shepr_term::mouse::HostMouseCapture;
+            for mode in [HostMouseCapture::Off, HostMouseCapture::Cells] {
+                write_message(&mut stream, &ServerMessage::MouseCapture { mode }).expect("capture");
+                write_message(&mut stream, &ServerMessage::Clipboard { data: vec![1] })
+                    .expect("barrier");
+            }
             for expected in [
                 shepr_protocol::ClientPaneInputEvent::TextCommit("ime".into()),
                 shepr_protocol::ClientPaneInputEvent::Paste("paste".into()),
@@ -305,19 +300,104 @@ mod tests {
                 },
             )
             .expect("clipboard");
-            write_message(&mut stream, &ServerMessage::server_shutdown()).expect("shutdown");
+            drop(stream);
+            let (mut stream, _) = listener.accept().expect("reattach");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .expect("timeout");
+            shepr_protocol::preamble::read_preamble(&mut stream).expect("build");
+            assert!(
+                matches!(read_message(&mut stream), Ok(ClientMessage::EndpointHello(hello)) if !hello.surface_active)
+            );
+            stream
+                .write_all(&shepr_protocol::preamble::local_preamble())
+                .expect("preamble");
+            write_message(
+                &mut stream,
+                &ServerMessage::EndpointWelcome(
+                    shepr_protocol::endpoint::EndpointServerWelcome::Accepted,
+                ),
+            )
+            .expect("welcome");
+            write_message(
+                &mut stream,
+                &ServerMessage::EndpointSnapshot(snapshot(&local, 1)),
+            )
+            .expect("snapshot");
+            let ClientMessage::ClientShellEndpointRequest {
+                boot_id,
+                request_id,
+                command: EndpointCommand::ClientShellSurfaceSet(params),
+            } = (loop {
+                match read_message(&mut stream).expect("activate") {
+                    ClientMessage::ClientShellResize { .. }
+                    | ClientMessage::ClientShellFocus { focused: false } => {}
+                    msg => break msg,
+                }
+            })
+            else {
+                panic!("activate")
+            };
+            assert!(params.active);
+            for message in [
+                ServerMessage::ClientShellEndpointResponse {
+                    boot_id,
+                    request_id,
+                    result: Ok(
+                        shepr_protocol::command::EndpointReply::ClientShellSurfaceSet {
+                            active: true,
+                            projection_revision: snapshot(&local, 2).revision,
+                        },
+                    ),
+                },
+                ServerMessage::EndpointSnapshot(snapshot(&local, 2)),
+                ServerMessage::PaneSurface(surface(&local, 2, size(grid), "NEW")),
+            ] {
+                write_message(&mut stream, &message).expect("new frame");
+            }
+            let mut key_seen = false;
+            loop {
+                match read_message(&mut stream).expect("new input") {
+                    ClientMessage::ClientShellFocus { .. } | ClientMessage::ReplayHostEffects => {}
+                    ClientMessage::ClientShellPaneInput { events, .. } if !key_seen => {
+                        assert!(matches!(
+                            events.as_slice(),
+                            [shepr_protocol::ClientPaneInputEvent::Key {
+                                code: shepr_protocol::ClientKeyCode::Char('a'),
+                                ..
+                            }]
+                        ));
+                        key_seen = true;
+                    }
+                    ClientMessage::ClientShellPaneInput { events, .. } => {
+                        assert_eq!(
+                            events,
+                            [shepr_protocol::ClientPaneInputEvent::Paste("fresh".into())]
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            write_message(
+                &mut stream,
+                &ServerMessage::Clipboard {
+                    data: b"done".to_vec(),
+                },
+            )
+            .expect("done");
         });
-        let mut session = WindowSession::local(&config, grid).expect("attach");
-        assert_eq!(session.endpoints().count(), 1);
+        let mut session = WindowSession::fleet(
+            &config,
+            grid,
+            crate::admitted_connectors(&config).expect("admit"),
+        )
+        .expect("attach");
+        assert_eq!(session.endpoints().count(), 2);
         tokio::time::timeout(Duration::from_secs(4), async {
-            let update = session.next_update().await.expect("surface").expect("open");
-            assert!(update.redraw);
-            assert!(session.view().paired.is_none());
-            session
-                .next_update()
-                .await
-                .expect("snapshot")
-                .expect("open");
+            while session.view().paired.is_none() {
+                session.next_update().await.expect("update").expect("open");
+            }
             let (snapshot, frame) = session.view().paired.expect("paired");
             assert_eq!(frame.projection_revision, snapshot.revision);
             let pane_id = snapshot.focused_pane_id.expect("pane");
@@ -330,11 +410,12 @@ mod tests {
             );
             use shepr_term::mouse::HostMouseCapture;
             for mode in [HostMouseCapture::Off, HostMouseCapture::Cells] {
-                session
-                    .0
-                    .state
-                    .effect(HostEffect::Mouse(mode))
-                    .expect("capture");
+                loop {
+                    let update = session.next_update().await.expect("capture").expect("open");
+                    if update.clipboard.is_some() {
+                        break;
+                    }
+                }
                 let motion = crate::WindowInput::Mouse {
                     kind: shepr_protocol::ClientMouseKind::Moved,
                     modifiers: shepr_protocol::WireModifiers::NONE,
@@ -391,10 +472,101 @@ mod tests {
                     break;
                 }
             }
-            assert!(matches!(
-                session.next_update().await,
-                Err(LoopExit::ServerShutdown { .. })
-            ));
+            let fresh = loop {
+                session
+                    .next_update()
+                    .await
+                    .expect("reconnect")
+                    .expect("open");
+                if let Some(frame) = session.frame()
+                    && frame.destination != painted.destination
+                {
+                    break frame;
+                }
+            };
+            assert!(
+                session
+                    .dispatch(WindowAction::Drawn(fresh.receipt), Instant::now())
+                    .expect("draw")
+            );
+            while let Some(frame) = session.frame() {
+                if frame.destination.notice.is_none() {
+                    break;
+                }
+                assert!(
+                    session
+                        .dispatch(frame.destination.dismiss(), Instant::now())
+                        .expect("dismiss previous notice")
+                );
+            }
+            let key = || {
+                crate::WindowInput::Key(shepr_term::key::TerminalKey::new(
+                    crossterm::event::KeyCode::Char('a'),
+                    crossterm::event::KeyModifiers::NONE,
+                ))
+            };
+            for input in [
+                key(),
+                crate::WindowInput::Commit("old".into()),
+                crate::WindowInput::Paste("old".into()),
+            ] {
+                assert!(
+                    !session
+                        .dispatch(
+                            WindowAction::Host(painted.destination.clone(), input),
+                            Instant::now()
+                        )
+                        .expect("stale")
+                );
+            }
+            assert!(
+                session
+                    .dispatch(
+                        WindowAction::Host(
+                            fresh.destination.clone(),
+                            crate::WindowInput::Commit(
+                                "x".repeat(shepr_protocol::MAX_INPUT_PAYLOAD + 1)
+                            )
+                        ),
+                        Instant::now()
+                    )
+                    .expect("oversized")
+            );
+            assert!(
+                session
+                    .view()
+                    .notice
+                    .is_some_and(|(_, body)| body.contains("limit is")),
+                "{:?}",
+                session.view().notice
+            );
+            assert!(
+                session
+                    .dispatch(
+                        WindowAction::Host(fresh.destination.clone(), key()),
+                        Instant::now()
+                    )
+                    .expect("key")
+            );
+            assert!(
+                session
+                    .dispatch(
+                        WindowAction::Host(
+                            fresh.destination,
+                            crate::WindowInput::Paste("fresh".into())
+                        ),
+                        Instant::now()
+                    )
+                    .expect("fresh")
+            );
+            while session
+                .next_update()
+                .await
+                .expect("event")
+                .expect("open")
+                .clipboard
+                .is_none()
+            {}
         })
         .await
         .expect("session progressed");

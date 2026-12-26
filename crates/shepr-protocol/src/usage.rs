@@ -116,13 +116,3 @@ impl Reading {
         }
     }
 }
-
-/// One client's merged view. The entire newest sample wins, including
-/// withdrawals. Keep failures on individual machines visible.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Account {
-    /// Short identity for display, extended when prefixes collide.
-    pub label: String,
-    pub reading: Reading,
-    pub hosts: Vec<(String, Health)>,
-}

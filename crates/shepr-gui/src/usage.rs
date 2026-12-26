@@ -2,8 +2,9 @@
 //! reporting server's clock so a skewed desktop cannot revive a spent budget.
 use crate::sidebar::{line, muted};
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
+use shepr_client::usage::{Account, remaining_minutes, scope_label};
 use shepr_layout::Style;
-use shepr_protocol::usage::{Account, Health, Provider, Scope, Window};
+use shepr_protocol::usage::{Health, Window};
 
 fn duration(seconds: u64) -> String {
     if seconds > 0 && seconds.is_multiple_of(86400) {
@@ -16,23 +17,13 @@ fn duration(seconds: u64) -> String {
 }
 
 fn limit(window: &Window, minute: u64) -> (String, Option<u8>, String) {
-    let scope = match window.scope {
-        Scope::Main => "",
-        Scope::Gemini => "Gemini",
-        Scope::ThirdParty => "Claude/GPT",
-        Scope::Opus => "Opus",
-        Scope::Sonnet => "Sonnet",
-        Scope::Other => "Other",
-    };
+    let scope = scope_label(window.scope);
     let label = match window.seconds {
         Some(s) => format!("{scope} {}", duration(s)).trim_start().to_owned(),
         None if scope.is_empty() => "Limit".to_owned(),
         None => scope.to_owned(),
     };
-    let reset = match window
-        .reset_at
-        .map(|t| t.div_ceil(60).saturating_sub(minute))
-    {
+    let reset = match remaining_minutes(window, minute) {
         None => "?".into(),
         Some(0) => return (label, None, "due".into()),
         Some(m) if m >= 1440 => format!("{}d {}h", m / 1440, m / 60 % 24),
@@ -44,11 +35,7 @@ fn limit(window: &Window, minute: u64) -> (String, Option<u8>, String) {
 
 fn account(a: &Account, style: Style) -> Div {
     let sample = &a.reading;
-    let provider = match sample.provider {
-        Provider::Claude => "Claude",
-        Provider::Codex => "Codex",
-        Provider::Agy => "agy",
-    };
+    let provider = a.provider();
     let hosts = a
         .hosts
         .iter()
@@ -174,7 +161,7 @@ mod tests {
     #[test]
     fn scoped_budget_expires_without_claiming_a_refill() {
         let w = Window {
-            scope: Scope::Sonnet,
+            scope: shepr_protocol::usage::Scope::Sonnet,
             seconds: Some(604800),
             remaining_percent: Some(0),
             reset_at: Some(90000),

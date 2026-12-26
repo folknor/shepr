@@ -43,5 +43,7 @@ pub use shell::{
     WindowView,
 };
 
+pub mod usage;
+
 #[cfg(test)]
 mod tests;

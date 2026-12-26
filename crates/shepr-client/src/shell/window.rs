@@ -415,7 +415,6 @@ pub enum WindowAction {
     WorkspaceMenu(WindowTarget, shepr_protocol::WorkspaceId),
     Drawn(WindowReceipt),
     Host(WindowDestination, WindowInput),
-    SelectMachine(ClientEndpointId),
     Navigate(WindowTarget, LocationTarget),
     NewWorkspace(WindowTarget),
     RenameWorkspace(WindowTarget, shepr_protocol::WorkspaceId),
@@ -423,7 +422,6 @@ pub enum WindowAction {
     /// The operator chose this entry. Restart requires explicit confirmation.
     Machine(ClientEndpointId, MachineAction),
     Command(WindowTarget, EndpointAppCommand),
-    Input(WindowTarget, PublicPaneId, Vec<ClientPaneInputEvent>),
     Focus(bool),
     Theme(ClientHostThemeUpdate),
 }
@@ -519,10 +517,6 @@ impl ClientShellState {
         }
     }
 
-    pub(crate) fn window_drawn(&mut self, now: std::time::Instant) {
-        self.notices.drawn(now);
-    }
-
     pub(crate) fn window_frame(&self, cols: u16, rows: u16) -> Option<WindowFrame> {
         self.window_view().paired?;
         let target = self
@@ -561,24 +555,12 @@ impl ClientShellState {
             WindowInput::Paste(text) => RawInputEvent::Paste(text),
             WindowInput::Commit(text) => {
                 let mut outcome = ClientShellInput::default();
-                if self.prepare_committed_text(&text, &mut outcome)
-                    || self.insert_overlay_text(&text)
-                {
-                    outcome.repaint = true;
-                } else if self.overlay.is_none()
-                    && self.mode.is(super::state::ClientShellMode::Terminal)
-                    && let Some(pane) = self.focused_pane_id()
-                {
-                    let event = ClientPaneInputEvent::TextCommit(text);
-                    if shepr_protocol::InputBatchCharge::of(&event).fits() {
-                        super::input::events::push_target_event(
-                            pane,
-                            event,
-                            &mut outcome,
-                            &mut Default::default(),
-                        );
-                    }
-                }
+                self.route_committed_text(
+                    text,
+                    ClientPaneInputEvent::TextCommit,
+                    &mut outcome,
+                    &mut Default::default(),
+                );
                 return Some(outcome);
             }
             WindowInput::Mouse {
@@ -635,10 +617,8 @@ impl ClientShellState {
 
     pub(crate) fn window_action(&mut self, action: WindowAction) -> Option<ClientShellInput> {
         let current = |target: &WindowTarget| {
-            self.endpoint_usable(&target.endpoint)
-                && self
-                    .endpoint_snapshot_identity(&target.endpoint, target.generation)
-                    .is_some_and(|(boot, _)| boot == &target.boot)
+            self.target_snapshot(&target.endpoint, &target.boot, target.generation)
+                .is_some()
         };
         let shown = |target: &WindowTarget| {
             current(target) && self.endpoints.choice().live() == Some(&target.endpoint)
@@ -676,9 +656,6 @@ impl ClientShellState {
                 self.notices.advance();
                 outcome.repaint = true;
             }
-            WindowAction::SelectMachine(id) => {
-                self.activate_endpoint(id, &mut outcome);
-            }
             WindowAction::NewWorkspace(target) if shown(&target) && self.overlay.is_none() => {
                 self.open_new_workspace_overlay();
                 outcome.repaint = true;
@@ -715,23 +692,6 @@ impl ClientShellState {
             }
             WindowAction::Command(target, command) if shown(&target) => {
                 self.push_endpoint_command(command.into(), &mut outcome);
-            }
-            WindowAction::Input(target, pane_id, events) if shown(&target) => {
-                let mut accounting = super::input::events::PaneInputBatchAccounting::default();
-                for event in events {
-                    if let ClientPaneInputEvent::Paste(text) = event {
-                        self.push_paste_to(pane_id, text, &mut outcome, &mut accounting);
-                    } else if shepr_protocol::InputBatchCharge::of(&event).fits() {
-                        super::input::events::push_target_event(
-                            pane_id,
-                            event,
-                            &mut outcome,
-                            &mut accounting,
-                        );
-                    } else {
-                        return None;
-                    }
-                }
             }
             WindowAction::Focus(focused) => {
                 return Some(self.window_host_event(if focused {
@@ -871,15 +831,6 @@ mod tests {
             assert!(shell.window_action(action).is_none());
         }
         assert!(shell.overlay.is_none());
-        assert!(
-            shell
-                .window_action(WindowAction::Input(
-                    target.clone(),
-                    pane_id,
-                    vec![ClientPaneInputEvent::Paste("old".into())]
-                ))
-                .is_none()
-        );
         assert!(
             shell
                 .window_action(WindowAction::Command(
