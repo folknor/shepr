@@ -151,6 +151,13 @@ disallowed_macros = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 
+# Live speech recognition must keep up with the microphone in dev builds.
+[profile.dev.package.roest]
+opt-level = 3
+
+[profile.dev.package.roest-whisper]
+opt-level = 3
+
 [profile.release]
 # The gate never builds release, by decision: `brokkr check` has no release
 # sweep. This is what stands in for one, so a release binary still panics on

@@ -884,6 +884,7 @@ packages = [
     "shepr-term",
     "shepr-termio",
     "shepr-usage",
+    "shepr-voice",
     "shepr-vt",
 ]
 # The fixture program tests spawn instead of host programs
@@ -1158,6 +1159,13 @@ kinds = ["normal"]
 name = "shepr-binary-layer"
 from = "shepr"
 allow = ["clap", "owo-colors", "pulldown-cmark", "serde", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-detect", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-remote"]
+kinds = ["normal"]
+
+# Microphone and local speech models belong only to desktop dictation.
+[[dependency_rule]]
+name = "shepr-voice-layer"
+from = "shepr-voice"
+allow = ["alsa", "anyhow", "roest"]
 kinds = ["normal"]
 
 # A sibling of the CLI/TUI binary. GPUI stays here, above shared client

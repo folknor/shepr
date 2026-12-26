@@ -1,0 +1,16 @@
+[package]
+name = "shepr-voice"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alsa = "0.11"
+anyhow = "1"
+roest = { version = "=0.1.0", default-features = false, features = ["live"] }
+
+[dev-dependencies]
+roest = { version = "=0.1.0", default-features = false, features = ["wav"] }
+
+[lints]
+workspace = true
