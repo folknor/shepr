@@ -5196,6 +5196,7 @@ dependencies = [
  "shepr-config",
  "shepr-core",
  "shepr-launch",
+ "shepr-layout",
  "shepr-paths",
  "shepr-protocol",
  "shepr-remote",

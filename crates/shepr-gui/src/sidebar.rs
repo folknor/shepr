@@ -5,6 +5,7 @@ use gpui::{Div, FontWeight, div, prelude::*, px, rgb};
 use shepr_client::{
     ClientEndpointId, LocationTarget, MachineState, WindowAction, WindowSession, WindowTarget,
 };
+use shepr_layout::{Style, Widget};
 use shepr_protocol::{AgentStatus, PublicPaneId, WorkspaceId};
 use std::collections::HashMap;
 
@@ -45,30 +46,56 @@ struct Agent {
 }
 
 impl Navigation {
-    // Index in the flat scroll list, including machine rows and the agent heading.
-    pub(super) fn reveal(&self) -> Option<usize> {
+    pub(super) fn status(&self, status: &str) -> String {
+        if !status.is_empty() {
+            return status.to_owned();
+        }
+        self.machines
+            .iter()
+            .find(|m| m.selected)
+            .map_or_else(String::new, |m| {
+                format!(
+                    "{}   {} workspaces   {} agents across all hosts",
+                    m.label,
+                    m.spaces.len(),
+                    self.agents.len()
+                )
+            })
+    }
+
+    pub(super) fn reveal(&self, widget: Widget) -> Option<usize> {
         let mut index = 0;
         let mut focused = None;
         for m in &self.machines {
-            if m.preview == Some(LocationTarget::Machine) {
-                return Some(index);
-            }
-            index += 1;
-            for w in &m.spaces {
-                if m.preview == Some(LocationTarget::Workspace(w.id)) {
+            if matches!(widget, Widget::Sidebar | Widget::Machines) {
+                if m.preview == Some(LocationTarget::Machine) {
                     return Some(index);
-                }
-                if m.selected && w.focused {
-                    focused = Some(index);
                 }
                 index += 1;
             }
+            if matches!(widget, Widget::Sidebar | Widget::Workspaces) {
+                for w in &m.spaces {
+                    if m.preview == Some(LocationTarget::Workspace(w.id)) {
+                        return Some(index);
+                    }
+                    if m.selected && w.focused {
+                        focused = Some(index);
+                    }
+                    index += 1;
+                }
+            }
         }
-        self.agents
-            .iter()
-            .position(|a| self.machines[a.machine].preview == Some(LocationTarget::Pane(a.pane)))
-            .map(|i| index + 1 + i)
-            .or(focused)
+        if matches!(widget, Widget::Sidebar | Widget::Agents) {
+            return self
+                .agents
+                .iter()
+                .position(|a| {
+                    self.machines[a.machine].preview == Some(LocationTarget::Pane(a.pane))
+                })
+                .map(|i| index + 1 + i)
+                .or(focused);
+        }
+        focused
     }
 
     pub(super) fn read(session: &WindowSession) -> Self {
@@ -192,8 +219,10 @@ impl Render for Hint {
     }
 }
 
-pub(crate) fn muted() -> Div {
-    div().text_size(px(12.)).text_color(rgb(0x9baec2))
+pub(crate) fn muted(style: Style) -> Div {
+    div()
+        .text_size(px(style.small.into()))
+        .text_color(rgb(style.muted))
 }
 pub(crate) fn line() -> Div {
     div().flex().items_center().gap(px(8.)).w_full()
@@ -201,11 +230,11 @@ pub(crate) fn line() -> Div {
 pub(crate) fn title(name: String) -> Div {
     div().flex_1().min_w_0().truncate().child(name)
 }
-pub(crate) fn dot(state: AgentStatus) -> Div {
+pub(crate) fn dot(style: Style, state: AgentStatus) -> Div {
     let color = match state {
-        AgentStatus::Idle => 0x8bce9d,
-        AgentStatus::Working => 0xe7be7e,
-        AgentStatus::Blocked => 0xf18486,
+        AgentStatus::Idle => style.idle,
+        AgentStatus::Working => style.working,
+        AgentStatus::Blocked => style.blocked,
     };
     div()
         .flex_none()
@@ -218,6 +247,9 @@ pub(crate) fn dot(state: AgentStatus) -> Div {
 
 impl Desktop {
     pub(super) fn accent(&self) -> u32 {
+        if let Some(color) = self.layout.style.accent {
+            return color;
+        }
         self.display
             .surface
             .as_ref()
@@ -246,15 +278,17 @@ impl Desktop {
             })
             .flex_none()
             .px(px(10.))
-            .py(px(5.))
+            .py(px(self.layout.style.padding.into()))
             .rounded_md()
-            .when(focused && m.selected, |d| d.bg(rgb(0x293747)))
+            .when(focused && m.selected, |d| {
+                d.bg(rgb(self.layout.style.selected))
+            })
             .when(m.preview == Some(id), |d| {
                 d.border_1().border_color(rgb(self.accent()))
             })
             .when(target.is_some() || action.is_some(), |d| {
                 d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x334253)))
+                    .hover(|s| s.bg(rgb(self.layout.style.hover)))
                     .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
                         if let Some(action) = action {
                             let _result = sender.send(Action::Machine(endpoint.clone(), action));
@@ -267,50 +301,61 @@ impl Desktop {
             .child(body)
     }
 
-    pub(super) fn sidebar(&self) -> impl IntoElement {
+    pub(super) fn sidebar(&self, widget: Widget, scroll: &gpui::ScrollHandle) -> impl IntoElement {
+        let style = self.layout.style;
         let nav = &self.display.nav;
         let mut list = div()
-            .id("sidebar")
+            .id(gpui::SharedString::from(format!("{widget:?}")))
             .size_full()
             .overflow_y_scroll()
-            .track_scroll(&self.sidebar_scroll)
+            .track_scroll(scroll)
             .flex()
             .flex_col()
             .p(px(8.))
-            .gap(px(2.))
-            .text_size(px(14.))
-            .line_height(px(18.));
+            .gap(px(style.spacing.into()))
+            .text_size(px(style.font.into()))
+            .line_height(px(f32::from(style.font.max(style.small)) + 4.));
         for m in &nav.machines {
-            let header = line()
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(16.))
-                .when(m.selected, |d| d.text_color(rgb(self.accent())))
-                .child(title(m.label.clone()))
-                .child(
-                    muted()
-                        .flex_none()
-                        .when(m.state.and_then(MachineState::action).is_some(), |d| {
-                            d.text_color(rgb(0x78d5bd))
-                        })
-                        .child(match m.state {
-                            Some(MachineState::NeedsLogin) => "Log in",
-                            Some(MachineState::DifferentBuild) => "Restart",
-                            Some(state) => state.label(),
-                            None if m.target.is_some() => "Online",
-                            None => "Offline",
-                        }),
-                );
-            list = list.child(self.row(m, LocationTarget::Machine, false, header, m.hint.clone()));
+            if matches!(widget, Widget::Sidebar | Widget::Machines) {
+                let header = line()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(f32::from(style.font) + 2.))
+                    .when(m.selected, |d| d.text_color(rgb(self.accent())))
+                    .child(title(m.label.clone()))
+                    .child(
+                        muted(style)
+                            .flex_none()
+                            .when(m.state.and_then(MachineState::action).is_some(), |d| {
+                                d.text_color(rgb(0x78d5bd))
+                            })
+                            .child(match m.state {
+                                Some(MachineState::NeedsLogin) => "Log in",
+                                Some(MachineState::DifferentBuild) => "Restart",
+                                Some(state) => state.label(),
+                                None if m.target.is_some() => "Online",
+                                None => "Offline",
+                            }),
+                    );
+                list =
+                    list.child(self.row(m, LocationTarget::Machine, false, header, m.hint.clone()));
+            }
+            if !matches!(widget, Widget::Sidebar | Widget::Workspaces) {
+                continue;
+            }
             for (i, w) in m.spaces.iter().enumerate() {
                 let heading = line()
-                    .child(muted().flex_none().child((i + 1).to_string()))
-                    .child(title(w.name.clone()))
+                    .child(muted(style).flex_none().child((i + 1).to_string()))
+                    .child(title(if widget == Widget::Workspaces {
+                        format!("{} / {}", m.label, w.name)
+                    } else {
+                        w.name.clone()
+                    }))
                     .when(w.panes > 1, |d| {
-                        d.child(muted().flex_none().child(format!("{} panes", w.panes)))
+                        d.child(muted(style).flex_none().child(format!("{} panes", w.panes)))
                     })
-                    .when_some(w.state, |d, s| d.child(dot(s)));
+                    .when_some(w.state, |d, s| d.child(dot(style, s)));
                 let body = div().child(heading).when(!w.detail.is_empty(), |d| {
-                    d.child(muted().truncate().child(w.detail.clone()))
+                    d.child(muted(style).truncate().child(w.detail.clone()))
                 });
                 list = list.child(self.row(
                     m,
@@ -321,8 +366,11 @@ impl Desktop {
                 ));
             }
         }
+        if !matches!(widget, Widget::Sidebar | Widget::Agents) {
+            return list;
+        }
         list = list.child(
-            muted()
+            muted(style)
                 .flex_none()
                 .mt(px(9.))
                 .mx(px(10.))
@@ -335,16 +383,16 @@ impl Desktop {
         );
         for a in &nav.agents {
             let heading = line()
-                .child(dot(a.state))
+                .child(dot(style, a.state))
                 .child(title(a.name.clone()))
-                .child(muted().flex_none().child(if a.stale {
+                .child(muted(style).flex_none().child(if a.stale {
                     "Offline"
                 } else {
                     a.state.label()
                 }));
             let body = div()
                 .child(heading)
-                .child(muted().truncate().child(a.detail.clone()));
+                .child(muted(style).truncate().child(a.detail.clone()));
             list = list.child(self.row(
                 &nav.machines[a.machine],
                 LocationTarget::Pane(a.pane),

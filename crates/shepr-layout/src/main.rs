@@ -6,7 +6,7 @@ use std::io::{self, Read};
 
 use anyhow::{Context, Result, ensure};
 use dellingr::{AccessKind, ArgCount, Program, RetCount, State};
-use shepr_layout::{Node, limits};
+use shepr_layout::{Layout, limits};
 
 fn main() -> Result<()> {
     let reply = run().map_err(|e| {
@@ -21,7 +21,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<Node> {
+fn run() -> Result<Layout> {
     shepr_platform::limit_worker(limits::MEMORY_MIB * 1024 * 1024, limits::CPU_SECONDS)
         .context("setting layout worker limits")?;
     let mut args = std::env::args().skip(1);

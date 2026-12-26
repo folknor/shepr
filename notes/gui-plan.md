@@ -112,8 +112,6 @@ requirements must be met.
 
 In order. Later ones may be reordered or split as the work shows more.
 
-12. `LUA-LAYOUT`. Move the window's layout into a shipped Lua layout: sidebar,
-    tab strip, panes and status areas are widgets it arranges.
 13. `LUA-LIVE`. User layout, reloaded live, last good one kept, errors shown,
     and a way back to the shipped one that works when the layout is broken.
 14. `GUI-CONFIG`. Keys and settings in the existing config model, and the
@@ -709,3 +707,22 @@ In order. Later ones may be reordered or split as the work shows more.
   remote paints. The window held /dev/dri/renderD128 (nvidia). The private
   bygg server logged the matching 77 by 26 client, two surface renders and
   disconnect. No errors seen. See .reports/gui/rmt/wayland.log.
+
+### `LUA-LAYOUT`
+
+- The GUI embeds default.lua and both previews stage the matching layout
+  worker. The first evaluation precedes GPUI startup. Resize evaluations
+  run off-thread. Plan computes absolute widget bounds, including the
+  pane allocation for the initial grid, resize and canvas. Rounding residue
+  stays with panes regardless of sibling order. An unusable grid falls
+  back to panes alone. Empty groups and absent widgets collapse.
+- As in herdr-app, separate the widget vocabulary and presentation from
+  the layout. No copied code or mod callbacks. See docs/layout.md for the
+  combined and separate lists, styles, usage strip and three example files.
+  Keep identity by widget, with scroll handles on Desktop. Add a widget
+  in shepr-layout's Widget and decode, Plan visibility and Desktop render.
+  `MASTER-UI` should enable the reserved master slot there. The default
+  already includes it. Keep authentication and restart outside the tree.
+- Saw Bash and Nano on the private Xvfb preview. Evaluator tests cover
+  all shipped scripts at four sizes. Visual trials of the examples follow
+  with live switching in `LUA-LIVE`. No desktop or real account trial.

@@ -160,7 +160,7 @@ systemd-run --user --quiet --wait --pipe --collect --working-directory="$PWD" \
 """
     bundle = directory / "preview.tar"
     with tarfile.open(bundle, "w") as archive:
-        for name in ("shepr", "shepr-gui", "shepr-server"):
+        for name in ("shepr-layout", "shepr", "shepr-gui", "shepr-server"):
             archive.add(directory / name, arcname=name)
         archive.add(__file__, arcname="preview_gui.py")
     with bundle.open("rb") as stream:
@@ -181,7 +181,7 @@ def main():
     REPORTS.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=REPORTS) as temp:
         directory = Path(temp)
-        for name in ("shepr", "shepr-server", "shepr-gui"):
+        for name in ("shepr-layout", "shepr", "shepr-server", "shepr-gui"):
             binary = subprocess.check_output(["brokkr", "build", "--debug", name],
                                              env=build_env, text=True).strip()
             shutil.copy(binary, directory / name)

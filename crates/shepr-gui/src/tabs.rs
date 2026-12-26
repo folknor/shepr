@@ -17,12 +17,6 @@ pub(super) struct Strip {
     shown: Option<(WindowTarget, WorkspaceId, usize)>,
 }
 
-impl Strip {
-    pub(super) fn resized(&mut self) {
-        self.shown = None;
-    }
-}
-
 #[derive(Clone)]
 struct Drag {
     target: WindowTarget,
@@ -52,8 +46,8 @@ impl Desktop {
             .flex()
             .items_center()
             .overflow_hidden()
-            .text_size(px(14.))
-            .bg(rgb(0x19212b));
+            .text_size(px(self.layout.style.font.into()))
+            .bg(rgb(self.layout.style.chrome));
         let Some(machine) = self.display.nav.machines.iter().find(|m| m.selected) else {
             return root;
         };
@@ -91,7 +85,7 @@ impl Desktop {
                 .justify_center()
                 .text_size(px(21.))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x334253)))
+                .hover(|s| s.bg(rgb(self.layout.style.hover)))
                 .on_click(cx.listener(move |this, _, _, _| {
                     let _result = this
                         .actions
@@ -130,14 +124,14 @@ impl Desktop {
             .px(px(12.))
             .w(px(if w.focused { 176. } else { 142. }))
             .border_b_2()
-            .border_color(rgb(0x293747))
+            .border_color(rgb(self.layout.style.selected))
             .cursor_pointer()
             .when(w.focused, |d| {
                 d.bg(rgb(crate::terminal::BACKGROUND))
                     .border_color(rgb(self.accent()))
             })
-            .hover(|s| s.bg(rgb(0x293747)))
-            .when_some(w.state, |d, s| d.child(dot(s)))
+            .hover(|s| s.bg(rgb(self.layout.style.selected)))
+            .when_some(w.state, |d, s| d.child(dot(self.layout.style, s)))
             .child(title(w.name.clone()))
             .when(w.focused, |d| {
                 d.child(
@@ -145,8 +139,8 @@ impl Desktop {
                         .id("close")
                         .flex_none()
                         .px_1()
-                        .text_color(rgb(0x9baec2))
-                        .hover(|s| s.text_color(rgb(0xf18486)))
+                        .text_color(rgb(self.layout.style.muted))
+                        .hover(|s| s.text_color(rgb(self.layout.style.blocked)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let _result =

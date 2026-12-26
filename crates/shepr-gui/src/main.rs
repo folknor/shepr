@@ -1,6 +1,7 @@
 //! Desktop entry point. Keep GPUI and its event loop on this side of the client boundary.
 mod fonts;
 mod input;
+mod layout;
 mod limits;
 mod login;
 mod session;
@@ -17,26 +18,16 @@ use shepr_core::geometry::HostGeometry;
 use shepr_launch::restart::RestartDecision;
 use terminal::Grid;
 
-fn sidebar_width(width: gpui::Pixels) -> gpui::Pixels {
-    (width * 0.32)
-        .clamp(px(186.), px(264.))
-        .min(width * 0.48)
-        .floor()
-}
-
-fn pane_size(mut viewport: gpui::Size<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
-    viewport.width -= sidebar_width(viewport.width);
-    viewport.height -= tab_height(viewport.height);
-    viewport
-}
-
-fn tab_height(height: gpui::Pixels) -> gpui::Pixels {
-    px(38.).min(height * 0.25)
-}
+use layout::Plan;
+use shepr_layout::{Layout, Widget};
 
 struct Desktop {
     strip: tabs::Strip,
-    sidebar_scroll: gpui::ScrollHandle,
+    scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
+    layout: Layout,
+    viewport: layout::Viewport,
+    pending: Option<gpui::Task<()>>,
+    error: Option<String>,
     origin: std::rc::Rc<std::cell::Cell<Point<gpui::Pixels>>>,
     pressed: Option<gpui::MouseButton>,
     painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
@@ -53,7 +44,11 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    fn new(
+        (layout, error): (Layout, Option<String>),
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
@@ -67,7 +62,12 @@ impl Desktop {
                 .send(Action::Dispatch(shepr_client::WindowAction::Focus(active)));
         })
         .detach();
-        let grid = Grid::new(window).geometry(pane_size(window.viewport_size()));
+        let viewport = size(px(960.), px(600.));
+        let grid = Grid::new(window).geometry(
+            Plan::new(&layout, window.viewport_size(), false, false)
+                .panes
+                .size,
+        );
         let (actions, mut updates, worker) = session::start(grid);
         cx.on_release(move |this, _| {
             let _result = this.actions.send(Action::Close);
@@ -92,10 +92,12 @@ impl Desktop {
                         {
                             this.marked.clear();
                         }
-                        if display.nav.reveal() != this.display.nav.reveal()
-                            && let Some(index) = display.nav.reveal()
-                        {
-                            this.sidebar_scroll.scroll_to_item(index);
+                        for (&widget, handle) in &this.scrolls {
+                            if display.nav.reveal(widget) != this.display.nav.reveal(widget)
+                                && let Some(index) = display.nav.reveal(widget)
+                            {
+                                handle.scroll_to_item(index);
+                            }
                         }
                         if this.display.dialog.as_ref().map(std::sync::Arc::as_ptr)
                             != display.dialog.as_ref().map(std::sync::Arc::as_ptr)
@@ -116,7 +118,11 @@ impl Desktop {
         .detach();
         Self {
             strip: Default::default(),
-            sidebar_scroll: Default::default(),
+            scrolls: Default::default(),
+            layout,
+            error,
+            viewport,
+            pending: None,
             origin: Default::default(),
             pressed: None,
             painted: Default::default(),
@@ -137,65 +143,137 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let metrics = Grid::new(window);
-        let grid = metrics.geometry(pane_size(window.viewport_size()));
+        let viewport = window.viewport_size();
+        if viewport != self.viewport {
+            self.viewport = viewport;
+            self.pending = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(limits::LAYOUT_SETTLE).await;
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { layout::evaluate(layout::DEFAULT, viewport) })
+                    .await;
+                let _result = this.update(cx, |this, cx| {
+                    if this.viewport == viewport {
+                        match result {
+                            Ok(layout) => {
+                                this.layout = layout;
+                                this.error = None;
+                            }
+                            Err(e) => this.error = Some(e),
+                        }
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        let plan = Plan::new(
+            &self.layout,
+            viewport,
+            !self.display.accounts.is_empty(),
+            !self.dismissed_startup && !self.display.startup.is_empty(),
+        );
+        let grid = metrics.geometry(plan.panes.size);
         if grid != self.grid {
             self.grid = grid;
-            self.strip.resized();
             let _result = self.actions.send(Action::Resize(grid));
         }
         if let Some(dialog) = &self.display.dialog {
             return self.dialog(dialog, cx);
         }
-        let panes = self.panes(metrics, cx);
-        if self.display.nav.machines.is_empty() {
-            return panes;
+        if self.display.nav.machines.is_empty() || self.display.question.is_some() {
+            return self.panes(metrics, cx, true);
         }
-        let viewport = window.viewport_size();
-        // The master entry belongs before the sidebar in this column.
-        let rail = div()
-            .flex_none()
-            .w(sidebar_width(viewport.width))
-            .h_full()
-            .bg(rgb(0x19212b))
-            .flex()
-            .flex_col()
-            .child(div().flex_1().min_h_0().child(self.sidebar()))
-            .when(!self.display.accounts.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .max_h(viewport.height * 0.7)
-                        .child(usage::usage(&self.display.accounts)),
-                )
-            });
-        div()
+        let style = self.layout.style;
+        let mut root = div()
             .size_full()
+            .relative()
+            .overflow_hidden()
             .font_family(terminal::FAMILY)
-            .flex()
-            .text_color(rgb(terminal::FOREGROUND))
-            .child(rail)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(
+            .bg(rgb(terminal::BACKGROUND))
+            .text_color(rgb(style.text))
+            .text_size(px(style.font.into()));
+        let slot = |bounds: Bounds<gpui::Pixels>| {
+            div()
+                .absolute()
+                .left(bounds.origin.x)
+                .top(bounds.origin.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .overflow_hidden()
+                .bg(rgb(style.chrome))
+        };
+        let mut startup = true;
+        for (widget, bounds) in plan.widgets {
+            if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                continue;
+            }
+            let d = slot(bounds);
+            let child = match widget {
+                Widget::Sidebar | Widget::Agents | Widget::Machines | Widget::Workspaces => {
+                    let scroll = self.scrolls.entry(widget).or_default().clone();
+                    d.child(self.sidebar(widget, &scroll))
+                }
+                Widget::Tabs => d.child(self.tabs(cx)),
+                Widget::Usage => d.child(usage::usage(
+                    &self.display.accounts,
+                    style,
+                    self.scrolls.entry(widget).or_default(),
+                )),
+                Widget::Status => d
+                    .px_2()
+                    .truncate()
+                    .child(self.display.nav.status(&self.display.status)),
+                Widget::Notices => {
+                    startup = false;
+                    d.child(
                         div()
-                            .flex_none()
-                            .h(tab_height(viewport.height))
-                            .child(self.tabs(cx)),
+                            .id("notices")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(self.notice(cx)),
                     )
-                    .child(div().flex_1().min_h_0().child(panes)),
-            )
+                }
+                Widget::Panes | Widget::Master => continue,
+            };
+            root = root.child(child);
+        }
+        root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
+        if let Some(error) = &self.error {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .p_2()
+                    .bg(rgb(0x652633))
+                    .text_color(rgb(0xffffff))
+                    .child(error.clone()),
+            );
+        }
+        root
     }
 }
 
 impl Desktop {
-    fn panes(&mut self, metrics: Grid, cx: &mut Context<'_, Self>) -> gpui::Div {
+    fn notice(&self, cx: &Context<'_, Self>) -> gpui::Div {
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                div()
+                    .id("dismiss-startup")
+                    .cursor_pointer()
+                    .text_color(rgb(0x78d5bd))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismissed_startup = true;
+                        cx.notify();
+                    }))
+                    .child("Dismiss"),
+            )
+            .child(self.display.startup.clone())
+    }
+    fn panes(&mut self, metrics: Grid, cx: &mut Context<'_, Self>, overlay: bool) -> gpui::Div {
         let d = &self.display;
         let mut root = div()
             .size_full()
@@ -290,19 +368,9 @@ impl Desktop {
         if !d.status.is_empty() {
             messages = messages.child(d.status.clone());
         }
-        let startup = !self.dismissed_startup && !d.startup.is_empty();
+        let startup = overlay && !self.dismissed_startup && !d.startup.is_empty();
         if startup {
-            messages = messages.child(d.startup.clone()).child(
-                div()
-                    .id("dismiss-startup")
-                    .cursor_pointer()
-                    .text_color(rgb(0x78d5bd))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dismissed_startup = true;
-                        cx.notify();
-                    }))
-                    .child("Dismiss"),
-            );
+            messages = messages.child(self.notice(cx));
         }
         if !d.status.is_empty() || startup {
             root = root.child(messages);
@@ -346,7 +414,8 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         };
     }
-    gpui_platform::application().run(|cx: &mut App| {
+    let initial = layout::initial();
+    gpui_platform::application().run(move |cx: &mut App| {
         fonts::install(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
         let opening = cx.open_window(
@@ -355,9 +424,9 @@ fn main() -> std::process::ExitCode {
                 app_id: Some("shepr-gui".into()),
                 ..WindowOptions::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title("shepr");
-                cx.new(|cx| Desktop::new(window, cx))
+                cx.new(|cx| Desktop::new(initial, window, cx))
             },
         );
         cx.spawn(async move |_| {

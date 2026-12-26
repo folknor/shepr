@@ -1,7 +1,6 @@
 # Lua window layouts
 
-This is the layout evaluator's contract. The GUI preview does not load a
-layout file yet. Use `shepr man layout` for the guide matching your build.
+The GUI runs the embedded default.lua through its sibling shepr-layout. Use `shepr man layout` for the guide matching your build.
 
 Return one node. The smallest complete script is `return "panes"`. This
 example puts the master above the machines on the left. Move the first
@@ -43,12 +42,44 @@ widget in this layout. Rust owns widget contents and input.
 | Name | Contents |
 |---|---|
 | `sidebar` | Machines, workspaces and agent states |
-| `master` | The master's own entry, separate from the machine list |
-| `tabs` | Tabs for the selected machine or master |
-| `panes` | Active content including its entire pane grid or master view |
+| `machines` | Host selection, login and connection actions |
+| `workspaces` | Workspaces with their host names |
+| `agents` | Ordered agents across all machines |
+| `master` | Reserved for the master entry, currently collapsed |
+| `tabs` | Tabs for the selected machine |
+| `panes` | Active content including its entire pane grid |
 | `status` | Window and connection status |
 | `usage` | Account limits |
-| `notices` | Ordinary notices. Layout errors and recovery must remain accessible independently |
+| `notices` | Startup notice with Dismiss, otherwise collapsed |
+
+Use either `sidebar` or any subset of `machines`, `workspaces` and `agents`.
+Each list scrolls independently. Empty usage and groups with no visible
+children collapse along with their gaps. Startup notices default to an
+overlay. Disconnects, login, restart and errors stay outside Lua control.
+If panes would get less than 160 by 84, the grid takes the whole window.
+
+## Presentation
+
+Set `style` on the root table only. These options affect the native chrome.
+They cannot change terminal cells, fonts in panes, key bindings or prompts.
+
+- Set `chrome`, `text`, `muted`, `selected`, `hover`, `accent`, `idle`,
+  `working` and `blocked` to RGB strings like `"#98ddbf"`. Accent defaults
+  to the machine colour. Usage bars share the idle and blocked colours.
+- `font` and `small` set normal and secondary text sizes from 9 to 28
+  logical pixels (defaults 14 and 12). Allow room in fixed slots.
+- Navigation row `padding` above and below and `spacing` between rows
+  each take 0 to 24 pixels (defaults 5 and 2).
+- `usage` is `"list"` by default. Use `"strip"` to arrange accounts across
+  the window. Scroll for overflow.
+
+Try these complete scripts in the source tree under `examples/layout/`.
+
+- `right.lua` moves navigation to the right with agents above workspaces
+  and puts tabs below the grid. Below 700 pixels only grid and tabs remain.
+- `compact.lua` uses tight rows, no workspace list, a status line and a
+  panes-only view on narrow or short windows.
+- `strip.lua` puts usage across the top and tabs below, without a sidebar.
 
 ## Node rules
 

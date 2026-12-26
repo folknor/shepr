@@ -18,7 +18,7 @@ pub struct Node {
     pub content: Content,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Size {
     Pixels(u16),
     Weight(u16),
@@ -34,15 +34,18 @@ pub enum Content {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Axis {
     Row,
     Column,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Widget {
     Sidebar,
+    Machines,
+    Workspaces,
+    Agents,
     Tabs,
     Panes,
     Status,
@@ -54,7 +57,7 @@ pub enum Widget {
 /// Run a matching, trusted shepr-layout executable by absolute path. Width
 /// and height are the entire client area in logical pixels. This blocks.
 /// Coalesce edits and size changes before calling. Never call during paint.
-pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<Node, String> {
+pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<Layout, String> {
     static BUDGET: ChildBudget = ChildBudget::new("layout", 2);
     if source.len() > limits::SOURCE_BYTES {
         return Err(format!("layout.lua exceeds {} bytes", limits::SOURCE_BYTES));
@@ -102,6 +105,51 @@ pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<
         ChildEnd::Exhausted => Err("layout workers busy, retry the latest layout".into()),
         ChildEnd::Spawn(e) | ChildEnd::Supervision(e) => {
             Err(format!("running {}: {e}", worker.display()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layout {
+    pub root: Node,
+    pub style: Style,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Style {
+    pub chrome: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub selected: u32,
+    pub hover: u32,
+    pub accent: Option<u32>,
+    pub idle: u32,
+    pub working: u32,
+    pub blocked: u32,
+    pub font: u16,
+    pub small: u16,
+    pub padding: u16,
+    pub spacing: u16,
+    pub strip: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            chrome: 0x19212b,
+            text: 0xdce5ef,
+            muted: 0x9baec2,
+            selected: 0x293747,
+            hover: 0x334253,
+            accent: None,
+            idle: 0x8bce9d,
+            working: 0xe7be7e,
+            blocked: 0xf18486,
+            font: 14,
+            small: 12,
+            padding: 5,
+            spacing: 2,
+            strip: false,
         }
     }
 }

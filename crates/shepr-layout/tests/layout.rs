@@ -9,6 +9,7 @@ fn run(source: &str, width: u32, height: u32) -> Result<Node, String> {
         width,
         height,
     )
+    .map(|layout| layout.root)
 }
 
 fn rejects(source: &str, message: &str) {
@@ -121,4 +122,27 @@ fn layout_limits_do_not_poison_the_next_run() {
         panic!("group")
     };
     assert_eq!(children[0].size, Size::Weight(2));
+}
+
+#[test]
+fn shipped_layouts_and_styles() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in [
+        "crates/shepr-gui/src/default.lua",
+        "examples/layout/right.lua",
+        "examples/layout/compact.lua",
+        "examples/layout/strip.lua",
+    ] {
+        let source = std::fs::read_to_string(root.join(file)).expect("layout");
+        for (w, h) in [(960, 600), (720, 320), (400, 600), (120, 100)] {
+            run(&source, w, h).expect(file);
+        }
+    }
+    rejects(
+        "return {row={'sidebar','agents','panes'}}",
+        "replace sidebar",
+    );
+    rejects("return {widget='panes', style={font=1}}", "root.style.font");
+    rejects("return {widget='panes', style={text='#F00'}}", "RGB");
+    rejects("return {widget='panes', style={usage='row'}}", "strip");
 }

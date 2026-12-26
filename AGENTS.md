@@ -25,7 +25,7 @@ These are deliberately not kept, so do not add them or file them as gaps:
 - General CLI management of workspaces, panes or machines, and an
   integration install or uninstall command.
 - Local detection manifest overrides: a detection change ships as a new build.
-- Colour themes, config reload, and a config path override.
+- TUI colour themes, TOML reload, and a config path override.
 - Full kitty report-all fidelity (F13 and above, lock and bare modifiers, keypad
   identity) and full modifyOtherKeys encoding. Panes get legacy encoding, kitty
   disambiguate for the keys crossterm's `KeyCode` models, and modifyOtherKeys
@@ -73,7 +73,7 @@ Agent states are Working, Blocked and Idle; Unknown presents as Idle.
 - A server names the role of each chrome cell (`shepr_protocol::ChromeRole`),
   never a colour. The client derives its whole palette from what the host
   terminal reports (`host_tint::UiPalette`); the only colour setting is each
-  machine's hue.
+  machine's hue in the TUI. The GUI styles native chrome through Lua.
 
 ### Machines
 
@@ -140,6 +140,7 @@ rules hold the layering, and their comments say why. From low to high:
 - `shepr-mux`: terminals, panes, workspaces, events and persistence.
 - `shepr-server`: application state, pane UI and serving.
 - `shepr-client`: shared endpoint loop, window session and TUI presentation.
+- `shepr-layout`: supervised Lua window layout evaluator and worker.
 - `shepr-gui`: native GPUI desktop executable, currently a development preview.
 - `shepr-daemon`: the `shepr-server` executable, a thin `main`, kept apart so
   the client links no server-only crate.

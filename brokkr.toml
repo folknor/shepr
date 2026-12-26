@@ -404,6 +404,7 @@ exclude = [
     "crates/shepr-config/src/lib.rs",
     "crates/shepr-detect/src/manifest.rs",
     "crates/shepr-gui/src/fonts.rs",
+    "crates/shepr-gui/src/layout.rs",
     "crates/shepr-integration/src/lib.rs",
     "src/cli/man.rs",
 ]
@@ -1182,7 +1183,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-gui-layer"
 from = "shepr-gui"
-allow = ["gpui", "gpui_platform", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "tokio"]
+allow = ["gpui", "gpui_platform", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "tokio"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument

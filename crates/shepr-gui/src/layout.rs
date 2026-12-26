@@ -1,0 +1,182 @@
+//! Resolve flexible lengths once for both terminal geometry and widget placement.
+use gpui::{Bounds, Pixels, Size, point, px, size};
+use shepr_layout::{Axis, Content, Layout, Node, Size as Length, Widget};
+
+pub(super) const DEFAULT: &str = include_str!("default.lua");
+pub(super) type Viewport = Size<Pixels>;
+type Rect = Bounds<Pixels>;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "logical viewport pixels, saturated at zero"
+)]
+pub(super) fn evaluate(source: &str, viewport: Viewport) -> Result<Layout, String> {
+    let worker = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("shepr-layout");
+    shepr_layout::evaluate(
+        &worker,
+        source,
+        f32::from(viewport.width) as u32,
+        f32::from(viewport.height) as u32,
+    )
+}
+
+pub(super) struct Plan {
+    pub panes: Rect,
+    pub widgets: Vec<(Widget, Rect)>,
+}
+
+impl Plan {
+    pub(super) fn new(layout: &Layout, viewport: Viewport, usage: bool, notices: bool) -> Self {
+        let full = Bounds::new(point(px(0.), px(0.)), viewport);
+        let mut plan = Self {
+            panes: full,
+            widgets: Vec::new(),
+        };
+        plan.place(&layout.root, full, &|w| match w {
+            Widget::Master => false,
+            Widget::Usage => usage,
+            Widget::Notices => notices,
+            _ => true,
+        });
+        if plan.panes.size.width < px(160.) || plan.panes.size.height < px(84.) {
+            plan.panes = full;
+            plan.widgets.clear();
+        }
+        plan
+    }
+
+    fn place(&mut self, node: &Node, rect: Rect, visible: &impl Fn(Widget) -> bool) {
+        match &node.content {
+            Content::Widget(Widget::Panes) => self.panes = rect,
+            Content::Widget(w) => self.widgets.push((*w, rect)),
+            Content::Group {
+                axis,
+                gap,
+                children,
+            } => {
+                let horizontal = *axis == Axis::Row;
+                let extent = if horizontal {
+                    rect.size.width
+                } else {
+                    rect.size.height
+                };
+                let gap = px(f32::from(*gap));
+                let mut free = extent + gap;
+                let mut weight = 0u16;
+                let active = children.iter().filter(|c| present(c, visible));
+                for child in active.clone() {
+                    free -= gap;
+                    match child.size {
+                        Length::Pixels(n) => free -= px(f32::from(n)),
+                        Length::Weight(n) => weight += n,
+                    }
+                }
+                // Give rounding residue to the pane branch, independent of
+                // sibling order. Moving a list cannot cost a terminal column.
+                let share =
+                    |n: u16| (free.max(px(0.)) * f32::from(n) / f32::from(weight.max(1))).floor();
+                let mut residue = free.max(px(0.));
+                for child in active.clone() {
+                    if let Length::Weight(n) = child.size {
+                        residue -= share(n);
+                    }
+                }
+                let mut offset = px(0.);
+                for child in active {
+                    let span = match child.size {
+                        Length::Pixels(n) => px(f32::from(n)),
+                        Length::Weight(n) => {
+                            if present(child, &|w| w == Widget::Panes) {
+                                share(n) + residue
+                            } else {
+                                share(n)
+                            }
+                        }
+                    }
+                    .min((extent - offset).max(px(0.)));
+                    let mut bounds = rect;
+                    if horizontal {
+                        bounds.origin.x += offset;
+                        bounds.size.width = span;
+                    } else {
+                        bounds.origin.y += offset;
+                        bounds.size.height = span;
+                    }
+                    self.place(child, bounds, visible);
+                    offset += span + gap;
+                }
+            }
+        }
+    }
+}
+
+fn present(node: &Node, visible: &impl Fn(Widget) -> bool) -> bool {
+    match &node.content {
+        Content::Widget(w) => visible(*w),
+        Content::Group { children, .. } => children.iter().any(|c| present(c, visible)),
+    }
+}
+
+pub(super) fn initial() -> (Layout, Option<String>) {
+    match evaluate(DEFAULT, size(px(960.), px(600.))) {
+        Ok(layout) => (layout, None),
+        Err(e) => (
+            Layout {
+                root: Node {
+                    size: Length::Weight(1),
+                    content: Content::Widget(Widget::Panes),
+                },
+                style: Default::default(),
+            },
+            Some(e),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaps_and_absent_widgets_do_not_steal_pane_space() {
+        let leaf = |w, size| Node {
+            size,
+            content: Content::Widget(w),
+        };
+        let mut layout = Layout {
+            style: Default::default(),
+            root: Node {
+                size: Length::Weight(1),
+                content: Content::Group {
+                    axis: Axis::Row,
+                    gap: 6,
+                    children: vec![
+                        leaf(Widget::Usage, Length::Pixels(100)),
+                        leaf(Widget::Panes, Length::Weight(2)),
+                        leaf(Widget::Sidebar, Length::Weight(1)),
+                    ],
+                },
+            },
+        };
+        let window = size(px(706.), px(600.));
+        let left = Plan::new(&layout, window, true, false);
+        assert_eq!(left.panes.origin.x, px(106.));
+        assert_eq!(left.panes.size.width, px(396.));
+        assert_eq!(
+            Plan::new(&layout, window, false, false).panes.size.width,
+            px(467.)
+        );
+        if let Content::Group { children, .. } = &mut layout.root.content {
+            children.reverse();
+        }
+        assert_eq!(
+            Plan::new(&layout, window, true, false).panes.size,
+            left.panes.size
+        );
+        let tiny = size(px(190.), px(150.));
+        assert_eq!(Plan::new(&layout, tiny, true, false).panes.size, tiny);
+    }
+}

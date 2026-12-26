@@ -4,20 +4,24 @@
 
 use anyhow::{Result, bail, ensure};
 use dellingr::{LuaType, State};
-use shepr_layout::{Axis, Content, Node, Size, Widget, limits};
+use shepr_layout::{Axis, Content, Layout, Node, Size, Style, Widget, limits};
 
-pub(super) fn layout(lua: &mut State) -> Result<Node> {
+pub(super) fn layout(lua: &mut State) -> Result<Layout> {
     let mut tree = Tree::default();
     let root = tree.node(lua, "root", 1)?;
     ensure!(
         tree.has_panes_since(0),
         "root: include 'panes' exactly once"
     );
-    Ok(root)
+    Ok(Layout {
+        root,
+        style: tree.style,
+    })
 }
 
 #[derive(Default)]
 struct Tree {
+    style: Style,
     count: usize,
     seen: Vec<(Widget, String)>,
 }
@@ -82,6 +86,7 @@ impl Tree {
                         Size::Weight(integer(lua, &format!("{path}.weight"), 1, limits::WEIGHT)?)
                     });
                 }
+                b"style" if depth == 1 => self.style = style(lua)?,
                 b"gap" => gap = Some(integer(lua, &format!("{path}.gap"), 0, limits::GAP)?),
                 key => bail!(
                     "{path}: unknown field '{}', expected widget, row, column, px, weight or gap",
@@ -132,6 +137,9 @@ impl Tree {
         let name = lua.to_bytes(-1)?;
         let widget = match name {
             b"sidebar" => Widget::Sidebar,
+            b"machines" => Widget::Machines,
+            b"workspaces" => Widget::Workspaces,
+            b"agents" => Widget::Agents,
             b"tabs" => Widget::Tabs,
             b"panes" => Widget::Panes,
             b"status" => Widget::Status,
@@ -139,13 +147,22 @@ impl Tree {
             b"master" => Widget::Master,
             b"notices" => Widget::Notices,
             _ => bail!(
-                "{path}: unknown widget '{}', expected sidebar, tabs, panes, status, usage, master or notices",
+                "{path}: unknown widget '{}', expected sidebar, machines, workspaces, agents, tabs, panes, status, usage, master or notices",
                 label(name)
             ),
         };
         if let Some((_, first)) = self.seen.iter().find(|(w, _)| *w == widget) {
             bail!("{path}: duplicate '{}', already at {first}", label(name));
         }
+        let split = |w| matches!(w, Widget::Machines | Widget::Workspaces | Widget::Agents);
+        ensure!(
+            !self
+                .seen
+                .iter()
+                .any(|&(w, _)| (widget == Widget::Sidebar && split(w))
+                    || (w == Widget::Sidebar && split(widget))),
+            "{path}: replace sidebar with machines, workspaces or agents before using separate lists"
+        );
         self.seen.push((widget, path.to_owned()));
         Ok(Content::Widget(widget))
     }
@@ -207,4 +224,60 @@ fn integer(lua: &State, path: &str, min: u16, max: u16) -> Result<u16> {
         }
     }
     bail!("{path}: expected an integer from {min} to {max}")
+}
+
+fn style(lua: &mut State) -> Result<Style> {
+    ensure!(
+        lua.typ(-1) == LuaType::Table,
+        "root.style: expected a table of chrome settings"
+    );
+    let mut s = Style::default();
+    lua.push_nil()?;
+    while lua.table_next(-2)? {
+        ensure!(
+            lua.typ(-2) == LuaType::String,
+            "root.style: use named fields"
+        );
+        let key = label(lua.to_bytes(-2)?);
+        let path = format!("root.style.{key}");
+        let color = || -> Result<u32> {
+            if lua.typ(-1) == LuaType::String {
+                let bytes = lua.to_bytes(-1)?;
+                if let Some(hex) = bytes.strip_prefix(b"#")
+                    && hex.len() == 6
+                    && hex.iter().all(u8::is_ascii_hexdigit)
+                {
+                    return Ok(u32::from_str_radix(std::str::from_utf8(hex)?, 16)?);
+                }
+            }
+            bail!("{path}: use a quoted RGB colour like '#87ceeb'")
+        };
+        match key.as_str() {
+            "chrome" => s.chrome = color()?,
+            "text" => s.text = color()?,
+            "muted" => s.muted = color()?,
+            "selected" => s.selected = color()?,
+            "hover" => s.hover = color()?,
+            "accent" => s.accent = Some(color()?),
+            "idle" => s.idle = color()?,
+            "working" => s.working = color()?,
+            "blocked" => s.blocked = color()?,
+            "font" => s.font = integer(lua, &path, 9, 28)?,
+            "small" => s.small = integer(lua, &path, 9, 28)?,
+            "padding" => s.padding = integer(lua, &path, 0, 24)?,
+            "spacing" => s.spacing = integer(lua, &path, 0, 24)?,
+            "usage" => {
+                ensure!(
+                    lua.typ(-1) == LuaType::String
+                        && matches!(lua.to_bytes(-1)?, b"strip" | b"list"),
+                    "{path}: use 'list' or 'strip'"
+                );
+                s.strip = lua.to_bytes(-1)? == b"strip";
+            }
+            _ => bail!("{path}: unknown style, see shepr man layout for supported roles and sizes"),
+        }
+        lua.pop(1)?;
+    }
+    lua.pop(1)?;
+    Ok(s)
 }
