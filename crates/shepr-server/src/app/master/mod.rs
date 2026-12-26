@@ -211,6 +211,15 @@ impl Service {
                 }) {
                     events.drain(..first);
                 }
+                // Keep a decision with the proposal it answers, including
+                // when the page boundary falls just after the approval.
+                if before > events.len()
+                    && matches!(events.first(), Some(Event::Denied | Event::Running { .. }))
+                    && let Some(proposal @ Event::Approval { .. }) =
+                        self.history.recent(&id, before - events.len(), 1)?.pop()
+                {
+                    events.insert(0, proposal);
+                }
                 let draft = if before == conversation.revision {
                     self.draft(&id)
                 } else {

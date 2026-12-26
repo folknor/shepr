@@ -107,6 +107,12 @@ A refused message returns ahead of any new typing. On an uncertain
 response the window keeps a separate copy. Check history before using
 Restore a copy to draft. Never resend an uncertain order. Closing the
 window loses drafts and recovery copies.
+Review the proposed action on the card. A batch asks separately for
+each send that needs approval. Long tasks and layout edits use numbered
+pages. Use Next and Back or Page Down and Page Up. Decisions become
+available on the last page. If the window is too small, enlarge it.
+Approved and denied actions stay in the transcript.
+
 Answer a pending decision with Approve or Deny, or send just "yes" or
 "ja", "no" or "nei". A spoken answer can also decide on
 release. A decision applies once to that exact proposal and

@@ -1,5 +1,6 @@
 //! Per-window drafts and scroll positions. The server owns every committed event.
 mod markdown;
+mod review;
 mod view;
 use crate::{Desktop, limits};
 use gpui::{Context, Keystroke, ScrollHandle};
@@ -27,6 +28,8 @@ struct Chat {
     stream: String,
     draft: String,
     decision_revision: Option<usize>,
+    review_page: usize,
+    review_last: std::cell::Cell<usize>,
     painted_approval: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     caret: usize,
     pending: bool,
@@ -88,6 +91,8 @@ impl Chat {
             self.scroll.scroll_to_bottom();
         }
         if self.end != end {
+            self.review_page = 0;
+            self.painted_approval.set(None);
             if self.end - self.events.len() != start {
                 self.expanded.clear();
             }
@@ -442,6 +447,7 @@ impl Master {
         if t.id != id
             || !t.latest()
             || t.end != revision
+            || t.painted_approval.get() != Some(revision)
             || t.state() != State::Blocked
             || !self.error.is_empty()
         {
@@ -521,6 +527,9 @@ impl Master {
         };
         let m = k.modifiers;
         match k.key.as_str() {
+            "pageup" | "pagedown" if chat.state() == State::Blocked => {
+                chat.turn_page(k.key == "pagedown");
+            }
             "enter" | "return" if m.shift => chat.insert("\n"),
             "enter" | "return" if !repeat => self.send(),
             "v" if m.control => {
@@ -861,6 +870,9 @@ mod tests {
         assert!(!m.decide("second", 4, true));
         m.chats[1] = chat("second");
         m.insert("second", "Nei.");
+        m.send();
+        assert!(rx.try_recv().is_err());
+        m.chats[1].painted_approval.set(Some(5));
         m.send();
         assert!(!m.decide("second", 5, true));
         assert_eq!(

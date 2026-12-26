@@ -284,6 +284,7 @@ fn a_follow_up_needs_the_original_launch_even_after_pane_id_reuse() {
             ),
         ];
         let action = Action::Prompt {
+            agent: None,
             machine: "desk".into(),
             pane_id,
             offer: String::new(),
@@ -548,6 +549,41 @@ fn recent_page_stops_at_cursor_and_limit() {
 }
 
 #[test]
+fn a_decision_at_the_page_boundary_keeps_its_proposal() {
+    let dir = ScratchDir::new("master-decision-page");
+    let mut s = service(&dir);
+    for (id, decision) in [
+        ("denied", Event::Denied),
+        ("approved", Event::Running { action: start() }),
+    ] {
+        let proposal = Event::Approval { action: start() };
+        s.history.record(id, proposal.clone()).expect("proposal");
+        s.history.record(id, decision.clone()).expect("decision");
+        for _ in 0..31 {
+            s.history
+                .record(
+                    id,
+                    Event::Answer {
+                        text: "later".into(),
+                    },
+                )
+                .expect("answer");
+        }
+        let ResponseResult::MasterPage(page) = s
+            .request(Command::Recent {
+                id: id.into(),
+                before: 33,
+            })
+            .expect("read")
+            .expect("page")
+        else {
+            panic!("missing page")
+        };
+        assert_eq!(page.events[..2], [proposal, decision]);
+    }
+}
+
+#[test]
 fn history_page_keeps_the_wait_report_with_its_send() {
     let dir = ScratchDir::new("master-receipt-page");
     let mut s = service(&dir);
@@ -701,7 +737,7 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
             Step::Cat,
         ],
     );
-    let read = |id: &str| json!({"machine":"desk","pane_id":"w1:p1","directory":format!("/{id}"),"offer":format!("offer-{id}")});
+    let read = |id: &str| json!({"machine":"desk","pane_id":"w1:p1","agent":"codex","directory":format!("/{id}"),"offer":format!("offer-{id}")});
     for id in ["one", "two"] {
         s.history
             .record(
@@ -724,6 +760,7 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
         s.turns.entry(id.into()).or_default().orders =
             Some(vec![Event::Running { action: start() }]);
         let action = Action::Prompt {
+            agent: None,
             machine: "desk".into(),
             pane_id: "w1:p1".parse().expect("pane"),
             text: format!("review {id}\nwith tests"),
@@ -752,14 +789,14 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
     assert_eq!(
         a.description(),
         (
-            "Follow up on desk, workspace 1, pane 1   /one".into(),
+            "Queue a follow-up for Codex on desk, workspace 1, pane 1 (/one). Wait for its receipt.".into(),
             Some("review one\nwith tests")
         )
     );
     assert_eq!(
         b.description(),
         (
-            "Follow up on desk, workspace 1, pane 1   /two".into(),
+            "Queue a follow-up for Codex on desk, workspace 1, pane 1 (/two). Wait for its receipt.".into(),
             Some("review two\nwith tests")
         )
     );

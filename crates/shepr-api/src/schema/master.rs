@@ -173,6 +173,8 @@ pub enum Action {
     },
     Prompt {
         #[serde(default)]
+        agent: Option<super::drive::DriveAgent>,
+        #[serde(default)]
         directory: String,
         machine: String,
         pane_id: PublicPaneId,
@@ -260,51 +262,88 @@ impl Action {
             )
         };
         match self {
-            Action::Layout { tool } => (
-                match tool {
-                    LayoutTool::Inspect => "Read current layout and guide",
-                    LayoutTool::Status => "Check live windows",
-                    LayoutTool::Check { .. } => "Validate layout",
-                    LayoutTool::Apply { .. } => "Apply layout edits",
-                    LayoutTool::Undo { .. } => "Undo layout change",
-                    LayoutTool::Reset { .. } => "Restore default layout",
+            Action::Layout { tool } => {
+                let mut description = match tool {
+                    LayoutTool::Inspect => "Read the local layout source, guide, backup revision and window status. No changes.".into(),
+                    LayoutTool::Status => "Read the layout status of local windows. No changes.".into(),
+                    LayoutTool::Check { revision, .. } => format!("Test these edits to local layout {revision} without saving them."),
+                    LayoutTool::Apply { revision, .. } => format!("Save these edits to local layout {revision} and reload the windows."),
+                    LayoutTool::Undo { revision, previous } => format!("Replace local layout {revision} with saved layout {previous} and reload the windows."),
+                    LayoutTool::Reset { revision } => format!("Remove local layout {revision} and restore the built-in layout in all local windows."),
+                };
+                if let LayoutTool::Check { edits, .. } | LayoutTool::Apply { edits, .. } = tool {
+                    for (i, edit) in edits.iter().enumerate() {
+                        description.push_str(&format!(
+                            "\n{}. Find {:?}\n   Replace with {:?}",
+                            i + 1,
+                            edit.find,
+                            edit.replace
+                        ));
+                    }
                 }
-                .into(),
-                None,
-            ),
+                (description, None)
+            }
             Action::Start {
                 agent,
                 machine,
                 project,
                 text,
             } => (
-                format!("Start {agent:?}   {machine} / {project}"),
+                format!(
+                    "Start {agent:?} in a new workspace for {project} on {machine}. Send this task and wait for its receipt."
+                ),
                 Some(text),
             ),
             Action::Prompt {
+                agent,
                 machine,
                 pane_id,
                 directory,
                 text,
                 ..
-            } => (
-                format!("Follow up on {machine}, {}   {directory}", pane(pane_id)),
-                Some(text),
-            ),
+            } => {
+                let send = match agent {
+                    Some(super::drive::DriveAgent::Codex) => "Queue a follow-up for Codex",
+                    Some(super::drive::DriveAgent::Claude) => "Send a follow-up to Claude",
+                    None => "Send a follow-up to the agent",
+                };
+                (
+                    format!(
+                        "{send} on {machine}, {} ({directory}). Wait for its receipt.",
+                        pane(pane_id)
+                    ),
+                    Some(text),
+                )
+            }
             Action::List { machine } => (
-                format!("List   {}", machine.as_deref().unwrap_or("all machines")),
+                format!(
+                    "Look up the projects, workspaces, panes and agents on {}. Read only. Nothing changes.",
+                    machine.as_deref().unwrap_or("all configured machines")
+                ),
                 None,
             ),
-            Action::Project { machine, project } => {
-                (format!("Check project   {machine} / {project}"), None)
-            }
-            Action::Read { machine, pane_id } => {
-                (format!("Read on {machine}, {}", pane(pane_id)), None)
-            }
+            Action::Project { machine, project } => (
+                format!(
+                    "Check {project} on {machine} and preview fleet sync with cowbell. This can fetch updates but will not apply them."
+                ),
+                None,
+            ),
+            Action::Read { machine, pane_id } => (
+                format!(
+                    "Read the agent's status and last reply on {machine}, {}. Nothing changes.",
+                    pane(pane_id)
+                ),
+                None,
+            ),
             Action::Wait {
-                machine, pane_id, ..
+                machine,
+                pane_id,
+                submission,
             } => (
-                format!("Check receipt on {machine}, {}", pane(pane_id)),
+                format!(
+                    "Wait for the agent on {machine}, {} to acknowledge submission {submission}. Nothing is sent.",
+                    pane(pane_id)
+                ),
                 None,
             ),
         }
@@ -314,6 +353,32 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_includes_scope_and_literal_replacements() {
+        let list = Action::List {
+            machine: Some("desk".into()),
+        };
+        assert_eq!(
+            list.description().0,
+            "Look up the projects, workspaces, panes and agents on desk. Read only. Nothing changes."
+        );
+        let apply = Action::Layout {
+            tool: LayoutTool::Apply {
+                revision: "base".into(),
+                edits: vec![Edit {
+                    find: "a\nb".into(),
+                    replace: String::new(),
+                }],
+            },
+        };
+        assert!(
+            apply
+                .description()
+                .0
+                .ends_with("1. Find \"a\\nb\"\n   Replace with \"\"")
+        );
+    }
 
     #[test]
     fn only_a_standalone_answer_decides() {
@@ -341,6 +406,7 @@ mod tests {
             }),
         };
         let action = Action::Prompt {
+            agent: None,
             machine: marker.into(),
             pane_id: "w1:p1".parse().expect("pane"),
             directory: marker.into(),

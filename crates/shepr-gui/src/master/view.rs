@@ -155,76 +155,35 @@ impl Desktop {
         let (label, prompt) = action.description();
         let style = self.chat_style();
         let next = t.events.get(i + 1);
-        let pending = approval && next.is_none() && t.latest();
-        let color = if pending {
-            style.blocked
+        let previous = i.checked_sub(1).and_then(|n| t.events.get(n));
+        let decision = if approval && matches!(next, Some(Event::Denied)) {
+            "Denied"
+        } else if !approval && matches!(previous, Some(Event::Approval { .. })) {
+            "Approved"
+        } else if approval {
+            "Proposal"
+        } else if next.is_none() && t.latest() {
+            "Running"
         } else {
-            self.accent()
+            ""
         };
         let mut row = div()
             .flex()
             .flex_col()
             .gap_1()
             .w_full()
-            .when(prompt.is_some() || pending, |d| {
+            .when(prompt.is_some() || !decision.is_empty(), |d| {
                 d.border_l_2()
-                    .border_color(rgb(color))
+                    .border_color(rgb(self.accent()))
                     .pl_3()
                     .py_1()
                     .bg(rgb(style.chrome))
             })
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(color))
-                    .child(format!(
-                        "{}{}",
-                        if approval {
-                            "Approval   "
-                        } else if next.is_none() && t.latest() {
-                            "Running   "
-                        } else {
-                            ""
-                        },
-                        label
-                    )),
-            )
+            .when(!decision.is_empty(), |d| {
+                d.child(div().text_color(rgb(self.accent())).child(decision))
+            })
+            .child(label)
             .when_some(prompt, |d, text| d.child(text.to_owned()));
-        if pending && !t.pending && self.master.error.is_empty() {
-            if let Action::Layout {
-                tool:
-                    shepr_api::schema::master::LayoutTool::Apply { edits, .. }
-                    | shepr_api::schema::master::LayoutTool::Check { edits, .. },
-            } = action
-            {
-                for edit in edits {
-                    row = row.child(format!("- {}\n+ {}", edit.find, edit.replace));
-                }
-            }
-            let mut buttons = line();
-            for (name, approve) in [("Approve", true), ("Deny", false)] {
-                let id = t.id.clone();
-                let revision = t.end;
-                buttons = buttons.child(
-                    div()
-                        .id(name)
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(if approve { 0x275c53 } else { 0x394655 }))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x49657a)))
-                        .child(name)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let m = &mut this.master;
-                            if m.decide(&id, revision, approve) {
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            row = row.child(buttons);
-        }
         if let Some(Event::Report { output, started }) = next {
             let expanded = t.expanded.contains(&i);
             let pair = receipt(&t.events[i..]);
@@ -361,6 +320,7 @@ impl Desktop {
                     action: Action::Wait { .. },
                 } if i >= 2 && receipt(&t.events[i - 2..]).is_some() => continue,
                 Event::Running { action } => self.action_row(t, i, action, false, cx),
+                Event::Denied if i > 0 => continue,
                 Event::Denied => muted(style).child("Denied"),
                 Event::Fault { message } => {
                     div().text_color(rgb(style.blocked)).child(message.clone())
@@ -523,38 +483,18 @@ impl Desktop {
                     }),
             );
         }
+        root = root.child(self.transcript(t, cx));
         if let Some(Event::Approval { action }) = t.events.last()
             && t.latest()
         {
-            root = root.child(self.transcript(t, cx)).child(
-                div()
-                    .id(("review", t.end))
-                    .flex_none()
-                    .w_full()
-                    .max_h(self.live.viewport.height * 0.50)
-                    .overflow_y_scroll()
-                    .px_5()
-                    .py_3()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(840.))
-                            .flex_none()
-                            .child(self.action_row(t, t.events.len() - 1, action, true, cx)),
-                    ),
-            );
-        } else {
-            root = root.child(self.transcript(t, cx));
+            root = root.child(self.review(t, action, cx));
         }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let empty = t.draft.is_empty() && self.marked.is_empty();
         // Keep a final line for the caret even after a trailing newline.
         let text = if empty && self.reviewing() {
-            "Reply yes or ja to approve, no or nei to deny".to_owned()
+            "Reply yes or no".to_owned()
         } else if empty {
             "Message the master...".to_owned()
         } else {
@@ -570,8 +510,7 @@ impl Desktop {
         let hit = layout.clone();
         let caret = t.caret + self.marked.len();
         let scroll = t.editor.clone();
-        let painted = std::rc::Rc::clone(&t.painted_approval);
-        let approval = self.reviewing().then_some(t.end);
+
         let editor = div()
             .id("draft")
             .track_scroll(&scroll)
@@ -593,7 +532,7 @@ impl Desktop {
             .relative()
             .flex_1()
             .min_w_0()
-            .max_h(px(132.))
+            .max_h(px(if self.reviewing() { 44. } else { 132. }))
             .overflow_y_scroll()
             .when(empty, |d| d.text_color(rgb(style.muted)))
             .child(text)
@@ -601,7 +540,6 @@ impl Desktop {
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        painted.set(approval);
                         let mut input = bounds;
                         if let Some(pos) = layout.position_for_index(caret) {
                             input =
@@ -628,6 +566,7 @@ impl Desktop {
                 .size_full(),
             );
         let ready = m.error.is_empty()
+            && (!self.reviewing() || t.review_page >= t.review_last.get())
             && t.submitted.is_none()
             && t.latest()
             && t.state() != State::Working
@@ -684,7 +623,9 @@ impl Desktop {
                                 })),
                         ),
                 )
-                .child(muted(style).mt_1().child(if !m.error.is_empty() {
+                .child(muted(style).mt_1().child(if self.reviewing() {
+                    "Yes / ja or no / nei"
+                } else if !m.error.is_empty() {
                     "Master unavailable. You can keep typing here."
                 } else if t.state() == State::Working {
                     "Master is working. You can draft the next message."

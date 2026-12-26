@@ -225,6 +225,7 @@ pub(super) fn check(
             }
         }
         Action::Prompt {
+            agent,
             machine,
             pane_id,
             offer,
@@ -247,6 +248,7 @@ pub(super) fn check(
                         "The agent on {machine} can't take a follow-up yet. I haven't sent anything. Check the pane for a question or wait for the agent to finish."
                     ));
                 };
+                *agent = serde_json::from_value(row["agent"].clone()).ok();
                 *offer = token.into();
                 *directory = path.into();
                 ask |= !context.iter().any(|e| matches!(e, Event::Report { started: Some(link), .. }
