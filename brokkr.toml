@@ -5,7 +5,7 @@ project = "shepr"
 # The manifest-comments script checks their non-string text independently;
 # only TOML strings and quoted screen examples in comments are exempt there.
 [gremlins]
-exclude = ["crates/shepr-detect/src/manifests"]
+exclude = ["crates/shepr-detect/src/manifests", "vendor/gpui_platform_linux"]
 
 [test]
 debug = true
@@ -916,6 +916,8 @@ name = "shepr-desktop"
 run = { command = "python3 desktop/install.py" }
 
 [manifest]
+# Registry source, outside this workspace.
+shape_exclude = ["vendor/gpui_platform_linux/Cargo.toml"]
 sort_dependencies = true
 lints_workspace_required = true
 

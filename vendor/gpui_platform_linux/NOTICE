@@ -1,0 +1,6 @@
+GPUI Linux backend 0.3.0 from the gpui_platform_linux crate, Apache-2.0.
+See LICENSE-APACHE. Upstream https://github.com/zed-industries/gpui
+
+Modified for shepr. The Wayland configure guard in window.rs follows
+herdr-app's gpui-pre-linux patch L1 (b975f5b), Apache-2.0. Keep the
+compositor's size on unmaximize when one was supplied.

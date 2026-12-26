@@ -194,3 +194,7 @@ shepr-test-fixtures = { path = "crates/shepr-test-fixtures" }
 shepr-test-support = { path = "crates/shepr-test-support" }
 tokio = { workspace = true }
 toml = { workspace = true }
+
+# Keep compositor tile sizes and the active seat until fixed upstream.
+[patch.crates-io]
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

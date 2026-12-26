@@ -91,6 +91,8 @@ def repository_sources(suffixes: set[str] | frozenset[str]) -> list[pathlib.Path
         # Prune in place: `target/` alone is large enough that walking it and
         # then discarding the results costs more than the rest of the sweep.
         subdirectories[:] = [name for name in subdirectories if not skipped_dir(name)]
+        if pathlib.Path(directory) == ROOT / "vendor" and "gpui_platform_linux" in subdirectories:
+            subdirectories.remove("gpui_platform_linux")
         for name in names:
             path = pathlib.Path(directory) / name
             if path.suffix in suffixes:
