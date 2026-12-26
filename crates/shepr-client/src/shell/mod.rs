@@ -33,7 +33,10 @@ pub(crate) use state::{
 pub(crate) use view::ComposedFrame;
 
 mod window;
-pub use window::{AgentView, EndpointView, WindowAction, WindowTarget, WindowView};
+pub use window::{
+    AgentView, EndpointView, WindowAction, WindowDestination, WindowFrame, WindowInput,
+    WindowReceipt, WindowTarget, WindowView,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;

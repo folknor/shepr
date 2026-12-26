@@ -89,6 +89,8 @@ pub(in crate::shell) struct OwedSidebarSettle {
 /// Every gesture the pointer has in flight, and the host's pixel mouse geometry.
 #[derive(Default)]
 pub(in crate::shell) struct Pointer {
+    /// Available only during a native middle button press.
+    pub(in crate::shell) primary: Option<String>,
     pub(in crate::shell) chrome_drag: Option<ClientChromeDrag>,
     pub(super) workspace_press: Option<ClientWorkspacePress>,
     pub(in crate::shell) pane_mouse_gesture: Option<ClientPaneMouseGesture>,

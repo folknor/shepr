@@ -1595,7 +1595,12 @@ impl ClientShellState {
                     // shepr holds the mouse, so the host terminal never sees
                     // this click: paste the primary selection into the pane
                     // ourselves, as the terminal would have.
-                    if let Some(text) = crate::shell::input::read_primary_text_bounded() {
+                    let primary = if self.config.native_window {
+                        self.pointer.primary.take()
+                    } else {
+                        crate::shell::input::read_primary_text_bounded()
+                    };
+                    if let Some(text) = primary {
                         self.push_paste_to(hit.pane_id, text, outcome, accounting);
                     }
                 }

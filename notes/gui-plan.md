@@ -31,6 +31,11 @@ Those marked (assumed) are the orchestrator's and the owner may overturn them.
 - The master is an entry in the sidebar, not a machine in the machine model:
   the sidebar lists entries that are either the master or a machine. Its agent
   runs in this host's shepr server, so it outlives the window. (assumed)
+- Agents the master launches are ordinary interactive agents in real panes
+  of real workspaces on the target machine. They appear in the sidebar,
+  survive detach and follow normal restore. The owner can watch, type and
+  take over at any time in either client. Only the master itself may use a
+  separate conversation channel.
 - The master runs Claude Code first, behind a seam that lets another agent
   replace it. (assumed)
 - Lua decides layout and presentation. Rust owns terminals, connections, input
@@ -107,17 +112,11 @@ requirements must be met.
 
 In order. Later ones may be reordered or split as the work shows more.
 
-5. `GUI-INPUT`. Keyboard, mouse, paste, IME, selection, copy and scrollback in
-   a pane, matching what the TUI gives an agent.
 6. `GUI-PANES`. A workspace's whole pane layout: splits, borders, focus,
    resize by drag, zoom, and the pane operations the TUI has.
 7. `GUI-THEME`. Palette and type. The TUI derives colours from the host
    terminal, which a window does not have: settle the source and keep the
    character of the TUI's look, machine hues included.
-- `BUSY-STATE`, before `GUI-SIDEBAR`. Resolve bz ticket shepr#11: the sidebar
-   shows an agent as busy while it has background shell commands running. Fix it
-   in the shared state so the TUI and the GUI both get it, see it working in the
-   TUI, and close the ticket after the commit.
 8. `GUI-SIDEBAR`. Machines, workspaces and agents with their states, as the
    TUI's sidebar shows them, for the local machine.
 9. `GUI-REMOTE`. Remote machines over SSH: connect, reconnect, stopped
@@ -135,17 +134,12 @@ In order. Later ones may be reordered or split as the work shows more.
    shepr#6 and shepr#8 bear on this.
 10. `GUI-TABS`. The tab strip per machine: switch, create, close, rename,
     reorder, agent state on each tab, remembered selection per machine.
-11. `LUA-HOST`. Embed dellingr: what a layout script can see and return, its
-    limits on time and memory, what it cannot reach, and its errors.
 12. `LUA-LAYOUT`. Move the window's layout into a shipped Lua layout: sidebar,
     tab strip, panes and status areas are widgets it arranges.
 13. `LUA-LIVE`. User layout, reloaded live, last good one kept, errors shown,
     and a way back to the shipped one that works when the layout is broken.
 14. `GUI-CONFIG`. Keys and settings in the existing config model, and the
     context menus, dialogs and notices the TUI has and the GUI still lacks.
-15. `DRIVE-SERVER`. Server commands to start an agent in a project directory,
-    send it a prompt and read what it last said, with the outcome reported
-    truthfully: started, ready for input, prompt accepted.
 16. `DRIVE-CLI`. The same as a command an agent can call, reaching any machine
     in `client.toml` over the existing SSH path. Settle who may drive what.
 17. `MASTER-SESSION`. The master's agent: launch, instructions, resume after a
@@ -158,10 +152,6 @@ In order. Later ones may be reordered or split as the work shows more.
 20. `PROJECT-SYNC`. Before an agent starts on another host, see through cowbell
     whether the project there is present and current. Report what is wrong;
     settle when syncing may happen without asking.
-21. `VOICE-ENGINE`. Compare dictation in t3code and fylgja, then build capture
-    and recognition on røst and its model: where the model runs and lives, how it
-    loads, latency. Confirm first that røst serves as a library here; if it lacks
-    something, say what it would have to expose rather than copying its code.
 22. `VOICE-UI`. Push-to-talk into the focused pane or the master, with
     recording state, partial text if røst can give it, and cancel.
 23. `GUI-PERF`. Measure and fix: many panes with busy output, idle cost, memory,
@@ -171,6 +161,22 @@ In order. Later ones may be reordered or split as the work shows more.
     `docs/`, `reference/` and `AGENTS.md` in line.
 
 ## Findings
+
+- Concurrent edits between preview builds can produce mismatched binaries.
+  The script accepts the resulting error page as a painted window. Inspect
+  both captures. A fixed source copy under .reports/gui works for previews.
+  Leave clippy.toml out of the copy or the root seal check will reject it.
+- docs/clipboard.md says middle click outside mouse reporting is ignored.
+  The TUI now reads primary there and the GUI follows it.
+
+- dellingr 0.8.0 and the research checkout have no per-State allocation
+  ceiling. GC thresholds select when to collect. A cost budget leaves
+  control flow free and prices joins per boundary regardless of byte count.
+  Interrupt covers execution but does not put a deadline on compilation.
+
+- The published roest 0.1.0 Debug implementations can expose speech data.
+  The rost checkout lists redaction as unreleased. Keep audio, prompts,
+  progress and results out of logs, including diagnostics for failed jobs.
 
 - bz shepr#2 is still open. The validated machine list drops this host but
   has no policy for a host that must never originate fleet SSH. The TUI runs
@@ -308,3 +314,149 @@ In order. Later ones may be reordered or split as the work shows more.
   another private debug server, confirmed Restart, saw that server exit
   cleanly and the new shell appear. Added Dismiss for startup notices so
   the prompt underneath is reachable.
+
+### `BUSY-STATE`
+
+- Claude reports session identity through its hook. The screen decides
+  state. A live capture showed an idle prompt with three shells in the
+  footer. Neither upstream nor our subagent row rule counted shells.
+  The shared background_footer_working rule now also accepts a positive
+  shell count below a live prompt. Keep dialog guards and ignore old
+  counts above the box. No process polling or changes to other agents.
+- Replayed the captured footer in a Claude fixture on a private dev server.
+  After the three-second startup grace, the TUI sidebar and detect explain
+  showed Working with three shells, Working with one and Idle after the
+  count disappeared. The GUI sidebar is still to come. No live model turn.
+
+### `VOICE-ENGINE`
+
+- `shepr-voice` is standalone. No GUI, server, config or network dependency.
+  Published roest 0.1.0 exposes everything needed through live::Dictation
+  with Source::Whole, default previews, Silero and its Whisper policy.
+  Ship both notice files in `reference/voice/` with any binary that links it.
+- On the desktop worker load Voice once, before the first press, and retain
+  it. Pass the local rost models directory (normally under XDG_CONFIG_HOME
+  or ~/.config, then rost/models). No runtime download. Use the small and
+  vad rows of research/rost/models.tsv for exact URLs and SHA-256. Verified
+  both in ignored .reports/voice, laid out as stt/nb-whisper-small-q5_0.bin
+  (NbAiLab on Hugging Face, Apache-2.0, 175209680 bytes) and
+  vad/silero_vad.onnx (snakers4 on GitHub, v6.2.1, MIT, 2327524 bytes).
+- `VOICE-UI` should add the GUI dependency and layer permission. Create one
+  Arc<Control> per press. Run blocking Voice::record on that worker with
+  ALSA "default" and explicit `Language::NORWEGIAN` or `ENGLISH`. Call finish
+  on release or cancel even during Finalizing. Cancel on teardown and join.
+  Coalesce progress without blocking. Recording means the mic started.
+  Display each Preview as a replacement draft (committed and tentative
+  parts separated by a space when both present). Only Outcome::Text is a
+  candidate for insertion. Show errors with their cause chain. Ignore taps
+  under 250 ms. Audio loss, gaps and exceeding 120 s fail the whole press.
+- t3code handles editor ownership, selection and cancellation across async
+  updates particularly well. Bind the press, preview and final to the
+  original pane and connection generation or master draft. Discard stale
+  deliveries. No cloud cleanup or automatic submit. fylgja is stronger on
+  local VAD, vocabulary, wake words and device recovery. Use rost's live
+  cuts and cleaning, leave wake words out, reopen the device per press.
+- On bygg, brokkr test -p shepr-voice --timeout 60 replay_speech with the
+  above models and rost WAVs at real time in 20 ms blocks. Two dev runs
+  (optimized speech crates) loaded in 175 and 80 ms. Peak test process
+  VmHWM sampled on the second was 270368 KiB. NPSC npsc-short (4.373 s)
+  matched all words, first draft 440/420 ms, final 54/54 ms after release.
+  Flite short (3.7 s) lost Anna and paraphrased six tonight, first draft
+  280/280 ms, final 52/53 ms. Silence and cancellation passed. A separate
+  temporary ALSA file plugin fed the Norwegian clip via FIFO through
+  Voice::record and reproduced the same text. No missing packages here.
+  Check the default device, permissions, startup and last-word clipping,
+  noise, unplug and cancel on a real microphone on plantasjen.
+
+### `DRIVE-SERVER`
+
+- Replaced the private stream implementation entirely. Like herdr-app,
+  pass the initial task as an argument. Direct exec in a new workspace
+  preserves the ordinary PTY, projection, detection, save and resume paths.
+  The child tries absolute PATH entries after mandatory chdir, never a
+  shell fallback. The first text and submission id are visible in argv.
+  Like t3code, correlate turns. Neither herdr-core's quiet terminal nor
+  a lifecycle report proves receipt. No copied code.
+- Use `shepr_api::client::ApiClient::request` with `schema::Request` and
+  nonsensitive ids. `Method::DriveStart(DriveStart { project, text })`
+  takes an absolute project path on the target. `ResponseResult::Drive`
+  gives the public pane id. Poll DriveRead(PaneTarget { pane_id }).
+  Launching only means forked, Started means exec settled. Check for Failed
+  and pane disappearance. State is the sidebar state when detected.
+- An idle Claude with a live Stop hook offers one follow-up. Send
+  DrivePrompt(DrivePrompt { pane_id, offer, text }). Never use terminal
+  input. A stale or already consumed offer fails. Claude asyncRewake treats
+  the text as background task feedback, not human input or permission.
+  The owner sees Stop hook feedback and the reply. A hook expires within a
+  day or on replacement. No offer until the first completed turn, including
+  on manual or resumed agents. Requires /usr/bin/python3 and recent Claude.
+- Both submissions start Unknown. Only Accepted with the same submission id
+  confirms receipt. The Stop hook checks the current transcript prompt id,
+  session and main turn, with the exact tagged text checked by the server.
+  No hook, truncation, unfamiliar record, lost response or later submission
+  can imply success. Do not retry ambiguous sends. last_reply is Claude's
+  last Stop text, possibly from an earlier or owner turn. Observations are
+  boot-local. Keep user text out of logs. `DRIVE-CLI` must settle authorization
+  and SSH. The socket trusts the same user as the other integration reports.
+- Release uses the existing session hook plus a Stop hook. Dev drive launches
+  supply Stop through process-local settings only. No user config changes.
+  Tested a private dev server and Claude CLI with isolated HOME, XDG roots,
+  user-only settings and loopback mock model. Saw three confirmed turns in
+  the same pane, sidebar agent count and screen, missing project failure
+  and refusal of a replayed offer. Separately verified that the initial
+  prompt waited through a dialog. A TUI draft remained unchanged across
+  the third turn. Replayed the real session id via pane.report_agent_session
+  to simulate release reporting. Detached, restarted the private server and
+  saw the same pane with all three turns on TUI reattach. No live model,
+  release install, GUI or SSH. Tested Claude Code 2.1.358. Limit prompts to
+  4096 bytes. A waiting hook holds a Python process until use or expiry.
+
+### `LUA-HOST`
+
+- `shepr-layout` is a library and a one-shot executable. The bundled
+  `shepr man layout` is the script contract in docs/layout.md. As in
+  herdr-app, arrange a tree with nested rows, columns, gaps, fixed sizes
+  and shares. Widget names are their unique identities. No mod callbacks,
+  commands, files or system access. No code copied. Only the active content
+  (`panes`) is mandatory and it and its ancestors must be flexible.
+- `LUA-LAYOUT` should add the GUI dependency and layer permission and stage
+  the matching shepr-layout binary beside the GUI in both previews.
+  Call `shepr_layout::evaluate(absolute_worker_path, source, width, height)`
+  off the UI thread with whole window logical pixels. Coalesce changes,
+  discard stale replies, cache the owned Node and render without Lua.
+  Allocate the panes rectangle before computing the grid and pointer origin.
+  Keep panes usable when fixed sizes overfill a tiny window. Keep error
+  display, reset, prompts and critical notices outside the script's control.
+  `LUA-LIVE` should bound file reads at limits::SOURCE_BYTES plus one, keep
+  the last good tree on every error and make the active revision observable.
+- Pinned crates.io dellingr 0.8.0. Fresh raw VM with only width and height.
+  A whole-program global check even catches typos in dead branches.
+  Supervised child with cleared environment, 500 ms deadline, 128 MiB
+  address space, one CPU second if orphaned, 10000 cost units. An abnormal
+  exit may be memory exhaustion, the status alone cannot prove it.
+  No GUI wiring, user file lookup or live reload. Tests execute the manual
+  at wide, narrow and short sizes, reject invalid trees, globals and Lua
+  errors and recover from charged and free infinite loops.
+
+### `GUI-INPUT`
+
+- GPUI sends keys, focus, physical mouse pixels, paste and committed text
+  to the shared shell. Its pane-only layout composes wire cells including
+  selections, copy search, mode bar and overlays. No ANSI or terminal setup.
+  A receipt travels back once from canvas paint. Input names the displayed
+  generation and pane. Keep the canvas origin in mind when adding chrome.
+  Clipboard updates survive watch coalescing independently of repaint.
+- Ctrl+Shift+V and Shift+Insert paste. Ctrl+V pastes in modal text fields.
+  Ctrl+C keeps the TUI rule for retained selections. Clipboard and primary
+  use GPUI. As in herdr-app, sheprd and tty7 composition stays by the cursor
+  until commit. Tern's scrollbar handling informed gesture review. No code
+  copied. The desktop draws the shared transient overlays pending `GUI-CONFIG`.
+- Saw synthetic X11 input type a shell command, drag over its output,
+  paste that selection by shortcut and middle button, scroll history, move
+  and select in copy mode, and compose dead acute plus e. Captures in
+  .reports/gui include input.png, copy.png, preedit.png and compose.png.
+  Also inspected Bash and Nano from scripts/preview_gui.py. Used a fixed
+  copy of the working sources under .reports/gui/stable for matching builds.
+  No full input method, Wayland or hardware test. The socket test checks
+  distinct text commit and paste delivery. A PTY smoke test typed into the
+  TUI and verified the output after detach and reattach.

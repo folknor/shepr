@@ -8,6 +8,7 @@ use crate::shell::sidebar::host_colors::HostHues;
 use crate::shell::sidebar::preferences;
 
 pub(crate) struct ClientShellConfig {
+    pub(crate) native_window: bool,
     pub(in crate::shell) sidebar_width: shepr_config::SidebarWidth,
     pub(in crate::shell) sidebar_bounds: shepr_config::SidebarBounds,
     pub(in crate::shell) sidebar_start_collapsed: bool,
@@ -49,6 +50,7 @@ impl ClientShellConfig {
         keybinds: LiveKeybindConfig,
     ) -> Self {
         Self {
+            native_window: false,
             sidebar_width: config.sidebar_width(),
             sidebar_bounds: config.sidebar_bounds(),
             sidebar_start_collapsed: *config.sidebar_start_collapsed.value(),
@@ -99,6 +101,12 @@ impl ClientShellConfig {
         sidebar_collapsed: bool,
         sidebar_width: u16,
     ) -> ClientShellLayout {
+        if self.native_window {
+            return ClientShellLayout {
+                sidebar: Rect::default(),
+                pane_surface: Rect::new(0, 0, cols, rows),
+            };
+        }
         // Expanded widths come from `ChromeLayout`, which clamps remembered
         // and dragged widths on entry. The sidebar always leaves the pane area
         // a column, so a terminal one column wide or less has no sidebar.

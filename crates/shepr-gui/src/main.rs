@@ -1,9 +1,11 @@
 //! Desktop entry point. Keep GPUI and its event loop on this side of the client boundary.
+mod input;
 mod limits;
 mod session;
 mod terminal;
 use gpui::{
-    App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, Point, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
+    size,
 };
 use session::{Action, Display};
 use shepr_core::geometry::HostGeometry;
@@ -11,6 +13,10 @@ use shepr_launch::restart::RestartDecision;
 use terminal::Grid;
 
 struct Desktop {
+    painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
+    focus: gpui::FocusHandle,
+    marked: String,
+    scroll: Point<f32>,
     actions: session::Sender,
     display: Display,
     grid: HostGeometry,
@@ -20,7 +26,20 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(window: &Window, cx: &mut Context<'_, Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if !active {
+                this.marked.clear();
+                cx.notify();
+            }
+            let _result = this
+                .actions
+                .send(Action::Dispatch(shepr_client::WindowAction::Focus(active)));
+        })
+        .detach();
         let grid = Grid::new(window).geometry(window.viewport_size());
         let (actions, mut updates, worker) = session::start(grid);
         cx.on_release(move |this, _| {
@@ -34,6 +53,18 @@ impl Desktop {
                 let display = updates.borrow_and_update().clone();
                 if this
                     .update(cx, |this, cx| {
+                        if let Some(clipboard) = &display.clipboard
+                            && let Ok(mut slot) = clipboard.lock()
+                            && let Some(text) = slot.take()
+                        {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                            cx.write_to_primary(gpui::ClipboardItem::new_string(text));
+                        }
+                        if display.surface.as_ref().map(|s| &s.destination)
+                            != this.display.surface.as_ref().map(|s| &s.destination)
+                        {
+                            this.marked.clear();
+                        }
                         this.display = display;
                         cx.notify();
                     })
@@ -45,6 +76,10 @@ impl Desktop {
         })
         .detach();
         Self {
+            painted: Default::default(),
+            focus,
+            marked: String::new(),
+            scroll: Default::default(),
             actions,
             display,
             grid,
@@ -81,16 +116,50 @@ impl Render for Desktop {
                     });
                 }));
             }
-            root = root.relative().overflow_hidden().child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        metrics.paint(&surface.frame, bounds, phase, window);
-                    },
-                )
-                .size_full(),
-            );
+            let focus = self.focus.clone();
+            let entity = cx.entity();
+            let actions = self.actions.clone();
+            let painted = std::rc::Rc::clone(&self.painted);
+            let cell = metrics.caret(&surface.frame);
+            root = self
+                .interactive(root, cx)
+                .relative()
+                .overflow_hidden()
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            window.handle_input(
+                                &focus,
+                                gpui::ElementInputHandler::new(bounds, entity),
+                                cx,
+                            );
+                            metrics.paint(&surface.frame, bounds, phase, window);
+                            if let Ok(mut receipt) = surface.receipt.lock()
+                                && let Some(commit) = receipt.take()
+                            {
+                                let _result = actions.send(Action::Dispatch(
+                                    shepr_client::WindowAction::Drawn(commit),
+                                ));
+                            }
+                            painted.replace(Some(surface));
+                        },
+                    )
+                    .size_full(),
+                );
+            if !self.marked.is_empty() {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(cell.origin.x)
+                        .top(cell.origin.y)
+                        .bg(rgb(0x304353))
+                        .underline()
+                        .child(self.marked.clone()),
+                );
+            }
         } else {
+            self.painted.replace(None);
             root = root
                 .flex()
                 .flex_col()
@@ -127,14 +196,7 @@ impl Render for Desktop {
                     .child("Dismiss"),
             );
         }
-        if let Some(text) = d.notice.clone() {
-            let actions = self.actions.clone();
-            messages = messages.child(text.clone());
-            window.on_next_frame(move |_, _| {
-                let _result = actions.send(Action::Drawn(text));
-            });
-        }
-        if d.notice.is_some() || !d.status.is_empty() || startup {
+        if !d.status.is_empty() || startup {
             root = root.child(messages);
         }
         if let Some(question) = &d.question {

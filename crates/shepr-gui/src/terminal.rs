@@ -76,6 +76,26 @@ impl Grid {
         )
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "one-based physical pixel coordinates saturate at the window edge"
+    )]
+    pub(super) fn pixels(&self, position: gpui::Point<Pixels>) -> (u32, u32) {
+        let axis = |p: Pixels| (f32::from(p) * self.scale).floor() as u32;
+        (
+            axis(position.x).saturating_add(1),
+            axis(position.y).saturating_add(1),
+        )
+    }
+
+    pub(super) fn caret(&self, frame: &FrameData) -> Bounds<Pixels> {
+        let (x, y) = frame.cursor().map_or((0, 0), |c| (c.x, c.y));
+        let w = px(self.width / self.scale);
+        let h = px(self.height / self.scale);
+        Bounds::new(point(w * f32::from(x), h * f32::from(y)), size(w, h))
+    }
+
     pub(super) fn paint(
         &self,
         frame: &FrameData,

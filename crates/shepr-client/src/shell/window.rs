@@ -20,7 +20,40 @@ pub struct WindowTarget {
     generation: ConnectionGeneration,
 }
 
+/// Identity of the pane and connection shown when the window accepted input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowDestination {
+    target: WindowTarget,
+    pane: Option<PublicPaneId>,
+}
+
+pub enum WindowInput {
+    Key(shepr_term::key::TerminalKey),
+    Commit(String),
+    Paste(String),
+    Mouse {
+        kind: shepr_protocol::ClientMouseKind,
+        modifiers: shepr_protocol::WireModifiers,
+        grid: shepr_core::geometry::HostGeometry,
+        // One-based physical pixels relative to the canvas.
+        x: u32,
+        y: u32,
+        primary: Option<String>,
+    },
+}
+
+pub struct WindowFrame {
+    pub frame: shepr_protocol::FrameData,
+    pub destination: WindowDestination,
+    pub modal_paste: bool,
+    pub receipt: WindowReceipt,
+}
+
+pub struct WindowReceipt(WindowTarget, Box<super::view::FrameCommit>);
+
 pub enum WindowAction {
+    Drawn(WindowReceipt),
+    Host(WindowDestination, WindowInput),
     SelectMachine(ClientEndpointId),
     Navigate(WindowTarget, LocationTarget),
     /// The operator chose this entry. Restart requires explicit confirmation.
@@ -120,6 +153,95 @@ impl ClientShellState {
         self.notices.drawn(now);
     }
 
+    pub(crate) fn window_frame(&self, cols: u16, rows: u16) -> Option<WindowFrame> {
+        self.window_view().paired?;
+        let target = self
+            .window_endpoints()
+            .find(|e| Some(e.id) == self.endpoints.choice().live())?
+            .target?;
+        let composed = self.compose_frame(cols, rows)?;
+        Some(WindowFrame {
+            frame: composed.frame,
+            receipt: WindowReceipt(target.clone(), Box::new(composed.commit)),
+            destination: WindowDestination {
+                target,
+                pane: self.focused_pane_id(),
+            },
+            modal_paste: self.modal_paste_target_active(),
+        })
+    }
+
+    fn native_input(&mut self, event: WindowInput) -> Option<ClientShellInput> {
+        use shepr_termio::input::{
+            mouse::{HostPixelExtent, HostPixels},
+            raw_input::RawInputEvent,
+        };
+        let mut pixel_mouse = None;
+        let event = match event {
+            WindowInput::Key(key) => RawInputEvent::Key(key),
+            WindowInput::Paste(text) => RawInputEvent::Paste(text),
+            WindowInput::Commit(text) => {
+                let mut outcome = ClientShellInput::default();
+                if self.prepare_committed_text(&text, &mut outcome)
+                    || self.insert_overlay_text(&text)
+                {
+                    outcome.repaint = true;
+                } else if self.overlay.is_none()
+                    && self.mode.is(super::state::ClientShellMode::Terminal)
+                    && let Some(pane) = self.focused_pane_id()
+                {
+                    let event = ClientPaneInputEvent::TextCommit(text);
+                    if shepr_protocol::InputBatchCharge::of(&event).fits() {
+                        super::input::events::push_target_event(
+                            pane,
+                            event,
+                            &mut outcome,
+                            &mut Default::default(),
+                        );
+                    }
+                }
+                return Some(outcome);
+            }
+            WindowInput::Mouse {
+                kind,
+                modifiers,
+                grid,
+                x,
+                y,
+                primary,
+            } => {
+                let cell = grid.cell().cell()?;
+                let geometry = HostPixelExtent::new(
+                    grid.cols(),
+                    grid.rows(),
+                    u32::from(grid.cols()) * cell.width().get(),
+                    u32::from(grid.rows()) * cell.height().get(),
+                )?;
+                pixel_mouse = Some(HostPixels { x, y, geometry });
+                self.pointer.primary = primary;
+                RawInputEvent::Mouse(crossterm::event::MouseEvent {
+                    kind: kind.to_host(),
+                    modifiers: modifiers.to_host(),
+                    column: 0,
+                    row: 0,
+                })
+            }
+        };
+        let outcome = self.handle_host_input(
+            vec![crate::events::ParsedHostInput {
+                event,
+                pixel_mouse,
+                keyboard_mode: shepr_termio::input::HostKeyboardInputMode {
+                    reports_event_types: true,
+                    reports_all_keys: true,
+                },
+            }],
+            self.now,
+        );
+        self.pointer.primary = None;
+        Some(outcome)
+    }
+
     pub(crate) fn window_action(&mut self, action: WindowAction) -> Option<ClientShellInput> {
         let current = |target: &WindowTarget| {
             self.endpoint_usable(&target.endpoint)
@@ -132,6 +254,16 @@ impl ClientShellState {
         };
         let mut outcome = ClientShellInput::default();
         match action {
+            WindowAction::Drawn(WindowReceipt(target, commit)) if shown(&target) => {
+                self.commit_frame(*commit);
+            }
+            WindowAction::Host(destination, event)
+                if shown(&destination.target)
+                    && (matches!(event, WindowInput::Mouse { .. })
+                        || destination.pane == self.focused_pane_id()) =>
+            {
+                return self.native_input(event);
+            }
             WindowAction::SelectMachine(id) => {
                 self.activate_endpoint(id, &mut outcome);
             }
@@ -171,7 +303,21 @@ impl ClientShellState {
                     }
                 }
             }
-            WindowAction::Focus(focused) => self.report_focus(focused, &mut outcome),
+            WindowAction::Focus(focused) => {
+                use shepr_termio::input::raw_input::RawInputEvent;
+                return Some(self.handle_host_input(
+                    vec![crate::events::ParsedHostInput {
+                        event: if focused {
+                            RawInputEvent::OuterFocusGained
+                        } else {
+                            RawInputEvent::OuterFocusLost
+                        },
+                        pixel_mouse: None,
+                        keyboard_mode: self.host_keyboard_mode,
+                    }],
+                    self.now,
+                ));
+            }
             WindowAction::Theme(update) => {
                 outcome.requests.push(ClientShellRequest::HostTheme(update));
             }

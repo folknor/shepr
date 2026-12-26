@@ -430,7 +430,11 @@ impl ClientShellState {
         }
     }
 
-    fn prepare_committed_text(&mut self, text: &str, outcome: &mut ClientShellInput) -> bool {
+    pub(in crate::shell) fn prepare_committed_text(
+        &mut self,
+        text: &str,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
         // Copy search owns text only in Copy mode, so Navigate never reaches it.
         if self.insert_copy_search_text(text) {
             outcome.repaint = true;
@@ -565,7 +569,7 @@ impl ClientShellState {
         }
     }
 
-    fn modal_paste_target_active(&self) -> bool {
+    pub(in crate::shell) fn modal_paste_target_active(&self) -> bool {
         if self.copy_mode_owns_input()
             && self
                 .copy
@@ -603,7 +607,9 @@ impl ClientShellState {
         key: &shepr_term::key::TerminalKey,
         outcome: &mut ClientShellInput,
     ) -> Option<shepr_protocol::PublicPaneId> {
-        if self.handle_modal_paste_shortcut_with(key, outcome, read_clipboard_text_bounded) {
+        if !self.config.native_window
+            && self.handle_modal_paste_shortcut_with(key, outcome, read_clipboard_text_bounded)
+        {
             return None;
         }
         if self.overlay.is_some() {

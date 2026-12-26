@@ -1,9 +1,9 @@
 //! Only the latest presentation crosses to GPUI. The worker owns the socket,
 //! drives timers even when the window is idle and never waits for paint.
-use shepr_client::WindowSession;
+use shepr_client::{WindowAction, WindowDestination, WindowReceipt, WindowSession};
 use shepr_core::geometry::HostGeometry;
 use shepr_launch::{guidance, restart::RestartDecision};
-use shepr_protocol::PaneSurfaceFrame;
+use shepr_protocol::FrameData;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
@@ -11,17 +11,24 @@ use tokio::sync::{mpsc, watch};
 pub(super) enum Action {
     Resize(HostGeometry),
     Decide(String, RestartDecision),
-    Drawn(String),
+    Dispatch(WindowAction),
     Close,
+}
+
+pub(super) struct Surface {
+    pub frame: FrameData,
+    pub destination: WindowDestination,
+    pub modal_paste: bool,
+    pub receipt: std::sync::Mutex<Option<WindowReceipt>>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Display {
-    pub surface: Option<Arc<PaneSurfaceFrame>>,
+    pub surface: Option<Arc<Surface>>,
     pub status: String,
     pub startup: String,
     pub question: Option<String>,
-    pub notice: Option<String>,
+    pub clipboard: Option<Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 pub(super) type Sender = mpsc::UnboundedSender<Action>;
@@ -43,7 +50,7 @@ pub(super) fn start(
         updates.send_modify(|d| {
             d.surface = None;
             d.question = None;
-            d.notice = None;
+
             d.status = match result {
                 Ok(()) => "Detached".into(),
                 Err(error) => error.to_string(),
@@ -117,13 +124,6 @@ fn connect(
     Ok(result?)
 }
 
-fn notice(session: &WindowSession) -> Option<String> {
-    session
-        .view()
-        .notice
-        .map(|(title, body)| format!("{title}\n{body}"))
-}
-
 async fn drive(
     session: &mut WindowSession,
     mut actions: mpsc::UnboundedReceiver<Action>,
@@ -133,24 +133,25 @@ async fn drive(
         tokio::select! {
             action = actions.recv() => match action {
                 Some(Action::Resize(grid)) => session.resize(grid, Instant::now())?,
-                Some(Action::Drawn(text)) if notice(session).as_ref() == Some(&text) => session.drawn(Instant::now()),
+                Some(Action::Dispatch(action)) => {session.dispatch(action,Instant::now())?;}
                 Some(Action::Close) | None => return Ok(()),
                 Some(_) => {}
             },
             update = session.next_update() => {
                 let Some(update) = update? else { return Ok(()); };
-                if !update.redraw { continue; }
-                let view = session.view();
-                // Do the cell copy outside the watch lock. A notice-only
-                // update or a gap in pairing keeps the previous Arc.
                 let mut display = updates.borrow().clone();
-                display.notice = notice(session);
-                display.status = view.error.unwrap_or_default().into();
-                if let Some((_, surface)) = view.paired
-                    && display.surface.as_ref().is_none_or(|last| {
-                        last.boot_id != surface.boot_id || last.surface_revision != surface.surface_revision
-                    }) {
-                    display.surface = Some(Arc::new(surface.clone()));
+                if let Some(bytes) = update.clipboard && let Ok(text) = String::from_utf8(bytes) {
+                    display.clipboard = Some(Arc::new(std::sync::Mutex::new(Some(text))));
+                }
+                if update.redraw {
+                    display.status = session.view().error.unwrap_or_default().into();
+                    if let Some(frame) = session.frame() {
+                        display.surface = Some(Arc::new(Surface {
+                            frame:frame.frame, destination:frame.destination,
+                            modal_paste:frame.modal_paste,
+                            receipt:std::sync::Mutex::new(Some(frame.receipt)),
+                        }));
+                    }
                 }
                 updates.send_replace(display);
             }

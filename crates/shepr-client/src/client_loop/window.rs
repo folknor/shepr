@@ -20,6 +20,7 @@ pub struct WindowUpdate {
 }
 
 struct Window {
+    detached: bool,
     mouse_capture: bool,
     pending: WindowUpdate,
 }
@@ -98,9 +99,12 @@ impl WindowSession {
             Prepared::connect(config.paths(), machines, connectors, mouse_capture, || {
                 Ok(((), grid, size(grid)))
             })?;
+        let mut shell_config = ClientShellConfig::from_validated_config(config);
+        shell_config.native_window = true;
         let mut state = prepared.state(
-            ClientShellConfig::from_validated_config(config),
+            shell_config,
             Window {
+                detached: false,
                 mouse_capture,
                 pending: WindowUpdate::default(),
             },
@@ -123,6 +127,12 @@ impl WindowSession {
     pub fn agents(&self) -> impl Iterator<Item = crate::AgentView<'_>> {
         self.0.state.shell.window_agents()
     }
+    /// Compose pane cells, selection, copy cursor and transient shell UI together.
+    /// Return the receipt once GPUI has painted this frame.
+    pub fn frame(&self) -> Option<crate::WindowFrame> {
+        let size = size(self.0.state.reported_geometry);
+        self.0.state.shell.window_frame(size.cols, size.rows)
+    }
     pub fn view(&self) -> WindowView<'_> {
         self.0.state.shell.window_view()
     }
@@ -135,7 +145,7 @@ impl WindowSession {
     /// publish an update, even if the server never sends another byte.
     pub async fn next_update(&mut self) -> Result<Option<WindowUpdate>, LoopExit> {
         loop {
-            if self.0.step().await? != ClientLoopAction::NextEvent {
+            if self.0.state.host.detached || self.0.step().await? != ClientLoopAction::NextEvent {
                 return Ok(None);
             }
             if self.0.state.update_pending() {
@@ -151,7 +161,8 @@ impl WindowSession {
         let Some(outcome) = state.shell.window_action(action) else {
             return Ok(false);
         };
-        finish_client_shell_input(state, outcome, &mut self.0.hub, now)?;
+        state.host.detached = finish_client_shell_input(state, outcome, &mut self.0.hub, now)?
+            == crate::shell_runtime::ShellInputDisposition::Detach;
         state.present();
         Ok(true)
     }
@@ -229,6 +240,18 @@ mod tests {
                 read_message(&mut stream),
                 Ok(ClientMessage::ClientShellFocus { focused: true })
             ));
+            for expected in [
+                shepr_protocol::ClientPaneInputEvent::TextCommit("ime".into()),
+                shepr_protocol::ClientPaneInputEvent::Paste("paste".into()),
+            ] {
+                let ClientMessage::ClientShellPaneInput { pane_id, events } =
+                    read_message(&mut stream).expect("input")
+                else {
+                    panic!("expected pane input")
+                };
+                assert_eq!(Some(pane_id), snapshot(&local, 1).focused_pane_id);
+                assert_eq!(events, [expected]);
+            }
             let ClientMessage::ClientShellEndpointRequest {
                 boot_id,
                 request_id,
@@ -269,6 +292,26 @@ mod tests {
             let (snapshot, frame) = session.view().paired.expect("paired");
             assert_eq!(frame.projection_revision, snapshot.revision);
             let pane_id = snapshot.focused_pane_id.expect("pane");
+            let painted = session.frame().expect("composed");
+            assert_eq!(painted.frame.width(), grid.cols());
+            assert!(
+                session
+                    .dispatch(WindowAction::Drawn(painted.receipt), Instant::now())
+                    .expect("draw")
+            );
+            for input in [
+                crate::WindowInput::Commit("ime".into()),
+                crate::WindowInput::Paste("paste".into()),
+            ] {
+                assert!(
+                    session
+                        .dispatch(
+                            WindowAction::Host(painted.destination.clone(), input),
+                            Instant::now()
+                        )
+                        .expect("input")
+                );
+            }
             let entry = session.endpoints().next().expect("local");
             assert_eq!(entry.status, ClientEndpointStatus::Online);
             assert!(
