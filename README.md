@@ -57,11 +57,17 @@ ALSA development files. On Debian the corresponding packages include
 libxkbcommon-x11-dev libasound2-dev`. Opening the GUI needs X11 or Wayland
 and a working graphics driver (tested with Vulkan).
 
-For scale, on bygg at 87d4b507 a cold release build took 95 seconds
-for 86 MiB of binaries. Building the GUI and worker after the CLI and
-server accounted for 62 seconds and 51 MiB. This was one portable x86-64
-build with cached sources and an empty target directory, summing the four
-`brokkr build` times in install order. Queueing and installation are extra.
+Release builds use incremental compilation to speed up reinstalls after
+source edits. Keep the build cache between installs and budget extra disk
+space for it. On bygg at 87d4b507, enabling it cut a CLI edit rebuild from
+15.8 to 5.1 seconds and grew the target directory from 1.4 to 2.5 GiB.
+
+With incremental compilation enabled, the cold build took 87 seconds for
+85 MiB of binaries. Building the GUI and worker after the CLI and server
+accounted for 56 seconds and 51 MiB. These are single portable x86-64 runs
+with cached sources, summing the four `brokkr build` times in install order.
+Queueing and installation are extra.
+
 Speech models are separate. On the desktop only, run
 `python3 reference/voice/install.py` with Python 3.11 or later if you
 want dictation, then select an input in the desktop sound settings.

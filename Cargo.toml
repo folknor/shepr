@@ -164,6 +164,9 @@ opt-level = 3
 # sweep. This is what stands in for one, so a release binary still panics on
 # overflow instead of silently wrapping like the default release profile.
 overflow-checks = true
+# Reuse compiled work across release installs after source edits. This
+# speeds up rebuilds at the cost of a larger on-disk build cache.
+incremental = true
 
 [dependencies]
 clap = { workspace = true }

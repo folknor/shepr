@@ -30,5 +30,6 @@
   XDG_RUNTIME_DIR or its name collides with the shepr socket directory.
 - Reported to shepr#10. Cold and CLI edit took 95.1 and 15.8 seconds
   with incremental off, 86.7 and 5.1 with it on. Target space grew from
-  1478 to 2586 MiB. One run each, same portable flags as above. Left
-  the profile and ticket decision to the owner.
+  1478 to 2586 MiB. One run each, same portable flags as above. The
+  owner chose incremental release builds for faster reinstalls. The root
+  release profile now enables them and keeps overflow checks on.
