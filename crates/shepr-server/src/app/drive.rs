@@ -1,11 +1,12 @@
-//! Prompt transport never borrows the pane input stream. A fresh Claude
-//! receives argv. An existing Claude must offer its own one-shot Stop hook.
+//! Prompt transport never borrows the pane input stream. Fresh agents get argv.
+//! Follow-ups use Claude Stop feedback or the bound Codex thread queue.
 use std::collections::HashMap;
 
 use shepr_agent::Agent;
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
 use shepr_api::schema::{
-    Acceptance, DriveLaunch, DriveObservation, DrivePrompt, DriveStart, DriveStatus, ResponseResult,
+    Acceptance, DriveAgent, DriveLaunch, DriveObservation, DrivePrompt, DriveStart, DriveStatus,
+    ResponseResult,
 };
 use shepr_core::{absolute_path::AbsolutePath, layout::PaneId};
 use shepr_paths::BuildProfile;
@@ -23,7 +24,8 @@ pub(super) struct Sessions(HashMap<PaneId, Session>);
 
 struct Session {
     origin: Option<String>,
-    id: String,
+    agent: Agent,
+    id: Option<String>,
     launch: DriveLaunch,
     seq: u64,
     offer: Option<(String, oneshot::Sender<String>)>,
@@ -67,8 +69,9 @@ impl Submission {
 }
 
 impl Session {
-    fn new(id: String) -> Self {
+    fn new(agent: Agent, id: Option<String>) -> Self {
         Self {
+            agent,
             id,
             launch: DriveLaunch::Existing,
             origin: None,
@@ -77,6 +80,38 @@ impl Session {
             submission: None,
             reply: None,
         }
+    }
+
+    fn codex_turn(&mut self, report: DriveObservation) -> Result<(), ApiError> {
+        if self.agent != Agent::Codex
+            || report.seq <= self.seq
+            || self.id.as_ref().is_some_and(|id| id != &report.session)
+            || !valid_thread(&report.session)
+        {
+            return Err(invalid("unexpected Codex turn"));
+        }
+        let submission = self
+            .submission
+            .as_mut()
+            .ok_or_else(|| invalid("no submission"))?;
+        submission.observe(report.receipt.as_deref());
+        if self.id.is_none() {
+            if submission.expected.is_some() {
+                return Err(invalid("unconfirmed Codex launch"));
+            }
+            self.id = Some(report.session.clone());
+        }
+        self.seq = report.seq;
+        self.reply = report.reply;
+        // An owner turn can finish before queue pickup. Its reply is
+        // current, but the outstanding send still has no receipt.
+        if submission.expected.is_some() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.offer = Some((report.offer, tx));
+        tokio::spawn(queue_codex(report.session, rx));
+        Ok(())
     }
 
     fn offer(&self) -> Option<&String> {
@@ -161,22 +196,36 @@ impl App {
     pub(super) fn drive_start(&mut self, params: DriveStart) -> ApiResult {
         let cwd = AbsolutePath::new(params.project)
             .map_err(|_| invalid("expected absolute project path"))?;
-        let mut session = Session::new(identifier()?);
         let submission = Submission::new(&params.text)?;
-        let mut args = vec!["--session-id".into(), session.id.clone()];
-        if BuildProfile::current() == BuildProfile::Dev {
-            let hook = shepr_integration::claude_drive_hook(BuildProfile::Dev.marker());
-            args.extend([
-                "--settings".into(),
-                serde_json::json!({"hooks":{"Stop":hook}}).to_string(),
-            ]);
-        }
+        let (mut session, mut args) = match params.agent {
+            DriveAgent::Claude => {
+                let id = identifier()?;
+                let mut args = vec!["--session-id".into(), id.clone()];
+                if BuildProfile::current() == BuildProfile::Dev {
+                    let hook = shepr_integration::claude_drive_hook(BuildProfile::Dev.marker());
+                    args.extend([
+                        "--settings".into(),
+                        serde_json::json!({"hooks":{"Stop":hook}}).to_string(),
+                    ]);
+                }
+                (Session::new(Agent::Claude, Some(id)), args)
+            }
+            // Keep notifications in this pane's environment.
+            DriveAgent::Codex => (
+                Session::new(Agent::Codex, None),
+                vec![
+                    "--no-daemon".into(),
+                    "-c".into(),
+                    shepr_integration::codex_drive_notify(),
+                ],
+            ),
+        };
         args.extend(["--".into(), submission.message()]);
         let outcome = self
             .create_workspace_with_agent(
                 &cwd,
                 self.headless_spawn_geometry(),
-                Some(("claude", args)),
+                Some((session.agent.executable(), args)),
             )
             .map_err(|_| {
                 ApiError::new(ApiErrorCode::ServerUnavailable, "cannot create agent pane")
@@ -194,13 +243,16 @@ impl App {
         self.drive_read(&public.to_string())
     }
 
-    fn claude_session(&self, pane: PaneId) -> Option<String> {
+    fn drive_identity(&self, pane: PaneId) -> Option<(Agent, String)> {
         let session = self
             .state
             .terminal(pane)?
             .ownership()
             .current_session_identity_for_persistence()?;
-        (session.agent() == Agent::Claude).then(|| session.session_ref().value_str().to_owned())
+        Some((
+            session.agent(),
+            session.session_ref().value_str().to_owned(),
+        ))
     }
 
     pub(super) fn drive_read(&self, raw: &str) -> ApiResult {
@@ -211,13 +263,14 @@ impl App {
             .ok_or_else(|| invalid("no terminal"))?;
         let owner = terminal.ownership();
         let agent = owner.effective_agent();
-        let current = self.claude_session(pane);
+        let current = self.drive_identity(pane);
         let session = self.drive.0.get(&pane).filter(|s| match &current {
-            Some(id) => id == &s.id,
+            Some((agent, id)) => *agent == s.agent && s.id.as_ref().is_none_or(|known| known == id),
             None => s.launch != DriveLaunch::Existing,
         });
         let submission = session.and_then(|s| s.submission.as_ref());
         Ok(ResponseResult::Drive(DriveStatus {
+            agent: session.map(|s| s.agent).or(agent),
             directory: self
                 .state
                 .workspace(pane_id.workspace_id())
@@ -235,8 +288,8 @@ impl App {
             },
             state: agent.map(|_| super::api_helpers::pane_agent_status(owner.state())),
             offer: session
-                .filter(|_| {
-                    agent == Some(Agent::Claude) && owner.state() == shepr_agent::AgentState::Idle
+                .filter(|s| {
+                    agent == Some(s.agent) && owner.state() == shepr_agent::AgentState::Idle
                 })
                 .and_then(Session::offer)
                 .cloned(),
@@ -256,7 +309,7 @@ impl App {
             unreachable!()
         };
         if status.offer.as_ref() != Some(&params.offer) {
-            return Err(invalid("no matching live Claude offer"));
+            return Err(invalid("no matching idle agent offer"));
         }
         let submission = Submission::new(&params.text)?;
         let session = self
@@ -266,37 +319,50 @@ impl App {
             .ok_or_else(|| invalid("no session"))?;
         let (_, tx) = session.offer.take().ok_or_else(|| invalid("no offer"))?;
         tx.send(submission.message())
-            .map_err(|_| invalid("hook expired"))?;
+            .map_err(|_| invalid("offer expired"))?;
         session.submission = Some(submission);
         self.drive_read(&params.pane_id)
     }
 
     pub(super) fn drive_observe(&mut self, report: DriveObservation) -> ApiResult {
         let (_, pane) = self.json_pane_with_id(&report.pane_id)?;
-        if report.source != "shepr:claude"
-            || report.offer.len() != 32
+        if report.offer.len() != 32
             || !report.offer.bytes().all(|b| b.is_ascii_hexdigit())
             || self.pane_runtime(pane).is_none()
         {
-            return Err(invalid("invalid Claude offer"));
+            return Err(invalid("invalid drive offer"));
         }
-        let current = self.claude_session(pane);
+        let current = self.drive_identity(pane);
         let known = self.drive.0.get(&pane);
-        if current.as_ref().or_else(|| {
-            known
-                .filter(|s| s.launch != DriveLaunch::Existing)
-                .map(|s| &s.id)
-        }) != Some(&report.session)
-        {
+        if report.source == "shepr:codex" {
+            if current.is_some_and(|(agent, id)| agent != Agent::Codex || id != report.session) {
+                return Err(invalid("different active session"));
+            }
+            let session = self
+                .drive
+                .0
+                .get_mut(&pane)
+                .ok_or_else(|| invalid("no drive launch"))?;
+            session.codex_turn(report)?;
+            return Ok(ResponseResult::Ok {});
+        }
+        let claude = current
+            .as_ref()
+            .filter(|(agent, _)| *agent == Agent::Claude)
+            .map(|(_, id)| id);
+        let launched = known
+            .filter(|s| s.agent == Agent::Claude && s.launch != DriveLaunch::Existing)
+            .and_then(|s| s.id.as_ref());
+        if report.source != "shepr:claude" || claude.or(launched) != Some(&report.session) {
             return Err(invalid("unconfirmed Claude session"));
         }
         let session = self
             .drive
             .0
             .entry(pane)
-            .or_insert_with(|| Session::new(report.session.clone()));
-        if session.id != report.session {
-            *session = Session::new(report.session);
+            .or_insert_with(|| Session::new(Agent::Claude, Some(report.session.clone())));
+        if session.agent != Agent::Claude || session.id.as_ref() != Some(&report.session) {
+            *session = Session::new(Agent::Claude, Some(report.session));
         }
         if report.seq <= session.seq {
             return Err(invalid("stale Claude offer"));
@@ -312,6 +378,31 @@ impl App {
         tokio::spawn(deliver(address, rx));
         Ok(ResponseResult::Ok {})
     }
+}
+
+// Codex also accepts thread names. Only ever address a canonical UUID.
+fn valid_thread(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+// Queue insertion can succeed before the TUI picks it up, even if it
+// exits. Never resume a thread, infer acceptance from exit or retry.
+async fn queue_codex(thread: String, rx: oneshot::Receiver<String>) {
+    use std::process::Stdio;
+    let Ok(message) = rx.await else { return };
+    let command = shepr_platform::child_command("codex", std::path::Path::new("/"));
+    let mut command = tokio::process::Command::from(command);
+    command
+        .args(["queue", "--thread", &thread, "--message", &message])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    drop(timeout(DRIVE_IO, command.status()).await);
 }
 
 // The hook binds before reporting. Connect once, check both peer uids and
@@ -376,7 +467,7 @@ mod tests {
         app.state.test_set_workspaces(vec![workspace]);
         let pane_id = app.state.pane(pane).expect("pane").public_id().to_string();
         let (tx, mut rx) = oneshot::channel();
-        let mut session = Session::new("session".into());
+        let mut session = Session::new(Agent::Claude, Some("session".into()));
         session.launch = DriveLaunch::Started;
         session.offer = Some(("once".into(), tx));
         app.drive.0.insert(pane, session);
@@ -407,6 +498,62 @@ mod tests {
         ));
         assert!(rx.try_recv().expect("one prompt").ends_with("] second"));
         assert!(app.drive_prompt(&prompt).is_err());
+    }
+
+    #[tokio::test]
+    async fn codex_binds_on_exact_launch_and_requires_the_same_thread_for_later_turns() {
+        let mut session = Session::new(Agent::Codex, None);
+        let start = Submission::new("first").expect("first");
+        let mut turn = DriveObservation {
+            pane_id: "w1:p1".into(),
+            source: "shepr:codex".into(),
+            session: "01a2b2f9-731d-7382-af7c-6d9f0c9193c5".into(),
+            offer: "one".into(),
+            seq: 1,
+            reply: Some("reply".into()),
+            receipt: Some(format!("generate a title for {}", start.message())),
+        };
+        let first = start.message();
+        session.submission = Some(start);
+        assert!(session.codex_turn(turn.clone()).is_err());
+        assert!(session.id.is_none() && session.reply.is_none());
+        turn.receipt = Some(first);
+        session.codex_turn(turn.clone()).expect("bind");
+        assert_eq!(session.offer(), Some(&turn.offer));
+        assert!(session.codex_turn(turn.clone()).is_err());
+        session.offer = None;
+        let next = Submission::new("next").expect("next");
+        let message = next.message();
+        session.submission = Some(next);
+        turn.seq = 2;
+        turn.offer = "two".into();
+        turn.reply = Some("owner turn".into());
+        session.codex_turn(turn.clone()).expect("unrelated reply");
+        assert_eq!(session.reply.as_deref(), Some("owner turn"));
+        turn.seq = 3;
+        turn.offer = "three".into();
+        turn.receipt = Some(message);
+        for other in ["name", "01a2b2f9-731d-7382-af7c-6d9f0c9193c6"] {
+            assert!(
+                session
+                    .codex_turn(DriveObservation {
+                        session: other.into(),
+                        ..turn.clone()
+                    })
+                    .is_err()
+            );
+        }
+        assert!(session.offer().is_none());
+        assert!(
+            session
+                .submission
+                .as_ref()
+                .expect("pending")
+                .expected
+                .is_some()
+        );
+        session.codex_turn(turn.clone()).expect("second");
+        assert_eq!(session.offer(), Some(&turn.offer));
     }
 
     #[test]

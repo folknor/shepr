@@ -28,6 +28,17 @@ const PI_EXTENSION_ASSET: &str = include_str!("assets/pi/shepr-agent-state.ts");
 const OMP_EXTENSION_INSTALL_NAME: &str = "shepr-omp-agent-state.ts";
 const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/shepr-agent-state.ts");
 const SHELL_HOOK_INSTALL_NAME: &str = "shepr-agent-state.sh";
+/// Only this interactive invocation gets the completion reporter.
+pub fn codex_drive_notify() -> String {
+    let command = serde_json::json!([
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        include_str!("codex_notify.py")
+    ]);
+    format!("notify={command}")
+}
+
 /// Claude executes this hook without terminal input. Dev launches carry it
 /// in process-local settings, leaving the user's config untouched.
 pub fn claude_drive_hook(profile: &str) -> serde_json::Value {

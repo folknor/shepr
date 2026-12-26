@@ -59,7 +59,7 @@ impl Topic {
             Self::Clipboard => {
                 "copying from panes, both selections, and how text reaches the clipboard"
             }
-            Self::Drive => "list agents, start Claude Code and check prompt receipts",
+            Self::Drive => "list agents, start Claude Code or Codex and check prompt receipts",
             Self::Layout => "Lua window layouts, widgets, sizing and limits",
             Self::Config => {
                 "client.toml and server.toml: where they live, who reads them, every setting"

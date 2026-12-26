@@ -2,9 +2,19 @@
 use serde::{Deserialize, Serialize};
 use shepr_protocol::{AgentStatus, PublicPaneId};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveAgent {
+    #[default]
+    Claude,
+    Codex,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveStart {
+    #[serde(default)]
+    pub agent: DriveAgent,
     pub project: String,
     pub text: String,
 }
@@ -13,12 +23,12 @@ pub struct DriveStart {
 #[serde(deny_unknown_fields)]
 pub struct DrivePrompt {
     pub pane_id: String,
-    /// Single-use offer from the target's last Stop hook.
+    /// Single-use offer from the target's last observed turn.
     pub offer: String,
     pub text: String,
 }
 
-/// Private to the Claude integration. The hook waits on a one-shot socket.
+/// Claude Stop hook or Codex turn completion notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveObservation {
@@ -33,6 +43,7 @@ pub struct DriveObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveStatus {
+    pub agent: Option<shepr_agent::Agent>,
     pub directory: String,
     /// Original drive start receipt, stable through follow-ups to that session.
     pub origin: Option<String>,
@@ -82,4 +93,26 @@ pub struct DrivePane {
     pub label: Option<String>,
     pub agent: Option<shepr_agent::Agent>,
     pub state: Option<AgentStatus>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_defaults_to_claude_and_rejects_unknown_agents() {
+        let mut request = serde_json::json!({"project":"/project","text":"review"});
+        let parse = |value| serde_json::from_value::<DriveStart>(value);
+        assert_eq!(
+            parse(request.clone()).expect("default").agent,
+            DriveAgent::Claude
+        );
+        request["agent"] = "codex".into();
+        assert_eq!(
+            parse(request.clone()).expect("codex").agent,
+            DriveAgent::Codex
+        );
+        request["agent"] = "other".into();
+        assert!(parse(request).is_err());
+    }
 }

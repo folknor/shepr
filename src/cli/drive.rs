@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use shepr_api::client::{ApiClient, ApiClientError};
 use shepr_api::error::ApiErrorCode;
 use shepr_api::schema::{
-    Acceptance, DriveLaunch, DriveList, DrivePrompt, DriveStart, DriveStatus, DriveWorkspace,
-    Method, PaneTarget, Request, ResponseResult,
+    Acceptance, DriveAgent, DriveLaunch, DriveList, DrivePrompt, DriveStart, DriveStatus,
+    DriveWorkspace, Method, PaneTarget, Request, ResponseResult,
 };
 use shepr_launch::limits::{DRIVE_POLL, DRIVE_WAIT_SECONDS};
 use shepr_paths::AppPaths;
@@ -54,6 +54,11 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
         "list" => Action::List,
         "read" => Action::Read(pane()?),
         "start" => Action::Start(DriveStart {
+            agent: match arg("agent").as_deref() {
+                Some("codex") => DriveAgent::Codex,
+                Some("claude") | None => DriveAgent::Claude,
+                _ => return None,
+            },
             project: arg("project")?,
             text: arg("text")?,
         }),
@@ -199,6 +204,7 @@ impl Action {
                 let project = project_path(home.as_path(), &params.project)
                     .ok_or("expected one project name under $HOME/Programs")?;
                 Method::DriveStart(DriveStart {
+                    agent: params.agent,
                     project,
                     text: params.text.clone(),
                 })
@@ -308,6 +314,7 @@ mod tests {
 
     fn observation() -> DriveStatus {
         DriveStatus {
+            agent: None,
             directory: "project".into(),
             origin: None,
             pane_id: "w1:p1".parse().expect("pane"),
@@ -353,6 +360,7 @@ mod tests {
         assert!(error);
         assert_eq!(row["outcome"], "failed");
         let action = Action::Start(DriveStart {
+            agent: DriveAgent::Claude,
             project: "shepr".into(),
             text: "private".into(),
         });

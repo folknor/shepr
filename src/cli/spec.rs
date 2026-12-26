@@ -145,7 +145,7 @@ fn drive_command() -> Command {
         .required(true)
         .help("Quoted prompt, at most 4096 UTF-8 bytes");
     group(COMMAND_DRIVE)
-        .about("List machines and agents, drive interactive Claude Code and check receipts (JSON)")
+        .about("List machines and agents, drive Claude Code or Codex and check receipts (JSON)")
         .after_help(
             "Use only owner-authorized targets. Choose the local host or a client.toml label.
 SSH never prompts. All but project require running servers.
@@ -162,7 +162,7 @@ Copy pane_id and submission from start or prompt. Wait checks that submission.
 Only outcome accepted confirms receipt. Unknown means do not resend. Failed means
 the operation failed. Exit 0 includes unknown. Exit 1 signals an error.
 State and last_reply can reflect other turns. Use a fresh non-null offer from
-read or wait only on an idle Claude. See shepr man drive.",
+read or wait only on an idle agent. See shepr man drive.",
         )
         .subcommand(
             Command::new("list")
@@ -177,7 +177,8 @@ read or wait only on an idle Claude. See shepr man drive.",
         )
         .subcommand(
             Command::new("start")
-                .about("Start Claude in a new workspace in $HOME/Programs/PROJECT on MACHINE")
+                .about("Start Claude Code or Codex in a new workspace in $HOME/Programs/PROJECT on MACHINE")
+                .arg(option("agent", "AGENT").value_parser(["claude", "codex"]).default_value("claude"))
                 .arg(machine.clone())
                 .arg(Arg::new("project").required(true).help("One directory name such as shepr"))
                 .arg(text.clone()),
@@ -190,7 +191,7 @@ read or wait only on an idle Claude. See shepr man drive.",
         )
         .subcommand(
             Command::new("prompt")
-                .about("Send one follow-up via an idle Claude's Stop hook")
+                .about("Send one follow-up with an idle agent's single-use offer")
                 .arg(machine.clone())
                 .arg(pane.clone())
                 .arg(Arg::new("offer").required(true).help("Single-use offer from read or wait"))
@@ -644,9 +645,38 @@ mod tests {
     }
 
     #[test]
+    fn drive_start_defaults_to_claude_and_accepts_either_agent() {
+        for (options, expected) in [
+            (&[][..], "claude"),
+            (&["--agent", "claude"], "claude"),
+            (&["--agent", "codex"], "codex"),
+        ] {
+            let args = ["shepr", "drive", "start"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .chain(["bygg", "shepr", "review"]);
+            let matches = super::command()
+                .try_get_matches_from(args)
+                .expect("valid start");
+            let start = matches
+                .subcommand_matches("drive")
+                .expect("drive")
+                .subcommand_matches("start")
+                .expect("start");
+            assert_eq!(
+                start.get_one::<String>("agent").map(String::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn bad_values_are_usage_errors() {
         for args in [
             &["shepr", "detect", "capture", "agent-name"][..],
+            &[
+                "shepr", "drive", "start", "--agent", "other", "bygg", "shepr", "review",
+            ],
             &["shepr", "detect", "explain", "not-a-pane"],
             &["shepr", "detect", "explain", "--file", "screen.txt"],
             &[
