@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use roest::audio::from_pcm16;
 
 use super::{Control, Progress, Session, limits};
@@ -53,7 +53,7 @@ pub(super) fn capture(
                 if std::io::Error::from_raw_os_error(error.errno()).kind()
                     == ErrorKind::BrokenPipe =>
             {
-                anyhow::bail!("microphone overrun, audio lost")
+                return Err(error).context("microphone overrun, audio lost");
             }
             Err(error) => return Err(error.into()),
         };
@@ -63,16 +63,20 @@ pub(super) fn capture(
             continue;
         }
         last = Instant::now();
-        session.push(&buffer.map(from_pcm16)[..count], publish)?;
+        session
+            .push(&buffer.map(from_pcm16)[..count], publish)
+            .context("process microphone input")?;
     }
     Ok(())
 }
 
-/// ALSA reports a missing device at open or, for PipeWire, during setup.
-pub fn microphone_missing(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<alsa::Error>()
-        .is_some_and(|e| std::io::Error::from_raw_os_error(e.errno()).kind() == ErrorKind::NotFound)
+/// Retain the exact ALSA operation even when capture adds context.
+pub fn microphone_error(error: &anyhow::Error) -> Option<(&'static str, ErrorKind)> {
+    let alsa = error.downcast_ref::<alsa::Error>()?;
+    Some((
+        alsa.func(),
+        std::io::Error::from_raw_os_error(alsa.errno()).kind(),
+    ))
 }
 
 /// Enumerate configured capture PCMs without opening any of them.
@@ -81,12 +85,53 @@ pub fn capture_devices() -> Result<Vec<String>> {
     let mut names = alsa::device_name::HintIter::new(None, c"pcm")?
         .filter(|hint| hint.direction != Some(Direction::Playback))
         .filter_map(|hint| hint.name)
-        .filter(|name| {
-            !matches!(name.as_str(), "default" | "null" | "pipewire" | "pulse")
-                && !name.starts_with("hw:")
-        })
+        .filter(|name| card_input(name))
         .collect::<Vec<_>>();
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+// Only card-backed PCMs with format conversion. Direct hw, channel
+// layouts and generic plugin hints need not accept mono 16 kHz.
+fn card_input(name: &str) -> bool {
+    name.strip_prefix("plughw:CARD=")
+        .or_else(|| name.strip_prefix("sysdefault:CARD="))
+        .is_some_and(|card| !card.is_empty() && !card.starts_with(','))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_keeps_only_converting_card_inputs() {
+        for name in ["plughw:CARD=AC44,DEV=0", "sysdefault:CARD=AC44"] {
+            assert!(card_input(name));
+        }
+        for name in [
+            "hw:CARD=AC44",
+            "dsnoop:CARD=AC44",
+            "front:CARD=AC44",
+            "plughw:CARD=",
+            "upmix",
+            "jack",
+            "oss",
+            "samplerate",
+            "null",
+            "default",
+        ] {
+            assert!(!card_input(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn missing_input_keeps_the_failing_call() {
+        let error = anyhow::Error::new(alsa::Error::new("snd_pcm_hw_params", 2)).context("capture");
+        assert_eq!(
+            microphone_error(&error),
+            Some(("snd_pcm_hw_params", ErrorKind::NotFound))
+        );
+        assert!(format!("{error:#}").contains("snd_pcm_hw_params"));
+    }
 }

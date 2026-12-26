@@ -46,6 +46,7 @@ pub(super) type Sender = mpsc::UnboundedSender<Action>;
 
 pub(super) fn start(
     grid: HostGeometry,
+    startup: String,
 ) -> (
     Sender,
     watch::Receiver<Display>,
@@ -54,6 +55,7 @@ pub(super) fn start(
     let (tx, rx) = mpsc::unbounded_channel();
     let (updates, display) = watch::channel(Display {
         status: "Connecting to the local server".into(),
+        startup,
         ..Default::default()
     });
     let worker = std::thread::spawn(move || {
@@ -126,7 +128,12 @@ fn connect(
     updates.send_modify(|d| {
         d.question = None;
         d.status = "Attaching".into();
-        d.startup = guidance::local_notice(&restart).unwrap_or_default();
+        if let Some(notice) = guidance::local_notice(&restart) {
+            if !d.startup.is_empty() {
+                d.startup.push('\n');
+            }
+            d.startup.push_str(&notice);
+        }
     });
     if let Some(message) = shepr_client::ensure_local(config.paths(), machines)? {
         updates.send_modify(|d| d.startup.push_str(&format!("\n{message}")));

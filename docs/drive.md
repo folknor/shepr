@@ -170,7 +170,9 @@ text to Master or an agent can share it with its provider.
 
 Use Ctrl+Shift+G between recordings to switch from Norsk to English or
 back. Mic or Ctrl+Shift+I lists inputs. Choose a named source if default
-fails. Reopen to refresh. Selection lasts for this window. Escape cancels
+fails. System default and named PipeWire sources come first. ALSA card
+inputs can be busy while the desktop holds the card. Reopen to refresh.
+Selection lasts for this window. Escape cancels
 even while finishing. Losing focus during capture ends it without sending.
 
 - Pane dictation pastes one line without Enter. A changed destination
@@ -182,8 +184,14 @@ even while finishing. Losing focus during capture ends it without sending.
   failure or the two-minute limit, check for a partial draft.
 - Compare the final text in the voice panel with the order, action and
   receipt in Master. Queued only means the window submitted it locally.
-  Copy saves text to the clipboard. Escape dismisses a result and reveals
+  Copy saves text to the clipboard. Copy status copies the message,
+  including any error, separately. Escape dismisses a result and reveals
   the preceding one. Undismissed results last until the window closes.
+
+Scroll long messages in the voice panel. For capture or input list
+failures look for `client.dictation` in
+`$XDG_STATE_HOME/shepr-client/gui/shepr-gui.log`. The state home defaults
+to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
 
 ## Interpreting JSON
 

@@ -22,11 +22,9 @@ impl Default for Device {
     }
 }
 
-fn sources(bytes: &[u8]) -> Vec<Device> {
-    let Ok(nodes) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
-        return vec![];
-    };
-    nodes
+fn sources(bytes: &[u8]) -> serde_json::Result<Vec<Device>> {
+    let nodes = serde_json::from_slice::<Vec<serde_json::Value>>(bytes)?;
+    Ok(nodes
         .iter()
         .filter_map(|node| {
             let props = &node["info"]["props"];
@@ -44,13 +42,18 @@ fn sources(bytes: &[u8]) -> Vec<Device> {
             }
             Some(Device {
                 pcm: format!("pipewire:NODE={name}"),
-                label: props["node.description"].as_str().unwrap_or(name).into(),
+                label: props["node.description"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(name)
+                    .into(),
             })
         })
-        .collect()
+        .collect())
 }
 
-pub(super) fn list() -> Vec<Device> {
+pub(super) fn list(selected: &str) -> Vec<Device> {
     static BUDGET: ChildBudget = ChildBudget::new("microphones", 1);
     let mut devices = vec![Device::default()];
     let report = run_supervised(
@@ -58,11 +61,18 @@ pub(super) fn list() -> Vec<Device> {
             budget: &BUDGET,
             extra_pipes: 0,
             deadline: Instant::now() + limits::MIC_SCAN,
-            streams: vec![StreamSpec {
-                stream: ChildStream::Stdout,
-                cap: limits::MIC_NODE_BYTES,
-                overflow: Overflow::Terminate,
-            }],
+            streams: vec![
+                StreamSpec {
+                    stream: ChildStream::Stdout,
+                    cap: limits::MIC_NODE_BYTES,
+                    overflow: Overflow::Terminate,
+                },
+                StreamSpec {
+                    stream: ChildStream::Stderr,
+                    cap: 4096,
+                    overflow: Overflow::Discard,
+                },
+            ],
         },
         |_| {
             let mut command = shepr_platform::child_command("pw-dump", Path::new("/"));
@@ -74,13 +84,26 @@ pub(super) fn list() -> Vec<Device> {
         },
     );
     if matches!(report.end, ChildEnd::Exited(status) if status.success()) {
-        devices.extend(sources(&report.streams[0].bytes));
+        match sources(&report.streams[0].bytes) {
+            Ok(inputs) => devices.extend(inputs),
+            Err(error) => {
+                super::worker::failure(selected, "parse pw-dump Node", &error.to_string());
+            }
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&report.streams[1].bytes);
+        super::worker::failure(
+            selected,
+            "pw-dump Node",
+            &format!("{:?} {}", report.end, stderr.trim()),
+        );
     }
-    if let Ok(names) = shepr_voice::capture_devices() {
-        devices.extend(names.into_iter().map(|pcm| Device {
-            label: pcm.clone(),
+    match shepr_voice::capture_devices() {
+        Ok(names) => devices.extend(names.into_iter().map(|pcm| Device {
+            label: format!("ALSA   {pcm}"),
             pcm,
-        }));
+        })),
+        Err(error) => super::worker::failure(selected, "list ALSA inputs", &format!("{error:#}")),
     }
     devices
 }
@@ -95,7 +118,8 @@ mod tests {
           {"info":{"props":{"media.class":"Audio/Sink","node.name":"out"}}},
           {"info":{"props":{"media.class":"Audio/Source","node.name":"a,ROLE=x"}}},
           {"info":{"props":{"media.class":"Audio/Source","node.name":"mic-1.2","node.description":"Desk"}}}
-        ]"#);
+        ]"#).expect("valid nodes");
+        assert!(sources(b"invalid").is_err());
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].label, "Desk");
         assert_eq!(inputs[0].pcm, "pipewire:NODE=mic-1.2");

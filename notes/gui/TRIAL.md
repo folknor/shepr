@@ -8,13 +8,15 @@ config and server alone. This build includes the Claude login change.
 The staged hrafnar config is a link to your usual global config so the
 server can use the same token helper. No token is staged. Leave the link
 alone when editing trial settings.
-Use a fresh shell and keep it open for the TUI and stop commands.
+Use a fresh desktop shell and keep it open for the TUI and stop commands.
+Starting trial.sh from a trial pane can point PipeWire at the trial run
+directory. The desktop socket normally lives in /run/user/$(id -u).
 
 ```sh
 cd ~/Programs/shepr
 d=$PWD/.reports/gui-trial-2
 unset SHEPR_SOCKET_PATH SHEPR_BUILD_PROFILE
-export PIPEWIRE_RUNTIME_DIR=$XDG_RUNTIME_DIR
+export PIPEWIRE_RUNTIME_DIR=${PIPEWIRE_RUNTIME_DIR:-$XDG_RUNTIME_DIR}
 case ${WAYLAND_DISPLAY:-wayland-0} in
   /*) ;;
   *) export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0}" ;;
@@ -33,8 +35,8 @@ The blue caret should appear even before typing. Check that a Norwegian
 dead key composes once. Esc returns to panes. Every action needs approval.
 
 The models are staged. Python 3.11+ checks NbAiLab Whisper and Silero and asks before downloading
-missing files (about 178 MB). Use Ctrl+Shift+I or Mic and select Starship/Matisse
-HD Audio Controller Analog Stereo. Default has failed here. Choose again
+missing files (about 178 MB). Use Ctrl+Shift+I or Mic and select MXL AC-44
+Mono. Both this input and default have worked in a separate probe. Choose again
 in each window. Escape dismisses the panel. Ctrl+Shift+G switches Norsk and English.
 
 1. Type in the shell. Click Master and type "List projects on plantasjen".

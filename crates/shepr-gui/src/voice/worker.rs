@@ -27,6 +27,19 @@ pub(super) struct Worker {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+// Only pass diagnostics here. Progress, outcomes and draft text never
+// belong in a tracing event.
+pub(super) fn failure(device: &str, step: &str, error: &str) {
+    use env::EnvVar;
+    shepr_platform::structured_log!(
+        ERROR, event = client.dictation, outcome = Error,
+        device, step, error,
+        xdg_runtime_dir = ?env::read_path(EnvVar::XdgRuntimeDir),
+        pipewire_runtime_dir = ?env::read_path(EnvVar::PipewireRuntimeDir),
+        "dictation failed"
+    );
+}
+
 fn load() -> Result<Voice, String> {
     let root = env::xdg_config_home_with(|key| env::read_path(key).map_err(io::Error::from))
         .map_err(|e| e.to_string())?
@@ -66,18 +79,30 @@ impl Worker {
                             job.progress.send_replace(Update::Live(p));
                         })
                         .map_err(|e| {
-                            if shepr_voice::microphone_missing(&e) {
-                                if job.device == "default" {
-                                    "No default microphone. Choose one with Mic or Ctrl+Shift+I.".into()
-                                } else {
-                                    "Microphone unavailable. Choose another with Mic or Ctrl+Shift+I.".into()
-                                }
-                            } else {
-                                format!("{e:#}")
+                            let mut message = format!("{e:#}");
+                            let mic = shepr_voice::microphone_error(&e);
+                            failure(
+                                &job.device,
+                                mic.map_or("record", |(call, _)| call),
+                                &message,
+                            );
+                            if matches!(mic, Some((_, io::ErrorKind::NotFound))) {
+                                message.push_str(
+                                    " Choose another microphone with Mic or Ctrl+Shift+I.",
+                                );
                             }
+                            message
                         }),
-                    Err(error) => Err(error.clone()),
+                    Err(error) => {
+                        failure(&job.device, "load models", error);
+                        Err(error.clone())
+                    }
                 };
+                if let Ok(Outcome::Text(text)) = &result
+                    && text.chars().all(|c| c.is_whitespace() || c.is_control())
+                {
+                    failure(&job.device, "finish dictation", "Empty transcript");
+                }
                 job.progress.send_replace(Update::Done(result, heard));
             }
         });

@@ -198,10 +198,11 @@ impl Desktop {
             self.voice.dismiss();
         } else {
             self.voice.picker = Some(vec![]);
+            let selected = self.voice.device.pcm.clone();
             self.voice.scan = Some(cx.spawn(async move |this, cx| {
                 let choices = cx
                     .background_executor()
-                    .spawn(async { devices::list() })
+                    .spawn(async move { devices::list(&selected) })
                     .await;
                 let _result = this.update(cx, |d, cx| {
                     d.voice.picker = Some(choices);
@@ -324,6 +325,11 @@ impl Desktop {
                 .map(|(destination, m)| Target::Pane(Some(destination), m.label.clone()))
         };
         let Some(target) = target else {
+            worker::failure(
+                &self.voice.device.pcm,
+                "select target",
+                "No draft or pane available",
+            );
             self.voice.status = "No draft or pane available".into();
             return;
         };
@@ -333,11 +339,11 @@ impl Desktop {
         } else {
             Language::NORWEGIAN
         };
-        let mut rx = self.voice.worker.start(
-            Arc::clone(&control),
-            self.voice.device.pcm.clone(),
-            language,
-        );
+        let device = self.voice.device.pcm.clone();
+        let mut rx = self
+            .voice
+            .worker
+            .start(Arc::clone(&control), device.clone(), language);
         if !self.voice.text.is_empty() {
             self.voice.saved.push((
                 std::mem::take(&mut self.voice.status),
@@ -357,6 +363,7 @@ impl Desktop {
                 let update = if rx.changed().await.is_ok() {
                     rx.borrow_and_update().clone()
                 } else {
+                    worker::failure(&device, "receive result", "Voice worker stopped");
                     Update::Done(Err("Voice worker stopped".into()), String::new())
                 };
                 let done = matches!(update, Update::Done(..));
@@ -467,6 +474,11 @@ impl Desktop {
                                 {
                                     format!("Pane on {label}   Check paste before sending")
                                 } else {
+                                    worker::failure(
+                                        &v.device.pcm,
+                                        "paste",
+                                        "Pane changed or unavailable",
+                                    );
                                     "Pane changed or unavailable   Copy to recover".into()
                                 }
                             }
@@ -509,6 +521,7 @@ impl Desktop {
         let mut controls = div()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap_2()
             .child(div().flex_1().text_color(rgb(accent)).child(v.language()));
         if !v.saved.is_empty() {
@@ -528,12 +541,18 @@ impl Desktop {
                     cx.notify();
                 },
             )));
-        } else if !v.text.is_empty() {
+        } else if !v.text.is_empty() && v.picker.is_none() {
             controls = controls.child(button("voice-copy").child("Copy").on_click(cx.listener(
                 |d, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(d.voice.text.clone()));
                 },
             )));
+        }
+        if !live && v.picker.is_none() {
+            let status = v.status.clone();
+            controls = controls.child(button("voice-status-copy").child("Copy status").on_click(
+                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(status.clone())),
+            ));
         }
         if v.picker.is_none() {
             controls = controls.child(
@@ -545,7 +564,7 @@ impl Desktop {
                     })),
             );
         }
-        let mut inputs = div().id("microphones").max_h(px(210.)).overflow_y_scroll();
+        let mut inputs = div();
         if let Some(choices) = &v.picker {
             if choices.is_empty() {
                 inputs = inputs.child("Looking for microphones...");
@@ -565,7 +584,7 @@ impl Desktop {
                         .when(selected, |row| row.bg(rgb(0x334155)))
                         .hover(|row| row.bg(rgb(0x475569)))
                         .child(div().child(device.label.clone()))
-                        .when(device.pcm != device.label, |row| {
+                        .when(device.pcm.starts_with("pipewire:"), |row| {
                             row.child(
                                 div()
                                     .text_xs()
@@ -590,7 +609,9 @@ impl Desktop {
             gpui::deferred(
                 div()
                     .absolute()
-                    .when(self.master.open, Div::top_24)
+                    .when(self.master.open, |panel| {
+                        panel.top((self.live.viewport.height - px(240.)).clamp(px(8.), px(96.)))
+                    })
                     .when(!self.master.open, Div::bottom_4)
                     .right_4()
                     .left_4()
@@ -614,29 +635,36 @@ impl Desktop {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_color(rgb(accent)).child(if v.picker.is_some() {
-                                "Choose a microphone".into()
-                            } else {
-                                v.status.clone()
-                            }))
-                            .when(v.picker.is_some(), |panel| panel.child(inputs))
-                            .when(v.picker.is_none(), |panel| {
-                                panel.child(
-                                    div()
-                                        .truncate()
-                                        .text_color(rgb(0xaec2d5))
-                                        .child(v.device.label.clone()),
-                                )
-                            })
-                            .when(!v.text.is_empty() && v.picker.is_none(), |panel| {
-                                panel.child(
-                                    div()
-                                        .id("voice-text")
-                                        .max_h(px(126.))
-                                        .overflow_y_scroll()
-                                        .child(v.text.clone()),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .id(if v.picker.is_some() {
+                                        "microphones"
+                                    } else {
+                                        "voice-body"
+                                    })
+                                    .max_h(self.live.viewport.height * 0.48)
+                                    .overflow_y_scroll()
+                                    .overflow_x_scroll()
+                                    .child(div().text_color(rgb(accent)).child(
+                                        if v.picker.is_some() {
+                                            "Choose a microphone".into()
+                                        } else {
+                                            v.status.clone()
+                                        },
+                                    ))
+                                    .when(v.picker.is_some(), |panel| panel.child(inputs))
+                                    .when(v.picker.is_none(), |panel| {
+                                        panel.child(
+                                            div()
+                                                .truncate()
+                                                .text_color(rgb(0xaec2d5))
+                                                .child(v.device.label.clone()),
+                                        )
+                                    })
+                                    .when(!v.text.is_empty() && v.picker.is_none(), |panel| {
+                                        panel.child(div().child(v.text.clone()))
+                                    }),
+                            )
                             .child(controls),
                     ),
             )

@@ -10,8 +10,12 @@ Keep the installer pins and `shepr_voice::Voice::load` together.
 The window worker loads Silero VAD and NbAiLab Whisper locally and retries
 on the next press after a load failure. It keeps a successful load until
 exit. No models ship in the executable. Capture uses nonblocking mono
-16 kHz S16 ALSA. The picker combines ALSA hints and PipeWire sources
-from `pw-dump Node`. It opens the chosen device only on record.
+16 kHz S16 ALSA. After System default the picker lists PipeWire sources
+from `pw-dump Node`, then capture-capable `plughw:CARD=...` and
+`sysdefault:CARD=...` hints for cards with format conversion. It opens
+the chosen device only on record. Availability can change between
+selection and capture. Log the error chain before adding advice. Keep
+audio, transcript, decoder data and drafts out of diagnostics.
 
 The window captures the displayed destination before starting. Recheck
 the pane, boot and connection at delivery. Preserve Master drafts and

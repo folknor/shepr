@@ -41,10 +41,10 @@ Escape reveals the previous one. Closing the window clears them all.
 Ctrl+Shift+I or Mic lists named sources for this window. Selecting one
 never starts capture or changes desktop settings. Reopen to refresh.
 PipeWire names come from `pw-dump Node` and go to the ALSA plugin via
-`pipewire:NODE=...`. ALSA hints also work without PipeWire. On plantasjen
-the default failed at hardware setup. Its named analog source passed
-open, setup, start, drop and close through this PCM syntax without
-reading samples. No live desktop GUI or spoken microphone trial.
+`pipewire:NODE=...`. Card-specific plughw and sysdefault hints
+remain available without PipeWire. Copy status copies the displayed
+diagnostic independently of the transcript. See `MIC-ERRORS.md` for the
+window log and later MXL AC-44 capture checks on plantasjen.
 
 Matching Xvfb binaries with paced virtual ALSA input replayed both full
 clips through key repeat. Verified partial text, Norwegian pane paste,

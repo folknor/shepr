@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 mod limits;
 mod microphone;
-pub use microphone::{capture_devices, microphone_missing};
+pub use microphone::{capture_devices, microphone_error};
 
 /// Share a fresh one with the worker for each press. Cancellation takes
 /// precedence over release, including while the final decode runs.
@@ -138,10 +138,12 @@ impl Voice {
         if !control.active() {
             return Ok(empty(control));
         }
-        let mut session = self.start(language)?;
+        let mut session = self.start(language).context("start dictation")?;
         microphone::capture(device, control, &mut session, &mut publish)
             .with_context(|| format!("capture from {device}"))?;
-        session.finish(control, &mut publish)
+        session
+            .finish(control, &mut publish)
+            .context("finish dictation")
     }
 
     fn start(&self, language: Language) -> Result<Session> {

@@ -162,6 +162,8 @@ env_vocabulary! {
         /// `XDG_RUNTIME_DIR`: the runtime tree's parent; unset, `shepr-paths`
         /// falls back to the user's private logind directory.
         XdgRuntimeDir => "XDG_RUNTIME_DIR", PaneEnvPolicy::Allowed,
+        /// PipeWire socket directory override, for window capture diagnostics.
+        PipewireRuntimeDir => "PIPEWIRE_RUNTIME_DIR", PaneEnvPolicy::Allowed,
         /// `SHELL`: the inherited shell used when `terminal.default_shell` is
         /// unset. An unusable or unrecognized value, or one with surrounding
         /// whitespace, fails the launch; unset or empty means `/bin/sh`.
@@ -461,7 +463,8 @@ impl EnvVar {
             | Self::CursorConfigDir
             | Self::AntigravityCliConfigDir
             | Self::GrokHome
-            | Self::OpencodeConfigDir => EnvKind::Path,
+            | Self::OpencodeConfigDir
+            | Self::PipewireRuntimeDir => EnvKind::Path,
             Self::Home | Self::XdgConfigHome | Self::XdgStateHome | Self::XdgRuntimeDir => {
                 EnvKind::AbsolutePath
             }
@@ -939,6 +942,7 @@ mod tests {
             (EnvVar::XdgConfigHome, "XDG_CONFIG_HOME", AbsolutePath),
             (EnvVar::XdgStateHome, "XDG_STATE_HOME", AbsolutePath),
             (EnvVar::XdgRuntimeDir, "XDG_RUNTIME_DIR", AbsolutePath),
+            (EnvVar::PipewireRuntimeDir, "PIPEWIRE_RUNTIME_DIR", Path),
             (EnvVar::Shell, "SHELL", Raw),
             (EnvVar::Path, "PATH", Raw),
             (EnvVar::SshConnection, "SSH_CONNECTION", Presence),

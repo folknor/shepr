@@ -70,6 +70,7 @@ impl Desktop {
     }
 
     fn new(
+        startup: String,
         reaper: std::sync::mpsc::Sender<std::thread::JoinHandle<()>>,
         (layout, live, source): (Layout, live::Live, live::Source),
         window: &mut Window,
@@ -96,7 +97,7 @@ impl Desktop {
                 .panes
                 .size,
         );
-        let (actions, mut updates, worker) = session::start(grid);
+        let (actions, mut updates, worker) = session::start(grid, startup);
         cx.on_release(move |this, _| {
             this.voice.cancel();
             let _result = this.actions.send(Action::Close);
@@ -498,17 +499,29 @@ impl Desktop {
         root
     }
 }
-fn main() -> std::process::ExitCode {
+fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(result) = login::helper() {
-        return if result.is_ok() {
+        return Ok(if result.is_ok() {
             std::process::ExitCode::SUCCESS
         } else {
             std::process::ExitCode::FAILURE
-        };
+        });
     }
     if let Some(code) = live::cli() {
-        return code;
+        return Ok(code);
     }
+    let log = shepr_paths::AppPaths::resolve()?
+        .gui_directory()
+        .join("shepr-gui.log");
+    let startup = shepr_platform::logging::init_file_logging(&log)?
+        .unavailable
+        .map_or_else(String::new, |failure| {
+            format!(
+                "Cannot log to {}: {}",
+                failure.path.display(),
+                failure.reason
+            )
+        });
     let initial = live::initial();
     let (reaper, workers) = std::sync::mpsc::channel();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -523,7 +536,7 @@ fn main() -> std::process::ExitCode {
             },
             move |window, cx| {
                 window.set_window_title("shepr");
-                cx.new(|cx| Desktop::new(reaper, initial, window, cx))
+                cx.new(|cx| Desktop::new(startup, reaper, initial, window, cx))
             },
         );
         cx.spawn(async move |_| {
@@ -540,5 +553,5 @@ fn main() -> std::process::ExitCode {
     for worker in workers.try_iter() {
         let _result = worker.join();
     }
-    std::process::ExitCode::SUCCESS
+    Ok(std::process::ExitCode::SUCCESS)
 }
