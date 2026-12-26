@@ -2,9 +2,9 @@
 
 The window writes rotating tracing logs under
 `$XDG_STATE_HOME/shepr-client/gui/shepr-gui.log`. State home defaults to
-`~/.local/state`. A new debug trial with the same directory scheme will
-use `$d/state/shepr-dev-client/gui/shepr-gui.log`. The staged second
-trial predates this work. I left it and its server alone.
+`~/.local/state`. The third debug trial uses
+`.reports/gui-trial-3/state/shepr-dev-client/gui/shepr-gui.log`.
+Dictation worked for the owner there with no failure in the log.
 
 Look for `client.dictation` with the default log filter. Each failure
 names the selected PCM, step (the ALSA function if available), error
@@ -39,8 +39,9 @@ probe. A busy or disconnected card can still fail at record time.
   final decode. The picker only reads hints and pw-dump. No evidence
   of a second capture in that window. The Python probe also omits
   Rust's current-format check before start. The Rust path passed it.
-- This proves one failure mode, not the owner's cause. A nested
-  trial.sh can overwrite the inherited PipeWire directory. A freshly
+- This proves one failure mode, not the owner's cause. The earlier
+  nested trial.sh could overwrite the inherited PipeWire directory.
+  Trial 3 always uses the desktop runtime directory. A freshly
   listed PipeWire node in that window would weigh against this theory.
   It also would not explain an independent plughw failure. Check the
   actual call and runtime fields on the next failure. No change to
