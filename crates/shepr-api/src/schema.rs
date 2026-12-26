@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub mod common;
 pub mod detection;
 pub mod drive;
+pub mod master;
 pub mod panes;
 pub mod response;
 pub mod server;
@@ -410,6 +411,10 @@ define_methods! {
         };
     }
     app {
+        Master(master::Command) => "master" {
+            mutates_ui: false,
+            routine: true,
+        };
         DriveList(DriveList) => "drive.list" {
             mutates_ui: false,
             routine: true,

@@ -13,6 +13,7 @@ mod drive;
 mod events;
 mod git_refresh;
 mod host_theme;
+mod master;
 mod outputs;
 mod pane_launch;
 mod pane_resize;
@@ -94,6 +95,7 @@ pub(crate) enum DefaultWorkspace {
 /// `App::open` returns, which the loop owns.
 pub(crate) struct App {
     state: AppState,
+    master: Option<master::Worker>,
     drive: drive::Sessions,
     clock: AppClock,
     terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry,
@@ -232,6 +234,7 @@ impl App {
             pending_pane_resizes: pane_resize::PendingPaneResizes::default(),
             pane_teardowns,
             pane_launcher,
+            master: None,
             paths,
             restore_notice,
             usage: None,

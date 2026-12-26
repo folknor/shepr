@@ -1,0 +1,166 @@
+//! # Master conversations
+//!
+//! A client uses the local server's JSON socket and the same build. Use
+//! `shepr_api::schema::Method::Master` with a command from `schema::master`.
+//! Use nonsensitive request ids. The socket grants the same trust as drive.
+//! Anyone with access can read conversations, issue orders and approve sends.
+//! The model receives recent events, including drive results and agent replies.
+//!
+//! - List gives conversation ids, states and revisions. A revision counts
+//!   committed events. To begin, Say with a fresh random id (1 to 64 ASCII
+//!   letters, digits or hyphens) and revision zero. Say takes nonblank text
+//!   up to 16384 bytes and requires Idle.
+//! - Read from zero or the number of events already held. Append events in
+//!   order until caught up to the returned revision. Replace the draft,
+//!   including when empty. Poll during Working even at the same revision.
+//!   Serialize reads per conversation. Drafts are tentative and can contain
+//!   a proposed action. Only committed events describe actions.
+//! - Blocked means the last event is Approval. Display the exact machine,
+//!   project or pane and complete proposed text. Use a deliberate control
+//!   separate from speech and chat to Decide at that revision. Denial ends
+//!   the turn. A second decision or stale order fails. On any lost response,
+//!   read again and never blindly repeat a mutation.
+//! - Running records an attempt before execution. Report carries the drive
+//!   JSON, plus a typed machine, pane and submission link for returned starts.
+//!   Keep these visible independently of the model's prose. Apply the receipt
+//!   rules in `docs/drive.md`. A link alone cannot prove launch or acceptance.
+//!
+//! One lazy worker per server owns the private `master` directory under its
+//! profile data directory. It appends and syncs events to `events.jsonl` and
+//! holds an offset index. The log contains plaintext and has no automatic
+//! expiry. The server stops the worker before releasing the data lease.
+//! Recovery discards a torn final line. An interrupted turn ends with a fault
+//! on reopen. It never replays an action. Pending decisions survive.
+//!
+//! The worker runs Claude Code in that directory with tools, hooks, slash
+//! commands and session persistence disabled and strict MCP configuration.
+//! Each call uses a fresh process and recent complete events (about 256 KiB).
+//! Older history remains readable. Only an exact input replay and successful
+//! final result can request an action. Model text never becomes shell code.
+//! The worker invokes the sibling `shepr drive` with separate arguments.
+//! List, project preview, read and wait can run automatically. Start and prompt
+//! each require their own approval. A remote start needs a quiet preview.
+//! The master cannot apply a sync or answer a pane dialog.
+
+use serde::{Deserialize, Serialize};
+use shepr_protocol::PublicPaneId;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    List,
+    Read {
+        id: String,
+        after: usize,
+    },
+    /// A new conversation takes a fresh caller-generated id and revision zero.
+    Say {
+        id: String,
+        revision: usize,
+        text: String,
+    },
+    /// Applies once to the exact proposal at this revision.
+    Decide {
+        id: String,
+        revision: usize,
+        approve: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub revision: usize,
+    pub state: State,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Idle,
+    Working,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Page {
+    pub conversation: Conversation,
+    /// Append these in order. Read again if the cursor is below revision.
+    pub events: Vec<Event>,
+    /// Replace on every read. Cleared when the final event arrives.
+    pub draft: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Event {
+    Owner {
+        text: String,
+    },
+    Answer {
+        text: String,
+    },
+    Approval {
+        action: Action,
+    },
+    Denied,
+    Running {
+        action: Action,
+    },
+    Report {
+        output: serde_json::Value,
+        started: Option<AgentLink>,
+    },
+    Fault {
+        message: String,
+    },
+}
+
+impl Event {
+    pub fn state(&self) -> State {
+        match self {
+            Self::Approval { .. } => State::Blocked,
+            Self::Owner { .. } | Self::Running { .. } | Self::Report { .. } => State::Working,
+            Self::Answer { .. } | Self::Denied | Self::Fault { .. } => State::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentLink {
+    pub machine: String,
+    pub pane_id: PublicPaneId,
+    pub submission: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "drive", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    List {
+        machine: Option<String>,
+    },
+    Project {
+        machine: String,
+        project: String,
+    },
+    Read {
+        machine: String,
+        pane_id: PublicPaneId,
+    },
+    Wait {
+        machine: String,
+        pane_id: PublicPaneId,
+        submission: String,
+    },
+    Start {
+        machine: String,
+        project: String,
+        text: String,
+    },
+    Prompt {
+        machine: String,
+        pane_id: PublicPaneId,
+        offer: String,
+        text: String,
+    },
+}

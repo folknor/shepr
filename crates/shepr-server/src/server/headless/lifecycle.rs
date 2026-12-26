@@ -414,6 +414,7 @@ impl HeadlessServer {
 
         // Close the request channel and answer what is left in it.
         self.reject_queued_api_requests_for_shutdown();
+        self.app.stop_master();
 
         // Close all client connections.
         self.clients.clear();
@@ -494,6 +495,7 @@ impl HeadlessServer {
         {
             debug!("a stop request's answer was not written before the server exit");
         }
+        self.app.stop_master();
         self.app.retire_session_writer();
         before_socket_removal();
         drop(self.api_server.take());

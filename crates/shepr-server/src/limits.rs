@@ -216,3 +216,12 @@ pub(crate) const DRIVE_IO: Duration = Duration::from_secs(3);
 
 /// Mark cached usage stale after two missed polling cycles.
 pub(crate) const USAGE_STALE_MINUTES: u64 = 12;
+
+// Master sessions. Limit a single model or drive call and the chain of
+// automatic observations it may trigger before returning to the owner.
+pub(crate) const MASTER_CALL: Duration = Duration::from_secs(180);
+pub(crate) const MASTER_STEPS: usize = 12;
+pub(crate) const MASTER_CONTEXT: usize = 256 * 1024;
+pub(crate) const MASTER_OUTPUT: usize = 128 * 1024;
+pub(crate) const MASTER_STREAM_LINE: u64 = 2 * 1024 * 1024;
+pub(crate) const MASTER_ACTIVE: usize = 8;

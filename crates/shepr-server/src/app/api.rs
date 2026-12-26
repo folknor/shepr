@@ -98,6 +98,10 @@ impl App {
         use shepr_api::schema::AppMethod;
 
         match request.method {
+            AppMethod::Master(_) => Err(shepr_api::error::ApiError::new(
+                shepr_api::error::ApiErrorCode::ServerUnavailable,
+                "master requires the headless dispatcher",
+            )),
             AppMethod::DriveList(_) => Ok(self.drive_list()),
             AppMethod::DriveStart(params) => self.drive_start(params),
             AppMethod::DrivePrompt(params) => self.drive_prompt(&params),

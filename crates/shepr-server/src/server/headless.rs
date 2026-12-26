@@ -1469,6 +1469,10 @@ impl HeadlessServer {
     }
 
     fn dispatch_api_request(&mut self, msg: shepr_api::ApiRequestMessage) -> bool {
+        if let shepr_api::schema::AppMethod::Master(command) = msg.request.method {
+            self.app.master_request(command, &msg.respond_to);
+            return false;
+        }
         let request_id = msg.request.id.clone();
         let method = msg.request.method.traits().name;
 
