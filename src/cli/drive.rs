@@ -12,6 +12,7 @@ use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveList, DrivePrompt, DriveStart, DriveStatus,
     DriveWorkspace, Method, PaneTarget, Request, ResponseResult,
 };
+use shepr_config::projects::Catalog;
 use shepr_launch::limits::{DRIVE_POLL, DRIVE_WAIT_SECONDS};
 use shepr_paths::AppPaths;
 use shepr_remote::fleet::{DriveReceiver, on_every_machine};
@@ -86,7 +87,7 @@ enum Report {
         host: String,
         present: bool,
     },
-    List(Vec<DriveWorkspace>, Vec<String>),
+    List(Vec<DriveWorkspace>, Catalog),
     Status(DriveStatus),
     Read(DriveStatus, shepr_protocol::BootId),
     Error {
@@ -136,11 +137,19 @@ impl Report {
             Self::Directory { host, present } => {
                 (json!({"host": host, "present": present}), "ok", false)
             }
-            Self::List(workspaces, projects) => (
-                json!({"workspaces": workspaces,"projects":projects}),
-                "ok",
-                false,
-            ),
+            Self::List(workspaces, catalog) => {
+                let projects = catalog
+                    .entries
+                    .iter()
+                    .filter(|(_, p)| p.present == Some(true))
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>();
+                (
+                    json!({"workspaces": workspaces,"projects":projects,"catalog":catalog}),
+                    "ok",
+                    false,
+                )
+            }
             Self::Status(status) => {
                 let failed = status.launch == DriveLaunch::Failed;
                 let outcome = if failed {
@@ -243,7 +252,7 @@ impl Action {
             Self::Start(params) => {
                 let home = paths.home_dir().ok_or("missing HOME")?;
                 let project = project_path(home.as_path(), &params.project)
-                    .ok_or("expected one project name under $HOME/Programs")?;
+                    .ok_or("invalid project name or conflicting project paths")?;
                 Method::DriveStart(DriveStart {
                     agent: params.agent,
                     project,
@@ -257,27 +266,10 @@ impl Action {
 }
 
 fn project_path(home: &std::path::Path, name: &str) -> Option<String> {
-    if matches!(name, "" | "." | "..") || name.contains('/') || name.contains(char::is_control) {
-        return None;
-    }
-    home.join("Programs").join(name).to_str().map(str::to_owned)
-}
-
-fn projects(paths: &AppPaths) -> Vec<String> {
-    let Some(home) = paths.home_dir() else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(home.join("Programs")) else {
-        return Vec::new();
-    };
-    let mut names: Vec<_> = entries
-        .flatten()
-        .filter(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| !name.contains(char::is_control))
-        .collect();
-    names.sort_unstable();
-    names
+    Catalog::local(home)
+        .resolve(home, name)?
+        .to_str()
+        .map(str::to_owned)
 }
 
 fn local(paths: &AppPaths, action: &Action) -> Report {
@@ -286,7 +278,7 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
             .home_dir()
             .and_then(|home| project_path(home.as_path(), name))
         else {
-            return Report::failed("expected one project name under $HOME/Programs");
+            return Report::failed("invalid project name or conflicting project paths");
         };
         return project::directory(std::path::Path::new(&path));
     }
@@ -328,7 +320,16 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
         };
         match result {
             ResponseResult::DriveList { workspaces } => {
-                return Report::List(workspaces, projects(paths));
+                return Report::List(
+                    workspaces,
+                    paths.home_dir().map_or_else(
+                        || Catalog {
+                            unknown: vec!["home".into()],
+                            ..Catalog::default()
+                        },
+                        |home| Catalog::local(home.as_path()),
+                    ),
+                );
             }
             ResponseResult::Drive(status) => {
                 if matches!(action, Action::Read(_)) {
@@ -393,6 +394,7 @@ mod tests {
 
     #[test]
     fn projects_are_one_name_under_the_target_home() {
+        let _env = shepr_test_support::IsolatedEnv::new();
         let home = std::path::Path::new("/home/target");
         assert_eq!(
             project_path(home, "shepr").as_deref(),

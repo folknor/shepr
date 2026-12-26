@@ -587,7 +587,9 @@ to add to either shepr file. On each host shepr reads
 `~/.config/hrafnar/config.toml`). The key in `[_hosts.HOST]` overrides
 `[_defaults]`. HOST is the short hostname, compared without case. An empty
 string in the host table disables the command. Project files never count.
-The hrafnar executable is optional.
+The hrafnar executable is optional. A missing, unreadable or syntactically
+broken global file supplies no login override. A malformed helper setting
+in a readable table still fails validation.
 
 An inherited `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` keeps control.
 Otherwise shepr prefers a current saved Claude login. With a missing or
@@ -724,3 +726,11 @@ greater than zero and within the terminal grid's per-axis and total cell limits.
 The budget is not a hard cap: any nonzero value keeps at least the minimum
 history length, and a pane that is widened keeps the history it already has
 rather than dropping it.
+
+## Project discovery
+
+There is no shepr project setting. Each drive target reads its own
+hrafnar global file (same location and short host as Claude login),
+`~/Programs/cowbell/cowbell.toml` and `~/Programs/deploy/deploy.toml`.
+These optional catalogs are independent of shepr configuration validation.
+The Claude login helper still has its own validation. See `shepr man drive`.

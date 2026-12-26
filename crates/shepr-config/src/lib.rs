@@ -7,6 +7,7 @@ mod keybinds;
 mod limits;
 mod machine;
 mod model;
+pub mod projects;
 mod shell;
 mod sidebar;
 mod validated;

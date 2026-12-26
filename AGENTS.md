@@ -58,8 +58,9 @@ against: do not add machinery for them or file their absence as a gap.
   (`shepr_remote::fleet`). Nothing there prompts.
 - `drive list [MACHINE]` shows workspaces, panes and agent states. Drive
   addresses the local label or a configured machine through BatchMode SSH,
-  requires matching builds and never starts a server. Project names resolve
-  under the target account's `$HOME/Programs`. Trust follows socket access,
+  requires matching builds and never starts a server. Projects resolve on
+  the target from its hrafnar registry, cowbell and deploy checkouts and
+  `$HOME/Programs` fallback. Refuse conflicting paths. Trust follows socket access,
   including over SSH. Any such caller can read observations and use an idle
   agent's current single-use offer. Only drive owner-authorized targets.
   Start in a listed remote directory regardless of sync state. The master

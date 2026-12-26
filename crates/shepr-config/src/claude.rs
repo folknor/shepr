@@ -8,7 +8,10 @@ fn invalid() -> io::Error {
 }
 
 fn select(text: &str, host: &str) -> io::Result<Option<String>> {
-    let config: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
+    let Ok(config) = toml::from_str::<toml::Table>(text) else {
+        // A broken optional registry cannot supply a login override either.
+        return Ok(None);
+    };
     let command = |table: &toml::Value| -> io::Result<Option<String>> {
         table
             .as_table()
@@ -61,8 +64,7 @@ pub fn token_command() -> io::Result<Option<String>> {
     let file = root.join("hrafnar/config.toml");
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(invalid()),
+        Err(_) => return Ok(None),
     };
     select(
         &text,
@@ -95,11 +97,6 @@ profile = "something"
             Some("default")
         );
         assert!(select("[_defaults]\nclaude_token_command = 42", "desk").is_err());
-        assert!(
-            !select("private broken source", "desk")
-                .expect_err("invalid")
-                .to_string()
-                .contains("private")
-        );
+        assert_eq!(select("[", "desk").expect("broken registry"), None);
     }
 }

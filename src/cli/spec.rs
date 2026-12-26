@@ -177,7 +177,7 @@ read or wait only on an idle agent. See shepr man drive.",
         )
         .subcommand(
             Command::new("start")
-                .about("Start Claude Code or Codex in a new workspace in $HOME/Programs/PROJECT on MACHINE")
+                .about("Start Claude Code or Codex in a new workspace in PROJECT on MACHINE")
                 .arg(option("agent", "AGENT").value_parser(["claude", "codex"]).default_value("claude"))
                 .arg(machine.clone())
                 .arg(Arg::new("project").required(true).help("One directory name such as shepr"))
