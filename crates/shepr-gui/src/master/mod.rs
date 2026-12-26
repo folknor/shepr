@@ -31,6 +31,7 @@ struct Chat {
     caret: usize,
     pending: bool,
     scroll: ScrollHandle,
+    editor: ScrollHandle,
     expanded: HashSet<usize>,
     warning: String,
 }
@@ -288,7 +289,7 @@ impl Master {
                 changed = true;
             }
         }
-        if self.chats.is_empty() && self.error.is_empty() {
+        if self.chats.is_empty() {
             self.add();
             changed = true;
         }
@@ -543,6 +544,12 @@ impl Desktop {
     pub(crate) fn show_master(&mut self, open: bool, cx: &mut Context<'_, Self>) {
         if open {
             self.voice.leave_pane();
+            // The first poll can still be in flight. Bind typing to a local
+            // conversation before a later list can select a different one.
+            if self.master.chats.is_empty() {
+                self.master.error = "Connecting to the local server...".into();
+                self.master.add();
+            }
             self.menus = Default::default();
         }
         self.master.open = open;
@@ -572,6 +579,38 @@ mod tests {
             error: String::new(),
             tx,
         }
+    }
+
+    #[test]
+    fn offline_first_poll_keeps_typing_local_through_reconnect() {
+        let mut m = master();
+        m.chats.clear();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.tx = tx;
+        m.update(
+            None,
+            Poll {
+                error: "offline".into(),
+                ..Poll::default()
+            },
+        );
+        m.commit("local");
+        m.send();
+        assert_eq!(rx.try_recv().expect("poll"), Command::List);
+        assert!(rx.try_recv().is_err());
+        m.update(
+            None,
+            Poll {
+                summaries: vec![Conversation {
+                    id: "remote".into(),
+                    revision: 1,
+                    state: State::Idle,
+                }],
+                ..Poll::default()
+            },
+        );
+        assert_eq!(m.chats[m.active].draft, "local");
+        assert!(m.chats[1].draft.is_empty());
     }
 
     #[test]

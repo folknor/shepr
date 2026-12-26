@@ -78,7 +78,10 @@ impl Desktop {
             } else {
                 "Offline"
             }))
-            .on_click(cx.listener(|this, _, _, cx| this.show_master(!this.master.open, cx)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                this.show_master(true, cx);
+            }))
     }
 
     fn agent_link(&self, link: &AgentLink, i: usize, cx: &Context<'_, Self>) -> impl IntoElement {
@@ -551,22 +554,44 @@ impl Desktop {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let empty = t.draft.is_empty() && self.marked.is_empty();
+        // Keep a final line for the caret even after a trailing newline.
         let text = if empty && self.reviewing() {
             "Reply yes or ja to approve, no or nei to deny".to_owned()
         } else if empty {
             "Message the master...".to_owned()
         } else {
             format!(
-                "{}{}|{}",
+                "{}{}{} ",
                 &t.draft[..t.caret],
                 self.marked,
                 &t.draft[t.caret..]
             )
         };
+        let text = gpui::StyledText::new(text);
+        let layout = text.layout().clone();
+        let hit = layout.clone();
+        let caret = t.caret + self.marked.len();
+        let scroll = t.editor.clone();
         let painted = std::rc::Rc::clone(&t.painted_approval);
         let approval = self.reviewing().then_some(t.end);
         let editor = div()
             .id("draft")
+            .track_scroll(&scroll)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    if this.marked.is_empty() {
+                        let index = hit
+                            .index_for_position(e.position)
+                            .unwrap_or_else(std::convert::identity);
+                        let m = &mut this.master;
+                        let chat = &mut m.chats[m.active];
+                        chat.caret = super::repair_caret(&chat.draft, index.min(chat.draft.len()));
+                        cx.notify();
+                    }
+                }),
+            )
+            .cursor(gpui::CursorStyle::IBeam)
             .relative()
             .flex_1()
             .min_w_0()
@@ -579,9 +604,24 @@ impl Desktop {
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
                         painted.set(approval);
+                        let mut input = bounds;
+                        if let Some(pos) = layout.position_for_index(caret) {
+                            input =
+                                gpui::Bounds::new(pos, gpui::size(px(2.), layout.line_height()));
+                            window.paint_quad(gpui::fill(input, rgb(0x89d7ff)));
+                            let view = scroll.bounds();
+                            let dy = (view.top() - input.top()).max(px(0.))
+                                - (input.bottom() - view.bottom()).max(px(0.));
+                            let offset = scroll.offset();
+                            let y = (offset.y + dy).clamp(-scroll.max_offset().y, px(0.));
+                            if y != offset.y && view.size.height >= input.size.height {
+                                scroll.set_offset(gpui::point(offset.x, y));
+                                window.on_next_frame(|w, _| w.refresh());
+                            }
+                        }
                         window.handle_input(
                             &focus,
-                            gpui::ElementInputHandler::new(bounds, entity),
+                            gpui::ElementInputHandler::new(input, entity),
                             cx,
                         );
                     },
@@ -589,7 +629,11 @@ impl Desktop {
                 .absolute()
                 .size_full(),
             );
-        let ready = t.latest() && t.state() != State::Working && !t.draft.trim().is_empty();
+        let ready = m.error.is_empty()
+            && t.submitted.is_none()
+            && t.latest()
+            && t.state() != State::Working
+            && !t.draft.trim().is_empty();
         if t.submitted.is_some() && !t.pending {
             root = root.child(
                 div()
@@ -613,7 +657,14 @@ impl Desktop {
                         .rounded_lg()
                         .p_3()
                         .border_1()
-                        .border_color(rgb(0x426083))
+                        .border_color(rgb(0x669bd4))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }),
+                        )
                         .bg(rgb(style.chrome))
                         .child(editor)
                         .child(
@@ -635,7 +686,11 @@ impl Desktop {
                                 })),
                         ),
                 )
-                .child(muted(style).mt_1().child(if t.before.is_some() {
+                .child(muted(style).mt_1().child(if !m.error.is_empty() {
+                    "Master unavailable. You can keep typing here."
+                } else if t.state() == State::Working {
+                    "Master is working. You can draft the next message."
+                } else if t.before.is_some() {
                     "History only. Back to latest to send."
                 } else {
                     "Enter to send    Shift+Enter for a new line    Esc for panes"

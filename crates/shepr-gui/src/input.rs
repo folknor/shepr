@@ -193,7 +193,12 @@ impl Desktop {
 
     pub(super) fn keys(&self, root: Div, cx: &Context<'_, Self>) -> Div {
         root.track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                if this.master.open && e.keystroke.key == "tab" {
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 this.keyboard(
                     &e.keystroke,
                     if e.is_held { Kind::Repeat } else { Kind::Press },
@@ -351,6 +356,9 @@ impl EntityInputHandler for Desktop {
         w: &mut Window,
         _: &mut Context<'_, Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.master.open {
+            return Some(bounds);
+        }
         let mut cell = Grid::new(w).caret(&self.painted.borrow().as_ref()?.frame);
         cell.origin += bounds.origin;
         Some(cell)
