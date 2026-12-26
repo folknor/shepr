@@ -592,3 +592,32 @@ fn a_round_trip_timeout_can_prompt_but_an_attempt_deadline_stays_offline() {
         FailureDisposition::Offline
     );
 }
+
+#[test]
+fn window_login_asks_before_trust_and_forces_one_interactive_attempt() {
+    let paths = test_app_paths();
+    let target = example_target();
+    let config =
+        write_test_managed_ssh_config(&target, &paths, test_control_dir()).expect("config");
+    let helper = Path::new("/nonexistent/shepr-gui");
+    let login = window_command_with_config(&target, helper, config);
+    let command = &login.command;
+    for option in [
+        "StrictHostKeyChecking=ask",
+        "BatchMode=no",
+        "NumberOfPasswordPrompts=1",
+    ] {
+        assert!(command.get_args().any(|value| value == option));
+    }
+    for (name, value) in [
+        ("SSH_ASKPASS", helper.as_os_str()),
+        ("SSH_ASKPASS_REQUIRE", std::ffi::OsStr::new("force")),
+        ("SHEPR_ASKPASS", login.prompt_socket().as_os_str()),
+    ] {
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, v)| key == name && v == Some(value))
+        );
+    }
+}

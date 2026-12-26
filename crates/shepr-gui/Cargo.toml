@@ -15,9 +15,10 @@ shepr-core = { path = "../shepr-core" }
 shepr-launch = { path = "../shepr-launch" }
 shepr-paths = { path = "../shepr-paths" }
 shepr-protocol = { path = "../shepr-protocol" }
+shepr-remote = { path = "../shepr-remote" }
 shepr-surface = { path = "../shepr-surface" }
 shepr-term = { path = "../shepr-term" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

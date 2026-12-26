@@ -34,6 +34,7 @@ struct Drag {
 impl Render for Drag {
     fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
         div()
+            .font_family(crate::terminal::FAMILY)
             .px_2()
             .py_1()
             .bg(rgb(0x334253))

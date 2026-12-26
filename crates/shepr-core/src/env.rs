@@ -142,6 +142,8 @@ env_vocabulary! {
         /// `SHEPR_STARTUP_CWD`: the directory the user launched `shepr` from,
         /// handed to the server daemon it spawns to seed the first workspace.
         SheprStartupCwd => "SHEPR_STARTUP_CWD", PaneEnvPolicy::ServerOnly,
+        /// Private reply socket for the desktop SSH prompt helper.
+        SheprAskpass => "SHEPR_ASKPASS", PaneEnvPolicy::ServerOnly,
         /// `SHEPR_LOG`: the `tracing` filter directives for the file logs.
         SheprLog => "SHEPR_LOG", PaneEnvPolicy::Allowed,
         /// `SHEPR_DEBUG_OSC_EVIDENCE`: logs selected OSC sequences each pane
@@ -274,11 +276,10 @@ env_vocabulary! {
         Pwd => "PWD", PaneEnvPolicy::Allowed,
         /// `OLDPWD`: the enclosing shell's previous directory, removed.
         Oldpwd => "OLDPWD", PaneEnvPolicy::Scrubbed,
-        /// `SSH_ASKPASS`: removed so interactive SSH authentication prompts on
-        /// the terminal. Only shepr's SSH bridge does this, on its own ssh
-        /// child; a pane keeps the user's askpass setup.
+        /// `SSH_ASKPASS`: removed for terminal login, set to the GUI executable
+        /// for window login. A pane keeps the user's askpass setup.
         SshAskpass => "SSH_ASKPASS", PaneEnvPolicy::Allowed,
-        /// `SSH_ASKPASS_REQUIRE`: set to `never` for the same reason.
+        /// `SSH_ASKPASS_REQUIRE`: set to `never` or `force` respectively.
         SshAskpassRequire => "SSH_ASKPASS_REQUIRE", PaneEnvPolicy::Allowed,
         /// `ITERM_SESSION_ID`: an outer-terminal handle, removed from panes.
         ItermSessionId => "ITERM_SESSION_ID", PaneEnvPolicy::Scrubbed,
@@ -467,7 +468,7 @@ impl EnvVar {
             | Self::WaylandDisplay
             | Self::Display
             | Self::NoColor => EnvKind::Presence,
-            Self::SheprStartupCwd => EnvKind::Handoff,
+            Self::SheprStartupCwd | Self::SheprAskpass => EnvKind::Handoff,
             Self::Shell
             | Self::Path
             | Self::GitCeilingDirectories
@@ -918,6 +919,7 @@ mod tests {
             (EnvVar::SheprEnv, "SHEPR_ENV", Text),
             (EnvVar::SheprBuildProfile, "SHEPR_BUILD_PROFILE", Text),
             (EnvVar::SheprStartupCwd, "SHEPR_STARTUP_CWD", Handoff),
+            (EnvVar::SheprAskpass, "SHEPR_ASKPASS", Handoff),
             (EnvVar::SheprLog, "SHEPR_LOG", Text),
             (
                 EnvVar::SheprDebugOscEvidence,

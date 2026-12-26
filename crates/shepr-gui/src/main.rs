@@ -2,6 +2,7 @@
 mod fonts;
 mod input;
 mod limits;
+mod login;
 mod session;
 mod sidebar;
 mod tabs;
@@ -41,6 +42,7 @@ struct Desktop {
     painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
     focus: gpui::FocusHandle,
     marked: String,
+    secret: String,
     scroll: Point<f32>,
     actions: session::Sender,
     display: Display,
@@ -95,6 +97,13 @@ impl Desktop {
                         {
                             this.sidebar_scroll.scroll_to_item(index);
                         }
+                        if this.display.dialog.as_ref().map(std::sync::Arc::as_ptr)
+                            != display.dialog.as_ref().map(std::sync::Arc::as_ptr)
+                        {
+                            this.secret.clear();
+                            this.marked.clear();
+                            this.painted.replace(None);
+                        }
                         this.display = display;
                         cx.notify();
                     })
@@ -113,6 +122,7 @@ impl Desktop {
             painted: Default::default(),
             focus,
             marked: String::new(),
+            secret: String::new(),
             scroll: Default::default(),
             actions,
             display,
@@ -133,8 +143,11 @@ impl Render for Desktop {
             self.strip.resized();
             let _result = self.actions.send(Action::Resize(grid));
         }
+        if let Some(dialog) = &self.display.dialog {
+            return self.dialog(dialog, cx);
+        }
         let panes = self.panes(metrics, cx);
-        if self.display.surface.is_none() {
+        if self.display.nav.machines.is_empty() {
             return panes;
         }
         let viewport = window.viewport_size();
@@ -159,6 +172,7 @@ impl Render for Desktop {
             });
         div()
             .size_full()
+            .font_family(terminal::FAMILY)
             .flex()
             .text_color(rgb(terminal::FOREGROUND))
             .child(rail)
@@ -185,6 +199,7 @@ impl Desktop {
         let d = &self.display;
         let mut root = div()
             .size_full()
+            .font_family(terminal::FAMILY)
             .bg(rgb(terminal::BACKGROUND))
             .text_color(rgb(terminal::FOREGROUND));
         if let Some(surface) = &d.surface {
@@ -323,7 +338,14 @@ impl Desktop {
         root
     }
 }
-fn main() {
+fn main() -> std::process::ExitCode {
+    if let Some(result) = login::helper() {
+        return if result.is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     gpui_platform::application().run(|cx: &mut App| {
         fonts::install(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
@@ -349,4 +371,5 @@ fn main() {
         })
         .detach();
     });
+    std::process::ExitCode::SUCCESS
 }

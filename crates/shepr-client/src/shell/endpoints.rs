@@ -56,6 +56,8 @@ pub enum MachineState {
     Offline,
     /// SSH refused the client's credentials: someone has to log in.
     NeedsLogin,
+    /// The window can ask OpenSSH to show an unknown key for verification.
+    HostKey,
     /// The machine answered and cannot be used until it is repaired there.
     Unavailable,
 }
@@ -91,9 +93,8 @@ impl MachineState {
                     Self::Offline
                 }
                 FailureDisposition::Retry => Self::Connecting,
-                FailureDisposition::HostKey
-                | FailureDisposition::Incompatible
-                | FailureDisposition::Repair => Self::Unavailable,
+                FailureDisposition::HostKey => Self::HostKey,
+                FailureDisposition::Incompatible | FailureDisposition::Repair => Self::Unavailable,
             },
         }
     }
@@ -102,7 +103,7 @@ impl MachineState {
         match self {
             Self::NotRunning => Some(MachineAction::Connect),
             Self::DifferentBuild => Some(MachineAction::Restart),
-            Self::NeedsLogin => Some(MachineAction::Retry),
+            Self::NeedsLogin | Self::HostKey => Some(MachineAction::Retry),
             Self::Connecting
             | Self::Starting
             | Self::Stopping
@@ -113,7 +114,7 @@ impl MachineState {
     }
 
     /// The entry's text.
-    pub(in crate::shell) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Connecting => "Connecting...",
             Self::NotRunning => "Connect",
@@ -123,6 +124,7 @@ impl MachineState {
             Self::Restarting => "Restarting...",
             Self::Offline => "Offline",
             Self::NeedsLogin => "Needs SSH login",
+            Self::HostKey => "Verify host key",
             Self::Unavailable => "Unavailable",
         }
     }
@@ -139,7 +141,7 @@ impl MachineState {
             Self::NotRunning => ("○", palette.accent),
             Self::DifferentBuild => ("↻", palette.accent),
             Self::Offline => ("×", palette.overlay0),
-            Self::NeedsLogin | Self::Unavailable => ("!", palette.red),
+            Self::NeedsLogin | Self::HostKey | Self::Unavailable => ("!", palette.red),
         }
     }
 }
@@ -531,7 +533,12 @@ impl ClientShellState {
             .iter_mut()
             .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
         {
-            endpoint.machine = state;
+            // The terminal keeps strict checking and retries after external repair.
+            endpoint.machine = if state == MachineState::HostKey && !self.config.native_window {
+                MachineState::Unavailable
+            } else {
+                state
+            };
         }
         // The navigate selection may sit on an entry whose action just went away.
         self.reconcile_navigate_machine_entry();
@@ -1297,9 +1304,9 @@ mod tests {
             ),
             (
                 EndpointFailure::ssh(SshFailureClass::HostKey, "Host key verification failed"),
-                MachineState::Unavailable,
-                "Unavailable",
-                None,
+                MachineState::HostKey,
+                "Verify host key",
+                Some(MachineAction::Retry),
             ),
             (
                 EndpointFailure::retry("connection closed"),

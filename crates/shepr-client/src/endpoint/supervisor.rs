@@ -206,6 +206,9 @@ impl ReconnectState {
 }
 
 pub(crate) struct EndpointSupervisors {
+    /// A window handles host trust itself. Strict background checks must
+    /// stay parked while its interactive login owns the shared control path.
+    pub(crate) window_login: bool,
     endpoints: HashMap<ClientEndpointId, ReconnectState>,
     /// The newest generation issued: the reserved launch generation until a
     /// background attempt takes its successor.
@@ -228,6 +231,7 @@ impl EndpointSupervisors {
         now: Instant,
     ) -> io::Result<Self> {
         let mut supervisors = Self {
+            window_login: false,
             endpoints: HashMap::new(),
             last_generation: Self::initial_local_generation(),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -507,7 +511,9 @@ impl EndpointSupervisors {
         if !self.record_status(endpoint_id, generation, status.into(), now) {
             return None;
         }
-        if failure.disposition() == shepr_launch::FailureDisposition::Authentication
+        if (failure.disposition() == shepr_launch::FailureDisposition::Authentication
+            || (self.window_login
+                && failure.disposition() == shepr_launch::FailureDisposition::HostKey))
             && let Some(state) = self.endpoints.get_mut(endpoint_id)
         {
             // A refused login is not retried by itself: each attempt offers every key
@@ -1109,6 +1115,32 @@ mod tests {
             Some(retry_at + INITIAL_RETRY_DELAY)
         );
         assert!(supervisors.supervises(&id));
+    }
+
+    #[test]
+    fn only_a_window_parks_for_host_key_confirmation() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let now = Instant::now();
+        for window in [false, true] {
+            let machine = machine();
+            let id = ClientEndpointId::Ssh(machine.label.clone());
+            let mut supervisors = supervisors_for(&env, &[machine], now);
+            supervisors.window_login = window;
+            supervisors
+                .endpoints
+                .get_mut(&id)
+                .expect("machine")
+                .generation = Some(generation(9));
+            let failure = shepr_launch::EndpointFailure::ssh(
+                shepr_launch::SshFailureClass::HostKey,
+                "Host key verification failed",
+            );
+            assert_eq!(
+                supervisors.record_failure(&id, generation(9), &failure, now),
+                Some(EndpointFailureStatus::Attention)
+            );
+            assert_eq!(supervisors.next_retry_deadline().is_none(), window);
+        }
     }
 
     /// A refused login is retried only when the operator asks: each automatic

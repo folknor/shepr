@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub(crate) struct Prepared {
     launch_now: std::time::Instant,
     initial: LocalAtLaunch,
-    supervisors: endpoint::EndpointSupervisors,
+    pub(crate) supervisors: endpoint::EndpointSupervisors,
     machines: Vec<shepr_config::MachineConfig>,
     local_failure_policy: endpoint::LocalFailurePolicy,
     /// `initial_host_geometry`'s geometry, bounded once

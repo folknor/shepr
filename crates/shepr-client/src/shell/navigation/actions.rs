@@ -315,6 +315,19 @@ impl ClientShellState {
     }
 
     pub(crate) fn receive_endpoint_unavailable(&mut self, notice: &EndpointNotice) -> bool {
+        // A window keeps the last canvas through a drop. Its own status
+        // covers the gap. A card in the next live frame would announce
+        // the failure only after the connection had recovered.
+        if self.config.native_window
+            && self.endpoints.choice().live().is_none()
+            && matches!(
+                notice.kind,
+                crate::shell::EndpointNoticeKind::ConnectionLost(_)
+                    | crate::shell::EndpointNoticeKind::StatusFailure(_)
+            )
+        {
+            return true;
+        }
         self.push_endpoint_notice_at_boot(
             None,
             ClientEndpointNoticeKind::Unavailable,

@@ -2,7 +2,9 @@
 //! Only the worker reads the live session. Clicks carry the displayed generation.
 use crate::{Action, Desktop, terminal};
 use gpui::{Div, FontWeight, div, prelude::*, px, rgb};
-use shepr_client::{LocationTarget, WindowAction, WindowSession, WindowTarget};
+use shepr_client::{
+    ClientEndpointId, LocationTarget, MachineState, WindowAction, WindowSession, WindowTarget,
+};
 use shepr_protocol::{AgentStatus, PublicPaneId, WorkspaceId};
 use std::collections::HashMap;
 
@@ -15,6 +17,9 @@ pub(crate) struct Navigation {
 pub(crate) struct Machine {
     pub target: Option<WindowTarget>,
     pub selected: bool,
+    id: ClientEndpointId,
+    state: Option<MachineState>,
+    hint: String,
     preview: Option<LocationTarget>,
     label: String,
     pub spaces: Vec<Space>,
@@ -73,6 +78,13 @@ impl Navigation {
         for endpoint in session.endpoints() {
             let mut machine = Machine {
                 label: endpoint.label.to_owned(),
+                id: endpoint.id.clone(),
+                state: endpoint.machine,
+                hint: endpoint
+                    .diagnostic
+                    .filter(|_| endpoint.target.is_none())
+                    .unwrap_or_default()
+                    .to_owned(),
                 preview: endpoint.preview,
                 selected: endpoint.id == presented,
                 target: endpoint.target,
@@ -169,6 +181,7 @@ impl Render for Hint {
         _: &mut gpui::Context<'_, Self>,
     ) -> impl IntoElement {
         div()
+            .font_family(terminal::FAMILY)
             .p_2()
             .max_w(px(380.))
             .rounded_md()
@@ -221,9 +234,16 @@ impl Desktop {
     ) -> impl IntoElement {
         let sender = self.actions.clone();
         let target = m.target.clone();
+        let endpoint = m.id.clone();
+        let action = m
+            .state
+            .and_then(MachineState::action)
+            .filter(|_| id == LocationTarget::Machine);
         div()
             .id(gpui::SharedString::from(format!("{}-{id:?}", m.label)))
-            .tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
+            .when(!hint.is_empty(), |d| {
+                d.tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
+            })
             .flex_none()
             .px(px(10.))
             .py(px(5.))
@@ -232,11 +252,13 @@ impl Desktop {
             .when(m.preview == Some(id), |d| {
                 d.border_1().border_color(rgb(self.accent()))
             })
-            .when(target.is_some(), |d| {
+            .when(target.is_some() || action.is_some(), |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(0x334253)))
                     .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
-                        if let Some(target) = target.clone() {
+                        if let Some(action) = action {
+                            let _result = sender.send(Action::Machine(endpoint.clone(), action));
+                        } else if let Some(target) = target.clone() {
                             let _result =
                                 sender.send(Action::Dispatch(WindowAction::Navigate(target, id)));
                         }
@@ -264,12 +286,21 @@ impl Desktop {
                 .text_size(px(16.))
                 .when(m.selected, |d| d.text_color(rgb(self.accent())))
                 .child(title(m.label.clone()))
-                .child(muted().child(if m.target.is_some() {
-                    "Online"
-                } else {
-                    "Offline"
-                }));
-            list = list.child(self.row(m, LocationTarget::Machine, false, header, m.label.clone()));
+                .child(
+                    muted()
+                        .flex_none()
+                        .when(m.state.and_then(MachineState::action).is_some(), |d| {
+                            d.text_color(rgb(0x78d5bd))
+                        })
+                        .child(match m.state {
+                            Some(MachineState::NeedsLogin) => "Log in",
+                            Some(MachineState::DifferentBuild) => "Restart",
+                            Some(state) => state.label(),
+                            None if m.target.is_some() => "Online",
+                            None => "Offline",
+                        }),
+                );
+            list = list.child(self.row(m, LocationTarget::Machine, false, header, m.hint.clone()));
             for (i, w) in m.spaces.iter().enumerate() {
                 let heading = line()
                     .child(muted().flex_none().child((i + 1).to_string()))

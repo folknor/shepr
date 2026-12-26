@@ -40,11 +40,14 @@ mod ssh_options {
 
     /// Keep user config from replacing shepr's remote command or hiding SSH
     /// diagnostics, while still requiring an explicitly trusted host key.
-    pub(super) fn append_shepr_options(command: &mut Command) {
+    pub(super) fn append_shepr_options(command: &mut Command, mode: super::SshMode) {
         append(
             command,
             &[
-                STRICT_HOST_KEY_CHECKING,
+                match mode {
+                    super::SshMode::Window => "StrictHostKeyChecking=ask",
+                    _ => STRICT_HOST_KEY_CHECKING,
+                },
                 REMOTE_COMMAND_NONE,
                 LOG_LEVEL_ERROR,
             ],
@@ -219,6 +222,48 @@ pub struct SshAuthenticationCommand {
     _config: ManagedSshConfig,
 }
 
+impl SshAuthenticationCommand {
+    /// The managed config lives in a fresh private directory per login.
+    pub fn prompt_socket(&self) -> PathBuf {
+        self._config.options.config_path.with_file_name("askpass")
+    }
+}
+
+/// Force every question through the window's helper. Keep the config owner
+/// alive until the child exits, just as for terminal authentication.
+pub fn window_authentication_command(
+    paths: &shepr_paths::AppPaths,
+    target: &SshTarget,
+    helper: &Path,
+) -> io::Result<SshAuthenticationCommand> {
+    let config = write_managed_ssh_config(target, SshControlDir::runtime(paths)?)?;
+    Ok(window_command_with_config(target, helper, config))
+}
+
+fn window_command_with_config(
+    target: &SshTarget,
+    helper: &Path,
+    config: ManagedSshConfig,
+) -> SshAuthenticationCommand {
+    use shepr_core::env::{ChildEnv, EnvVar};
+    let command = ssh_invocation(target, &config.options, SshMode::Window);
+    let mut login = SshAuthenticationCommand {
+        command,
+        _config: config,
+    };
+    let socket = login.prompt_socket();
+    login
+        .command
+        .env(ChildEnv::SshAskpassRequire, "force")
+        .env(ChildEnv::SshAskpass, helper)
+        .env(EnvVar::SheprAskpass, socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .arg("exit");
+    login
+}
+
 pub fn ssh_authentication_command(
     paths: &shepr_paths::AppPaths,
     target: &SshTarget,
@@ -248,7 +293,7 @@ fn authentication_command_with_config(
 /// A configured machine's ssh, always in BatchMode: its commands do not open
 /// authentication prompts. An agent can still wait for security-key presence
 /// until the bounded command timeout; preflight then tries foreground SSH.
-/// Interactive authentication goes through [`ssh_authentication_command`].
+/// Interactive authentication uses a dedicated terminal or window command.
 pub(crate) struct RemoteSsh {
     target: SshTarget,
     managed_config: ManagedSshConfig,
@@ -438,6 +483,8 @@ pub(crate) enum SshMode {
     Batch,
     /// The startup login command, which may ask for authentication.
     Interactive,
+    /// Only a window with its own confirmation dialog may ask about an unknown key.
+    Window,
 }
 
 /// The one place an `ssh` command line is assembled: the managed config and
@@ -451,29 +498,25 @@ pub(crate) fn ssh_invocation(
 ) -> Command {
     let mut command = ssh_command();
     apply_managed_ssh_options(&mut command, options);
-    ssh_options::append_shepr_options(&mut command);
-    match mode {
-        SshMode::Batch => ssh_options::append(
-            &mut command,
-            &[
-                ssh_options::BATCH_MODE_YES,
-                &format!(
-                    "NumberOfPasswordPrompts={}",
-                    crate::limits::SSH_NO_PASSWORD_PROMPTS
-                ),
-            ],
+    ssh_options::append_shepr_options(&mut command, mode);
+    let (batch, prompts) = match mode {
+        SshMode::Batch => (
+            ssh_options::BATCH_MODE_YES,
+            crate::limits::SSH_NO_PASSWORD_PROMPTS,
         ),
-        SshMode::Interactive => ssh_options::append(
-            &mut command,
-            &[
-                ssh_options::BATCH_MODE_NO,
-                &format!(
-                    "NumberOfPasswordPrompts={}",
-                    crate::limits::SSH_AUTHENTICATION_PASSWORD_PROMPTS
-                ),
-            ],
+        SshMode::Interactive => (
+            ssh_options::BATCH_MODE_NO,
+            crate::limits::SSH_AUTHENTICATION_PASSWORD_PROMPTS,
         ),
-    }
+        SshMode::Window => (
+            ssh_options::BATCH_MODE_NO,
+            crate::limits::SSH_WINDOW_PASSWORD_PROMPTS,
+        ),
+    };
+    ssh_options::append(
+        &mut command,
+        &[batch, &format!("NumberOfPasswordPrompts={prompts}")],
+    );
     ssh_options::append_connection_bounds(&mut command);
     command.arg("-T");
     target.append_to(&mut command);

@@ -96,12 +96,13 @@ impl WindowSession {
     ) -> Result<Self, ClientRunError> {
         let grid = crate::terminal_geometry::bounded_cell_geometry(grid);
         let mouse_capture = config.ui().mouse_capture;
-        let (prepared, ()) =
+        let (mut prepared, ()) =
             Prepared::connect(config.paths(), machines, connectors, mouse_capture, || {
                 Ok(((), grid, size(grid)))
             })?;
         let mut shell_config = ClientShellConfig::from_validated_config(config);
         shell_config.native_window = true;
+        prepared.supervisors.window_login = true;
         let mut state = prepared.state(
             shell_config,
             Window {

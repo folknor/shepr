@@ -27,4 +27,7 @@ pub use machine_ssh::{ConnectMode, MachineSshConnection, MachineSshConnector, Se
 pub use preflight::{AuthenticationError, MachineCheck, MachineSshPreflight, PreflightOutcome};
 pub use relay::RemoteBridgeOutcome;
 pub use server_wait::{ServerWaitEnd, wait_for_server};
-pub use ssh::{release_ssh_resources_before_exit, ssh_authentication_command, ssh_check_command};
+pub use ssh::{
+    release_ssh_resources_before_exit, ssh_authentication_command, ssh_check_command,
+    window_authentication_command,
+};

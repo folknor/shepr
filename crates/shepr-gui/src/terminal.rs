@@ -16,7 +16,7 @@ use shepr_protocol::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-const FAMILY: &str = "JetBrains Mono";
+pub(super) const FAMILY: &str = "JetBrains Mono";
 
 use crate::limits::{FONT_SIZE, LINE_HEIGHT};
 
