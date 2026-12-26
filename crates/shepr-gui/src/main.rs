@@ -226,7 +226,9 @@ impl Desktop {
         if let Some(dialog) = &self.display.dialog {
             return self.dialog(dialog, cx);
         }
-        if self.display.nav.machines.is_empty() || self.display.question.is_some() {
+        if (self.display.nav.machines.is_empty() && !self.master.open)
+            || self.display.question.is_some()
+        {
             let root = self.panes(metrics, cx, true);
             return self.with_voice(self.with_layout_error(root, viewport), cx);
         }
@@ -429,13 +431,14 @@ impl Desktop {
             }
         } else {
             self.painted.replace(None);
-            if self.menus.open() {
-                // The palette owns typing as soon as Commands is clicked,
-                // including the frame before the worker returns the canvas.
+            // Master and layout recovery must work before the first frame
+            // and during a disconnect. Keep restart decisions modal.
+            if d.question.is_none() {
                 root = self.keys(root, cx);
+            } else {
+                root = root.track_focus(&self.focus);
             }
             root = root
-                .track_focus(&self.focus)
                 .flex()
                 .flex_col()
                 .justify_center()

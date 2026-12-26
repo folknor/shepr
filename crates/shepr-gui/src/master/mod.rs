@@ -312,7 +312,7 @@ impl Master {
                 let Ok((ready, selected)) = this.read_with(cx, |d, _| {
                     let m = &d.master;
                     (
-                        !d.display.nav.machines.is_empty(),
+                        m.open || !d.display.nav.machines.is_empty(),
                         m.chats
                             .get(m.active)
                             .filter(|_| m.open)
