@@ -1165,7 +1165,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-gui-layer"
 from = "shepr-gui"
-allow = ["gpui", "gpui_platform", "shepr-client"]
+allow = ["gpui", "gpui_platform", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "tokio"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument

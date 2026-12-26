@@ -5,6 +5,8 @@ import argparse
 import os
 import secrets
 import select
+import shutil
+import tarfile
 import subprocess
 import tempfile
 import time
@@ -67,6 +69,7 @@ def capture(binary, env, output):
                                   capture_output=True, text=True)
             if "Map State: IsViewable" in info.stdout:
                 # Mapping precedes the first software-rendered frame.
+                time.sleep(1)
                 subprocess.run(["import", "-silent", "-window", "shepr", str(output)],
                                env=env, check=True, timeout=10)
                 colors = subprocess.check_output(["identify", "-format", "%k", output])
@@ -76,23 +79,55 @@ def capture(binary, env, output):
         raise SystemExit("No painted shepr window within 30 seconds")
 
 
-def desktop(binary):
-    # Send only a disposable executable. The user manager supplies the desktop
-    # session environment and bounds the lifetime even if SSH disconnects.
+@contextmanager
+def private_server(directory, env):
+    # The GUI launches its own sibling. Only this launch and the matching
+    # local stop command see the private socket, config and saved session.
+    env = {k: v for k, v in env.items() if not k.startswith("SHEPR_")}
+    if env.get("WAYLAND_DISPLAY"):
+        env["WAYLAND_DISPLAY"] = os.path.join(env["XDG_RUNTIME_DIR"], env["WAYLAND_DISPLAY"])
+    env.update(HOME=str(directory), SHELL="/bin/bash", XDG_RUNTIME_DIR=str(directory),
+               XDG_STATE_HOME=str(directory / "state"), XDG_CONFIG_HOME=str(directory / "config"),
+               XDG_DATA_HOME=str(directory / "data"), XDG_CACHE_HOME=str(directory / "cache"))
+    try:
+        yield env
+    finally:
+        stop = subprocess.run([directory / "shepr", "stop"], env=env, timeout=15)
+        if stop.returncode != 4:  # Already stopped.
+            stop.check_returncode()
+
+
+def on_desktop(directory):
+    with private_server(directory, os.environ) as env:
+        with running([directory / "shepr-gui"], env=env) as gui:
+            try:
+                gui.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                return
+            if gui.returncode:
+                raise SystemExit(gui.returncode)
+
+
+def desktop(directory):
+    # Bound the whole process group even if SSH disconnects.
     command = """set -eu
 cd "$HOME/Programs/shepr"
 mkdir -p .reports/gui
 dir=$(mktemp -d "$PWD/.reports/gui/run.XXXXXXXX")
-trap 'rm -f "$dir/shepr-gui"; rmdir "$dir"' EXIT
-cat > "$dir/shepr-gui"
-chmod 700 "$dir/shepr-gui"
+trap 'rm -rf -- "$dir"' EXIT
+tar -xf - -C "$dir"
 systemd-run --user --quiet --wait --pipe --collect --working-directory="$PWD" \
-    --property=RuntimeMaxSec=30 --property=TimeoutStopSec=3 \
-    timeout --kill-after=3 20 "$dir/shepr-gui" || test "$?" = 124
+    --property=RuntimeMaxSec=45 --property=TimeoutStopSec=3 \
+    python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import preview_gui as p; p.on_desktop(p.Path(sys.argv[1]))' "$dir"
 """
-    with open(binary, "rb") as executable:
+    bundle = directory / "preview.tar"
+    with tarfile.open(bundle, "w") as archive:
+        for name in ("shepr", "shepr-gui", "shepr-server"):
+            archive.add(directory / name, arcname=name)
+        archive.add(__file__, arcname="preview_gui.py")
+    with bundle.open("rb") as stream:
         subprocess.run(["ssh", "-F", Path.home() / ".ssh/config", "-o", "BatchMode=yes",
-                        "-C", "plantasjen", command], stdin=executable, check=True)
+                        "-C", "plantasjen", command], stdin=stream, check=True)
 
 
 def main():
@@ -105,18 +140,22 @@ def main():
     if args.desktop:
         # bygg's native AVX-512 instructions fault on plantasjen's Zen 3.
         build_env["RUSTFLAGS"] = "-Ctarget-cpu=x86-64-v3 -Cstrip=debuginfo"
-    binary = subprocess.check_output(["brokkr", "build", "--debug", "shepr-gui"],
-                                     env=build_env, text=True).strip()
-    if args.desktop:
-        desktop(binary)
-        return
     REPORTS.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=REPORTS) as directory, display(directory) as env:
-        image = Path(directory) / "preview.png"
-        capture(binary, env, image)
-        destination = REPORTS / image.name
-        image.replace(destination)
-        print(destination)
+    with tempfile.TemporaryDirectory(dir=REPORTS) as temp:
+        directory = Path(temp)
+        for name in ("shepr", "shepr-server", "shepr-gui"):
+            binary = subprocess.check_output(["brokkr", "build", "--debug", name],
+                                             env=build_env, text=True).strip()
+            shutil.copy(binary, directory / name)
+        if args.desktop:
+            desktop(directory)
+            return
+        with display(temp) as env, private_server(directory, env) as private:
+            image = directory / "preview.png"
+            capture(directory / "shepr-gui", private, image)
+            destination = REPORTS / image.name
+            image.replace(destination)
+            print(destination)
 
 
 if __name__ == "__main__":

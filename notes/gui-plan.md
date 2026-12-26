@@ -55,6 +55,11 @@ Clones in `research/`, which git ignores. Read them, never edit them.
 - `straumr`: the owner's pure-Rust TLS, HTTP, WebSocket and SFTP stack. Prefer
   it to a third-party crate where new code needs one of those.
 
+`straumr` and `rost` are on crates.io with releases lagging behind git. Use the
+release where it has what is needed, else a git dependency pinned to a `rev`,
+to be replaced by the release once that catches up. The owner expects `straumr`
+0.0.2 on 2026-12-27 or 28.
+
 If code is taken from a project, its licence must allow it and its notice
 requirements must be met.
 
@@ -67,7 +72,7 @@ requirements must be met.
   It needs Xvfb, xauth, xwininfo, import, identify and the lavapipe ICD.
   Never commit a screenshot. A UI change is done when it has been seen working.
 - For Wayland, fractional scale, real GPU, IME or microphone checks, use
-  `scripts/preview_gui.py --desktop`. It sends the debug executable over SSH
+  `scripts/preview_gui.py --desktop`. It sends matching debug binaries over SSH
   to a disposable directory under `.reports/gui/` on plantasjen and opens it
   in the owner's desktop session for up to 20 seconds. It takes no screenshot.
   Capture only the GUI window where the desktop permits it, never the desktop.
@@ -101,8 +106,6 @@ requirements must be met.
 
 In order. Later ones may be reordered or split as the work shows more.
 
-3. `GUI-ATTACH`. The GUI attaches to the local server, starting it as the TUI
-   does, and holds a live connection with the same failure handling.
 4. `GUI-TERM`. Draw a live pane surface: cells, colours, attributes, cursor,
    wide characters, glyph fallback, box drawing, crisp at fractional scale.
 5. `GUI-INPUT`. Keyboard, mouse, paste, IME, selection, copy and scrollback in
@@ -129,7 +132,8 @@ In order. Later ones may be reordered or split as the work shows more.
    real identity, never on host or on equal numbers, and never expose a token.
    The owner thinks t3code does usage better than shepr: start by comparing it
    with `shepr-usage`, both how the numbers are got and how they are shown, and
-   take what is better. bz tickets shepr#6 and shepr#8 bear on this.
+   take what is better. `straumr` replaces the system `curl` here. bz tickets
+   shepr#6 and shepr#8 bear on this.
 10. `GUI-TABS`. The tab strip per machine: switch, create, close, rename,
     reorder, agent state on each tab, remembered selection per machine.
 11. `LUA-HOST`. Embed dellingr: what a layout script can see and return, its
@@ -157,7 +161,8 @@ In order. Later ones may be reordered or split as the work shows more.
     settle when syncing may happen without asking.
 21. `VOICE-ENGINE`. Compare dictation in t3code and fylgja, then build capture
     and recognition on røst and its model: where the model runs and lives, how it
-    loads, latency.
+    loads, latency. Confirm first that røst serves as a library here; if it lacks
+    something, say what it would have to expose rather than copying its code.
 22. `VOICE-UI`. Push-to-talk into the focused pane or the master, with
     recording state, partial text if røst can give it, and cancel.
 23. `GUI-PERF`. Measure and fix: many panes with busy output, idle cost, memory,
@@ -249,3 +254,21 @@ In order. Later ones may be reordered or split as the work shows more.
   typed into two panes after a split, resized, detached and reattached,
   verified both outputs and stopped that server. Inspected the unchanged
   Xvfb preview. No live SSH, desktop or window-to-dev-server trial.
+
+### `GUI-ATTACH`
+
+- The GPUI window owns one local worker. It resolves the same profile and
+  config as the TUI, offers a boot-specific restart with explicit buttons,
+  ensures a sibling server and drives WindowSession until exit or close.
+  A watch channel coalesces presentation. Window release closes and joins
+  the worker, including during a prompt. Failures stay visible in the window.
+  No fleet, input or clipboard yet. No change to the TUI.
+- The preview stages matching debug GUI, CLI and server snapshots. Use a
+  private HOME, XDG roots and bash, remove inherited pane markers, and stop
+  with the staged CLI. Wayland needs an absolute display socket when
+  replacing the runtime root. Did not run the new remote path.
+- Saw the local Xvfb attachment to a fresh private server, showing bygg,
+  one pane and a paired 106 by 30 surface. Separately resized to 90 by
+  24, closed normally with WM_DELETE_WINDOW, attached again to the same
+  server PID, stopped the server and saw the shutdown reason. Both windows
+  exited cleanly. Did not exercise an actual build mismatch or restart.

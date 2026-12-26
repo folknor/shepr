@@ -5028,6 +5028,12 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "shepr-client",
+ "shepr-config",
+ "shepr-core",
+ "shepr-launch",
+ "shepr-paths",
+ "tokio",
 ]
 
 [[package]]
