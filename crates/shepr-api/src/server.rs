@@ -33,7 +33,7 @@ impl Drop for ServerHandle {
         // check of the socket file. Connect to it once while the socket file
         // is still ours; the accept returns, the thread sees `running` false
         // and exits, dropping the listener. Only then is joining safe.
-        let woke = socket_file
+        let can_join = socket_file
             .as_ref()
             .is_some_and(|file| self.wake_listener(file));
 
@@ -44,7 +44,7 @@ impl Drop for ServerHandle {
         }
 
         if let Some(thread) = self.thread.take() {
-            if woke {
+            if can_join {
                 // Bounded by one accept-failure backoff (at most a second).
                 if thread.join().is_err() {
                     shepr_platform::structured_log!(
@@ -75,13 +75,16 @@ impl ServerHandle {
     /// Unblocks the listener's `accept` with a throwaway connection. Skipped
     /// when the socket path no longer names this listener's socket (removed,
     /// or replaced by another server), since connecting would then reach
-    /// somebody else. Returns whether the wake-up connection was made.
+    /// somebody else. Returns whether it is safe to join the listener.
     fn wake_listener(&self, socket_file: &shepr_platform::ipc::OwnedSocketFile) -> bool {
         if !socket_file.is_still_ours() {
             return false;
         }
         match shepr_platform::ipc::connect_local_stream(self.socket.path()) {
             Ok(_stream) => true,
+            // It can see the stop flag and close the socket before we
+            // connect, while still holding its other thread resources.
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => true,
             Err(err) => {
                 debug!(error = %err, "could not wake server listener for shutdown");
                 false
