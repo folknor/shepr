@@ -21,6 +21,7 @@ resolver = "3"
 # version's API (read its source in the cargo registry, at
 # ~/.cargo/registry/src/*/alacritty_terminal-<version>/).
 alacritty_terminal = { version = "=0.26.0", default-features = false }
+anyhow = "1"
 base64 = "0.23.1"
 bytes = "1"
 # clap is the CLI parser (src/cli/spec.rs). error-context makes usage errors

@@ -31,11 +31,13 @@ pub(crate) enum Topic {
     Clipboard,
     /// The two config files and every setting (docs/config.md).
     Config,
+    /// Lua window layout contract (docs/layout.md).
+    Layout,
 }
 
 impl Topic {
     /// Every topic, in listing order.
-    const ALL: &'static [Self] = &[Self::Clipboard, Self::Config];
+    const ALL: &'static [Self] = &[Self::Clipboard, Self::Config, Self::Layout];
 
     /// The name typed on the command line and shown in the listing. The value
     /// parser is built from these names, so the listing and the parser cannot
@@ -44,6 +46,7 @@ impl Topic {
         match self {
             Self::Clipboard => "clipboard",
             Self::Config => "config",
+            Self::Layout => "layout",
         }
     }
 
@@ -53,6 +56,7 @@ impl Topic {
             Self::Clipboard => {
                 "copying from panes, both selections, and how text reaches the clipboard"
             }
+            Self::Layout => "Lua window layouts, widgets, sizing and limits",
             Self::Config => {
                 "client.toml and server.toml: where they live, who reads them, every setting"
             }
@@ -66,6 +70,7 @@ impl Topic {
         match self {
             Self::Clipboard => include_str!("../../docs/clipboard.md"),
             Self::Config => include_str!("../../docs/config.md"),
+            Self::Layout => include_str!("../../docs/layout.md"),
         }
     }
 
@@ -143,6 +148,7 @@ mod tests {
             match self {
                 Self::Clipboard => "docs/clipboard.md",
                 Self::Config => "docs/config.md",
+                Self::Layout => "docs/layout.md",
             }
         }
     }

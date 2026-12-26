@@ -541,6 +541,26 @@ fn exit_status_from_waitid(
     Some(std::process::ExitStatus::from_raw(raw))
 }
 
+/// Apply hard limits inside a disposable worker before reading its input.
+/// The CPU limit also bounds an orphan if the supervisor exits abruptly.
+pub fn limit_worker(address_bytes: u64, cpu_seconds: u64) -> std::io::Result<()> {
+    for (resource, value) in [
+        (libc::RLIMIT_AS, address_bytes),
+        (libc::RLIMIT_CPU, cpu_seconds),
+        (libc::RLIMIT_CORE, 0),
+    ] {
+        let limit = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        // SAFETY: setrlimit reads a valid rlimit for the duration of the call.
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) fn session_and_tty_from_stat(stat: &str) -> Option<(i32, i32)> {
     ProcStat::parse(stat).map(|stat| (stat.session.as_pid_t(), stat.tty_nr))

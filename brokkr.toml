@@ -870,6 +870,7 @@ packages = [
     "shepr-gui",
     "shepr-integration",
     "shepr-launch",
+    "shepr-layout",
     "shepr-mux",
     "shepr-palette-preview",
     "shepr-paths",
@@ -1160,6 +1161,13 @@ name = "shepr-binary-layer"
 from = "shepr"
 allow = ["clap", "owo-colors", "pulldown-cmark", "serde", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-detect", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-remote"]
 kinds = ["normal"]
+
+# A supervised layout worker returns plain data and never links the GUI.
+[[dependency_rule]]
+name = "shepr-layout-layer"
+from = "shepr-layout"
+allow = ["anyhow", "dellingr", "serde", "serde_json", "shepr-platform"]
+kinds = ["normal", "build"]
 
 # Microphone and local speech models belong only to desktop dictation.
 [[dependency_rule]]

@@ -1,0 +1,15 @@
+[package]
+name = "shepr-layout"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+dellingr = "=0.8.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+shepr-platform = { path = "../shepr-platform" }
+
+[lints]
+workspace = true
