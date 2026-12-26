@@ -96,6 +96,7 @@ pub(crate) enum DefaultWorkspace {
 pub(crate) struct App {
     state: AppState,
     master: Option<master::Worker>,
+    master_approve_all: bool,
     drive: drive::Sessions,
     clock: AppClock,
     terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry,
@@ -235,6 +236,7 @@ impl App {
             pane_teardowns,
             pane_launcher,
             master: None,
+            master_approve_all: config.session().master_approve_all,
             paths,
             restore_notice,
             usage: None,

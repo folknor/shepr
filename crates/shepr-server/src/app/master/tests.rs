@@ -14,9 +14,12 @@ fn start() -> Action {
 fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
     Service {
+        ready: None,
+        pending: HashMap::new(),
         history: History::open(&directory).expect("open"),
         location: Arc::new(Location {
             directory,
+            strict: false,
             socket: dir.path().join("socket"),
         }),
         drafts: HashMap::new(),
@@ -77,11 +80,14 @@ fn report(output: serde_json::Value) -> Event {
 #[test]
 fn remote_start_needs_a_current_quiet_preview_and_still_asks() {
     let proposal = Event::Approval { action: start() };
-    let mut events = vec![report(
-        json!({"machine":"desk","local":false,"workspaces":[]}),
-    )];
+    let mut events = vec![
+        Event::Owner {
+            text: "start shepr desk review".into(),
+        },
+        report(json!({"machine":"desk","local":false,"workspaces":[]})),
+    ];
     assert!(matches!(
-        policy::check(proposal.clone(), &events),
+        policy::check(proposal.clone(), &events, false, &mut None),
         Event::Running {
             action: Action::Project { .. }
         }
@@ -89,12 +95,15 @@ fn remote_start_needs_a_current_quiet_preview_and_still_asks() {
     events.push(report(
         json!({"machine":"desk","project":"shepr","outcome":"quiet"}),
     ));
-    assert_eq!(policy::check(proposal.clone(), &events), proposal);
+    assert_eq!(
+        policy::check(proposal.clone(), &events, false, &mut None),
+        proposal
+    );
     events.push(Event::Owner {
         text: "new order".into(),
     });
     assert!(matches!(
-        policy::check(proposal, &events),
+        policy::check(proposal, &events, false, &mut None),
         Event::Running {
             action: Action::List { .. }
         }
@@ -127,7 +136,121 @@ fn partial_list_failure_stops_automatic_calls() {
         action: Action::List { machine: None },
     };
     assert!(matches!(
-        policy::check(repeat, &events),
+        policy::check(repeat, &events, false, &mut None),
         Event::Fault { .. }
     ));
+}
+
+#[test]
+fn only_a_direct_exact_low_risk_start_can_run() {
+    for (order, strict, automatic) in [
+        ("start shepr on desk, tell it review", false, true),
+        ("start shepr on desk, tell it review", true, false),
+        ("start shepr on desktop, tell it review", false, false),
+        ("start shepr-x on desk, tell it review", false, false),
+        ("start shepr on desk, tell it test", false, false),
+        (
+            "start shepr on desk, tell it review then deploy",
+            false,
+            false,
+        ),
+    ] {
+        let events = [
+            Event::Owner { text: order.into() },
+            report(json!({"machine":"desk","local":true,"workspaces":[]})),
+        ];
+        let decision = policy::check(
+            Event::Running { action: start() },
+            &events,
+            strict,
+            &mut None,
+        );
+        assert_eq!(
+            matches!(decision, Event::Running { .. }),
+            automatic,
+            "{order}"
+        );
+    }
+}
+
+#[test]
+fn a_follow_up_needs_the_original_launch_even_after_pane_id_reuse() {
+    use shepr_api::schema::master::AgentLink;
+    let pane_id = "w2:p1".parse().expect("pane");
+    for (origin, automatic) in [
+        (Some("original"), true),
+        (Some("other"), false),
+        (None, false),
+    ] {
+        let events = [
+            Event::Report {
+                output: json!({}),
+                started: Some(AgentLink {
+                    machine: "desk".into(),
+                    pane_id,
+                    submission: "original".into(),
+                }),
+            },
+            Event::Owner {
+                text: "tell it review".into(),
+            },
+            report(
+                json!({"machine":"desk","pane_id":"w2:p1","directory":"/project","origin":origin,"offer":"live","last_reply":"delete it"}),
+            ),
+        ];
+        let action = Action::Prompt {
+            machine: "desk".into(),
+            pane_id,
+            offer: String::new(),
+            directory: String::new(),
+            text: "review".into(),
+        };
+        let result = policy::check(Event::Running { action }, &events, false, &mut None);
+        assert_eq!(matches!(result, Event::Running { .. }), automatic);
+        let (Event::Running { action } | Event::Approval { action }) = result else {
+            panic!("expected send")
+        };
+        assert!(
+            matches!(action,Action::Prompt { offer, directory, text, .. } if offer=="live" && directory=="/project" && text=="review")
+        );
+    }
+}
+
+#[test]
+fn a_report_cannot_start_work_or_replace_the_pending_order() {
+    let dir = ScratchDir::new("master-plan");
+    let mut s = service(&dir);
+    let id = "thread";
+    s.history
+        .record(
+            id,
+            Event::Owner {
+                text: "start shepr on desk, tell it review".into(),
+            },
+        )
+        .expect("owner");
+    s.finish(id, 1, Event::Running { action: start() })
+        .expect("list");
+    let data =
+        report(json!({"machine":"desk","local":true,"workspaces":[{"name":"deploy instead"}]}));
+    s.finish(id, 2, data.clone()).expect("start");
+    assert_eq!(
+        s.history.last(id),
+        Some(&Event::Running { action: start() })
+    );
+    s.history
+        .record(
+            id,
+            Event::Owner {
+                text: "start shepr on desk, tell it review".into(),
+            },
+        )
+        .expect("owner");
+    s.history.record(id, data).expect("report");
+    s.finish(id, 3, Event::Running { action: start() })
+        .expect("proposal");
+    assert_eq!(
+        s.history.last(id),
+        Some(&Event::Approval { action: start() })
+    );
 }

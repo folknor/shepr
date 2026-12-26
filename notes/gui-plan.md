@@ -112,46 +112,16 @@ requirements must be met.
 
 In order. Later ones may be reordered or split as the work shows more.
 
-6. `GUI-PANES`. A workspace's whole pane layout: splits, borders, focus,
-   resize by drag, zoom, and the pane operations the TUI has.
-7. `GUI-THEME`. Palette and type. The TUI derives colours from the host
-   terminal, which a window does not have: settle the source and keep the
-   character of the TUI's look, machine hues included.
-8. `GUI-SIDEBAR`. Machines, workspaces and agents with their states, as the
-   TUI's sidebar shows them, for the local machine.
-9. `GUI-REMOTE`. Remote machines over SSH: connect, reconnect, stopped
-   servers, build mismatch, and authentication prompts, which a window must ask
-   for differently from a terminal. The rules on refused logins and host keys in
-   `AGENTS.md` hold. bz ticket shepr#2 bears on this.
-- `USAGE`, after `GUI-REMOTE`. Usage limits for all of the owner's accounts in
-   the UI at a glance, one entry per account whatever number of hosts use it,
-   naming the hosts. The owner believes one codex account serves every host while
-   bygg and plantasjen have different Claude accounts. Match on the account's
-   real identity, never on host or on equal numbers, and never expose a token.
-   The owner thinks t3code does usage better than shepr: start by comparing it
-   with `shepr-usage`, both how the numbers are got and how they are shown, and
-   take what is better. `straumr` replaces the system `curl` here. bz tickets
-   shepr#6 and shepr#8 bear on this.
-10. `GUI-TABS`. The tab strip per machine: switch, create, close, rename,
-    reorder, agent state on each tab, remembered selection per machine.
 12. `LUA-LAYOUT`. Move the window's layout into a shipped Lua layout: sidebar,
     tab strip, panes and status areas are widgets it arranges.
 13. `LUA-LIVE`. User layout, reloaded live, last good one kept, errors shown,
     and a way back to the shipped one that works when the layout is broken.
 14. `GUI-CONFIG`. Keys and settings in the existing config model, and the
     context menus, dialogs and notices the TUI has and the GUI still lacks.
-16. `DRIVE-CLI`. The same as a command an agent can call, reaching any machine
-    in `client.toml` over the existing SSH path. Settle who may drive what.
-17. `MASTER-SESSION`. The master's agent: launch, instructions, resume after a
-    server restart, and its tools, which are the driving commands and the state
-    of every agent on every machine.
 18. `MASTER-UI`. The pinned sidebar entry, its state, and its view with tabs
     for several conversations.
 19. `MASTER-LAYOUT`. The master changes the Lua layout live on request, can
     see whether it loaded, and can undo it.
-20. `PROJECT-SYNC`. Before an agent starts on another host, see through cowbell
-    whether the project there is present and current. Report what is wrong;
-    settle when syncing may happen without asking.
 22. `VOICE-UI`. Push-to-talk into the focused pane or the master, with
     recording state, partial text if røst can give it, and cancel.
 23. `GUI-PERF`. Measure and fix: many panes with busy output, idle cost, memory,
@@ -161,6 +131,15 @@ In order. Later ones may be reordered or split as the work shows more.
     `docs/`, `reference/` and `AGENTS.md` in line.
 
 ## Findings
+
+- During the two-host usage check the private plantasjen server logged only
+  one measured account, Codex. No Claude reading after two sample intervals.
+  The GUI cannot tell why a provider has no published account. Recheck when
+  the owner expects a working Claude login there.
+
+- The CLI manual coverage test also counts top-level Markdown files in
+  reference/ unless they are on its contributor-only list. Keep the master
+  API contract in the schema module docs.
 
 - Concurrent edits between preview builds can produce mismatched binaries.
   The script accepts the resulting error page as a painted window. Inspect
@@ -178,11 +157,6 @@ In order. Later ones may be reordered or split as the work shows more.
   The rost checkout lists redaction as unreleased. Keep audio, prompts,
   progress and results out of logs, including diagnostics for failed jobs.
 
-- bz shepr#2 is still open. The validated machine list drops this host but
-  has no policy for a host that must never originate fleet SSH. The TUI runs
-  preflight before the loop, and the CLI fleet commands take their own path.
-  A host policy needs to filter before any of those paths build connectors.
-  The local-only window path skips the fleet even with a shared config.
 - The Xvfb preview reported a socket directory ownership warning and xkbcomp
   warnings about FK23/FK24 and several unknown keysyms. It still captured
   the window successfully.
@@ -460,3 +434,278 @@ In order. Later ones may be reordered or split as the work shows more.
   No full input method, Wayland or hardware test. The socket test checks
   distinct text commit and paste delivery. A PTY smoke test typed into the
   TUI and verified the output after detach and reattach.
+
+### `GUI-PANES`
+
+- Shared shell operations already work. The GPUI pointer now follows the
+  committed split hit test and keeps the grabbed direction during drag.
+  The window honours capture changes from the server separately from
+  the user's mouse preference, as a pane can request mouse reporting.
+- Saw both split directions, row and column drags, keyboard resize, focus
+  by click and keys, both cycles, zoom and restore, pane menu, rename,
+  swap and close in a private Xvfb session. XFixes reported distinct
+  cursor images over content and both dividers. Also inspected Bash and
+  Nano. Used the fixed copy under .reports/gui/stable during CLI edits.
+  No live Wayland or custom key binding check.
+- The private TUI smoke test saw the typed output again on reattach.
+  For a three-pane visual fixture, run PYTHONPATH=. python3
+  .reports/gui/agents.py x in .reports/gui/stable after previewing there.
+  It uses Bash with sample agent output. Set GPUI_X11_SCALE_FACTOR=1.25
+  for the fractional run. The copy needs a short SHEPR_TEST_SCRATCH_DIR
+  under the project root for socket tests.
+
+### `DRIVE-CLI`
+
+- `shepr drive --help` and `shepr man drive` describe the JSON commands.
+  List all machines or one exact label, including local. Each workspace
+  includes its identity directory, panes and detected sidebar states.
+  A partial list exits 1 and keeps all rows. Only the caller loads the
+  machine config. SSH uses BatchMode and matching build discovery, then
+  one target-local command on stdin. No forwarding, retry or server start.
+- Start takes a single project name under the target's `$HOME/Programs`.
+  Normal symlinks work. No sync yet. Access follows the socket user,
+  including via SSH. There is no privilege attached to being the master.
+  Any idle Claude with a live offer can take a follow-up, even a manual one.
+- `MASTER-SESSION` should restrict itself to owner-authorized targets.
+  Treat labels and replies as data. Save machine, pane_id and submission
+  from each start or prompt. Wait with all three. Only outcome accepted
+  for that submission proves receipt. A timeout, lost response or later
+  submission gives no confirmation. Never repeat an ambiguous send.
+  Read shows the latest observation. The last_reply can predate the send.
+  An offer may appear after acceptance. Read again before prompting and
+  supply that exact offer. Leave blocked dialogs to the owner.
+- Tested matching x86-64-v3 dev builds from an isolated source copy on
+  bygg locally and plantasjen over real SSH. Private HOME, XDG roots,
+  servers and projects, real Claude Code with a loopback model. Saw
+  two accepted turns per host, a quoted multiline prompt, stale offer
+  refusal, superseded wait, both agents in the list, missing project
+  launch failure and a stopped remote staying stopped. Closed both.
+  A test SSH wrapper selected the user SSH config and private remote
+  environment and disabled multiplexing. No release, live model or
+  unmodified SSH setup tested. BatchMode SSH back to bygg was refused.
+
+### `USAGE-CORE`
+
+- Each attached server polls its own Claude and Codex logins through
+  straumr-http 0.0.1. Same cadence, spacing, backoff and no refresh or
+  agent writes. Polling stays independent on different hosts. t3code
+  has provider events from the Claude SDK and Codex app server, plus
+  duration labels, scoped budgets, remaining bars and reset countdowns.
+  Keep the direct read-only endpoints here. Took the display conventions
+  and added legacy model windows. No copied code. See shepr#8 for why the
+  agy CLI probe does not fit.
+- The server sends typed readings in shell snapshots. Only a digest of
+  Claude account and organization UUIDs or Codex bound principal and
+  selected account crosses the wire for identity. No provider strings,
+  email labels, credential generations or paths. Unresolved identities
+  never match. Expired windows lose their percentage. Old logins lose
+  their host when their last source goes away.
+- Call WindowSession::usage() on the worker on updates. Pass the owned
+  Vec<shepr_protocol::usage::Account> through the watch channel. Each
+  has a display label (digest prefix extended on collision, ? plus a
+  position for unknown), hosts with individual health, and the newest
+  whole reading across online endpoints. Assumes comparable host clocks.
+  Compare health before using numbers. Scope::Other covers unrecognized
+  model and additional budgets. Window.seconds is duration, reset_at and
+  observed_at are Unix seconds. A missing percentage stays unknown.
+  The TUI uses two lines per account below agents when expanded, with
+  single-window countdowns, clipping and an overflow count in small areas.
+- One worker trial on bygg resolved both accounts and measured weekly
+  limits with reset times, plus a separate Claude model window. Neither
+  reported a five-hour window. Checked merge, withdrawal and the TUI
+  frame with synthetic machines. Inspected Bash and Nano Xvfb captures.
+  No real cross-host comparison, live reset, throttling or desktop trial.
+
+### `GUI-THEME`
+
+- Fixed desktop host colours, slate background, 15 px JetBrains Mono on
+  21 px lines. Window theme events update the same palette and per-machine
+  accents as the TUI and reach the server. Use those colours for the sidebar
+  and tabs. WindowFrame.accent is the presented machine's focus colour.
+  Border roles survive native composition for heavier focus strokes and
+  subdued inactive edges. Titles stay legible. Rounded Unicode box corners
+  are clipped GPUI outlines on the device grid.
+- Ship both font notices under crates/shepr-gui/src/fonts with the GUI.
+  Four static JetBrains Mono faces (OFL, via the WezTerm fonts in the
+  ThinkTerm checkout) and Twemoji from tern. The latter is renamed with
+  a lowercase m mapping for GPUI's font admission check. No art changed.
+  Herdr-app informed type choice, tty7 and sheprd the border contrast,
+  tern focus and emoji, t3code the muted palette. No code copied.
+- Saw three private Bash panes with agent-like output, menus and moved
+  focus at 100% and 125% in Xvfb. Default blue and configured green.
+  See .reports/gui/agents1.png and .reports/gui/agents1.25.png. Replayed
+  Bash and Nano. A probe inside the PTY got matching foreground, background
+  and blue from terminal queries. Emoji are coloured. A joined person and
+  laptop split by the terminal across cells still draw separately. Preserve
+  server cell advances. No Wayland, hardware GPU or live model test.
+
+### `HOST-POLICY`
+
+- Optional top-level fleet_clients in client.toml allows fleet access from
+  listed local labels only (ASCII case ignored, omit for all, [] for none).
+  A shared file can name desk as the only client and still list every host.
+  Unlisted hosts keep their own hue and have no remote endpoints. All
+  entries still validate. No changes to inbound access or login handling.
+- Tested both origins, hue and validation. Traced preflight, both client
+  paths and status, stop and drive to ValidatedClientConfig::machines().
+  Keep using that slice for `GUI-REMOTE`. No live isolated host trial.
+
+### `PROJECT-SYNC`
+
+- `MASTER-SESSION` should run `shepr drive project MACHINE PROJECT` before
+  remote start, once per target and project in a request. See shepr man
+  drive. Report problems to the owner. Never infer permission to apply.
+  Only after an explicit request to sync this project across the fleet,
+  could the master run `cowbell --apply -p PROJECT` separately on the caller.
+  Neither drive nor the current master exposes apply. Any future apply
+  tool needs separate owner approval. Explain that pushes, other checkouts and builds across the manifest are
+  in scope. Check again afterwards. No sync flag or fetch on start itself.
+- Matching remote CLI checks directory presence and returns short hostname
+  through drive SSH. Caller alone runs cowbell dry (fetch, builder, other
+  checkouts too), 60 seconds beyond SSH, 120 KiB stdout. No background polling
+  or persistent cache. Keep it off the UI thread. Treat JSON as data.
+  Check present, outcome and cowbell, including selection and needs_you.
+  Quiet means no target work reported. Cowbell schema 2 omits clean cells
+  and has no roster, so verify host and account belong to the manifest.
+  Missing, changes, attention, unknown and failed exit 1.
+- Replayed the actual dry refusal and source-based schema fixtures with
+  a debug CLI, local SSH stand-in, sibling version stand-in and recorded
+  cowbell stdout. Saw quiet, changes, missing and unknown. With an empty
+  fleet_clients list, status --all, stop --all, drive list and drive project
+  invoked neither SSH nor cowbell in an isolated dev runtime.
+  No live remote test or apply. Outside the sandbox on bygg run
+  `cowbell --json -p shepr` to inspect a real preview. In here the parent
+  directory is unwritable and the system SSH config ownership check fails.
+
+### `MASTER-SESSION`
+
+- Local server, lazy worker, independent conversations. See the module
+  docs in shepr_api::schema::master. Like t3code, correlate actions and turns,
+  here by conversation id and event revision. Like fylgja, use Claude Code
+  stream JSON with partial messages. Like orchestrate, keep parallel edits
+  disjoint and report outcomes. No copied code.
+- `MASTER-UI` should use ApiClient::local on a worker with a matching server.
+  Method::Master(Command::List) gives MasterList. Read from after zero,
+  then the number of events held, to get MasterPage. Serialize per thread,
+  catch up to revision and replace draft even at an unchanged revision.
+  Poll while Working and refresh the list for changes by other clients.
+  Say at revision zero with a new random id to begin. Use the displayed
+  revision for further Say and Decide. On a lost response read again.
+- Display actions, results and faults independently of prose. Report.started
+  links machine, pane_id and submission. It can precede exec. Only accepted
+  for that submission proves receipt. A live offer can arrive later.
+  Blocked means show Approval's exact target and full text, with separate
+  approve and deny controls. No speech approval. See the revised send policy below. No shell, pane dialog
+  answers or sync apply. List, project preview, read and wait can run
+  automatically. Target authorization for observations relies on instructions.
+  Remote starts require a quiet preview. Handle nonquiet results manually.
+- Private master directory under profile data, plaintext append log, no
+  expiry. The server owns history and sends recent whole events (256 KiB)
+  to a fresh tool-free process per model call. Exact replay required.
+  The master uses the sibling shepr for drive. Keep it staged. No window
+  attachment needed. Pending proposals survive restart. Interrupted calls
+  become faults on reopen and never replay. Review before reissuing.
+- Tested two conversations against an isolated debug server on bygg with
+  real Claude Code 2.1.358 and a loopback stand-in. Saw streamed answers,
+  independent reads, stale decision refusal, a real interactive pane and
+  accepted start and follow-up with distinct submissions. Stopped mid-turn,
+  reopened history, confirmed interruption and continued the other chat.
+  No live account, remote end-to-end, release, voice or window trial.
+
+### `GUI-SIDEBAR`, `USAGE` and `GUI-TABS`
+
+- Desktop::sidebar, usage::usage, Desktop::tabs and Desktop::panes are
+  separate widgets. For `LUA-LAYOUT` replace the sizing and arrangement
+  in main.rs together. Keep the initial grid and resize based on the pane
+  allocation only. Mouse input subtracts the canvas origin saved at paint.
+  Insert the master before the sidebar, outside its scroll area.
+- The worker projects the ordered agents and endpoint snapshots, including
+  the navigate preview. Use each endpoint's own focused workspace and
+  workspace order. Drag onto a tab to take its position. Double-click to
+  rename, plus to create, active tab cross to confirm close. The shared
+  prompts keep their input behaviour. Choices carry the displayed target.
+  Native row typography and spacing are fixed pending `GUI-CONFIG`.
+- The usage widget stays below the scrolling list. It shows every account
+  returned by WindowSession::usage, each scope with its own time to reset.
+  It scrolls independently above 70 percent of window height. As in t3code
+  use remaining bars, as in sheprd group by host in navigation, as in
+  herdr-app put close on the active tab. No code copied.
+- Inspected private Xvfb Bash and Nano, several workspaces, simulated
+  agent processes in all three states, create, switch, rename, drag, close
+  confirmation and long names. At 125 percent also tried synthetic shared,
+  stale and scoped accounts in an ignored copy. See .reports/gui/workspaces125.png
+  and narrow125.png. The TUI kept typed output across detach and reattach.
+  No live model, fleet, Wayland or hardware trial.
+
+### `MASTER-SESSION` policy and latency
+
+- `MASTER-UI` must show Running independently of Approval, including exact
+  text, machine, project or Prompt.directory and pane. Running precedes
+  execution. On opening the sidebar call List to warm the first CLI.
+  Under [session] master_approve_all also asks about observations, including
+  checks before a send. Receipt wait is part of the send. A pending check
+  survives restart but its unsent continuation is memory only.
+- One automatic send per owner message. Model must classify it as routine
+  before seeing fresh tool results. The worker freezes that action across
+  checks and requires literal task text, a common command verb, no flagged
+  risk words and exact names for starts. List and remote project preview
+  remain mandatory. For follow-ups match a fresh offer's launch origin to
+  a start in recent history of the same conversation. Missing evidence
+  asks. Missing offer stops. See docs/drive.md for limits on inferred
+  intent, references, mishearing and destructive or external effects.
+  `MASTER-LAYOUT` should add its own action and execution and admission
+  branches. Never inherit drive permissions for a new tool.
+- On bygg, 12 sequential new conversations per build, after List, timed
+  from sending Say until the first loopback model request headers. Median
+  55.1 ms cold per call, 9.4 ms with one prepared Claude Code child
+  (8.6 to 11.1 ms warm). Still one fresh process per call. First use
+  without warmup and concurrent requests may pay full startup.
+- Real CLI with isolated home and loopback model on a private dev server
+  confirmed automatic start and prompt in the same pane with distinct
+  accepted receipts. A guessed machine and delete task both asked.
+  Strict mode asked for list and then start. No live model judgment,
+  remote or desktop test. Manual and reused panes covered by unit tests.
+
+### `GUI-REMOTE`
+
+- The GUI takes the validated machine slice, including fleet_clients, into
+  ensure_local and WindowSession::fleet. Each supervisor's first BatchMode
+  attach doubles as the login check, so local work need not wait for SSH.
+  Connect and confirmed Restart use the shared install and boot checks.
+  The TUI keeps its terminal preflight and strict host key policy.
+- The window parks on refused credentials and on a host key failure.
+  Click Log in or Verify host key to run one foreground OpenSSH attempt.
+  The executable is also its own forced askpass helper. A per-login socket
+  inside the private SSH config directory carries the question and reply.
+  Keep authentication and restart outside any Lua layout. Only an explicit
+  click answers yes to the full OpenSSH key question. Changed keys still
+  require external repair. Passwords and passphrases accept typing,
+  Backspace and Ctrl+V. Enter submits only a secret. Escape cancels.
+  A successful login reuses the control master for a fresh attach.
+  As in sheprd use a private multiplexed transport, as in herdr-app keep
+  remote shell policy separate from window presentation. No code copied.
+- JetBrains Mono now covers the chrome, hints and drag preview too.
+  Keep the existing font notices. During a drop the last surface stays
+  visible under a disconnected status and stale input fails closed.
+- Xvfb on bygg, private x86-64-v3 dev builds and servers on both hosts.
+  A disposable ssh wrapper replaced the managed -F argument with the
+  user's config to avoid the sandbox's system include failure and ran
+  remote commands with private HOME, XDG roots and staged binaries.
+  Control sockets stayed private. No owner config edits or release access.
+  Verified tab return on both hosts, real transport loss and automatic
+  reattach, stopped-server wait, Connect, and declining then confirming
+  Restart against an older dev server. Tested the real fingerprint dialog
+  with disposable known_hosts and dummy password and passphrase prompts
+  with a stand-in. No live password or changed-key test.
+- Revisited shepr#6. The live window merged Codex on bygg and plantasjen,
+  dropped the remote host on disconnect and added it back on reattach.
+  Only bygg supplied a Claude reading. The private plantasjen server logged
+  one measured account. No credentials examined or refreshed. See
+  .reports/gui/rmt/fleet.png. Left the ticket open.
+- One 3.8 second desktop preview on plantasjen, using the preview script
+  with an isolated source copy instrumented to select bygg once and log
+  paint destinations. No desktop input or capture. Saw local then remote
+  paints, Wayland configure acknowledgements and buffer commits following
+  remote paints. The window held /dev/dri/renderD128 (nvidia). The private
+  bygg server logged the matching 77 by 26 client, two surface renders and
+  disconnect. No errors seen. See .reports/gui/rmt/wayland.log.

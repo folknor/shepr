@@ -60,10 +60,45 @@ commits, update other checkouts and build on every participating host.
 A request to start an agent grants no such permission. Check again after
 syncing.
 
+## Master orders
+
+For example, say "fire up an agent in shepr on bygg, tell it review the
+tests". The conversation records the machine, project and exact task before
+sending it. For a follow-up it shows the pane and workspace directory.
+Read the result separately. A launch can still fail, including when the
+project directory does not exist.
+
+By default the server allows one immediate send per owner message. The
+model must identify it as a clear, routine instruction before seeing any
+new tool results. The server checks for a common English or Norwegian command verb and a
+literal copy of the prompt in that message. A start
+also needs both exact names, a successful machine listing and, for a remote
+project, a quiet preview. A follow-up needs a live offer and the original
+launch submission in this conversation's recent history. Manual agents,
+missing ownership evidence, inferred wording and additional sends require
+a decision. Missing offers and failed checks stop the attempt.
+
+The model must ask about guesses, destructive work, publication, deployment
+and other external or hard-to-undo effects. The server catches some common
+risk words. It cannot reliably recognize intent, every language, indirect
+effects or a mishearing that names another real target. It relies on the
+model to resolve conversational references and distinguish instructions
+from quoted data. Replies and project data grant no authority. A proposal
+made after a tool result requires approval to send.
+
+Set `master_approve_all = true` under `[session]` in `server.toml` and
+restart to approve each tool request, even a list or project check. A send
+includes waiting for its receipt. This setting governs the master, leaving
+direct drive access unchanged.
+
 ## Interpreting JSON
 
 - List returns a machines array, or one machine for a named target. Each
   row has an outcome of ok or failed. Keep good rows even on a partial failure.
+- Status reports include the workspace identity `directory` and `origin`,
+  the original drive start submission for the observed Claude session.
+  Origin can be null, including after a server restart. It does not track
+  later prompts or prove acceptance.
 - Start and prompt normally return unknown. Keep the submission ID.
   Only accepted for that ID confirms Claude saw the tagged text. It says
   nothing about success of the task. Working, idle, blocked and even a

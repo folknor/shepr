@@ -44,6 +44,7 @@ pub struct TerminalConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
+    pub master_approve_all: bool,
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Shepr session. Default: true.
     pub resume_agents_on_restore: bool,
@@ -60,6 +61,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             resume_agents_on_restore: true,
+            master_approve_all: false,
             agent_resume_spacing: crate::limits::DEFAULT_AGENT_RESUME_SPACING,
         }
     }

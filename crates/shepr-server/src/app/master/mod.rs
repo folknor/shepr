@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
 use shepr_api::schema::ResponseResult;
-use shepr_api::schema::master::{Command, Event, State};
+use shepr_api::schema::master::{Action, Command, Event, State};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::limits::{MASTER_ACTIVE, MASTER_CALL, MASTER_STEPS};
@@ -25,6 +25,7 @@ type Job = BoxFuture<'static, (String, usize, Event)>;
 struct Location {
     directory: PathBuf,
     socket: PathBuf,
+    strict: bool,
 }
 
 pub(super) struct Worker {
@@ -50,6 +51,7 @@ impl super::App {
     ) {
         if self.master.is_none() {
             let location = Location {
+                strict: self.master_approve_all,
                 directory: self.paths.data_dir().join("master"),
                 socket: self.paths.server_address().socket().into(),
             };
@@ -103,6 +105,8 @@ fn unavailable() -> ApiError {
 struct Service {
     location: Arc<Location>,
     history: History,
+    ready: Option<tokio::process::Child>,
+    pending: HashMap<String, Event>,
     drafts: HashMap<String, watch::Receiver<String>>,
     jobs: FuturesUnordered<Job>,
 }
@@ -115,15 +119,18 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
         return;
     };
     let mut service = Service {
+        ready: process::prepare(&location).ok(),
+        pending: HashMap::new(),
         location: Arc::new(location),
         history,
         drafts: HashMap::new(),
         jobs: FuturesUnordered::new(),
     };
     loop {
+        let had_ready = service.ready.is_some();
         tokio::select! {
             Some((id, steps, event)) = service.jobs.next(), if !service.jobs.is_empty() => {
-                if service.advance(&id, steps, event).is_err() { break; }
+                if service.finish(&id, steps, event).is_err() { break; }
             }
             request = requests.recv() => {
                 let Some((command, reply)) = request else { break };
@@ -135,6 +142,9 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
                     }
                 }
             }
+        }
+        if had_ready && service.ready.is_none() {
+            service.ready = process::prepare(&service.location).ok();
         }
     }
 }
@@ -214,8 +224,39 @@ impl Service {
         )?)))
     }
 
+    fn finish(&mut self, id: &str, steps: usize, mut event: Event) -> io::Result<()> {
+        if let Some(plan) = self.pending.remove(id)
+            && matches!(event, Event::Report { .. })
+        {
+            self.history.record(id, event)?;
+            event = plan;
+        } else if !matches!(self.history.last(id), Some(Event::Owner { .. }))
+            && let Event::Running {
+                action: action @ (Action::Start { .. } | Action::Prompt { .. }),
+            } = event
+        {
+            event = Event::Approval { action };
+        }
+        if matches!(event, Event::Running { .. } | Event::Approval { .. }) {
+            let mut pending = None;
+            event = policy::check(
+                event,
+                &self.history.context(id)?,
+                self.location.strict,
+                &mut pending,
+            );
+            if let Some(plan) = pending {
+                self.pending.insert(id.into(), plan);
+            }
+        }
+        self.advance(id, steps, event)
+    }
+
     fn advance(&mut self, id: &str, steps: usize, event: Event) -> io::Result<()> {
         self.drafts.remove(id);
+        if matches!(event, Event::Denied | Event::Owner { .. }) {
+            self.pending.remove(id);
+        }
         let wait = match self.history.last(id) {
             Some(Event::Running { action }) => policy::wait(action, &event),
             _ => None,
@@ -239,18 +280,25 @@ impl Service {
         self.drafts.insert(id.into(), rx);
         let location = Arc::clone(&self.location);
         let context = self.history.context(id)?;
+        let ready = if matches!(context.last(), Some(Event::Running { .. })) {
+            None
+        } else {
+            self.ready.take()
+        };
         let id = id.to_owned();
         self.jobs.push(Box::pin(async move {
             let call = async {
                 if let Some(Event::Running { action }) = context.last() {
-                    process::drive(&location, action.clone()).await
+                    process::execute(&location, action.clone()).await
                 } else {
                     if !context.iter().any(|event| matches!(event, Event::Owner { .. })) {
                         return Ok(Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() });
                     }
-                    let event =
-                        process::claude(&location, serde_json::to_string(&context)?, draft).await?;
-                    Ok(policy::check(event, &context))
+                    let child = match ready {
+                        Some(mut child) => if child.try_wait()?.is_none() { child } else { process::prepare(&location)? },
+                        _ => process::prepare(&location)?,
+                    };
+                    process::claude(child, serde_json::to_string(&context)?, draft).await
                 }
             };
             let event = match tokio::time::timeout(MASTER_CALL, call).await {

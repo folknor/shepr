@@ -1,13 +1,79 @@
-//! Even a perfectly formed action is only a proposal. No owner text,
-//! including a spoken "yes", can stand in for a decision.
+//! Freeze a direct order before inspecting any tool data. Only the server
+//! supplies the offer and directory. A later model call cannot opt back in.
 use shepr_api::schema::master::{Action, Event};
 
-pub(super) fn check(event: Event, context: &[Event]) -> Event {
-    if matches!(event, Event::Answer { .. }) {
-        return event;
+fn fault(message: &str) -> Event {
+    Event::Fault {
+        message: message.into(),
     }
-    // A failed login is not retried by this turn. Even on a partial list
-    // let the owner see all rows before allowing another call.
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .map(|s| s.trim_matches('.'))
+        .filter(|s| !s.is_empty())
+}
+
+fn routine(order: &str, action: &Action) -> bool {
+    let text = match action {
+        Action::Start {
+            machine,
+            project,
+            text,
+        } => {
+            if !words(order).any(|w| w == machine) || !words(order).any(|w| w == project) {
+                return false;
+            }
+            text
+        }
+        Action::Prompt { text, .. } => text,
+        _ => return false,
+    };
+    // A backstop, not a language classifier. The model must also positively
+    // identify a direct, low-risk imperative in the owner's language.
+    if text.trim().is_empty() || !order.contains(text.as_str()) {
+        return false;
+    }
+    let lower = order.to_lowercase();
+    let tokens = lower.split(|c: char| !c.is_alphanumeric());
+    let verbs = match action {
+        Action::Start { .. } => "start fire launch spawn open run create spin lag åpne kjør fyr",
+        Action::Prompt { .. } => "prompt tell ask send follow si be spør fortell gi",
+        _ => return false,
+    };
+    let risks = "delete deleting remove wipe erase drop destroy rm reset discard overwrite clean purge
+        push pushing forcepush publish publishing release deploy deploying upload post email transfer
+        pay buy sudo uninstall truncate revoke migrate merge mail tweet broadcast share production
+        slett slette fjern publiser rull ikke not never dont";
+    !words(&text.to_lowercase()).any(|w| w == "send")
+        && tokens
+            .clone()
+            .any(|w| verbs.split_whitespace().any(|v| v == w))
+        && !lower.contains("don't")
+        && !tokens
+            .filter(|w| !w.is_empty())
+            .any(|w| risks.split_whitespace().any(|risk| risk == w))
+}
+
+fn invoke(action: Action, ask: bool) -> Event {
+    if ask {
+        Event::Approval { action }
+    } else {
+        Event::Running { action }
+    }
+}
+
+pub(super) fn check(
+    event: Event,
+    context: &[Event],
+    strict: bool,
+    pending: &mut Option<Event>,
+) -> Event {
+    let (mut action, mut ask) = match event {
+        Event::Approval { action } => (action, true),
+        Event::Running { action } => (action, strict),
+        _ => return event,
+    };
     if let Some(Event::Report { output, .. }) = context.last()
         && (output.get("error").is_some()
             || output["outcome"] == "failed"
@@ -15,41 +81,33 @@ pub(super) fn check(event: Event, context: &[Event]) -> Event {
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|row| row["outcome"] == "failed")))
     {
-        return Event::Fault {
-            message: "Drive reported a failure. Review the report before continuing.".into(),
-        };
+        return fault("Drive reported a failure. Review the report before continuing.");
     }
     let current = context
         .iter()
         .rev()
         .take_while(|e| !matches!(e, Event::Owner { .. }));
-    if let Event::Running { action } = &event {
-        if matches!(action, Action::Project { .. })
-            && current.clone().any(
-                |prior| matches!(prior, Event::Running { action: earlier } if earlier == action),
-            )
-        {
-            return Event::Fault {
-                message: "Project already checked for this order.".into(),
-            };
-        }
-        return event;
-    }
-    let Event::Approval { ref action } = event else {
-        return event;
-    };
-    if current
+    if matches!(
+        action,
+        Action::Start { .. } | Action::Prompt { .. } | Action::Project { .. }
+    ) && current
         .clone()
-        .any(|prior| matches!(prior, Event::Running { action: earlier } if earlier == action))
+        .any(|prior| matches!(prior, Event::Running { action: earlier } if earlier == &action))
     {
-        return Event::Fault {
-            message: "Already sent or attempted. Check delivery before giving new orders.".into(),
-        };
+        return fault("Already attempted. Review the result before giving new orders.");
     }
-    match action {
+    let Some(Event::Owner { text: order }) = context
+        .iter()
+        .rev()
+        .find(|e| matches!(e, Event::Owner { .. }))
+    else {
+        return fault("Order outside recent history. Give a new order.");
+    };
+    let preflight = match &mut action {
         Action::Start {
             machine, project, ..
         } => {
+            let mut local = None;
             let mut preview = None;
             for e in current {
                 let Event::Report { output, .. } = e else {
@@ -62,58 +120,63 @@ pub(super) fn check(event: Event, context: &[Event]) -> Event {
                     .as_array()
                     .and_then(|rows| rows.iter().find(|row| row["machine"] == *machine))
                     .unwrap_or(output);
-                if row["machine"] != *machine || row["workspaces"].as_array().is_none() {
-                    continue;
+                if row["machine"] == *machine && row["workspaces"].is_array() {
+                    local = local.or_else(|| row["local"].as_bool());
                 }
-                if row["local"] == true || preview == Some("quiet") {
-                    return event;
-                }
-                if preview.is_some() {
-                    return Event::Fault { message: "Remote project check was not quiet. Review the report before giving new orders.".into() };
-                }
-                return Event::Running {
-                    action: Action::Project {
-                        machine: machine.clone(),
-                        project: project.clone(),
-                    },
-                };
             }
-            Event::Running {
-                action: Action::List {
+            match (local, preview) {
+                (None, _) => Some(Action::List {
                     machine: Some(machine.clone()),
-                },
+                }),
+                (Some(false), None) => Some(Action::Project {
+                    machine: machine.clone(),
+                    project: project.clone(),
+                }),
+                (Some(true), _) | (_, Some("quiet")) => None,
+                _ => return fault("Remote project check was not quiet. Review the report."),
             }
         }
         Action::Prompt {
             machine,
             pane_id,
             offer,
+            directory,
             ..
         } => {
-            for e in current {
-                if let Event::Report { output, .. } = e
-                    && output["machine"] == *machine
-                    && output["pane_id"] == pane_id.to_string()
+            let read = current.clone().find_map(|e| match e {
+                Event::Report { output, .. }
+                    if output["machine"] == *machine
+                        && output["pane_id"] == pane_id.to_string() =>
                 {
-                    if output["offer"] == *offer {
-                        return event;
-                    }
-                    return Event::Fault {
-                        message: "No matching live offer. Check the pane.".into(),
-                    };
+                    Some(output)
                 }
-            }
-            Event::Running {
-                action: Action::Read {
+                _ => None,
+            });
+            if let Some(row) = read {
+                let (Some(token), Some(path)) = (row["offer"].as_str(), row["directory"].as_str())
+                else {
+                    return fault("No live follow-up offer. Check the pane.");
+                };
+                *offer = token.into();
+                *directory = path.into();
+                ask |= !context.iter().any(|e| matches!(e, Event::Report { started: Some(link), .. }
+                    if link.machine == *machine && link.pane_id == *pane_id && row["origin"] == link.submission));
+                None
+            } else {
+                Some(Action::Read {
                     machine: machine.clone(),
                     pane_id: *pane_id,
-                },
+                })
             }
         }
-        _ => Event::Fault {
-            message: "Invalid proposal".into(),
-        },
+        _ => return invoke(action, ask),
+    };
+    ask |= !routine(order, &action);
+    if let Some(check) = preflight {
+        *pending = Some(invoke(action, ask));
+        return invoke(check, strict);
     }
+    invoke(action, ask)
 }
 
 pub(super) fn wait(action: &Action, event: &Event) -> Option<Action> {

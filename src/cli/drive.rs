@@ -308,6 +308,8 @@ mod tests {
 
     fn observation() -> DriveStatus {
         DriveStatus {
+            directory: "project".into(),
+            origin: None,
             pane_id: "w1:p1".parse().expect("pane"),
             launch: DriveLaunch::Started,
             state: Some(shepr_api::schema::AgentStatus::Idle),

@@ -22,6 +22,7 @@ use crate::limits::{DRIVE_IO, DRIVE_PROMPT_BYTES};
 pub(super) struct Sessions(HashMap<PaneId, Session>);
 
 struct Session {
+    origin: Option<String>,
     id: String,
     launch: DriveLaunch,
     seq: u64,
@@ -70,6 +71,7 @@ impl Session {
         Self {
             id,
             launch: DriveLaunch::Existing,
+            origin: None,
             seq: 0,
             offer: None,
             submission: None,
@@ -181,6 +183,7 @@ impl App {
             })?;
         let pane = outcome.root_pane;
         session.launch = DriveLaunch::Launching;
+        session.origin = Some(submission.id.clone());
         session.submission = Some(submission);
         self.drive.0.insert(pane, session);
         let public = self
@@ -215,6 +218,15 @@ impl App {
         });
         let submission = session.and_then(|s| s.submission.as_ref());
         Ok(ResponseResult::Drive(DriveStatus {
+            directory: self
+                .state
+                .workspace(pane_id.workspace_id())
+                .ok_or_else(|| invalid("missing workspace"))?
+                .identity_cwd()
+                .as_path()
+                .display()
+                .to_string(),
+            origin: session.and_then(|s| s.origin.clone()),
             pane_id,
             launch: if terminal.start_failure().is_some() {
                 DriveLaunch::Failed

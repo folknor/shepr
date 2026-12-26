@@ -33,6 +33,9 @@ pub struct DriveObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveStatus {
+    pub directory: String,
+    /// Original drive start receipt, stable through follow-ups to that session.
+    pub origin: Option<String>,
     pub pane_id: PublicPaneId,
     pub launch: DriveLaunch,
     pub state: Option<AgentStatus>,

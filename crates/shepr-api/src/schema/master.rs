@@ -34,12 +34,14 @@
 //!
 //! The worker runs Claude Code in that directory with tools, hooks, slash
 //! commands and session persistence disabled and strict MCP configuration.
-//! Each call uses a fresh process and recent complete events (about 256 KiB).
+//! Each call uses recent events (about 256 KiB) and a fresh process.
+//! The worker prepares one unused process ahead of the next request.
 //! Older history remains readable. Only an exact input replay and successful
 //! final result can request an action. Model text never becomes shell code.
 //! The worker invokes the sibling `shepr drive` with separate arguments.
-//! List, project preview, read and wait can run automatically. Start and prompt
-//! each require their own approval. A remote start needs a quiet preview.
+//! See `docs/drive.md` for automatic sends and `session.master_approve_all`.
+//! Display Running even without Approval. Prompt includes the directory
+//! from the server that supplied the offer. A remote start needs a quiet preview.
 //! The master cannot apply a sync or answer a pane dialog.
 
 use serde::{Deserialize, Serialize};
@@ -158,8 +160,11 @@ pub enum Action {
         text: String,
     },
     Prompt {
+        #[serde(default)]
+        directory: String,
         machine: String,
         pane_id: PublicPaneId,
+        #[serde(default)]
         offer: String,
         text: String,
     },
