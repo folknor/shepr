@@ -115,14 +115,37 @@ async fn authenticate(
     title: &str,
     updates: &Updates,
 ) -> io::Result<bool> {
-    let login =
-        shepr_remote::window_authentication_command(paths, target, &std::env::current_exe()?)?;
-    let path = login.prompt_socket();
-    let listener = tokio::net::UnixListener::bind(&path)?;
-    let _socket = Socket(path);
-    let mut child = tokio::process::Command::from(login.command)
-        .kill_on_drop(true)
-        .spawn()?;
+    let paths = paths.clone();
+    let target = target.clone();
+    run_login(title, updates, move || {
+        shepr_remote::window_authentication_command(&paths, &target, &std::env::current_exe()?)
+    })
+    .await
+}
+
+type Prompt = (String, oneshot::Sender<String>);
+
+async fn run_login(
+    title: &str,
+    updates: &Updates,
+    prepare: impl FnOnce() -> io::Result<shepr_remote::SshAuthenticationCommand> + Send + 'static,
+) -> io::Result<bool> {
+    // Only this future writes Display. Dropping it closes the prompt channel,
+    // including while setup is blocked or askpass is waiting for an answer.
+    let (questions, mut prompts) = tokio::sync::mpsc::unbounded_channel::<Prompt>();
+    let mut owner = tokio::task::spawn_blocking(move || {
+        if questions.is_closed() {
+            return Ok(false);
+        }
+        let login = prepare()?;
+        if questions.is_closed() {
+            return Ok(false);
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?
+            .block_on(serve_login(login, questions))
+    });
     loop {
         let cancel = ask(
             updates,
@@ -130,21 +153,74 @@ async fn authenticate(
             "Waiting for SSH. Touch your security key if needed.".into(),
             Kind::Waiting,
         );
-        let (mut link, _) = tokio::select! {
+        let (prompt, reply) = tokio::select! {
             _ = cancel => return Ok(false),
-            result = child.wait() => return if result?.success() {Ok(true)} else {Err(io::Error::other("SSH login failed."))},
-            accepted = listener.accept() => accepted?,
+            result = &mut owner => return result?,
+            prompt = prompts.recv() => match prompt {
+                Some(prompt) => prompt,
+                None => return owner.await?,
+            },
         };
+        let kind = question(&prompt);
+        let answer = ask(updates, title, prompt, kind);
+        tokio::select! {
+            result = &mut owner => return result?,
+            answer = answer => match answer.ok().flatten() {
+                Some(text) => {let _result = reply.send(text);}
+                None => return Ok(false),
+            },
+        }
+    }
+}
+
+async fn serve_login(
+    login: shepr_remote::SshAuthenticationCommand,
+    questions: tokio::sync::mpsc::UnboundedSender<Prompt>,
+) -> io::Result<bool> {
+    let path = login.prompt_socket();
+    let listener =
+        shepr_platform::ipc::bind_private_local_listener(&path).map_err(io::Error::other)?;
+    let _socket = Socket(path);
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(listener)?;
+    if questions.is_closed() {
+        return Ok(false);
+    }
+    let mut child = tokio::process::Command::from(login.command)
+        .kill_on_drop(true)
+        .spawn()?;
+    let result = tokio::select! {
+        _ = questions.closed() => Ok(false),
+        result = child.wait() => {
+            return if result?.success() {
+                Ok(true)
+            } else {
+                Err(io::Error::other("SSH login failed."))
+            };
+        }
+        result = forward_questions(listener, &questions) => result,
+    };
+    // Reap before releasing the managed config and the prompt socket.
+    let _result = child.kill().await;
+    result
+}
+
+async fn forward_questions(
+    listener: tokio::net::UnixListener,
+    questions: &tokio::sync::mpsc::UnboundedSender<Prompt>,
+) -> io::Result<bool> {
+    loop {
+        let (mut link, _) = listener.accept().await?;
         let mut prompt = Vec::new();
         link.read_to_end(&mut prompt).await?;
-        let prompt = String::from_utf8_lossy(&prompt);
-        let kind = question(&prompt);
-        let answer = ask(updates, title, prompt.into_owned(), kind);
-        let result = tokio::select! {
-            _ = child.wait() => return Err(io::Error::other("SSH login ended.")),
-            reply = answer => reply.ok().flatten(),
-        };
-        let Some(answer) = result else {
+        let (reply, answer) = oneshot::channel();
+        if questions
+            .send((String::from_utf8_lossy(&prompt).into_owned(), reply))
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let Ok(answer) = answer.await else {
             return Ok(false);
         };
         link.write_all(answer.as_bytes()).await?;
@@ -152,28 +228,41 @@ async fn authenticate(
     }
 }
 
-impl Desktop {
-    fn answer(&mut self, dialog: &Arc<Dialog>, accept: bool) {
-        if !self
-            .display
-            .dialog
-            .as_ref()
-            .is_some_and(|d| Arc::ptr_eq(dialog, d))
-        {
+impl Dialog {
+    fn key(&self, key: &str, held: bool) -> Option<bool> {
+        match key {
+            "escape" => Some(false),
+            "enter" | "return" if self.kind == Kind::Secret && !held => Some(true),
+            _ => None,
+        }
+    }
+
+    fn masked(&self, secret: &str) -> String {
+        format!("{}|", "*".repeat(secret.chars().count().min(40)))
+    }
+
+    fn answer(&self, current: Option<&Arc<Self>>, secret: &mut String, accept: bool) {
+        if !current.is_some_and(|d| std::ptr::eq(self, d.as_ref())) {
             return;
         }
-        let text = std::mem::take(&mut self.secret);
-        if let Ok(mut reply) = dialog.reply.lock()
+        if let Ok(mut reply) = self.reply.lock()
             && let Some(tx) = reply.take()
         {
+            let text = std::mem::take(secret);
             let _result = tx.send(accept.then(|| {
-                if dialog.kind == Kind::Secret {
+                if self.kind == Kind::Secret {
                     text
                 } else {
                     "yes".to_owned()
                 }
             }));
         }
+    }
+}
+
+impl Desktop {
+    fn answer(&mut self, dialog: &Arc<Dialog>, accept: bool) {
+        dialog.answer(self.display.dialog.as_ref(), &mut self.secret, accept);
     }
 
     pub(super) fn dialog(&self, dialog: &Arc<Dialog>, cx: &Context<'_, Self>) -> Div {
@@ -193,9 +282,12 @@ impl Desktop {
             .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
                 cx.stop_propagation();
                 let k = &e.keystroke;
+                if let Some(accept) = prompt.key(&k.key, e.is_held) {
+                    this.answer(&prompt, accept);
+                    cx.notify();
+                    return;
+                }
                 match k.key.as_str() {
-                    "escape" => this.answer(&prompt, false),
-                    "enter" | "return" if secret && !e.is_held => this.answer(&prompt, true),
                     "backspace" if secret => {
                         this.secret.pop();
                     }
@@ -235,10 +327,12 @@ impl Desktop {
                     .child(dialog.message.clone()),
             );
         if secret {
-            card = card.child(div().p_2().bg(rgb(0x304353)).child(format!(
-                "{}|",
-                "*".repeat(self.secret.chars().count().min(40))
-            )));
+            card = card.child(
+                div()
+                    .p_2()
+                    .bg(rgb(0x304353))
+                    .child(dialog.masked(&self.secret)),
+            );
         }
         let accept = match dialog.kind {
             Kind::Trust => Some("Trust key"),
@@ -284,21 +378,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_acceptance_requires_confirmation_and_passwords_stay_masked() {
-        assert!(
-            question("Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
-                == Kind::Trust
+    fn only_the_current_prompt_can_take_one_answer() {
+        let (tx, _rx) = watch::channel(Display::default());
+        let mut secret = String::from("fiction");
+        let mut approval = ask(
+            &tx,
+            "SSH",
+            String::new(),
+            question("Continue (yes/no/[fingerprint])?"),
         );
-        assert!(question("Enter passphrase for key: ") == Kind::Secret);
-        assert!(question("Password: ") == Kind::Secret);
+        let trust = tx.borrow().dialog.clone().expect("trust");
+        assert_eq!(trust.key("enter", false), None);
+        assert_eq!(trust.key("return", true), None);
+        let mut password = ask(&tx, "SSH", String::new(), question("Password: "));
+        let prompt = tx.borrow().dialog.clone().expect("password");
+        trust.answer(Some(&prompt), &mut secret, true);
+        assert!(approval.try_recv().is_err());
+        assert_eq!(prompt.masked(&secret), "*******|");
+        assert_eq!(prompt.key("enter", true), None);
+        let submit = prompt.key("return", false).expect("submit");
+        prompt.answer(Some(&prompt), &mut secret, submit);
+        assert!(secret.is_empty());
+        prompt.answer(Some(&prompt), &mut secret, false);
+        assert_eq!(
+            password.try_recv().expect("answer").as_deref(),
+            Some("fiction")
+        );
+        let cancel = trust.key("escape", false).expect("cancel");
+        trust.answer(Some(&trust), &mut secret, cancel);
+        assert_eq!(approval.try_recv().expect("cancelled"), None);
     }
 
-    #[test]
-    fn unanswered_dialog_has_no_approval() {
-        let (tx, rx) = watch::channel(Display::default());
-        let approval = ask(&tx, "SSH", String::new(), Kind::Trust);
-        drop(rx);
-        drop(tx);
-        assert!(approval.blocking_recv().is_err());
+    #[tokio::test]
+    async fn delayed_setup_leaves_the_loop_free_and_close_discards_the_result() {
+        let (tx, _rx) = watch::channel(Display::default());
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (finished, done) = oneshot::channel();
+        {
+            let mut login = Box::pin(run_login("SSH", &tx, move || {
+                started.send(()).expect("started");
+                blocked
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("loop progressed");
+                finished.send(()).expect("finished");
+                Err(io::ErrorKind::Interrupted.into())
+            }));
+            tokio::select! {
+                result = &mut login => panic!("unexpected completion: {result:?}"),
+                result = ready => result.expect("owner started"),
+            }
+            tx.send_modify(|display| display.status = "local update".into());
+        }
+        release.send(()).expect("release setup");
+        done.await.expect("owner finished");
+        assert_eq!(tx.borrow().status, "local update");
     }
 }
