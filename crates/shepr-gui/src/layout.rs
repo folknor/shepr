@@ -36,7 +36,6 @@ impl Plan {
             widgets: Vec::new(),
         };
         plan.place(&layout.root, full, &|w| match w {
-            Widget::Master => false,
             Widget::Usage => usage,
             Widget::Notices => notices,
             _ => true,

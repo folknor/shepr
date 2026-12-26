@@ -14,6 +14,9 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+const START: &str = "start fire launch spawn open run create spin lag åpne kjør fyr";
+const PROMPT: &str = "prompt tell ask send follow si be spør fortell gi";
+
 fn routine(order: &str, action: &Action) -> bool {
     let text = match action {
         Action::Start {
@@ -37,8 +40,8 @@ fn routine(order: &str, action: &Action) -> bool {
     let lower = order.to_lowercase();
     let tokens = lower.split(|c: char| !c.is_alphanumeric());
     let verbs = match action {
-        Action::Start { .. } => "start fire launch spawn open run create spin lag åpne kjør fyr",
-        Action::Prompt { .. } => "prompt tell ask send follow si be spør fortell gi",
+        Action::Start { .. } => START,
+        Action::Prompt { .. } => PROMPT,
         _ => return false,
     };
     let risks = "delete deleting remove wipe erase drop destroy rm reset discard overwrite clean purge
@@ -68,6 +71,7 @@ pub(super) fn check(
     context: &[Event],
     strict: bool,
     pending: &mut Option<Event>,
+    batch: bool,
 ) -> Event {
     let (mut action, mut ask) = match event {
         Event::Approval { action } => (action, true),
@@ -87,12 +91,14 @@ pub(super) fn check(
         .iter()
         .rev()
         .take_while(|e| !matches!(e, Event::Owner { .. }));
-    if matches!(
-        action,
-        Action::Start { .. } | Action::Prompt { .. } | Action::Project { .. }
-    ) && current
-        .clone()
-        .any(|prior| matches!(prior, Event::Running { action: earlier } if earlier == &action))
+    if !(batch && matches!(action, Action::Start { .. }))
+        && matches!(
+            action,
+            Action::Start { .. } | Action::Prompt { .. } | Action::Project { .. }
+        )
+        && current
+            .clone()
+            .any(|prior| matches!(prior, Event::Running { action: earlier } if earlier == &action))
     {
         return fault("Already attempted. Review the result before giving new orders.");
     }
@@ -195,4 +201,92 @@ pub(super) fn wait(action: &Action, event: &Event) -> Option<Action> {
         pane_id: output["pane_id"].as_str()?.parse().ok()?,
         submission: output["submission"].as_str()?.into(),
     })
+}
+
+// The provider identifies intent. Bound its initial list by independent
+// evidence of multiplicity in the order. A second verb inside task text
+// is not a second instruction.
+pub(super) fn freeze(order: &str, first: &Event, orders: &[Action]) -> Vec<Event> {
+    let Event::Running { action } = first else {
+        return vec![];
+    };
+    let mut instruction = order.to_owned();
+    for a in std::iter::once(action).chain(orders.iter()) {
+        if let Action::Start { text, .. } | Action::Prompt { text, .. } = a
+            && !text.is_empty()
+        {
+            instruction = instruction.replace(text, " ");
+        }
+    }
+    let lower = instruction.to_lowercase();
+    let tokens: Vec<_> = words(&lower).collect();
+    let count = tokens
+        .windows(2)
+        .filter_map(|pair| {
+            if !matches!(pair[1], "agents" | "agent" | "agenter" | "claudes") {
+                return None;
+            }
+            match pair[0] {
+                "one" | "en" | "ett" => Some(1),
+                "two" | "to" => Some(2),
+                "three" | "tre" => Some(3),
+                "four" | "fire" => Some(4),
+                "five" | "fem" => Some(5),
+                "six" | "seks" => Some(6),
+                "seven" | "sju" => Some(7),
+                "eight" | "åtte" => Some(8),
+                "nine" | "ni" => Some(9),
+                "ten" | "ti" => Some(10),
+                n => n.parse::<usize>().ok(),
+            }
+        })
+        .max()
+        .or_else(|| {
+            tokens
+                .iter()
+                .any(|w| matches!(*w, "both" | "begge"))
+                .then_some(2)
+        });
+    let verbs = |list: &str| {
+        tokens
+            .iter()
+            .filter(|w| list.split_whitespace().any(|verb| verb == **w))
+            .count()
+    };
+    let starts = verbs(START);
+    let prompts = verbs(PROMPT);
+    let mut seen = vec![action];
+    let mut plan = vec![];
+    for a in orders.iter().rev() {
+        let named = match a {
+            Action::Start {
+                machine, project, ..
+            } => {
+                seen.iter()
+                    .all(|prev| !matches!(prev,Action::Start{machine:m,..} if m==machine))
+                    || seen
+                        .iter()
+                        .all(|prev| !matches!(prev,Action::Start{project:p,..} if p==project))
+            }
+            Action::Prompt { pane_id, .. } => {
+                instruction.contains(&pane_id.to_string())
+                    && seen
+                        .iter()
+                        .all(|prev| !matches!(prev,Action::Prompt{pane_id:p,..} if p==pane_id))
+            }
+            _ => false,
+        };
+        let allowance = count.unwrap_or(starts.max(prompts).max(1));
+        let mixed = std::mem::discriminant(a) != std::mem::discriminant(action);
+        let extra = if mixed {
+            // "start ... tell it ..." is one start, not also a prompt.
+            !matches!(a,Action::Prompt{pane_id,..} if instruction.contains(&pane_id.to_string()) && named)
+        } else {
+            seen.len() >= allowance && (count.is_some() || !named)
+        };
+        plan.push(invoke(a.clone(), extra));
+        seen.push(a);
+    }
+    plan.reverse();
+    plan
 }

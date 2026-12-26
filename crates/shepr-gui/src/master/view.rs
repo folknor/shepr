@@ -1,0 +1,526 @@
+use super::{Chat, Command, Desktop, Event, State, markdown};
+use crate::{
+    sidebar::{dot, line, muted, title},
+    terminal,
+};
+use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
+use shepr_api::schema::master::{Action, AgentLink};
+use shepr_client::{LocationTarget, WindowAction};
+use shepr_protocol::AgentStatus;
+
+fn status(state: State) -> AgentStatus {
+    match state {
+        State::Idle => AgentStatus::Idle,
+        State::Working => AgentStatus::Working,
+        State::Blocked => AgentStatus::Blocked,
+    }
+}
+
+fn describe(action: &Action) -> (String, Option<&str>) {
+    match action {
+        Action::Start {
+            machine,
+            project,
+            text,
+        } => (format!("Start Claude   {machine} / {project}"), Some(text)),
+        Action::Prompt {
+            machine,
+            pane_id,
+            directory,
+            text,
+            ..
+        } => (
+            format!("Follow up   {machine} / {pane_id}   {directory}"),
+            Some(text),
+        ),
+        Action::List { machine } => (
+            format!("List   {}", machine.as_deref().unwrap_or("all machines")),
+            None,
+        ),
+        Action::Project { machine, project } => {
+            (format!("Check project   {machine} / {project}"), None)
+        }
+        Action::Read { machine, pane_id } => (format!("Read   {machine} / {pane_id}"), None),
+        Action::Wait {
+            machine,
+            pane_id,
+            submission,
+        } => (
+            format!("Receipt   {machine} / {pane_id}   {submission}"),
+            None,
+        ),
+    }
+}
+
+// A wait belongs to a send only when all three identifiers agree.
+fn receipt(events: &[Event]) -> Option<(&serde_json::Value, &serde_json::Value)> {
+    let [
+        Event::Running {
+            action: Action::Start { .. } | Action::Prompt { .. },
+        },
+        Event::Report { output: send, .. },
+        Event::Running {
+            action:
+                Action::Wait {
+                    machine,
+                    pane_id,
+                    submission,
+                },
+        },
+        Event::Report { output: result, .. },
+        ..,
+    ] = events
+    else {
+        return None;
+    };
+    [send, result]
+        .iter()
+        .all(|v| {
+            v["machine"] == *machine
+                && v["pane_id"] == pane_id.to_string()
+                && v["submission"] == *submission
+        })
+        .then_some((send, result))
+}
+
+impl Desktop {
+    pub(crate) fn master_entry(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let style = self.layout.style;
+        let state = self
+            .master
+            .chats
+            .iter()
+            .map(Chat::state)
+            .max_by_key(|s| match s {
+                State::Blocked => 2,
+                State::Working => 1,
+                State::Idle => 0,
+            })
+            .unwrap_or(State::Idle);
+        line()
+            .id("master")
+            .h_full()
+            .px_4()
+            .cursor_pointer()
+            .when(self.master.open, |d| d.bg(rgb(style.selected)))
+            .hover(|s| s.bg(rgb(style.hover)))
+            .child(dot(style, status(state)))
+            .child(
+                title("Master".into())
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(self.accent())),
+            )
+            .child(muted(style).child(if self.master.error.is_empty() {
+                status(state).label()
+            } else {
+                "Offline"
+            }))
+            .on_click(cx.listener(|this, _, _, cx| this.show_master(!this.master.open, cx)))
+    }
+
+    fn agent_link(&self, link: &AgentLink, i: usize, cx: &Context<'_, Self>) -> impl IntoElement {
+        let target = self
+            .display
+            .nav
+            .machines
+            .iter()
+            .find(|m| m.label == link.machine)
+            .and_then(|m| m.target.clone());
+        let pane = link.pane_id;
+        div()
+            .id(("agent", i))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x203c43))
+            .text_color(rgb(0x86e3cc))
+            .child(format!(
+                "{}   {} / {pane}",
+                if target.is_some() {
+                    "Open pane"
+                } else {
+                    "Offline"
+                },
+                link.machine
+            ))
+            .when_some(target, |d, t| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x315660)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_master(false, cx);
+                        let _result =
+                            this.actions
+                                .send(crate::Action::Dispatch(WindowAction::Navigate(
+                                    t.clone(),
+                                    LocationTarget::Pane(pane),
+                                )));
+                    }))
+            })
+    }
+
+    fn action_row(
+        &self,
+        t: &Chat,
+        i: usize,
+        action: &Action,
+        approval: bool,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let (label, prompt) = describe(action);
+        let style = self.layout.style;
+        let next = t.events.get(i + 1);
+        let pending = approval && next.is_none();
+        let color = if pending {
+            style.blocked
+        } else {
+            self.accent()
+        };
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .when(prompt.is_some() || pending, |d| {
+                d.border_l_2()
+                    .border_color(rgb(color))
+                    .pl_3()
+                    .py_1()
+                    .bg(rgb(style.chrome))
+            })
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(color))
+                    .child(format!(
+                        "{}{}",
+                        if approval {
+                            "Approval   "
+                        } else if next.is_none() {
+                            "Running   "
+                        } else {
+                            ""
+                        },
+                        label
+                    )),
+            )
+            .when_some(prompt, |d, text| d.child(text.to_owned()));
+        if pending && !t.pending && self.master.error.is_empty() {
+            let mut buttons = line();
+            for (name, approve) in [("Approve", true), ("Deny", false)] {
+                let id = t.id.clone();
+                let revision = t.events.len();
+                buttons = buttons.child(
+                    div()
+                        .id(name)
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(if approve { 0x275c53 } else { 0x394655 }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x49657a)))
+                        .child(name)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let m = &mut this.master;
+                            if let Some(t) = m.chats.get_mut(m.active)
+                                && t.id == id
+                                && t.events.len() == revision
+                                && t.state() == State::Blocked
+                            {
+                                t.pending = true;
+                                let _result = m.tx.send(Command::Decide {
+                                    id: id.clone(),
+                                    revision,
+                                    approve,
+                                });
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            row = row.child(buttons);
+        }
+        if let Some(Event::Report { output, started }) = next {
+            let expanded = t.expanded.contains(&i);
+            let pair = receipt(&t.events[i..]);
+            let outcome = pair.map_or(output, |(_, r)| r);
+            let result = outcome["outcome"]
+                .as_str()
+                .unwrap_or(if output.get("error").is_some() {
+                    "failed"
+                } else {
+                    "Report"
+                });
+            row = row.child(
+                line()
+                    .flex_wrap()
+                    .when_some(started.as_ref(), |d, l| d.child(self.agent_link(l, i, cx)))
+                    .child(
+                        muted(style)
+                            .id(("report", i))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(style.text)))
+                            .child(format!(
+                                "{result}   {}",
+                                if expanded { "Hide details" } else { "Details" }
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let m = &mut this.master;
+                                let set = &mut m.chats[m.active].expanded;
+                                if !set.remove(&i) {
+                                    set.insert(i);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+            if expanded {
+                row = row.child(muted(style).child(format!("{output:#}")));
+                if let Some((_, r)) = pair {
+                    row = row.child(muted(style).child(format!("{r:#}")));
+                }
+            }
+        }
+        row
+    }
+
+    fn transcript(&self, t: &Chat, cx: &Context<'_, Self>) -> impl IntoElement {
+        let style = self.layout.style;
+        let mut list = div()
+            .id("messages")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&t.scroll)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .px_5()
+            .py_4();
+        if t.events.is_empty() && !t.pending {
+            list = list
+                .child(
+                    div()
+                        .mt_8()
+                        .text_size(px(22.))
+                        .child("What should we work on?"),
+                )
+                .child(
+                    muted(style).child("Name a project, a machine and a task to start an agent."),
+                );
+        }
+        let block = || div().flex_none().w_full().max_w(px(840.));
+        for (i, event) in t.events.iter().enumerate() {
+            let body = match event {
+                Event::Owner { text } => div().flex().justify_end().w_full().child(
+                    div()
+                        .max_w(gpui::relative(0.9))
+                        .rounded_lg()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(0x273d55))
+                        .child(text.clone()),
+                ),
+                Event::Answer { text } => markdown::answer(text, self.accent()),
+                Event::Approval { .. }
+                    if matches!(t.events.get(i + 1), Some(Event::Running { .. })) =>
+                {
+                    continue;
+                }
+                Event::Approval { action } => self.action_row(t, i, action, true, cx),
+                Event::Running {
+                    action: Action::Wait { .. },
+                } if i >= 2 && receipt(&t.events[i - 2..]).is_some() => continue,
+                Event::Running { action } => self.action_row(t, i, action, false, cx),
+                Event::Denied => muted(style).child("Denied"),
+                Event::Fault { message } => {
+                    div().text_color(rgb(style.blocked)).child(message.clone())
+                }
+                Event::Report { .. } => continue,
+            };
+            list = list.child(block().child(body));
+        }
+        if !t.stream.is_empty() {
+            list = list.child(block().child(markdown::answer(&t.stream, self.accent())));
+        }
+        if t.state() == State::Working {
+            list = list.child(
+                block().child(muted(style).text_color(rgb(style.working)).child(
+                    if t.stream.is_empty() {
+                        "Working..."
+                    } else {
+                        "Writing..."
+                    },
+                )),
+            );
+        }
+        list
+    }
+
+    pub(crate) fn chat(&self, cx: &Context<'_, Self>) -> Div {
+        let m = &self.master;
+        let style = self.layout.style;
+        let mut tabs = div()
+            .id("conversations")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .track_scroll(&m.tabs);
+        for (i, t) in m.chats.iter().enumerate() {
+            let label = match t.events.first() {
+                Some(Event::Owner { text }) => text.lines().next().unwrap_or_default().to_owned(),
+                _ => format!("New chat {}", i + 1),
+            };
+            tabs = tabs.child(
+                line()
+                    .id(("chat", i))
+                    .flex_none()
+                    .w(px(174.))
+                    .h(px(38.))
+                    .px_3()
+                    .cursor_pointer()
+                    .when(m.active == i, |d| {
+                        d.bg(rgb(style.selected))
+                            .border_b_2()
+                            .border_color(rgb(self.accent()))
+                    })
+                    .hover(|s| s.bg(rgb(style.hover)))
+                    .child(dot(style, status(t.state())))
+                    .child(title(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.master.active = i;
+                        this.marked.clear();
+                        cx.notify();
+                    })),
+            );
+        }
+        let bar = line()
+            .flex_none()
+            .bg(rgb(style.chrome))
+            .child(tabs)
+            .child(
+                div()
+                    .id("new")
+                    .px_2()
+                    .cursor_pointer()
+                    .text_color(rgb(self.accent()))
+                    .child("+ New")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.master.add();
+                        this.marked.clear();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                muted(style)
+                    .id("back")
+                    .px_2()
+                    .cursor_pointer()
+                    .child("Panes")
+                    .on_click(cx.listener(|this, _, _, cx| this.show_master(false, cx))),
+            );
+        let mut root = self
+            .keys(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(terminal::BACKGROUND))
+                    .text_size(px(15.))
+                    .line_height(px(22.)),
+                cx,
+            )
+            .child(bar);
+        if !m.error.is_empty() {
+            root = root.child(div().text_color(rgb(style.blocked)).child(m.error.clone()));
+        }
+        let Some(t) = m.chats.get(m.active) else {
+            return root;
+        };
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let empty = t.draft.is_empty() && self.marked.is_empty();
+        let text = if empty {
+            "Message the master...".to_owned()
+        } else {
+            format!(
+                "{}{}|{}",
+                &t.draft[..t.caret],
+                self.marked,
+                &t.draft[t.caret..]
+            )
+        };
+        let editor = div()
+            .id("draft")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .max_h(px(132.))
+            .overflow_y_scroll()
+            .when(empty, |d| d.text_color(rgb(style.muted)))
+            .child(text)
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &focus,
+                            gpui::ElementInputHandler::new(bounds, entity),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+        let ready = t.state() == State::Idle && !t.draft.trim().is_empty();
+        root = root.child(self.transcript(t, cx));
+        if !t.warning.is_empty() {
+            root = root.child(
+                div()
+                    .text_color(rgb(style.blocked))
+                    .child(t.warning.clone()),
+            );
+        }
+        root.child(
+            div()
+                .flex_none()
+                .px_5()
+                .pb_3()
+                .child(
+                    line()
+                        .rounded_lg()
+                        .p_3()
+                        .border_1()
+                        .border_color(rgb(0x426083))
+                        .bg(rgb(style.chrome))
+                        .child(editor)
+                        .child(
+                            div()
+                                .id("send")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(style.selected))
+                                .when(ready, |d| {
+                                    d.cursor_pointer()
+                                        .bg(rgb(0x305d91))
+                                        .hover(|s| s.bg(rgb(0x4071ae)))
+                                })
+                                .child("Send")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.master.send();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    muted(style)
+                        .mt_1()
+                        .child("Enter to send    Shift+Enter for a new line    Esc for panes"),
+                ),
+        )
+    }
+}

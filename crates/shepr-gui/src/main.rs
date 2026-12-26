@@ -5,6 +5,7 @@ mod layout;
 mod limits;
 mod live;
 mod login;
+mod master;
 mod session;
 mod sidebar;
 mod tabs;
@@ -22,6 +23,7 @@ use layout::Plan;
 use shepr_layout::{Layout, Widget};
 
 struct Desktop {
+    master: master::Master,
     strip: tabs::Strip,
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
     layout: Layout,
@@ -115,6 +117,7 @@ impl Desktop {
         })
         .detach();
         Self {
+            master: master::Master::new(cx),
             strip: Default::default(),
             scrolls: Default::default(),
             layout,
@@ -187,7 +190,7 @@ impl Render for Desktop {
             let child = match widget {
                 Widget::Sidebar | Widget::Agents | Widget::Machines | Widget::Workspaces => {
                     let scroll = self.scrolls.entry(widget).or_default().clone();
-                    d.child(self.sidebar(widget, &scroll))
+                    d.child(self.sidebar(cx, widget, &scroll))
                 }
                 Widget::Tabs => d.child(self.tabs(cx)),
                 Widget::Usage => d.child(usage::usage(
@@ -209,11 +212,16 @@ impl Render for Desktop {
                             .child(self.notice(cx)),
                     )
                 }
-                Widget::Panes | Widget::Master => continue,
+                Widget::Master => d.child(self.master_entry(cx)),
+                Widget::Panes => continue,
             };
             root = root.child(child);
         }
-        root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
+        if self.master.open {
+            root = root.child(slot(plan.panes).child(self.chat(cx)));
+        } else {
+            root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
+        }
         self.with_layout_error(root, viewport)
     }
 }

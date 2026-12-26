@@ -20,7 +20,7 @@ use crate::limits::{MASTER_ACTIVE, MASTER_CALL, MASTER_STEPS};
 use history::History;
 
 type Request = (Command, std::sync::mpsc::Sender<ApiResult>);
-type Job = BoxFuture<'static, (String, usize, Event)>;
+type Job = BoxFuture<'static, (String, usize, Event, Vec<Action>)>;
 
 struct Location {
     directory: PathBuf,
@@ -107,6 +107,7 @@ struct Service {
     history: History,
     ready: Option<tokio::process::Child>,
     pending: HashMap<String, Event>,
+    orders: HashMap<String, Vec<Event>>,
     drafts: HashMap<String, watch::Receiver<String>>,
     jobs: FuturesUnordered<Job>,
 }
@@ -121,6 +122,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     let mut service = Service {
         ready: process::prepare(&location).ok(),
         pending: HashMap::new(),
+        orders: HashMap::new(),
         location: Arc::new(location),
         history,
         drafts: HashMap::new(),
@@ -129,7 +131,10 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     loop {
         let had_ready = service.ready.is_some();
         tokio::select! {
-            Some((id, steps, event)) = service.jobs.next(), if !service.jobs.is_empty() => {
+            Some((id, steps, event, orders)) = service.jobs.next(), if !service.jobs.is_empty() => {
+                if !orders.is_empty() && let Some(Event::Owner { text }) = service.history.last(&id) {
+                    service.orders.insert(id.clone(), policy::freeze(text, &event, &orders));
+                }
                 if service.finish(&id, steps, event).is_err() { break; }
             }
             request = requests.recv() => {
@@ -225,7 +230,17 @@ impl Service {
     }
 
     fn finish(&mut self, id: &str, steps: usize, mut event: Event) -> io::Result<()> {
-        if let Some(plan) = self.pending.remove(id)
+        // Preflight resumes its exact proposal. Advance the batch only
+        // after the send and its receipt wait have both finished.
+        let plan = self.pending.remove(id).or_else(|| {
+            if let Some(Event::Running { action }) = self.history.last(id)
+                && policy::wait(action, &event).is_none()
+            {
+                return self.orders.get_mut(id)?.pop();
+            }
+            None
+        });
+        if let Some(plan) = plan
             && matches!(event, Event::Report { .. })
         {
             self.history.record(id, event)?;
@@ -244,6 +259,7 @@ impl Service {
                 &self.history.context(id)?,
                 self.location.strict,
                 &mut pending,
+                self.orders.contains_key(id),
             );
             if let Some(plan) = pending {
                 self.pending.insert(id.into(), plan);
@@ -254,7 +270,8 @@ impl Service {
 
     fn advance(&mut self, id: &str, steps: usize, event: Event) -> io::Result<()> {
         self.drafts.remove(id);
-        if matches!(event, Event::Denied | Event::Owner { .. }) {
+        if event.state() == State::Idle || matches!(event, Event::Owner { .. }) {
+            self.orders.remove(id);
             self.pending.remove(id);
         }
         let wait = match self.history.last(id) {
@@ -268,13 +285,16 @@ impl Service {
         if self.history.summary(id).state != State::Working {
             return Ok(());
         }
-        if steps >= MASTER_STEPS {
+        if steps >= MASTER_STEPS && !self.orders.contains_key(id) {
             return self.history.record(
                 id,
                 Event::Fault {
                     message: "Action limit reached. Review the latest report.".into(),
                 },
             );
+        }
+        if matches!(self.history.last(id), Some(Event::Report { .. })) {
+            self.orders.remove(id);
         }
         let (draft, rx) = watch::channel(String::new());
         self.drafts.insert(id.into(), rx);
@@ -289,10 +309,10 @@ impl Service {
         self.jobs.push(Box::pin(async move {
             let call = async {
                 if let Some(Event::Running { action }) = context.last() {
-                    process::execute(&location, action.clone()).await
+                    process::execute(&location, action.clone()).await.map(|event| (event,vec![]))
                 } else {
                     if !context.iter().any(|event| matches!(event, Event::Owner { .. })) {
-                        return Ok(Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() });
+                        return Ok((Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() },vec![]));
                     }
                     let child = match ready {
                         Some(mut child) => if child.try_wait()?.is_none() { child } else { process::prepare(&location)? },
@@ -301,18 +321,18 @@ impl Service {
                     process::claude(child, serde_json::to_string(&context)?, draft).await
                 }
             };
-            let event = match tokio::time::timeout(MASTER_CALL, call).await {
+            let (event, orders) = match tokio::time::timeout(MASTER_CALL, call).await {
                 Ok(Ok(event)) => event,
-                Ok(Err(error)) => Event::Fault {
+                Ok(Err(error)) => (Event::Fault {
                     message: format!(
                         "Master call failed ({error}). Any unconfirmed delivery remains unknown."
                     ),
-                },
-                Err(_) => Event::Fault {
+                },vec![]),
+                Err(_) => (Event::Fault {
                     message: "Timed out. Any unconfirmed delivery remains unknown.".into(),
-                },
+                },vec![]),
             };
-            (id, steps + 1, event)
+            (id, steps + 1, event, orders)
         }));
         Ok(())
     }

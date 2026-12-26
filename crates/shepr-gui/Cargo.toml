@@ -9,6 +9,9 @@ publish = false
 [dependencies]
 gpui.workspace = true
 gpui_platform.workspace = true
+pulldown-cmark.workspace = true
+serde_json.workspace = true
+shepr-api = { path = "../shepr-api" }
 shepr-client = { path = "../shepr-client" }
 shepr-config = { path = "../shepr-config" }
 shepr-core = { path = "../shepr-core" }

@@ -99,6 +99,21 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if k.key == "m" && m == (Mods::CONTROL | Mods::SHIFT) {
+            if kind == Kind::Press {
+                self.show_master(!self.master.open, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.master.open {
+            if kind != Kind::Release {
+                self.marked.clear();
+                self.master.key(k, kind == Kind::Repeat, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         let modal = self
             .painted
             .borrow()
@@ -157,9 +172,8 @@ impl Desktop {
         });
     }
 
-    pub(super) fn interactive(&self, root: Div, cx: &Context<'_, Self>) -> Div {
-        let mut root = root
-            .track_focus(&self.focus)
+    pub(super) fn keys(&self, root: Div, cx: &Context<'_, Self>) -> Div {
+        root.track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
                 this.keyboard(
                     &e.keystroke,
@@ -170,6 +184,10 @@ impl Desktop {
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
                 this.keyboard(&e.keystroke, Kind::Release, cx);
             }))
+    }
+    pub(super) fn interactive(&self, root: Div, cx: &Context<'_, Self>) -> Div {
+        let mut root = self
+            .keys(root, cx)
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, w, cx| {
                 let kind = e
                     .pressed_button
@@ -234,7 +252,9 @@ impl Desktop {
 
     fn commit(&mut self, text: &str, cx: &mut Context<'_, Self>) {
         self.marked.clear();
-        if !text.is_empty() {
+        if self.master.open {
+            self.master.commit(text);
+        } else if !text.is_empty() {
             self.send_input(WindowInput::Commit(text.to_owned()));
         }
         cx.notify();
@@ -274,9 +294,13 @@ impl EntityInputHandler for Desktop {
         self.marked.clear();
         cx.notify();
     }
-    fn paste(&mut self, item: ClipboardItem, _: &mut Window, _: &mut Context<'_, Self>) {
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(text) = item.text() {
-            self.send_input(WindowInput::Paste(text));
+            if self.master.open {
+                self.commit(&text, cx);
+            } else {
+                self.send_input(WindowInput::Paste(text));
+            }
         }
     }
     fn replace_text_in_range(

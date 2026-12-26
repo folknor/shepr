@@ -16,6 +16,7 @@ fn service(dir: &ScratchDir) -> Service {
     Service {
         ready: None,
         pending: HashMap::new(),
+        orders: HashMap::new(),
         history: History::open(&directory).expect("open"),
         location: Arc::new(Location {
             directory,
@@ -87,7 +88,7 @@ fn remote_start_needs_a_current_quiet_preview_and_still_asks() {
         report(json!({"machine":"desk","local":false,"workspaces":[]})),
     ];
     assert!(matches!(
-        policy::check(proposal.clone(), &events, false, &mut None),
+        policy::check(proposal.clone(), &events, false, &mut None, false),
         Event::Running {
             action: Action::Project { .. }
         }
@@ -96,14 +97,14 @@ fn remote_start_needs_a_current_quiet_preview_and_still_asks() {
         json!({"machine":"desk","project":"shepr","outcome":"quiet"}),
     ));
     assert_eq!(
-        policy::check(proposal.clone(), &events, false, &mut None),
+        policy::check(proposal.clone(), &events, false, &mut None, false),
         proposal
     );
     events.push(Event::Owner {
         text: "new order".into(),
     });
     assert!(matches!(
-        policy::check(proposal, &events, false, &mut None),
+        policy::check(proposal, &events, false, &mut None, false),
         Event::Running {
             action: Action::List { .. }
         }
@@ -136,7 +137,7 @@ fn partial_list_failure_stops_automatic_calls() {
         action: Action::List { machine: None },
     };
     assert!(matches!(
-        policy::check(repeat, &events, false, &mut None),
+        policy::check(repeat, &events, false, &mut None, false),
         Event::Fault { .. }
     ));
 }
@@ -164,6 +165,7 @@ fn only_a_direct_exact_low_risk_start_can_run() {
             &events,
             strict,
             &mut None,
+            false,
         );
         assert_eq!(
             matches!(decision, Event::Running { .. }),
@@ -205,7 +207,7 @@ fn a_follow_up_needs_the_original_launch_even_after_pane_id_reuse() {
             directory: String::new(),
             text: "review".into(),
         };
-        let result = policy::check(Event::Running { action }, &events, false, &mut None);
+        let result = policy::check(Event::Running { action }, &events, false, &mut None, false);
         assert_eq!(matches!(result, Event::Running { .. }), automatic);
         let (Event::Running { action } | Event::Approval { action }) = result else {
             panic!("expected send")
@@ -253,4 +255,61 @@ fn a_report_cannot_start_work_or_replace_the_pending_order() {
         s.history.last(id),
         Some(&Event::Approval { action: start() })
     );
+}
+
+#[test]
+fn ordered_batch_stops_for_the_extra_agent_after_two_receipts() {
+    let dir = ScratchDir::new("orders");
+    let mut s = service(&dir);
+    let id = "thread";
+    let order = "start two agents on desk in shepr, tell both review";
+    let first = Event::Running { action: start() };
+    s.history
+        .record(id, Event::Owner { text: order.into() })
+        .expect("owner");
+    s.orders.insert(
+        id.into(),
+        policy::freeze(order, &first, &[start(), start()]),
+    );
+    s.finish(id, 1, first.clone()).expect("list");
+    s.finish(
+        id,
+        2,
+        report(json!({"machine":"desk","local":true,"workspaces":[]})),
+    )
+    .expect("check");
+    for n in 1..=2 {
+        assert_eq!(s.history.last(id), Some(&first));
+        s.finish(id,3,report(json!({"machine":"desk","pane_id":"w2:p1","submission":n.to_string(),"outcome":"unknown"}))).expect("send");
+        assert!(matches!(
+            s.history.last(id),
+            Some(Event::Running {
+                action: Action::Wait { .. }
+            })
+        ));
+        s.finish(id, 4, report(json!({"outcome":"accepted"})))
+            .expect("receipt");
+    }
+    assert_eq!(
+        s.history.last(id),
+        Some(&Event::Approval { action: start() })
+    );
+}
+
+#[test]
+fn a_single_order_does_not_authorize_a_duplicate() {
+    let first = Event::Running { action: start() };
+    for (order, ask) in [
+        ("start shepr on desk and review", true),
+        ("start shepr on desk and start shepr on desk, review", false),
+        ("start 3 agents on desk in shepr to review", false),
+    ] {
+        assert_eq!(
+            matches!(
+                policy::freeze(order, &first, &[start()])[0],
+                Event::Approval { .. }
+            ),
+            ask
+        );
+    }
 }

@@ -22,7 +22,7 @@ pub(crate) struct Machine {
     state: Option<MachineState>,
     hint: String,
     preview: Option<LocationTarget>,
-    label: String,
+    pub label: String,
     pub spaces: Vec<Space>,
 }
 
@@ -258,6 +258,7 @@ impl Desktop {
 
     fn row(
         &self,
+        cx: &gpui::Context<'_, Self>,
         m: &Machine,
         id: LocationTarget,
         focused: bool,
@@ -289,19 +290,29 @@ impl Desktop {
             .when(target.is_some() || action.is_some(), |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(self.layout.style.hover)))
-                    .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
-                        if let Some(action) = action {
-                            let _result = sender.send(Action::Machine(endpoint.clone(), action));
-                        } else if let Some(target) = target.clone() {
-                            let _result =
-                                sender.send(Action::Dispatch(WindowAction::Navigate(target, id)));
-                        }
-                    })
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.show_master(false, cx);
+                            if let Some(action) = action {
+                                let _result =
+                                    sender.send(Action::Machine(endpoint.clone(), action));
+                            } else if let Some(target) = target.clone() {
+                                let _result = sender
+                                    .send(Action::Dispatch(WindowAction::Navigate(target, id)));
+                            }
+                        }),
+                    )
             })
             .child(body)
     }
 
-    pub(super) fn sidebar(&self, widget: Widget, scroll: &gpui::ScrollHandle) -> impl IntoElement {
+    pub(super) fn sidebar(
+        &self,
+        cx: &gpui::Context<'_, Self>,
+        widget: Widget,
+        scroll: &gpui::ScrollHandle,
+    ) -> impl IntoElement {
         let style = self.layout.style;
         let nav = &self.display.nav;
         let mut list = div()
@@ -336,8 +347,14 @@ impl Desktop {
                                 None => "Offline",
                             }),
                     );
-                list =
-                    list.child(self.row(m, LocationTarget::Machine, false, header, m.hint.clone()));
+                list = list.child(self.row(
+                    cx,
+                    m,
+                    LocationTarget::Machine,
+                    false,
+                    header,
+                    m.hint.clone(),
+                ));
             }
             if !matches!(widget, Widget::Sidebar | Widget::Workspaces) {
                 continue;
@@ -358,6 +375,7 @@ impl Desktop {
                     d.child(muted(style).truncate().child(w.detail.clone()))
                 });
                 list = list.child(self.row(
+                    cx,
                     m,
                     LocationTarget::Workspace(w.id),
                     w.focused,
@@ -394,6 +412,7 @@ impl Desktop {
                 .child(heading)
                 .child(muted(style).truncate().child(a.detail.clone()));
             list = list.child(self.row(
+                cx,
                 &nav.machines[a.machine],
                 LocationTarget::Pane(a.pane),
                 a.focused,

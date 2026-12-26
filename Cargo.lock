@@ -5192,6 +5192,9 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "pulldown-cmark",
+ "serde_json",
+ "shepr-api",
  "shepr-client",
  "shepr-config",
  "shepr-core",

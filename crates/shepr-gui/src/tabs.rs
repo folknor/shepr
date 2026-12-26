@@ -86,7 +86,8 @@ impl Desktop {
                 .text_size(px(21.))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(self.layout.style.hover)))
-                .on_click(cx.listener(move |this, _, _, _| {
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_master(false, cx);
                     let _result = this
                         .actions
                         .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
@@ -143,6 +144,7 @@ impl Desktop {
                         .hover(|s| s.text_color(rgb(self.layout.style.blocked)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
+                            this.show_master(false, cx);
                             let _result =
                                 this.actions
                                     .send(Action::Dispatch(WindowAction::CloseWorkspace(
@@ -153,7 +155,8 @@ impl Desktop {
                         .child("\u{00d7}"),
                 )
             })
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, _| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                this.show_master(false, cx);
                 let action = if event.click_count() == 2 {
                     WindowAction::RenameWorkspace(click.clone(), id)
                 } else {

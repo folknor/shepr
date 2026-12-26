@@ -62,20 +62,30 @@ syncing.
 
 ## Master orders
 
+In the GUI, click Master or press Ctrl+Shift+M. Each conversation has its
+own draft. Use + New for another, Enter to send, Shift+Enter for a line
+break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
+start to visit its machine and pane. Details expands the drive reports.
+Only Approve and Deny answer a pending decision. History stays on the
+local server in plaintext, including prompts, replies and tool reports.
+
 For example, say "fire up an agent in shepr on bygg, tell it review the
 tests". The conversation records the machine, project and exact task before
 sending it. For a follow-up it shows the pane and workspace directory.
 Read the result separately. A launch can still fail, including when the
 project directory does not exist.
 
-By default the server allows one immediate send per owner message. The
-model must identify it as a clear, routine instruction before seeing any
-new tool results. The server checks for a common English or Norwegian command verb and a
+The model must identify all clear routine orders together before seeing
+any new tool results. For several agents, give the count and name the
+targets and tasks. The server uses counts, repeated commands and distinct
+targets as evidence for multiple sends. It runs them in order, checking
+each separately. A refusal or failed check can stop the batch. Unsent
+orders do not survive a restart. The server checks for a common English or Norwegian command verb and a
 literal copy of the prompt in that message. A start
 also needs both exact names, a successful machine listing and, for a remote
 project, a quiet preview. A follow-up needs a live offer and the original
 launch submission in this conversation's recent history. Manual agents,
-missing ownership evidence, inferred wording and additional sends require
+missing ownership evidence, inferred wording and extra sends require
 a decision. Missing offers and failed checks stop the attempt.
 
 The model must ask about guesses, destructive work, publication, deployment

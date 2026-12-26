@@ -93,9 +93,9 @@ widget in this layout. Rust owns widget contents and input.
 | `machines` | Host selection, login and connection actions |
 | `workspaces` | Workspaces with their host names |
 | `agents` | Ordered agents across all machines |
-| `master` | Reserved for the master entry, currently collapsed |
+| `master` | Master entry and combined state (Ctrl+Shift+M also opens it) |
 | `tabs` | Tabs for the selected machine |
-| `panes` | Active content including its entire pane grid |
+| `panes` | Active content, either the pane grid or master conversations |
 | `status` | Window and connection status |
 | `usage` | Account limits |
 | `notices` | Startup notice with Dismiss, otherwise collapsed |
