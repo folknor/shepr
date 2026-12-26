@@ -164,6 +164,8 @@ async fn drive(
     config: &shepr_config::ValidatedClientConfig,
 ) -> Result<(), shepr_client::LoopExit> {
     let mut pending = None;
+    let mut fleet = None;
+    let mut deferred = false;
     loop {
         tokio::select! {
             result = async { match &mut pending {
@@ -181,7 +183,15 @@ async fn drive(
                 }
                 Some(Action::Resize(grid)) => session.resize(grid, Instant::now())?,
                 Some(Action::Dispatch(action)) => {
+                    let painted = matches!(action, WindowAction::Drawn(_));
                     session.dispatch(action,Instant::now())?;
+                    if painted && deferred {
+                        deferred = false;
+                        let mut display = updates.borrow().clone();
+                        if display.compose(session) {
+                            updates.send_replace(display);
+                        }
+                    }
                     let cursor = session.split_cursor();
                     if updates.borrow().split_cursor != cursor {
                         updates.send_modify(|d| d.split_cursor = cursor);
@@ -193,29 +203,65 @@ async fn drive(
             update = session.next_update() => {
                 let Some(update) = update? else { return Ok(()); };
                 let mut display = updates.borrow().clone();
+                let mut changed = false;
                 if let Some(bytes) = update.clipboard && let Ok(text) = String::from_utf8(bytes) {
+                    changed = true;
                     display.clipboard = Some(Arc::new(std::sync::Mutex::new(Some(text))));
                 }
                 if update.redraw {
-                    display.nav = Arc::new(crate::sidebar::Navigation::read(session));
-                    display.accounts = Arc::new(session.usage());
+                    // Endpoint order and labels are fixed for this session. Only
+                    // the shell projection, connection and navigation affect the
+                    // rail. A new paired surface alone needs none of its maps.
+                    let inputs = session.endpoints().map(|e| (
+                        e.snapshot.map(|s| (s.boot_id.clone(), s.revision)),
+                        e.target, e.status, e.machine, e.preview,
+                        e.diagnostic.map(str::to_owned),
+                    )).collect::<Vec<_>>();
+                    let key = (session.view().presented.clone(), inputs);
+                    if fleet.as_ref() != Some(&key) {
+                        display.nav = Arc::new(crate::sidebar::Navigation::read(session));
+                        display.accounts = Arc::new(session.usage());
+                        fleet = Some(key);
+                        changed = true;
+                    }
                     let view = session.view();
-                    display.status = if view.live.is_none() {
+                    let status = if view.live.is_none() {
                         let label = view.presented.display_label(config.local_label());
                         format!("{label} is disconnected. Input is paused.")
                     } else {
                         view.error.unwrap_or_default().into()
                     };
-                    if let Some(frame) = session.frame() {
-                        display.surface = Some(Arc::new(Surface {
-                            accent:frame.accent, frame:frame.frame, destination:frame.destination,
-                            modal_paste:frame.modal_paste,
-                            receipt:std::sync::Mutex::new(Some(frame.receipt)),
-                        }));
+                    changed |= display.status != status;
+                    display.status = status;
+                    // Leave one frame outstanding. While the canvas is hidden
+                    // keep decoding and pairing, then compose the latest pair
+                    // on its first paint. Never suppress fleet or clipboard work.
+                    deferred = !changed && display.surface.as_ref().is_some_and(|s|
+                        s.receipt.lock().is_ok_and(|slot| slot.is_some()));
+                    if !deferred {
+                        changed |= display.compose(session);
                     }
                 }
-                updates.send_replace(display);
+                if changed {
+                    updates.send_replace(display);
+                }
             }
         }
+    }
+}
+
+impl Display {
+    fn compose(&mut self, session: &WindowSession) -> bool {
+        let Some(frame) = session.frame() else {
+            return false;
+        };
+        self.surface = Some(Arc::new(Surface {
+            accent: frame.accent,
+            frame: frame.frame,
+            destination: frame.destination,
+            modal_paste: frame.modal_paste,
+            receipt: std::sync::Mutex::new(Some(frame.receipt)),
+        }));
+        true
     }
 }

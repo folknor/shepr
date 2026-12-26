@@ -338,16 +338,19 @@ impl Canvas {
                 let source_row = &source.cells()[usize::from(row) * source_width..][..source_width];
                 let target_start = usize::from(area.y + row) * target_width;
                 let target_row = &mut target_cells[target_start..target_start + target_width];
-                let target_view = &*target_row;
-                let target_remnants = split_glyph_cells(
-                    target_width,
-                    move |x| target_view[x].symbol.as_str(),
-                    move |x| target_view[x].grid_width,
-                    |x| target_covered.contains(&x),
-                    false,
-                );
-                for x in target_remnants {
-                    blank(&mut target_row[x]);
+                // A full-width paste leaves no target cells to repair.
+                if copy_width < target_cols {
+                    let target_view = &*target_row;
+                    let target_remnants = split_glyph_cells(
+                        target_width,
+                        move |x| target_view[x].symbol.as_str(),
+                        move |x| target_view[x].grid_width,
+                        |x| target_covered.contains(&x),
+                        false,
+                    );
+                    for x in target_remnants {
+                        blank(&mut target_row[x]);
+                    }
                 }
                 let source_remnants = if source_width > usize::from(copy_width) {
                     split_glyph_cells(

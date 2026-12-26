@@ -117,36 +117,142 @@ impl Grid {
         window: &mut Window,
     ) {
         let origin = bounds.origin.map(|v| (f32::from(v) * self.scale).round());
-        let mut layouts = HashMap::new();
+        let mut layouts = Layouts::default();
         let cursor = frame
             .cursor()
             .filter(|c| c.visible && (!blinking(c.shape) || phase < 2));
-        for y in 0..frame.height() {
-            let mut x = 0;
-            while x < frame.width() {
-                let Some(cell) = frame.cell(x, y) else { break };
-                let span = columns(cell, frame.width() - x);
-                let shape = cursor
-                    .filter(|c| c.y == y && (x..x + span).contains(&c.x))
-                    .map(|c| c.shape);
-                let area = Tile {
-                    x: origin.x + f32::from(x) * self.width,
-                    y: origin.y + f32::from(y) * self.height,
-                    span,
-                    w: self.width * f32::from(span),
-                    h: self.height,
-                    scale: self.scale,
-                };
-                area.paint(cell, accent, shape, phase, &mut layouts, window);
-                x += span;
+        let mut draw = |window: &mut Window| {
+            for y in 0..frame.height() {
+                let mut x = 0;
+                while x < frame.width() {
+                    let Some(cell) = frame.cell(x, y) else { break };
+                    let mut span = columns(cell, frame.width() - x);
+                    let joined = if !cell.symbol.is_ascii() {
+                        joined_emoji(
+                            frame,
+                            cell,
+                            x,
+                            y,
+                            &mut span,
+                            cursor.filter(|c| c.y == y).map(|c| c.x),
+                        )
+                    } else {
+                        None
+                    };
+                    let shape = cursor
+                        .filter(|c| c.y == y && (x..x + span).contains(&c.x))
+                        .map(|c| c.shape);
+                    let area = Tile {
+                        x: origin.x + f32::from(x) * self.width,
+                        y: origin.y + f32::from(y) * self.height,
+                        span,
+                        w: self.width * f32::from(span),
+                        h: self.height,
+                        scale: self.scale,
+                    };
+                    if let Some(cluster) = joined {
+                        area.paint(
+                            &cluster,
+                            accent,
+                            shape,
+                            phase,
+                            &mut Layouts::default(),
+                            window,
+                        );
+                    } else {
+                        area.paint(cell, accent, shape, phase, &mut layouts, window);
+                    }
+                    x += span;
+                }
             }
+        };
+        // GPUI batches a layer by primitive kind, quads before sprites.
+        // That is the right order for backgrounds and clipped glyphs.
+        // Keep paint order for foreground strokes and combining marks.
+        let foreground_cursor = cursor.is_some_and(|c| {
+            matches!(
+                c.shape,
+                Shape::SteadyBar
+                    | Shape::BlinkingBar
+                    | Shape::SteadyUnderline
+                    | Shape::BlinkingUnderline
+            )
+        });
+        if !foreground_cursor
+            && frame.cells().iter().all(|c| {
+                c.style.underline == shepr_term::UnderlineStyle::None
+                    && !c.style.flags.contains(Flags::CROSSED_OUT)
+                    && (c.symbol.len() <= 1 || c.symbol.chars().nth(1).is_none())
+            })
+        {
+            window.paint_layer(draw);
+        } else {
+            draw(window);
         }
     }
 }
 
+// The emulator attaches zero-width joiners to the previous lead and
+// advances separately for each following pictograph. Merge only the paint
+// tile. Copy, selections, cursor and the next glyph keep server coordinates.
+fn joined_emoji(
+    frame: &FrameData,
+    first: &CellData,
+    x: u16,
+    y: u16,
+    span: &mut u16,
+    cursor: Option<u16>,
+) -> Option<CellData> {
+    let regional = |text: &str| matches!(text.chars().next(), Some('\u{1f1e6}'..='\u{1f1ff}'));
+    if !matches!(
+        first.grid_width,
+        GridCellWidth::One | GridCellWidth::WideLead
+    ) || !(emoji_cluster(&first.symbol, *span) || regional(&first.symbol))
+    {
+        return None;
+    }
+    let mut joined: Option<CellData> = None;
+    while let Some(next) = frame.cell(x + *span, y) {
+        let text = joined.as_ref().unwrap_or(first).symbol.as_str();
+        let part = next.symbol.as_str();
+        let end = x + *span + columns(next, frame.width() - x - *span);
+        if !matches!(
+            next.grid_width,
+            GridCellWidth::One | GridCellWidth::WideLead
+        ) || next.style != first.style
+            || next.fg != first.fg
+            || next.bg != first.bg
+            || next.hyperlink != first.hyperlink
+            || cursor.is_some_and(|pos| (x..end).contains(&pos))
+            || part.contains('\u{fe0e}')
+            || !(text.ends_with('\u{200d}') && emoji_cluster(part, 2)
+                || matches!(part.chars().next(), Some('\u{1f3fb}'..='\u{1f3ff}'))
+                || joined.is_none() && regional(text) && regional(part))
+        {
+            break;
+        }
+        let cluster = joined.get_or_insert_with(|| first.clone());
+        cluster.symbol.push_str(part);
+        *span = end - x;
+    }
+    joined
+}
+
 // Cache only this frame's distinct clusters. GPUI retains layouts between frames
 // and owns the raster atlas. Foreground colours never enter the shaping key.
-type Layouts<'a> = HashMap<(&'a str, bool, bool, u16), Arc<LineLayout>>;
+struct Layouts<'a> {
+    ascii: [Option<Arc<LineLayout>>; 128],
+    other: HashMap<(&'a str, bool, bool, u16), Arc<LineLayout>>,
+}
+
+impl Default for Layouts<'_> {
+    fn default() -> Self {
+        Self {
+            ascii: std::array::from_fn(|_| None),
+            other: HashMap::new(),
+        }
+    }
+}
 
 fn columns(cell: &CellData, remaining: u16) -> u16 {
     let count = shepr_surface::glyph_repair::columns(&cell.symbol, cell.grid_width);
@@ -219,9 +325,19 @@ impl Tile {
             {
                 let bold = flags.contains(Flags::BOLD);
                 let italic = flags.contains(Flags::ITALIC);
-                let line = layouts
-                    .entry((text, bold, italic, self.span))
-                    .or_insert_with(|| self.layout(text, bold, italic, window));
+                let shape = || self.layout(text, bold, italic, window);
+                let line = if let [byte] = text.as_bytes()
+                    && !bold
+                    && !italic
+                    && self.span == 1
+                {
+                    layouts.ascii[usize::from(*byte)].get_or_insert_with(shape)
+                } else {
+                    layouts
+                        .other
+                        .entry((text, bold, italic, self.span))
+                        .or_insert_with(shape)
+                };
                 // Titles share the border role but need text contrast.
                 if cell.fg == WireColor::Chrome(ChromeRole::Border) {
                     ink = rgb(0x9cabbc).into();
@@ -311,6 +427,28 @@ impl Tile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn joined_tiles_preserve_following_columns_and_selection_edges() {
+        let mut frame = FrameData::blank(10, 4).expect("valid frame");
+        for (x, symbol) in [(0, "\u{1f469}\u{200d}"), (2, "\u{1f4bb}"), (4, "\u{1f600}")] {
+            let cell = &mut frame.cells_mut()[x];
+            cell.symbol = symbol.into();
+            cell.grid_width = GridCellWidth::WideLead;
+            frame.cells_mut()[x + 1].grid_width = GridCellWidth::WideTail;
+        }
+        let join = |frame: &FrameData, cursor| {
+            let mut span = 2;
+            let tile = joined_emoji(frame, &frame.cells()[0], 0, 0, &mut span, cursor);
+            (tile, span)
+        };
+        let (tile, span) = join(&frame, None);
+        assert_eq!(span, 4);
+        assert_eq!(tile.expect("one tile").symbol, "\u{1f469}\u{200d}\u{1f4bb}");
+        assert_eq!(join(&frame, Some(2)).1, 2);
+        frame.cells_mut()[2].bg = WireColor::Blue;
+        assert_eq!(join(&frame, None).1, 2);
+    }
+
     #[test]
     fn emoji_presentation_respects_text_selectors_and_grid_width() {
         assert!(emoji_cluster("\u{1f600}", 2));
