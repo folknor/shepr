@@ -82,16 +82,24 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
 
 #[derive(Serialize, Deserialize)]
 enum Report {
-    Directory { host: String, present: bool },
+    Directory {
+        host: String,
+        present: bool,
+    },
     List(Vec<DriveWorkspace>, Vec<String>),
     Status(DriveStatus),
     Read(DriveStatus, shepr_protocol::BootId),
-    Error { unknown: bool, message: String },
+    Error {
+        unknown: bool,
+        message: String,
+        login_refused: bool,
+    },
 }
 
 impl Report {
     fn failed(message: impl Into<String>) -> Self {
         Self::Error {
+            login_refused: false,
             unknown: false,
             message: message.into(),
         }
@@ -99,11 +107,22 @@ impl Report {
 
     fn lost(action: &Action, message: impl Into<String>) -> Self {
         Self::Error {
-            unknown: matches!(
-                action,
-                Action::Start(_) | Action::Prompt(_) | Action::Wait { .. }
-            ),
+            login_refused: false,
+            unknown: action.delivery_at_stake(),
             message: message.into(),
+        }
+    }
+
+    fn remote_error(error: &std::io::Error, sent: Option<&Action>) -> Self {
+        Self::Error {
+            unknown: sent.is_some_and(Action::delivery_at_stake),
+            login_refused: shepr_launch::EndpointFailure::from_error(error)
+                .requires_authentication(),
+            message: if sent.is_some() {
+                error.to_string()
+            } else {
+                fleet::failure_label(error)
+            },
         }
     }
 
@@ -133,8 +152,16 @@ impl Report {
                 };
                 (json!(status), outcome, failed)
             }
-            Self::Error { unknown, message } => (
-                json!({"error":message}),
+            Self::Error {
+                unknown,
+                message,
+                login_refused,
+            } => (
+                if login_refused {
+                    json!({"error":message,"login_refused":true})
+                } else {
+                    json!({"error":message})
+                },
                 if unknown { "unknown" } else { "failed" },
                 true,
             ),
@@ -188,16 +215,20 @@ pub(super) fn run(command: &Command) -> CliResult<i32> {
 fn remote(paths: &AppPaths, machine: &shepr_config::MachineConfig, action: &Action) -> Report {
     let receiver = match DriveReceiver::discover(paths, machine) {
         Ok(receiver) => receiver,
-        Err(error) => return Report::failed(fleet::failure_label(&error)),
+        Err(error) => return Report::remote_error(&error, None),
     };
     match receiver.send(&json!(action).to_string(), action.budget()) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Report::lost(action, "invalid remote drive response")),
-        Err(error) => Report::lost(action, error.to_string()),
+        Err(error) => Report::remote_error(&error, Some(action)),
     }
 }
 
 impl Action {
+    fn delivery_at_stake(&self) -> bool {
+        matches!(self, Self::Start(_) | Self::Prompt(_) | Self::Wait { .. })
+    }
+
     fn budget(&self) -> Duration {
         match self {
             Self::Wait { seconds, .. } => Duration::from_secs((*seconds).min(DRIVE_WAIT_SECONDS)),
@@ -325,6 +356,7 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
 fn check(status: DriveStatus, submission: &str, expired: bool) -> Option<Report> {
     if status.submission.as_deref() != Some(submission) {
         return Some(Report::Error {
+            login_refused: false,
             unknown: true,
             message: "submission no longer current, use read".into(),
         });
@@ -336,6 +368,28 @@ fn check(status: DriveStatus, submission: &str, expired: bool) -> Option<Report>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_survives_discovery_and_unknown_delivery() {
+        let refusal = std::io::Error::other(shepr_launch::EndpointFailure::ssh(
+            shepr_launch::SshFailureClass::Authentication,
+            "login refused",
+        ));
+        let action = Action::Prompt(DrivePrompt {
+            pane_id: "w1:p1".into(),
+            offer: "offer".into(),
+            text: "task".into(),
+        });
+        for (sent, expected) in [(None, "failed"), (Some(&action), "unknown")] {
+            let (row, failed) = Report::remote_error(&refusal, sent).render("desk", false);
+            assert!(failed);
+            assert_eq!(row["login_refused"], true);
+            assert_eq!(row["outcome"], expected);
+        }
+        let other = std::io::Error::other("Permission denied (publickey).");
+        let (row, _) = Report::remote_error(&other, None).render("desk", false);
+        assert!(row.get("login_refused").is_none());
+    }
 
     #[test]
     fn projects_are_one_name_under_the_target_home() {

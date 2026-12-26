@@ -98,7 +98,11 @@ fn answer(text: String) -> Event {
     Event::Answer { text }
 }
 
-pub(super) fn unavailable(event: &Event, context: &[Event]) -> Option<Event> {
+pub(super) fn unavailable(
+    event: &Event,
+    context: &[Event],
+    routes: &super::routes::Routes,
+) -> Option<Event> {
     let (Event::Running { action } | Event::Approval { action }) = event else {
         return None;
     };
@@ -111,6 +115,16 @@ pub(super) fn unavailable(event: &Event, context: &[Event]) -> Option<Event> {
         | Action::Wait { machine: m, .. } => m,
         _ => return None,
     };
+    if routes.refused(machine) {
+        return Some(answer(format!(
+            "SSH refused login on {machine}. I won't try it again in this turn."
+        )));
+    }
+    if matches!(action, Action::Project { .. }) && !routes.can_preview() {
+        return Some(answer(
+            "I skipped the fleet sync check because SSH refused a login this turn.".into(),
+        ));
+    }
     for pair in context.windows(2).rev() {
         if matches!(pair[1], Event::Owner { .. }) {
             break;

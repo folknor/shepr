@@ -795,3 +795,51 @@ fn agent_choice_is_exact_and_survives_preflight() {
         run
     );
 }
+
+#[test]
+fn refused_login_blocks_other_panes_and_previews_until_a_new_order() {
+    let dir = ScratchDir::new("master-refusal");
+    let mut s = service(&dir);
+    let id = "chat";
+    let owner = Event::Owner {
+        text: "check".into(),
+    };
+    let read = |pane: &str| Event::Running {
+        action: Action::Read {
+            machine: "away".into(),
+            pane_id: pane.parse().expect("pane"),
+        },
+    };
+    s.history.record(id, owner.clone()).expect("order");
+    s.finish(id, read("w2:p1")).expect("read");
+    s.finish(
+        id,
+        report(json!({"machine":"away","outcome":"failed","login_refused":true})),
+    )
+    .expect("refusal");
+    let routes = &s.turns[id].routes;
+    assert!(policy::unavailable(&read("w2:p2"), &[], routes).is_some());
+    let preview = Event::Approval {
+        action: Action::Project {
+            machine: "desk".into(),
+            project: "shepr".into(),
+        },
+    };
+    assert!(policy::unavailable(&preview, &[], routes).is_some());
+    s.finish(id, Event::Running { action: start() })
+        .expect("healthy preflight");
+    s.finish(
+        id,
+        report(json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]})),
+    )
+    .expect("healthy list");
+    for outcome in ["unknown", "accepted"] {
+        s.finish(id,report(json!({"local":false,"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":outcome}))).expect("receipt");
+    }
+    assert!(matches!(s.history.last(id), Some(Event::Report { .. })));
+    s.finish(id, read("w2:p2")).expect("blocked");
+    assert!(matches!(s.history.last(id), Some(Event::Answer { .. })));
+    s.advance(id, owner).expect("new order");
+    s.finish(id, read("w2:p2")).expect("retry");
+    assert_eq!(s.history.last(id), Some(&read("w2:p2")));
+}

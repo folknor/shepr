@@ -275,6 +275,9 @@ impl Service {
         // Preflight resumes its exact proposal. Advance the batch only
         // after the send and its receipt wait have both finished.
         let turn = self.turns.entry(id.into()).or_default();
+        if let Event::Report { output, .. } = &event {
+            Arc::make_mut(&mut turn.routes).observe(output);
+        }
         let mut plan = turn.pending.take();
         if plan.is_none()
             && turn.orders.as_ref().is_some_and(|v| !v.is_empty())
@@ -335,7 +338,7 @@ impl Service {
                     );
                 }
             }
-            while let Some(explanation) = policy::unavailable(&event, &context) {
+            while let Some(explanation) = policy::unavailable(&event, &context, &turn.routes) {
                 let Some(next) = turn.orders.as_mut().and_then(Vec::pop) else {
                     return self.advance(id, explanation);
                 };
@@ -387,7 +390,13 @@ impl Service {
         if let Some(action) = wait {
             self.history.record(id, Event::Running { action })?;
         }
-        if check_projects && let Some(project) = policy::preview(&self.history.context(id)?) {
+        if check_projects
+            && self
+                .turns
+                .get(id)
+                .is_none_or(|turn| turn.routes.can_preview())
+            && let Some(project) = policy::preview(&self.history.context(id)?)
+        {
             self.history
                 .record(id, policy::invoke(project, self.location.strict))?;
         }

@@ -57,6 +57,13 @@ impl DriveReceiver {
             .sh_output_within(&script, wait + crate::limits::SSH_COMMAND_TIMEOUT)?;
         if !output.status.success() {
             // Shell diagnostics may contain parts of the request.
+            let error = command_failed("remote drive command failed", &output, true);
+            if shepr_launch::EndpointFailure::from_error(&error).requires_authentication() {
+                return Err(io::Error::other(shepr_launch::EndpointFailure::ssh(
+                    shepr_launch::SshFailureClass::Authentication,
+                    "remote drive login refused",
+                )));
+            }
             return Err(io::Error::other("remote drive command failed"));
         }
         Ok(output.stdout)
