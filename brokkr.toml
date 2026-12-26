@@ -867,6 +867,7 @@ packages = [
     "shepr-daemon",
     "shepr-detect",
     "shepr-git",
+    "shepr-gui",
     "shepr-integration",
     "shepr-launch",
     "shepr-mux",
@@ -1157,6 +1158,14 @@ kinds = ["normal"]
 name = "shepr-binary-layer"
 from = "shepr"
 allow = ["clap", "owo-colors", "pulldown-cmark", "serde", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-detect", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-remote"]
+kinds = ["normal"]
+
+# A sibling of the CLI/TUI binary. GPUI stays here, above shared client
+# logic. Neither presentation should depend on the other or on the server.
+[[dependency_rule]]
+name = "shepr-gui-layer"
+from = "shepr-gui"
+allow = ["gpui", "gpui_platform"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument

@@ -33,6 +33,8 @@ compact_str = { version = "0.10.0", features = ["serde"] }
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events"] }
 ctrlc = { version = "3", features = ["termination"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11", "wayland"] }
 jsonc-parser = { version = "0.34.0", default-features = false, features = ["cst", "serde_json"] }
 # Also the PTY layer (crates/shepr-pty/src/backend.rs): openpty, session setup, pre-exec.
 libc = "0.2"

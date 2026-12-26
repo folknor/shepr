@@ -1,0 +1,14 @@
+[package]
+name = "shepr-gui"
+version = "0.1.0"
+edition = "2024"
+description = "Native desktop client for shepr"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+
+[lints]
+workspace = true
