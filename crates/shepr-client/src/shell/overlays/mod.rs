@@ -608,10 +608,16 @@ impl ClientShellState {
     }
 
     pub(in crate::shell) fn open_rename_workspace_overlay(&mut self) {
+        if let Some(id) = self.workspace_action_id() {
+            self.rename_workspace_by_id(id);
+        }
+    }
+
+    pub(in crate::shell) fn rename_workspace_by_id(
+        &mut self,
+        workspace_id: shepr_protocol::WorkspaceId,
+    ) {
         let Some(snapshot) = self.endpoints.active.snapshot() else {
-            return;
-        };
-        let Some(workspace_id) = self.workspace_action_id() else {
             return;
         };
         let Some(workspace) = snapshot

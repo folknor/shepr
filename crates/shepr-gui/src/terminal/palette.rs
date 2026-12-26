@@ -41,7 +41,7 @@ fn indexed(index: u8) -> u32 {
     u32::from_be_bytes([0, r, g, b])
 }
 
-pub(super) fn color(value: WireColor, default: u32) -> u32 {
+pub(crate) fn color(value: WireColor, default: u32) -> u32 {
     use WireColor::*;
     match value {
         Reset => default,

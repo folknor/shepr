@@ -134,7 +134,7 @@ impl Desktop {
         window: &Window,
         cx: &Context<'_, Self>,
     ) {
-        let (x, y) = Grid::new(window).pixels(position);
+        let (x, y) = Grid::new(window).pixels(position - self.origin.get());
         let primary = if kind == Mouse::Down(Button::Middle) {
             cx.read_from_primary().and_then(|i| i.text())
         } else {
@@ -206,12 +206,16 @@ impl Desktop {
                            e: &gpui::MouseUpEvent,
                            w: &mut Window,
                            cx: &mut Context<'_, Self>| {
-                this.mouse(Mouse::Up(id), e.position, e.modifiers, w, cx);
+                if this.pressed == Some(b) {
+                    this.pressed = None;
+                    this.mouse(Mouse::Up(id), e.position, e.modifiers, w, cx);
+                }
             };
             root = root
                 .on_mouse_down(
                     b,
                     cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                        this.pressed = Some(b);
                         this.mouse(Mouse::Down(id), e.position, e.modifiers, w, cx);
                     }),
                 )

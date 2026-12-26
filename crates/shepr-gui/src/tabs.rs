@@ -1,0 +1,185 @@
+//! Selection and order are the presented endpoint's own workspace projection.
+//! Dropping on a tab moves the dragged workspace to that tab's position.
+use crate::{
+    Action, Desktop,
+    sidebar::{Space, dot, title},
+};
+use gpui::{Context, Div, ScrollHandle, Window, div, prelude::*, px, rgb};
+use shepr_client::{LocationTarget, WindowAction, WindowTarget};
+use shepr_protocol::{
+    WorkspaceId,
+    command::{EndpointAppCommand, WorkspaceMoveParams},
+};
+
+#[derive(Default)]
+pub(super) struct Strip {
+    scroll: ScrollHandle,
+    shown: Option<(WindowTarget, WorkspaceId, usize)>,
+}
+
+impl Strip {
+    pub(super) fn resized(&mut self) {
+        self.shown = None;
+    }
+}
+
+#[derive(Clone)]
+struct Drag {
+    target: WindowTarget,
+    id: WorkspaceId,
+    index: usize,
+    name: String,
+}
+
+impl Render for Drag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .bg(rgb(0x334253))
+            .text_color(rgb(crate::terminal::FOREGROUND))
+            .max_w(px(196.))
+            .truncate()
+            .child(self.name.clone())
+    }
+}
+
+impl Desktop {
+    pub(super) fn tabs(&mut self, cx: &Context<'_, Self>) -> Div {
+        let root = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .text_size(px(14.))
+            .bg(rgb(0x19212b));
+        let Some(machine) = self.display.nav.machines.iter().find(|m| m.selected) else {
+            return root;
+        };
+        let Some(target) = machine.target.as_ref() else {
+            return root;
+        };
+        let mut strip = div()
+            .id("tabs")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&self.strip.scroll);
+        for (i, w) in machine.spaces.iter().enumerate() {
+            if w.focused {
+                let shown = (target.clone(), w.id, i);
+                if self.strip.shown.as_ref() != Some(&shown) {
+                    self.strip.scroll.scroll_to_item(i);
+                    self.strip.shown = Some(shown);
+                }
+            }
+            let next = machine.spaces.get(i + 1).map(|s| s.id);
+            strip = strip.child(self.tab(target.clone(), w, i, next, cx));
+        }
+        let target = target.clone();
+        root.child(strip).child(
+            div()
+                .id("add-tab")
+                .flex_none()
+                .w(px(38.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(21.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x334253)))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    let _result = this
+                        .actions
+                        .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
+                }))
+                .child("+"),
+        )
+    }
+
+    fn tab(
+        &self,
+        target: WindowTarget,
+        w: &Space,
+        index: usize,
+        next: Option<WorkspaceId>,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let id = w.id;
+        let drag = Drag {
+            target: target.clone(),
+            id,
+            index,
+            name: w.name.clone(),
+        };
+        let click = target.clone();
+        let close = target.clone();
+        let hint = format!("{}\nDouble-click to rename, drag to reorder", w.name);
+        div()
+            .id(("tab", id.number()))
+            .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.clone())).into())
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .w(px(if w.focused { 176. } else { 142. }))
+            .border_b_2()
+            .border_color(rgb(0x293747))
+            .cursor_pointer()
+            .when(w.focused, |d| {
+                d.bg(rgb(crate::terminal::BACKGROUND))
+                    .border_color(rgb(self.accent()))
+            })
+            .hover(|s| s.bg(rgb(0x293747)))
+            .when_some(w.state, |d, s| d.child(dot(s)))
+            .child(title(w.name.clone()))
+            .when(w.focused, |d| {
+                d.child(
+                    div()
+                        .id("close")
+                        .flex_none()
+                        .px_1()
+                        .text_color(rgb(0x9baec2))
+                        .hover(|s| s.text_color(rgb(0xf18486)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _result =
+                                this.actions
+                                    .send(Action::Dispatch(WindowAction::CloseWorkspace(
+                                        close.clone(),
+                                        id,
+                                    )));
+                        }))
+                        .child("\u{00d7}"),
+                )
+            })
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, _| {
+                let action = if event.click_count() == 2 {
+                    WindowAction::RenameWorkspace(click.clone(), id)
+                } else {
+                    WindowAction::Navigate(click.clone(), LocationTarget::Workspace(id))
+                };
+                let _result = this.actions.send(Action::Dispatch(action));
+            }))
+            .on_drag(drag, |info, _, _, cx| cx.new(|_| info.clone()))
+            .drag_over::<Drag>(|s, _, _, _| s.bg(rgb(0x405369)))
+            .on_drop(cx.listener(move |this, drag: &Drag, _, _| {
+                if target != drag.target || drag.id == id {
+                    return;
+                }
+                let params = WorkspaceMoveParams {
+                    workspace_id: drag.id,
+                    before_workspace_id: if drag.index < index { next } else { Some(id) },
+                };
+                let _result = this.actions.send(Action::Dispatch(WindowAction::Command(
+                    target.clone(),
+                    EndpointAppCommand::WorkspaceMove(params),
+                )));
+            }))
+    }
+}

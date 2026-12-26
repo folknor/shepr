@@ -57,6 +57,9 @@ pub enum WindowAction {
     Host(WindowDestination, WindowInput),
     SelectMachine(ClientEndpointId),
     Navigate(WindowTarget, LocationTarget),
+    NewWorkspace(WindowTarget),
+    RenameWorkspace(WindowTarget, shepr_protocol::WorkspaceId),
+    CloseWorkspace(WindowTarget, shepr_protocol::WorkspaceId),
     /// The operator chose this entry. Restart requires explicit confirmation.
     Machine(ClientEndpointId, MachineAction),
     Command(WindowTarget, EndpointAppCommand),
@@ -68,6 +71,7 @@ pub enum WindowAction {
 pub struct EndpointView<'a> {
     pub id: &'a ClientEndpointId,
     pub label: &'a str,
+    pub preview: Option<LocationTarget>,
     pub status: ClientEndpointStatus,
     pub machine: Option<MachineState>,
     pub diagnostic: Option<&'a str>,
@@ -102,6 +106,11 @@ impl ClientShellState {
             let snapshot = entry.listed_snapshot();
             EndpointView {
                 id,
+                preview: self
+                    .mode
+                    .preview()
+                    .filter(|p| &p.location.endpoint == id)
+                    .map(|p| p.location.target),
                 label: id.display_label(&self.config.local_label),
                 status: entry.state.status(),
                 machine: entry.machine_state(),
@@ -281,7 +290,25 @@ impl ClientShellState {
             WindowAction::SelectMachine(id) => {
                 self.activate_endpoint(id, &mut outcome);
             }
-            WindowAction::Navigate(target, destination) if current(&target) => {
+            WindowAction::NewWorkspace(target) if shown(&target) && self.overlay.is_none() => {
+                self.open_new_workspace_overlay();
+                outcome.repaint = true;
+            }
+            WindowAction::RenameWorkspace(target, id)
+                if shown(&target) && self.overlay.is_none() =>
+            {
+                self.rename_workspace_by_id(id);
+                outcome.repaint = true;
+            }
+            WindowAction::CloseWorkspace(target, id)
+                if shown(&target) && self.overlay.is_none() =>
+            {
+                self.open_confirm_close_overlay(id);
+                outcome.repaint = true;
+            }
+            WindowAction::Navigate(target, destination)
+                if current(&target) && self.overlay.is_none() =>
+            {
                 self.focus_or_activate(
                     Location {
                         endpoint: target.endpoint,
@@ -376,6 +403,15 @@ mod tests {
             .expect("live");
         let pane_id = crate::tests::test_pane_id("w1:p1");
         connect(&mut shell, 2);
+        let workspace = shepr_protocol::WorkspaceId::FIRST;
+        for action in [
+            WindowAction::NewWorkspace(target.clone()),
+            WindowAction::RenameWorkspace(target.clone(), workspace),
+            WindowAction::CloseWorkspace(target.clone(), workspace),
+        ] {
+            assert!(shell.window_action(action).is_none());
+        }
+        assert!(shell.overlay.is_none());
         assert!(
             shell
                 .window_action(WindowAction::Input(

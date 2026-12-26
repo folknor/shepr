@@ -7,7 +7,7 @@ use gpui::{
     Bounds, ContentMask, FontStyle, FontWeight, Hsla, LineLayout, Pixels, Size, TextRun, Window,
     fill, font, point, px, rgb, size,
 };
-use palette::color;
+pub(super) use palette::color;
 pub(super) use palette::{BACKGROUND, FOREGROUND, theme};
 use shepr_core::geometry::{BoundedGridSize, HostCell, HostGeometry};
 use shepr_protocol::{

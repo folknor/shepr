@@ -3,7 +3,10 @@ mod fonts;
 mod input;
 mod limits;
 mod session;
+mod sidebar;
+mod tabs;
 mod terminal;
+mod usage;
 use gpui::{
     App, Bounds, Context, Point, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
     size,
@@ -13,7 +16,28 @@ use shepr_core::geometry::HostGeometry;
 use shepr_launch::restart::RestartDecision;
 use terminal::Grid;
 
+fn sidebar_width(width: gpui::Pixels) -> gpui::Pixels {
+    (width * 0.32)
+        .clamp(px(186.), px(264.))
+        .min(width * 0.48)
+        .floor()
+}
+
+fn pane_size(mut viewport: gpui::Size<gpui::Pixels>) -> gpui::Size<gpui::Pixels> {
+    viewport.width -= sidebar_width(viewport.width);
+    viewport.height -= tab_height(viewport.height);
+    viewport
+}
+
+fn tab_height(height: gpui::Pixels) -> gpui::Pixels {
+    px(38.).min(height * 0.25)
+}
+
 struct Desktop {
+    strip: tabs::Strip,
+    sidebar_scroll: gpui::ScrollHandle,
+    origin: std::rc::Rc<std::cell::Cell<Point<gpui::Pixels>>>,
+    pressed: Option<gpui::MouseButton>,
     painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
     focus: gpui::FocusHandle,
     marked: String,
@@ -41,7 +65,7 @@ impl Desktop {
                 .send(Action::Dispatch(shepr_client::WindowAction::Focus(active)));
         })
         .detach();
-        let grid = Grid::new(window).geometry(window.viewport_size());
+        let grid = Grid::new(window).geometry(pane_size(window.viewport_size()));
         let (actions, mut updates, worker) = session::start(grid);
         cx.on_release(move |this, _| {
             let _result = this.actions.send(Action::Close);
@@ -66,6 +90,11 @@ impl Desktop {
                         {
                             this.marked.clear();
                         }
+                        if display.nav.reveal() != this.display.nav.reveal()
+                            && let Some(index) = display.nav.reveal()
+                        {
+                            this.sidebar_scroll.scroll_to_item(index);
+                        }
                         this.display = display;
                         cx.notify();
                     })
@@ -77,6 +106,10 @@ impl Desktop {
         })
         .detach();
         Self {
+            strip: Default::default(),
+            sidebar_scroll: Default::default(),
+            origin: Default::default(),
+            pressed: None,
             painted: Default::default(),
             focus,
             marked: String::new(),
@@ -94,11 +127,61 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let metrics = Grid::new(window);
-        let grid = metrics.geometry(window.viewport_size());
+        let grid = metrics.geometry(pane_size(window.viewport_size()));
         if grid != self.grid {
             self.grid = grid;
+            self.strip.resized();
             let _result = self.actions.send(Action::Resize(grid));
         }
+        let panes = self.panes(metrics, cx);
+        if self.display.surface.is_none() {
+            return panes;
+        }
+        let viewport = window.viewport_size();
+        // The master entry belongs before the sidebar in this column.
+        let rail = div()
+            .flex_none()
+            .w(sidebar_width(viewport.width))
+            .h_full()
+            .bg(rgb(0x19212b))
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(self.sidebar()))
+            .when(!self.display.accounts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .max_h(viewport.height * 0.7)
+                        .child(usage::usage(&self.display.accounts)),
+                )
+            });
+        div()
+            .size_full()
+            .flex()
+            .text_color(rgb(terminal::FOREGROUND))
+            .child(rail)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(tab_height(viewport.height))
+                            .child(self.tabs(cx)),
+                    )
+                    .child(div().flex_1().min_h_0().child(panes)),
+            )
+    }
+}
+
+impl Desktop {
+    fn panes(&mut self, metrics: Grid, cx: &mut Context<'_, Self>) -> gpui::Div {
         let d = &self.display;
         let mut root = div()
             .size_full()
@@ -128,6 +211,7 @@ impl Render for Desktop {
             let entity = cx.entity();
             let actions = self.actions.clone();
             let painted = std::rc::Rc::clone(&self.painted);
+            let origin = std::rc::Rc::clone(&self.origin);
             let cell = metrics.caret(&surface.frame);
             root = self
                 .interactive(root, cx)
@@ -137,6 +221,7 @@ impl Render for Desktop {
                     gpui::canvas(
                         |_, _, _| (),
                         move |bounds, (), window, cx| {
+                            origin.set(bounds.origin);
                             window.handle_input(
                                 &focus,
                                 gpui::ElementInputHandler::new(bounds, entity),

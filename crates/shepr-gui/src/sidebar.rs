@@ -1,0 +1,327 @@
+//! Navigation is an owned projection of the same ordered rows as the TUI.
+//! Only the worker reads the live session. Clicks carry the displayed generation.
+use crate::{Action, Desktop, terminal};
+use gpui::{Div, FontWeight, div, prelude::*, px, rgb};
+use shepr_client::{LocationTarget, WindowAction, WindowSession, WindowTarget};
+use shepr_protocol::{AgentStatus, PublicPaneId, WorkspaceId};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(crate) struct Navigation {
+    pub machines: Vec<Machine>,
+    agents: Vec<Agent>,
+}
+
+pub(crate) struct Machine {
+    pub target: Option<WindowTarget>,
+    pub selected: bool,
+    preview: Option<LocationTarget>,
+    label: String,
+    pub spaces: Vec<Space>,
+}
+
+pub(crate) struct Space {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub focused: bool,
+    pub state: Option<AgentStatus>,
+    detail: String,
+    panes: usize,
+}
+
+struct Agent {
+    machine: usize,
+    pane: PublicPaneId,
+    name: String,
+    detail: String,
+    state: AgentStatus,
+    focused: bool,
+    stale: bool,
+}
+
+impl Navigation {
+    // Index in the flat scroll list, including machine rows and the agent heading.
+    pub(super) fn reveal(&self) -> Option<usize> {
+        let mut index = 0;
+        let mut focused = None;
+        for m in &self.machines {
+            if m.preview == Some(LocationTarget::Machine) {
+                return Some(index);
+            }
+            index += 1;
+            for w in &m.spaces {
+                if m.preview == Some(LocationTarget::Workspace(w.id)) {
+                    return Some(index);
+                }
+                if m.selected && w.focused {
+                    focused = Some(index);
+                }
+                index += 1;
+            }
+        }
+        self.agents
+            .iter()
+            .position(|a| self.machines[a.machine].preview == Some(LocationTarget::Pane(a.pane)))
+            .map(|i| index + 1 + i)
+            .or(focused)
+    }
+
+    pub(super) fn read(session: &WindowSession) -> Self {
+        let mut nav = Self::default();
+        let mut agents = HashMap::new();
+        let presented = session.view().presented;
+        for endpoint in session.endpoints() {
+            let mut machine = Machine {
+                label: endpoint.label.to_owned(),
+                preview: endpoint.preview,
+                selected: endpoint.id == presented,
+                target: endpoint.target,
+                spaces: vec![],
+            };
+            if let Some(snapshot) = endpoint.snapshot {
+                let panes: HashMap<_, _> = snapshot.panes.iter().map(|p| (p.pane_id, p)).collect();
+                let mut counts = HashMap::<_, usize>::new();
+                for id in panes.keys() {
+                    *counts.entry(*id.workspace_id()).or_default() += 1;
+                }
+                let mut names = HashMap::new();
+                for w in &snapshot.workspaces {
+                    names.insert(w.workspace_id, machine.spaces.len());
+                    let mut detail = w.branch.clone().unwrap_or_default();
+                    if let Some((ahead, behind)) = w.git_ahead_behind {
+                        if ahead > 0 {
+                            detail.push_str(&format!("  +{ahead}"));
+                        }
+                        if behind > 0 {
+                            detail.push_str(&format!("  -{behind}"));
+                        }
+                    }
+                    if w.zoomed {
+                        detail.push_str("  Zoom");
+                    }
+                    machine.spaces.push(Space {
+                        id: w.workspace_id,
+                        name: w.label.clone(),
+                        focused: snapshot.focused_workspace_id == Some(w.workspace_id),
+                        state: None,
+                        detail,
+                        panes: counts.get(&w.workspace_id).copied().unwrap_or_default(),
+                    });
+                }
+                for a in &snapshot.agents {
+                    let Some(&index) = names.get(a.pane_id.workspace_id()) else {
+                        continue;
+                    };
+                    let space = &mut machine.spaces[index];
+                    space.state = Some(snapshot.workspaces[index].agent_status);
+                    agents.insert(
+                        (endpoint.id, a.pane_id),
+                        (
+                            nav.machines.len(),
+                            a,
+                            &snapshot.workspaces[index].label,
+                            panes.get(&a.pane_id).and_then(|p| p.display_label()),
+                        ),
+                    );
+                }
+            }
+            nav.machines.push(machine);
+        }
+        for row in session.agents() {
+            let Some((machine, a, workspace, pane)) = agents.remove(&(row.endpoint, row.pane))
+            else {
+                continue;
+            };
+            let mut detail = format!("{} / {workspace}", nav.machines[machine].label);
+            if let Some(title) = a
+                .terminal_title_stripped
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                detail.push_str(&format!(" / {title}"));
+            }
+            let mut name = a.agent.label().to_owned();
+            if let Some(label) = pane
+                && label != *workspace
+            {
+                name.push_str(&format!("  {label}"));
+            }
+            nav.agents.push(Agent {
+                machine,
+                pane: row.pane,
+                name,
+                detail,
+                state: row.status,
+                focused: row.focused,
+                stale: row.stale,
+            });
+        }
+        nav
+    }
+}
+
+pub(crate) struct Hint(pub String);
+
+impl Render for Hint {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<'_, Self>,
+    ) -> impl IntoElement {
+        div()
+            .p_2()
+            .max_w(px(380.))
+            .rounded_md()
+            .bg(rgb(0x304353))
+            .text_color(rgb(terminal::FOREGROUND))
+            .text_size(px(13.))
+            .child(self.0.clone())
+    }
+}
+
+pub(crate) fn muted() -> Div {
+    div().text_size(px(12.)).text_color(rgb(0x9baec2))
+}
+pub(crate) fn line() -> Div {
+    div().flex().items_center().gap(px(8.)).w_full()
+}
+pub(crate) fn title(name: String) -> Div {
+    div().flex_1().min_w_0().truncate().child(name)
+}
+pub(crate) fn dot(state: AgentStatus) -> Div {
+    let color = match state {
+        AgentStatus::Idle => 0x8bce9d,
+        AgentStatus::Working => 0xe7be7e,
+        AgentStatus::Blocked => 0xf18486,
+    };
+    div()
+        .flex_none()
+        .size(px(8.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(color))
+        .when(state != AgentStatus::Idle, |d| d.bg(rgb(color)))
+}
+
+impl Desktop {
+    pub(super) fn accent(&self) -> u32 {
+        self.display
+            .surface
+            .as_ref()
+            .map_or(0x80b8ff, |s| terminal::color(s.accent, 0x80b8ff))
+    }
+
+    fn row(
+        &self,
+        m: &Machine,
+        id: LocationTarget,
+        focused: bool,
+        body: Div,
+        hint: String,
+    ) -> impl IntoElement {
+        let sender = self.actions.clone();
+        let target = m.target.clone();
+        div()
+            .id(gpui::SharedString::from(format!("{}-{id:?}", m.label)))
+            .tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
+            .flex_none()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded_md()
+            .when(focused && m.selected, |d| d.bg(rgb(0x293747)))
+            .when(m.preview == Some(id), |d| {
+                d.border_1().border_color(rgb(self.accent()))
+            })
+            .when(target.is_some(), |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x334253)))
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                        if let Some(target) = target.clone() {
+                            let _result =
+                                sender.send(Action::Dispatch(WindowAction::Navigate(target, id)));
+                        }
+                    })
+            })
+            .child(body)
+    }
+
+    pub(super) fn sidebar(&self) -> impl IntoElement {
+        let nav = &self.display.nav;
+        let mut list = div()
+            .id("sidebar")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
+            .flex()
+            .flex_col()
+            .p(px(8.))
+            .gap(px(2.))
+            .text_size(px(14.))
+            .line_height(px(18.));
+        for m in &nav.machines {
+            let header = line()
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(16.))
+                .when(m.selected, |d| d.text_color(rgb(self.accent())))
+                .child(title(m.label.clone()))
+                .child(muted().child(if m.target.is_some() {
+                    "Online"
+                } else {
+                    "Offline"
+                }));
+            list = list.child(self.row(m, LocationTarget::Machine, false, header, m.label.clone()));
+            for (i, w) in m.spaces.iter().enumerate() {
+                let heading = line()
+                    .child(muted().flex_none().child((i + 1).to_string()))
+                    .child(title(w.name.clone()))
+                    .when(w.panes > 1, |d| {
+                        d.child(muted().flex_none().child(format!("{} panes", w.panes)))
+                    })
+                    .when_some(w.state, |d, s| d.child(dot(s)));
+                let body = div().child(heading).when(!w.detail.is_empty(), |d| {
+                    d.child(muted().truncate().child(w.detail.clone()))
+                });
+                list = list.child(self.row(
+                    m,
+                    LocationTarget::Workspace(w.id),
+                    w.focused,
+                    body,
+                    format!("{}  {}", w.name, w.detail),
+                ));
+            }
+        }
+        list = list.child(
+            muted()
+                .flex_none()
+                .mt(px(9.))
+                .mx(px(10.))
+                .pt(px(8.))
+                .pb(px(4.))
+                .border_t_1()
+                .border_color(rgb(0x34404e))
+                .font_weight(FontWeight::BOLD)
+                .child(format!("AGENTS    {}", nav.agents.len())),
+        );
+        for a in &nav.agents {
+            let heading = line()
+                .child(dot(a.state))
+                .child(title(a.name.clone()))
+                .child(muted().flex_none().child(if a.stale {
+                    "Offline"
+                } else {
+                    a.state.label()
+                }));
+            let body = div()
+                .child(heading)
+                .child(muted().truncate().child(a.detail.clone()));
+            list = list.child(self.row(
+                &nav.machines[a.machine],
+                LocationTarget::Pane(a.pane),
+                a.focused,
+                body,
+                format!("{}\n{}", a.name, a.detail),
+            ));
+        }
+        list
+    }
+}

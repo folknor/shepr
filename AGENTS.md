@@ -2,9 +2,9 @@
 
 A personal, Linux-only fork of [herdr](https://github.com/herdrdev/herdr): a
 terminal multiplexer for AI coding agents. Workspaces and panes run in a
-headless server and the TUI is a client; a workspace is one pane layout (there
-are no tabs). A sidebar shows every agent's state across all panes, including
-panes on other hosts reached over SSH.
+headless server. A workspace is one pane layout. The native client presents
+the selected machine's workspaces as tabs. Both clients show agent states
+across panes in a sidebar. The TUI also reaches other hosts over SSH.
 
 The goal is the smallest code surface that does what the owner uses, not parity
 with upstream. There is no compatibility with herdr installs. Remove legacy

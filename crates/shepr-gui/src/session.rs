@@ -25,6 +25,8 @@ pub(super) struct Surface {
 
 #[derive(Clone, Default)]
 pub(super) struct Display {
+    pub nav: Arc<crate::sidebar::Navigation>,
+    pub accounts: Arc<Vec<shepr_protocol::usage::Account>>,
     pub split_cursor: Option<shepr_protocol::PaneSurfaceSplitDirection>,
     pub surface: Option<Arc<Surface>>,
     pub status: String,
@@ -155,6 +157,8 @@ async fn drive(
                     display.clipboard = Some(Arc::new(std::sync::Mutex::new(Some(text))));
                 }
                 if update.redraw {
+                    display.nav = Arc::new(crate::sidebar::Navigation::read(session));
+                    display.accounts = Arc::new(session.usage());
                     display.status = session.view().error.unwrap_or_default().into();
                     if let Some(frame) = session.frame() {
                         display.surface = Some(Arc::new(Surface {
