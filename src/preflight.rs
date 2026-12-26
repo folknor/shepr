@@ -180,8 +180,9 @@ mod tests {
             paths.clone(),
         );
 
-        let error = shepr_client::check_connector_admission(&config, &paths)
-            .expect_err("the SSH control socket path cannot fit");
+        let Err(error) = shepr_client::admitted_connectors(&config) else {
+            panic!("the SSH control socket path cannot fit");
+        };
         assert!(
             error.to_string().contains("shorten XDG_RUNTIME_DIR"),
             "{error}"

@@ -354,14 +354,7 @@ impl ClientShellState {
         match event {
             RawInputEvent::Key(key) => self.handle_key(key, outcome, accounting),
             RawInputEvent::Paste(text) => {
-                if self.prepare_committed_text(&text, outcome) {
-                    return;
-                }
-                if self.insert_overlay_text(&text) {
-                    outcome.repaint = true;
-                } else if self.overlay.is_none() && self.mode.is(ClientShellMode::Terminal) {
-                    self.push_focused_paste(text, outcome, accounting);
-                }
+                self.route_committed_text(text, ClientPaneInputEvent::Paste, outcome, accounting);
             }
             RawInputEvent::Mouse(mouse) => {
                 self.handle_mouse_with_accounting(mouse, now, outcome, accounting);
@@ -821,26 +814,26 @@ impl ClientShellState {
         }
     }
 
-    /// Sends a paste to the focused pane, or rejects it locally when the
-    /// server would.
-    ///
-    /// The server refuses a message whose `InputBatchCharge` does not fit, and
-    /// a lone paste can only overflow its text bytes. Checking that charge here
-    /// means an oversized paste never goes out: a paste past the frame cap
-    /// would otherwise make the server drop the connection, and anything over
-    /// the limit would only come back as a rejection anyway. A paste that fits
-    /// on its own but would not fit with the pending message starts a new
-    /// message instead of joining the batch.
-    fn push_focused_paste(
+    /// Text goes to the active editor first. Only the pane distinguishes
+    /// a paste (possibly bracketed) from committed input method text.
+    pub(in crate::shell) fn route_committed_text(
         &mut self,
         text: String,
+        event: fn(String) -> ClientPaneInputEvent,
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
     ) {
-        let Some(pane_id) = self.focused_pane_id() else {
+        if self.prepare_committed_text(&text, outcome) {
             return;
-        };
-        self.push_paste_to(pane_id, text, outcome, accounting);
+        }
+        if self.insert_overlay_text(&text) {
+            outcome.repaint = true;
+        } else if self.overlay.is_none()
+            && self.mode.is(ClientShellMode::Terminal)
+            && let Some(pane_id) = self.focused_pane_id()
+        {
+            self.push_text_to(pane_id, event(text), outcome, accounting);
+        }
     }
 
     pub(in crate::shell) fn push_paste_to(
@@ -850,7 +843,23 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
     ) {
-        let event = ClientPaneInputEvent::Paste(text);
+        self.push_text_to(
+            pane_id,
+            ClientPaneInputEvent::Paste(text),
+            outcome,
+            accounting,
+        );
+    }
+
+    // Reject an oversized event before framing. A fitting event that would
+    // overflow the pending batch starts a fresh message in push_target_event.
+    fn push_text_to(
+        &mut self,
+        pane_id: shepr_protocol::PublicPaneId,
+        event: ClientPaneInputEvent,
+        outcome: &mut ClientShellInput,
+        accounting: &mut PaneInputBatchAccounting,
+    ) {
         let charge = shepr_protocol::InputBatchCharge::of(&event);
         if !charge.fits() {
             outcome.repaint |= self.receive_paste_rejection(paste_rejected_notice(
@@ -1142,6 +1151,28 @@ mod tests {
             panic!("expected targeted pane input, got {request:?}");
         };
         events.iter().map(ClientPaneInputEvent::text_bytes).sum()
+    }
+
+    #[test]
+    fn committed_text_preserves_the_wire_event_and_respects_navigation() {
+        let mut state = shell();
+        let commit = |state: &mut ClientShellState| {
+            let mut outcome = ClientShellInput::default();
+            state.route_committed_text(
+                "abc".into(),
+                ClientPaneInputEvent::TextCommit,
+                &mut outcome,
+                &mut Default::default(),
+            );
+            outcome.requests
+        };
+        assert!(matches!(
+            &commit(&mut state)[..],
+            [ClientShellRequest::Shown(ClientMessage::ClientShellPaneInput { events, .. })]
+                if matches!(&events[..], [ClientPaneInputEvent::TextCommit(text)] if text == "abc")
+        ));
+        enter_navigation(&mut state);
+        assert!(commit(&mut state).is_empty());
     }
 
     #[test]

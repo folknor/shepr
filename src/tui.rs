@@ -14,11 +14,10 @@ pub(crate) fn launch(
 ) -> CliResult<ProcessExit> {
     ensure_terminal_geometry().map_err(CliError::Terminal)?;
 
-    // Admission constructs and immediately drops a connector for each
-    // machine; setup failures can log during construction. Give those warnings
-    // a destination before the disposable connectors are created.
+    // Log setup warnings even for the disposable connectors used to
+    // check admission before terminal preflight.
     init_client_logging(paths)?;
-    shepr_client::check_connector_admission(loaded_config, paths)
+    shepr_client::admitted_connectors(loaded_config)
         .map_err(|error| CliError::Client(error.into()))?;
     // Prompts and restart offers must run before the client takes the
     // terminal: it connects to machines with BatchMode and cannot answer one.

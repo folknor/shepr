@@ -8,17 +8,19 @@ use std::io;
 /// Checks deterministic SSH connector setup before startup preflight can prompt for
 /// authentication or offer to stop the local server. `MachineSshConnector` keeps transient
 /// setup failures retryable; only its launch-fatal classification refuses this launch.
-pub fn check_connector_admission(
+/// Windows can attach with these connectors directly. The TUI discards them
+/// before prompting, then attaches with the probes retained by SSH preflight.
+pub fn admitted_connectors(
     config: &shepr_config::ValidatedClientConfig,
-    paths: &shepr_paths::AppPaths,
-) -> io::Result<()> {
-    for machine in config.machines() {
-        let connector = shepr_remote::MachineSshConnector::new(paths, &machine.label, &machine.ssh);
+) -> io::Result<Vec<shepr_remote::MachineSshConnector>> {
+    let connectors =
+        crate::endpoint::EndpointSupervisors::fresh_connectors(config.paths(), config.machines());
+    for connector in &connectors {
         if let Some(error) = connector.launch_fatal_setup_error() {
             return Err(error);
         }
     }
-    Ok(())
+    Ok(connectors)
 }
 
 /// After authentication, ask about a different local build before ensure_local.

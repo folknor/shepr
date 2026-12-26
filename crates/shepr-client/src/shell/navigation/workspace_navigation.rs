@@ -161,25 +161,38 @@ impl ClientShellState {
                 .machine_entry_action(&target.location.endpoint)
                 .is_some();
         }
-        self.endpoints.iter().any(|endpoint| {
-            endpoint.endpoint_id == target.location.endpoint
-                && endpoint.state.usable()
-                && endpoint.snapshot_generation().is_some()
-                && endpoint.snapshot_generation() == target.generation()
-                && endpoint.snapshot().is_some_and(|snapshot| {
-                    Some(&snapshot.boot_id) == target.boot_id()
-                        && match target.location.target {
-                            LocationTarget::Workspace(workspace_id) => snapshot
-                                .workspaces
-                                .iter()
-                                .any(|workspace| workspace.workspace_id == workspace_id),
-                            LocationTarget::Pane(pane_id) => {
-                                snapshot.agents.iter().any(|agent| agent.pane_id == pane_id)
-                            }
-                            LocationTarget::Machine => false,
-                        }
-                })
-        })
+        let (Some(boot), Some(generation)) = (target.boot_id(), target.generation()) else {
+            return false;
+        };
+        let Some(snapshot) = self.target_snapshot(&target.location.endpoint, boot, generation)
+        else {
+            return false;
+        };
+        match target.location.target {
+            LocationTarget::Workspace(id) => {
+                snapshot.workspaces.iter().any(|w| w.workspace_id == id)
+            }
+            LocationTarget::Pane(id) => snapshot.agents.iter().any(|agent| agent.pane_id == id),
+            LocationTarget::Machine => false,
+        }
+    }
+
+    /// A reconnect invalidates queued actions even when the server boot survived.
+    pub(in crate::shell) fn target_snapshot(
+        &self,
+        id: &ClientEndpointId,
+        boot: &shepr_protocol::BootId,
+        generation: shepr_protocol::ConnectionGeneration,
+    ) -> Option<&shepr_protocol::ClientShellSnapshot> {
+        self.endpoints
+            .iter()
+            .find(|endpoint| {
+                &endpoint.endpoint_id == id
+                    && endpoint.state.usable()
+                    && endpoint.snapshot_generation() == Some(generation)
+            })?
+            .snapshot()
+            .filter(|snapshot| &snapshot.boot_id == boot)
     }
 
     /// What activating `endpoint_id`'s machine entry would do, while it shows one that

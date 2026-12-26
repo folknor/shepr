@@ -31,7 +31,7 @@ mod terminal_output;
 mod terminal_setup;
 
 pub use errors::{ClientExit, ClientRunError};
-pub use preflight::{check_connector_admission, offer_local_restart};
+pub use preflight::{admitted_connectors, offer_local_restart};
 pub use startup::{ensure_local, run_client, run_client_with_connectors};
 
 pub use client_loop::{WindowSession, WindowUpdate};
