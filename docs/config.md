@@ -39,7 +39,8 @@ reload and no option to point at another file.
   and so does running `shepr` on that machine.
 
 `shepr drive` reads the caller's `client.toml` for machine labels and SSH
-targets. It needs matching builds and running servers (see `shepr man drive`).
+targets. Remote drive needs matching builds. Except for `drive project`, it also
+needs running servers (see `shepr man drive`).
 Other CLI subcommands read neither file, except that `shepr status --all` and `shepr stop --all` read
 `client.toml` for its `[[machines]]`. They reach each allowed machine over SSH
 without prompting, use whatever build of `shepr` is installed there, and

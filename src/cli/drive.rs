@@ -1,5 +1,7 @@
 //! One request on the named host. Only the caller reads client.toml.
 //! A target can poll its own socket but cannot forward a request again.
+mod project;
+
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,7 @@ pub(crate) enum Command {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
     List,
+    Project(String),
     Start(DriveStart),
     Read(PaneTarget),
     Prompt(DrivePrompt),
@@ -47,6 +50,7 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
     };
     let action = match name {
         shepr_launch::invocation::DRIVE_RECEIVE => return Some(Command::Receive),
+        "project" => Action::Project(arg("project")?),
         "list" => Action::List,
         "read" => Action::Read(pane()?),
         "start" => Action::Start(DriveStart {
@@ -73,6 +77,7 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
 
 #[derive(Serialize, Deserialize)]
 enum Report {
+    Directory { host: String, present: bool },
     List(Vec<DriveWorkspace>),
     Status(DriveStatus),
     Error { unknown: bool, message: String },
@@ -98,6 +103,9 @@ impl Report {
 
     fn render(self, label: &str, local: bool) -> (Value, bool) {
         let (mut row, outcome, error) = match self {
+            Self::Directory { host, present } => {
+                (json!({"host": host, "present": present}), "ok", false)
+            }
             Self::List(workspaces) => (json!({"workspaces": workspaces}), "ok", false),
             Self::Status(status) => {
                 let failed = status.launch == DriveLaunch::Failed;
@@ -134,9 +142,17 @@ pub(super) fn run(command: &Command) -> CliResult<i32> {
     let paths = AppPaths::resolve_with_config()?;
     let fleet = fleet::load(&paths)?;
     let here = fleet.local_label.as_str();
-    let remote_row =
-        |m: &shepr_config::MachineConfig| remote(&paths, m, action).render(m.label.as_str(), false);
+    let remote_row = |m: &shepr_config::MachineConfig| {
+        let report = remote(&paths, m, action);
+        if let (Action::Project(name), Report::Directory { host, present }) = (action, &report) {
+            return project::preview(m.label.as_str(), name, host, *present);
+        }
+        report.render(m.label.as_str(), false)
+    };
     let (output, error) = match machine {
+        Some(label) if label == here && matches!(action, Action::Project(_)) => {
+            Report::failed("project preview requires a remote machine").render(here, true)
+        }
         Some(label) if label == here => local(&paths, action).render(here, true),
         Some(label) => match fleet.machines.iter().find(|m| m.label.as_str() == label) {
             Some(m) => remote_row(m),
@@ -176,6 +192,7 @@ impl Action {
 
     fn method(&self, paths: &AppPaths) -> Result<Method, &'static str> {
         Ok(match self {
+            Self::Project(_) => return Err("project check runs outside the server"),
             Self::List => Method::DriveList(DriveList::default()),
             Self::Start(params) => {
                 let home = paths.home_dir().ok_or("missing HOME")?;
@@ -200,6 +217,15 @@ fn project_path(home: &std::path::Path, name: &str) -> Option<String> {
 }
 
 fn local(paths: &AppPaths, action: &Action) -> Report {
+    if let Action::Project(name) = action {
+        let Some(path) = paths
+            .home_dir()
+            .and_then(|home| project_path(home.as_path(), name))
+        else {
+            return Report::failed("expected one project name under $HOME/Programs");
+        };
+        return project::directory(std::path::Path::new(&path));
+    }
     let method = match action.method(paths) {
         Ok(method) => method,
         Err(error) => return Report::failed(error),

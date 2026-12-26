@@ -47,6 +47,9 @@ Agent states are Working, Blocked and Idle; Unknown presents as Idle.
   under the target account's `$HOME/Programs`. Trust follows socket access,
   including over SSH. Any such caller can read observations and use an idle
   Claude's current single-use offer. Only drive owner-authorized targets.
+  Before a remote start the master checks `drive project MACHINE PROJECT`
+  and reports problems. Only this separate preview invokes cowbell, on the
+  caller. Apply requires explicit owner authorization for a fleet sync.
   Wait for the exact submission. Never retry a send with unknown delivery.
 - The JSON and `key: value` forms of `status`, `status server` and `status
   client` are read by SSH discovery, the conditional stop and `--all`: they are

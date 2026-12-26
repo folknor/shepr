@@ -131,3 +131,8 @@ pub const START_WORST_CASE: Duration = SERVER_READY_TIMEOUT
 pub const DRIVE_POLL: Duration = Duration::from_millis(500);
 /// Bound the life of a wait even if the requesting process disappears.
 pub const DRIVE_WAIT_SECONDS: u64 = 300;
+
+/// One explicit drive preview may fetch across the whole cowbell fleet.
+pub const DRIVE_PROJECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Leave space for the drive envelope in the master tool response.
+pub const DRIVE_PROJECT_BYTES: usize = 120 * 1024;

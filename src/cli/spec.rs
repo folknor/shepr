@@ -148,9 +148,11 @@ fn drive_command() -> Command {
         .about("List machines and agents, drive interactive Claude Code and check receipts (JSON)")
         .after_help(
             "Use only owner-authorized targets. Choose the local host or a client.toml label.
-SSH never prompts. Servers must already be running.
+SSH never prompts. All but project require running servers.
+Before remote start, preview once. Only explicit owner consent permits fleet sync.
 
   shepr drive list
+  shepr drive project bygg shepr
   shepr drive start bygg shepr 'Review the tests'
   shepr drive wait bygg w2:p1 SUBMISSION
   shepr drive read bygg w2:p1
@@ -166,6 +168,12 @@ read or wait only on an idle Claude. See shepr man drive.",
             Command::new("list")
                 .about("List machines, workspaces, panes, agents and states, optionally on one machine")
                 .arg(machine.clone().required(false)),
+        )
+        .subcommand(
+            Command::new("project")
+                .about("Check a remote directory and preview fleet changes with cowbell (fetch only)")
+                .arg(machine.clone())
+                .arg(Arg::new("project").required(true).help("One top-level cowbell project")),
         )
         .subcommand(
             Command::new("start")
