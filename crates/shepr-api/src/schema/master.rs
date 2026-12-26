@@ -47,7 +47,7 @@
 use serde::{Deserialize, Serialize};
 use shepr_protocol::PublicPaneId;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     List,
@@ -74,7 +74,7 @@ pub enum Command {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
     pub revision: usize,
@@ -89,7 +89,7 @@ pub enum State {
     Blocked,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub conversation: Conversation,
     /// Append these in order. Read again if the cursor is below revision.
@@ -98,7 +98,7 @@ pub struct Page {
     pub draft: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
     Owner {
@@ -133,14 +133,14 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentLink {
     pub machine: String,
     pub pane_id: PublicPaneId,
     pub submission: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "drive", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     List {
@@ -173,4 +173,66 @@ pub enum Action {
         offer: String,
         text: String,
     },
+}
+
+// Conversation content, offers and opaque ids belong only on the wire
+// and in private history. This also covers nested request/response Debug.
+macro_rules! opaque {
+    ($($ty:ident),+) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(stringify!($ty))
+            }
+        }
+    )+};
+}
+
+opaque!(Command, Conversation, Page, Event, AgentLink, Action);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_omit_requests_responses_and_inner_actions() {
+        use crate::schema::{Method, Request, ResponseResult};
+        let marker = "private-marker";
+        let request = Request {
+            id: "master".into(),
+            method: Method::Master(Command::Say {
+                id: marker.into(),
+                revision: 0,
+                text: marker.into(),
+            }),
+        };
+        let action = Action::Prompt {
+            machine: marker.into(),
+            pane_id: "w1:p1".parse().expect("pane"),
+            directory: marker.into(),
+            offer: marker.into(),
+            text: marker.into(),
+        };
+        let reply = ResponseResult::MasterPage(Page {
+            conversation: Conversation {
+                id: marker.into(),
+                revision: 1,
+                state: State::Blocked,
+            },
+            events: vec![Event::Approval {
+                action: action.clone(),
+            }],
+            draft: marker.into(),
+        });
+        assert!(!format!("{request:?} {reply:#?} {action:?}").contains(marker));
+        assert!(
+            serde_json::to_string(&request)
+                .expect("request")
+                .contains(marker)
+        );
+        assert!(
+            serde_json::to_string(&reply)
+                .expect("reply")
+                .contains(marker)
+        );
+    }
 }
