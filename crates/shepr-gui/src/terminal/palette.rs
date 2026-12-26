@@ -1,26 +1,44 @@
-//! Provisional desktop defaults until the window has theme settings.
+//! The desktop is a dark terminal host. Report exactly the colours we paint.
 use shepr_protocol::{ChromeRole, WireColor};
 
 // limits-exempt: default terminal background in packed RGB format.
-pub(crate) const BACKGROUND: u32 = 0x14181e;
+pub(crate) const BACKGROUND: u32 = 0x11161d;
 // limits-exempt: default terminal foreground in packed RGB format.
-pub(super) const FOREGROUND: u32 = 0xe5ecf3;
+pub(crate) const FOREGROUND: u32 = 0xd6dee8;
 const ANSI: [u32; 16] = [
-    0x101218, 0xea7885, 0x98ce8b, 0xe4be74, 0x7faefa, 0xc097ef, 0x68c8d6, 0xc5ceda, 0x717e92,
-    0xff929e, 0xb7eea9, 0xffdd92, 0xa4c7ff, 0xdebcff, 0x98ecf6, 0xffffff,
+    0x202832, 0xf18486, 0x8bce9d, 0xe7be7e, 0x80b8ff, 0xbfa2ef, 0x68caca, 0xc1cbd6, 0x818fa1,
+    0xffa49e, 0xb0e7b5, 0xffdc9a, 0xa4ceff, 0xd9baff, 0x91e2df, 0xf1f5fa,
 ];
 
+fn unpack(value: u32) -> shepr_term::RgbColor {
+    let [_, r, g, b] = value.to_be_bytes();
+    shepr_term::RgbColor { r, g, b }
+}
+
+pub(crate) fn theme() -> [shepr_protocol::ClientHostThemeUpdate; 4] {
+    use shepr_protocol::ClientHostThemeUpdate as Update;
+    use shepr_term::host::DefaultColorKind;
+    let background = unpack(BACKGROUND);
+    [
+        Update::DefaultColor {
+            kind: DefaultColorKind::Background,
+            color: background,
+        },
+        Update::DefaultColor {
+            kind: DefaultColorKind::Foreground,
+            color: unpack(FOREGROUND),
+        },
+        Update::PaletteColors((0..=u8::MAX).map(|i| (i, unpack(indexed(i)))).collect()),
+        Update::Appearance(background.appearance()),
+    ]
+}
+
 fn indexed(index: u8) -> u32 {
-    let i = u32::from(index);
-    match index {
-        0..=15 => ANSI[usize::from(index)],
-        16..=231 => {
-            let channel = |v| if v == 0 { 0 } else { 55 + 40 * v };
-            let n = i - 16;
-            channel(n / 36) << 16 | channel(n / 6 % 6) << 8 | channel(n % 6)
-        }
-        _ => (8 + 10 * (i - 232)) * 0x010101,
+    if let Some(&value) = ANSI.get(usize::from(index)) {
+        return value;
     }
+    let shepr_term::RgbColor { r, g, b } = shepr_term::default_palette_color(index);
+    u32::from_be_bytes([0, r, g, b])
 }
 
 pub(super) fn color(value: WireColor, default: u32) -> u32 {
@@ -47,7 +65,7 @@ pub(super) fn color(value: WireColor, default: u32) -> u32 {
         Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
         Chrome(role) => match role {
             ChromeRole::BorderFocused | ChromeRole::ScrollThumbFocused => 0x78d5bd,
-            ChromeRole::Border | ChromeRole::ScrollThumb => 0x687987,
+            ChromeRole::Border | ChromeRole::ScrollThumb => 0x394654,
             ChromeRole::ScrollTrack => 0x232b35,
             ChromeRole::ScrollTrackFocused => 0x304353,
         },

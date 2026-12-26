@@ -322,6 +322,10 @@ fn pane_split_drag_uses_projected_handle_and_stable_child_identities() {
     );
     state.compose(106, 20).expect("split pane surface");
     let split = state.drawn().pane_splits()[0].clone();
+    state.pointer.window_cell = Some((split.hit_rect.x, split.hit_rect.y + 2));
+    assert_eq!(state.split_cursor(), Some(split.direction));
+    state.pointer.window_cell = Some((0, 0));
+    assert_eq!(state.split_cursor(), None);
 
     state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -333,6 +337,7 @@ fn pane_split_drag_uses_projected_handle_and_stable_child_identities() {
         state.pointer.chrome_drag,
         Some(ClientChromeDrag::PaneSplit { .. })
     ));
+    assert_eq!(state.split_cursor(), Some(split.direction));
     let mut replacement = snapshot();
     replacement.revision = shepr_test_fixtures::counter_at::<shepr_protocol::ProjectionRevision>(2);
     replacement.workspaces[0].label = "updated".into();

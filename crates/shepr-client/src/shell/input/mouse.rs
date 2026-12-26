@@ -72,6 +72,21 @@ fn selection_cell(column: u16, row: u16, pane: Rect) -> (shepr_term::ViewportRow
 }
 
 impl ClientShellState {
+    pub(crate) fn split_cursor(&self) -> Option<shepr_protocol::PaneSurfaceSplitDirection> {
+        if self.overlay.is_some() || self.pointer.pane_mouse_gesture.is_some() {
+            return None;
+        }
+        match &self.pointer.chrome_drag {
+            Some(ClientChromeDrag::PaneSplit { hit, .. }) => Some(hit.direction),
+            Some(_) => None,
+            None => split_hit_at(
+                self.presentation.shown().pane_splits(),
+                self.pointer.window_cell?,
+            )
+            .map(|hit| hit.direction),
+        }
+    }
+
     /// Moves the sidebar edge during a width drag, collapsing the sidebar below its minimum
     /// width (see `ChromeLayout::drag_edge_to`). The retained pane surface stays on screen,
     /// clipped to the new pane area; the endpoint resize waits for the release (see

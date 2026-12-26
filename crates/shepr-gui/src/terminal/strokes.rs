@@ -49,7 +49,7 @@ impl Tile {
         }
     }
 
-    pub(super) fn stroke(&self, text: &str, ink: Hsla, window: &mut Window) -> bool {
+    pub(super) fn stroke(&self, text: &str, ink: Hsla, focused: bool, window: &mut Window) -> bool {
         if text.len() != 3 {
             return false;
         }
@@ -67,9 +67,32 @@ impl Tile {
         if arms == 0 {
             return false;
         }
-        let t = self.scale.round().max(1.);
+        let t = (self.scale * if focused { 2. } else { 1. }).round().max(1.);
         let mid = |extent: f32| ((extent - t) * 0.5).floor();
         let (cx, cy) = (mid(self.w), mid(self.h));
+        if (0x256d..=0x2570).contains(&code) {
+            // Clip a rounded outline to one quadrant. The two straight
+            // edges share the exact centres of adjacent box strokes.
+            let left = matches!(code, 0x256d | 0x2570);
+            let top = matches!(code, 0x256d | 0x256e);
+            let x = if left { cx } else { cx + t - self.w * 2. };
+            let y = if top { cy } else { cy + t - self.h * 2. };
+            let bounds = self.bounds(x, y, self.w * 2., self.h * 2.);
+            let mask = gpui::ContentMask {
+                bounds: self.bounds(0., 0., self.w, self.h),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                window.paint_quad(gpui::quad(
+                    bounds,
+                    gpui::px(self.w * 0.5 / self.scale),
+                    gpui::transparent_black(),
+                    gpui::px(t / self.scale),
+                    ink,
+                    gpui::BorderStyle::Solid,
+                ));
+            });
+            return true;
+        }
         let count: u16 = match code {
             0x2504..=0x2507 => 3,
             0x2508..=0x250b => 4,

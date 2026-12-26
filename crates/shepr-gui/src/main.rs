@@ -1,4 +1,5 @@
 //! Desktop entry point. Keep GPUI and its event loop on this side of the client boundary.
+mod fonts;
 mod input;
 mod limits;
 mod session;
@@ -102,8 +103,15 @@ impl Render for Desktop {
         let mut root = div()
             .size_full()
             .bg(rgb(terminal::BACKGROUND))
-            .text_color(rgb(0xe5ecf3));
+            .text_color(rgb(terminal::FOREGROUND));
         if let Some(surface) = &d.surface {
+            use shepr_protocol::PaneSurfaceSplitDirection as Split;
+            if let Some(direction) = d.split_cursor {
+                root = root.cursor(match direction {
+                    Split::Horizontal => gpui::CursorStyle::ResizeColumn,
+                    Split::Vertical => gpui::CursorStyle::ResizeRow,
+                });
+            }
             let surface = std::sync::Arc::clone(surface);
             let phase = self.phase;
             if self.blink.is_none() && terminal::blinks(&surface.frame) {
@@ -134,7 +142,7 @@ impl Render for Desktop {
                                 gpui::ElementInputHandler::new(bounds, entity),
                                 cx,
                             );
-                            metrics.paint(&surface.frame, bounds, phase, window);
+                            metrics.paint(&surface.frame, bounds, surface.accent, phase, window);
                             if let Ok(mut receipt) = surface.receipt.lock()
                                 && let Some(commit) = receipt.take()
                             {
@@ -232,6 +240,7 @@ impl Render for Desktop {
 }
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
+        fonts::install(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
         let opening = cx.open_window(
             WindowOptions {

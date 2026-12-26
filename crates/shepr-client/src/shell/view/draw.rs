@@ -97,11 +97,13 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
         // Chrome is the only thing drawn through ratatui here; from this point the canvas's
         // wire cells are the composition target and every later stage patches or overwrites
         // them in place (see `shepr_surface::compose`).
-        frame.compose_pane(
-            &surface.frame,
-            view.layout.pane_surface,
-            &chrome_palette(state),
-        );
+        let mut chrome = chrome_palette(state);
+        if state.config.native_window {
+            // Keep border identity for device-pixel strokes.
+            chrome.border_focused = WireColor::Chrome(shepr_protocol::ChromeRole::BorderFocused);
+            chrome.border = WireColor::Chrome(shepr_protocol::ChromeRole::Border);
+        }
+        frame.compose_pane(&surface.frame, view.layout.pane_surface, &chrome);
         let has_selection = state
             .mouse_selection
             .selection

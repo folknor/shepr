@@ -2,14 +2,14 @@
 //! Never turn a terminal composition back into a pane or a machine list.
 
 use super::{
-    ClientShellInput, ClientShellRequest, ClientShellState, Location, LocationTarget,
-    MachineAction, MachineState,
+    ClientShellInput, ClientShellState, Location, LocationTarget, MachineAction, MachineState,
 };
 use crate::endpoint::{ClientEndpointId, ClientEndpointStatus};
 use shepr_protocol::{
     BootId, ClientHostThemeUpdate, ClientPaneInputEvent, ClientShellSnapshot, ConnectionGeneration,
     PaneSurfaceFrame, PublicPaneId, command::EndpointAppCommand,
 };
+use shepr_termio::input::raw_input::RawInputEvent as Raw;
 
 /// An action queued on another thread must still name the server and
 /// connection that owned the ids when the user saw them.
@@ -44,6 +44,7 @@ pub enum WindowInput {
 
 pub struct WindowFrame {
     pub frame: shepr_protocol::FrameData,
+    pub accent: shepr_protocol::WireColor,
     pub destination: WindowDestination,
     pub modal_paste: bool,
     pub receipt: WindowReceipt,
@@ -162,6 +163,7 @@ impl ClientShellState {
         let composed = self.compose_frame(cols, rows)?;
         Some(WindowFrame {
             frame: composed.frame,
+            accent: super::view::chrome_palette(self).border_focused,
             receipt: WindowReceipt(target.clone(), Box::new(composed.commit)),
             destination: WindowDestination {
                 target,
@@ -217,6 +219,7 @@ impl ClientShellState {
                     u32::from(grid.cols()) * cell.width().get(),
                     u32::from(grid.rows()) * cell.height().get(),
                 )?;
+                self.pointer.window_cell = geometry.cell_for_event(x, y, kind.to_host());
                 pixel_mouse = Some(HostPixels { x, y, geometry });
                 self.pointer.primary = primary;
                 RawInputEvent::Mouse(crossterm::event::MouseEvent {
@@ -240,6 +243,17 @@ impl ClientShellState {
         );
         self.pointer.primary = None;
         Some(outcome)
+    }
+
+    fn window_host_event(&mut self, event: Raw) -> ClientShellInput {
+        self.handle_host_input(
+            vec![crate::events::ParsedHostInput {
+                event,
+                pixel_mouse: None,
+                keyboard_mode: self.host_keyboard_mode,
+            }],
+            self.now,
+        )
     }
 
     pub(crate) fn window_action(&mut self, action: WindowAction) -> Option<ClientShellInput> {
@@ -304,22 +318,26 @@ impl ClientShellState {
                 }
             }
             WindowAction::Focus(focused) => {
-                use shepr_termio::input::raw_input::RawInputEvent;
-                return Some(self.handle_host_input(
-                    vec![crate::events::ParsedHostInput {
-                        event: if focused {
-                            RawInputEvent::OuterFocusGained
-                        } else {
-                            RawInputEvent::OuterFocusLost
-                        },
-                        pixel_mouse: None,
-                        keyboard_mode: self.host_keyboard_mode,
-                    }],
-                    self.now,
-                ));
+                return Some(self.window_host_event(if focused {
+                    Raw::OuterFocusGained
+                } else {
+                    Raw::OuterFocusLost
+                }));
             }
             WindowAction::Theme(update) => {
-                outcome.requests.push(ClientShellRequest::HostTheme(update));
+                // The GUI is its own terminal host. Use the TUI path so both
+                // the shell and pane colour queries see the same palette.
+                return Some(self.window_host_event(match update {
+                    ClientHostThemeUpdate::DefaultColor { kind, color } => {
+                        Raw::HostDefaultColor { kind, color }
+                    }
+                    ClientHostThemeUpdate::PaletteColors(colors) => {
+                        Raw::HostPaletteColors { colors }
+                    }
+                    ClientHostThemeUpdate::Appearance(scheme) => {
+                        Raw::HostColorSchemeChanged(scheme)
+                    }
+                }));
             }
             _ => return None,
         }

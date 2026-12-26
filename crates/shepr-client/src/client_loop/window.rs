@@ -22,6 +22,7 @@ pub struct WindowUpdate {
 struct Window {
     detached: bool,
     mouse_capture: bool,
+    capture_active: bool,
     pending: WindowUpdate,
 }
 
@@ -45,11 +46,11 @@ impl Host for ClientState<Window> {
             HostEffect::Clipboard(bytes) | HostEffect::Copy(bytes) => {
                 self.host.pending.clipboard = Some(bytes);
             }
+            HostEffect::Mouse(mode) => {
+                self.host.capture_active = mode != shepr_term::mouse::HostMouseCapture::Off;
+            }
             // These ask an outer terminal to change its input encoding.
-            HostEffect::Clear
-            | HostEffect::Mouse(_)
-            | HostEffect::Keyboard(_)
-            | HostEffect::Resize => {}
+            HostEffect::Clear | HostEffect::Keyboard(_) | HostEffect::Resize => {}
         }
         Ok(())
     }
@@ -106,6 +107,7 @@ impl WindowSession {
             Window {
                 detached: false,
                 mouse_capture,
+                capture_active: mouse_capture,
                 pending: WindowUpdate::default(),
             },
         );
@@ -133,6 +135,15 @@ impl WindowSession {
         let size = size(self.0.state.reported_geometry);
         self.0.state.shell.window_frame(size.cols, size.rows)
     }
+    /// The same divider a press would grab, or the one already being dragged.
+    pub fn split_cursor(&self) -> Option<shepr_protocol::PaneSurfaceSplitDirection> {
+        let state = &self.0.state;
+        if !state.host.capture_active {
+            return None;
+        }
+        state.shell.split_cursor()
+    }
+
     pub fn view(&self) -> WindowView<'_> {
         self.0.state.shell.window_view()
     }
@@ -157,6 +168,16 @@ impl WindowSession {
     /// False for a stale target. Success means dispatched, not acknowledged.
     pub fn dispatch(&mut self, action: WindowAction, now: Instant) -> Result<bool, LoopExit> {
         let state = &mut self.0.state;
+        // GPUI always delivers pointer events. Mirror the outer terminal's
+        // capture mode, including a focused application's temporary request.
+        if !state.host.capture_active
+            && matches!(
+                action,
+                WindowAction::Host(_, crate::WindowInput::Mouse { .. })
+            )
+        {
+            return Ok(false);
+        }
         state.shell.now = now;
         let Some(outcome) = state.shell.window_action(action) else {
             return Ok(false);
@@ -299,6 +320,31 @@ mod tests {
                     .dispatch(WindowAction::Drawn(painted.receipt), Instant::now())
                     .expect("draw")
             );
+            use shepr_term::mouse::HostMouseCapture;
+            for mode in [HostMouseCapture::Off, HostMouseCapture::Cells] {
+                session
+                    .0
+                    .state
+                    .effect(HostEffect::Mouse(mode))
+                    .expect("capture");
+                let motion = crate::WindowInput::Mouse {
+                    kind: shepr_protocol::ClientMouseKind::Moved,
+                    modifiers: shepr_protocol::WireModifiers::NONE,
+                    grid: HostGeometry::new(grid.grid(), HostCell::from_host(9, 20, true)),
+                    x: 1,
+                    y: 1,
+                    primary: None,
+                };
+                assert_eq!(
+                    session
+                        .dispatch(
+                            WindowAction::Host(painted.destination.clone(), motion),
+                            Instant::now()
+                        )
+                        .expect("motion"),
+                    mode != HostMouseCapture::Off
+                );
+            }
             for input in [
                 crate::WindowInput::Commit("ime".into()),
                 crate::WindowInput::Paste("paste".into()),

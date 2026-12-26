@@ -403,6 +403,7 @@ paths = ["crates/**/*.rs", "src/**/*.rs"]
 exclude = [
     "crates/shepr-config/src/lib.rs",
     "crates/shepr-detect/src/manifest.rs",
+    "crates/shepr-gui/src/fonts.rs",
     "crates/shepr-integration/src/lib.rs",
     "src/cli/man.rs",
 ]

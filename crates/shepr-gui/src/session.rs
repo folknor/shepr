@@ -17,6 +17,7 @@ pub(super) enum Action {
 
 pub(super) struct Surface {
     pub frame: FrameData,
+    pub accent: shepr_protocol::WireColor,
     pub destination: WindowDestination,
     pub modal_paste: bool,
     pub receipt: std::sync::Mutex<Option<WindowReceipt>>,
@@ -24,6 +25,7 @@ pub(super) struct Surface {
 
 #[derive(Clone, Default)]
 pub(super) struct Display {
+    pub split_cursor: Option<shepr_protocol::PaneSurfaceSplitDirection>,
     pub surface: Option<Arc<Surface>>,
     pub status: String,
     pub startup: String,
@@ -119,6 +121,9 @@ fn connect(
         .build()?;
     let _guard = runtime.enter();
     let mut session = WindowSession::local(&config, grid)?;
+    for update in crate::terminal::theme() {
+        session.dispatch(WindowAction::Theme(update), Instant::now())?;
+    }
     let result = runtime.block_on(drive(&mut session, actions, updates));
     session.detach();
     Ok(result?)
@@ -133,7 +138,13 @@ async fn drive(
         tokio::select! {
             action = actions.recv() => match action {
                 Some(Action::Resize(grid)) => session.resize(grid, Instant::now())?,
-                Some(Action::Dispatch(action)) => {session.dispatch(action,Instant::now())?;}
+                Some(Action::Dispatch(action)) => {
+                    session.dispatch(action,Instant::now())?;
+                    let cursor = session.split_cursor();
+                    if updates.borrow().split_cursor != cursor {
+                        updates.send_modify(|d| d.split_cursor = cursor);
+                    }
+                }
                 Some(Action::Close) | None => return Ok(()),
                 Some(_) => {}
             },
@@ -147,7 +158,7 @@ async fn drive(
                     display.status = session.view().error.unwrap_or_default().into();
                     if let Some(frame) = session.frame() {
                         display.surface = Some(Arc::new(Surface {
-                            frame:frame.frame, destination:frame.destination,
+                            accent:frame.accent, frame:frame.frame, destination:frame.destination,
                             modal_paste:frame.modal_paste,
                             receipt:std::sync::Mutex::new(Some(frame.receipt)),
                         }));

@@ -7,21 +7,33 @@ use gpui::{
     Bounds, ContentMask, FontStyle, FontWeight, Hsla, LineLayout, Pixels, Size, TextRun, Window,
     fill, font, point, px, rgb, size,
 };
-pub(super) use palette::BACKGROUND;
-use palette::{FOREGROUND, color};
+use palette::color;
+pub(super) use palette::{BACKGROUND, FOREGROUND, theme};
 use shepr_core::geometry::{BoundedGridSize, HostCell, HostGeometry};
 use shepr_protocol::{
-    CellData, CursorShapeParam as Shape, FrameData, GridCellWidth, WireStyleFlags as Flags,
+    CellData, ChromeRole, CursorShapeParam as Shape, FrameData, GridCellWidth, WireColor,
+    WireStyleFlags as Flags,
 };
 use std::{collections::HashMap, sync::Arc};
 
-const FAMILY: &str = "DejaVu Sans Mono";
+const FAMILY: &str = "JetBrains Mono";
+
 use crate::limits::{FONT_SIZE, LINE_HEIGHT};
 
 pub(super) struct Grid {
     scale: f32,
     width: f32,
     height: f32,
+}
+
+fn emoji_cluster(text: &str, span: u16) -> bool {
+    !text.contains('\u{fe0e}')
+        && (text.contains('\u{fe0f}')
+            || (span > 1
+                && matches!(
+                    text.chars().next(),
+                    Some('\u{2300}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}')
+                )))
 }
 
 fn blinking(shape: Shape) -> bool {
@@ -100,6 +112,7 @@ impl Grid {
         &self,
         frame: &FrameData,
         bounds: Bounds<Pixels>,
+        accent: WireColor,
         phase: u8,
         window: &mut Window,
     ) {
@@ -124,7 +137,7 @@ impl Grid {
                     h: self.height,
                     scale: self.scale,
                 };
-                area.paint(cell, shape, phase, &mut layouts, window);
+                area.paint(cell, accent, shape, phase, &mut layouts, window);
                 x += span;
             }
         }
@@ -164,13 +177,15 @@ impl Tile {
     fn paint<'a>(
         &self,
         cell: &'a CellData,
+        accent: WireColor,
         shape: Option<Shape>,
         phase: u8,
         layouts: &mut Layouts<'a>,
         window: &mut Window,
     ) {
         let flags = cell.style.flags;
-        let mut fg = color(cell.fg, FOREGROUND);
+        let focused = cell.fg == WireColor::Chrome(ChromeRole::BorderFocused);
+        let mut fg = color(if focused { accent } else { cell.fg }, FOREGROUND);
         let mut bg = color(cell.bg, BACKGROUND);
         if flags.contains(Flags::REVERSED) {
             std::mem::swap(&mut fg, &mut bg);
@@ -200,13 +215,17 @@ impl Tile {
             if !text.is_empty()
                 && text != " "
                 && cell.grid_width != GridCellWidth::WideTail
-                && !self.stroke(text, ink, window)
+                && !self.stroke(text, ink, focused, window)
             {
                 let bold = flags.contains(Flags::BOLD);
                 let italic = flags.contains(Flags::ITALIC);
                 let line = layouts
                     .entry((text, bold, italic, self.span))
                     .or_insert_with(|| self.layout(text, bold, italic, window));
+                // Titles share the border role but need text contrast.
+                if cell.fg == WireColor::Chrome(ChromeRole::Border) {
+                    ink = rgb(0x9cabbc).into();
+                }
                 self.glyphs(line, ink, window);
             }
             self.decorate(cell.style, ink, window);
@@ -225,7 +244,11 @@ impl Tile {
     }
 
     fn layout(&self, text: &str, bold: bool, italic: bool, window: &Window) -> Arc<LineLayout> {
-        let mut face = font(FAMILY);
+        // GPUI can otherwise select a monochrome system fallback even
+        // for emoji presentation. Keep text selectors and CJK on the
+        // normal shaping path.
+        let emoji = emoji_cluster(text, self.span);
+        let mut face = font(if emoji { "shepr Emoji Set" } else { FAMILY });
         if bold {
             face.weight = FontWeight::BOLD;
         }
@@ -243,7 +266,8 @@ impl Tile {
             };
             window.text_system().layout_line(s, px(size), &[run], None)
         };
-        let mut line = shape(text, FONT_SIZE);
+        let font_size = if emoji { FONT_SIZE + 2. } else { FONT_SIZE };
+        let mut line = shape(text, font_size);
         // The platform shaper tries installed fallbacks first.
         if line.runs.is_empty()
             || line
@@ -255,7 +279,7 @@ impl Tile {
         }
         let width = f32::from(line.width) * self.scale;
         if width > self.w + 0.5 {
-            line = shape(text, FONT_SIZE * self.w / width);
+            line = shape(text, font_size * self.w / width);
         }
         line
     }
@@ -288,6 +312,15 @@ impl Tile {
 mod tests {
     use super::*;
     #[test]
+    fn emoji_presentation_respects_text_selectors_and_grid_width() {
+        assert!(emoji_cluster("\u{1f600}", 2));
+        assert!(emoji_cluster("\u{2764}\u{fe0f}", 1));
+        assert!(!emoji_cluster("\u{2764}\u{fe0e}", 2));
+        assert!(!emoji_cluster("\u{754c}", 2));
+        assert!(!emoji_cluster("\u{2500}", 1));
+    }
+
+    #[test]
     fn pane_width_wins_over_the_font_and_chrome_uses_graphemes() {
         let mut cell = CellData::blank();
         cell.symbol = "\u{754c}".into();
@@ -303,8 +336,8 @@ mod tests {
     #[test]
     fn fractional_scale_uses_one_device_grid_for_pty_and_paint() {
         let grid = Grid::snapped(1.25, 9.03);
-        let geo = grid.geometry(size(px(960.), px(600.)));
+        let geo = grid.geometry(size(px(960.), px(624.)));
         assert_eq!((geo.cols(), geo.rows()), (109, 30));
-        assert_eq!(geo.cell(), HostCell::from_host(11, 25, true));
+        assert_eq!(geo.cell(), HostCell::from_host(11, 26, true));
     }
 }
