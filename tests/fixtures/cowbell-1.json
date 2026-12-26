@@ -1,0 +1,103 @@
+{
+  "schema": 2,
+  "cowbell_version": "20261225-3",
+  "mode": "dry",
+  "outcome": "completed",
+  "exit": 1,
+  "selection": {
+    "named": [
+      "shepr"
+    ],
+    "added": [
+      "brokkr",
+      "sample/research/brokkr"
+    ],
+    "left_out": []
+  },
+  "notices": [
+    {
+      "code": "hosts-offline-skipped",
+      "text": "offline, skipped: offline",
+      "hosts": [
+        "offline"
+      ]
+    },
+    {
+      "code": "selection-added",
+      "text": "-p also runs brokkr, sample/research/brokkr (the builder, or another checkout of a selected upstream)"
+    }
+  ],
+  "report": {
+    "groups": [
+      {
+        "kind": "upstream",
+        "name": "brokkr",
+        "actions": [],
+        "standings": [
+          {
+            "path": "brokkr",
+            "host": "target",
+            "stand": "skipped",
+            "activates": false,
+            "row": {
+              "kind": "standing",
+              "text": "dirty (37 files)",
+              "atoms": [
+                {
+                  "code": "dirty",
+                  "text": "dirty (37 files)",
+                  "role": "finding",
+                  "files": 37
+                }
+              ]
+            }
+          }
+        ],
+        "about": []
+      }
+    ],
+    "needs_you": [
+      {
+        "who": {
+          "kind": "repo",
+          "host": "target",
+          "path": "brokkr"
+        },
+        "severity": "fault",
+        "row": {
+          "kind": "fact",
+          "text": "installed brokkr was built from aaaaaaaaaaaa, not from HEAD bbbbbbbbbbbb",
+          "atoms": [
+            {
+              "code": "installed-stale",
+              "bin": "brokkr",
+              "built": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "text": "installed brokkr was built from aaaaaaaaaaaa, not from HEAD bbbbbbbbbbbb"
+            }
+          ]
+        }
+      },
+      {
+        "who": {
+          "kind": "repo",
+          "host": "target",
+          "path": "brokkr"
+        },
+        "severity": "idle",
+        "row": {
+          "kind": "standing",
+          "text": "dirty (37 files)",
+          "atoms": [
+            {
+              "code": "dirty",
+              "text": "dirty (37 files)",
+              "role": "finding",
+              "files": 37
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,157 @@
+{
+  "schema": 2,
+  "cowbell_version": "20261225-3",
+  "mode": "dry",
+  "outcome": "completed",
+  "exit": 0,
+  "selection": {
+    "named": [
+      "shepr"
+    ],
+    "added": [
+      "brokkr",
+      "sample/research/brokkr"
+    ],
+    "left_out": []
+  },
+  "notices": [
+    {
+      "code": "hosts-offline-skipped",
+      "text": "offline, skipped: offline",
+      "hosts": [
+        "offline"
+      ]
+    },
+    {
+      "code": "selection-added",
+      "text": "-p also runs brokkr, sample/research/brokkr (the builder, or another checkout of a selected upstream)"
+    }
+  ],
+  "report": {
+    "groups": [
+      {
+        "kind": "upstream",
+        "name": "brokkr",
+        "actions": [
+          {
+            "path": "brokkr",
+            "host": "source",
+            "kind": "push",
+            "branch": "master",
+            "commits": 26
+          },
+          {
+            "path": "brokkr",
+            "host": "target",
+            "kind": "update",
+            "commits": 26
+          },
+          {
+            "path": "brokkr",
+            "host": "target",
+            "kind": "run",
+            "plan": {
+              "build": "builder",
+              "after": [
+                "brokkr guard --install",
+                "brokkr-results-server deploy"
+              ]
+            },
+            "how": "planned",
+            "owed": false
+          },
+          {
+            "path": "sample/research/brokkr",
+            "host": "target",
+            "kind": "update",
+            "commits": 26
+          },
+          {
+            "path": "brokkr",
+            "host": "source",
+            "kind": "run",
+            "plan": {
+              "build": "builder",
+              "after": [
+                "brokkr guard --install",
+                "brokkr-results-server deploy"
+              ]
+            },
+            "how": "planned",
+            "owed": false
+          },
+          {
+            "path": "sample/research/brokkr",
+            "host": "source",
+            "kind": "update",
+            "commits": 26
+          }
+        ],
+        "standings": [],
+        "about": []
+      },
+      {
+        "kind": "upstream",
+        "name": "shepr",
+        "actions": [
+          {
+            "path": "shepr",
+            "host": "source",
+            "kind": "push",
+            "branch": "master",
+            "commits": 36
+          },
+          {
+            "path": "shepr",
+            "host": "target",
+            "kind": "update",
+            "commits": 36
+          }
+        ],
+        "standings": [
+          {
+            "path": "shepr",
+            "host": "source",
+            "stand": "skipped",
+            "row": {
+              "kind": "standing",
+              "text": "dirty (37 files)",
+              "atoms": [
+                {
+                  "code": "dirty",
+                  "text": "dirty (37 files)",
+                  "role": "finding",
+                  "files": 37
+                }
+              ]
+            },
+            "activates": false
+          }
+        ],
+        "about": []
+      }
+    ],
+    "needs_you": [
+      {
+        "who": {
+          "kind": "repo",
+          "path": "shepr",
+          "host": "source"
+        },
+        "severity": "idle",
+        "row": {
+          "kind": "standing",
+          "text": "dirty (37 files)",
+          "atoms": [
+            {
+              "code": "dirty",
+              "text": "dirty (37 files)",
+              "role": "finding",
+              "files": 37
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

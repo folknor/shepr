@@ -81,6 +81,9 @@ pub(super) fn preview(label: &str, name: &str, host: &str, present: bool) -> (Va
     };
     let outcome = assess(&doc, name, host, present).unwrap_or("unknown");
     row["outcome"] = json!(outcome);
+    if let Some(added) = doc["selection"]["added"].as_array() {
+        row["sync_also_includes"] = json!(added);
+    }
     row["cowbell"] = doc;
     (row, outcome != "quiet")
 }
@@ -104,35 +107,43 @@ fn assess(doc: &Value, name: &str, host: &str, present: bool) -> Option<&'static
         }
     }
     let report = &doc["report"];
+    // Cowbell exits 1 for any fault in the fleet. Every fault has a
+    // subject, even when there is no group for the affected checkout.
+    let mut fault = false;
+    let mut attention = false;
+    for note in report["needs_you"].as_array()? {
+        fault |= note["severity"] == "fault";
+        let who = &note["who"];
+        attention |= match who["kind"].as_str()? {
+            "host" => who["host"].as_str()? == host,
+            "upstream" => who["name"].as_str()? == name,
+            "repo" | "pin" | "sync" | "toolchain" => {
+                (who["host"].as_str()?, who["path"].as_str()?) == (host, name)
+            }
+            _ => return None,
+        };
+    }
+    if doc["exit"] != u8::from(fault) {
+        return None;
+    }
+    let target = |cell: &Value| cell["host"] == host && cell["path"] == name;
     let mut changes = false;
     for group in report["groups"].as_array()? {
-        if group["kind"] != "upstream" || group["name"] != name {
-            continue;
-        }
-        for action in group["actions"].as_array()? {
-            if action["host"] == host && action["path"] == name {
-                changes = true;
-            }
-        }
-        if group["standings"]
-            .as_array()?
-            .iter()
-            .any(|s| s["host"] == host && s["path"] == name)
-            || !group["about"].as_array()?.is_empty()
-        {
-            return Some("attention");
-        }
+        changes |= group["actions"].as_array()?.iter().any(target);
+        attention |= group["standings"].as_array()?.iter().any(target)
+            || (group["kind"] == "upstream"
+                && group["name"] == name
+                && !group["about"].as_array()?.is_empty());
     }
-    if !present {
-        return Some("missing");
-    }
-    if changes {
-        return Some("changes");
-    }
-    if doc["exit"] != 0 || !report["needs_you"].as_array()?.is_empty() {
-        return Some("attention");
-    }
-    Some("quiet")
+    Some(if attention {
+        "attention"
+    } else if !present {
+        "missing"
+    } else if changes {
+        "changes"
+    } else {
+        "quiet"
+    })
 }
 
 #[cfg(test)]
@@ -166,42 +177,55 @@ mod tests {
         );
     }
 
+    fn fixture(exit: u8) -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/cowbell-{exit}.json"));
+        serde_json::from_slice(&std::fs::read(path).expect("read fixture")).expect("report")
+    }
+
     #[test]
-    fn preview_distinguishes_silence_changes_and_incomplete_reports() {
-        let mut doc = json!({
-            "schema":2, "mode":"dry", "outcome":"completed", "exit":0,
-            "selection":{"named":["shepr"],"added":["brokkr"],"left_out":[]},
-            "notices":[], "report":{"groups":[
-                {"name":"shepr","kind":"upstream","about":[],"standings":[],
-                 "actions":[{"kind":"update","host":"bygg","path":"shepr","commits":1},
-                            {"kind":"clone","host":"desk","path":"shepr","url":"example"}]}
-            ],"needs_you":[]}
-        });
-        let outcome = |d: &Value| assess(d, "shepr", "bygg", true);
-        assert_eq!(outcome(&doc), Some("changes"));
-        assert_eq!(assess(&doc, "shepr", "desk", false), Some("missing"));
+    fn completed_preview_is_scoped_to_the_target() {
+        let doc = fixture(0);
+        assert_eq!(assess(&doc, "shepr", "target", true), Some("changes"));
+        assert_eq!(assess(&doc, "shepr", "source", true), Some("attention"));
+        assert_eq!(assess(&doc, "shepr", "target", false), Some("missing"));
         assert_eq!(assess(&doc, "shepr", "other", true), Some("quiet"));
-        assert_eq!(assess(&doc, "brokkr", "bygg", true), None);
-        doc["report"]["groups"][0]["standings"] = json!([{
-            "host":"bygg","path":"shepr","stand":"behind","activates":true,
-            "row":{"kind":"standing","text":"dirty","atoms":[]}
-        }]);
-        assert_eq!(outcome(&doc), Some("attention"));
-        doc["report"]["groups"] = json!([]);
-        assert_eq!(outcome(&doc), Some("quiet"));
-        doc["exit"] = json!(1);
-        assert_eq!(outcome(&doc), Some("attention"));
-        doc["notices"] = json!([{"code":"hosts-offline-skipped","hosts":["bygg"]}]);
+        assert_eq!(assess(&doc, "shepr", "offline", true), None);
+        assert_eq!(assess(&doc, "brokkr", "target", true), None);
+    }
+
+    #[test]
+    fn faults_without_groups_still_have_subjects() {
+        let mut doc = fixture(1);
+        let outcome = |d: &Value| assess(d, "shepr", "target", true);
+        let report = &mut doc["report"];
+        report["groups"] = json!([]);
+        for (who, expected) in [
+            (
+                json!({"kind":"repo","path":"shepr","host":"source"}),
+                "quiet",
+            ),
+            (
+                json!({"kind":"repo","path":"shepr","host":"target"}),
+                "attention",
+            ),
+            (json!({"kind":"host","host":"target"}), "attention"),
+            (json!({"kind":"upstream","name":"shepr"}), "attention"),
+            (json!({"kind":"upstream","name":"brokkr"}), "quiet"),
+        ] {
+            doc["report"]["needs_you"][0]["who"] = who;
+            assert_eq!(outcome(&doc), Some(expected));
+        }
+        doc["report"]["needs_you"] = json!([]);
         assert_eq!(outcome(&doc), None);
-        doc["notices"] = json!([{"code":"host-unfit-skipped","host":"bygg"}]);
+        doc["exit"] = json!(0);
+        assert_eq!(outcome(&doc), Some("quiet"));
+        doc["notices"] = json!([{"code":"host-unfit-skipped","host":"target"}]);
         assert_eq!(outcome(&doc), None);
         doc["notices"] = json!([]);
-        doc["outcome"] = json!("panicked");
-        assert_eq!(outcome(&doc), None);
-        assert_eq!(
-            outcome(&json!({"outcome":"refused","exit":3,
-            "refusal":{"diagnostics":[{"code":"root-unwritable","host":"bygg"}]}})),
-            None
-        );
+        for state in ["panicked", "refused"] {
+            doc["outcome"] = json!(state);
+            assert_eq!(outcome(&doc), None);
+        }
     }
 }
