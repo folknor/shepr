@@ -27,3 +27,10 @@ numbers and byte offsets. The mouse uses the current shaped lines.
 Clipboard text comes from logical blocks with no layout wrapping.
 Herdr-app and tty7 use variants of TextView. No source or assets copied.
 The private deploy snapshot is outside the transcript selection.
+
+## Markdown
+
+Keep list and quote depths per block. Use task markers and table cells
+from pulldown-cmark. Columns can scroll horizontally. Copy in a code
+frame takes the parsed body including its final newline. Web links show
+the destination on hover. Other schemes stay inert.
