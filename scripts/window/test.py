@@ -25,15 +25,37 @@ def races():
     sys.path.insert(0, str(command.parent))
     import window
 
-    with patch.object(window, "identity", side_effect=["a", "b", "b", "b", "b"]) as probe:
-        stamp, _ = window.reconcile(Path)
-        assert stamp == "b" and probe.call_count == 5
-        assert probe.call_args.args == (Path("shepr"),)
-    with patch.object(window, "identity", side_effect=map(str, range(16))):
+    output = b"".join(os.fsencode(Path("snapshots") / name) + b"\0" for name in window.BINS)
+    env = {"RUSTFLAGS": "-Ctarget-cpu=x86-64-v3"}
+    failure = subprocess.CalledProcessError(1, "brokkr")
+    with (
+        patch.object(window, "fingerprint", return_value="edited"),
+        patch.object(subprocess, "check_output", side_effect=failure) as build,
+    ):
         try:
-            window.reconcile(Path)
+            window.reconcile(env, "original")
+        except subprocess.CalledProcessError:
+            assert build.call_count == 2
+        else:
+            raise AssertionError("ignored a build failure")
+    with (
+        patch.object(window, "fingerprint", return_value="edited"),
+        patch.object(subprocess, "check_output", return_value=output) as build,
+        patch.object(window, "identity", side_effect="abbbbbbb") as probe,
+    ):
+        stamp, paths = window.reconcile(env, "original")
+        assert stamp == "b" and probe.call_count == 8 and build.call_count == 2
+        build.assert_called_with(["brokkr", "run", "window-build"], cwd=window.ROOT, env=env)
+        assert paths == {name: Path("snapshots") / name for name in window.BINS}
+    with (
+        patch.object(window, "fingerprint", return_value="edited"),
+        patch.object(subprocess, "check_output", return_value=output) as build,
+        patch.object(window, "identity", side_effect=map(str, range(16))),
+    ):
+        try:
+            window.reconcile(env, "original")
         except ValueError as e:
-            assert "tree is changing" in str(e)
+            assert "tree is changing" in str(e) and build.call_count == 4
         else:
             raise AssertionError("published a mixed set")
 
@@ -50,6 +72,26 @@ def startup_error():
         )
         assert result.returncode and "unknown_window_key" in result.stderr, result
         assert not result.stdout
+
+
+def key_names():
+    name = call("start", *sys.argv[1:])
+    try:
+        for op in ("key", "keydown", "keyup"):
+            result = subprocess.run(
+                [command, "do", name, f"{op}:Ctrl+UnknownKeyFoo"],
+                text=True, capture_output=True, check=False,
+            )
+            assert result.returncode and "unknown key 'UnknownKeyFoo'" in result.stderr, result
+        output = call(
+            "do", name, "type:echo ac", "key:left", "key:RiGhT", "key:left",
+            "type:b", "key:EnTeR", "still", "tree",
+        )
+        terminal = next(row["value"] for row in map(json.loads, output.splitlines())
+                        if row["role"] == "Terminal")
+        assert "echo abc" in terminal and terminal.count("studio $") >= 2, terminal
+    finally:
+        call("stop", name)
 
 
 def isolation():
@@ -194,7 +236,7 @@ def master_shortcuts(name):
     rows = [json.loads(row) for row in call("tree", name).splitlines()]
     for label in ("close pane", "close workspace", "clear pane", "split vertical"):
         assert any(r["name"].lower() == label and r["disabled"] for r in rows), label
-    call("do", name, "key:Escape", "key:ctrl+shift+m")
+    call("do", name, "key:escape", "key:ctrl+shift+m")
 
 
 def exercise(scene):
@@ -224,6 +266,7 @@ def exercise(scene):
 
 if __name__ == "__main__":
     races()
+    key_names()
     isolation()
     startup_error()
     master_repeat()

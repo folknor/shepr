@@ -299,6 +299,7 @@ exclude = [
     "crates/shepr-server/src/server/headless/tests/already_running.rs",
     "crates/shepr-server/src/server/headless/tests/server_stop.rs",
     "crates/shepr-server/src/server/headless/tests/shutdown.rs",
+    "crates/shepr-test-support/src/bin/window-artifacts.rs",
     "crates/shepr-test-support/src/fixture.rs",
     "crates/shepr-test-support/src/lib.rs",
     "src/test_support.rs",
@@ -912,11 +913,18 @@ build_packages = ["shepr-test-support", "shepr-daemon"]
 # profile `brokkr install` uses; it builds and runs nothing.
 #
 # Install all siblings from one checkout before publishing the menu entry.
-# The daemon package provides shepr-server. A dev run builds just one target.
+# The daemon package provides shepr-server.
 [bin]
 default = "shepr"
 install = ["shepr", "shepr-daemon", "shepr-layout", "shepr-gui"]
 install_feature_check = "always"
+
+# Keep this order in sync with BINS in scripts/window.py. Only the path
+# printer runs under the lock. The private window starts after it exits.
+[program.window-build]
+bin = "window-artifacts"
+profile = "dev"
+with = ["shepr", "shepr-layout", "shepr-server", "shepr-gui"]
 
 [[install]]
 name = "shepr-desktop"

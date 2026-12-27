@@ -1,5 +1,6 @@
 """Instance controller, executed only inside the private namespaces."""
 
+import ctypes
 import json
 import os
 import re
@@ -35,6 +36,34 @@ def run(*args):
 
 def x(*args):
     return run("xdotool", *args)
+
+
+# xdotool can exit successfully for an unknown name. Resolve the entire
+# chord before sending any part, especially for keydown.
+x11 = ctypes.CDLL("libX11.so.6")
+xkb = ctypes.CDLL("libxkbcommon.so.0")
+aliases = {
+    "ctrl": "Control_L", "control": "Control_L", "shift": "Shift_L",
+    "alt": "Alt_L", "super": "Super_L", "win": "Super_L", "meta": "Meta_L",
+    "enter": "Return", "esc": "Escape", "del": "Delete", "ins": "Insert",
+    "pageup": "Prior", "pgup": "Prior", "pagedown": "Next", "pgdn": "Next",
+}
+
+
+def key_name(name):
+    # Keep exact X11 spellings, including the distinction between a and A.
+    if name and "\0" not in name:
+        raw = name.encode()
+        if x11.XStringToKeysym(raw):
+            return name
+        if alias := aliases.get(name.lower()):
+            return alias
+        symbol = xkb.xkb_keysym_from_name(raw, 1)  # XKB_KEYSYM_CASE_INSENSITIVE
+        buf = ctypes.create_string_buffer(128)
+        if symbol and xkb.xkb_keysym_get_name(symbol, buf, len(buf)) > 0:
+            if x11.XStringToKeysym(buf.value):
+                return buf.value.decode()
+    raise ValueError(f"unknown key {name!r}")
 
 
 def inspect():
@@ -151,7 +180,7 @@ def step(spec):
     elif op in ("down", "up"):
         x("mouse" + op, int(arg))
     elif op in ("key", "keydown", "keyup"):
-        x(op, arg)
+        x(op, "+".join(key_name(name) for name in arg.split("+")))
     elif op == "type":
         x("type", "--delay", 24, "--", arg)
     elif op == "size":

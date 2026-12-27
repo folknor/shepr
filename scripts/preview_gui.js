@@ -80,6 +80,9 @@ export default class Preview {
         tap(1);
         await wait(350);
         tap(27); tap(18); // Norwegian dead diaeresis and e
+        tap(40); tap(39); tap(26); // ae, oslash and aring
+        key(42, 1); tap(40); tap(39); tap(26); key(42, 0);
+        key(100, 1); tap(3); tap(8); key(100, 0); // AltGr at sign and brace
         await snap('pane');
         await click(r.x + 60, r.y + 54);
         await snap('caret');

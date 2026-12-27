@@ -1,7 +1,7 @@
 # Driving a development window
 
 Run from the shepr checkout on bygg. Use Python 3.11+, Bubblewrap with
-user namespaces, Bash, Nano, Xvfb, xauth, xkbcomp, xdotool and Mesa
+user namespaces, Bash, Nano, Xvfb, xauth, xkbcomp, xdotool, libxkbcommon and Mesa
 lavapipe. A desktop, model login and running shepr server are unnecessary.
 
 ```sh
@@ -31,12 +31,20 @@ images. Reports in target/dev-window/NAME contain pictures and the launcher
 log. Inspect live server and GUI logs and mock calls with logs before stop.
 Delete your own report when finished. Never commit pictures.
 
-Default starts serialize builds, hash the source inputs and reuse immutable
-brokkr debug snapshots. The builder checks all four
---version IDs and retries the odd siblings for up to three more passes.
-If edits continue, the error offers --bin with the last matching set.
-The cache under target/dev-window/sets groups builds by compiler flags
-and build ID. The preview command shares it. Both start
+Default starts serialize builds and hash the source inputs. A complete
+cache hit skips brokkr. On a miss, `brokkr run window-build` builds all
+four debug programs under one lock. The small `window-artifacts` program
+in shepr-test-support prints the four raw snapshot paths and exits.
+Brokkr keeps those files until `brokkr clean`. After the lock is released,
+the script checks all four `--version` IDs and hard-links a matching set.
+Mixed IDs trigger another whole build. An edit can also invalidate a
+brokkr launch probe before it returns paths, so a failed command gets
+another pass if the inputs changed. The limit is four passes in total.
+The window always runs outside brokkr.
+
+A build failure offers `--bin` with the last matching set if available.
+The cache under target/dev-window/sets groups builds by the caller's
+`RUSTFLAGS` and build ID. The preview command shares it. Both start
 and run accept `--bin DIR` containing matching shepr, shepr-server,
 shepr-layout and shepr-gui executables. This skips brokkr and copies with
 reflinks where available. All four programs need --version and the GUI needs tree support even at startup.
@@ -63,6 +71,10 @@ Mouse operations use real X events, including named clicks.
   Wheel acts at the pointer and also takes up, left and right.
 - `key:ctrl+shift+m`, `keydown:Alt_L`, `keyup:Alt_L`, `type:TEXT`,
   `size:1080,720`, `wait:0.25`, `shot:LABEL`.
+  Key steps accept common names in any case, including `enter`, `right`,
+  `escape` and `Ctrl+Shift+Left`. Exact X11 names retain their meaning
+  (`a` and `A` differ). An unknown name fails the step before any key
+  in the chord is sent.
 - `tree` prints one JSON object per element. `until:NAME` waits for a unique
   exact name. Ambiguity lists candidates. `text:PART` matches a substring
   in a name or value, including the painted terminal grid. `status` prints

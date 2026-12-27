@@ -12,6 +12,7 @@ Steps (quote a whole step containing spaces)
   drag:X,Y,X,Y wheel:up,3 down:1 up:1 key:ctrl+shift+t
   keydown:Alt_L keyup:Alt_L type:TEXT size:W,H wait:SECONDS
   until:NAME text:SUBSTRING state:w1:p1,working still tree status shot:LABEL
+Key names such as enter, right and escape accept any case. Unknown keys fail the step.
 Scenarios: empty, everything, many, long, trouble, approval, audio or a TOML path.
 """
 
@@ -38,7 +39,7 @@ TOOLS = HERE / "window"
 BINS = ("shepr", "shepr-layout", "shepr-server", "shepr-gui")
 
 
-def fingerprint():
+def fingerprint(env):
     files = subprocess.check_output(
         [
             "git",
@@ -57,7 +58,7 @@ def fingerprint():
         ],
         cwd=ROOT,
     )
-    h = hashlib.sha256(str(os.getenv("RUSTFLAGS")).encode())
+    h = hashlib.sha256(str(env.get("RUSTFLAGS")).encode())
     for name in sorted(set(files.split(b"\0")) - {b""}):
         path = ROOT / os.fsdecode(name)
         if path.is_file():
@@ -80,19 +81,28 @@ def identity(path):
     return match[1]
 
 
-def reconcile(build):
-    # Aim at the most recent build. Chasing the majority wastes a round
-    # when somebody edited the tree just before the last sibling.
-    paths, ids = {}, {}
-    target = None
-    for _ in range(4):
-        for name in BINS:
-            if name not in ids or ids[name] != target:
-                paths[name] = build(name)
-                ids[name] = target = identity(paths[name])
+def reconcile(env, key):
+    # Each pass takes one brokkr lock. The raw snapshots survive the run,
+    # so probing and linking them never holds up another project.
+    for attempt in range(4):
+        try:
+            output = subprocess.check_output(["brokkr", "run", "window-build"], cwd=ROOT, env=env)
+        except subprocess.CalledProcessError:
+            # An edit can invalidate brokkr's launch probe before we get any IDs.
+            current = fingerprint(env)
+            if current == key or attempt == 3:
+                raise
+            print("Retrying build after source change", file=sys.stderr)
+            key = current
+            continue
+        paths = [Path(os.fsdecode(p)) for p in output.removesuffix(b"\0").split(b"\0")]
+        if tuple(path.name for path in paths) != BINS:
+            raise ValueError(f"unexpected window-build artifacts: {paths}")
+        ids = {path.name: identity(path) for path in paths}
         if len(set(ids.values())) == 1:
-            return target, paths
+            return ids[BINS[0]], dict(zip(BINS, paths, strict=True))
         print("Retrying mixed builds", ids, file=sys.stderr)
+        key = fingerprint(env)
     raise ValueError(f"tree is changing during builds: {ids}")
 
 
@@ -106,24 +116,17 @@ def build_set(env):
         cache = sets / "latest.json"
         saved = json.loads(cache.read_text()) if cache.exists() else {}
         last = sets / saved.get("id", "none")
-        key = fingerprint()
+        key = fingerprint(env)
         if saved.get("key") == key and all((last / n).is_file() for n in BINS):
             return last
 
-        def build(name):
-            return Path(
-                subprocess.check_output(
-                    ["brokkr", "build", "--debug", name], cwd=ROOT, env=env, text=True
-                ).removesuffix("\n")
-            )
-
         try:
-            stamp, paths = reconcile(build)
+            stamp, paths = reconcile(env, key)
         except (ValueError, subprocess.SubprocessError) as error:
             hint = (
                 f". Last matching set: --bin {last}" if last.is_dir() else ". No matching set cached yet"
             )
-            raise RuntimeError(str(error) + hint) from error
+            raise RuntimeError(str(error).rstrip(".") + hint) from error
         directory = sets / stamp
         with tempfile.TemporaryDirectory(dir=sets) as temp:
             for name, path in paths.items():
@@ -134,7 +137,7 @@ def build_set(env):
                 for name in BINS:
                     os.replace(Path(temp) / name, directory / name)
         # A converged set may predate an edit. Never key it to that newer tree.
-        valid = key == fingerprint()
+        valid = key == fingerprint(env)
         cache.with_suffix(".new").write_text(json.dumps({"key": key if valid else None, "id": stamp}))
         cache.with_suffix(".new").replace(cache)
         return directory
