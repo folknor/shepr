@@ -1,0 +1,7 @@
+panes = ["terminal", "nano", "claude working", "codex permission"]
+accounts = [{provider="claude", used=63}, {provider="codex", used=22}]
+agy = {left=0.78}
+deploy = {stdout="Staged fern"}
+cowbell = {stdout="[]"}
+gh = {stdout="[]"}
+turns = [{reply="**Review** complete.", stream=0.12, tokens=46000}]

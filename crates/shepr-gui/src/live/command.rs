@@ -91,12 +91,16 @@ fn status(files: &Files, requested: &str, query: bool) -> io::Result<String> {
 pub(crate) fn cli() -> Option<std::process::ExitCode> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next()?;
-    let result = if first == "layout" {
+    let result = if first == "--version" {
+        Ok(format!("shepr-gui {}", shepr_protocol::build_version()))
+    } else if first == "layout" {
         command(&args.collect::<Vec<_>>())
+    } else if first == "tree" {
+        super::tree::command(&args.collect::<Vec<_>>())
     } else if first == "shot" {
         super::shot::command(&args.collect::<Vec<_>>())
     } else {
-        Err(io::Error::other("expected shepr-gui layout or shot"))
+        Err(io::Error::other("expected shepr-gui layout, shot or tree"))
     };
     let (text, code) = match result {
         Ok(text) => (text, std::process::ExitCode::SUCCESS),

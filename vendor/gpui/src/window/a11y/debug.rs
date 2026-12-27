@@ -184,6 +184,9 @@ fn node_to_json(
     let mut map = serde_json::Map::new();
     map.insert("accesskit_id".into(), json!(id.0.to_string()));
 
+    if let Some(b) = node.bounds() {
+        map.insert("bounds".into(), json!([b.x0, b.y0, b.x1, b.y1]));
+    }
     let children: Vec<String> = node
         .children()
         .iter()
@@ -214,6 +217,9 @@ fn node_to_json(
 
     // Accessibility semantics for this node, grouped together.
     let mut aria = serde_json::Map::new();
+    if node.is_disabled() {
+        aria.insert("disabled".into(), json!(true));
+    }
     aria.insert("role".into(), json!(format!("{:?}", node.role())));
 
     // Which action types the node supports. AccessKit keeps these in a private

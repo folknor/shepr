@@ -63,7 +63,7 @@ impl UsageIo for SystemIo {
     }
 
     fn fetch(&self, request: Request) -> Outcome {
-        crate::transport::fetch(&request, &self.config.user_agent)
+        crate::transport::fetch(&request, &self.config.user_agent, self.config.fixture_port)
     }
 }
 
@@ -132,6 +132,8 @@ impl ControlShared {
 
 /// What the server configures.
 pub struct UsageConfig {
+    /// Private development endpoint, only for synthetic credentials.
+    pub fixture_port: Option<std::num::NonZeroU16>,
     /// Runs on a bounded reader, with the directory and saved login status.
     pub claude_login: fn(&std::path::Path, bool) -> crate::ClaudeLogin,
     /// The honest User-Agent sent with every request (`shepr/<version>`).

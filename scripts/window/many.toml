@@ -1,0 +1,2 @@
+panes = ["claude idle", "codex working", "claude permission", "codex question",
+         "claude finished", "codex idle", "terminal", "nano", "claude working"]

@@ -90,12 +90,12 @@ fn failure(error: &straumr_http::Error) -> FailureClass {
     }
 }
 
-fn build(request: &Request, user_agent: &str) -> Option<straumr_http::Request> {
+fn build(request: &Request, user_agent: &str, url: &str) -> Option<straumr_http::Request> {
     let token = request.bearer.expose();
     if !valid_header_value(token) || !valid_header_value(user_agent.as_bytes()) {
         return None;
     }
-    let mut get = straumr_http::Request::get(request.url)
+    let mut get = straumr_http::Request::get(url)
         .ok()?
         .bearer(std::str::from_utf8(token).ok()?)
         .ok()?
@@ -112,12 +112,31 @@ fn build(request: &Request, user_agent: &str) -> Option<straumr_http::Request> {
     Some(get)
 }
 
-pub(crate) fn fetch(request: &Request, user_agent: &str) -> Outcome {
-    let Some(get) = build(request, user_agent) else {
+pub(crate) fn fetch(
+    request: &Request,
+    user_agent: &str,
+    fixture_port: Option<std::num::NonZeroU16>,
+) -> Outcome {
+    let local;
+    let (url, scheme_policy) = if let Some(port) = fixture_port {
+        // A stray development setting must never redirect a real login.
+        let token = request.bearer.expose();
+        if !token
+            .strip_prefix(b"fixture-")
+            .is_some_and(|id| !id.is_empty() && id.iter().all(u8::is_ascii_digit))
+        {
+            return Outcome::Refused(Refusal::InvalidHeaderValue);
+        }
+        local = format!("http://127.0.0.1:{port}/{}", request.url);
+        (local.as_str(), SchemePolicy::HttpsOrLoopback)
+    } else {
+        (request.url, SchemePolicy::HttpsOnly)
+    };
+    let Some(get) = build(request, user_agent, url) else {
         return Outcome::Refused(Refusal::InvalidHeaderValue);
     };
     let config = Config {
-        scheme_policy: SchemePolicy::HttpsOnly,
+        scheme_policy,
         total_timeout: REQUEST_BUDGET,
         wire_limit: WireBytes(MAX_RESPONSE_BODY_BYTES),
         body_limit: MAX_RESPONSE_BODY_BYTES,
@@ -181,10 +200,10 @@ mod tests {
             bearer: Secret::new(b"token".to_vec()),
             headers: vec![],
         };
-        assert!(build(&request, "shepr").is_some());
+        assert!(build(&request, "shepr", request.url).is_some());
         request
             .headers
             .push(("ChatGPT-Account-Id", "a\r\nx: b".into()));
-        assert!(build(&request, "shepr").is_none());
+        assert!(build(&request, "shepr", request.url).is_none());
     }
 }

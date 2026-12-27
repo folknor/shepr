@@ -2,13 +2,24 @@
 
 mod decode;
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result, ensure};
 use dellingr::{AccessKind, ArgCount, Program, RetCount, State};
 use shepr_layout::{Layout, limits};
 
+include!(concat!(env!("OUT_DIR"), "/build_identity.rs"));
+
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        // stdout-handoff-ok: only the standalone version probe uses this branch.
+        writeln!(
+            io::stdout().lock(),
+            "shepr-layout {}+{BUILD_ID}",
+            env!("CARGO_PKG_VERSION")
+        )?;
+        return Ok(());
+    }
     let reply = run().map_err(|e| {
         format!("{e:#}")
             .chars()

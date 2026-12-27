@@ -147,6 +147,8 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    pub(super) inspect_once: bool,
+    pub(crate) painted_text: Option<Vec<serde_json::Value>>,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
@@ -175,6 +177,8 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            inspect_once: false,
+            painted_text: None,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
@@ -212,7 +216,8 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        self.active_this_frame = self.is_enabled()
+            && (std::mem::take(&mut self.inspect_once) || self.active_flag.load(Ordering::SeqCst));
     }
 
     pub(crate) fn is_enabled(&self) -> bool {

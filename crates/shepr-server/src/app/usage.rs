@@ -120,7 +120,22 @@ impl App {
     /// Starts usage tracking for this server. Called once by the bootstrap;
     /// a worker that cannot start leaves tracking off, logged.
     pub(crate) fn start_usage_tracking(&mut self) {
+        let fixture_port = match shepr_paths::BuildProfile::current() {
+            shepr_paths::BuildProfile::Release => None,
+            shepr_paths::BuildProfile::Dev => {
+                use shepr_core::env::{EnvVar, read_text};
+                match read_text(EnvVar::SheprDevUsagePort) {
+                    Ok(None) => None,
+                    Ok(Some(value)) => match value.parse::<std::num::NonZeroU16>() {
+                        Ok(port) => Some(port),
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                }
+            }
+        };
         let config = UsageConfig {
+            fixture_port,
             claude_login: crate::claude::meter,
             user_agent: format!("shepr/{}", env!("CARGO_PKG_VERSION")),
             registry: Some(self.paths.usage_sources_path()),

@@ -33,6 +33,7 @@ Three standings:
 | `check_seal_paths.py` | gate | the `seal-paths` check: every `clippy.toml` seal is a path with a reason, the root `clippy.toml` is the only one, and both `disallowed_*` lints are denied (clippy itself refuses a path that no longer resolves) |
 | `regenerate_bundled_assets.py` | tool | regenerates committed integration assets after a successful read-only generator test; test filters alone never write assets |
 | `notes_drop.py` | tool | removes whole findings entries by ID from a notes document, or with `--bullet` single top-level bullets by the start of their first line (each prefix must match exactly one bullet) |
+| `window.py` | tool | isolated interactive GUI instances and scenarios, see [instructions](window/README.md) |
 | `preview_gui.py` | tool | private Bash and Nano captures on Xvfb, --input for private Gnome Wayland locally or --plantasjen over SSH |
 | `preview_gui.js` | tool | Gnome Shell extension for the disposable preview home only |
 | `bench_gui.py` | tool | measures the dev window and server on a private Xvfb display |

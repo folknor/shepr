@@ -1,0 +1,192 @@
+#!/usr/bin/python3
+"""Only installed in the isolated PATH."""
+
+import datetime
+import fcntl
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from mocks import HOME, api
+
+scene = json.loads((HOME / "scenario").read_text())["scenario"]
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+
+
+def record(**fields):
+    with (HOME / "calls").open("a") as file:
+        print(json.dumps(dict(program=name, **fields), ensure_ascii=False), file=file)
+
+
+def master():
+    session = args[args.index("--resume") + 1] if "--resume" in args else str(uuid.uuid4())
+
+    def emit(**fields):
+        print(json.dumps(dict(session_id=session, **fields)), flush=True)
+
+    message = json.loads(input())
+    with (HOME / "turns").open("a+") as turns:
+        fcntl.flock(turns, fcntl.LOCK_EX)
+        index = turns.tell()
+        turns.write(".")
+    record(input=message, session=session)
+    turns = scene.get("turns", [])
+    turn = turns[index] if index < len(turns) else {"reply": "Ready."}
+    time.sleep(turn.get("delay", 0))
+    if turn.get("exit"):
+        sys.exit(turn["exit"])
+    emit(type="system", subtype="init", model="studio")
+    emit(type="user", isReplay=True, message=message["message"])
+    if turn.get("compact"):
+        emit(type="system", subtype="compact_boundary")
+    if "limits" in turn:
+        emit(type="rate_limit_event", rate_limit_info=turn["limits"])
+    emit(
+        type="assistant",
+        message={
+            "model": "studio",
+            "usage": {
+                "input_tokens": turn.get("tokens", 2400),
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+            },
+        },
+    )
+    reply = turn.get("reply", "")
+    if "action" in turn:
+        reply = json.dumps(turn["action"])
+    if pause := turn.get("stream"):
+        for i in range(0, len(reply), 10):
+            emit(type="stream_event", event={"delta": {"type": "text_delta", "text": reply[i : i + 10]}})
+            time.sleep(pause)
+    emit(
+        type="result",
+        subtype="success",
+        is_error=turn.get("error", False),
+        stop_reason="end_turn",
+        result=reply,
+        modelUsage={"studio": {"contextWindow": turn.get("context", 200000)}},
+    )
+    for row in sys.stdin:
+        query = json.loads(row)
+        record(input=query)
+        emit(
+            type="control_response",
+            response={
+                "subtype": "success",
+                "request_id": query["request_id"],
+                "response": {
+                    "model": "studio",
+                    "autoCompactThreshold": turn.get("threshold", 170000),
+                    "isAutoCompactEnabled": True,
+                },
+            },
+        )
+        break
+
+
+def pane():
+    state = args[0] if args else "idle"
+    prompt = ""
+    codex = name == "codex"
+    hook = {
+        "pane_id": os.getenv("SHEPR_PANE_ID"),
+        "source": "shepr:" + name,
+        "agent_session_id": str(uuid.uuid4()),
+    }
+    if scene.get("hooks", True) and hook["pane_id"]:
+        record(
+            session=api(
+                "pane.report_agent_session", **hook, seq=time.time_ns(), session_start_source="startup"
+            )
+        )
+    while True:
+        title = {
+            "working": "\u280b Working",
+            "permission": "Action Required",
+            "question": "Action Required",
+        }.get(state, name)
+        print("\033]0;" + title + "\007", end="")
+        print("\033[2J\033[H\033[36m" + ("OpenAI Codex" if codex else "Claude Code") + "\033[0m\n")
+        print(prompt)
+        print(
+            {
+                "working": "\u2022 Working (12s \u2022 esc to interrupt)"
+                if codex
+                else "\u2733 Checking\u2026 (12s)",
+                "permission": "Allow command?\npress enter to confirm or esc to cancel"
+                if codex
+                else "Do you want to proceed?\n\u276f Yes\nEnter to confirm, Esc to cancel",
+                "question": "Which file?\nenter to submit answer"
+                if codex
+                else "Which file?\nEnter to select, Esc to cancel",
+                "finished": "All tests passed.",
+            }.get(state, "")
+        )
+        if scene.get("hooks", True) and "SHEPR_PANE_ID" in os.environ:
+            report = (
+                "blocked"
+                if state in ("permission", "question")
+                else "working"
+                if state == "working"
+                else "idle"
+            )
+            record(hook=api("pane.report_agent", **hook, seq=time.time_ns(), state=report))
+        if state == "working" and prompt:
+            time.sleep(scene.get("work", 1))
+            state = "finished"
+            continue
+        line = input(("\u203a " if codex else "\u276f ") if state in ("idle", "finished") else "")
+        record(prompt=line)
+        if line == "/exit":
+            break
+        if line.startswith("/"):
+            state, prompt = line[1:], ""
+        else:
+            state, prompt = "working", line
+
+
+record(args=args)
+if name == "claude" and "stream-json" in args:
+    master()
+elif name in ("claude", "codex"):
+    pane()
+elif name == "login":
+    if scene["external"] == "failed":
+        sys.exit(1)
+    print("fixture-external")
+elif name == "terminal":
+    for i in range(scene.get("lines", 80)):
+        print(f"\033[38;5;{i % 256}m{i:04}   \u6771\u4eac  bl\u00e5b\u00e6r   \U0001f600\033[0m")
+    print(scene.get("content", ""))
+elif name == "agy" and args[-2:] == ["usage", "--json"]:
+    config = scene["agy"]
+    if "error" in config:
+        sys.exit(config["error"])
+    reset = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=config.get("reset", 1800))
+    bucket = {
+        "id": "gemini-demo",
+        "window": "5h",
+        "remaining_fraction": config.get("left", 0.7),
+        "reset_time": reset.isoformat().replace("+00:00", "Z"),
+    }
+    print(
+        json.dumps(
+            config.get(
+                "body",
+                {
+                    "status": "SUCCESS",
+                    "command": {"name": "usage", "data": {"groups": [{"buckets": [bucket]}]}},
+                },
+            )
+        )
+    )
+elif name in ("gh", "cowbell", "deploy") and name in scene:
+    print(scene[name].get("stdout", ""))
+    sys.exit(scene[name].get("exit", 0))
+else:
+    sys.exit("no fixture for " + name)

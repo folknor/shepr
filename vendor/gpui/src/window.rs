@@ -8056,6 +8056,25 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Draw one accessibility frame for inspection without changing the
+    /// adapter's activation flag or sending it unsolicited updates.
+    pub fn inspect_accessibility(&mut self, cx: &mut App) -> anyhow::Result<serde_json::Value> {
+        anyhow::ensure!(!draw_in_progress() && self.is_a11y_enabled(), "cannot inspect this frame");
+        // Cached views would replay paint without visiting their controls.
+        self.refreshing = true;
+        self.a11y.inspect_once = true;
+        self.a11y.painted_text = Some(Vec::new());
+        self.draw(cx).clear(cx);
+        self.platform_window.schedule_frame();
+        self.invalidator.wake_platform();
+        let painted = self.a11y.painted_text.take();
+        let raw = self.debug_a11y_tree_json()
+            .ok_or_else(|| anyhow::anyhow!("no accessibility frame"))?;
+        let mut tree: serde_json::Value = serde_json::from_str(&raw)?;
+        tree["painted"] = serde_json::json!(painted);
+        Ok(tree)
+    }
+
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()

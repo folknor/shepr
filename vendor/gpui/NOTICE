@@ -4,3 +4,4 @@ Upstream https://github.com/zed-industries/gpui
 Modified for shepr. Expose a detached readback of the current scene in window.rs and platform.rs.
 Examples and standalone test and bench targets omitted.
 The frame wake after drawing follows herdr-app's gpui-pre render_current_to_image (Apache-2.0).
+Also modified for on-demand accessibility inspection, bounds, painted labels and disabled controls.

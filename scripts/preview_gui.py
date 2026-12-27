@@ -93,35 +93,6 @@ exec nano --ignorercfiles sample.txt
 """)
 
 
-def capture(binary, env, output):
-    sample(output.parent)
-    with running([binary], env=env) as gui:
-        def shot(path):
-            # Use exactly the environment available to an SSH caller.
-            caller = {k: v for k, v in env.items()
-                      if k not in {"DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"}}
-            subprocess.run([binary, "shot", "--window", str(gui.pid), "--output", path],
-                           env=caller, check=True, timeout=20)
-            colors = subprocess.check_output(["identify", "-format", "%k", path])
-            if int(colors) <= 1:
-                raise SystemExit(f"Empty window in {path}")
-
-        deadline = time.monotonic() + 30
-        while not (output.parent / "ready").exists():
-            if gui.poll() is not None:
-                raise SystemExit(f"GUI exited before capture ({gui.returncode})")
-            if time.monotonic() >= deadline:
-                raise SystemExit("No sample pane within 30 seconds")
-            time.sleep(0.15)
-        time.sleep(1)
-        shot(output)
-        (output.parent / "fullscreen").touch()
-        time.sleep(1)
-        fullscreen = output.parent / "fullscreen.png"
-        shot(fullscreen)
-        fullscreen.replace(REPORTS / fullscreen.name)
-
-
 @contextmanager
 def private_server(directory, env, *, stop_on_exit=True):
     # The GUI launches its own sibling. Only this launch and the matching
@@ -280,24 +251,26 @@ def main():
         # bygg's native AVX-512 instructions fault on plantasjen's Zen 3.
         build_env["RUSTFLAGS"] = "-Ctarget-cpu=x86-64-v3 -Cstrip=debuginfo"
     REPORTS.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=REPORTS) as temp:
+    if not (args.input or args.desktop or remote):
+        paths = subprocess.check_output(
+            [ROOT / "scripts/window.py", "run", "--scenario", "preview"], text=True
+        ).splitlines()
+        for path, name in zip(paths, ("preview.png", "fullscreen.png"), strict=True):
+            Path(path).replace(REPORTS / name)
+        print(REPORTS / "preview.png")
+        return
+    from window import BASE, BINS, build_set
+
+    BASE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BASE) as temp:
         directory = Path(temp)
-        for name in ("shepr-layout", "shepr", "shepr-server", "shepr-gui"):
-            binary = subprocess.check_output(["brokkr", "build", "--debug", name],
-                                             env=build_env, text=True).strip()
-            shutil.copy(binary, directory / name)
+        siblings = build_set(build_env)
+        for name in BINS:
+            shutil.copy(siblings / name, directory / name)
         if args.input or remote:
             input_preview(directory, remote, args.hardware)
             return
-        if args.desktop:
-            desktop(directory)
-            return
-        with display(temp) as env, private_server(directory, env) as private:
-            image = directory / "preview.png"
-            capture(directory / "shepr-gui", private, image)
-            destination = REPORTS / image.name
-            image.replace(destination)
-            print(destination)
+        desktop(directory)
 
 
 if __name__ == "__main__":

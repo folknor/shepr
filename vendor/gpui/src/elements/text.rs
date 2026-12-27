@@ -865,6 +865,19 @@ impl TextLayout {
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+        // Ordinary strings and StyledText have no AccessKit ID. Include
+        // their clipped layout boxes only in explicit inspection requests.
+        if window.a11y.painted_text.is_some() {
+            let scale = window.scale_factor();
+            let b = self.bounds().intersect(&window.content_mask().bounds);
+            if !b.is_empty() && let Some(rows) = &mut window.a11y.painted_text {
+                rows.push(serde_json::json!({
+                    "text": text,
+                    "bounds": [b.left().0 * scale, b.top().0 * scale,
+                               b.right().0 * scale, b.bottom().0 * scale]
+                }));
+            }
+        }
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
             .unwrap();

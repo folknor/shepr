@@ -1,0 +1,124 @@
+# Driving a development window
+
+Run from the shepr checkout on bygg. Use Python 3.11+, Bubblewrap with
+user namespaces, Bash, Nano, Xvfb, xauth, xkbcomp, xdotool and Mesa
+lavapipe. A desktop, model login and running shepr server are unnecessary.
+
+```sh
+w=$(scripts/window.py start --scenario approval --idle 900)
+scripts/window.py list
+scripts/window.py tree "$w"
+scripts/window.py do "$w" until:Approve move:Approve still shot:before
+scripts/window.py do "$w" click:Deny still
+scripts/window.py shot "$w"
+scripts/window.py logs "$w"
+scripts/window.py stop "$w"
+
+scripts/window.py run --scenario many size:1200,800 still shot:wide
+scripts/window.py run --scenario long wheel:up,4
+scripts/window.py run 'type:echo blåbær' key:Return 'text:blåbær'
+python3 scripts/window/test.py
+```
+
+Start prints the instance name when ready. On hosts that destroy the
+entire process namespace after each shell command, use
+`scripts/window.py start --hold` in a live exec session and copy the
+printed name into subsequent calls. Idle expiry defaults to 600 seconds.
+Run adds a settled final picture and stops. A startup error reports the window text and aborts. A failed step ends that batch,
+prints the cause and tries to save a failure picture. A persistent window
+stays open for diagnosis. Each picture prints its path. Inspect the actual
+images. Reports in target/dev-window/NAME contain pictures and the launcher
+log. Inspect live server and GUI logs and mock calls with logs before stop.
+Delete your own report when finished. Never commit pictures.
+
+Default starts serialize builds, hash the source inputs and reuse immutable
+brokkr debug snapshots. The builder checks all four
+--version IDs and retries the odd siblings for up to three more passes.
+If edits continue, the error offers --bin with the last matching set.
+The cache under target/dev-window/sets groups builds by compiler flags
+and build ID. The preview command shares it. Both start
+and run accept `--bin DIR` containing matching shepr, shepr-server,
+shepr-layout and shepr-gui executables. This skips brokkr and copies with
+reflinks where available. All four programs need --version and the GUI needs tree support even at startup.
+
+Each window lives inside its own Bubblewrap PID, network, mount and host
+name namespaces. It sees a private home, runtime, mock PATH, explicit
+system tools and system libraries and assets. Only loopback exists.
+Xvfb allocates its display with displayfd. Its conventional lock directory
+points into the instance. No host session bus, keyring, agent sockets,
+hardware devices, desktop, project checkouts or real helpers are mounted.
+The controller owns the namespace. Closing it ends even detached processes.
+A disconnected step caller aborts that instance. A lease protects live
+homes from cleanup on subsequent invocations. Use trusted binaries and
+scenarios. The test checks missing mocks, environment and loopback isolation,
+four concurrent scenarios, expiry and killed-client cleanup.
+
+## Steps
+
+Use one shell argument per step. Coordinates are physical window pixels.
+Mouse operations use real X events, including named clicks.
+
+- `click:Approve`, `double:245,34`, `triple:300,160`, `right:Master`,
+  `move:Send`, `down:1`, `up:1`, `drag:320,110,450,240`, `wheel:down,3`.
+  Wheel acts at the pointer and also takes up, left and right.
+- `key:ctrl+shift+m`, `keydown:Alt_L`, `keyup:Alt_L`, `type:TEXT`,
+  `size:1080,720`, `wait:0.25`, `shot:LABEL`.
+- `tree` prints one JSON object per element. `until:NAME` waits for a unique
+  exact name. Ambiguity lists candidates. `text:PART` matches a substring
+  in a name or value, including the painted terminal grid. `status` prints
+  server panes. `state:w1:p1,working` checks one pane. `still` compares
+  consecutive PNGs. A blink or late update can change the next frame.
+  Conditions time out after 12 seconds.
+
+On a real window, `shepr-gui tree --window PID` prints the raw AccessKit
+snapshot and painted text boxes. Omit the PID for one window. Treat this
+output as private like a screenshot. GPUI normally builds the tree only
+with assistive technology active. Inspection requests one redraw without
+changing adapter activation. Controls pay for their role and label metadata
+during normal rendering. Collecting text, serializing nodes and walking
+terminal cells happens on request. Bounds are layout boxes. An overlay can
+cover a target, so check the result after clicking. New controls need a
+stable element ID, a role and an accessible name from the displayed label.
+Report selection and disabled state where applicable.
+
+## Scenarios
+
+Use empty, everything, many, long, trouble, approval, audio or preview, or pass a
+TOML file. Preview shows Bash then Nano, as in scripts/preview_gui.py. Copy one of the adjacent files to start. All fields are optional.
+
+- `panes` lists shell commands, one per workspace. The first pane starts
+  in Bash. Try terminal (set lines and content), nano, claude or codex
+  followed by idle, working, permission, question or finished. Type /working,
+  /permission, /question, /finished, /idle or /exit in a mock agent.
+  Ordinary prompts finish after work seconds. Set hooks to false to check
+  screen detection alone. Refresh program.py from the controls in
+  crates/shepr-detect/src/manifests and their tests. Compare authorized
+  captures from shepr detect capture and verify with status.
+- `steps` runs after setup. Each Master process consumes one entry of
+  `turns`. Set reply or action (a TOML table), delay in seconds, stream
+  seconds per ten characters, error, exit, tokens, context, threshold,
+  compact and limits (the rate_limit_info object). Extra turns say Ready.
+  Calls log the exact requests. Mock agents do not fabricate drive receipts.
+- `accounts` accepts claude and codex rows with used percent, reset seconds,
+  HTTP status or a custom body. Use problem missing, logout, invalid,
+  expired or scope (Claude), key (Codex). A dev server accepts
+  SHEPR_DEV_USAGE_PORT on private loopback for numbered fixture tokens.
+  Release servers ignore it. Set external to failed or enabled for the
+  mock Claude login command. agy takes left as a fraction, reset seconds,
+  body or error. Observations age on the real clock.
+- `projects` creates directories under the private Programs folder.
+  The sample catalogs use fern on studio. deploy, cowbell and gh each take
+  stdout and exit. Unconfigured commands fail. client and server are
+  literal TOML config strings.
+- `wav` selects a recorded mono 16 kHz PCM16 WAV relative to the scenario.
+  The ALSA default input plays it in real time then supplies silence.
+  Use only existing recordings. audio uses the local parliament clip.
+  No model files are imported. Without a recording the device is missing.
+  mic can also be busy or failure.
+
+The instance backend currently drives X11. Keep using the existing
+`scripts/preview_gui.py --input` for its separate fixed Gnome trial.
+Interactive Wayland needs a private compositor, a command channel to its
+extension for virtual devices, window coordinates and resizing, and the
+same isolation checks. Multiple machines need an SSH stand-in routing the
+bridge to a second private server with its own home and machine name.

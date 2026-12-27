@@ -1,0 +1,2 @@
+preview = true
+steps = ["text:terminal rendering", "still", "shot:preview", "fullscreen", "text:GNU nano"]

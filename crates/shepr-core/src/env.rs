@@ -144,6 +144,8 @@ env_vocabulary! {
         SheprStartupCwd => "SHEPR_STARTUP_CWD", PaneEnvPolicy::ServerOnly,
         /// Private reply socket for the desktop SSH prompt helper.
         SheprAskpass => "SHEPR_ASKPASS", PaneEnvPolicy::ServerOnly,
+        /// Loopback fixture port, read only by development servers.
+        SheprDevUsagePort => "SHEPR_DEV_USAGE_PORT", PaneEnvPolicy::ServerOnly,
         /// `SHEPR_LOG`: the `tracing` filter directives for the file logs.
         SheprLog => "SHEPR_LOG", PaneEnvPolicy::Allowed,
         /// `SHEPR_DEBUG_OSC_EVIDENCE`: logs selected OSC sequences each pane
@@ -451,7 +453,9 @@ impl EnvVar {
     pub const fn kind(self) -> EnvKind {
         match self {
             Self::SheprDebugOscEvidence => EnvKind::Flag,
-            Self::SheprEnv | Self::SheprBuildProfile | Self::SheprLog => EnvKind::Text,
+            Self::SheprEnv | Self::SheprBuildProfile | Self::SheprDevUsagePort | Self::SheprLog => {
+                EnvKind::Text
+            }
             Self::PiCodingAgentDir
             | Self::PiConfigDir
             | Self::ClaudeConfigDir
@@ -932,6 +936,7 @@ mod tests {
             (EnvVar::SheprBuildProfile, "SHEPR_BUILD_PROFILE", Text),
             (EnvVar::SheprStartupCwd, "SHEPR_STARTUP_CWD", Handoff),
             (EnvVar::SheprAskpass, "SHEPR_ASKPASS", Handoff),
+            (EnvVar::SheprDevUsagePort, "SHEPR_DEV_USAGE_PORT", Text),
             (EnvVar::SheprLog, "SHEPR_LOG", Text),
             (
                 EnvVar::SheprDebugOscEvidence,

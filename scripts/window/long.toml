@@ -1,0 +1,34 @@
+steps = ["key:ctrl+shift+m", "type:Summarize the review", "key:Return"]
+[[turns]]
+tokens = 150000
+compact = true
+reply = """
+# Review of fern
+## Terminal
+1. Check focus after a split.
+2. Resize the workspace.
+3. Compare the cursor before and after.
+4. Check the alternate screen.
+5. Scroll back to the beginning.
+
+## Navigation
+1. Open the menu.
+2. Switch tabs.
+3. Return to Master.
+4. Scroll down.
+5. Select this paragraph.
+
+## Results
+| Sample | Outcome |
+| --- | --- |
+| First | Passed |
+| Second | Waiting |
+
+```rust
+fn main() {
+    println!("Hello from fern");
+}
+```
+
+**Ready** for the next review.
+"""

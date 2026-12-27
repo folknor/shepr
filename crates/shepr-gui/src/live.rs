@@ -18,6 +18,7 @@ use std::{
 
 mod command;
 pub(super) mod shot;
+mod tree;
 pub(super) use command::cli;
 
 pub(super) type Source = Result<Option<String>, String>;
@@ -504,6 +505,7 @@ impl Desktop {
     }
 
     pub(super) fn watch_layout(cx: &Context<'_, Self>, mut previous: Source) {
+        tree::listen(cx);
         cx.spawn(async move |this, cx| {
             let mut last = opening_size();
             let Ok(files) = Files::local() else { return };
