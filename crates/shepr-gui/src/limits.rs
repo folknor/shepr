@@ -1,8 +1,6 @@
 //! Terminal sizing and cadence.
 use std::time::Duration;
 
-pub(crate) const FONT_SIZE: f32 = 15.;
-pub(crate) const LINE_HEIGHT: f32 = 21.;
 pub(crate) const BLINK_STEP: Duration = Duration::from_millis(250);
 pub(crate) const SSH_CLEANUP: Duration = Duration::from_secs(1);
 pub(crate) const WORKER_SHUTDOWN: Duration = Duration::from_millis(100);
@@ -15,6 +13,8 @@ pub(crate) const MASTER_IDLE: Duration = Duration::from_secs(2);
 pub(crate) const TYPING_PAUSE: Duration = Duration::from_secs(1);
 pub(crate) const DRAFT_HISTORY_STEPS: usize = 100;
 pub(crate) const DRAFT_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const FONT_QUERY: usize = 128;
+pub(crate) const FONT_PROBES: usize = 7;
 pub(crate) const COMMAND_QUERY: usize = 48;
 pub(crate) const OPEN_PANE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -34,6 +34,12 @@ pub(crate) const MASTER_PREVIEW_CHARS: usize = 180;
 pub(crate) const MASTER_BAR_VISIBLE: Duration = Duration::from_millis(750);
 pub(crate) const MASTER_COPY_NOTICE: Duration = Duration::from_millis(1400);
 
+/// Only a slow link or a first lookup comes near this.
+pub(crate) const NAME_WAIT: Duration = Duration::from_millis(400);
+pub(crate) const VOICE_REPLY_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const VOCABULARY_BYTES: u32 = 160;
+pub(crate) const NAME_TRIGGERS: usize = 64;
+pub(crate) const PROMPTS: usize = 8;
 pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
 pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);
 

@@ -495,6 +495,7 @@ impl Desktop {
         match update.result {
             Ok(layout) => {
                 self.layout = layout;
+                self.settings.apply(&mut self.layout.style);
                 self.live.active = if reset {
                     "default".into()
                 } else {

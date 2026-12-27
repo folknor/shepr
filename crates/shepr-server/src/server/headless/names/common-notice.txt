@@ -1,0 +1,56 @@
+common.rs is adapted from Hermit Dave's FrequencyWords, OpenSubtitles 2018
+English and Norwegian lists. The source content and this adapted data file
+are licensed under Creative Commons Attribution-ShareAlike 4.0 International.
+https://creativecommons.org/licenses/by-sa/4.0/
+https://github.com/hermitdave/FrequencyWords/tree/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018
+https://opus.nlpl.eu/OpenSubtitles2018.php
+
+Take the first 20000 rows of each of en/en_50k.txt and no/no_50k.txt.
+Keep alphabetic tokens, discard counts, add the supplement below, lowercase,
+map Norwegian letters to ae, oe and aa, deduplicate and sort. Each record
+is one byte giving the shared ASCII prefix length with the preceding word
+(up to 31), followed by the remaining UTF-8 bytes until the next prefix
+byte or EOF. Write these bytes as one Rust byte string, escaping all
+bytes outside a-z as hexadecimal and wrapping between records.
+
+Supplement
+aapne agent agents api args argument arguments array assets async audio
+auth autosave await backend bench benchmark bin binaries binary bootstrap
+branch branches bruker brukere buffer build bygg byte bytes cache callback
+cargo changelog channel check checkout checks chrome class classes cli
+client clipboard clippy close code codec commands commit commits config
+constant constants counters css cursor cwd daemon data database db debug
+debugger decode default defaults deferred dependencies dependency deploy
+deployment desktop dialog dictation diff diktering directories directory
+disk display docs document documentation edit editor emulator encode
+endpoint endpoints endring endringer enum env error errors event events
+examples executable execute executor fallback fd feature features
+feilmelding fetch fil file filer fixture fixtures flag flags focus folder
+font fonts format formatting frontend function functions git github gitlab
+gren grener gui handler hash health heap helpers history home host hosts
+html http hurtigtast hurtigtaster icon icons image images index init
+innstillinger input install installasjon integration interactive ipc jobs
+json key keybindings keybinds keyboard keymap keystroke kildekode kjoer
+klient kode kommando kommandoer lagre layout layouts lib license lifecycle
+lint linux list liste listener llm local log logg logging login lyd macro
+macros main map mappe mapper markdown maskin maskiner memory menu merge
+messages method methods metrics microphone mikrofon mock mocks mod mode
+model modell modeller models modes module modules mount mounts mouse name
+names navn nettverk network node open oppdatering oppsett option outbox
+output outputs package palette pane panes panic parse parser password patch
+path permission permissions plugin plugins pointer popup preamble
+preferences preflight prelude process processes profil profile profiler
+profiles program programmer project projects prompt prompts prosjekt
+prosjekter pull push python query queue readme rebase refactor refactoring
+regression release remote rename render repo repos reset resources restore
+result retry revision root rpc run runtime rust sandbox save schema scroll
+scrollback scrollbar server service services session sessions set settings
+setup shaders shell sidebar skjerm slett snapshot snapshots socket sockets
+soek source spec speech sql ssh stack startup stash state status stemme
+storage stream string strings struct svg sync system tab tabs tale task
+taskbar tasks tastatur teardown tekst terminal test tester testing tests
+text theme thread threads tilgang timeout tjener todo token tokens toml
+tools topology trace trait transitions type types ui unit update upgrade
+usage user util utils validated validation value verktoey version versjon
+vindu vinduer voice widget widgets window windows worker workspace
+workspaces xml yaml

@@ -368,6 +368,7 @@ impl Master {
                         ) => Some(id.clone()),
                         _ => None,
                     };
+                    let interrupt = matches!(mutation, Some(Command::Interrupt { .. }));
                     let mut command = mutation.take();
                     if let Some(Command::Say { accounts, .. } | Command::Session { accounts, .. }) =
                         &mut command
@@ -393,6 +394,17 @@ impl Master {
                         })
                         .await;
                     let Ok(fast) = this.update(cx, |d, cx| {
+                        if interrupt {
+                            let message = if result.sent {
+                                "Master interrupted".to_owned()
+                            } else if result.uncertain {
+                                "Master interrupt delivery unknown".to_owned()
+                            } else {
+                                format!("Master interrupt refused. {}", result.error)
+                            };
+                            d.voice.notify_briefly(message, cx);
+                            cx.notify();
+                        }
                         let m = &mut d.master;
                         if m.update(sent.as_deref(), result) {
                             cx.notify();
@@ -452,7 +464,19 @@ impl Master {
         ))
     }
 
-    pub(super) fn speech(&mut self, id: &str, revision: Option<usize>, text: &str) -> bool {
+    pub(crate) fn has_draft(&self) -> bool {
+        !self.chat.draft.is_empty()
+    }
+    pub(crate) fn idle_for_speech(&self) -> bool {
+        self.chat.state() == State::Idle
+    }
+    pub(super) fn speech_with_original(
+        &mut self,
+        id: &str,
+        revision: Option<usize>,
+        text: &str,
+        original: Option<&str>,
+    ) -> bool {
         let send = revision.is_some()
             && self
                 .speech_target()
@@ -465,17 +489,35 @@ impl Master {
             return self.choose_session(self.chat.end, new);
         }
         let empty = self.chat.draft.is_empty();
-        self.insert(id, text);
+        if self.chat.id == id {
+            if let Some(original) = original {
+                let start = self.chat.range().start;
+                self.chat.insert(original);
+                if empty && !send {
+                    self.chat.decision_revision = None;
+                }
+                self.chat
+                    .replace(start..start + original.len(), text, false);
+            } else {
+                self.chat.insert(text);
+            }
+        }
         if empty && !send {
             self.chat.decision_revision = None;
         }
         send && self.send_at(revision)
     }
 
-    fn insert(&mut self, id: &str, text: &str) {
-        if self.chat.id == id {
-            self.chat.insert(text);
-        }
+    pub(crate) fn working_revision(&self) -> Option<(String, usize)> {
+        let summary = self.chat.summary.as_ref()?;
+        (summary.state == State::Working
+            && self.error.is_empty()
+            && !self.chat.pending
+            && (!self.open || self.chat.latest()))
+        .then(|| (summary.id.clone(), summary.revision))
+    }
+    pub(crate) fn interrupt(&self, id: String, revision: usize) -> bool {
+        self.tx.send(Command::Interrupt { id, revision }).is_ok()
     }
     pub(crate) fn active_id(&self) -> Option<String> {
         self.chat.summary.as_ref().map(|c| c.id.clone())
@@ -646,6 +688,11 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    impl Master {
+        pub(super) fn speech(&mut self, id: &str, revision: Option<usize>, text: &str) -> bool {
+            self.speech_with_original(id, revision, text, None)
+        }
+    }
     use super::*;
 
     pub(super) fn master() -> Master {
@@ -769,6 +816,38 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_pins_the_summary_even_when_the_chat_is_closed() {
+        let mut m = master();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.tx = tx;
+        assert!(m.working_revision().is_none());
+        m.chat.summary = Some(Conversation {
+            id: "chat".into(),
+            revision: 7,
+            state: State::Working,
+        });
+        assert!(m.working_revision().is_none());
+        m.open = false;
+        let (id, rev) = m.working_revision().expect("working");
+        assert!(m.interrupt(id, rev));
+        assert!(matches!(rx.try_recv(),Ok(Command::Interrupt{id,revision:7}) if id=="chat"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn corrected_speech_is_one_undo_from_the_original() {
+        let mut m = master();
+        m.commit("open ");
+        let (id, revision) = m.speech_target().expect("target");
+        assert!(!m.speech_with_original(&id, revision, "lib.rs", Some("file lib dot rs")));
+        assert_eq!(m.chat.draft, "open lib.rs");
+        m.chat.replay(false);
+        assert_eq!(m.chat.draft, "open file lib dot rs");
+        m.chat.replay(false);
+        assert_eq!(m.chat.draft, "open ");
+    }
+
+    #[test]
     fn speech_uses_the_closed_chat_revision_and_leaves_existing_text_for_review() {
         let mut m = master();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -883,7 +962,7 @@ mod tests {
             ..Default::default()
         };
         m.chat = chat("second");
-        m.insert("second", "ja");
+        m.chat.insert("ja");
         m.chat.decision_revision = Some(4);
         m.send();
         assert!(rx.try_recv().is_err());
@@ -891,7 +970,7 @@ mod tests {
         assert!(!m.decide("second", 4, true));
         m.chat = chat("second");
         m.chat.painted_approval.set(Some(5));
-        m.insert("second", "Nei.");
+        m.chat.insert("Nei.");
         m.chat.painted_approval.set(None);
         m.send();
         assert!(rx.try_recv().is_err());

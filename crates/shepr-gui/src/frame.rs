@@ -45,6 +45,7 @@ impl Frame {
     pub(super) fn draw(
         self,
         content: Div,
+        settings: &crate::settings::Settings,
         window: &Window,
         cx: &gpui::Context<'_, crate::Desktop>,
     ) -> Div {
@@ -123,8 +124,8 @@ impl Frame {
             .h(px(HEIGHT))
             .bg(rgb(0x1c2938))
             .text_color(rgb(0xbad1e6))
-            .text_size(px(14.))
-            .font_family(crate::terminal::FAMILY)
+            .text_size(settings.heading(14.))
+            .font_family(settings.title())
             .children(layout.left.into_iter().flatten().filter_map(button))
             .child(grip)
             .children(layout.right.into_iter().flatten().filter_map(button));

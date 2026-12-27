@@ -235,18 +235,17 @@ impl Desktop {
         let at = popup.anchor.unwrap_or_else(|| window.mouse_position());
         let rows = self.rows();
         let viewport = window.viewport_size();
-        let ts = window.text_system();
-        let advance = ts.layout_width(ts.resolve_font(&gpui::font(terminal::FAMILY)), px(13.), 'M');
+        let measure = |text: &str| self.settings.measure(window, text, 13.);
         let width = rows
             .iter()
             .map(|row| {
-                let n = shepr_term::width::text_width(row.label)
+                px(28.)
+                    + measure(row.label)
                     + if row.keys.is_empty() {
-                        0
+                        px(0.)
                     } else {
-                        shepr_term::width::text_width(row.keys) + 2
-                    };
-                px(28.) + advance * f32::from(u16::try_from(n).unwrap_or(u16::MAX))
+                        measure(row.keys) + measure("  ").max(px(14.))
+                    }
             })
             .max()
             .unwrap_or_default()
@@ -264,9 +263,9 @@ impl Desktop {
             .bg(rgb(style.chrome))
             .border_1()
             .border_color(rgb(style.hover))
-            .font_family(terminal::FAMILY)
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .font_family(self.settings.body())
+            .text_size(self.settings.ui(13.))
+            .line_height(self.settings.ui(18.))
             .text_color(rgb(style.text))
             .overflow_y_scroll()
             .track_scroll(&self.menus.scroll)
@@ -279,7 +278,7 @@ impl Desktop {
                 .aria_label(row.label.to_owned())
                 .aria_disabled(row.reason.is_some())
                 .aria_selected(selected)
-                .h(px(24.))
+                .h(self.settings.ui(24.))
                 .flex()
                 .items_center()
                 .px(px(8.))

@@ -10,6 +10,7 @@ mod api;
 pub(crate) mod api_helpers;
 mod creation;
 mod drive;
+pub(crate) use drive::resolve_profile;
 mod events;
 mod git_refresh;
 mod host_theme;

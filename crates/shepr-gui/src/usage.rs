@@ -174,7 +174,7 @@ fn details(a: &Account, style: Style) -> Div {
                     .child(
                         muted(style)
                             .flex_none()
-                            .w(px(55.))
+                            .w(px(55. * f32::from(style.small) / 12.))
                             .text_right()
                             .child(reset),
                     ),
@@ -297,6 +297,8 @@ pub(super) fn usage(
             d.child(
                 muted(style)
                     .flex()
+                    .flex_wrap()
+                    .gap_x_1()
                     .justify_between()
                     .child("LIMITS LEFT")
                     .child(shortcut),
@@ -348,7 +350,7 @@ impl Desktop {
         };
         let card = div()
             .w_full()
-            .max_w(px(480.))
+            .max_w(self.settings.ui(480.).max(self.settings.heading(480.)))
             .max_h(relative(0.9))
             .flex()
             .flex_col()
@@ -358,11 +360,11 @@ impl Desktop {
             .child(
                 line()
                     .flex_none()
-                    .child(title(format!(
-                        "Limits left   {}/{}",
-                        index + 1,
-                        accounts.len()
-                    )))
+                    .child(
+                        title(format!("Limits left   {}/{}", index + 1, accounts.len()))
+                            .font_family(self.settings.title())
+                            .text_size(self.settings.chrome_title(style, 14.)),
+                    )
                     .child(
                         div()
                             .id("close-usage")

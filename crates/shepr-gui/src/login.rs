@@ -271,7 +271,8 @@ impl Desktop {
         let root = div()
             .size_full()
             .bg(rgb(crate::terminal::BACKGROUND))
-            .font_family(crate::terminal::FAMILY)
+            .font_family(self.settings.body())
+            .text_size(self.settings.ui(16.))
             .text_color(rgb(crate::terminal::FOREGROUND))
             .flex()
             .flex_col()
@@ -319,11 +320,16 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_3()
-            .child(dialog.title.clone())
+            .child(
+                div()
+                    .font_family(self.settings.title())
+                    .text_size(self.settings.heading(16.))
+                    .child(dialog.title.clone()),
+            )
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(14.))
+                    .text_size(self.settings.ui(14.))
                     .child(dialog.message.clone()),
             );
         if secret {

@@ -12,7 +12,7 @@ use super::{
 use crate::errors::LoopExit;
 use crate::events::ClientLoopEvent;
 use crate::shell::{self, ClientShellState};
-use shepr_protocol::command::{EndpointError, EndpointReply};
+use shepr_protocol::command::{CommandKind, EndpointError, EndpointReply};
 use shepr_protocol::{
     BootId, ClientMessage, ClientShellSnapshot, ConnectionGeneration, RequestId, TerminalGeometry,
 };
@@ -27,6 +27,7 @@ use std::time::Instant;
 /// shown. The hub and its view steps drive runtime transitions; launch sets only the initial
 /// local state. The shell reads what is presented and never moves it.
 pub(crate) struct EndpointHub {
+    window_requests: VecDeque<(RequestId, crate::WindowTarget, CommandKind, u64)>,
     registry: EndpointRegistry,
     commands: EndpointCommands,
     supervisors: EndpointSupervisors,
@@ -79,9 +80,61 @@ impl EndpointHub {
         Self {
             registry,
             commands: EndpointCommands::default(),
+            window_requests: VecDeque::new(),
             supervisors,
             local_failure_policy,
         }
+    }
+
+    pub(crate) fn names(
+        &mut self,
+        target: &crate::WindowTarget,
+        q: shepr_protocol::names::Query,
+    ) -> bool {
+        self.window_request(
+            target,
+            q.id,
+            shepr_protocol::command::EndpointCommand::Names(q),
+        )
+    }
+
+    pub(crate) fn interrupt(
+        &mut self,
+        target: &crate::WindowTarget,
+        q: shepr_protocol::command::InterruptParams,
+    ) -> bool {
+        self.window_request(
+            target,
+            q.id,
+            shepr_protocol::command::EndpointCommand::Interrupt(q),
+        )
+    }
+
+    fn window_request(
+        &mut self,
+        target: &crate::WindowTarget,
+        n: u64,
+        command: shepr_protocol::command::EndpointCommand,
+    ) -> bool {
+        if !self.registry.accepts(&target.endpoint, target.generation) {
+            return false;
+        }
+        let id = RequestId::allocate();
+        let kind = command.kind();
+        let msg = ClientMessage::ClientShellEndpointRequest {
+            request_id: id.clone(),
+            boot_id: target.boot.clone(),
+            command,
+        };
+        if self.registry.send_to(&target.endpoint, &msg) != super::EndpointSendOutcome::Sent {
+            return false;
+        }
+        if self.window_requests.len() >= 32 {
+            self.window_requests.pop_front();
+        }
+        self.window_requests
+            .push_back((id, target.clone(), kind, n));
+        true
     }
 
     // Loop timing and connections
@@ -436,6 +489,35 @@ impl EndpointHub {
         message: Box<DecodedClientServerMessage>,
     ) -> Admission {
         if !self.registry.accepts(endpoint_id, generation) {
+            return Admission::Consumed;
+        }
+        if let DecodedClientServerMessage::Wire(
+            DecodedWireServerMessage::ClientShellEndpointResponse {
+                boot_id,
+                request_id,
+                result: Ok(answer @ (EndpointReply::Names(_) | EndpointReply::Interrupt(_))),
+            },
+        ) = message.as_ref()
+        {
+            if let Some(i) = self.window_requests.iter().position(|(id, t, kind, n)| {
+                id == request_id
+                    && t.generation == generation
+                    && &t.endpoint == endpoint_id
+                    && &t.boot == boot_id
+                    && kind.accepts_reply(answer)
+                    && match answer {
+                        EndpointReply::Names(a) => *n == a.id,
+                        EndpointReply::Interrupt(a) => *n == a.id,
+                        _ => false,
+                    }
+            }) {
+                self.window_requests.remove(i);
+                match answer {
+                    EndpointReply::Names(a) => shell.names.push((**a).clone()),
+                    EndpointReply::Interrupt(a) => shell.interrupts.push(a.clone()),
+                    _ => unreachable!(),
+                }
+            }
             return Admission::Consumed;
         }
         let role = shell.endpoints.choice().role(endpoint_id);

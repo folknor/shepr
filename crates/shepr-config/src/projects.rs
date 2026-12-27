@@ -10,12 +10,18 @@ use std::{
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Catalog {
+    pub host: Option<String>,
+    pub machines: Vec<String>,
+    pub fleet: BTreeMap<String, Distribution>,
+    pub profiles: Profiles,
     pub entries: BTreeMap<String, Project>,
     pub unknown: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Project {
+    pub programs: Option<BTreeMap<String, Observation>>,
+    pub profiles: Option<Profiles>,
     pub path: Option<PathBuf>,
     pub present: Option<bool>,
     pub sources: Vec<String>,
@@ -28,8 +34,45 @@ pub struct Target {
     pub destination: String,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+pub struct Distribution {
+    pub checkouts: Vec<String>,
+    pub builds: Vec<String>,
+    pub after: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub enum Observation {
+    Seen,
+    Missing,
+    Unknown,
+}
+
+pub type Profiles = BTreeMap<String, Profile>;
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub sandbox: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub comment: Option<String>,
+    pub codex: Option<Settings>,
+    pub claude: Option<Settings>,
+    pub grok: Option<Settings>,
+    pub maki: Option<Settings>,
+    pub agy: Option<Settings>,
+}
+#[derive(Deserialize, Default)]
+struct Layer {
+    #[serde(default)]
+    profiles: Profiles,
+}
 #[derive(Deserialize)]
 struct Registry {
+    #[serde(default)]
+    profiles: Profiles,
     #[serde(default)]
     _hosts: BTreeMap<String, Host>,
 }
@@ -40,7 +83,16 @@ struct Host {
 }
 
 #[derive(Deserialize)]
+struct Build {
+    builder: Option<String>,
+    #[serde(default)]
+    install: Vec<String>,
+}
+#[derive(Deserialize)]
 struct Cowbell {
+    build: Option<Build>,
+    #[serde(default)]
+    after: BTreeMap<String, serde::de::IgnoredAny>,
     root: PathBuf,
     user: String,
     hosts: Vec<String>,
@@ -147,6 +199,21 @@ impl Catalog {
         )
     }
 
+    /// Enrichment is opt-in. Plain project resolution and deploy checks
+    /// never scan workspace members or project configuration.
+    pub fn inventory(home: &Path) -> Self {
+        let mut c = Self::local(home);
+        let known = !c.unknown.iter().any(|s| s == "hrafnar");
+        for p in c.entries.values_mut() {
+            if let Some(path) = p.path.as_ref().filter(|_| p.present == Some(true)) {
+                if known {
+                    p.profiles = local_profiles(path, &c.profiles);
+                }
+                p.programs = programs(path, home);
+            }
+        }
+        c
+    }
     pub fn resolve(&self, home: &Path, name: &str) -> Option<PathBuf> {
         if !valid(name) {
             return None;
@@ -184,7 +251,10 @@ impl Catalog {
     }
 
     fn load(home: &Path, config: Option<&Path>, host: Option<&str>) -> Self {
-        let mut catalog = Self::default();
+        let mut catalog = Self {
+            host: host.map(str::to_owned),
+            ..Self::default()
+        };
         let root = home.join("Programs");
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries
@@ -232,6 +302,9 @@ impl Catalog {
     fn hrafnar(&mut self, home: &Path, config: Option<&Path>, host: Option<&str>) -> Option<()> {
         let registry: Registry = read(&config?.join("hrafnar/config.toml"))?;
         let host = host?;
+        self.profiles = registry.profiles;
+        self.machines
+            .extend(registry._hosts.keys().filter(|h| valid(h)).cloned());
         let mut rows = registry._hosts.into_iter().filter(|(name, _)| {
             name.split('.')
                 .next()
@@ -251,6 +324,39 @@ impl Catalog {
     fn cowbell(&mut self, programs: &Path, host: Option<&str>) -> Option<()> {
         let manifest: Cowbell = read(&programs.join("cowbell/cowbell.toml"))?;
         let host = host?;
+        for machine in &manifest.hosts {
+            if !valid(machine)
+                || (manifest.only.contains_key(machine) && manifest.skip.contains_key(machine))
+            {
+                return None;
+            }
+            self.machines.push(machine.clone());
+            for repo in &manifest.repos {
+                if !valid(repo) {
+                    return None;
+                }
+                let d = self.fleet.entry(repo.clone()).or_default();
+                d.after = manifest.after.contains_key(repo);
+                if manifest
+                    .only
+                    .get(machine)
+                    .is_some_and(|v| !v.contains(repo))
+                    || manifest.skip.get(machine).is_some_and(|v| v.contains(repo))
+                {
+                    continue;
+                }
+                d.checkouts.push(machine.clone());
+                if manifest
+                    .build
+                    .as_ref()
+                    .is_some_and(|b| b.builder.as_ref() == Some(repo) || b.install.contains(repo))
+                {
+                    d.builds.push(machine.clone());
+                }
+            }
+        }
+        self.machines.sort();
+        self.machines.dedup();
         if !manifest.hosts.iter().any(|h| h == host) {
             return Some(());
         }
@@ -278,6 +384,248 @@ impl Catalog {
     }
 }
 
+fn local_profiles(path: &Path, global: &Profiles) -> Option<Profiles> {
+    let file = path.join(".hrafnar.toml");
+    let layer: Layer = match fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Layer::default(),
+        Ok(_) => read(&file)?,
+        Err(_) => return None,
+    };
+    (!layer.profiles.keys().any(|n| global.contains_key(n))).then_some(layer.profiles)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Selection {
+    install_enabled: Option<bool>,
+    install: Vec<String>,
+    install_paths: Vec<String>,
+    install_except: Vec<String>,
+}
+#[derive(Deserialize)]
+struct InstallStep {
+    copy: Option<CopyStep>,
+}
+#[derive(Deserialize)]
+struct CopyStep {
+    from: PathBuf,
+    to: PathBuf,
+}
+#[derive(Deserialize)]
+struct Policy {
+    #[serde(default)]
+    install: Vec<InstallStep>,
+    #[serde(default)]
+    bin: Selection,
+    include: Option<serde::de::IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct Manifest {
+    package: Option<Package>,
+    workspace: Option<Workspace>,
+    #[serde(default)]
+    bin: Vec<Bin>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Workspace {
+    members: Vec<String>,
+    exclude: Vec<String>,
+}
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    autobins: Option<bool>,
+}
+#[derive(Deserialize)]
+struct Bin {
+    name: String,
+    path: Option<String>,
+}
+
+// Expand workspace-relative directory patterns only. Unsupported patterns
+// invalidate the prediction instead of silently dropping possible packages.
+fn expand(root: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
+    let mut dirs = vec![root.to_owned()];
+    for part in pattern.split('/') {
+        if part == "." {
+            continue;
+        }
+        if !valid(part) || part.contains(['?', '[', ']']) || part.matches('*').count() > 1 {
+            return None;
+        }
+        let mut next = Vec::new();
+        for dir in dirs {
+            if let Some((a, b)) = part.split_once('*') {
+                for entry in fs::read_dir(dir).ok()? {
+                    let entry = entry.ok()?;
+                    let n = entry.file_name();
+                    let n = n.to_str()?;
+                    if n.starts_with(a) && n.ends_with(b) && entry.file_type().ok()?.is_dir() {
+                        next.push(entry.path());
+                    }
+                }
+            } else {
+                next.push(dir.join(part));
+            }
+        }
+        dirs = next;
+    }
+    Some(dirs)
+}
+
+fn bins(path: &Path, m: Manifest) -> Option<(String, Vec<String>)> {
+    let pkg = m.package?;
+    let mut names: Vec<_> = m.bin.iter().map(|b| b.name.clone()).collect();
+    if pkg.autobins != Some(false) {
+        if path.join("src/main.rs").try_exists().ok()?
+            && !m
+                .bin
+                .iter()
+                .any(|b| b.path.as_deref() == Some("src/main.rs"))
+        {
+            names.push(pkg.name.clone());
+        }
+        let dir = path.join("src/bin");
+        if dir.try_exists().ok()? {
+            for entry in fs::read_dir(dir).ok()? {
+                let file = entry.ok()?.path();
+                let target = if file.metadata().ok()?.is_dir() {
+                    file.join("main.rs")
+                } else {
+                    file.clone()
+                };
+                if target.extension().is_none_or(|ext| ext != "rs")
+                    || !target.try_exists().ok()?
+                    || !target.metadata().ok()?.is_file()
+                    || m.bin
+                        .iter()
+                        .any(|b| b.path.as_ref().is_some_and(|p| path.join(p) == target))
+                {
+                    continue;
+                }
+                names.push(file.file_stem()?.to_str()?.to_owned());
+            }
+        }
+    }
+    names.iter().all(|n| valid(n)).then_some((pkg.name, names))
+}
+
+fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
+    use std::collections::BTreeSet;
+    let policy: Policy = read(&root.join("brokkr.toml"))?;
+    if policy.include.is_some() {
+        return None;
+    }
+    let sel = policy.bin;
+    if sel.install_enabled == Some(false) {
+        return Some(BTreeMap::new());
+    }
+    let mut manifest: Manifest = read(&root.join("Cargo.toml"))?;
+    let ws = manifest.workspace.take().unwrap_or_default();
+    let mut paths = BTreeSet::new();
+    for pat in ws.members {
+        paths.extend(expand(root, &pat)?);
+    }
+    for pat in ws.exclude {
+        for p in expand(root, &pat)? {
+            paths.remove(&p);
+        }
+    }
+    paths.remove(root);
+    let mut packages = BTreeMap::new();
+    if manifest.package.is_some() {
+        let (name, targets) = bins(root, manifest)?;
+        packages.insert(root.to_owned(), (name, targets));
+    }
+    for dir in paths {
+        packages.insert(dir.clone(), bins(&dir, read(&dir.join("Cargo.toml"))?)?);
+    }
+    packages.retain(|_, (_, v)| !v.is_empty());
+    let mut selected: BTreeSet<_> = sel.install.into_iter().collect();
+    for pat in sel.install_paths {
+        let old = expand(root, &pat)?
+            .into_iter()
+            .filter_map(|p| packages.get(&p).map(|(n, _)| n.clone()))
+            .collect::<Vec<_>>();
+        if old.is_empty() {
+            return None;
+        }
+        selected.extend(old);
+    }
+    if selected.is_empty() && packages.len() == 1 {
+        selected.insert(packages.values().next()?.0.clone());
+    }
+    for n in sel.install_except {
+        if !selected.remove(&n) {
+            return None;
+        }
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for n in selected {
+        for bin in &packages.values().find(|(name, _)| name == &n)?.1 {
+            out.insert(bin.clone(), observe(&home.join(".cargo/bin").join(bin)));
+        }
+    }
+    // A copy into a user bin directory can declare an additional executable.
+    // Command steps are opaque. Never inspect or run their command strings.
+    for copy in policy.install.into_iter().filter_map(|s| s.copy) {
+        let Some(to) = copy.to.to_str().and_then(|v| registered(home, v)) else {
+            continue;
+        };
+        if ![
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join("bin"),
+        ]
+        .iter()
+        .any(|d| Some(d.as_path()) == to.parent())
+        {
+            continue;
+        }
+        if copy.from.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            continue;
+        }
+        if matches!(observe(&root.join(copy.from)), Observation::Seen) {
+            out.insert(to.file_name()?.to_str()?.into(), observe(&to));
+        }
+    }
+    Some(out)
+}
+
+impl Catalog {
+    pub fn effective_profiles(&self, path: &Path) -> Option<Profiles> {
+        if self.unknown.iter().any(|s| s == "hrafnar")
+            || !self
+                .entries
+                .values()
+                .any(|p| p.present == Some(true) && p.path.as_deref() == Some(path))
+        {
+            return None;
+        }
+        let mut profiles = local_profiles(path, &self.profiles)?;
+        profiles.extend(self.profiles.clone());
+        Some(profiles)
+    }
+}
+
+fn observe(path: &Path) -> Observation {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => Observation::Seen,
+        Ok(_) => Observation::Missing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Observation::Missing,
+        Err(_) => Observation::Unknown,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +669,62 @@ mod tests {
         assert_eq!(load().entries["fern"].present, Some(true));
         fs::write(file, "[").expect("broken");
         assert_eq!(load().unknown, ["hrafnar"]);
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+    #[test]
+    fn names_packages_and_layers() {
+        let scratch = shepr_test_support::ScratchDir::new("names");
+        let root = scratch.path();
+        for dir in [
+            "bins/oak/src",
+            "bins/elm/src",
+            "hrafnar",
+            "Programs/cowbell",
+        ] {
+            fs::create_dir_all(root.join(dir)).expect("fixture");
+        }
+        let write = |path: &str, body: &str| fs::write(root.join(path), body).expect("write");
+        write("Cargo.toml", "[workspace]\nmembers=['bins/*']");
+        write(
+            "bins/oak/Cargo.toml",
+            "[package]\nname='oak-daemon'\n[[bin]]\nname='oak-server'\npath='src/main.rs'",
+        );
+        write("bins/elm/Cargo.toml", "[package]\nname='elm'");
+        write("bins/oak/src/main.rs", "");
+        write("bins/elm/src/main.rs", "");
+        write(
+            "brokkr.toml",
+            "[bin]\ninstall_paths=['bins/*']\ninstall_except=['elm']\n[[install]]\ncommand='private'",
+        );
+        let names = programs(root, root).expect("programs");
+        assert_eq!(names.len(), 1);
+        assert!(matches!(names["oak-server"], Observation::Missing));
+        write("brokkr.toml", "[bin]\ninstall_enabled=false");
+        assert!(programs(root, root).expect("disabled").is_empty());
+        write(
+            "hrafnar/config.toml",
+            "[profiles.a.codex]\nmodel='m'\nsecret='private'",
+        );
+        write(
+            "Programs/cowbell/cowbell.toml",
+            "root='/garden'\nuser='x'\nhosts=['desk','lab']\nrepos=['oak']\n[skip]\nlab=['oak']\n[build]\ninstall=['oak']\n[after]\noak=['private']",
+        );
+        let c = Catalog::load(root, Some(root), Some("desk"));
+        assert_eq!(c.fleet["oak"].builds, ["desk"]);
+        assert!(c.fleet["oak"].after);
+        write(".hrafnar.toml", "[profiles.b.agy]\nmodel='m'");
+        assert!(
+            local_profiles(root, &c.profiles)
+                .expect("additional")
+                .contains_key("b")
+        );
+        write(".hrafnar.toml", "[profiles.a.claude]");
+        assert!(local_profiles(root, &c.profiles).is_none());
+        write(".hrafnar.toml", "private=[");
+        assert!(local_profiles(root, &c.profiles).is_none());
     }
 }

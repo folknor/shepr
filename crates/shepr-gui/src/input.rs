@@ -207,9 +207,9 @@ impl Desktop {
             return;
         }
         if self.master.open
-            && let Some((name, _)) = commands::TRANSCRIPT
+            && let Some((name, _, _)) = commands::TRANSCRIPT
                 .iter()
-                .find(|(name, _)| self.window_binding(name, k))
+                .find(|(name, _, _)| self.window_binding(name, k))
         {
             if kind != Kind::Release {
                 self.prefix = false;
@@ -220,9 +220,9 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if let Some((name, _)) = commands::LOCAL
+        if let Some((name, _, _)) = commands::LOCAL
             .iter()
-            .find(|(name, _)| self.window_binding(name, k))
+            .find(|(name, _, _)| self.window_binding(name, k))
         {
             if kind == Kind::Press {
                 self.prefix = false;
@@ -338,7 +338,8 @@ impl Desktop {
         window: &Window,
         cx: &Context<'_, Self>,
     ) {
-        let (x, y) = Grid::new(window).pixels(position - self.origin.get());
+        let (x, y) =
+            Grid::new(window, self.settings.terminal()).pixels(position - self.origin.get());
         let primary = if kind == Mouse::Down(Button::Middle) {
             cx.read_from_primary().and_then(|i| i.text())
         } else {
@@ -386,7 +387,10 @@ impl Desktop {
             .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, w, cx| {
                 let delta = match e.delta {
                     ScrollDelta::Lines(p) => p.map(|v| v.clamp(-1., 1.)),
-                    ScrollDelta::Pixels(p) => p.map(|v| f32::from(v) / crate::limits::LINE_HEIGHT),
+                    ScrollDelta::Pixels(p) => {
+                        let height = Grid::new(w, this.settings.terminal()).line_height();
+                        p.map(|v| f32::from(v) / height)
+                    }
                 };
                 this.scroll += delta;
                 for (horizontal, positive, negative) in [
@@ -446,7 +450,9 @@ impl Desktop {
         if self.usage_detail.is_some() {
             return;
         }
-        if self.menus.open() {
+        if self.settings.open {
+            self.filter_fonts(text, cx);
+        } else if self.menus.open() {
             self.menus.insert(text);
         } else if self.master.open {
             self.master.commit(text);
@@ -493,12 +499,12 @@ impl EntityInputHandler for Desktop {
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<'_, Self>) {
         self.owner_input();
         if let Some(text) = item.text() {
-            if self.master.open && self.usage_detail.is_none() && !self.menus.open() {
+            if self.settings.open || self.usage_detail.is_some() || self.menus.open() {
+                self.commit(&text, cx);
+            } else if self.master.open {
                 self.marked.clear();
                 self.master.paste(&text);
                 cx.notify();
-            } else if self.usage_detail.is_some() || self.menus.open() {
-                self.commit(&text, cx);
             } else {
                 self.send_input(WindowInput::Paste(text));
             }
@@ -537,7 +543,8 @@ impl EntityInputHandler for Desktop {
         if self.master.open {
             return Some(bounds);
         }
-        let mut cell = Grid::new(w).caret(&self.painted.borrow().as_ref()?.frame);
+        let mut cell =
+            Grid::new(w, self.settings.terminal()).caret(&self.painted.borrow().as_ref()?.frame);
         cell.origin += bounds.origin;
         Some(cell)
     }

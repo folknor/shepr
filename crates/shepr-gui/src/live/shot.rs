@@ -2,7 +2,7 @@
 //! Wait for one readback to finish before allocating the next texture.
 use super::Files;
 use crate::{Desktop, limits};
-use gpui::{Context, Div, FrameReadback, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FrameReadback, Window, div, prelude::*, rgb};
 use std::{
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
@@ -214,7 +214,8 @@ impl Desktop {
                         .p_2()
                         .bg(rgb(0x203c43))
                         .text_color(rgb(0xffffff))
-                        .text_size(px(13.))
+                        .font_family(self.settings.body())
+                        .text_size(self.settings.ui(13.))
                         .child(text),
                 )
                 .with_priority(2),

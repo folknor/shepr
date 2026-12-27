@@ -23,12 +23,15 @@ struct Drag {
     id: WorkspaceId,
     index: usize,
     name: String,
+    family: gpui::SharedString,
+    size: gpui::Pixels,
 }
 
 impl Render for Drag {
     fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
         div()
-            .font_family(crate::terminal::FAMILY)
+            .font_family(self.family.clone())
+            .text_size(self.size)
             .px_2()
             .py_1()
             .bg(rgb(0x334253))
@@ -120,7 +123,7 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(21.))
+                    .text_size(self.settings.ui(21.))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(self.layout.style.hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -152,6 +155,8 @@ impl Desktop {
             id,
             index,
             name: w.name.clone(),
+            family: self.settings.body(),
+            size: self.settings.ui(16.),
         };
         let context_target = target.clone();
         let click = target.clone();
@@ -181,7 +186,7 @@ impl Desktop {
             .items_center()
             .gap(px(8.))
             .px(px(12.))
-            .w(px(if w.directory.is_some() {
+            .w(self.settings.ui(if w.directory.is_some() {
                 238.
             } else if selected {
                 176.

@@ -53,6 +53,10 @@ use shepr_protocol::PublicPaneId;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    Interrupt {
+        id: String,
+        revision: usize,
+    },
     Status,
     /// Continue an expired session or start fresh. Releases a held order once.
     Session {
@@ -229,6 +233,9 @@ pub enum Action {
         submission: String,
     },
     Start {
+        profile: Option<String>,
+        #[serde(default)]
+        resolved: Option<super::drive::LaunchProfile>,
         #[serde(default)]
         show: bool,
         #[serde(default)]
@@ -421,6 +428,8 @@ impl Action {
                 (description, None)
             }
             Action::Start {
+                profile,
+                resolved,
                 show,
                 agent,
                 machine,
@@ -428,8 +437,13 @@ impl Action {
                 text,
             } => (
                 format!(
-                    "Start {agent:?} in a new workspace for {project} on {machine}{}. Send this task and wait for its receipt.",
-                    if *show { " and open its pane" } else { "" }
+                    "Start {agent:?} in a new workspace for {project} on {machine}{}. {}Send this task and wait for its receipt.",
+                    if *show { " and open its pane" } else { "" },
+                    resolved
+                        .as_ref()
+                        .map(|p| format!("{} ", p.describe()))
+                        .or_else(|| profile.as_ref().map(|n| format!("Profile {n}. ")))
+                        .unwrap_or_default()
                 ),
                 Some(text),
             ),

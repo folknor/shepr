@@ -144,7 +144,7 @@ widget. Rust owns widget contents and input.
 
 | Name | Contents |
 |---|---|
-| `sidebar` | Machines, workspaces and agent states |
+| `sidebar` | Machines, workspaces, agent states and Settings |
 | `machines` | Host selection, login and connection actions |
 | `workspaces` | Workspaces with their host names |
 | `agents` | Ordered agents across all machines |
@@ -159,7 +159,8 @@ In panes, drag a workspace tab onto another to reorder them. Double-click
 the empty space after the last tab or click + to create a workspace on
 the displayed machine. In Master the entire tabs row collapses to give
 the conversation more room. Use the sidebar to return to a workspace.
-Ctrl+Shift+P opens Commands.
+Ctrl+Shift+P opens Commands. Ctrl+Shift+E opens Settings even without a sidebar.
+See `shepr man config` for font and dictation choices.
 
 While you dictate, a waveform floats over the upper right of the content.
 The line below it shows the destination, intended action, language and
@@ -229,7 +230,10 @@ They cannot change terminal cells, fonts in panes, key bindings or prompts.
   `working` and `blocked` to RGB strings like `"#98ddbf"`. Accent defaults
   to the machine colour. Usage bars share the idle and blocked colours.
 - `font` and `small` set normal and secondary text sizes from 9 to 28
-  logical pixels (defaults 14 and 12). Allow room in fixed slots.
+  logical pixels. Each explicit value overrides Settings for that part of
+  the chrome, even when set to the original 14 or 12. Omit them to follow
+  Body and its secondary size (Body minus 2). Machine and Master headings
+  use Title unless `font` sets their base size. Allow room in fixed slots.
 - Navigation row `padding` above and below and `spacing` between rows
   each take 0 to 24 pixels (defaults 5 and 2).
 - `usage` is `"list"` by default. Use `"strip"` to arrange accounts across

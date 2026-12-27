@@ -31,6 +31,31 @@ impl HeadlessServer {
         }
         let command = match command.into_app_command() {
             Ok(command) => command,
+            Err(EndpointLoopCommand::Interrupt(q)) => {
+                let result = if surface_active {
+                    self.interrupt_agent(client_id, &q)
+                } else {
+                    Err("Inactive surface")
+                };
+                let answer = shepr_protocol::command::InterruptReply {
+                    id: q.id,
+                    sent: result.is_ok(),
+                    reason: result.err().map(str::to_owned),
+                };
+                self.queue_endpoint_reply(
+                    client_id,
+                    &crate::server::client_commands::response_message(
+                        boot_id,
+                        request_id,
+                        Ok(EndpointReply::Interrupt(answer)),
+                    ),
+                );
+                return;
+            }
+            Err(EndpointLoopCommand::Names(q)) => {
+                self.name_query(client_id, boot_id, request_id, q);
+                return;
+            }
             Err(EndpointLoopCommand::ClientShellSurfaceSet(params)) => {
                 let Some(surface_interest::SurfaceActivation {
                     changed,
@@ -72,6 +97,59 @@ impl HeadlessServer {
             client_id,
             &crate::server::client_commands::response_message(boot_id, request_id, result),
         );
+    }
+
+    fn interrupt_agent(
+        &mut self,
+        client: ClientId,
+        q: &shepr_protocol::command::InterruptParams,
+    ) -> Result<(), &'static str> {
+        if self.drain_all_internal_events_with_forwarding() {
+            self.mark_view_changed();
+        }
+        let pane = self
+            .app
+            .state()
+            .resolve_pane(&q.pane_id)
+            .ok_or("Pane closed")?;
+        let id = pane.id();
+        if !self.shell_client_views_pane(client, &pane.workspace().id(), id)
+            || self
+                .shell_focus_target(client)
+                .is_none_or(|focus| focus.pane_id != id)
+        {
+            return Err("Pane lost focus");
+        }
+        let terminal = pane.terminal();
+        if terminal.agent_resume().is_pending() {
+            return Err("Agent awaiting resume");
+        }
+        let owner = terminal.ownership();
+        crate::server::pane_input::check_interrupt(
+            q,
+            owner.effective_agent(),
+            owner.state(),
+            owner.last_agent_state_change_seq(),
+            self.interrupted.get(&id).copied(),
+        )?;
+        let runtime = self.app.pane_runtime(id).ok_or("Pane unavailable")?;
+        let mut changed = false;
+        let result = crate::server::pane_input::interrupt(
+            crate::server::pane_input::foreground_agent,
+            runtime,
+            q.agent,
+            &mut changed,
+        );
+        if changed {
+            self.invalidate_pane_viewers(id);
+        }
+        result?;
+        // Shared by all clients. A second Escape can open rewind.
+        self.interrupted
+            .retain(|pane, _| self.app.state().pane(*pane).is_some());
+        self.interrupted.insert(id, q.state_change_seq);
+        self.promote_client_to_foreground(client);
+        Ok(())
     }
 
     /// Runs one client-shell command for `client_id`, in this order:

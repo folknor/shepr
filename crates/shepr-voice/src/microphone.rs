@@ -82,7 +82,7 @@ pub(super) fn capture(
 
 // Poll after setup so release never looks like a server disconnect. Packet
 // boundaries are independent of both samples and the 20 ms waveform cadence.
-fn receive(
+pub(super) fn receive(
     recording: &mut Recording,
     control: &Control,
     stall: Duration,
@@ -116,7 +116,7 @@ fn receive(
     Ok(())
 }
 
-fn level(samples: &[f32]) -> f32 {
+pub(super) fn level(samples: &[f32]) -> f32 {
     let sum = samples.iter().map(|s| s * s).sum::<f32>();
     (sum / f32::from(u16::try_from(samples.len()).unwrap_or(u16::MAX).max(1))).sqrt()
 }

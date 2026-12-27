@@ -456,9 +456,9 @@ impl ClientShellState {
 /// connection that owned the ids when the user saw them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowTarget {
-    endpoint: ClientEndpointId,
-    boot: BootId,
-    generation: ConnectionGeneration,
+    pub(crate) endpoint: ClientEndpointId,
+    pub(crate) boot: BootId,
+    pub(crate) generation: ConnectionGeneration,
 }
 
 impl WindowTarget {
@@ -551,6 +551,7 @@ pub enum WindowAction {
     /// The operator chose this entry. Restart requires explicit confirmation.
     Machine(ClientEndpointId, MachineAction),
     Command(WindowTarget, EndpointAppCommand),
+
     Focus(bool),
     Theme(ClientHostThemeUpdate),
 }

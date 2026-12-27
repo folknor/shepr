@@ -20,7 +20,7 @@ const ARMS: [u16; 128] = [
     0x2000, 0x0020, 0x0200, 0x0002, 0x1200, 0x0012, 0x2100, 0x0021,
 ];
 
-impl Tile {
+impl Tile<'_> {
     pub(super) fn decorate(&self, style: WireStyle, ink: Hsla, window: &mut Window) {
         let t = self.scale.round().max(1.);
         let y = self.h - 2. * t;

@@ -170,7 +170,8 @@ impl Desktop {
     }
 
     fn jump_obstructed(&self) -> bool {
-        self.menus.open()
+        self.settings.open
+            || self.menus.open()
             || self.popup_open()
             || self.usage_detail.is_some()
             || self.display.dialog.is_some()

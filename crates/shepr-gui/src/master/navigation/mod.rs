@@ -197,6 +197,11 @@ fn fetch(id: &str, row: usize, end: usize) -> Result<(usize, Page), String> {
 }
 
 impl super::Master {
+    pub(crate) fn reflow(&mut self) {
+        self.chat.nav.width.set(px(-1.));
+        self.chat.review_page = 0;
+        self.chat.painted_approval.set(None);
+    }
     pub(crate) fn navigate_transcript(&mut self, action: &str, cx: &mut Context<'_, Desktop>) {
         let nav = &mut self.chat.nav;
         if let Some(row) = nav.target(action) {
@@ -283,7 +288,7 @@ impl Desktop {
                 }
             }))
             .child(rows)
-            .child(nav.overlay(t, accessible, cx))
+            .child(nav.overlay(t, &self.settings, accessible, cx))
             .when(nav.failed.is_some(), |d| {
                 d.child(
                     div()

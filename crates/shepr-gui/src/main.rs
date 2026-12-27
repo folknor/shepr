@@ -9,6 +9,7 @@ mod login;
 mod master;
 mod menus;
 mod session;
+mod settings;
 mod sidebar;
 mod tabs;
 mod terminal;
@@ -43,6 +44,7 @@ struct Desktop {
     usage_scroll: gpui::ScrollHandle,
     menus: menus::Menus,
     voice: voice::Dictation,
+    settings: settings::Settings,
     master: master::Master,
     strip: tabs::Strip,
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
@@ -78,6 +80,7 @@ impl Desktop {
 
     fn pane_input(&self) -> bool {
         !self.master.open
+            && !self.settings.open
             && self.usage_detail.is_none()
             && !self.menus.open()
             && self.display.dialog.is_none()
@@ -101,7 +104,7 @@ impl Desktop {
             if !active {
                 this.prefix = false;
                 this.consumed_keys.clear();
-                this.voice.interrupted();
+                this.voice.inactive();
                 this.marked.clear();
                 cx.notify();
             }
@@ -110,7 +113,11 @@ impl Desktop {
         .detach();
         live::shot::listen(window, cx);
         Self::watch_layout(cx, source);
-        let grid = Grid::new(window).geometry(
+        let mut settings = settings::Settings::load(cx);
+        let voice = voice::Dictation::new(&mut settings.problems);
+        let mut layout = layout;
+        settings.apply(&mut layout.style);
+        let grid = Grid::new(window, settings.terminal()).geometry(
             Plan::new(&layout, frame::Frame::new(window).size, false, false)
                 .panes
                 .size,
@@ -153,7 +160,7 @@ impl Desktop {
                             this.secret.clear();
                             this.prefix = false;
                             this.consumed_keys.clear();
-                            this.voice.interrupted();
+                            this.voice.dialog_changed(this.master.idle_for_speech());
                             this.marked.clear();
                             this.painted.replace(None);
                         }
@@ -177,7 +184,8 @@ impl Desktop {
         Self {
             prefix: false,
             consumed_keys: Default::default(),
-            voice: voice::Dictation::new(),
+            voice,
+            settings,
             title_gesture: Default::default(),
             opening: None,
             usage_detail: None,
@@ -213,6 +221,7 @@ impl Render for Desktop {
             window.remove_window();
             return div();
         }
+        self.listen_events(window, cx);
         let frame = frame::Frame::new(window);
         let compact = self
             .display
@@ -233,19 +242,22 @@ impl Render for Desktop {
                 gpui::size(frame.size.width, px(limits::TITLE_HEIGHT)),
             )
         });
-        let root = frame.draw(content, window, cx);
+        let root = frame.draw(content, &self.settings, window, cx);
         // Cover the whole frame so an outside press cannot drag the
         // title, resize the window or click a control behind a popup.
         let root = if self.display.dialog.is_none()
             && self.display.question.is_none()
             && self.usage_detail.is_none()
         {
-            self.with_menus(root, cx)
+            self.with_menus(root, window, cx)
         } else {
             root
         };
         let root = self.with_popups(root, window, cx);
-        let modal = self.popup_open()
+        let root = self.with_settings(root, window, cx);
+        let root = self.listen_indicator(root, cx);
+        let modal = self.settings.open
+            || self.popup_open()
             || self.menus.open()
             || self
                 .display
@@ -354,7 +366,8 @@ impl Desktop {
         {
             self.usage_detail = None;
         }
-        if self.menus.open()
+        if self.settings.open
+            || self.menus.open()
             || self.popup_open()
             || self.usage_detail.is_some()
             || !self.marked.is_empty()
@@ -379,7 +392,7 @@ impl Desktop {
             self.blink = None;
             let _result = self.actions.send(Action::Panes(panes));
         }
-        let metrics = Grid::new(window);
+        let metrics = Grid::new(window, self.settings.terminal());
         let viewport = frame.size;
         self.live.viewport = viewport;
         let grid = metrics.geometry(plan.panes.size);
@@ -397,7 +410,7 @@ impl Desktop {
             .size_full()
             .relative()
             .overflow_hidden()
-            .font_family(terminal::FAMILY)
+            .font_family(self.settings.body())
             .bg(rgb(terminal::BACKGROUND))
             .text_color(rgb(style.text))
             .text_size(px(style.font.into()));
@@ -435,17 +448,39 @@ impl Desktop {
                 Widget::Sidebar | Widget::Agents | Widget::Machines | Widget::Workspaces => {
                     let scroll = self.scrolls.entry(widget).or_default().clone();
                     let list = self.sidebar(cx, widget, &scroll);
-                    if stacked && widget == Widget::Sidebar {
-                        d.flex()
+                    if widget == Widget::Sidebar {
+                        let rail = d
+                            .when(self.live.is_default(), |d| d.pb(self.indicator_height()))
+                            .flex()
                             .flex_col()
                             .child(div().flex_1().min_h(px(68.)).child(list))
-                            .child(usage::usage(
+                            .child(
+                                sidebar::muted(style)
+                                    .id("settings")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Settings")
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(rgb(style.hover)).text_color(rgb(style.text)))
+                                    .child("Settings")
+                                    .on_click(cx.listener(|d, _, w, cx| {
+                                        w.focus(&d.focus, cx);
+                                        d.open_settings(cx);
+                                    })),
+                            );
+                        if stacked {
+                            rail.child(usage::usage(
                                 self.shortcut_label("limits"),
                                 &self.display.accounts,
                                 style,
                                 self.scrolls.entry(Widget::Usage).or_default(),
                                 cx,
                             ))
+                        } else {
+                            rail
+                        }
                     } else {
                         d.child(list)
                     }
@@ -520,8 +555,8 @@ impl Desktop {
                     .right_0()
                     .p_2()
                     .bg(rgb(0x652633))
-                    .text_size(px(13.))
-                    .line_height(px(18.))
+                    .text_size(self.settings.ui(13.))
+                    .line_height(self.settings.ui(18.))
                     .text_color(rgb(0xffffff))
                     .child(
                         div()
@@ -565,7 +600,7 @@ impl Desktop {
         let d = &self.display;
         let mut root = div()
             .size_full()
-            .font_family(terminal::FAMILY)
+            .font_family(self.settings.body())
             .bg(rgb(terminal::BACKGROUND))
             .text_color(rgb(terminal::FOREGROUND));
         if let Some(surface) = &d.surface {
@@ -624,6 +659,7 @@ impl Desktop {
             if !self.marked.is_empty()
                 && self.usage_detail.is_none()
                 && !self.menus.open()
+                && !self.settings.open
                 && d.surface
                     .as_ref()
                     .is_none_or(|s| s.destination.panel.is_none())
@@ -631,6 +667,9 @@ impl Desktop {
                 root = root.child(
                     div()
                         .absolute()
+                        .font_family(self.settings.terminal().family.clone())
+                        .text_size(px(self.settings.terminal().size.into()))
+                        .line_height(cell.size.height)
                         .left(cell.origin.x)
                         .top(cell.origin.y)
                         .bg(rgb(0x304353))

@@ -41,6 +41,9 @@ use shepr_mux::events::AppEvent;
 use shepr_protocol::{FrameData, ServerMessage};
 
 mod api_dispatcher;
+mod names;
+pub(crate) use names::named_profile;
+type Completion = Box<dyn FnOnce(&mut HeadlessServer) + Send>;
 mod bootstrap;
 mod client_views;
 mod endpoint_requests;
@@ -73,6 +76,7 @@ pub(super) fn sample_app_clock() -> app::AppClock {
 
 /// Events that the headless server event loop can process.
 enum LoopEvent {
+    Complete(Completion),
     Timer,
     Internal(AppEvent),
     Api(Box<shepr_api::ApiRequestMessage>),
@@ -105,6 +109,9 @@ struct ClientViewKey {
 /// render coordination settles each connection's location, baseline and outbox
 /// against the same app revision, rather than owning a second client registry.
 pub(crate) struct HeadlessServer {
+    completions: (mpsc::Sender<Completion>, mpsc::Receiver<Completion>),
+    names: names::Service,
+    interrupted: HashMap<shepr_core::layout::PaneId, shepr_agent::StateChangeSeq>,
     // Crate-visible so `app` module tests can drive an `App` through the
     // server's event envelope (`handle_test_runtime_exit_and_replay`).
     pub(crate) app: app::App,
@@ -240,6 +247,9 @@ impl HeadlessServer {
             clients: ClientRegistry::default(),
             client_view_keys: HashMap::new(),
             client_shell_boot_id: boot_id,
+            completions: mpsc::channel(crate::limits::NAME_COMPLETIONS),
+            names: Default::default(),
+            interrupted: HashMap::new(),
             shell_session_cache: None,
             shell_session_generation: ShellSessionGeneration::default(),
             focused_panes: HashSet::new(),
@@ -572,6 +582,7 @@ impl HeadlessServer {
 
             match event {
                 LoopEvent::Timer => {}
+                LoopEvent::Complete(done) => done(self),
                 LoopEvent::Internal(ev) => {
                     self.lifecycle.sync_host_shutdown_freeze(&mut self.app);
                     if self.handle_internal_event_with_forwarding(ev) {
@@ -725,6 +736,7 @@ impl HeadlessServer {
             () = self.outbox_wake.notified() => LoopEvent::Timer,
             // Losing every API sender means ingress has ended. Stop the
             // server so its unreachable socket and lease can be retired.
+            Some(done)=self.completions.1.recv()=>LoopEvent::Complete(done),
             maybe_api = self.api_request_rx.recv(), if api_open => match maybe_api {
                 Some(msg) => LoopEvent::Api(Box::new(msg)),
                 None => {
@@ -1485,6 +1497,11 @@ impl HeadlessServer {
     fn dispatch_api_request(&mut self, msg: shepr_api::ApiRequestMessage) -> bool {
         if let shepr_api::schema::AppMethod::Master(command) = msg.request.method {
             self.app.master_request(command, &msg.respond_to);
+            return false;
+        }
+        if matches!(&msg.request.method,shepr_api::schema::AppMethod::DriveStart(p) if p.profile.is_some())
+        {
+            self.profile_start(msg);
             return false;
         }
         let request_id = msg.request.id.clone();

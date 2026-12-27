@@ -41,6 +41,7 @@ pub(crate) struct Space {
 }
 
 struct Agent {
+    snapshot: shepr_protocol::ClientShellAgent,
     queues: bool,
     machine: usize,
     pane: PublicPaneId,
@@ -120,6 +121,38 @@ impl Navigation {
             })
     }
 
+    pub(crate) fn name_route(
+        &self,
+        pane: Option<&shepr_client::WindowDestination>,
+    ) -> Option<(WindowTarget, shepr_protocol::names::Context)> {
+        use shepr_protocol::names::Context;
+        self.machines.iter().find_map(|m| {
+            let t = m.target.as_ref()?;
+            match pane {
+                None if m.id == ClientEndpointId::Local => Some((t.clone(), Context::Host)),
+                Some(d) if d.reached(t, m.focused) => Some((t.clone(), Context::Pane(m.focused?))),
+                _ => None,
+            }
+        })
+    }
+
+    pub(crate) fn working_agent(
+        &self,
+        d: &shepr_client::WindowDestination,
+    ) -> Option<(WindowTarget, shepr_protocol::ClientShellAgent)> {
+        if !self.focused(d) {
+            return None;
+        }
+        let a = self.agents.iter().find(|a| {
+            !a.stale
+                && a.state == AgentStatus::Working
+                && self.machines[a.machine]
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| d.reached(t, Some(a.pane)))
+        })?;
+        Some((self.machines[a.machine].target.clone()?, a.snapshot.clone()))
+    }
     pub(crate) fn prompt_agent(&self, d: &shepr_client::WindowDestination) -> bool {
         self.agents.iter().any(|a| {
             a.queues
@@ -304,6 +337,7 @@ impl Navigation {
                 name.push_str(&format!("  {label}"));
             }
             nav.agents.push(Agent {
+                snapshot: a.clone(),
                 queues: matches!(a.agent.label(), "claude" | "codex"),
                 machine,
                 pane: row.pane,
@@ -323,17 +357,20 @@ pub(crate) struct Hint(pub String);
 impl Render for Hint {
     fn render(
         &mut self,
-        _: &mut gpui::Window,
-        _: &mut gpui::Context<'_, Self>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<'_, Self>,
     ) -> impl IntoElement {
+        let root = window.root::<crate::voice::Root>().flatten();
+        let settings = root.as_ref().map(|root| &root.read(cx).0.read(cx).settings);
         div()
-            .font_family(terminal::FAMILY)
+            .when_some(settings, |d, s| {
+                d.font_family(s.body()).text_size(s.ui(13.))
+            })
             .p_2()
             .max_w(px(380.))
             .rounded_md()
             .bg(rgb(0x304353))
             .text_color(rgb(terminal::FOREGROUND))
-            .text_size(px(13.))
             .child(self.0.clone())
     }
 }
@@ -483,7 +520,16 @@ impl Desktop {
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(f32::from(style.font) + 2.))
                     .when(m.selected, |d| d.text_color(rgb(self.accent())))
-                    .child(title(m.label.clone()))
+                    .child(
+                        title(m.label.clone())
+                            .font_family(self.settings.title())
+                            .text_size(self.settings.chrome_title(style, 16.))
+                            .line_height(
+                                self.settings
+                                    .chrome_title(style, 16.)
+                                    .max(px(f32::from(style.font.max(style.small)) + 4.)),
+                            ),
+                    )
                     .child(
                         muted(style)
                             .flex_none()
@@ -568,8 +614,18 @@ impl Desktop {
         );
         for a in &nav.agents {
             let heading = line()
-                .child(dot(style, a.state))
-                .child(title(a.name.clone()))
+                .flex_wrap()
+                .justify_between()
+                .gap_y_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .max_w_full()
+                        .child(dot(style, a.state))
+                        .child(div().min_w_0().truncate().child(a.name.clone())),
+                )
                 .child(muted(style).flex_none().child(if a.stale {
                     "Offline"
                 } else {
@@ -577,7 +633,7 @@ impl Desktop {
                 }));
             let body = div()
                 .child(heading)
-                .child(muted(style).truncate().child(a.detail.clone()));
+                .child(muted(style).overflow_hidden().child(a.detail.clone()));
             list = list.child(self.row(
                 cx,
                 &nav.machines[a.machine],

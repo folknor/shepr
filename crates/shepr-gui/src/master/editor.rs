@@ -204,7 +204,7 @@ impl Chat {
         }
     }
 
-    fn replace(&mut self, range: Range<usize>, text: &str, typing: bool) {
+    pub(super) fn replace(&mut self, range: Range<usize>, text: &str, typing: bool) {
         if range.is_empty() && text.is_empty() {
             return;
         }
@@ -540,7 +540,7 @@ impl Desktop {
             .relative()
             .flex_1()
             .min_w_0()
-            .max_h(px(if self.reviewing() { 44. } else { 132. }))
+            .max_h(self.settings.ui(if self.reviewing() { 44. } else { 132. }))
             .when(empty, |d| d.text_color(rgb(style.muted)))
             .child(text)
             .child(

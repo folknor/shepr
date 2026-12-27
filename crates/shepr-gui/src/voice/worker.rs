@@ -23,6 +23,11 @@ pub(super) enum Update {
     Done(Result<Outcome, String>, String, Issue),
 }
 
+enum Work {
+    Record(Job),
+    Prepare(String, mpsc::Sender<Result<Voice, String>>),
+    Adopt(String, Voice),
+}
 struct Job {
     device: String,
     control: Arc<Control>,
@@ -32,7 +37,7 @@ struct Job {
 }
 
 pub(super) struct Worker {
-    jobs: Option<mpsc::Sender<Job>>,
+    jobs: Option<mpsc::Sender<Work>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -50,11 +55,16 @@ pub(super) fn failure(device: &str, step: &str, error: &str) {
     );
 }
 
-fn load() -> Result<Voice, String> {
-    let root = env::xdg_config_home_with(|key| env::read_path(key).map_err(io::Error::from))
-        .map_err(|e| e.to_string())?
-        .join("rost/models");
-    Voice::load(&root).map_err(|e| format!(
+pub(super) fn root() -> Result<std::path::PathBuf, String> {
+    Ok(
+        env::xdg_config_home_with(|key| env::read_path(key).map_err(io::Error::from))
+            .map_err(|e| e.to_string())?
+            .join("rost/models"),
+    )
+}
+fn load(name: &str) -> Result<Voice, String> {
+    let root = root()?;
+    Voice::load_paths(&root.join("stt").join(name), &root.join("vad/silero_vad.onnx")).map_err(|e| format!(
         "{e:#}. From the shepr checkout run python3 reference/voice/install.py for NbAiLab Whisper (Hugging Face, 175 MB) and Silero (GitHub, 2.3 MB)."
     ))
 }
@@ -72,14 +82,38 @@ fn remember_preview(heard: &mut String, progress: &Progress) {
     }
 }
 
+pub(super) fn level_history(levels: &watch::Sender<super::meter::Levels>, level: f32) {
+    levels.send_modify(|history| {
+        let previous = history[history.len() - 1];
+        history.rotate_left(1);
+        history[history.len() - 1] = (level * 6.).min(1.).sqrt().max(previous * 0.82);
+    });
+}
 impl Worker {
-    pub(super) fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<Job>();
+    pub(super) fn new(mut name: String) -> Self {
+        let (tx, rx) = mpsc::channel::<Work>();
         let thread = thread::spawn(move || {
-            let mut voice = load();
-            for job in rx {
+            let mut voice = load(&name);
+            for work in rx {
+                let job = match work {
+                    Work::Adopt(file, engine) => {
+                        name = file;
+                        voice = Ok(engine);
+                        continue;
+                    }
+                    Work::Prepare(file, reply) => {
+                        let candidate = if file == name && voice.is_ok() {
+                            voice.clone()
+                        } else {
+                            load(&file)
+                        };
+                        drop(reply.send(candidate));
+                        continue;
+                    }
+                    Work::Record(job) => job,
+                };
                 if voice.is_err() {
-                    voice = load();
+                    voice = load(&name);
                 }
                 let mut heard = String::new();
                 let device = &job.device;
@@ -90,12 +124,7 @@ impl Worker {
                             if let Progress::Level(level) = p {
                                 // Compress peaks and smooth the release. A separate
                                 // channel cannot displace a preview or final result.
-                                job.levels.send_modify(|history| {
-                                    let previous = history[history.len() - 1];
-                                    let next = (level * 6.).min(1.).sqrt();
-                                    history.rotate_left(1);
-                                    history[history.len() - 1] = next.max(previous * 0.82);
-                                });
+                                level_history(&job.levels, level);
                                 return;
                             }
                             remember_preview(&mut heard, &p);
@@ -138,6 +167,18 @@ impl Worker {
         }
     }
 
+    pub(super) fn prepare(&self, name: String) -> mpsc::Receiver<Result<Voice, String>> {
+        let (tx, rx) = mpsc::channel();
+        if let Some(j) = &self.jobs {
+            drop(j.send(Work::Prepare(name, tx)));
+        }
+        rx
+    }
+    pub(super) fn adopt(&self, name: String, voice: Voice) {
+        if let Some(j) = &self.jobs {
+            drop(j.send(Work::Adopt(name, voice)));
+        }
+    }
     pub(super) fn start(
         &self,
         control: Arc<Control>,
@@ -147,13 +188,13 @@ impl Worker {
     ) -> watch::Receiver<Update> {
         let (progress, rx) = watch::channel(Update::Starting);
         if let Some(jobs) = &self.jobs {
-            let _result = jobs.send(Job {
+            let _result = jobs.send(Work::Record(Job {
                 device,
                 control,
                 language,
                 progress,
                 levels,
-            });
+            }));
         }
         rx
     }

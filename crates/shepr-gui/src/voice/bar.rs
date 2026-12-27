@@ -2,7 +2,7 @@ use crate::Desktop;
 use gpui::{Bounds, ClipboardItem, Context, Div, Pixels, div, point, prelude::*, px, rgb, size};
 
 impl Desktop {
-    pub(super) fn microphone_menu(&self, cx: &Context<'_, Self>) -> Div {
+    pub(crate) fn microphone_menu(&self, cx: &Context<'_, Self>) -> Div {
         let v = &self.voice;
         let mut inputs = div();
         if let Some(choices) = &v.picker {
@@ -37,12 +37,20 @@ impl Desktop {
                         .when(duplicate, |row| {
                             row.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(self.settings.ui(12.))
                                     .text_color(rgb(0xaec2d5))
                                     .child(device.source.clone()),
                             )
                         })
                         .on_click(cx.listener(move |d, _, _, cx| {
+                            if d.voice.listener.active() {
+                                let mut c = d.voice.choices.clone();
+                                c.device = choice.clone();
+                                d.voice.dismiss();
+                                d.configure(c, true, cx);
+                                return;
+                            }
+                            d.voice.choices.device = choice.clone();
                             d.voice.device = choice.clone();
                             d.voice.missing = false;
                             d.remember_voice(true, cx);
@@ -68,8 +76,9 @@ impl Desktop {
                     .overflow_x_scroll()
                     .bg(rgb(0x182331))
                     .text_color(rgb(0xe5edf5))
-                    .text_size(px(14.))
-                    .line_height(px(21.))
+                    .font_family(self.settings.body())
+                    .text_size(self.settings.ui(14.))
+                    .line_height(self.settings.ui(21.))
                     .p_2()
                     .child(
                         div()
@@ -98,6 +107,9 @@ impl Desktop {
             r.meter.read(cx).clear();
         }
         let recording = v.recording.as_ref().filter(|r| !r.cancelled && !r.hidden);
+        if self.master.open && v.chat_notice().is_some() {
+            return None;
+        }
         if recording.is_none() && v.notice.is_none() && v.saved.is_empty() {
             return None;
         }
@@ -142,13 +154,13 @@ impl Desktop {
             .shadow_md()
             .overflow_hidden()
             .text_color(rgb(0xb3c6dc))
-            .text_size(px(12.))
-            .line_height(px(18.));
+            .text_size(self.settings.ui(12.))
+            .line_height(self.settings.ui(18.));
         if let Some(r) = recording {
             panel = panel.child(self.listening(r, bounds, cx));
         }
         if let Some((message, _)) = &v.notice {
-            panel = panel.child(div().px_2().py_1().child(*message));
+            panel = panel.child(div().px_2().py_1().child(message.clone()));
         } else if recording.is_none() {
             panel = panel.occlude().p_1().child(self.recovery(width, cx));
         }
@@ -201,12 +213,13 @@ impl Desktop {
             .items_center()
             .overflow_hidden()
             .text_color(rgb(0xb3c6dc))
-            .text_size(px(12.))
-            .line_height(px(20.));
+            .text_size(self.settings.ui(12.))
+            .line_height(self.settings.ui(20.));
         let Some(result) = v.saved.last() else {
             return bar;
         };
-        let small = width < px(410.) || matches!(result.issue, super::Issue::Microphone(_));
+        let small =
+            width < self.settings.ui(410.) || matches!(result.issue, super::Issue::Microphone(_));
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -252,7 +265,7 @@ impl Desktop {
         };
         buttons = buttons.child(
             button("voice-close", hint)
-                .text_size(px(16.))
+                .text_size(self.settings.ui(16.))
                 .child("\u{00d7}")
                 .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.into())).into())
                 .on_click(cx.listener(|d, _, _, cx| {
@@ -280,12 +293,12 @@ impl Desktop {
             .child(body);
         if small {
             bar.flex_col()
-                .text_size(px(if width < px(240.) { 9. } else { 11. }))
-                .line_height(px(14.))
-                .child(message.w_full().max_h(px(42.)))
+                .text_size(self.settings.ui(if width < px(240.) { 9. } else { 11. }))
+                .line_height(self.settings.ui(14.))
+                .child(message.w_full().max_h(self.settings.ui(42.)))
                 .child(buttons)
         } else {
-            bar.child(message.flex_1().min_w_0().max_h(px(60.)))
+            bar.child(message.flex_1().min_w_0().max_h(self.settings.ui(60.)))
                 .child(buttons)
         }
     }
@@ -301,6 +314,11 @@ impl Desktop {
                 format!("{verb} in {label}")
             }
             other => other.label(),
+        };
+        let target = if r.wake {
+            format!("Wake word / {target}")
+        } else {
+            target
         };
         let hold = self.shortcut_label(if r.master_key {
             "speech_master"
@@ -332,7 +350,7 @@ impl Desktop {
         };
         // No interactive elements or occluding hitboxes. Keep pointer events
         // on the underlying conversation, editor or terminal.
-        let narrow = bounds.size.width < px(410.);
+        let narrow = bounds.size.width < self.settings.ui(410.);
         div()
             .flex()
             .flex_col()
@@ -340,6 +358,15 @@ impl Desktop {
             .p_2()
             .gap_1()
             .child(div().flex_1().child(r.meter.read(cx).space()))
+            .when(r.wake, |d| {
+                d.child(
+                    div()
+                        .text_size(self.settings.ui(12.))
+                        .line_height(self.settings.ui(16.))
+                        .text_color(rgb(0x9fd8ff))
+                        .child(target.clone()),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -347,9 +374,11 @@ impl Desktop {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .text_size(px(if narrow { 10. } else { 12. }))
-                    .line_height(px(14.))
-                    .child(div().min_w_0().truncate().child(target))
+                    .text_size(self.settings.ui(if narrow { 10. } else { 12. }))
+                    .line_height(self.settings.ui(14.))
+                    .when(!r.wake, |d| {
+                        d.child(div().min_w_0().truncate().child(target))
+                    })
                     .child(
                         div()
                             .flex_none()

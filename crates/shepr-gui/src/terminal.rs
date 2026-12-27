@@ -18,9 +18,11 @@ use std::{collections::HashMap, sync::Arc};
 
 pub(super) const FAMILY: &str = "JetBrains Mono";
 
-use crate::limits::{FONT_SIZE, LINE_HEIGHT};
+use crate::settings::Face;
 
 pub(super) struct Grid {
+    family: gpui::SharedString,
+    font_size: f32,
     scale: f32,
     width: f32,
     height: f32,
@@ -54,19 +56,31 @@ pub(super) fn blinks(frame: &FrameData) -> bool {
 }
 
 impl Grid {
-    pub(super) fn new(window: &Window) -> Self {
+    pub(super) fn new(window: &Window, face: &Face) -> Self {
+        let font_size = f32::from(face.size);
         let ts = window.text_system();
         let advance = ts
-            .advance(ts.resolve_font(&font(FAMILY)), px(FONT_SIZE), 'M')
-            .map_or(9., |s| f32::from(s.width));
-        Self::snapped(window.scale_factor(), advance)
+            .advance(
+                ts.resolve_font(&font(face.family.clone())),
+                px(font_size),
+                'M',
+            )
+            .map_or(font_size * 0.6, |s| f32::from(s.width));
+        Self::snapped(
+            window.scale_factor(),
+            advance,
+            face.family.clone(),
+            font_size,
+        )
     }
 
-    fn snapped(scale: f32, advance: f32) -> Self {
+    fn snapped(scale: f32, advance: f32, family: gpui::SharedString, font_size: f32) -> Self {
         Self {
+            family,
+            font_size,
             scale,
             width: (scale * advance).round().max(1.),
-            height: (scale * LINE_HEIGHT).round().max(1.),
+            height: (scale * font_size * 1.4).round().max(1.),
         }
     }
 
@@ -101,10 +115,14 @@ impl Grid {
         )
     }
 
+    pub(super) fn line_height(&self) -> f32 {
+        self.height / self.scale
+    }
+
     pub(super) fn caret(&self, frame: &FrameData) -> Bounds<Pixels> {
         let (x, y) = frame.cursor().map_or((0, 0), |c| (c.x, c.y));
         let w = px(self.width / self.scale);
-        let h = px(self.height / self.scale);
+        let h = px(self.line_height());
         Bounds::new(point(w * f32::from(x), h * f32::from(y)), size(w, h))
     }
 
@@ -143,6 +161,8 @@ impl Grid {
                         .filter(|c| c.y == y && (x..x + span).contains(&c.x))
                         .map(|c| c.shape);
                     let area = Tile {
+                        family: &self.family,
+                        font_size: self.font_size,
                         x: origin.x + f32::from(x) * self.width,
                         y: origin.y + f32::from(y) * self.height,
                         span,
@@ -259,7 +279,9 @@ fn columns(cell: &CellData, remaining: u16) -> u16 {
     u16::try_from(count).unwrap_or(remaining).min(remaining)
 }
 
-struct Tile {
+struct Tile<'a> {
+    family: &'a gpui::SharedString,
+    font_size: f32,
     span: u16,
     x: f32,
     y: f32,
@@ -268,7 +290,7 @@ struct Tile {
     scale: f32,
 }
 
-impl Tile {
+impl Tile<'_> {
     fn bounds(&self, x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(
             point(px((self.x + x) / self.scale), px((self.y + y) / self.scale)),
@@ -364,7 +386,11 @@ impl Tile {
         // for emoji presentation. Keep text selectors and CJK on the
         // normal shaping path.
         let emoji = emoji_cluster(text, self.span);
-        let mut face = font(if emoji { "shepr Emoji Set" } else { FAMILY });
+        let mut face = font(if emoji {
+            "shepr Emoji Set".into()
+        } else {
+            self.family.clone()
+        });
         if !emoji && !text.is_ascii() {
             face.fallbacks = Some(crate::fonts::symbols());
         }
@@ -385,7 +411,11 @@ impl Tile {
             };
             window.text_system().layout_line(s, px(size), &[run], None)
         };
-        let font_size = if emoji { FONT_SIZE + 2. } else { FONT_SIZE };
+        let font_size = if emoji {
+            self.font_size + 2.
+        } else {
+            self.font_size
+        };
         let mut line = shape(text, font_size);
         let mut rendered = text;
         // The platform shaper tries installed fallbacks first.
@@ -396,7 +426,7 @@ impl Tile {
                 .any(|r| r.glyphs.iter().any(|g| g.id.0 == 0))
         {
             rendered = crate::fonts::substitute(text);
-            line = shape(rendered, FONT_SIZE);
+            line = shape(rendered, self.font_size);
         }
         let width = f32::from(line.width) * self.scale;
         if width > self.w + 0.5 {
@@ -477,8 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn resizing_changes_grid_and_input_bounds_together() {
+        let grid = Grid::snapped(1., 12., FAMILY.into(), 20.);
+        let geo = grid.geometry(size(px(960.), px(560.)));
+        assert_eq!((geo.cols(), geo.rows()), (80, 20));
+        let frame = FrameData::blank(80, 20).expect("frame");
+        assert_eq!(grid.caret(&frame).size, size(px(12.), px(28.)));
+        assert_eq!(grid.pixels(point(px(12.), px(28.))), (13, 29));
+    }
+
+    #[test]
     fn fractional_scale_uses_one_device_grid_for_pty_and_paint() {
-        let grid = Grid::snapped(1.25, 9.03);
+        let grid = Grid::snapped(1.25, 9.03, FAMILY.into(), 15.);
         let geo = grid.geometry(size(px(960.), px(624.)));
         assert_eq!((geo.cols(), geo.rows()), (109, 30));
         assert_eq!(geo.cell(), HostCell::from_host(11, 26, true));

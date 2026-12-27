@@ -263,8 +263,14 @@ fn style(lua: &mut State) -> Result<Style> {
             "idle" => s.idle = color()?,
             "working" => s.working = color()?,
             "blocked" => s.blocked = color()?,
-            "font" => s.font = integer(lua, &path, 9, 28)?,
-            "small" => s.small = integer(lua, &path, 9, 28)?,
+            "font" => {
+                s.explicit_font = true;
+                s.font = integer(lua, &path, 9, 28)?;
+            }
+            "small" => {
+                s.explicit_small = true;
+                s.small = integer(lua, &path, 9, 28)?;
+            }
             "padding" => s.padding = integer(lua, &path, 0, 24)?,
             "spacing" => s.spacing = integer(lua, &path, 0, 24)?,
             "usage" => {

@@ -23,7 +23,7 @@ pub(crate) enum Command {
     Receive,
     Call {
         machine: Option<String>,
-        action: Action,
+        action: Box<Action>,
     },
 }
 
@@ -54,15 +54,25 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
         "project" => Action::Project(arg("project")?),
         "list" => Action::List,
         "read" => Action::Read(pane()?),
-        "start" => Action::Start(DriveStart {
-            agent: match arg("agent").as_deref() {
-                Some("codex") => DriveAgent::Codex,
-                Some("claude") | None => DriveAgent::Claude,
-                _ => return None,
-            },
-            project: arg("project")?,
-            text: arg("text")?,
-        }),
+        "start" => {
+            let project = arg("project")?;
+            let profile = arg("profile");
+            let expected_profile = arg("expected-profile")
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .ok()?;
+            Action::Start(DriveStart {
+                profile,
+                expected_profile,
+                project,
+                agent: match arg("agent").as_deref() {
+                    Some("codex") => DriveAgent::Codex,
+                    Some("claude") | None => DriveAgent::Claude,
+                    _ => return None,
+                },
+                text: arg("text")?,
+            })
+        }
         "prompt" => Action::Prompt(DrivePrompt {
             pane_id: arg("pane")?,
             offer: arg("offer")?,
@@ -77,7 +87,7 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
     };
     Some(Command::Call {
         machine: matches::try_string(args, "machine").ok()?,
-        action,
+        action: Box::new(action),
     })
 }
 
@@ -86,6 +96,7 @@ enum Report {
     Directory {
         host: String,
         present: bool,
+        inventory: Value,
     },
     List(Vec<DriveWorkspace>, Catalog),
     Status(DriveStatus),
@@ -134,9 +145,15 @@ impl Report {
                 row["boot_id"] = json!(boot);
                 return (row, failed);
             }
-            Self::Directory { host, present } => {
-                (json!({"host": host, "present": present}), "ok", false)
-            }
+            Self::Directory {
+                host,
+                present,
+                inventory,
+            } => (
+                json!({"host": host, "present": present,"catalog":inventory}),
+                "ok",
+                false,
+            ),
             Self::List(workspaces, catalog) => {
                 let projects = catalog
                     .entries
@@ -159,7 +176,15 @@ impl Report {
                 } else {
                     "unknown"
                 };
-                (json!(status), outcome, failed)
+                let mut row = json!(status);
+                if let Some(profile) = &status.profile {
+                    row["description"] = json!(format!(
+                        "{} on {label}. {}",
+                        status.directory,
+                        profile.describe()
+                    ));
+                }
+                (row, outcome, failed)
             }
             Self::Error {
                 unknown,
@@ -190,13 +215,24 @@ pub(super) fn run(command: &Command) -> CliResult<i32> {
         println!("{}", json!(result));
         return Ok(0);
     };
+    let action = action.as_ref();
     let paths = AppPaths::resolve_with_config()?;
     let fleet = fleet::load(&paths)?;
     let here = fleet.local_label.as_str();
     let remote_row = |m: &shepr_config::MachineConfig| {
         let report = remote(&paths, m, action);
-        if let (Action::Project(name), Report::Directory { host, present }) = (action, &report) {
-            return project::preview(m.label.as_str(), name, host, *present);
+        if let (
+            Action::Project(name),
+            Report::Directory {
+                host,
+                present,
+                inventory,
+            },
+        ) = (action, &report)
+        {
+            let (mut row, error) = project::preview(m.label.as_str(), name, host, *present);
+            row["catalog"] = inventory.clone();
+            return (row, error);
         }
         report.render(m.label.as_str(), false)
     };
@@ -254,6 +290,8 @@ impl Action {
                 let project = project_path(home.as_path(), &params.project)
                     .ok_or("invalid project name or conflicting project paths")?;
                 Method::DriveStart(DriveStart {
+                    profile: params.profile.clone(),
+                    expected_profile: params.expected_profile.clone(),
                     agent: params.agent,
                     project,
                     text: params.text.clone(),
@@ -274,13 +312,19 @@ fn project_path(home: &std::path::Path, name: &str) -> Option<String> {
 
 fn local(paths: &AppPaths, action: &Action) -> Report {
     if let Action::Project(name) = action {
-        let Some(path) = paths
-            .home_dir()
-            .and_then(|home| project_path(home.as_path(), name))
-        else {
+        let Some(home) = paths.home_dir() else {
+            return Report::failed("missing HOME");
+        };
+        let mut c = Catalog::inventory(home.as_path());
+        let Some(path) = c.resolve(home.as_path(), name) else {
             return Report::failed("invalid project name or conflicting project paths");
         };
-        return project::directory(std::path::Path::new(&path));
+        let mut report = project::directory(&path);
+        if let Report::Directory { inventory, .. } = &mut report {
+            c.entries.retain(|n, _| n == name);
+            *inventory = json!(c);
+        }
+        return report;
     }
     let method = match action.method(paths) {
         Ok(method) => method,
@@ -327,7 +371,7 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
                             unknown: vec!["home".into()],
                             ..Catalog::default()
                         },
-                        |home| Catalog::local(home.as_path()),
+                        |home| Catalog::inventory(home.as_path()),
                     ),
                 );
             }
@@ -369,6 +413,38 @@ fn check(status: DriveStatus, submission: &str, expired: bool) -> Option<Report>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_profile_survives_the_target_hop() {
+        let file = std::path::Path::new("notes").join("todo.md");
+        let text = format!("read {} and get to work on FOO", file.display());
+        let task = text.as_str();
+        let matches = super::super::spec::drive_command()
+            .try_get_matches_from([
+                "drive",
+                "start",
+                "--agent",
+                "codex",
+                "--profile",
+                "write-l4",
+                "--",
+                "dm6",
+                "straumr",
+                task,
+            ])
+            .expect("profile");
+        let Some(Command::Call { machine, action }) = parse(&matches) else {
+            panic!("start")
+        };
+        assert_eq!(machine.as_deref(), Some("dm6"));
+        let Action::Start(p) = serde_json::from_value(json!(action)).expect("target") else {
+            panic!("start")
+        };
+        assert_eq!(p.project, "straumr");
+        assert_eq!(p.profile.as_deref(), Some("write-l4"));
+        assert_eq!(p.agent, DriveAgent::Codex);
+        assert_eq!(p.text, task);
+    }
 
     #[test]
     fn refusal_survives_discovery_and_unknown_delivery() {
@@ -417,6 +493,7 @@ mod tests {
 
     fn observation() -> DriveStatus {
         DriveStatus {
+            profile: None,
             agent: None,
             directory: "project".into(),
             origin: None,
@@ -463,6 +540,8 @@ mod tests {
         assert!(error);
         assert_eq!(row["outcome"], "failed");
         let action = Action::Start(DriveStart {
+            profile: None,
+            expected_profile: None,
             agent: DriveAgent::Claude,
             project: "shepr".into(),
             text: "private".into(),

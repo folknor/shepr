@@ -15,7 +15,7 @@ impl Desktop {
     }
 
     pub(crate) fn toggle_speech(&mut self, master: bool, cx: &mut Context<'_, Self>) {
-        if self.voice.recording.is_none() {
+        if self.voice.can_start() {
             self.start_voice(master, false, cx);
         } else if self
             .voice
@@ -60,7 +60,7 @@ impl Desktop {
     ) {
         if !window.is_window_active() {
             self.consumed_keys.clear();
-            self.voice.interrupted();
+            self.voice.inactive();
             return;
         }
         let master = self
@@ -81,7 +81,7 @@ impl Desktop {
         {
             Edge::None => return,
             Edge::Start(master) => {
-                if self.voice.recording.is_some()
+                if !self.voice.can_start()
                     || self.speech_destination(master).is_none()
                     || self.menus.open()
                     || self.usage_detail.is_some()
@@ -116,6 +116,10 @@ impl Desktop {
                 if let Some(target) = target
                     && let Some(r) = self.voice.recording.as_mut()
                 {
+                    r.route = self.display.nav.name_route(match &target {
+                        Target::Pane(d, _) => d.as_ref(),
+                        _ => None,
+                    });
                     r.master_key = master;
                     r.target = target;
                 } else {

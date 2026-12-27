@@ -1,0 +1,750 @@
+//! A setup owns its callback, input stream and lease. A candidate cannot
+//! replace the current setup or its preferences until the stream is ready.
+use super::*;
+use crate::input::commands::{LOCAL, TRANSCRIPT};
+use shepr_platform::ipc::{FlockLock, LockWait, acquire_flock_lock};
+use shepr_voice::{
+    Command, Event, Listening, Phrase, Probability, Scope, ThresholdSource, Voice, Wake,
+};
+use std::{io, path::Path, sync::mpsc, thread};
+use tokio::sync::mpsc as queue;
+
+pub(super) const WHEN: [&str; 3] = [
+    "Always",
+    "While something can be stopped",
+    "While dictating",
+];
+pub(super) fn actions() -> impl Iterator<Item = (&'static str, &'static str)> {
+    [
+        ("cancel", "Cancel this dictation"),
+        ("send", "Stop and send this dictation"),
+    ]
+    .into_iter()
+    .chain(
+        LOCAL
+            .iter()
+            .chain(TRANSCRIPT)
+            .filter(|c| c.2)
+            .map(|c| (c.0, c.1)),
+    )
+}
+pub(super) type Row = (u64, String, usize, String);
+#[derive(Clone)]
+pub(super) struct Choices {
+    pub model: String,
+    pub word: String,
+    pub cutoff: u8,
+    pub pane: bool,
+    pub rows: Vec<Row>,
+    pub device: Device,
+    pub english: bool,
+}
+fn filename(name: &str, ext: &str) -> bool {
+    Path::new(name).file_name().is_some_and(|n| n == name) && name.ends_with(ext)
+}
+impl Choices {
+    pub(super) fn load(problems: &mut Vec<String>) -> Self {
+        let (device, english) = preferences::load(problems);
+        let mut c = Self {
+            model: "nb-whisper-small-q5_0.bin".into(),
+            word: String::new(),
+            cutoff: 50,
+            pane: false,
+            rows: vec![],
+            device,
+            english,
+        };
+        if let Some((model, word, cutoff, pane, rows)) = preferences::read(
+            "speech.json",
+            |b| {
+                let data: (String, String, u8, bool, Vec<Row>) = serde_json::from_slice(b).ok()?;
+                (filename(&data.0, ".bin")
+                    && (data.1.is_empty() || filename(&data.1, ".onnx"))
+                    && (1..=100).contains(&data.2)
+                    && phrases(&data.4).is_ok())
+                .then_some(data)
+            },
+            problems,
+        ) {
+            (c.model, c.word, c.cutoff, c.pane, c.rows) = (model, word, cutoff, pane, rows);
+        }
+        c
+    }
+    fn save(&self) -> io::Result<()> {
+        preferences::write(
+            "speech.json",
+            &serde_json::to_vec(&(&self.model, &self.word, self.cutoff, self.pane, &self.rows))?,
+        )
+    }
+    pub(super) fn language(&self) -> Language {
+        if self.english {
+            Language::ENGLISH
+        } else {
+            Language::NORWEGIAN
+        }
+    }
+}
+pub(super) fn phrases(rows: &[Row]) -> Result<Vec<Phrase>, String> {
+    let mut result = Vec::<Phrase>::new();
+    for (id, text, when, action) in rows {
+        let scope = *[Scope::Always, Scope::Busy, Scope::Dictating]
+            .get(*when)
+            .ok_or("Unknown condition")?;
+        if !actions().any(|a| a.0 == action) {
+            return Err("Unknown action".into());
+        }
+        let p = Phrase::new(*id, scope, text).map_err(|e| e.to_string())?;
+        if result
+            .iter()
+            .enumerate()
+            .any(|(j, q)| q.id == *id || q.matches(text) || p.matches(&rows[j].1))
+        {
+            return Err("That phrase or a repetition is already in use.".into());
+        }
+        result.push(p);
+    }
+    Ok(result)
+}
+fn manifest(bytes: &[u8]) -> io::Result<Option<Probability>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| io::Error::other("Expected an object"))?;
+    object
+        .get("probability_cutoff")
+        .map(|n| {
+            let n: f32 = serde_json::from_value(n.clone())?;
+            Probability::new(n)
+                .filter(|_| n > 0.)
+                .ok_or_else(|| io::Error::other("Expected a cutoff above zero and at most one"))
+        })
+        .transpose()
+}
+
+struct Run {
+    id: u64,
+    life: Arc<Control>,
+    tx: mpsc::Sender<Command>,
+    thread: Option<thread::JoinHandle<()>>,
+    lease: Option<Arc<FlockLock>>,
+    choices: Choices,
+    busy_pending: usize,
+}
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.life.cancel();
+        if let Some(t) = self.thread.take() {
+            drop(t.join());
+        }
+    }
+}
+enum Signal {
+    Ready(Voice, bool, Option<f32>),
+    Audio(Event),
+    Failed(String),
+}
+type Message = (u64, Signal);
+#[derive(Default, PartialEq)]
+struct Work {
+    master: Option<(String, usize)>,
+    agent: Option<(shepr_client::WindowTarget, shepr_protocol::ClientShellAgent)>,
+    in_master: bool,
+}
+impl Work {
+    fn available(&self, action: &str) -> bool {
+        match action {
+            "interrupt_master" => self.master.is_some(),
+            "interrupt" if self.in_master => self.master.is_some(),
+            "interrupt_agent" | "interrupt" => self.agent.is_some(),
+            _ => self.master.is_some() || self.agent.is_some(),
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Listener {
+    next: u64,
+    run: Option<Run>,
+    pending: Option<Run>,
+    events: Option<queue::UnboundedSender<Message>>,
+    busy: Work,
+    pub error: String,
+    pub enabled: bool,
+    pub override_value: Option<f32>,
+    pub levels: Option<tokio::sync::watch::Sender<meter::Levels>>,
+}
+impl Listener {
+    pub(super) fn load(problems: &mut Vec<String>) -> Self {
+        let enabled = preferences::read("listening", |b| serde_json::from_slice(b).ok(), problems)
+            .unwrap_or(false);
+        Self {
+            enabled,
+            ..Default::default()
+        }
+    }
+    pub(super) fn remember(&mut self, on: bool) {
+        self.enabled = on;
+        if preferences::write("listening", if on { b"true" } else { b"false" }).is_err() {
+            self.error = "Cannot save listening choice. Check state directory.".into();
+        }
+    }
+    pub(super) fn active(&self) -> bool {
+        self.run.is_some()
+    }
+    pub(super) fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub(super) fn open(&self) -> bool {
+        self.active() || self.pending.as_ref().is_some_and(|p| p.lease.is_some())
+    }
+    pub(super) fn send(&self, cmd: Command) -> bool {
+        self.run.as_ref().is_some_and(|r| r.tx.send(cmd).is_ok())
+    }
+    fn busy(&self) -> bool {
+        self.busy.available("")
+    }
+}
+fn lock() -> Result<Arc<FlockLock>, String> {
+    let path = preferences::path("listener.lock").map_err(|e| e.to_string())?;
+    acquire_flock_lock(&path, LockWait::FailIfHeld)
+        .map(Arc::new)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                "Another window is listening. Turn it off there first.".into()
+            } else {
+                format!("Cannot lock microphone. {e}")
+            }
+        })
+}
+impl Desktop {
+    fn work(&self) -> Work {
+        Work {
+            master: self.master.working_revision(),
+            agent: self
+                .display
+                .destination()
+                .filter(|_| !self.master.open)
+                .and_then(|d| self.display.nav.working_agent(d)),
+            in_master: self.master.open,
+        }
+    }
+    pub(crate) fn interrupt_work(&mut self, name: &str, cx: &mut Context<'_, Self>) {
+        let work = self.work();
+        if name == "interrupt_master" || (name == "interrupt" && work.in_master) {
+            if !work
+                .master
+                .is_some_and(|(id, revision)| self.master.interrupt(id, revision))
+            {
+                self.voice
+                    .notify_briefly("No interruptible Master turn", cx);
+            }
+        } else if let Some((target, agent)) = work.agent {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let id = self.voice.request_id();
+            drop(self.actions.send(Action::Interrupt(target, agent, id, tx)));
+            cx.spawn(async move |this, cx| {
+                let answer = tokio::select! {
+                    r=rx=>r.ok(),
+                    _=cx.background_executor().timer(crate::limits::VOICE_REPLY_WAIT)=>None,
+                };
+                let _updated = this.update(cx, |d, cx| {
+                    let message = match answer {
+                        Some(r) if r.sent => "Agent interrupt queued".into(),
+                        Some(r) => {
+                            format!("Agent interrupt refused. {}", r.reason.unwrap_or_default())
+                        }
+                        None => "Agent interrupt delivery unknown".to_string(),
+                    };
+                    d.voice.notify_briefly(message, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.voice
+                .notify_briefly("No working agent in the focused pane", cx);
+        }
+        cx.notify();
+    }
+    pub(crate) fn listen_events(&mut self, w: &gpui::Window, cx: &mut Context<'_, Self>) {
+        self.sync_prompt(cx);
+        if !self.voice.listener.open() && self.voice.listener.events.is_some() {
+            return;
+        }
+        let busy = self.work();
+        let l = &mut self.voice.listener;
+        if l.busy != busy {
+            let old = l.busy();
+            l.busy = busy;
+            let busy = l.busy();
+            for r in l.run.iter_mut().chain(&mut l.pending) {
+                if old && busy {
+                    r.busy_pending += 1;
+                    drop(r.tx.send(Command::Busy(false)));
+                }
+                r.busy_pending += 1;
+                drop(r.tx.send(Command::Busy(busy)));
+            }
+        }
+        if l.events.is_some() {
+            return;
+        }
+        let (tx, mut rx) = queue::unbounded_channel();
+        l.events = Some(tx);
+        if l.enabled {
+            if self.voice.choices.word.is_empty() && self.voice.choices.rows.is_empty() {
+                l.error = "Choose a wake word or add a phrase in Settings.".into();
+            } else {
+                self.configure(self.voice.choices.clone(), true, cx);
+            }
+        }
+        cx.spawn_in(w, async move |this, cx| {
+            while let Some((id, msg)) = rx.recv().await {
+                if this
+                    .update_in(cx, |d, w, cx| d.listener_event(id, msg, w, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn configure(&mut self, choices: Choices, on: bool, cx: &mut Context<'_, Self>) {
+        cx.notify();
+        let v = &mut self.voice;
+        let l = &mut v.listener;
+        if l.loading() || v.recording.is_some() || !v.finishing.is_empty() {
+            l.error = "Wait for the current operation to finish.".into();
+            return;
+        }
+        let lease = if on {
+            match l
+                .run
+                .as_ref()
+                .and_then(|r| r.lease.clone())
+                .map_or_else(lock, Ok)
+            {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    l.error = e;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let Some(events) = l.events.clone() else {
+            return;
+        };
+        l.error.clear();
+        l.next += 1;
+        let id = l.next;
+        let (tx, rx) = mpsc::channel();
+        let life = Arc::new(Control::default());
+        let lifetime = Arc::clone(&life);
+        let c = choices.clone();
+        let busy = l.busy();
+        let engine = v.worker.prepare(c.model.clone());
+        let thread = thread::spawn(move || {
+            let publish = |msg| {
+                drop(events.send((id, msg)));
+            };
+            let setup = || -> Result<(), String> {
+                let voice = engine
+                    .recv()
+                    .map_err(|_| "Speech worker stopped.")?
+                    .map_err(|e|{
+                        let why=if e.contains("silero_vad"){"Silero is missing or damaged. Run python3 reference/voice/install.py vad."}
+                        else if e.contains("unsupported")||e.contains("SHA-256"){"The file is damaged or is not a supported NbAiLab q5_0 model."}
+                        else if e.contains("No such file"){"The file is missing."}
+                        else{"Check that the file is readable and there is enough memory."};
+                        format!("Cannot load {}. {why} Kept the previous model.",c.model)
+                    })?;
+                if !on {
+                    publish(Signal::Ready(voice, false, None));
+                    return Ok(());
+                }
+                let wake = if c.word.is_empty() {
+                    None
+                } else {
+                    let path = worker::root()?.join("wake_word").join(&c.word);
+                    Some(
+                        Wake::load(
+                            &path,
+                            Probability::new(f32::from(c.cutoff) / 100.),
+                            manifest,
+                        )
+                        .map_err(|e| format!("Cannot load {}. {e:#}", c.word))?,
+                    )
+                };
+                let threshold = wake.as_ref().and_then(|w| match w.threshold {
+                    ThresholdSource::Manifest(p) => Some(p.get()),
+                    _ => None,
+                });
+                let listener =
+                    Listening::new(voice.clone(), c.language(), wake, phrases(&c.rows)?, busy)
+                        .map_err(|e| e.to_string())?;
+                listener
+                    .run(&c.device.source, &lifetime, &rx, |e| match e {
+                        Event::Ready { fallback } => {
+                            publish(Signal::Ready(voice.clone(), fallback, threshold));
+                        }
+                        other => publish(Signal::Audio(other)),
+                    })
+                    .map_err(|_| {
+                        "Listening stopped. Check the microphone and try again.".to_owned()
+                    })
+            };
+            if let Err(e) = setup() {
+                publish(Signal::Failed(e));
+            }
+        });
+        l.pending = Some(Run {
+            id,
+            life,
+            tx,
+            thread: Some(thread),
+            lease,
+            busy_pending: 0,
+            choices,
+        });
+    }
+
+    pub(super) fn off(&mut self, cx: &mut Context<'_, Self>) {
+        self.stop_listener(cx);
+        self.voice.listener.remember(false);
+    }
+    fn stop_listener(&mut self, cx: &mut Context<'_, Self>) {
+        let v = &mut self.voice;
+        for r in v.listener.run.iter().chain(&v.listener.pending) {
+            r.life.cancel();
+        }
+        v.listener.pending = None;
+        if v.listener.run.take().is_some() {
+            v.interrupted();
+            v.recording = None;
+            v.text.clear();
+            v.listener.levels = None;
+        }
+        v.listener.error.clear();
+        v.listener.override_value = None;
+        v.panel.cancel_trial();
+        cx.notify();
+    }
+
+    fn listener_event(
+        &mut self,
+        id: u64,
+        msg: Signal,
+        w: &mut gpui::Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let work = self.work();
+        let popup = self.popup_open();
+        let v = &mut self.voice;
+        if v.listener.pending.as_ref().is_some_and(|p| p.id == id) {
+            let Some(run) = v.listener.pending.take() else {
+                return;
+            };
+            match msg {
+                Signal::Ready(engine, fallback, threshold) => {
+                    if v.recording.is_some() || !v.finishing.is_empty() {
+                        v.listener.error = "Recording in progress. Retry the change.".into();
+                        cx.notify();
+                        return;
+                    }
+                    let c = run.choices.clone();
+                    let mic = c.device.source != v.device.source;
+                    let language = c.english != v.english;
+                    let changed = c.model != v.choices.model
+                        || c.word != v.choices.word
+                        || c.cutoff != v.choices.cutoff
+                        || c.pane != v.choices.pane
+                        || c.rows != v.choices.rows;
+                    v.worker.adopt(c.model.clone(), engine);
+                    v.device = c.device.clone();
+                    v.english = c.english;
+                    v.missing = fallback;
+                    v.choices = c;
+                    v.listener.override_value = threshold;
+                    if run.lease.is_some() {
+                        v.listener.run = Some(run);
+                        v.names.wake = None;
+                    }
+                    if changed {
+                        v.save_choices();
+                    }
+                    if mic || language {
+                        self.remember_voice(mic, cx);
+                    }
+                }
+                Signal::Failed(error) => v.listener.error = error,
+                Signal::Audio(_) => {
+                    v.listener.pending = Some(run);
+                    return;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if !v.listener.run.as_ref().is_some_and(|r| r.id == id) {
+            return;
+        }
+        let e = match msg {
+            Signal::Failed(error) => {
+                self.stop_listener(cx);
+                self.voice.listener.error = error;
+                self.voice
+                    .notify_briefly("Listening stopped. Check microphone in Settings.", cx);
+                return;
+            }
+            Signal::Ready(..) => return,
+            Signal::Audio(e) => e,
+        };
+        // A previous final may arrive after a new wake or press. Never
+        // use the new draft, meter or destination for the older control.
+        if let Event::Finished(control, _) | Event::DictationFailed(control) = &e
+            && let Some(i) = v
+                .finishing
+                .iter()
+                .position(|r| Arc::ptr_eq(&r.control, control))
+        {
+            let earlier = v.finishing.remove(i);
+            if let Event::Finished(_, outcome) = e {
+                let draft = std::mem::take(&mut v.text);
+                self.complete_voice(earlier, String::new(), Issue::Temporary, Ok(outcome), cx);
+                self.voice.text = draft;
+            } else {
+                v.notify_briefly("Dictation failed. Nothing sent.", cx);
+            }
+            cx.notify();
+            return;
+        }
+        let failed = matches!(e, Event::DictationFailed(_));
+        let same = |control: &Arc<Control>| {
+            v.recording
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(&r.control, control) && !r.cancelled)
+        };
+        match e {
+            Event::BusyApplied => {
+                if let Some(run) = &mut v.listener.run {
+                    run.busy_pending = run.busy_pending.saturating_sub(1);
+                }
+                return;
+            }
+            Event::Wake(control) => {
+                let master = !v.choices.pane;
+                if self.settings.open
+                    || (!master
+                        && (self.menus.open()
+                            || popup
+                            || self.usage_detail.is_some()
+                            || self.display.dialog.is_some()
+                            || self.display.question.is_some()
+                            || self.master.open))
+                    || !self.voice.can_start()
+                    || self.voice.picker.is_some()
+                {
+                    control.cancel();
+                    self.voice.notify_briefly(
+                        if self.settings.open {
+                            "Wake paused in Settings"
+                        } else if self.master.open && !master {
+                            "Wake needs a visible pane"
+                        } else {
+                            "Wake unavailable. Finish the open dialog or recording."
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.begin_voice(master, false, Some(Arc::clone(&control)), cx);
+                if !self
+                    .voice
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(&r.control, &control))
+                {
+                    control.cancel();
+                }
+            }
+            Event::Level(level) => {
+                if v.recording.is_some()
+                    && let Some(levels) = &v.listener.levels
+                {
+                    worker::level_history(levels, level);
+                }
+                return;
+            }
+            Event::Progress(control, p) if same(&control) => {
+                if matches!(p, Progress::Finalizing) {
+                    self.finish_voice();
+                }
+                self.voice_update(Update::Live(p), cx);
+            }
+            Event::Finished(control, outcome) if same(&control) => {
+                if v.recording.as_ref().is_some_and(|r| r.wake) {
+                    self.finish_voice();
+                }
+                self.voice_update(
+                    Update::Done(Ok(outcome), String::new(), Issue::Temporary),
+                    cx,
+                );
+            }
+            Event::Finished(control, _) | Event::DictationFailed(control)
+                if v.recording
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(&r.control, &control)) =>
+            {
+                self.voice_update(
+                    Update::Done(Ok(Outcome::Cancelled), String::new(), Issue::Temporary),
+                    cx,
+                );
+                if failed {
+                    self.voice
+                        .notify_briefly("Dictation failed. Nothing sent.", cx);
+                }
+            }
+            Event::Phrase { id, recording } => {
+                if self.settings.open
+                    || popup
+                    || self.menus.open()
+                    || self.usage_detail.is_some()
+                    || v.picker.is_some()
+                    || self.display.dialog.is_some()
+                    || self.display.question.is_some()
+                {
+                    return;
+                }
+                let earlier = recording.as_ref().and_then(|control| {
+                    v.finishing
+                        .iter_mut()
+                        .find(|r| Arc::ptr_eq(&r.control, control))
+                });
+                let dictating = earlier.is_some() || recording.as_ref().is_some_and(same);
+                if recording.is_some() != dictating || (!dictating && v.recording.is_some()) {
+                    return;
+                }
+                let Some((_, _, scope, action)) = v.choices.rows.iter().find(|r| r.0 == id) else {
+                    return;
+                };
+                let interrupt = action.starts_with("interrupt");
+                if *scope == 2 && !dictating {
+                    return;
+                }
+                if (*scope == 1 || interrupt)
+                    && (v.listener.run.as_ref().is_none_or(|r| r.busy_pending > 0)
+                        || v.listener.busy != work
+                        || (*scope == 1 && !work.available(action)))
+                {
+                    if interrupt {
+                        v.notify_briefly("Interrupt skipped. Work changed or unavailable.", cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if let Some(earlier) = earlier {
+                    if action == "cancel" {
+                        earlier.stop(true);
+                    }
+                    return;
+                }
+                match action.clone().as_str() {
+                    "cancel" if dictating => v.cancel(),
+                    "send" if dictating => self.finish_voice(),
+                    name if TRANSCRIPT.iter().any(|c| c.0 == name && c.2) && self.master.open => {
+                        self.master.navigate_transcript(name, cx);
+                    }
+                    name if LOCAL.iter().any(|c| c.0 == name && c.2) => {
+                        self.local_command(name, w, cx);
+                    }
+                    _ => return,
+                }
+            }
+            Event::PhraseCheckSkipped => v.notify_briefly("Some phrase checks were skipped", cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+}
+impl Dictation {
+    pub(super) fn save_choices(&mut self) {
+        if let Err(e) = self.choices.save() {
+            self.listener.error = format!("Could not save speech settings. {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_implicit_actions_or_ambiguous_words() {
+        let mut rows = vec![(1, "Stopp!".to_string(), 2, "cancel".to_string())];
+        assert!(phrases(&rows).is_ok());
+        rows.push((2, "stopp stopp".into(), 1, "send".into()));
+        assert!(phrases(&rows).is_err());
+        rows[1].1 = "stopp nå".into();
+        assert!(phrases(&rows).is_ok());
+        for unsafe_action in ["paste", "close_pane", "approve", "restart", "future"] {
+            rows[1].3 = unsafe_action.into();
+            assert!(phrases(&rows).is_err());
+        }
+    }
+
+    #[test]
+    fn combined_interrupt_does_not_fall_back_to_hidden_master() {
+        let mut w = Work {
+            master: Some(("chat".to_owned(), 7)),
+            ..Default::default()
+        };
+        assert!(!w.available("interrupt"));
+        assert!(w.available("interrupt_master"));
+        w.in_master = true;
+        assert!(w.available("interrupt"));
+        assert!(!w.available("interrupt_agent"));
+    }
+
+    #[test]
+    fn only_positive_top_level_manifest_cutoffs() -> io::Result<()> {
+        assert_eq!(
+            manifest(br#"{"probability_cutoff":0.7}"#)?,
+            Probability::new(0.7)
+        );
+        assert_eq!(manifest(br#"{"micro":{"probability_cutoff":1}}"#)?, None);
+        for bad in ["0", "-1", "2", "null", "false", "[]"] {
+            assert!(manifest(format!(r#"{{"probability_cutoff":{bad}}}"#).as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_listener_and_separate_preferences() -> Result<(), String> {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("XDG_STATE_HOME", env.path().join("state"));
+        let lease = lock()?;
+        assert!(lock().is_err());
+        drop(lease);
+        drop(lock()?);
+        let mut issues = vec![];
+        let mut listener = Listener::load(&mut issues);
+        assert!(!listener.enabled);
+        listener.remember(true);
+        assert!(Listener::load(&mut issues).enabled);
+        listener.remember(false);
+        assert!(!Listener::load(&mut issues).enabled);
+        let mut c = Choices::load(&mut issues);
+        assert!(c.rows.is_empty() && !c.pane && c.word.is_empty());
+        c.rows.push((7, "stopp".into(), 2, "cancel".into()));
+        c.save().map_err(|e| e.to_string())?;
+        assert_eq!(Choices::load(&mut issues).rows, c.rows);
+        preferences::write("speech.json", b"[]").map_err(|e| e.to_string())?;
+        assert!(Choices::load(&mut issues).rows.is_empty());
+        assert_eq!(issues.len(), 1);
+        Ok(())
+    }
+}

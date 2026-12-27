@@ -13,6 +13,10 @@ pub enum DriveAgent {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile: Option<LaunchProfile>,
     #[serde(default)]
     pub agent: DriveAgent,
     pub project: String,
@@ -43,6 +47,8 @@ pub struct DriveObservation {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<LaunchProfile>,
     pub agent: Option<shepr_agent::Agent>,
     pub directory: String,
     /// Original drive start receipt, stable through follow-ups to that session.
@@ -103,6 +109,27 @@ super::master::opaque!(
     DriveWorkspace,
     DrivePane
 );
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchProfile {
+    pub name: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub sandbox: Option<String>,
+    pub comment: Option<String>,
+}
+impl LaunchProfile {
+    pub fn describe(&self) -> String {
+        format!(
+            "Profile {}, model {}, effort {}, sandbox {}. {}",
+            self.name,
+            self.model.as_deref().unwrap_or("agent default"),
+            self.effort.as_deref().unwrap_or("agent default"),
+            self.sandbox.as_deref().unwrap_or("not applicable"),
+            self.comment.as_deref().unwrap_or("")
+        )
+    }
+}
 
 #[cfg(test)]
 mod tests {

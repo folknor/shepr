@@ -1,0 +1,727 @@
+//! Whole utterances only. The room estimate and isolated stopp pass are
+//! adapted from the owner's fylgja voice segment.rs and worker/monitor.rs.
+use super::limits::*;
+use super::*;
+use roest::roest_whisper::{BeamWidth, Cancel, PreparedOptions, TemperatureLadder};
+use roest::transcribe::Cleaner;
+use roest::vad::{FRAME_SAMPLES, Verdict};
+use std::collections::VecDeque;
+use std::thread::JoinHandle;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Always,
+    Busy,
+    Dictating,
+}
+
+impl Scope {
+    fn active(self, busy: bool, dictating: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Busy => busy,
+            Self::Dictating => dictating,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Phrase {
+    pub id: u64,
+    pub scope: Scope,
+    words: String,
+}
+
+fn normalize(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl Phrase {
+    pub fn new(id: u64, scope: Scope, text: &str) -> Result<Self> {
+        let words = normalize(text);
+        ensure!(!words.is_empty(), "phrase needs a letter or digit");
+        // Normalized forms of roest 0.1.0 transcribe/filter.rs. Reject
+        // punctuation variants too since Whisper supplies punctuation.
+        let t = text.trim();
+        ensure!(
+            !matches!(
+                words.as_str(),
+                "thank you"
+                    | "thank you for watching"
+                    | "thanks for watching"
+                    | "subscribe"
+                    | "like and subscribe"
+                    | "please subscribe"
+                    | "takk for at du så på"
+                    | "teksting av nicolai winther"
+                    | "undertekster av ai media"
+                    | "you"
+            ) && !(t.len() < 30
+                && ((t.starts_with('[') && t.ends_with(']'))
+                    || (t.starts_with('(') && t.ends_with(')')))),
+            "Whisper cleanup can remove this phrase"
+        );
+        Ok(Self { id, scope, words })
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        self.accepts(&normalize(text))
+    }
+
+    fn accepts(&self, mut heard: &str) -> bool {
+        for _ in 0..4 {
+            if heard == self.words {
+                return true;
+            }
+            let Some(rest) = heard
+                .strip_prefix(&self.words)
+                .and_then(|s| s.strip_prefix(' '))
+            else {
+                return false;
+            };
+            heard = rest;
+        }
+        false
+    }
+}
+
+struct Decoder {
+    engine: Arc<Engine>,
+    cleaner: Cleaner,
+    greedy: PreparedOptions,
+    phrases: Vec<Phrase>,
+}
+
+// One running check and one replaceable slot. Bind each to its recording
+// before decoding so a late match cannot be assigned to the next hold.
+type Decode = Box<dyn FnOnce(&AtomicBool) -> Result<Option<u64>> + Send>;
+
+struct Check {
+    recording: Option<Arc<Control>>,
+    decode: Decode,
+}
+
+struct Running {
+    recording: Option<Arc<Control>>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Result<Option<u64>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Checks {
+    running: Option<Running>,
+    waiting: Option<Check>,
+    skipped: bool,
+    reported: bool,
+}
+
+fn cancelled(recording: &Option<Arc<Control>>) -> bool {
+    recording
+        .as_ref()
+        .is_some_and(|c| c.cancelled.load(Ordering::Relaxed))
+}
+
+impl Drop for Checks {
+    fn drop(&mut self) {
+        if let Some(job) = self.running.take() {
+            job.stop.store(true, Ordering::Relaxed);
+            drop(job.thread.join());
+        }
+    }
+}
+
+impl Checks {
+    fn submit(&mut self, check: Check) {
+        if self.running.is_some() {
+            self.skipped |= self.waiting.replace(check).is_some();
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let Check { recording, decode } = check;
+        match std::thread::Builder::new().spawn(move || decode(&flag)) {
+            Ok(thread) => {
+                self.running = Some(Running {
+                    recording,
+                    stop,
+                    thread,
+                });
+            }
+            Err(_) => self.skipped = true,
+        }
+    }
+
+    // A busy transition invalidates all outstanding targets. A new
+    // recording invalidates only checks of the room before it started.
+    fn invalidate(&mut self, all: bool) {
+        if let Some(job) = &self.running
+            && (all || job.recording.is_none())
+        {
+            job.stop.store(true, Ordering::Relaxed);
+        }
+        if all
+            || self
+                .waiting
+                .as_ref()
+                .is_some_and(|job| job.recording.is_none())
+        {
+            self.waiting = None;
+        }
+    }
+
+    pub(super) fn pending(&self, control: &Arc<Control>) -> bool {
+        let belongs = |recording: &Option<Arc<Control>>| {
+            recording.as_ref().is_some_and(|c| Arc::ptr_eq(c, control))
+        };
+        self.running
+            .as_ref()
+            .is_some_and(|job| !job.stop.load(Ordering::Relaxed) && belongs(&job.recording))
+            || self
+                .waiting
+                .as_ref()
+                .is_some_and(|job| belongs(&job.recording))
+    }
+
+    pub(super) fn poll(&mut self, wait: bool, publish: &mut impl FnMut(Event)) {
+        while let Some(job) = &self.running {
+            if cancelled(&job.recording) {
+                job.stop.store(true, Ordering::Relaxed);
+            }
+            if !wait && !job.thread.is_finished() {
+                break;
+            }
+            let Some(job) = self.running.take() else {
+                break;
+            };
+            let result = job.thread.join();
+            if !job.stop.load(Ordering::Relaxed) && !cancelled(&job.recording) {
+                match result {
+                    Ok(Ok(Some(id))) => publish(Event::Phrase {
+                        id,
+                        recording: job.recording,
+                    }),
+                    Ok(Ok(None)) => {}
+                    _ => self.skipped = true,
+                }
+            }
+            if let Some(next) = self.waiting.take()
+                && !cancelled(&next.recording)
+            {
+                self.submit(next);
+            }
+        }
+        if self.skipped && !self.reported {
+            self.reported = true;
+            publish(Event::PhraseCheckSkipped);
+        }
+    }
+}
+
+struct Sample {
+    samples: [f32; FRAME_SAMPLES],
+    energy: f32,
+    power: f32,
+    voiced: bool,
+}
+
+// Leave room for 256 ms of onset and 384 ms of trailing quiet. An
+// overlong utterance stays ineligible until a pause, even as history rolls.
+
+#[derive(Default)]
+struct Segment {
+    frames: usize,
+    speech: usize,
+    quiet: usize,
+    armed: bool,
+}
+
+impl Segment {
+    fn push(&mut self, voice: bool, quiet: bool) -> Option<usize> {
+        if quiet {
+            self.quiet += 1;
+        } else {
+            self.quiet = 0;
+        }
+        if self.frames > 0 || voice {
+            self.frames += 1;
+            self.speech += usize::from(voice);
+        }
+        if self.quiet < PAUSE {
+            return None;
+        }
+        let len = self.frames + PRE;
+        let valid = self.armed && self.speech >= 3 && len <= HISTORY;
+        self.frames = 0;
+        self.speech = 0;
+        self.armed = true;
+        valid.then_some(len)
+    }
+}
+
+pub(super) struct Monitor {
+    decoder: Arc<Decoder>,
+    frames: VecDeque<Sample>,
+    room: VecDeque<f32>,
+    segment: Segment,
+    pub(super) checks: Checks,
+    recording: Option<Arc<Control>>,
+    pub(super) busy: bool,
+}
+
+impl Monitor {
+    pub(super) fn new(
+        engine: Arc<Engine>,
+        language: Language,
+        phrases: Vec<Phrase>,
+    ) -> Result<Self> {
+        for (i, p) in phrases.iter().enumerate() {
+            ensure!(
+                !phrases[..i]
+                    .iter()
+                    .any(|q| q.id == p.id || q.accepts(&p.words) || p.accepts(&q.words)),
+                "duplicate phrase or id"
+            );
+        }
+        let cleaner = Cleaner::new(
+            &engine,
+            Policy {
+                language,
+                ..Policy::default()
+            }
+            .options(),
+        )?;
+        let greedy = engine.prepare_options(
+            Policy {
+                language,
+                beam: BeamWidth::GREEDY,
+                fallback: TemperatureLadder::OFF,
+                ..Policy::default()
+            }
+            .options(),
+        )?;
+        Ok(Self {
+            decoder: Arc::new(Decoder {
+                engine,
+                cleaner,
+                greedy,
+                phrases,
+            }),
+            frames: VecDeque::new(),
+            room: VecDeque::new(),
+            segment: Segment::default(),
+            checks: Checks::default(),
+            recording: None,
+            busy: false,
+        })
+    }
+
+    pub(super) fn reset(&mut self, busy: bool, recording: Option<Arc<Control>>) {
+        if busy != self.busy || recording.is_some() {
+            self.checks.invalidate(busy != self.busy);
+        }
+        self.frames.clear();
+        self.segment = Segment {
+            armed: recording.is_some(),
+            ..Segment::default()
+        };
+        self.busy = busy;
+        self.recording = recording;
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.decoder
+            .phrases
+            .iter()
+            .any(|p| p.scope.active(self.busy, self.recording.is_some()))
+    }
+
+    fn threshold(&self) -> Option<f32> {
+        let end = self.room.len().checked_sub(32)?;
+        let recent = end.checked_sub(124)?;
+        let level = |start| {
+            let mut values: Vec<_> = self.room.range(start..end).copied().collect();
+            let index = values.len() * 9 / 10;
+            *values.select_nth_unstable_by(index, f32::total_cmp).1
+        };
+        Some(level(recent).min(level(0)) * 2.5)
+    }
+
+    pub(super) fn push(&mut self, frame: &[f32; FRAME_SAMPLES], verdict: Verdict) {
+        let voiced = verdict == Verdict::Speech;
+        let energy = frame.iter().map(|s| s * s).sum::<f32>();
+        let power = energy
+            + self
+                .frames
+                .iter()
+                .rev()
+                .take(6)
+                .map(|s| s.energy)
+                .sum::<f32>();
+        if self.frames.len() == HISTORY {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(Sample {
+            samples: *frame,
+            energy,
+            power,
+            voiced,
+        });
+        if self.room.len() == 1875 {
+            self.room.pop_front();
+        }
+        self.room.push_back(power);
+        if let Some(len) = self.segment.push(voiced, verdict == Verdict::Quiet) {
+            self.check(len);
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        // Key up supplies the right boundary when it precedes the pause.
+        let len = self.segment.frames + PRE;
+        if self.segment.armed && self.segment.speech >= 3 && len <= HISTORY {
+            self.check(len);
+        }
+    }
+
+    fn check(&mut self, len: usize) {
+        let start = self.frames.len().saturating_sub(len);
+        let window = self.frames.range(start..);
+        let threshold = self.threshold();
+        let busy = self.busy;
+        let dictating = self.recording.is_some();
+        if !busy
+            && !dictating
+            && threshold.is_some_and(|t| {
+                window.clone().filter(|s| s.power > t).count() < 4
+                    || window.clone().rev().take(4).any(|s| s.power > t)
+            })
+        {
+            return;
+        }
+        let audio: Vec<_> = window.flat_map(|f| f.samples).collect();
+        let decoder = Arc::clone(&self.decoder);
+        let peak = if busy
+            && decoder
+                .phrases
+                .iter()
+                .any(|p| p.words == "stopp" && p.scope.active(busy, dictating))
+        {
+            self.peak(start, threshold)
+        } else {
+            None
+        };
+        self.checks.submit(Check {
+            recording: self.recording.as_ref().map(Arc::clone),
+            decode: Box::new(move |flag| {
+                let stopped = || flag.load(Ordering::Relaxed);
+                let cancel = Cancel::when(&stopped);
+                let text = decoder
+                    .cleaner
+                    .transcribe(&decoder.engine, &audio, cancel, &mut |_| {})
+                    .map_err(|_| anyhow::anyhow!("phrase decode failed"))?;
+                let words = normalize(&text);
+                let active = || {
+                    decoder
+                        .phrases
+                        .iter()
+                        .filter(|p| p.scope.active(busy, dictating))
+                };
+                if let Some(p) = active().find(|p| p.accepts(&words)) {
+                    return Ok(Some(p.id));
+                }
+                // Never reinterpret a known confusable or extract an order
+                // from a longer reading.
+                if let Some(peak) = peak
+                    && !words.contains(' ')
+                    && !matches!(words.as_str(), "stokk" | "stoppe" | "busstopp")
+                    && decode_peak(&decoder, &peak, cancel)
+                        .map_err(|_| anyhow::anyhow!("syllable decode failed"))?
+                {
+                    return Ok(active().find(|p| p.words == "stopp").map(|p| p.id));
+                }
+                Ok(None)
+            }),
+        });
+    }
+
+    fn peak(&self, start: usize, threshold: Option<f32>) -> Option<Vec<f32>> {
+        let index = (start..self.frames.len())
+            .max_by(|a, b| self.frames[*a].energy.total_cmp(&self.frames[*b].energy))?;
+        if index < 21
+            || index + 10 >= self.frames.len()
+            || threshold.is_none_or(|t| self.frames[index + 3].power > t * 50.)
+        {
+            return None;
+        }
+        if self
+            .frames
+            .range(start..)
+            .enumerate()
+            .any(|(i, s)| s.voiced && (start + i).abs_diff(index) > 10)
+        {
+            return None;
+        }
+        self.isolated_word(index - 21)
+    }
+    fn isolated_word(&self, start: usize) -> Option<Vec<f32>> {
+        // At 32 ms/frame, wait 320 ms past the peak. Require a single
+        // syllable about 10 dB over its surroundings, including a quiet
+        // ending so we don't cut a word like "stoppe" in two.
+
+        let peak = self.frames[start + PEAK].energy;
+        if peak < 0.001 {
+            return None;
+        }
+        let mut background = 0.;
+        for (i, heard) in self.frames.range(start..start + SPAN).enumerate() {
+            if !(PEAK - RADIUS..=PEAK + RADIUS).contains(&i) {
+                if heard.energy * 2.5 > peak {
+                    return None;
+                }
+                background += heard.energy;
+            } else if heard.energy > peak {
+                return None;
+            }
+        }
+        if background * 10. > peak * SURROUNDINGS as f32 {
+            return None;
+        }
+        // A quiet gap elsewhere in the window can make a TV syllable look
+        // prominent. Require at least 9 dB over every 96 ms stretch on
+        // either side of the vowel before isolating it from its context.
+        for shoulder in [PEAK - LEAD..PEAK - 2, PEAK + 3..SPAN] {
+            for i in shoulder.start..=shoulder.end - 3 {
+                let power: f32 = (i..i + 3).map(|j| self.frames[start + j].energy).sum();
+                if power * 8. > peak * 3. {
+                    return None;
+                }
+            }
+        }
+        Some(
+            self.frames
+                .range(start + PEAK - LEAD..start + SPAN)
+                .flat_map(|f| f.samples)
+                .collect(),
+        )
+    }
+}
+
+fn is_stop(text: &str) -> bool {
+    text.trim_matches(|c: char| !c.is_alphanumeric())
+        .eq_ignore_ascii_case("stopp")
+}
+
+/// Keep the vowel intact. Where the TV can be louder than the initial
+/// /s/ and final burst, use a high-pass filter (successive differences
+/// divided by their maximum gain). Crossfade over 25 ms to avoid clicks.
+fn focus<const ORDER: usize>(audio: &[f32], center: f32, fade_end: bool) -> Vec<f32> {
+    let mut differences = [0.; ORDER];
+    audio
+        .iter()
+        .enumerate()
+        .map(|(i, &sample)| {
+            let mut high = sample;
+            for last in &mut differences {
+                let previous = std::mem::replace(last, high);
+                high -= previous;
+            }
+            let distance = i as f32 - center;
+            // Full band within 60 ms of center, high frequencies only beyond 85 ms.
+            let weight = ((1360. - distance.abs()) / 400.).clamp(0., 1.);
+            let fade = if fade_end {
+                ((2560. - distance) / 800.).clamp(0., 1.)
+            } else {
+                1.
+            };
+            (sample * weight + high * (1. - weight) / (1 << ORDER) as f32) * fade
+        })
+        .collect()
+}
+
+fn decode_peak(decoder: &Decoder, audio: &[f32], cancel: Cancel<'_>) -> Result<bool> {
+    let submitted = std::time::Instant::now();
+    let middle = LEAD * FRAME_SAMPLES + FRAME_SAMPLES / 2;
+    let first = decoder
+        .engine
+        .transcribe(
+            &focus::<3>(audio, middle as f32, false),
+            &decoder.greedy,
+            cancel,
+        )?
+        .transcript
+        .text();
+    if is_stop(&first) {
+        return Ok(true);
+    }
+    // A peak on a frame boundary can leave part of the vowel under the
+    // filter. Recenter on its energy, more strongly suppress the TV and
+    // fade back to silence by 160 ms after the vowel. While a final has
+    // the engine the first pass alone can take a second, and a late stop
+    // is better than none.
+    let expired = || cancel.check().is_err() || submitted.elapsed() >= limits::CHECK_TIMEOUT;
+    if expired() {
+        return Ok(false);
+    }
+    // The peak itself is non-silent and wholly within this +/-80 ms range.
+    let mut total = 0.;
+    let mut weighted = 0.;
+    for (i, &sample) in audio.iter().enumerate() {
+        if i.abs_diff(middle) < 1280 {
+            let energy = sample * sample;
+            total += energy;
+            weighted += i as f32 * energy;
+        }
+    }
+    let retry = focus::<4>(audio, weighted / total, true);
+    match decoder
+        .engine
+        .transcribe(&retry, &decoder.greedy, Cancel::when(&expired))
+    {
+        Ok(result) => Ok(is_stop(&result.transcript.text())),
+        Err(roest::roest_whisper::Error::Cancelled) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overload_keeps_running_and_latest_and_warns_once() -> Result<()> {
+        let mut checks = Checks::default();
+        let first = Arc::new(Control::default());
+        let next = Arc::new(Control::default());
+        let (send, receive) = std::sync::mpsc::channel();
+        checks.submit(Check {
+            recording: Some(Arc::clone(&first)),
+            decode: Box::new(move |_| {
+                receive.recv()?;
+                Ok(Some(1))
+            }),
+        });
+        for id in 2..=8 {
+            checks.submit(Check {
+                recording: Some(Arc::clone(&next)),
+                decode: Box::new(move |_| Ok(Some(id))),
+            });
+        }
+        let mut ids = Vec::new();
+        let mut warnings = 0;
+        let mut publish = |event| match event {
+            Event::PhraseCheckSkipped => warnings += 1,
+            Event::Phrase {
+                id,
+                recording: Some(control),
+            } => {
+                assert!(Arc::ptr_eq(&control, if id == 1 { &first } else { &next }));
+                ids.push(id);
+            }
+            _ => panic!("unexpected event"),
+        };
+        checks.poll(false, &mut publish);
+        send.send(())?;
+        checks.poll(true, &mut publish);
+        checks.submit(Check {
+            recording: None,
+            decode: Box::new(|_| bail!("decoder failed")),
+        });
+        checks.submit(Check {
+            recording: Some(Arc::clone(&next)),
+            decode: Box::new(|_| Ok(Some(9))),
+        });
+        checks.poll(true, &mut publish);
+        assert_eq!(ids, [1, 8, 9]);
+        assert_eq!(warnings, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_check_alone_reports_a_skip() {
+        let mut checks = Checks::default();
+        checks.submit(Check {
+            recording: None,
+            decode: Box::new(|_| bail!("decoder failed")),
+        });
+        let mut warnings = 0;
+        checks.poll(true, &mut |event| {
+            assert!(matches!(event, Event::PhraseCheckSkipped));
+            warnings += 1;
+        });
+        assert_eq!(warnings, 1);
+    }
+
+    #[test]
+    fn exact_words_only() -> Result<()> {
+        let p = Phrase::new(4, Scope::Always, "Snu, på Øya! Æ")?;
+        assert!(p.matches("snu PÅ øya æ. Snu på Øya æ!"));
+        let p = Phrase::new(1, Scope::Busy, "stopp")?;
+        for text in ["STopP!", "stopp, stopp", "Stopp stopp stopp stopp"] {
+            assert!(p.matches(text));
+        }
+        for text in [
+            "stopp stopp stopp stopp stopp",
+            "busstopp",
+            "stoppe",
+            "ikke stopp",
+            "stokk",
+            "stå opp",
+            "stopp nå",
+        ] {
+            assert!(!p.matches(text));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validation_never_quotes_input() {
+        for text in [
+            "",
+            "?!",
+            "Thank you",
+            "you",
+            "subscribe!",
+            "[private]",
+            "Takk for at du så på",
+        ] {
+            let Err(e) = Phrase::new(3, Scope::Always, text) else {
+                panic!("invalid phrase accepted");
+            };
+            assert!(text.is_empty() || !format!("{e:?}").contains(text));
+        }
+    }
+
+    #[test]
+    fn scopes_are_independent() {
+        for busy in [true, false] {
+            for active in [true, false] {
+                assert!(Scope::Always.active(busy, active));
+                assert_eq!(Scope::Busy.active(busy, active), busy);
+                assert_eq!(Scope::Dictating.active(busy, active), active);
+            }
+        }
+    }
+
+    #[test]
+    fn no_tail_of_a_sentence_or_startup_fragment() {
+        let mut segment = Segment::default();
+        for expected in [false, true, false, true] {
+            let count = if !expected && segment.armed {
+                HISTORY
+            } else {
+                10
+            };
+            for _ in 0..count {
+                assert!(segment.push(true, false).is_none());
+            }
+            for _ in 1..PAUSE {
+                assert!(segment.push(false, true).is_none());
+            }
+            assert_eq!(segment.push(false, true).is_some(), expected);
+        }
+    }
+}

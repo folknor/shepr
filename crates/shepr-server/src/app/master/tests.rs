@@ -11,6 +11,8 @@ impl Service {
 
 pub(super) fn start() -> Action {
     Action::Start {
+        profile: None,
+        resolved: None,
         show: false,
         agent: Default::default(),
         machine: "desk".into(),
@@ -899,6 +901,8 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
         .expect("order");
     s.turn.routes.labels().expect("freeze");
     let order = |machine: &str| Action::Start {
+        profile: None,
+        resolved: None,
         show: false,
         agent: Default::default(),
         machine: machine.into(),
@@ -1484,4 +1488,304 @@ fn only_one_start_can_open_even_across_preflight_and_wait() {
             })
         );
     }
+}
+
+#[test]
+fn names_remote_profile_order() {
+    use shepr_api::schema::DriveStart;
+    use shepr_config::projects::Catalog;
+    use shepr_test_support::{
+        IsolatedEnv,
+        fixture::{Step, stand_in},
+    };
+    let env = IsolatedEnv::new();
+    let home = env.home();
+    let root = home.join("Programs/straumr");
+    std::fs::create_dir_all(root.join("notes")).expect("project");
+    let file = std::path::Path::new("notes").join("todo.md");
+    std::fs::write(root.join(&file), "").expect("file");
+    std::fs::create_dir_all(home.join(".config/hrafnar")).expect("registry");
+    std::fs::write(
+        home.join(".config/hrafnar/config.toml"),
+        r#"
+[profiles.write-l4]
+comment="Never use without explicit instructions from the user."
+[profiles.write-l4.codex]
+model="test-model"
+effort="high"
+sandbox="workspace-write"
+[profiles.write-l4.codex.env]
+PRIVATE="must stay private"
+"#,
+    )
+    .expect("config");
+    let catalog = Catalog::inventory(&home);
+    let order = format!(
+        "fire up a write-l4 on codex in straumr on dm6, tell it to read {} and get to work on FOO",
+        file.display()
+    );
+    let task = order.split_once("tell it to ").expect("task").1;
+    // The model boundary is a typed proposal, never a live model call.
+    let action:Action=serde_json::from_value(json!({"drive":"start","profile":"write-l4","agent":"codex","machine":"dm6","project":"straumr","text":task})).expect("proposal");
+    let listing =
+        report(json!({"machine":"dm6","workspaces":[],"projects":["straumr"],"catalog":catalog}));
+    let proposal = Event::Approval { action };
+    assert!(matches!(
+        policy::check(
+            proposal.clone(),
+            &[Event::Owner { text: task.into() }, listing.clone()],
+            false,
+            &mut None,
+            false
+        ),
+        Event::Answer { .. }
+    ));
+    for spoken in ["write l4", "write L 4", "write-l fire"] {
+        let owner = Event::Owner {
+            text: order.replace("write-l4", spoken),
+        };
+        assert!(matches!(
+            policy::check(
+                proposal.clone(),
+                &[owner, listing.clone()],
+                false,
+                &mut None,
+                false
+            ),
+            Event::Approval {
+                action: Action::Start {
+                    resolved: Some(_),
+                    ..
+                }
+            }
+        ));
+    }
+    let Event::Approval { action } = policy::check(
+        proposal,
+        &[
+            Event::Owner {
+                text: order.clone(),
+            },
+            listing,
+        ],
+        false,
+        &mut None,
+        false,
+    ) else {
+        panic!("approval")
+    };
+    let (description, _) = action.description();
+    for value in [
+        "dm6",
+        "straumr",
+        "write-l4",
+        "high",
+        "test-model",
+        "workspace-write",
+        "Never use",
+    ] {
+        assert!(description.contains(value));
+    }
+    assert!(!json!(catalog).to_string().contains("must stay private"));
+    let Action::Start {
+        agent,
+        project,
+        text,
+        profile,
+        resolved,
+        ..
+    } = action
+    else {
+        panic!("start")
+    };
+    let p = DriveStart {
+        agent,
+        project: catalog
+            .resolve(&home, &project)
+            .expect("path")
+            .display()
+            .to_string(),
+        text,
+        profile,
+        expected_profile: resolved,
+    };
+    let (id, args) = super::super::drive::test_arguments(&p, &catalog);
+    let program = stand_in(&home, "codex", &[Step::PrintArgs]);
+    let output = shepr_test_support::command_in_scratch(program, "profile")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .expect("fixture");
+    let expected = [
+        "--no-daemon",
+        "-c",
+        &shepr_integration::codex_drive_notify(),
+        "-c",
+        "approval_policy=\"never\"",
+        "-c",
+        "model_reasoning_summary=\"detailed\"",
+        "--sandbox",
+        "workspace-write",
+        "-m",
+        "test-model",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "--",
+        &format!("[shepr {id}] {task}"),
+        "",
+    ]
+    .join("\n");
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[tokio::test]
+async fn interrupt_is_bound_to_the_displayed_turn_and_preserves_resume() {
+    let dir = ScratchDir::new("master-stop");
+    let mut s = service(&dir);
+    let id = s.history.summary().id;
+    let stop = |revision| Command::Interrupt {
+        id: id.clone(),
+        revision,
+    };
+    assert!(s.dispatch(stop(0)).await.expect("idle").is_err());
+    s.advance(Event::Owner {
+        text: "first".into(),
+    })
+    .expect("owner");
+    assert!(
+        s.dispatch(Command::Interrupt {
+            id: "elsewhere".into(),
+            revision: 1
+        })
+        .await
+        .expect("wrong chat")
+        .is_err()
+    );
+    assert!(s.dispatch(stop(0)).await.expect("stale").is_err());
+    assert!(s.job.is_some());
+
+    // The call acknowledged this order, then proposed a start just as
+    // cancellation won the select. No action may escape completion.
+    let (tx, rx) = oneshot::channel();
+    s.turn.interrupt = Some(tx);
+    s.report = Some(
+        watch::channel(process::Call {
+            id: Some("saved".into()),
+            replayed: true,
+            ..Default::default()
+        })
+        .1,
+    );
+    s.job = Some(Box::pin(async move {
+        rx.await.expect("interrupt");
+        (Event::Running { action: start() }, vec![start()])
+    }));
+    let ResponseResult::MasterPage(page) =
+        s.dispatch(stop(1)).await.expect("request").expect("stop")
+    else {
+        panic!("page")
+    };
+    assert!(matches!(page.events.as_slice(),[Event::Answer{text}] if text.contains("owner")));
+    assert!(s.job.is_none());
+    drop(s);
+    let mut s = service(&dir);
+    assert_eq!(s.history.session().id.as_deref(), Some("saved"));
+    assert!(s.history.summary().state == State::Idle);
+    s.request(Command::Say {
+        id: id.clone(),
+        revision: 2,
+        accounts: vec![],
+        text: "second".into(),
+    })
+    .expect("request")
+    .expect("new order");
+    assert!(s.dispatch(stop(1)).await.expect("late stop").is_err());
+    assert!(s.job.is_some());
+    let input = model_input(
+        &s.history.context().expect("history"),
+        3 - s.history.session().cursor,
+        Ok(json!([])),
+        &json!({}),
+    )
+    .expect("input");
+    assert!(!input.contains("first") && input.contains("Stopped") && input.contains("second"));
+    s.dispatch(stop(3))
+        .await
+        .expect("request")
+        .expect("before first poll");
+    assert!(s.job.is_none());
+}
+
+#[tokio::test]
+async fn interrupt_never_decides_or_retries_an_action() {
+    for event in [
+        Event::Held {
+            text: "held".into(),
+        },
+        Event::Approval { action: start() },
+    ] {
+        let dir = ScratchDir::new("master-choice");
+        let mut s = service(&dir);
+        s.history.record(event.clone()).expect("choice");
+        let id = s.history.summary().id;
+        assert!(
+            s.dispatch(Command::Interrupt { id, revision: 1 })
+                .await
+                .expect("request")
+                .is_err()
+        );
+        assert!(s.history.last() == Some(&event));
+        assert_eq!(s.history.summary().revision, 1);
+    }
+    let dir = ScratchDir::new("master-action");
+    let mut s = service(&dir);
+    s.advance(Event::Running { action: start() })
+        .expect("start");
+    let id = s.history.summary().id;
+    s.dispatch(Command::Interrupt { id, revision: 1 })
+        .await
+        .expect("request")
+        .expect("stop");
+    drop(s);
+    let s = service(&dir);
+    assert!(s.job.is_none());
+    assert!(matches!(s.history.last(),Some(Event::Answer{text}) if text.contains("unknown")));
+}
+
+#[tokio::test]
+async fn interrupt_leaves_the_detached_deploy_lease_alone() {
+    let dir = ScratchDir::new("master-deploy-stop");
+    let mut s = service(&dir);
+    let id = s.history.summary().id;
+    s.history
+        .record(Event::Running {
+            action: Action::Publish {
+                project: "fern".into(),
+                target: "green".into(),
+                sha: "a".repeat(40),
+                tree: "clean".into(),
+                steps: "activate".into(),
+                binding: 1,
+            },
+        })
+        .expect("record");
+    let lock = shepr_paths::deploy_record(&s.location.directory, &id, 1).with_extension("running");
+    let lease = shepr_platform::create_private_file(&lock).expect("lease");
+    lease.try_lock().expect("supervisor");
+    s.resume_deploy();
+    assert!(futures_util::FutureExt::now_or_never(s.run_job()).is_none());
+    s.dispatch(Command::Interrupt { id, revision: 1 })
+        .await
+        .expect("request")
+        .expect("stop");
+    assert!(shepr_paths::deploy_running(&lock).expect("lease still held"));
+    assert!(
+        matches!(s.history.last(),Some(Event::Answer{text}) if text.contains("detached deploy"))
+    );
+    drop(s);
+    let mut restored = service(&dir);
+    restored.resume_deploy();
+    assert!(restored.job.is_none());
 }

@@ -103,7 +103,7 @@ impl App {
                 "master requires the headless dispatcher",
             )),
             AppMethod::DriveList(_) => Ok(self.drive_list()),
-            AppMethod::DriveStart(params) => self.drive_start(params),
+            AppMethod::DriveStart(params) => self.drive_start(params, None),
             AppMethod::DrivePrompt(params) => self.drive_prompt(&params),
             AppMethod::DriveRead(target) => self.drive_read(&target.pane_id),
             AppMethod::DriveObserve(report) => self.drive_observe(report),

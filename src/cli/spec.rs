@@ -149,11 +149,12 @@ pub(super) fn drive_command() -> Command {
         .after_help(
             "Use only owner-authorized targets. Choose the local host or a client.toml label.
 SSH never prompts. All but project require running servers.
-Before remote start, preview once. Only explicit owner consent permits fleet sync.
+Preview after the batch or on request. Only explicit owner consent permits fleet sync.
 
   shepr drive list
   shepr drive project bygg shepr
   shepr drive start bygg shepr 'Review the tests'
+  shepr drive start --agent codex --profile NAME MACHINE PROJECT TEXT
   shepr drive wait bygg w2:p1 SUBMISSION
   shepr drive read bygg w2:p1
   shepr drive prompt bygg w2:p1 OFFER 'Explain the first failure'
@@ -178,6 +179,8 @@ read or wait only on an idle agent. See shepr man drive.",
         .subcommand(
             Command::new("start")
                 .about("Start Claude Code or Codex in a new workspace in PROJECT on MACHINE")
+                .arg(option("profile","NAME").help("Use this hrafnar profile on the target for the chosen agent"))
+                .arg(option("expected-profile","JSON").hide(true).requires("profile"))
                 .arg(option("agent", "AGENT").value_parser(["claude", "codex"]).default_value("claude"))
                 .arg(machine.clone())
                 .arg(Arg::new("project").required(true).help("One directory name such as shepr"))

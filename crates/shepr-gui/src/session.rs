@@ -17,7 +17,17 @@ pub(super) enum Panes {
     Visible,
 }
 
+use shepr_client::WindowTarget;
+use shepr_protocol::{ClientShellAgent, command::InterruptReply, names};
+use tokio::sync::oneshot;
 pub(super) enum Action {
+    Names(WindowTarget, names::Query, oneshot::Sender<names::Answer>),
+    Interrupt(
+        WindowTarget,
+        ClientShellAgent,
+        u64,
+        oneshot::Sender<InterruptReply>,
+    ),
     Resize(HostGeometry),
     Panes(Panes),
     Decide(String, RestartDecision),
@@ -167,6 +177,8 @@ async fn drive(
     updates: &watch::Sender<Display>,
     config: &shepr_config::ValidatedClientConfig,
 ) -> Result<(), shepr_client::LoopExit> {
+    let mut queries = std::collections::HashMap::<u64, oneshot::Sender<names::Answer>>::new();
+    let mut interrupts = std::collections::HashMap::<u64, oneshot::Sender<InterruptReply>>::new();
     let mut pending = None;
     let mut fleet = None;
     let mut deferred = false;
@@ -181,6 +193,23 @@ async fn drive(
                 if let Some(action) = result {session.dispatch(action, Instant::now())?;}
             }
             action = actions.recv() => match action {
+                Some(Action::Names(target, query, tx)) => {
+                    queries.retain(|_, tx| !tx.is_closed());
+                    let id = query.id;
+                    if !tx.is_closed() && session.names(&target, query) {
+                        queries.insert(id, tx);
+                    }
+                }
+                Some(Action::Interrupt(target, agent, id, tx)) => {
+                    interrupts.retain(|_, tx| !tx.is_closed());
+                    if !tx.is_closed() && session.interrupt(&target, &agent, id) {
+                        interrupts.insert(id, tx);
+                    } else {
+                        drop(tx.send(InterruptReply {
+                            id, sent: false, reason: Some("Pane unavailable".into()),
+                        }));
+                    }
+                }
                 Some(Action::Machine(id, action)) if pending.is_none() => {
                     if session.endpoints().any(|e| *e.id == id && e.machine.and_then(shepr_client::MachineState::action) == Some(action)) {
                         pending = Some(Box::pin(crate::login::request(id,action,config,updates)));
@@ -224,6 +253,16 @@ async fn drive(
             },
             update = session.next_update() => {
                 let Some(update) = update? else { return Ok(()); };
+                for answer in update.names {
+                    if let Some(tx) = queries.remove(&answer.id) {
+                        drop(tx.send(answer));
+                    }
+                }
+                for reply in update.interrupts {
+                    if let Some(tx) = interrupts.remove(&reply.id) {
+                        drop(tx.send(reply));
+                    }
+                }
                 let mut display = updates.borrow().clone();
                 let mut changed = false;
                 if let Some(bytes) = update.clipboard && let Ok(text) = String::from_utf8(bytes) {

@@ -1,35 +1,51 @@
 use super::*;
 use shepr_client::LocationTarget;
 
-pub(crate) const TRANSCRIPT: &[(&str, &str)] = &[
-    ("master_previous", "Previous Master question"),
-    ("master_next", "Next Master question"),
-    ("master_start", "Start of Master transcript"),
-    ("master_end", "Latest Master message"),
+// Name, label and whether a spoken phrase may invoke the command.
+pub(crate) const TRANSCRIPT: &[(&str, &str, bool)] = &[
+    ("master_previous", "Previous Master question", true),
+    ("master_next", "Next Master question", true),
+    ("master_start", "Start of Master transcript", true),
+    ("master_end", "Latest Master message", true),
 ];
 
-pub(crate) const LOCAL: &[(&str, &str)] = &[
-    ("commands", "Commands and shortcuts"),
-    ("master", "Toggle Master"),
-    ("next_machine", "Next connected machine"),
-    ("attention", "Next blocked agent"),
-    ("copy", "Copy selection"),
-    ("paste", "Paste clipboard"),
-    ("picture", "Save window picture"),
-    ("limits", "Account limits"),
-    ("reset_layout", "Restore default layout"),
-    ("speech", "Speak here (hold or double tap)"),
-    ("speech_master", "Speak to Master (hold or double tap)"),
-    ("toggle_speech", "Toggle hands-free speech"),
-    ("toggle_speech_master", "Toggle hands-free Master speech"),
-    ("language", "Switch dictation language"),
-    ("microphone", "Choose microphone"),
+pub(crate) const LOCAL: &[(&str, &str, bool)] = &[
+    ("commands", "Commands and shortcuts", true),
+    ("interrupt", "Interrupt what is working", true),
+    ("interrupt_master", "Interrupt Master", true),
+    ("interrupt_agent", "Interrupt the focused agent", true),
+    ("master", "Toggle Master", true),
+    ("next_machine", "Next connected machine", true),
+    ("attention", "Next blocked agent", true),
+    ("copy", "Copy selection", true),
+    ("paste", "Paste clipboard", false),
+    ("picture", "Save window picture", false),
+    ("limits", "Account limits", true),
+    ("settings", "Open settings", true),
+    ("reset_layout", "Restore default layout", false),
+    ("speech", "Speak here (hold or double tap)", false),
+    (
+        "speech_master",
+        "Speak to Master (hold or double tap)",
+        false,
+    ),
+    ("toggle_speech", "Toggle hands-free speech", false),
+    (
+        "toggle_speech_master",
+        "Toggle hands-free Master speech",
+        false,
+    ),
+    ("language", "Switch dictation language", true),
+    ("microphone", "Choose microphone", true),
 ];
 
 pub(crate) fn master_command(name: &str) -> bool {
     matches!(
         name,
         "commands"
+            | "interrupt"
+            | "interrupt_master"
+            | "interrupt_agent"
             | "master"
             | "next_machine"
             | "attention"
@@ -37,6 +53,7 @@ pub(crate) fn master_command(name: &str) -> bool {
             | "paste"
             | "picture"
             | "limits"
+            | "settings"
             | "reset_layout"
             | "speech"
             | "speech_master"
@@ -70,9 +87,11 @@ impl Desktop {
             "commands" if self.display.destination().is_some_and(|d| d.terminal) => {
                 self.open_commands(cx);
             }
+            "interrupt" | "interrupt_master" | "interrupt_agent" => self.interrupt_work(name, cx),
             "master" => self.show_master(!self.master.open, cx),
             "picture" => self.save_picture(window, cx),
             "limits" if !self.display.accounts.is_empty() => self.open_usage(0, cx),
+            "settings" => self.open_settings(cx),
             "reset_layout" => {
                 self.usage_detail = None;
                 self.reset_layout();

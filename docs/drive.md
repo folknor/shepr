@@ -22,6 +22,20 @@ Read returns the latest observation immediately.
 
 Start opens interactive Claude Code by default. Use
 `shepr drive start --agent codex bygg shepr 'Review the tests'` for Codex.
+Add `--profile NAME` to select a hrafnar profile on the target. For example,
+`shepr drive start --agent codex --profile write-l4 dm6 straumr 'Review the tests'`
+uses the Codex entry of write-l4. Omit the option for the usual agent defaults.
+The JSON start accepts a `profile` string. A project can add profiles in
+`.hrafnar.toml`. Reusing a global name makes the selection invalid. Unknown
+names and missing harnesses stop the launch. Only Claude and Codex can start.
+
+The result includes the chosen profile, model, effort and sandbox. Claude
+takes model and effort. Codex also takes a sandbox (default read-only),
+never approval, detailed reasoning summaries and workspace network access
+for workspace-write. Interactive Codex still reads its own rules and config.
+Drive does not run hrafnar or copy its extra config, writable roots,
+environment, credentials, broker or cache settings.
+
 Master and the target Claude pane each use their own host's login.
 See Claude login in `shepr man config` for the hrafnar token command
 and application menu setup. Drive carries no credentials between hosts.
@@ -69,6 +83,18 @@ so network addresses stay out of history. Configured destinations can exist
 without a local directory. Neither checkout proves the installed tool is
 current. Listing does no fetch, survey or sync.
 
+Read `catalog.profiles` for host profiles and each project's `profiles`
+for additions. Compare hosts before relying on a name. Profile comments
+and harness settings describe the selection. A null map means unknown.
+
+Each project's `programs` maps predicted binary names to observations on
+that host. `Seen` means a file with execute bits at the expected user
+bin path. `Missing` means no executable there. `Unknown` means the check
+failed. These checks cannot establish version or provenance. Cowbell's
+`fleet` entries give declared checkouts and builds. The `after` flag only
+indicates a post-step. Deployment targets are declarations too.
+The project preview includes the target catalog for the named project.
+
 ## Checking a remote checkout
 
 Use `shepr drive project MACHINE PROJECT` to check freshness. Sync state
@@ -115,6 +141,10 @@ syncing.
 ## Master orders
 
 Name Codex in a start order to use it. Otherwise the master starts Claude.
+Master can use a profile only when you name it in the current order.
+Spoken letters and numbers count when the target has one matching profile.
+For example, write L 4 can name write-l4. Master checks the displayed
+settings against the target again before starting.
 In the GUI, click Master or press Ctrl+Shift+M. Master has one conversation
 and a draft in each window. Use Enter to send, Shift+Enter for a line
 break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
@@ -314,8 +344,9 @@ In Master an empty message box shows tentative words.
 It follows the latest words. Typing hides this preview. Existing drafts
 and panes receive no interim text.
 
-Click the language or use Ctrl+Shift+G between recordings to switch from Norsk to English or
-back. Mic or Ctrl+Shift+I lists inputs. Choose a named source if default
+Between recordings open Settings (Ctrl+Shift+E) and choose Language
+to switch between Norwegian and English, or use Ctrl+Shift+G. Mic in
+Settings or Ctrl+Shift+I lists inputs. Choose a named source if default
 fails. The picker shows System default first, then microphones from
 pipewire-pulse or PulseAudio, excluding output monitors. Reopen to
 refresh. If a remembered input is missing, that press uses the system
@@ -395,3 +426,14 @@ account's own socket access.
 Drive uses noninteractive SSH and requires matching builds. It
 never starts or restarts a server. A refused login needs operator attention.
 Do not loop on login failures. Use the client to connect first.
+
+## Word list attribution
+
+The server's common-word data adapts Hermit Dave's FrequencyWords
+English and Norwegian OpenSubtitles 2018 lists. The adapted data is
+licensed under CC BY-SA 4.0. The lists were truncated, supplemented
+with technical vocabulary, normalized, combined and prefix compressed.
+See `crates/shepr-server/src/server/headless/names/common-notice.txt`.
+
+https://github.com/hermitdave/FrequencyWords
+https://creativecommons.org/licenses/by-sa/4.0/

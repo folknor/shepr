@@ -237,3 +237,16 @@ pub(crate) const MASTER_ACTIVE: usize = 8;
 /// Short fallback after a refused native resume.
 pub(crate) const MASTER_RECAP_CHARS: usize = 400;
 pub(crate) const MASTER_RECAP_MESSAGES: usize = 6;
+
+/// Read-only names work never holds up pane commands or shutdown.
+pub(crate) const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const NAME_INDEX_AGE: Duration = Duration::from_secs(15);
+/// A match accepts an older index than a refresh does.
+pub(crate) const NAME_MATCH_AGE: Duration = Duration::from_secs(600);
+pub(crate) const NAME_COMPLETIONS: usize = 32;
+pub(crate) const NAME_CANDIDATES: usize = 10;
+pub(crate) const NAME_WORDS: usize = 16;
+
+pub(crate) const MASTER_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+
+pub(crate) const INTERRUPT_HINT_LINES: usize = 12;

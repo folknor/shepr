@@ -41,7 +41,7 @@ impl Command {
     fn list(keys: &shepr_config::LiveKeybindConfig) -> Vec<Self> {
         let mut rows = crate::input::commands::LOCAL
             .iter()
-            .map(|&(name, label)| Self {
+            .map(|&(name, label, _)| Self {
                 label: label.into(),
                 keys: keys.window_label(name),
                 action: Run::Local(name),
@@ -50,7 +50,7 @@ impl Command {
         rows.extend(
             crate::input::commands::TRANSCRIPT
                 .iter()
-                .map(|&(name, label)| Self {
+                .map(|&(name, label, _)| Self {
                     label: label.into(),
                     keys: keys.window_label(name),
                     action: Run::Transcript(name),
@@ -333,7 +333,12 @@ impl Desktop {
             )
     }
 
-    pub(super) fn with_menus(&mut self, mut root: Div, cx: &Context<'_, Self>) -> Div {
+    pub(super) fn with_menus(
+        &mut self,
+        mut root: Div,
+        window: &gpui::Window,
+        cx: &Context<'_, Self>,
+    ) -> Div {
         if self.master.open && !self.menus.open() {
             return root;
         }
@@ -353,6 +358,8 @@ impl Desktop {
                         div()
                             .p_3()
                             .bg(rgb(self.layout.style.chrome))
+                            .font_family(self.settings.body())
+                            .text_size(self.settings.ui(16.))
                             .child("Commands unavailable. Press Esc to close."),
                     ),
             );
@@ -364,7 +371,7 @@ impl Desktop {
         let accent = self.accent();
         let card = || {
             div()
-                .font_family(terminal::FAMILY)
+                .font_family(self.settings.body())
                 .text_color(rgb(style.text))
                 .text_size(px(style.font.into()))
                 .flex()
@@ -422,7 +429,7 @@ impl Desktop {
         }
         let dialog = destination.panel.as_ref().is_some_and(|p| p.is_dialog());
         let mut panel = card()
-            .w(px(if dialog { 340. } else { 560. }))
+            .w(self.settings.ui(if dialog { 340. } else { 560. }))
             .max_h_full()
             .overflow_hidden();
         let mut list = div()
@@ -437,7 +444,8 @@ impl Desktop {
         let heading = |title: String| {
             div()
                 .font_weight(FontWeight::BOLD)
-                .text_size(px(16.))
+                .font_family(self.settings.title())
+                .text_size(self.settings.heading(16.))
                 .child(title)
         };
         let row = |i: usize, label: String, detail: String, selected: bool| {
@@ -478,7 +486,14 @@ impl Desktop {
                 );
             }
             if let Some((text, cursor)) = &model.editor {
-                panel = panel.child(field(text, *cursor, &self.marked, accent));
+                panel = panel.child(field(
+                    &self.settings,
+                    window,
+                    text,
+                    *cursor,
+                    &self.marked,
+                    accent,
+                ));
             }
             for (i, choice) in model.rows.iter().enumerate() {
                 let destination = destination.clone();
@@ -538,6 +553,8 @@ impl Desktop {
             let selected = enabled.get(self.menus.selected).copied();
             self.menus.reveal(selected);
             panel = panel.child(heading("Commands".into())).child(field(
+                &self.settings,
+                window,
                 &self.menus.query,
                 shepr_term::width::text_width(&self.menus.query)
                     .try_into()
@@ -609,23 +626,39 @@ impl Desktop {
     }
 }
 
-fn field(text: &str, cursor: u16, marked: &str, accent: u32) -> Div {
+fn field(
+    settings: &crate::settings::Settings,
+    window: &gpui::Window,
+    text: &str,
+    cursor: u16,
+    marked: &str,
+    accent: u32,
+) -> Div {
+    let mut prefix = text;
+    let mut columns = 0;
+    for (i, c) in text.char_indices() {
+        columns += shepr_term::width::text_width(c.encode_utf8(&mut [0; 4]));
+        if columns > usize::from(cursor) {
+            prefix = &text[..i];
+            break;
+        }
+    }
     div()
         .relative()
         .flex_none()
         .p_2()
         .bg(rgb(terminal::BACKGROUND))
         .rounded_md()
-        .text_size(px(15.))
-        .line_height(px(22.))
+        .text_size(settings.ui(15.))
+        .line_height(settings.ui(22.))
         .overflow_hidden()
         .child(text.to_owned())
         .child(
             div()
                 .absolute()
                 .top(px(8.))
-                .left(px(8. + f32::from(cursor) * 9.))
-                .h(px(20.))
+                .left(px(8.) + settings.measure(window, prefix, 15.))
+                .h(settings.ui(20.))
                 .border_l_2()
                 .border_color(rgb(accent))
                 .bg(rgb(terminal::BACKGROUND))
@@ -696,6 +729,9 @@ mod tests {
             let expected = matches!(
                 command.label.as_str(),
                 "Commands and shortcuts"
+                    | "Interrupt what is working"
+                    | "Interrupt Master"
+                    | "Interrupt the focused agent"
                     | "Toggle Master"
                     | "Next connected machine"
                     | "Next blocked agent"
@@ -703,6 +739,7 @@ mod tests {
                     | "Paste clipboard"
                     | "Save window picture"
                     | "Account limits"
+                    | "Open settings"
                     | "Restore default layout"
                     | "Speak here (hold or double tap)"
                     | "Speak to Master (hold or double tap)"

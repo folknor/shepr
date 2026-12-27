@@ -25,6 +25,7 @@ pub(super) fn directory(path: &Path) -> Report {
     };
     Report::Directory {
         host: names.short().to_owned(),
+        inventory: Value::Null,
         present,
     }
 }

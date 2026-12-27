@@ -393,8 +393,31 @@ macro_rules! define_endpoint_commands {
     };
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptParams {
+    pub id: u64,
+    pub pane_id: PublicPaneId,
+    pub agent: shepr_agent::Agent,
+    pub state_change_seq: crate::StateChangeSeq,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptReply {
+    pub id: u64,
+    pub sent: bool,
+    pub reason: Option<String>,
+}
 define_endpoint_commands! {
     loop_commands {
+        Interrupt(InterruptParams) => "pane.interrupt" {
+            changes_focus: false,
+            changes_topology: false,
+            claims_shell_geometry: false,
+        };
+        Names(crate::names::Query) => "names" {
+            changes_focus: false,
+            changes_topology: false,
+            claims_shell_geometry: false,
+        };
         ClientShellSurfaceSet(ClientShellSurfaceSetParams) => "client_shell.surface.set" {
             changes_focus: false,
             changes_topology: false,
@@ -540,6 +563,8 @@ define_endpoint_commands! {
 /// swapped pane, a new split ratio) answers `Done`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndpointReply {
+    Interrupt(InterruptReply),
+    Names(Box<crate::names::Answer>),
     Done,
     PaneInfo {
         pane: Box<PaneInfo>,
@@ -641,6 +666,8 @@ impl CommandKind {
     /// Checks the dynamic wire envelope against the request that owns it.
     pub fn accepts_reply(self, reply: &EndpointReply) -> bool {
         match self {
+            Self::Interrupt => matches!(reply, EndpointReply::Interrupt(_)),
+            Self::Names => matches!(reply, EndpointReply::Names(_)),
             Self::ClientShellSurfaceSet => {
                 matches!(reply, EndpointReply::ClientShellSurfaceSet { .. })
             }

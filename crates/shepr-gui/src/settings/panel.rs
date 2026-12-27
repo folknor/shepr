@@ -1,0 +1,503 @@
+//! Shape visible samples only. Probe terminal advances in bounded batches.
+use super::*;
+use gpui::{Div, Keystroke, Window, div, prelude::*, rgb};
+
+use crate::limits::{FONT_PROBES, FONT_QUERY};
+
+impl Settings {
+    fn search(&mut self, cx: &App) {
+        self.find_current = self.query.is_empty();
+        self.scroll = gpui::UniformListScrollHandle::new();
+        self.scanned = 0;
+        self.selected = 0;
+        self.choices.clear();
+        self.scan(cx);
+    }
+
+    fn row_height(&self) -> Pixels {
+        self.ui(30.)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "count complete visible rows in the list viewport"
+    )]
+    fn page(&self) -> usize {
+        ((self.scroll.0.borrow().base_handle.bounds().size.height / self.row_height()).floor()
+            as usize)
+            .max(1)
+    }
+
+    fn select(&mut self, index: usize) {
+        self.find_current = false;
+        self.selected = index.min(self.choices.len().saturating_sub(1));
+        self.scroll
+            .scroll_to_item(self.selected, gpui::ScrollStrategy::Nearest);
+    }
+
+    fn scanning(&self) -> bool {
+        self.picker.is_some() && self.scanned < self.names.len()
+    }
+
+    fn scan(&mut self, cx: &App) {
+        let query = self.query.to_lowercase();
+        let mut probes = 0;
+        while self.scanning() && probes < FONT_PROBES {
+            let name = &self.names[self.scanned];
+            self.scanned += 1;
+            if !name.to_lowercase().contains(&query) {
+                continue;
+            }
+            if self.picker == Some(Terminal) {
+                probes += 1;
+                if !fixed(cx.text_system(), name) {
+                    continue;
+                }
+            }
+            self.choices.push(name.clone());
+            if self.find_current
+                && self
+                    .picker
+                    .is_some_and(|role| self.faces[role as usize].family.as_ref() == name)
+            {
+                self.select(self.choices.len() - 1);
+            }
+        }
+    }
+}
+
+impl Desktop {
+    pub(crate) fn open_settings(&mut self, cx: &mut Context<'_, Self>) {
+        self.voice.interrupted();
+        self.master.interrupt_jump();
+        self.menus = Default::default();
+        self.pressed = None;
+        self.prefix = false;
+        self.marked.clear();
+        self.settings.open = true;
+        cx.notify();
+    }
+
+    fn back(&mut self, cx: &mut Context<'_, Self>) {
+        self.marked.clear();
+        if self.voice.picking() {
+            self.microphones(cx);
+        } else if !self.speech_back() && self.settings.picker.take().is_none() {
+            self.settings.open = false;
+        }
+        cx.notify();
+    }
+
+    fn pick(&mut self, role: Role, cx: &mut Context<'_, Self>) {
+        let s = &mut self.settings;
+        s.active = role;
+        s.picker = Some(role);
+        s.query.clear();
+        s.search(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn filter_fonts(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+        if self.speech_page() {
+            self.speech_text(text, cx);
+            return;
+        }
+        let s = &mut self.settings;
+        if s.picker.is_some() {
+            s.query.extend(
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .take(FONT_QUERY.saturating_sub(s.query.chars().count())),
+            );
+            s.search(cx);
+        }
+    }
+
+    fn step_size(&mut self, role: Role, delta: i16, cx: &mut Context<'_, Self>) {
+        let size = self.settings.faces[role as usize]
+            .size
+            .saturating_add_signed(delta);
+        self.set_font(role, Change::Size(size), cx);
+    }
+
+    fn settings_key(
+        &mut self,
+        k: &Keystroke,
+        held: bool,
+        w: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.window_binding("reset_layout", k) {
+            if !held {
+                self.local_command("reset_layout", w, cx);
+            }
+            return;
+        }
+        if k.key == "escape" || self.window_binding("settings", k) {
+            if !held {
+                self.back(cx);
+            }
+            return;
+        }
+        if self.voice.picking() {
+            return;
+        }
+        if self.speech_page() {
+            self.speech_keys(k, held, cx);
+            return;
+        }
+        let s = &mut self.settings;
+        if let Some(role) = s.picker {
+            match k.key.as_str() {
+                "up" => s.select(s.selected.saturating_sub(1)),
+                "down" => s.select(s.selected + 1),
+                "pagedown" => s.select(s.selected + s.page()),
+                "pageup" => s.select(s.selected.saturating_sub(s.page())),
+                "backspace" => {
+                    s.query.pop();
+                    s.search(cx);
+                }
+                "enter" | "return" if !held => {
+                    if let Some(name) = s.choices.get(s.selected).cloned() {
+                        self.set_font(role, Change::Family(name), cx);
+                    }
+                }
+                "v" if k.modifiers.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        self.filter_fonts(&text, cx);
+                    }
+                }
+                _ if !k.modifiers.control && !k.modifiers.platform && !k.modifiers.alt => {
+                    if let Some(text) = &k.key_char {
+                        self.filter_fonts(text, cx);
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let role = s.active;
+            match k.key.as_str() {
+                "d" => self.speech_panel(cx),
+                "up" | "down" | "tab" => {
+                    let reverse = k.key == "up" || k.modifiers.shift;
+                    s.active =
+                        [Title, Body, Terminal][(role as usize + if reverse { 2 } else { 1 }) % 3];
+                }
+                "left" | "-" => self.step_size(role, -1, cx),
+                "right" | "+" | "=" => self.step_size(role, 1, cx),
+                "0" => self.set_font(role, Change::Size(role.default_size()), cx),
+                "enter" | "return" if !held => self.pick(role, cx),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn control(
+        &self,
+        name: String,
+        label: String,
+        cx: &Context<'_, Self>,
+        action: impl Fn(&mut Self, &mut Context<'_, Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(name.clone())
+            .role(gpui::Role::Button)
+            .aria_label(name)
+            .cursor_pointer()
+            .rounded_md()
+            .bg(rgb(0x27394d))
+            .px_2()
+            .py_1()
+            .hover(|s| s.bg(rgb(0x395574)))
+            .child(label)
+            .on_click(cx.listener(move |d, _, _, cx| action(d, cx)))
+    }
+
+    fn font_rows(&self, cx: &Context<'_, Self>) -> Div {
+        let s = &self.settings;
+        let mut rows = div().flex().flex_col().gap_2();
+        for role in [Title, Body, Terminal] {
+            let name = role.name();
+            let face = &s.faces[role as usize];
+            let row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded_md()
+                .p_2()
+                .when(s.active == role, |d| d.bg(rgb(0x1c3046)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_none().text_color(rgb(0x9ecbff)).child(name))
+                        .child(div().flex_1().min_w_0().truncate().child(self.control(
+                            format!("{name} font"),
+                            face.requested.clone(),
+                            cx,
+                            move |d, cx| d.pick(role, cx),
+                        )))
+                        .child(self.control(
+                            format!("Reset {name} font"),
+                            "Reset".into(),
+                            cx,
+                            move |d, cx| d.set_font(role, Change::Family(FAMILY.into()), cx),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .id(format!("{name}-size"))
+                                .role(gpui::Role::Label)
+                                .aria_label(format!("{name} size"))
+                                .aria_value(format!("{} px", face.size))
+                                .child(format!("{} px", face.size)),
+                        )
+                        .child(self.control(
+                            format!("Decrease {name} size"),
+                            "-".into(),
+                            cx,
+                            move |d, cx| d.step_size(role, -1, cx),
+                        ))
+                        .child(self.control(
+                            format!("Increase {name} size"),
+                            "+".into(),
+                            cx,
+                            move |d, cx| d.step_size(role, 1, cx),
+                        ))
+                        .child(self.control(
+                            format!("Reset {name} size"),
+                            "Reset".into(),
+                            cx,
+                            move |d, cx| d.set_font(role, Change::Size(role.default_size()), cx),
+                        )),
+                )
+                .when(face.family.as_ref() != face.requested, |d| {
+                    d.child(
+                        div()
+                            .text_color(rgb(0xffbf83))
+                            .child(format!("Unavailable. Using {FAMILY}.")),
+                    )
+                });
+            rows = rows.child(row);
+        }
+        let style = self.layout.style;
+        for (active, key, n) in [
+            (style.explicit_font, "font", style.font),
+            (style.explicit_small, "small", style.small),
+        ] {
+            if active {
+                rows = rows.child(format!("Lua overrides chrome {key} ({n} px)."));
+            }
+        }
+        rows.child(
+            div()
+                .text_size(s.ui(12.))
+                .text_color(rgb(0xaec2d5))
+                .child("Up / Down select   Left / Right resize")
+                .child(div().child("Enter fonts   0 reset size")),
+        )
+        .child(
+            div()
+                .border_t_1()
+                .border_color(rgb(0x354458))
+                .pt_2()
+                .font_family(s.title())
+                .text_size(s.heading(16.))
+                .child("Dictation"),
+        )
+        .child(self.control(
+            "Speech and phrases".into(),
+            "Speech and phrases   (D)".into(),
+            cx,
+            Self::speech_panel,
+        ))
+        .child(self.control(
+            "Microphone".into(),
+            format!("Mic   {}", self.voice.microphone()),
+            cx,
+            Self::microphones,
+        ))
+        .child(self.control(
+            "Dictation language".into(),
+            format!("Language   {}", self.voice.language()),
+            cx,
+            Self::switch_language,
+        ))
+    }
+
+    fn samples(&self, role: Role, cx: &Context<'_, Self>) -> Div {
+        let s = &self.settings;
+
+        let mut rows = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(format!("{} font", role.name()))
+            .child(
+                div()
+                    .id("font-filter")
+                    .role(gpui::Role::TextInput)
+                    .aria_label("Filter fonts")
+                    .aria_value(s.query.clone())
+                    .p_2()
+                    .bg(rgb(0x101822))
+                    .child(if s.query.is_empty() {
+                        "Type to filter".to_owned()
+                    } else {
+                        format!("{}|", s.query)
+                    }),
+            );
+        if s.scanning() {
+            rows = rows.child("Checking fonts...");
+        } else if s.choices.is_empty() {
+            rows = rows.child("No matching fonts");
+        }
+        rows.child(
+            gpui::uniform_list(
+                "families",
+                s.choices.len(),
+                cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
+                    let s = &d.settings;
+                    range
+                        .map(|i| {
+                            let name = s.choices[i].clone();
+                            let choice = name.clone();
+                            div()
+                                .id(("family", i))
+                                .role(gpui::Role::ListBoxOption)
+                                .aria_label(name.clone())
+                                .aria_selected(i == s.selected)
+                                .h(s.row_height())
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .px_2()
+                                .gap_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(i == s.selected, |d| d.bg(rgb(0x30547b)))
+                                .hover(|d| d.bg(rgb(0x394961)))
+                                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                                .child(
+                                    div()
+                                        .font_family(name)
+                                        .text_color(rgb(0xc1d7eb))
+                                        .child("Aa 012"),
+                                )
+                                .on_click(cx.listener(move |d, _, _, cx| {
+                                    d.set_font(role, Change::Family(choice.clone()), cx);
+                                }))
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&s.scroll)
+            .flex_1()
+            .min_h_0()
+            .w_full(),
+        )
+    }
+
+    pub(crate) fn with_settings(
+        &self,
+        root: Div,
+        window: &mut Window,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let s = &self.settings;
+        if !s.open {
+            return root;
+        }
+        if s.scanning() {
+            cx.on_next_frame(window, |d, _, cx| {
+                if d.settings.scanning() {
+                    d.settings.scan(cx);
+                    cx.notify();
+                }
+            });
+        }
+        let back = if self.speech_page() || s.picker.is_some() {
+            "Back"
+        } else {
+            "Done"
+        };
+        let mut card = div()
+            .w(px(420.).max(s.ui(360.)))
+            .max_w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .bg(rgb(0x152130))
+            .border_l_1()
+            .border_color(rgb(0x3a526b))
+            .text_color(rgb(0xe2ebf6))
+            .font_family(s.body())
+            .text_size(s.ui(14.))
+            .line_height(s.ui(20.))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(s.title())
+                            .text_size(s.heading(20.))
+                            .line_height(s.heading(26.))
+                            .child("Window settings"),
+                    )
+                    .child(self.control(format!("{back} settings"), back.into(), cx, Self::back)),
+            );
+        if self.speech_page() {
+            card = card.child(self.speech_controls(cx));
+        } else if let Some(role) = s.picker {
+            card = card.child(self.samples(role, cx));
+        } else {
+            let mut content = div()
+                .id("settings-page")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll();
+            for problem in &s.problems {
+                content = content.child(div().text_color(rgb(0xffbf83)).child(problem.clone()));
+            }
+            card = card.child(content.child(self.font_rows(cx)));
+        }
+        let overlay = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_end()
+            .child(card)
+            .when(self.voice.picking(), |d| d.child(self.microphone_menu(cx)));
+        div()
+            .relative()
+            .size_full()
+            .child(root)
+            .child(gpui::deferred(overlay).with_priority(5))
+            .capture_key_down(cx.listener(|d, e: &gpui::KeyDownEvent, w, cx| {
+                d.consumed_keys.insert(e.keystroke.key.clone(), false);
+                d.settings_key(&e.keystroke, e.is_held, w, cx);
+                cx.stop_propagation();
+            }))
+            .capture_key_up(cx.listener(|d, e: &gpui::KeyUpEvent, _, cx| {
+                d.consumed_keys.remove(&e.keystroke.key);
+                cx.stop_propagation();
+            }))
+    }
+}

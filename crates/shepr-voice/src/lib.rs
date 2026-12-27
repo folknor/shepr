@@ -1,5 +1,5 @@
-//! Local push-to-talk. Load once on a dedicated worker and run one recording
-//! there per key press. Only the controls belong on the window thread.
+//! Local push-to-talk and optional continuous listening. Load and run on
+//! a dedicated worker. Only the controls belong on the window thread.
 //! Distribute both notice files in `reference/voice/` alongside binaries linking this crate.
 
 use std::fmt::Write as _;
@@ -21,20 +21,33 @@ use roest::vad::{Silero, Threshold};
 use sha2::{Digest, Sha256};
 
 mod limits;
+mod listening;
 mod microphone;
+mod models;
+mod phrases;
 mod pulse;
+pub use listening::{Command, Event, Listening};
 pub use microphone::{MicrophoneStep, capture_devices};
+pub use models::*;
+pub use phrases::{Phrase, Scope};
 
 /// Share a fresh one with the worker for each press. Cancellation takes
 /// precedence over release, including while the final decode runs.
 #[derive(Default)]
 pub struct Control {
+    prompt: String,
     setup: pulse::Interrupt,
     released: AtomicBool,
     cancelled: AtomicBool,
 }
 
 impl Control {
+    pub fn with_prompt(prompt: String) -> Self {
+        Self {
+            prompt,
+            ..Self::default()
+        }
+    }
     pub fn finish(&self) {
         self.released.store(true, Ordering::Relaxed);
         self.setup.stop();
@@ -72,6 +85,7 @@ pub enum Outcome {
     Text(String),
 }
 
+#[derive(Clone)]
 pub struct Voice {
     vad: Silero,
     engine: Arc<Engine>,
@@ -80,7 +94,9 @@ pub struct Voice {
 // Check local rost installs too, before either model parser sees the file.
 fn verify(path: &Path, bytes: u64, expected: &str) -> Result<()> {
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let meta = file.metadata()?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("inspect {}", path.display()))?;
     ensure!(
         meta.is_file() && meta.len() == bytes,
         "wrong size for {}",
@@ -89,7 +105,9 @@ fn verify(path: &Path, bytes: u64, expected: &str) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut hash = Sha256::new();
     loop {
-        let chunk = reader.fill_buf()?;
+        let chunk = reader
+            .fill_buf()
+            .with_context(|| format!("read {}", path.display()))?;
         if chunk.is_empty() {
             break;
         }
@@ -114,20 +132,20 @@ impl Voice {
     pub fn load(models: &Path) -> Result<Self> {
         let vad = models.join("vad/silero_vad.onnx");
         let model = models.join("stt/nb-whisper-small-q5_0.bin");
+        Self::load_paths(&model, &vad)
+    }
+
+    pub fn load_paths(model: &Path, vad: &Path) -> Result<Self> {
         verify(
-            &vad,
+            vad,
             2_327_524,
             "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
         )?;
-        verify(
-            &model,
-            175_209_680,
-            "2a9025afb6e825fc4ae6a46671e0cb2f43e62f1dec87270deea6fe61b5285a20",
-        )?;
+        models::check_stt(model)?;
         Ok(Self {
-            vad: Silero::load(&vad).with_context(|| format!("load {}", vad.display()))?,
+            vad: Silero::load(vad).with_context(|| format!("load {}", vad.display()))?,
             engine: Arc::new(
-                Engine::load(&model, &EngineOptions::default())
+                Engine::load(model, &EngineOptions::default())
                     .with_context(|| format!("load {}", model.display()))?,
             ),
         })
@@ -146,7 +164,9 @@ impl Voice {
         if !control.active() {
             return Ok(empty(control));
         }
-        let mut session = self.start(language).context("start dictation")?;
+        let mut session = self
+            .start(language, &control.prompt)
+            .context("start dictation")?;
         microphone::capture(device, control, &mut session, &mut publish)
             .with_context(|| format!("capture from {device}"))?;
         session
@@ -154,8 +174,9 @@ impl Voice {
             .context("finish dictation")
     }
 
-    fn start(&self, language: Language) -> Result<Session> {
+    fn start(&self, language: Language, prompt: &str) -> Result<Session> {
         let options = Policy {
+            prompt: roest::roest_whisper::Prompt::new(prompt),
             language,
             ..Policy::default()
         }

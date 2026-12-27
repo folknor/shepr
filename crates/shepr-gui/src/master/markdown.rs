@@ -110,6 +110,7 @@ impl Answer {
 
     pub(super) fn copy_button(
         &self,
+        settings: &crate::settings::Settings,
         i: usize,
         style: shepr_layout::Style,
         cx: &gpui::Context<'_, crate::Desktop>,
@@ -122,8 +123,8 @@ impl Answer {
             .aria_label("Copy reply")
             .cursor_pointer()
             .hover(move |d| d.text_color(rgb(style.text)))
-            .text_size(px(11.))
-            .line_height(px(15.))
+            .text_size(settings.ui(11.))
+            .line_height(settings.ui(15.))
             .child(if active { "Copied" } else { "Copy" })
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -344,6 +345,7 @@ pub(super) fn parse(text: &str) -> Answer {
 }
 
 pub(super) fn answer(
+    settings: &crate::settings::Settings,
     answer: &Answer,
     accent: u32,
     doc: &mut Document,
@@ -373,15 +375,14 @@ pub(super) fn answer(
                     .map(|cell| cell.body.chars().count())
                     .max()
                     .unwrap_or_default();
-                table = table.min_w(px(columns as f32 * (24. + 13. * longest as f32).max(78.)));
+                table = table
+                    .min_w(settings.ui(columns as f32 * (24. + 13. * longest as f32).max(78.)));
             }
             for (start, chunk) in b.table.chunks(8).enumerate() {
                 let build = |doc: &mut Document| {
-                    let mut rows = div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .when(long, |d| d.line_height(px(21.)).whitespace_nowrap());
+                    let mut rows = div().w_full().flex().flex_col().when(long, |d| {
+                        d.line_height(settings.ui(21.)).whitespace_nowrap()
+                    });
                     for (r, cells) in chunk.iter().enumerate() {
                         let mut tr = div()
                             .flex()
@@ -415,7 +416,7 @@ pub(super) fn answer(
                     rows
                 };
                 table = table.child(if long {
-                    doc.fixed_lines(px(30. * chunk.len() as f32), build)
+                    doc.fixed_lines((settings.ui(21.) + px(9.)) * chunk.len() as f32, build)
                 } else {
                     build(doc)
                 });
@@ -438,15 +439,18 @@ pub(super) fn answer(
                     .unwrap_or_default();
                 let mut content = div()
                     .w_full()
-                    .min_w(px(width as f32 * 12.))
+                    .min_w(settings.ui(12.) * width as f32)
                     .flex()
                     .flex_col();
                 for chunk in lines.chunks(16) {
-                    content = content.child(doc.fixed_lines(px(21. * chunk.len() as f32), |doc| {
-                        doc.plain(event, chunk.join("\n"), s)
-                            .line_height(px(21.))
-                            .whitespace_nowrap()
-                    }));
+                    content = content.child(doc.fixed_lines(
+                        settings.ui(21.) * chunk.len() as f32,
+                        |doc| {
+                            doc.plain(event, chunk.join("\n"), s)
+                                .line_height(settings.ui(21.))
+                                .whitespace_nowrap()
+                        },
+                    ));
                 }
                 div().child(
                     div()
@@ -482,7 +486,7 @@ pub(super) fn answer(
                         .bg(rgb(0x334960))
                         .rounded_sm()
                         .px_2()
-                        .text_size(px(12.))
+                        .text_size(settings.ui(12.))
                         .child("Copy")
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
@@ -498,8 +502,9 @@ pub(super) fn answer(
                         _ => 18.,
                     };
                     d.font_weight(FontWeight::BOLD)
-                        .text_size(px(size))
-                        .line_height(px(size + 4.))
+                        .font_family(settings.title())
+                        .text_size(settings.heading(size))
+                        .line_height(settings.heading(size + 4.))
                 })
                 .child(b.text.render(doc, event, s, accent, "\n"));
         }

@@ -4,8 +4,11 @@ mod bar;
 mod devices;
 mod hold;
 mod meter;
-mod preferences;
+pub(crate) mod preferences;
 pub(crate) use meter::Root;
+mod listener;
+mod names;
+mod panel;
 mod worker;
 use devices::Device;
 
@@ -34,6 +37,8 @@ impl Target {
 }
 
 struct Recording {
+    route: Option<names::Route>,
+    wake: bool,
     interrupted_jump: bool,
     can_submit: bool,
     hidden: bool,
@@ -108,32 +113,46 @@ struct ResultText {
 }
 
 pub(super) struct Dictation {
+    serial: u64,
+    names: names::Names,
     gesture: crate::input::gesture::Gesture,
     worker: Worker,
+    listener: listener::Listener,
+    choices: listener::Choices,
+    panel: panel::Panel,
     device: Device,
     picker: Option<Vec<Device>>,
     scan: Option<gpui::Task<()>>,
     recording: Option<Recording>,
+    finishing: Vec<Recording>,
     english: bool,
     missing: bool,
 
     text: String,
     scroll: gpui::ScrollHandle,
-    notice: Option<(&'static str, gpui::Task<()>)>,
+    notice: Option<(String, gpui::Task<()>)>,
     // Only problems and drafts for review survive the recording.
     saved: Vec<ResultText>,
 }
 
 impl Dictation {
-    pub(super) fn new() -> Self {
-        let (device, english) = preferences::load();
+    pub(super) fn new(problems: &mut Vec<String>) -> Self {
+        let choices = listener::Choices::load(problems);
+        let device = choices.device.clone();
+        let english = choices.english;
         Self {
+            serial: 0,
+            names: names::Names::load(problems),
             gesture: Default::default(),
-            worker: Worker::new(),
+            worker: Worker::new(choices.model.clone()),
+            choices,
+            listener: listener::Listener::load(problems),
+            panel: Default::default(),
             device,
             picker: None,
             scan: None,
             recording: None,
+            finishing: vec![],
             english,
             missing: false,
 
@@ -156,22 +175,47 @@ impl Dictation {
         }
     }
 
+    fn request_id(&mut self) -> u64 {
+        self.serial += 1;
+        self.serial
+    }
+    fn can_start(&self) -> bool {
+        self.recording
+            .as_ref()
+            .is_none_or(|r| self.listener.active() && r.ending)
+    }
     pub(crate) fn busy_for_jump(&self) -> bool {
-        self.recording.is_some() || self.picker.is_some()
+        !self.names.pending.is_empty()
+            || self.recording.is_some()
+            || !self.finishing.is_empty()
+            || self.picker.is_some()
     }
     pub(super) fn idle(&self) -> bool {
         self.recording.as_ref().is_none_or(|r| r.hidden)
+            && self.names.pending.is_empty()
             && self.saved.is_empty()
             && self.notice.is_none()
     }
 
     pub(super) fn cancel(&mut self) {
+        if self.recording.is_none() {
+            self.names.pending.clear();
+        }
         self.stop(true);
     }
 
     // Final decoding can outlive both opening and closing an overlay.
     // Preserve the transcript for Copy, but revoke its paste destination.
     pub(super) fn leave_pane(&mut self) {
+        for r in self
+            .finishing
+            .iter_mut()
+            .chain(self.names.pending.iter_mut().map(|p| &mut p.recording))
+        {
+            if let Target::Pane(destination, _) = &mut r.target {
+                *destination = None;
+            }
+        }
         if let Some(Recording {
             target: Target::Pane(destination, _),
             ..
@@ -181,7 +225,52 @@ impl Dictation {
         }
     }
 
+    pub(super) fn inactive(&mut self) {
+        self.panel.cancel_trial();
+        self.gesture = Default::default();
+        if let Some(r) = &mut self.recording
+            && !r.wake
+        {
+            r.stop(true);
+        }
+        self.finishing.retain(|r| {
+            if !r.wake {
+                r.control.cancel();
+            }
+            r.wake
+        });
+        for p in &mut self.names.pending {
+            if !p.recording.wake {
+                p.recording.stop(true);
+            }
+        }
+    }
+    pub(super) fn dialog_changed(&mut self, master_idle: bool) {
+        self.inactive();
+        // A machine login is unrelated to a message for the local Master.
+        // Preserve that recording, but never answer a covered proposal.
+        for r in self
+            .recording
+            .iter_mut()
+            .chain(&mut self.finishing)
+            .chain(self.names.pending.iter_mut().map(|p| &mut p.recording))
+        {
+            match &mut r.target {
+                Target::Master((_, revision)) if r.wake => {
+                    if !master_idle {
+                        *revision = None;
+                    }
+                }
+                _ => r.stop(true),
+            }
+        }
+    }
     pub(super) fn interrupted(&mut self) {
+        self.names.pending.clear();
+        self.panel.cancel_trial();
+        for r in self.finishing.drain(..) {
+            r.control.cancel();
+        }
         self.gesture = Default::default();
         self.cancel();
     }
@@ -192,10 +281,14 @@ impl Dictation {
         }
     }
 
-    fn notify_briefly(&mut self, message: &'static str, cx: &mut Context<'_, Desktop>) {
+    pub(crate) fn notify_briefly(
+        &mut self,
+        message: impl Into<String>,
+        cx: &mut Context<'_, Desktop>,
+    ) {
         // Replacing the task cancels the old timeout, even for repeated silence.
         self.notice = Some((
-            message,
+            message.into(),
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(crate::limits::SHOT_NOTICE / 2)
@@ -233,12 +326,26 @@ impl Dictation {
             self.scan = None;
         } else if self.recording.is_some() {
             self.stop(true);
+        } else if !self.names.pending.is_empty() {
+            self.names.pending.clear();
         } else if self.notice.take().is_none() {
             self.scroll = Default::default();
             self.saved.pop();
         }
     }
 
+    pub(crate) fn chat_notice(&self) -> Option<&str> {
+        if self.recording.is_some() {
+            return None;
+        }
+        self.notice.as_ref().map(|n| n.0.as_str())
+    }
+    pub(crate) fn microphone(&self) -> &str {
+        &self.device.label
+    }
+    pub(crate) fn picking(&self) -> bool {
+        self.picker.is_some()
+    }
     pub(crate) fn language(&self) -> &'static str {
         if self.english { "English" } else { "Norwegian" }
     }
@@ -246,6 +353,7 @@ impl Dictation {
 
 impl Drop for Dictation {
     fn drop(&mut self) {
+        self.panel.cancel_trial();
         self.stop(true);
     }
 }
@@ -255,14 +363,32 @@ impl Desktop {
         if self.voice.recording.is_some() {
             return;
         }
+        if self.voice.listener.active() {
+            let mut c = self.voice.choices.clone();
+            c.english = !c.english;
+            self.configure(c, true, cx);
+            return;
+        }
         self.voice.english = !self.voice.english;
+        self.voice.choices.english = self.voice.english;
         self.remember_voice(false, cx);
         cx.notify();
     }
 
     fn remember_voice(&mut self, mic: bool, cx: &mut Context<'_, Self>) {
         let v = &mut self.voice;
+        let file = if mic {
+            "microphone.json"
+        } else {
+            "dictation-language"
+        };
+        self.settings
+            .problems
+            .retain(|message| !message.contains(file));
         if let Err(error) = preferences::save(mic.then_some(&v.device), v.language()) {
+            self.settings
+                .problems
+                .push(format!("Cannot save {file}: {error}"));
             worker::failure(&v.device.source, "save preferences", &error.to_string());
             v.notify_briefly("Could not save dictation settings", cx);
         } else if !mic {
@@ -361,7 +487,7 @@ impl Desktop {
             Shortcut::Microphone => self.microphones(cx),
             Shortcut::Dismiss => self.voice.dismiss(),
             Shortcut::Language => self.switch_language(cx),
-            Shortcut::Hold(master) if self.voice.recording.is_none() => {
+            Shortcut::Hold(master) if self.voice.can_start() => {
                 self.start_voice(master, true, cx);
                 if let Some(r) = &mut self.voice.recording {
                     r.hold_key = Some(k.key.clone());
@@ -408,6 +534,16 @@ impl Desktop {
     }
 
     fn start_voice(&mut self, master_key: bool, held: bool, cx: &mut Context<'_, Self>) {
+        self.begin_voice(master_key, held, None, cx);
+    }
+
+    fn begin_voice(
+        &mut self,
+        master_key: bool,
+        held: bool,
+        wake: Option<Arc<Control>>,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.voice.picker.is_some() {
             self.voice.dismiss();
         }
@@ -415,7 +551,7 @@ impl Desktop {
         self.master.speaking();
         let target = self.speech_destination(master_key);
         self.voice.scroll = Default::default();
-        let Some(target) = target else {
+        let Some(mut target) = target else {
             self.voice.notify_briefly("No draft or pane available", cx);
             return;
         };
@@ -424,7 +560,21 @@ impl Desktop {
                 .notify_briefly("Choose Resume or New shell before dictating", cx);
             return;
         }
-        let control = Arc::new(Control::default());
+        let woke = wake.is_some();
+        if woke
+            && let Target::Master((_, revision)) = &mut target
+            && (self.display.question.is_some()
+                || self.display.dialog.is_some()
+                || self.menus.open()
+                || self.popup_open()
+                || self.usage_detail.is_some())
+            && !self.master.idle_for_speech()
+        {
+            *revision = None;
+        }
+        let route = self.route(&target);
+        let prompt = self.refresh(route.as_ref(), cx);
+        let control = wake.unwrap_or_else(|| Arc::new(Control::with_prompt(prompt)));
         let language = if self.voice.english {
             Language::ENGLISH
         } else {
@@ -432,13 +582,15 @@ impl Desktop {
         };
         let device = self.voice.device.source.clone();
         let (meter, levels) = meter::Meter::start(cx);
-        let mut rx =
-            self.voice
-                .worker
-                .start(Arc::clone(&control), device.clone(), language, levels);
-
         let token = Arc::clone(&control);
+        if let Some(mut earlier) = self.voice.recording.take() {
+            earlier.interrupted_jump = true;
+            self.voice.finishing.push(earlier);
+            self.voice.text.clear();
+        }
         self.voice.recording = Some(Recording {
+            route,
+            wake: woke,
             interrupted_jump: false,
             can_submit: false,
             hidden: false,
@@ -451,6 +603,18 @@ impl Desktop {
             ending: false,
             cancelled: false,
         });
+        if self.voice.listener.active() {
+            self.voice.listener.levels = Some(levels);
+            if !woke && !self.voice.listener.send(shepr_voice::Command::Hold(token)) {
+                self.voice.recording = None;
+            }
+            return;
+        }
+        let mut rx = self
+            .voice
+            .worker
+            .start(Arc::clone(&token), device.clone(), language, levels);
+
         cx.spawn(async move |this, cx| {
             if held {
                 cx.background_executor()
@@ -495,11 +659,6 @@ impl Desktop {
     }
 
     fn voice_update(&mut self, update: Update, cx: &mut Context<'_, Self>) {
-        let current = if matches!(update, Update::Done(Ok(Outcome::Text(_)), _, _)) {
-            self.pane_destination()
-        } else {
-            None
-        };
         let v = &mut self.voice;
         let Some(r) = &v.recording else {
             return;
@@ -527,105 +686,133 @@ impl Desktop {
                 let Some(r) = v.recording.take() else {
                     return;
                 };
-                if r.cancelled || matches!(result, Ok(Outcome::Cancelled)) {
-                    self.master.interrupt_jump();
-                    v.text.clear();
-                    v.scroll = Default::default();
-                    return;
-                }
-                let (text, reason) = transcript(
-                    result,
-                    if heard.is_empty() {
-                        std::mem::take(&mut v.text)
-                    } else {
-                        heard
-                    },
-                );
-                v.text = text;
-                v.scroll = Default::default();
-                if v.text.is_empty() {
-                    self.master.interrupt_jump();
-                    if issue != Issue::Temporary {
-                        v.recover(reason, issue);
-                    } else if reason.is_some() {
-                        v.notify_briefly("Dictation stopped. Try again.", cx);
-                    } else {
-                        v.notify_briefly("No speech", cx);
-                    }
-                    return;
-                }
-                match r.target {
-                    Target::Master((id, revision)) => {
-                        if !self.master.speech(
-                            &id,
-                            revision.filter(|_| {
-                                r.ending && reason.is_none() && self.display.dialog.is_none()
-                            }),
-                            &v.text,
-                        ) {
-                            self.master.interrupt_jump();
-                            // The draft already holds the words, even behind panes.
-                            if reason.is_none() && self.master.active_id().as_ref() == Some(&id) {
-                                v.text.clear();
-                                if !self.master.open {
-                                    v.notify_briefly("Review Master draft", cx);
-                                }
-                            } else {
-                                v.recover(
-                                    reason.map(|message| {
-                                        format!("{message}. Review the Master draft")
-                                    }),
-                                    issue,
-                                );
-                            }
-                            return;
-                        }
-                        if r.interrupted_jump {
-                            self.master.interrupt_jump();
-                        }
-                    }
-                    Target::Pane(destination, label) => {
-                        self.master.interrupt_jump();
-                        if let Some(message) = reason {
-                            v.recover(Some(format!("{message}. Nothing pasted")), issue);
-                            return;
-                        }
-                        if !destination.is_some_and(|destination| {
-                            current.as_ref() == Some(&destination)
-                                && self
-                                    .display
-                                    .nav
-                                    .machines
-                                    .iter()
-                                    .any(|m| m.selected && m.label == label && m.target.is_some())
-                                && self
-                                    .actions
-                                    .send(Action::Dispatch(WindowAction::Host(
-                                        destination,
-                                        if r.can_submit {
-                                            WindowInput::Dictation(v.text.clone())
-                                        } else {
-                                            WindowInput::Paste(v.text.clone())
-                                        },
-                                    )))
-                                    .is_ok()
-                        }) {
-                            worker::failure(
-                                &v.device.source,
-                                "paste",
-                                "Pane changed or unavailable",
-                            );
-                            v.retain_result(Some(
-                                "Pane changed or unavailable. Copy the text to keep it.".into(),
-                            ));
-                            return;
-                        }
-                    }
-                }
-                // Submission is local. The chat and pane show what actually arrived.
-                v.text.clear();
+                self.complete_voice(r, heard, issue, result, cx);
             }
         }
+    }
+
+    // Final text from either capture path meets here, before destination checks.
+    fn complete_voice(
+        &mut self,
+        r: Recording,
+        heard: String,
+        issue: Issue,
+        result: Result<Outcome, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let v = &mut self.voice;
+        if r.cancelled || matches!(result, Ok(Outcome::Cancelled)) {
+            self.master.interrupt_jump();
+            v.text.clear();
+            v.scroll = Default::default();
+            return;
+        }
+        let (text, reason) = transcript(
+            result,
+            if heard.is_empty() {
+                std::mem::take(&mut v.text)
+            } else {
+                heard
+            },
+        );
+        v.text = text;
+        v.scroll = Default::default();
+        if v.text.is_empty() {
+            self.master.interrupt_jump();
+            if issue != Issue::Temporary {
+                v.recover(reason, issue);
+            } else if reason.is_some() {
+                v.notify_briefly("Dictation stopped. Try again.", cx);
+            } else if !r.wake {
+                v.notify_briefly("No speech", cx);
+            }
+            return;
+        }
+        if reason.is_none() {
+            let text = std::mem::take(&mut v.text);
+            self.match_names(r, text, cx);
+        } else {
+            self.deliver_voice(r, reason, issue, None, cx);
+        }
+    }
+
+    fn deliver_voice(
+        &mut self,
+        r: Recording,
+        reason: Option<String>,
+        issue: Issue,
+        original: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let current = self.pane_destination();
+        let v = &mut self.voice;
+        match r.target {
+            Target::Master((id, revision)) => {
+                if !self.master.speech_with_original(
+                    &id,
+                    revision.filter(|_| {
+                        r.ending
+                            && reason.is_none()
+                            && (self.display.dialog.is_none() && self.display.question.is_none()
+                                || r.wake && self.master.idle_for_speech())
+                    }),
+                    &v.text,
+                    original,
+                ) {
+                    self.master.interrupt_jump();
+                    // The draft already holds the words, even behind panes.
+                    if reason.is_none() && self.master.active_id().as_ref() == Some(&id) {
+                        v.text.clear();
+                        if !self.master.open {
+                            v.notify_briefly("Review Master draft", cx);
+                        }
+                    } else {
+                        v.recover(
+                            reason.map(|message| format!("{message}. Review the Master draft")),
+                            issue,
+                        );
+                    }
+                    return;
+                }
+                if r.interrupted_jump {
+                    self.master.interrupt_jump();
+                }
+            }
+            Target::Pane(destination, label) => {
+                self.master.interrupt_jump();
+                if let Some(message) = reason {
+                    v.recover(Some(format!("{message}. Nothing pasted")), issue);
+                    return;
+                }
+                if !destination.is_some_and(|destination| {
+                    current.as_ref() == Some(&destination)
+                        && self
+                            .display
+                            .nav
+                            .machines
+                            .iter()
+                            .any(|m| m.selected && m.label == label && m.target.is_some())
+                        && self
+                            .actions
+                            .send(Action::Dispatch(WindowAction::Host(
+                                destination,
+                                if r.can_submit {
+                                    WindowInput::Dictation(v.text.clone())
+                                } else {
+                                    WindowInput::Paste(v.text.clone())
+                                },
+                            )))
+                            .is_ok()
+                }) {
+                    worker::failure(&v.device.source, "paste", "Pane changed or unavailable");
+                    v.retain_result(Some(
+                        "Pane changed or unavailable. Copy the text to keep it.".into(),
+                    ));
+                    return;
+                }
+            }
+        }
+        v.text.clear();
     }
 
     pub(crate) fn owner_input(&mut self) {
@@ -636,10 +823,16 @@ impl Desktop {
         {
             r.interrupted_jump = true;
         }
+        for p in &mut self.voice.names.pending {
+            p.recording.interrupted_jump = true;
+        }
         self.master.owner_input();
     }
 
     pub(super) fn with_voice(&self, root: Div, cx: &Context<'_, Self>) -> Div {
+        if self.settings.open {
+            return root;
+        }
         let root = root
             .on_modifiers_changed(cx.listener(|d, e: &gpui::ModifiersChangedEvent, w, cx| {
                 d.modifiers_changed(e.modifiers, w, cx);
@@ -675,7 +868,7 @@ mod tests {
     #[test]
     fn errors_and_review_text_survive_picker_and_newer_results() {
         let _env = shepr_test_support::IsolatedEnv::new();
-        let mut voice = Dictation::new();
+        let mut voice = Dictation::new(&mut Vec::new());
         voice.retain_result(Some("missing device".into()));
         voice.retain_result(Some("missing device".into()));
         voice.text = "review".into();

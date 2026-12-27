@@ -73,7 +73,7 @@ fn snapshot(cx: &mut gpui::AsyncApp, this: &gpui::WeakEntity<Desktop>) -> io::Re
                     }
                     text.push('\n');
                 }
-                let grid = crate::terminal::Grid::new(window).geometry(window.viewport_size());
+                let grid = crate::terminal::Grid::new(window,desktop.settings.terminal()).geometry(window.viewport_size());
                 let origin = desktop.origin.get();
                 let x = f64::from(f32::from(origin.x) * window.scale_factor());
                 let y = f64::from(f32::from(origin.y) * window.scale_factor());

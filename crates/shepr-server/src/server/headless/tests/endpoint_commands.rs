@@ -441,3 +441,61 @@ async fn an_endpoint_reply_for_a_departed_client_is_dropped() {
     assert!(!server.clients.contains_key(&client_id));
     shutdown_test_runtimes(&mut server);
 }
+
+#[tokio::test]
+async fn interrupt_refuses_a_changed_focus_or_a_pane_waiting_for_resume() {
+    use shepr_protocol::command::{EndpointReply, InterruptParams};
+    let mut server = test_headless_server();
+    let first = shepr_mux::workspace::Workspace::test_new("first");
+    let second = shepr_mux::workspace::Workspace::test_new("second");
+    let second_id = second.id();
+    let root = first.tree().root();
+    server
+        .app
+        .test_state_mut()
+        .test_set_workspaces(vec![first, second]);
+    server.app.test_state_mut().seed_bookmark_index(Some(0));
+    server
+        .app
+        .test_state_mut()
+        .terminal_mut(root)
+        .plan_agent_resume(crate::test_support::test_codex_plan(
+            "saved",
+            vec![crate::app::exiting_test_command().into()],
+        ));
+    let pane_id = focused_test_pane(&server);
+    let (control, _render) = connect_matching_test_shell(&mut server, 41);
+    let _snapshot = client_shell_snapshot(&control);
+    let client = ClientId::test_new(41);
+    for (id, expected) in [(1, "resume"), (2, "focus")] {
+        if id == 2 {
+            assert!(server.place_test_client_on_workspace(client, &second_id));
+        }
+        let request_id = shepr_protocol::RequestId::allocate();
+        server.handle_client_shell_endpoint_request(
+            client,
+            server.client_shell_boot_id.clone(),
+            request_id.clone(),
+            EndpointCommand::Interrupt(InterruptParams {
+                id,
+                pane_id,
+                agent: shepr_agent::Agent::Claude,
+                state_change_seq: shepr_agent::StateChangeSeq::NEVER,
+            }),
+        );
+        server.release_endpoint_replies(ReleaseMode::WithinBudget);
+        let ServerMessage::ClientShellEndpointResponse {
+            request_id: returned,
+            result: Ok(EndpointReply::Interrupt(answer)),
+            ..
+        } = read_server_message(control.recv_timeout(Duration::from_secs(1)).expect("reply"))
+        else {
+            panic!("interrupt reply")
+        };
+        assert_eq!(returned, request_id);
+        assert_eq!(answer.id, id);
+        assert!(!answer.sent);
+        assert!(answer.reason.expect("reason").contains(expected));
+    }
+    shutdown_test_runtimes(&mut server);
+}

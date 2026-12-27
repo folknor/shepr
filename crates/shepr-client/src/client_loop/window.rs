@@ -15,6 +15,8 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub struct WindowUpdate {
+    pub interrupts: Vec<shepr_protocol::command::InterruptReply>,
+    pub names: Vec<shepr_protocol::names::Answer>,
     pub redraw: bool,
     pub clipboard: Option<Vec<u8>>,
 }
@@ -56,10 +58,18 @@ impl Host for ClientState<Window> {
         Ok(())
     }
     fn present(&mut self) {
+        self.host
+            .pending
+            .interrupts
+            .append(&mut self.shell.interrupts);
+        self.host.pending.names.append(&mut self.shell.names);
         self.host.pending.redraw |= self.take_presentation_dirty() != PresentationDirty::Clean;
     }
     fn update_pending(&self) -> bool {
-        self.host.pending.redraw || self.host.pending.clipboard.is_some()
+        !self.host.pending.interrupts.is_empty()
+            || !self.host.pending.names.is_empty()
+            || self.host.pending.redraw
+            || self.host.pending.clipboard.is_some()
     }
     fn stdin(&mut self, _: Vec<ParsedHostInput>, _: Instant) -> ClientShellInput {
         unreachable!("only the terminal host starts a stdin reader")
@@ -174,6 +184,48 @@ impl WindowSession {
         state.present();
         Ok(true)
     }
+    /// Works on a connected background machine without moving the view.
+    pub fn names(&mut self, target: &crate::WindowTarget, q: shepr_protocol::names::Query) -> bool {
+        if !self.endpoints().any(|e| e.target.as_ref() == Some(target)) {
+            return false;
+        }
+        self.0.hub.names(target, q)
+    }
+    /// One owner key for the displayed work. A true result means only
+    /// dispatch. Await the matching id in WindowUpdate.interrupts.
+    pub fn interrupt(
+        &mut self,
+        target: &crate::WindowTarget,
+        agent: &shepr_protocol::ClientShellAgent,
+        id: u64,
+    ) -> bool {
+        if agent.agent_status != shepr_protocol::AgentStatus::Working
+            || !self.endpoints().any(|e| {
+                e.target.as_ref() == Some(target)
+                    && Some(e.id) == self.view().live
+                    && e.snapshot.is_some_and(|s| {
+                        s.focused_pane_id == Some(agent.pane_id)
+                            && s.agents.iter().any(|a| {
+                                a.pane_id == agent.pane_id
+                                    && a.agent == agent.agent
+                                    && a.agent_status == agent.agent_status
+                                    && a.state_change_seq == agent.state_change_seq
+                            })
+                    })
+            })
+        {
+            return false;
+        }
+        self.0.hub.interrupt(
+            target,
+            shepr_protocol::command::InterruptParams {
+                id,
+                pane_id: agent.pane_id,
+                agent: agent.agent,
+                state_change_seq: agent.state_change_seq,
+            },
+        )
+    }
     pub fn resize(&mut self, grid: HostGeometry, now: Instant) -> Result<(), LoopExit> {
         self.0.handle_event(ClientLoopEvent::Resize(grid), now)?;
         Ok(())
@@ -246,12 +298,21 @@ mod tests {
             stream
                 .write_all(&shepr_protocol::preamble::local_preamble())
                 .expect("preamble");
+            let mut first = snapshot(&local, 1);
+            first.agents.push(shepr_protocol::ClientShellAgent {
+                pane_id: first.focused_pane_id.expect("focused"),
+                agent: shepr_config::ConfigAgent::Codex,
+                terminal_title: None,
+                terminal_title_stripped: None,
+                agent_status: shepr_protocol::AgentStatus::Working,
+                state_change_seq: shepr_test_fixtures::counter_at(5),
+            });
             for message in [
                 ServerMessage::EndpointWelcome(
                     shepr_protocol::endpoint::EndpointServerWelcome::Accepted,
                 ),
                 ServerMessage::PaneSurface(surface(&local, 1, size(grid), "OK")),
-                ServerMessage::EndpointSnapshot(snapshot(&local, 1)),
+                ServerMessage::EndpointSnapshot(first),
             ] {
                 write_message(&mut stream, &message).expect("server message");
             }
@@ -277,6 +338,31 @@ mod tests {
                 assert_eq!(Some(pane_id), snapshot(&local, 1).focused_pane_id);
                 assert_eq!(events, [expected]);
             }
+            let ClientMessage::ClientShellEndpointRequest {
+                boot_id,
+                request_id,
+                command: EndpointCommand::Interrupt(params),
+            } = read_message(&mut stream).expect("interrupt")
+            else {
+                panic!("typed interrupt")
+            };
+            assert_eq!(params.id, 8);
+            assert_eq!(params.state_change_seq, shepr_test_fixtures::counter_at(5));
+            write_message(
+                &mut stream,
+                &ServerMessage::ClientShellEndpointResponse {
+                    boot_id,
+                    request_id,
+                    result: Ok(shepr_protocol::command::EndpointReply::Interrupt(
+                        shepr_protocol::command::InterruptReply {
+                            id: params.id,
+                            sent: false,
+                            reason: Some("changed".into()),
+                        },
+                    )),
+                },
+            )
+            .expect("interrupt reply");
             let ClientMessage::ClientShellEndpointRequest {
                 boot_id,
                 request_id,
@@ -402,6 +488,7 @@ mod tests {
             let (snapshot, frame) = session.view().paired.expect("paired");
             assert_eq!(frame.projection_revision, snapshot.revision);
             let pane_id = snapshot.focused_pane_id.expect("pane");
+            let agent = snapshot.agents[0].clone();
             let painted = session.frame().expect("composed");
             assert_eq!(painted.frame.width(), grid.cols());
             assert!(
@@ -450,11 +537,22 @@ mod tests {
             }
             let entry = session.endpoints().next().expect("local");
             assert_eq!(entry.status, ClientEndpointStatus::Online);
+            let old = entry.target.expect("live");
+            assert!(session.interrupt(&old, &agent, 8));
+            loop {
+                let update = session.next_update().await.expect("reply").expect("open");
+                if let Some(reply) = update.interrupts.first() {
+                    assert_eq!(reply.id, 8);
+                    assert!(!reply.sent);
+                    assert_eq!(reply.reason.as_deref(), Some("changed"));
+                    break;
+                }
+            }
             assert!(
                 session
                     .dispatch(
                         WindowAction::Command(
-                            entry.target.expect("live"),
+                            old.clone(),
                             EndpointAppCommand::PaneClear(PaneTarget { pane_id })
                         ),
                         Instant::now()
@@ -500,6 +598,7 @@ mod tests {
                         .expect("dismiss previous notice")
                 );
             }
+            assert!(!session.interrupt(&old, &agent, 9));
             let key = || {
                 crate::WindowInput::Key(shepr_term::key::TerminalKey::new(
                     crossterm::event::KeyCode::Char('a'),

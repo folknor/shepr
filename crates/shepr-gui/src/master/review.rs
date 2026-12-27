@@ -1,7 +1,7 @@
 //! Keep review outside the scrolling transcript. Only a painted final page
 //! enables a decision, including one given by speech.
 use super::{Chat, Desktop};
-use crate::terminal;
+
 use gpui::{Context, Div, IndentAdjustment, LineFragment, div, font, prelude::*, px, rgb};
 use shepr_api::schema::master::{Action, Event};
 
@@ -68,7 +68,8 @@ impl Desktop {
         cx: &Context<'_, Self>,
     ) -> Div {
         t.painted_approval.set(None);
-        if size.width < px(300.) || size.height < px(320.) {
+        let reserve = self.settings.ui(292.).max(px(260.));
+        if size.width < px(300.) || size.height < reserve + self.settings.ui(28.) {
             return div()
                 .flex_none()
                 .child("Enlarge the window to review this proposal.");
@@ -79,7 +80,7 @@ impl Desktop {
             clippy::cast_sign_loss,
             reason = "the minimum window height leaves at least one whole line"
         )]
-        let rows = ((size.height - px(292.)) / px(20.)).floor() as usize;
+        let rows = ((size.height - reserve) / self.settings.ui(20.)).floor() as usize;
         let (mut body, task) = action.description();
         if let Some(agent) = observed_agent(action, &t.events) {
             body.push_str(&format!("\nLast observed agent: {agent}"));
@@ -90,7 +91,7 @@ impl Desktop {
         }
         let mut wrapper = cx
             .text_system()
-            .line_wrapper(font(terminal::FAMILY), px(14.));
+            .line_wrapper(font(self.settings.body()), self.settings.ui(14.));
         let mut lines = Vec::new();
         let mut heading = 0;
         for (index, line) in body.split('\n').enumerate() {
@@ -146,7 +147,8 @@ impl Desktop {
                 }
             }
         }
-        let ready = !self.menus.open()
+        let ready = !self.settings.open
+            && !self.menus.open()
             && self.usage_detail.is_none()
             && !self.popup_open()
             && page == last
@@ -177,12 +179,15 @@ impl Desktop {
                 .bg(rgb(0x1a2735))
                 .border_l_2()
                 .border_color(rgb(0xffc673))
-                .font_family(terminal::FAMILY)
-                .text_size(px(14.))
-                .line_height(px(20.))
+                .font_family(self.settings.body())
+                .text_size(self.settings.ui(14.))
+                .line_height(self.settings.ui(20.))
                 .child(
                     div()
                         .text_color(rgb(0xffc673))
+                        .font_family(self.settings.title())
+                        .text_size(self.settings.heading(14.))
+                        .line_height(self.settings.heading(20.))
                         .child("Master requests approval"),
                 )
                 .child(

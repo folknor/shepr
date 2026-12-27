@@ -78,6 +78,8 @@ impl Desktop {
             .child(dot(style, status(state)))
             .child(
                 title("Master".into())
+                    .font_family(self.settings.title())
+                    .text_size(self.settings.chrome_title(style, 14.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(self.accent())),
             )
@@ -320,7 +322,9 @@ impl Desktop {
                 .child(
                     div()
                         .mt_8()
-                        .text_size(px(22.))
+                        .font_family(self.settings.title())
+                        .text_size(self.settings.heading(22.))
+                        .line_height(self.settings.heading(22.))
                         .child("What should we work on?"),
                 )
                 .child(
@@ -363,6 +367,7 @@ impl Desktop {
                         .child(doc.plain(i, text.clone(), &t.selection)),
                 ),
                 Event::Answer { text } => markdown::answer(
+                    &self.settings,
                     t.answers
                         .borrow_mut()
                         .entry(i)
@@ -402,8 +407,8 @@ impl Desktop {
                 footer = footer.child(
                     muted(style)
                         .id(("time", i))
-                        .text_size(px(11.))
-                        .line_height(px(15.))
+                        .text_size(self.settings.ui(11.))
+                        .line_height(self.settings.ui(15.))
                         .when(latest.map(|n| t.end - t.events.len() + n) != Some(i), |d| {
                             d.opacity(0.).group_hover("message", |s| s.opacity(1.))
                         })
@@ -414,13 +419,14 @@ impl Desktop {
             if matches!(event, Event::Answer { .. })
                 && let Some(answer) = t.answers.borrow().get(&i)
             {
-                footer = footer.child(answer.copy_button(i, style, cx));
+                footer = footer.child(answer.copy_button(&self.settings, i, style, cx));
             }
             message = message.child(footer);
             return list.child(message);
         }
         if !t.stream.is_empty() {
             list = list.child(block().child(markdown::answer(
+                &self.settings,
                 &markdown::parse(&t.stream),
                 self.accent(),
                 doc,
@@ -449,7 +455,11 @@ impl Desktop {
 
     fn chat_style(&self) -> shepr_layout::Style {
         if self.reviewing() {
-            shepr_layout::Style::default()
+            {
+                let mut style = shepr_layout::Style::default();
+                self.settings.apply(&mut style);
+                style
+            }
         } else {
             self.layout.style
         }
@@ -470,8 +480,8 @@ impl Desktop {
                 .flex_col()
                 .bg(rgb(terminal::BACKGROUND))
                 .text_color(rgb(style.text))
-                .text_size(px(15.))
-                .line_height(px(22.)),
+                .text_size(self.settings.ui(15.))
+                .line_height(self.settings.ui(22.)),
             cx,
         );
         if !m.error.is_empty() {
@@ -548,6 +558,18 @@ impl Desktop {
                 );
             }
             root = root.child(bar);
+        }
+        if let Some(notice) = self.voice.chat_notice() {
+            root = root.child(
+                div()
+                    .px_3()
+                    .bg(rgb(0x192838))
+                    .text_size(self.settings.ui(12.))
+                    .line_height(self.settings.ui(18.))
+                    .max_h(self.settings.ui(54.))
+                    .overflow_hidden()
+                    .child(notice.to_owned()),
+            );
         }
         let editor = self.draft_box(style, cx);
         let ready = self.marked.is_empty()

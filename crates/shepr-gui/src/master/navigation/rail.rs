@@ -261,6 +261,7 @@ impl Navigation {
     pub(super) fn overlay(
         &self,
         chat: &super::Chat,
+        settings: &crate::settings::Settings,
         accessible: bool,
         cx: &Context<'_, Desktop>,
     ) -> impl IntoElement + use<> {
@@ -391,8 +392,8 @@ impl Navigation {
                     .rounded_lg()
                     .shadow_lg()
                     .p_3()
-                    .text_size(px(13.))
-                    .line_height(px(18.))
+                    .text_size(settings.ui(13.))
+                    .line_height(settings.ui(18.))
                     .child(div().text_color(rgb(0x9eb6cf)).child(date))
                     .child(div().truncate().child(question))
                     .child(div().truncate().text_color(rgb(0xb4c7d9)).child(reply)),

@@ -121,6 +121,7 @@ fn unavailable() -> ApiError {
 
 #[derive(Default)]
 struct Turn {
+    interrupt: Option<oneshot::Sender<()>>,
     routes: Arc<routes::Routes>,
     pending: Option<Event>,
     orders: Option<Vec<Event>>,
@@ -159,7 +160,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
             }
             request = requests.recv() => {
                 let Some((command, reply)) = request else { break };
-                match service.request(command) {
+                match service.dispatch(command).await {
                     Ok(result) => { drop(reply.send(result)); }
                     Err(_) => {
                         drop(reply.send(Err(unavailable())));
@@ -212,6 +213,64 @@ impl Service {
         })
     }
 
+    async fn dispatch(&mut self, command: Command) -> io::Result<ApiResult> {
+        let Command::Interrupt { id, revision } = command else {
+            return self.request(command);
+        };
+        let current = self.history.summary();
+        if current.id != id || current.revision != revision {
+            return Ok(invalid("stale conversation"));
+        }
+        if self.history.held().is_some() {
+            return Ok(invalid("Master is waiting for a session choice"));
+        }
+        if current.state == State::Blocked {
+            return Ok(invalid("Master is waiting for approval"));
+        }
+        if current.state != State::Working || self.job.is_none() {
+            return Ok(invalid("Master is idle"));
+        }
+
+        // Only a model call has a stop channel. Never pass its result to
+        // complete: even a proposal racing the stop must not be acted on.
+        if let Some(stop) = self.turn.interrupt.take()
+            && stop.send(()).is_ok()
+        {
+            let _ = self.run_job().await;
+        }
+        // Dropping a drive call abandons the observation. A detached deploy
+        // supervisor owns its own lifetime and record.
+        self.job = None;
+        self.turn = Turn::default();
+        let mut session = self.history.session().clone();
+        if let Some(rx) = self.report.take() {
+            let call = rx.borrow();
+            if call.replayed && !call.refused && call.id.is_some() {
+                session.id = call.id.clone();
+                session.report = call.report.clone();
+            }
+        }
+        // Send the stop notice on the next step, never the stopped order.
+        session.cursor = revision;
+        session.reply = history::now();
+        self.history.checkpoint(session)?;
+        let text = match self.history.last() {
+            Some(Event::Running {
+                action: Action::Publish { .. },
+            }) => {
+                "Stopped by the owner. Any detached deploy continues independently. Its result is unknown."
+            }
+            Some(Event::Running { .. }) => {
+                "Stopped by the owner. Any unconfirmed action or delivery remains unknown. Nothing will be retried."
+            }
+            _ => "Stopped by the owner.",
+        };
+        self.history.record(Event::Answer { text: text.into() })?;
+        Ok(Ok(ResponseResult::MasterPage(
+            self.history.page(revision, String::new())?,
+        )))
+    }
+
     fn request(&mut self, command: Command) -> io::Result<ApiResult> {
         let conversation = self.history.summary();
         let expired = self.history.expired(self.location.ttl, history::now());
@@ -243,6 +302,7 @@ impl Service {
                     },
                 }));
             }
+            Command::Interrupt { .. } => unreachable!("handled by dispatch"),
             Command::Session { id, .. }
             | Command::Turns { id, .. }
             | Command::Recent { id, .. }
@@ -254,7 +314,7 @@ impl Service {
             return Ok(invalid("conversation changed"));
         }
         let (revision, event) = match command {
-            Command::Status => unreachable!(),
+            Command::Status | Command::Interrupt { .. } => unreachable!(),
             Command::Session {
                 revision,
                 new,
@@ -407,6 +467,7 @@ impl Service {
     }
 
     fn complete(&mut self, mut event: Event, mut orders: Vec<Action>) -> io::Result<()> {
+        self.turn.interrupt = None;
         if let Some(rx) = self.report.take() {
             let call = rx.borrow().clone();
             if call.refused
@@ -637,7 +698,9 @@ impl Service {
                 ..Default::default()
             });
             self.report = Some(rx);
-            Some((resume, count, report, readings))
+            let (stop, cancel) = oneshot::channel();
+            turn.interrupt = Some(stop);
+            Some((resume, count, report, readings, cancel))
         };
         let routes = Arc::clone(&turn.routes);
         let record = shepr_paths::deploy_record(
@@ -653,8 +716,11 @@ impl Service {
                         .await
                         .map(|event| (event, vec![]))
                 } else {
-                    let (resume, count, report, readings) =
+                    let (resume, count, report, readings, mut cancel) =
                         model_call.ok_or_else(|| io::Error::other("missing model call"))?;
+                    if cancel.try_recv().is_ok() {
+                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    }
                     let labels = routes.labels()?;
                     let mut extra = serde_json::json!({});
                     if let Some(readings) = readings {
@@ -664,7 +730,8 @@ impl Service {
                         }
                     }
                     let input = model_input(&context, count, Ok(labels), &extra)?;
-                    process::claude(&location, resume.as_deref(), input, draft, report).await
+                    process::claude(&location, resume.as_deref(), input, draft, report, cancel)
+                        .await
                 }
             };
             let result = if matches!(

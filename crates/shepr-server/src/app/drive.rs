@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use shepr_agent::Agent;
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
+use shepr_api::schema::drive::LaunchProfile;
 use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveObservation, DrivePrompt, DriveStart, DriveStatus,
     ResponseResult,
@@ -23,6 +24,7 @@ use crate::limits::{DRIVE_IO, DRIVE_PROMPT_BYTES};
 pub(super) struct Sessions(HashMap<PaneId, Session>);
 
 struct Session {
+    profile: Option<LaunchProfile>,
     origin: Option<String>,
     agent: Agent,
     id: Option<String>,
@@ -71,6 +73,7 @@ impl Submission {
 impl Session {
     fn new(agent: Agent, id: Option<String>) -> Self {
         Self {
+            profile: None,
             agent,
             id,
             launch: DriveLaunch::Existing,
@@ -193,34 +196,23 @@ impl App {
         ResponseResult::DriveList { workspaces }
     }
 
-    pub(super) fn drive_start(&mut self, params: DriveStart) -> ApiResult {
+    pub(crate) fn drive_start(
+        &mut self,
+        params: DriveStart,
+        profile: Option<LaunchProfile>,
+    ) -> ApiResult {
+        if params.profile.as_deref() != profile.as_ref().map(|p| p.name.as_str())
+            || params
+                .expected_profile
+                .as_ref()
+                .is_some_and(|p| Some(p) != profile.as_ref())
+        {
+            return Err(invalid("missing or changed profile"));
+        }
         let cwd = AbsolutePath::new(params.project)
             .map_err(|_| invalid("expected absolute project path"))?;
         let submission = Submission::new(&params.text)?;
-        let (mut session, mut args) = match params.agent {
-            DriveAgent::Claude => {
-                let id = identifier()?;
-                let mut args = vec!["--session-id".into(), id.clone()];
-                if BuildProfile::current() == BuildProfile::Dev {
-                    let hook = shepr_integration::claude_drive_hook(BuildProfile::Dev.marker());
-                    args.extend([
-                        "--settings".into(),
-                        serde_json::json!({"hooks":{"Stop":hook}}).to_string(),
-                    ]);
-                }
-                (Session::new(Agent::Claude, Some(id)), args)
-            }
-            // Keep notifications in this pane's environment.
-            DriveAgent::Codex => (
-                Session::new(Agent::Codex, None),
-                vec![
-                    "--no-daemon".into(),
-                    "-c".into(),
-                    shepr_integration::codex_drive_notify(),
-                ],
-            ),
-        };
-        args.extend(["--".into(), submission.message()]);
+        let (mut session, mut args) = launch_arguments(params.agent, profile, &submission)?;
         let program = if session.agent == Agent::Claude {
             args.insert(0, crate::claude::LAUNCH.into());
             self.claude_launcher
@@ -279,6 +271,7 @@ impl App {
         });
         let submission = session.and_then(|s| s.submission.as_ref());
         Ok(ResponseResult::Drive(DriveStatus {
+            profile: session.and_then(|s| s.profile.clone()),
             agent: session.map(|s| s.agent).or(agent),
             directory: self
                 .state
@@ -446,6 +439,156 @@ async fn deliver(address: String, rx: oneshot::Receiver<String>) {
     }
 }
 
+fn profile_args(agent: DriveAgent, p: &LaunchProfile, args: &mut Vec<String>) {
+    if agent == DriveAgent::Codex {
+        args.extend(
+            [
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "model_reasoning_summary=\"detailed\"",
+            ]
+            .map(String::from),
+        );
+        // Interactive Codex rejects exec's --ignore-user-config and
+        // --ignore-rules. Select the sandbox explicitly so a user setting
+        // cannot supersede a read-only default_permissions profile.
+        args.extend([
+            "--sandbox".into(),
+            p.sandbox.as_deref().unwrap_or("read-only").into(),
+        ]);
+    }
+    if let Some(model) = &p.model {
+        args.extend([
+            if agent == DriveAgent::Codex {
+                "-m"
+            } else {
+                "--model"
+            }
+            .into(),
+            model.clone(),
+        ]);
+    }
+    if let Some(effort) = &p.effort {
+        if agent == DriveAgent::Codex {
+            args.extend([
+                "-c".into(),
+                format!("model_reasoning_effort={}", serde_json::json!(effort)),
+            ]);
+        } else {
+            args.extend(["--effort".into(), effort.clone()]);
+        }
+    }
+    if p.sandbox.as_deref() == Some("workspace-write") {
+        args.extend([
+            "-c".into(),
+            "sandbox_workspace_write.network_access=true".into(),
+        ]);
+    }
+}
+
+fn launch_arguments(
+    agent: DriveAgent,
+    profile: Option<LaunchProfile>,
+    submission: &Submission,
+) -> Result<(Session, Vec<String>), ApiError> {
+    let (mut session, mut args) = match agent {
+        DriveAgent::Claude => {
+            let id = identifier()?;
+            let mut args = vec!["--session-id".into(), id.clone()];
+            if BuildProfile::current() == BuildProfile::Dev {
+                let hook = shepr_integration::claude_drive_hook(BuildProfile::Dev.marker());
+                args.extend([
+                    "--settings".into(),
+                    serde_json::json!({"hooks":{"Stop":hook}}).to_string(),
+                ]);
+            }
+            (Session::new(Agent::Claude, Some(id)), args)
+        }
+        // Keep notifications in this pane's environment.
+        DriveAgent::Codex => (
+            Session::new(Agent::Codex, None),
+            vec![
+                "--no-daemon".into(),
+                "-c".into(),
+                shepr_integration::codex_drive_notify(),
+            ],
+        ),
+    };
+    if let Some(p) = &profile {
+        profile_args(agent, p, &mut args);
+    }
+    session.profile = profile;
+    args.extend(["--".into(), submission.message()]);
+    Ok((session, args))
+}
+pub(crate) fn resolve_profile(
+    c: &shepr_config::projects::Catalog,
+    p: &DriveStart,
+) -> Result<LaunchProfile, String> {
+    let profiles = c
+        .effective_profiles(std::path::Path::new(&p.project))
+        .ok_or("Unknown project or unreadable or conflicting profiles")?;
+    let name = p.profile.as_deref().ok_or("Missing profile")?;
+    let codex = p.agent == DriveAgent::Codex;
+    let available = profiles
+        .iter()
+        .filter(|(_, v)| {
+            if codex {
+                v.codex.is_some()
+            } else {
+                v.claude.is_some()
+            }
+        })
+        .map(|(n, _)| n.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let Some((profile, s)) = profiles.get(name).and_then(|v| {
+        Some((
+            v,
+            if codex {
+                v.codex.as_ref()?
+            } else {
+                v.claude.as_ref()?
+            },
+        ))
+    }) else {
+        return Err(format!(
+            "Unknown profile for {:?}. Available: {available}. agy launches are unsupported.",
+            p.agent
+        ));
+    };
+    if [&s.model, &s.effort, &s.sandbox]
+        .into_iter()
+        .flatten()
+        .any(|s| s.is_empty() || s.starts_with('-') || s.contains(char::is_control))
+        || (!codex && s.sandbox.is_some())
+    {
+        return Err("Invalid profile settings".into());
+    }
+    Ok(LaunchProfile {
+        name: name.into(),
+        model: s.model.clone(),
+        effort: s.effort.clone(),
+        sandbox: s
+            .sandbox
+            .clone()
+            .or_else(|| codex.then(|| "read-only".into())),
+        comment: profile.comment.clone(),
+    })
+}
+
+#[cfg(test)]
+pub(super) fn test_arguments(
+    p: &DriveStart,
+    c: &shepr_config::projects::Catalog,
+) -> (String, Vec<String>) {
+    let selected = resolve_profile(c, p).expect("target profile");
+    assert_eq!(p.expected_profile.as_ref(), Some(&selected));
+    let submission = Submission::new(&p.text).expect("submission");
+    let (_, args) = launch_arguments(p.agent, Some(selected), &submission).expect("launch");
+    (submission.id, args)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,7 +22,16 @@ Keep receipt waits independent. Never follow history or interrupt new work.
 Lua arranges native widgets
 live. Keep the last good layout and configurable layout recovery (Ctrl+Shift+L by default) outside Lua.
 
-Dictation stays local and pins its target at press. Only the owning server
+Dictation stays local and pins its target at press or when the wake word is
+heard. Listening is off by default, remembered, works in the background
+without raising the window, and one window at a time holds the microphone.
+A wake dictation passes the same delivery checks as a release. The owning
+server puts names right in the final text before delivery. Without its answer
+the words go as heard. A spoken action needs the current setup, scope and
+recording, and never closes, removes, approves or deploys anything. An
+interrupt reaches only the Master turn or working agent that was displayed,
+once, and never moves to another target. A private trial never leaves
+Settings. Only the owning server
 may append Enter to final pane dictation, with a
 recognised foreground agent, an empty prompt and an idle or queueing state.
 A blocker or missing evidence means paste only. Ordinary paste omits Enter.

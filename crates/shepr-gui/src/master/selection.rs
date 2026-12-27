@@ -515,7 +515,14 @@ mod tests {
         let mut doc = Document::default();
         let mut s = Selection::default();
         let answer = super::super::markdown::parse("~~blå~~ and ~~green~~\n\n```\nlast\n\n```");
-        drop(super::super::markdown::answer(&answer, 0, &mut doc, 0, &s));
+        drop(super::super::markdown::answer(
+            &crate::settings::Settings::test_new(),
+            &answer,
+            0,
+            &mut doc,
+            0,
+            &s,
+        ));
         assert_eq!(doc.targets[0].text, "blå and green");
         s.set(((0, 0), 0), ((0, 1), 6), &doc.targets);
         assert_eq!(s.text, "~~blå~~ and ~~green~~\nlast\n\n");
@@ -528,7 +535,14 @@ mod tests {
         let mut doc = Document::default();
         let mut s = Selection::default();
         let answer = super::super::markdown::parse("[blå](file:///a) and https://example.org end");
-        drop(super::super::markdown::answer(&answer, 0, &mut doc, 0, &s));
+        drop(super::super::markdown::answer(
+            &crate::settings::Settings::test_new(),
+            &answer,
+            0,
+            &mut doc,
+            0,
+            &s,
+        ));
         let target = &doc.targets[0];
         assert_eq!(target.slots.len(), 2);
         let end = target.logical(target.text.len() + SLOT.len() * 2);

@@ -19,6 +19,7 @@ mod config;
 mod discovery;
 mod identity;
 mod limits;
+pub mod names;
 mod refresh;
 mod runner;
 mod status;

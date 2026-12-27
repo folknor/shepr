@@ -164,3 +164,23 @@ fn shipped_layouts_and_styles() {
     rejects("return {widget='panes', style={text='#F00'}}", "RGB");
     rejects("return {widget='panes', style={usage='row'}}", "strip");
 }
+
+#[test]
+fn explicit_default_sizes_reach_the_window_independently() {
+    for (key, normal, small) in [
+        ("font=14", true, false),
+        ("small=12", false, true),
+        ("", false, false),
+    ] {
+        let source = format!("return {{widget='panes',style={{{key}}}}}");
+        let style = evaluate(
+            Path::new(env!("CARGO_BIN_EXE_shepr-layout")),
+            &source,
+            800,
+            600,
+        )
+        .expect("style")
+        .style;
+        assert_eq!((style.explicit_font, style.explicit_small), (normal, small));
+    }
+}

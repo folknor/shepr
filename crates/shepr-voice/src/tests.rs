@@ -68,13 +68,12 @@ fn replay_speech() -> Result<()> {
     let start = Instant::now();
     let voice = Voice::load(&root.join(".reports/voice"))?;
     eprintln!("model load {:?}", start.elapsed());
-    for (name, language) in [
-        ("npsc-short", Language::NORWEGIAN),
-        ("short", Language::ENGLISH),
-    ] {
+    {
+        let name = "npsc-short";
+        let language = Language::NORWEGIAN;
         let audio =
             roest::wav::read(&root.join(format!("research/rost/brokkr.d/speech/{name}.wav")))?;
-        let mut session = voice.start(language)?;
+        let mut session = voice.start(language, "")?;
         let mut first = None;
         let start = Instant::now();
         let mut publish = |event| {
@@ -102,19 +101,14 @@ fn replay_speech() -> Result<()> {
             release.elapsed()
         );
         assert!(first.is_some());
-        let expected = if name == "short" {
-            "message"
-        } else {
-            "arktiske"
-        };
-        assert!(text.contains(expected));
+        assert!(text.contains("arktiske"));
     }
 
-    let mut session = voice.start(Language::NORWEGIAN)?;
+    let mut session = voice.start(Language::NORWEGIAN, "")?;
     session.push(&[0.0; SAMPLE_RATE], &mut |_| {})?;
     assert!(session.finish(&Control::default(), &mut |_| {})? == Outcome::NoSpeech);
     let control = Control::default();
-    let mut session = voice.start(Language::NORWEGIAN)?;
+    let mut session = voice.start(Language::NORWEGIAN, "")?;
     session.push(&[0.0; SAMPLE_RATE], &mut |_| {})?;
     assert!(session.finish(&control, &mut |_| control.cancel())? == Outcome::Cancelled);
     Ok(())

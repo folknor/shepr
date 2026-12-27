@@ -255,10 +255,10 @@ fn empty_agent_prompt(
         .is_some_and(|row| revision.and_then(|r| read.blank_or_faint_cursor_row(r, 2)) == Some(row))
 }
 
-fn dialog_blocks_enter(
+fn screen_state(
     agent: shepr_agent::Agent,
     input: &shepr_mux::pane::AgentDetectionInputs,
-) -> bool {
+) -> shepr_agent::AgentState {
     let detected = shepr_detect::detect_agent_with_osc(
         Some(agent),
         &input.screen_text,
@@ -266,10 +266,93 @@ fn dialog_blocks_enter(
         input.osc_progress.as_deref(),
     );
     // A stale working title can outrank an on-screen permission question.
-    detected.state() == shepr_agent::AgentState::Blocked
-        || ((input.osc_title.is_some() || input.osc_progress.is_some())
-            && shepr_detect::detect_agent_with_osc(Some(agent), &input.screen_text, None, None)
-                .visible_blocker())
+    if (input.osc_title.is_some() || input.osc_progress.is_some())
+        && shepr_detect::detect_agent_with_osc(Some(agent), &input.screen_text, None, None)
+            .visible_blocker()
+    {
+        shepr_agent::AgentState::Blocked
+    } else {
+        detected.state()
+    }
+}
+
+pub(super) fn foreground_agent(
+    runtime: &shepr_mux::pane::PaneRuntime,
+) -> Option<shepr_agent::Agent> {
+    let group = shepr_platform::foreground_process_group_id(runtime.child_pid()?)?;
+    let job = shepr_platform::foreground_group_leader_job(group)?;
+    shepr_detect::identify_agent_in_job(&job).map(|(agent, _)| agent)
+}
+
+pub(super) fn check_interrupt(
+    q: &shepr_protocol::command::InterruptParams,
+    agent: Option<shepr_agent::Agent>,
+    state: shepr_agent::AgentState,
+    seq: Option<shepr_agent::StateChangeSeq>,
+    previous: Option<shepr_agent::StateChangeSeq>,
+) -> Result<(), &'static str> {
+    use shepr_agent::{Agent, AgentState, StateChangeSeq};
+    if !matches!(q.agent, Agent::Claude | Agent::Codex) {
+        return Err("No verified interrupt key for this agent");
+    }
+    if agent != Some(q.agent)
+        || state != AgentState::Working
+        || q.state_change_seq == StateChangeSeq::NEVER
+        || seq != Some(q.state_change_seq)
+    {
+        return Err("Working agent changed or unavailable");
+    }
+    if previous == seq {
+        return Err("Already interrupted this work");
+    }
+    Ok(())
+}
+
+pub(super) fn interrupt(
+    foreground: impl FnOnce(&shepr_mux::pane::PaneRuntime) -> Option<shepr_agent::Agent>,
+    runtime: &shepr_mux::pane::PaneRuntime,
+    agent: shepr_agent::Agent,
+    changed: &mut bool,
+) -> Result<(), &'static str> {
+    let revision = runtime
+        .read()
+        .content_revision()
+        .ok_or("Agent screen unavailable")?;
+    let input = runtime
+        .read()
+        .agent_detection_inputs()
+        .map_err(|_| "Agent screen unavailable")?;
+    if screen_state(agent, &input) != shepr_agent::AgentState::Working {
+        return Err("Cannot confirm agent is still working");
+    }
+    // A working title alone can also mean background work. Codex can
+    // remap this key. Require the agent's current interrupt hint.
+    let hint = input
+        .screen_text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(crate::limits::INTERRUPT_HINT_LINES)
+        .map(str::to_ascii_lowercase)
+        .find(|line| line.contains(" to interrupt"));
+    if !hint.is_some_and(|line| {
+        line.split_once(" to interrupt")
+            .is_some_and(|(before, _)| before.rsplit([' ', '(']).next() == Some("esc"))
+    }) {
+        return Err("No current Escape interrupt hint");
+    }
+    if foreground(runtime) != Some(agent) {
+        return Err("Foreground agent changed or unavailable");
+    }
+    if runtime.read().content_revision() != Some(revision) {
+        return Err("Agent screen changed");
+    }
+    apply_key(
+        runtime,
+        TerminalKey::new(KeyCode::Esc, KeyModifiers::NONE),
+        changed,
+    )
+    .map_err(|_| "Interrupt key could not be queued")
 }
 
 pub(super) fn dictate(
@@ -291,23 +374,14 @@ pub(super) fn dictate(
             return false;
         }
         // A shell can already be back before the next detection tick.
-        let Some(group) = runtime
-            .child_pid()
-            .and_then(shepr_platform::foreground_process_group_id)
-        else {
-            return false;
-        };
-        let Some(job) = shepr_platform::foreground_group_leader_job(group) else {
-            return false;
-        };
-        if shepr_detect::identify_agent_in_job(&job).map(|(a, _)| a) != Some(agent) {
+        if foreground_agent(runtime) != Some(agent) {
             return false;
         }
         let Ok(input) = runtime.read().agent_detection_inputs() else {
             return false;
         };
         empty_agent_prompt(runtime.read(), revision, agent, &input.screen_text)
-            && !dialog_blocks_enter(agent, &input)
+            && screen_state(agent, &input) != shepr_agent::AgentState::Blocked
     });
     if let Err(e) = runtime.try_send_dictation(text, revision.filter(|_| submit)) {
         failures.errors.push(send_error(&e, InputKind::Paste));
@@ -546,6 +620,74 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_requires_the_same_work_and_refuses_a_second_escape() {
+        use shepr_agent::{Agent, AgentState, StateChangeSeq};
+        let mut seq = StateChangeSeq::NEVER;
+        seq.advance();
+        let mut q = shepr_protocol::command::InterruptParams {
+            id: 1,
+            pane_id: shepr_protocol::PublicPaneId::new(
+                &crate::test_support::test_workspace_id("w1"),
+                shepr_protocol::PanePublicNumber::new(1).expect("number"),
+            ),
+            agent: Agent::Claude,
+            state_change_seq: seq,
+        };
+        for state in [AgentState::Blocked, AgentState::Idle, AgentState::Unknown] {
+            assert!(check_interrupt(&q, Some(q.agent), state, Some(seq), None).is_err());
+        }
+        let working = AgentState::Working;
+        for agent in [None, Some(Agent::Codex)] {
+            assert!(check_interrupt(&q, agent, working, Some(seq), None).is_err());
+        }
+        let mut next = seq;
+        next.advance();
+        for seen in [None, Some(next)] {
+            assert!(check_interrupt(&q, Some(q.agent), working, seen, None).is_err());
+        }
+        assert!(check_interrupt(&q, Some(q.agent), working, Some(seq), None).is_ok());
+        q.id += 1;
+        assert!(check_interrupt(&q, Some(q.agent), working, Some(seq), Some(seq)).is_err());
+        q.state_change_seq = next;
+        assert!(check_interrupt(&q, Some(q.agent), working, Some(next), Some(seq)).is_ok());
+        q.agent = Agent::Gemini;
+        assert!(check_interrupt(&q, Some(q.agent), working, Some(next), None).is_err());
+    }
+
+    #[test]
+    fn interrupt_rechecks_foreground_and_screen_before_one_owner_key() {
+        use shepr_agent::Agent;
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
+                60,
+                5,
+                0,
+                b"Working (1s \xe2\x80\xa2 esc to interrupt)\r\n\xe2\x80\xba ",
+                1,
+            );
+        let send = |probe: fn(&shepr_mux::pane::PaneRuntime) -> Option<Agent>| {
+            interrupt(probe, &runtime, Agent::Codex, &mut false)
+        };
+        assert!(send(foreground_agent).is_err());
+        assert!(send(|_| Some(Agent::Claude)).is_err());
+        assert!(
+            send(|r| {
+                r.test_process_pty_bytes(b"x");
+                Some(Agent::Codex)
+            })
+            .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        send(|_| Some(Agent::Codex)).expect("working");
+        assert!(send(|_| Some(Agent::Codex)).is_err());
+        assert_eq!(rx.try_recv().expect("one key"), Bytes::from_static(b"\x1b"));
+        runtime
+            .test_process_pty_bytes(b"Allow command?\r\npress enter to confirm or esc to cancel");
+        assert!(send(|_| Some(Agent::Codex)).is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn dictation_distinguishes_hints_from_drafts_even_at_home() {
         use shepr_agent::Agent::{Claude, Codex};
         let rule = "\u{2500}".repeat(30);
@@ -584,7 +726,7 @@ mod tests {
             60, 5, 0, b"\x1b]0;\xe2\xa0\x8b Working\x07Allow command?\r\npress enter to confirm or esc to cancel", 2,
         );
         let input = runtime.read().agent_detection_inputs().expect("screen");
-        assert!(dialog_blocks_enter(Agent::Codex, &input));
+        assert_eq!(screen_state(Agent::Codex, &input), AgentState::Blocked);
         for state in [AgentState::Blocked, AgentState::Idle, AgentState::Working] {
             dictate(&runtime, "hello", Some(Agent::Codex), state).expect("dialog");
             assert_eq!(

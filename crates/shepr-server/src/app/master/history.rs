@@ -16,7 +16,7 @@ pub(super) fn now() -> Option<u64> {
 }
 
 // Separate log rows never move the public revision or split action/report pairs.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Session {
     pub id: Option<String>,
     pub reply: Option<u64>,

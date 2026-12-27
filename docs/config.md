@@ -54,6 +54,95 @@ copy-on-select settings. Use Lua for window sizes, positions and styles
 (see `shepr man layout`). The terminal sidebar has its own column widths
 and row templates. A bad setting in either key table fails the whole file.
 
+## Window settings
+
+Choose Settings in the sidebar, search Commands for
+Open settings or press Ctrl+Shift+E. Changes take effect immediately. Esc backs
+out of a picker or closes Settings. The Master draft stays in place.
+
+Title (16 px) sets the scale for headings, Body (14 px) for interface
+text including chat and Terminal (15 px) for pane cells. The ranges in
+logical pixels are 11 to 26, 10 to 22 and 9 to 36 respectively. Choose a
+family to open the list at the current choice. Type to filter. Scroll with
+the mouse wheel, or use Up, Down, Page Up and Page Down. Press Enter or
+click a row to choose. Names use Body and each sample uses its own face.
+Terminal offers only fixed-width families. Reset beside a family restores
+the bundled JetBrains Mono. Reset beside a size restores that size alone.
+Use Up and Down to select a role, Left and Right to resize and 0 to reset
+its size. Lua may set chrome sizes explicitly. See `shepr man layout`.
+
+Microphone and dictation language use the same choices as the dictation
+shortcuts. System default and Norwegian are the initial values.
+
+These choices live in the GUI directory under the host's client state
+directory (`$XDG_STATE_HOME/shepr-client/gui`, normally
+`~/.local/state/shepr-client/gui`, or `shepr-dev-client/gui` in development).
+Each window reads them on launch and writes only the changed value.
+Open windows keep their own choices. For the same value, the last save
+wins for future windows. A missing family stays selected, with JetBrains
+Mono used until it is available on launch. Settings reports missing fonts
+and unreadable values. An invalid value falls back independently.
+
+### Speech and phrases
+
+Press D in Settings or choose Speech and phrases under Dictation. Use
+Up and Down or Tab to move, Enter to choose, Esc to go back. The speech
+model list shows installed files and sizes. A new model has to load
+before it replaces the current one. The default is NbAiLab small.
+
+Listening defaults to off. Each launch uses the last saved choice, even
+after a failed start. If the microphone or models are unavailable the
+indicator explains why. Turn off and back on to retry. One window per client state directory
+can listen at a time. Select a word or add a phrase, then turn on Listen
+for a wake word. With no word selected only phrases are active. Click the
+microphone indicator to stop immediately and discard the current recording.
+This also saves Off for the next launch. Hold to talk still works on
+the same stream. Wake words and phrases work in the background without
+raising the window. Settings pauses them. Close dialogs before dictating
+to a pane. A machine dialog need not prevent a message to Master.
+
+Type part of a word in the picker to filter it. Lowering the threshold
+below 0.50 can catch quieter calls and cause more false starts. Raising
+it can miss calls. A file's own probability cutoff takes precedence.
+Allow about two seconds for warmup. Say the word, pause briefly, then
+speak. Silence ends dictation. A call without speech closes quietly.
+Choose Master (default) or the focused pane. The window pins that
+destination when it hears the word. The same draft, approval and pane
+checks as releasing a dictation key apply. Escape cancels.
+
+In Names, Correct names starts on. Edit the trigger words for files,
+folders, projects, programs, machines and profiles, or restore the defaults.
+The owning server supplies vocabulary and checks final words. Master uses
+the local host and panes use their own working directory. The window
+waits up to 400 ms for corrections before normal delivery. Ties keep the
+spoken wording. Ctrl+Z in a corrected Master draft restores that wording.
+
+No phrase is preset. Adding stopp first selects While something can be
+stopped and Interrupt what is working. This interrupts Master in Master
+view or the focused agent in workspace view. A refusal never switches
+targets. Only Claude Code and Codex with a visible Escape interrupt hint
+can receive an agent interrupt. The owning server rechecks the focused
+agent and its working state. Queued means delivery is unconfirmed.
+An already detached deploy continues independently. Other phrases
+start as Cancel this dictation while dictating. Choose the action and when it applies. Busy means
+Master or the agent in the focused pane is working. Always also listens
+outside dictation. There is no speaker identification. Background speech
+can trigger a command or start an ordinary dictation. Use the keys if
+that is a risk. Stop and send follows the normal release checks.
+A command can remain in the transcript. The engine does not cut it out.
+Try it records a private sample between Start trial and Finish trial.
+It shows the recognized wording and match without running any action.
+Going back discards it. This checks wording, not automatic segmentation.
+
+The listening switch and Names use `listening` and `names.json`. Other
+speech choices and phrases live together in `speech.json` beside the
+microphone choice. The microphone and language keep their separate files.
+From the checkout run `python3 reference/voice/install.py` for the
+default models. Request extras explicitly, for example
+`python3 reference/voice/install.py medium mel embedding wake`.
+The shared networks are mel and embedding. The supplied word is Hey Jarvis.
+The installer checks existing files and asks before downloading.
+
 ## [window_keys]
 
 Only the window uses these shortcuts. Ctrl+A reaches the pane by default.
@@ -64,6 +153,7 @@ machine, workspace, agent, Master and usage widgets together.
 | Setting | Default | Action |
 |---|---|---|
 | `commands` | Ctrl+Shift+P | Show Commands and shortcuts |
+| `settings` | Ctrl+Shift+E | Open window settings |
 | `master` | Ctrl+Shift+M | Show or hide Master |
 | `master_previous`, `master_next` | Ctrl+Up, Ctrl+Down | Previous or next question in Master |
 | `master_start`, `master_end` | Ctrl+Home, Ctrl+End | First or latest message in Master |
@@ -71,6 +161,9 @@ machine, workspace, agent, Master and usage widgets together.
 | `next_workspace`, `previous_workspace` | Ctrl+Tab, Ctrl+Shift+Tab | Change workspace |
 | `switch_workspace` | Ctrl+Alt+1 through 9 | Select workspace by number |
 | `next_machine` | Ctrl+Shift+N | Cycle connected machines |
+| `interrupt` | Unbound | Interrupt what is working in the current view |
+| `interrupt_master` | Unbound | Interrupt the observed Master turn |
+| `interrupt_agent` | Unbound | Interrupt the working agent in the focused pane |
 | `attention` | Ctrl+Shift+A | Go to the next blocked agent |
 | `split_vertical`, `split_horizontal` | Ctrl+Shift+D, O | Split side by side or stacked |
 | `close_pane`, `zoom`, `resize_mode` | Ctrl+Shift+X, Z, R | Close, zoom or resize a pane |

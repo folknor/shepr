@@ -201,6 +201,8 @@ type ClientInputLeases =
     shepr_termio::input::InputLeaseTable<u8, ClientInputContext, shepr_protocol::PublicPaneId>;
 
 pub(crate) struct ClientShellState {
+    pub(crate) interrupts: Vec<shepr_protocol::command::InterruptReply>,
+    pub(crate) names: Vec<shepr_protocol::names::Answer>,
     /// The client loop's time for the event being handled, set on each event,
     /// so shell code that stamps deadlines never reads the clock itself.
     /// A method that also takes a `now` is handed the same instant by its
@@ -290,6 +292,8 @@ impl ClientShellState {
             config,
             presentation: Presentation::default(),
             ledger: Ledger::default(),
+            names: Vec::new(),
+            interrupts: Vec::new(),
             scroll_lanes: ScrollLanes::default(),
             chrome,
             agent_panel_sort_chrome,
