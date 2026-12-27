@@ -284,15 +284,19 @@ Do not share screenshots of private output or delete files for a live run.
 ## Dictation in the window
 
 **Releasing a hold or switching a toggle off can send immediately.**
-To review first, type a draft before recording. On the desktop, run
+To review first in Master, type a draft before recording. On the desktop, run
 `python3 reference/voice/install.py` in the checkout with Python 3.11 or
 newer. Confirm the pinned downloads. Recognition runs locally. Sending
 text to Master or an agent can share it with its provider.
 
-| Destination | Hold | Toggle |
+| Destination | Hold | Hands-free |
 |---|---|---|
-| Focused pane or open chat | Ctrl+Shift+Space | Ctrl+Shift+D |
-| Master, even from a pane | Ctrl+Alt+Space | Ctrl+Alt+M |
+| Focused pane or open chat | Alt | Tap Alt twice |
+| Master, even from a pane | Alt+Shift | Tap Alt twice with Shift down |
+
+Tap Alt once to finish hands-free speech. AltGr does not count. Capture
+starts at press. The waveform appears after a short hold. A quick chord
+or click cancels the hold. See `shepr man config` for `[window_keys]`.
 
 The waveform follows microphone level. The destination is fixed at press.
 In Master an empty message box shows tentative words.
@@ -303,11 +307,15 @@ Click the language or use Ctrl+Shift+G between recordings to switch from Norsk t
 back. Mic or Ctrl+Shift+I lists inputs. Choose a named source if default
 fails. System default and named PipeWire sources come first. ALSA card
 inputs can be busy while the desktop holds the card. Reopen to refresh.
-Selection lasts for this window. Escape cancels
+The window remembers the microphone and language. Escape cancels
 even while finishing. Losing focus during capture ends it without sending.
 
-- Pane dictation pastes one line without Enter. A changed destination
-  can leave only a Copy button. Check the pane before typing or pasting.
+- The voice line shows Send for a ready Claude or Codex pane and Paste
+  otherwise. On delivery the owning server checks again. It submits one
+  line only with a matching foreground agent, an idle or queueing state
+  and a visibly empty prompt. A blocker, existing text, uncertain prompt
+  or other program leaves Enter to you. A changed destination can leave
+  only a Copy button. Check the pane before typing or pasting.
 - An empty, idle Master draft can send on completion. A displayed decision
   accepts only a standalone yes, ja, no or nei at the same revision.
   A hidden decision, changed chat or revision, busy chat or existing draft

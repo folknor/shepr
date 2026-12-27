@@ -9,11 +9,78 @@ use gpui::{
 use shepr_client::WindowDestination;
 use shepr_protocol::ClientKeyKind as Kind;
 
+use shepr_termio::input::KeybindAction;
+
+enum Run {
+    Local(&'static str),
+    Shell(shepr_client::WindowCommand),
+    Index(KeybindAction),
+    Navigation,
+}
+
+struct Command {
+    label: String,
+    keys: String,
+    action: Run,
+}
+impl Command {
+    fn list(keys: &shepr_config::LiveKeybindConfig) -> Vec<Self> {
+        let mut rows = crate::input::commands::LOCAL
+            .iter()
+            .map(|&(name, label)| Self {
+                label: label.into(),
+                keys: keys.window_label(name),
+                action: Run::Local(name),
+            })
+            .collect::<Vec<_>>();
+        rows.extend(
+            shepr_client::WindowCommand::list(keys)
+                .into_iter()
+                .map(|command| Self {
+                    label: command.label.into(),
+                    keys: command.keys.clone(),
+                    action: Run::Shell(command),
+                }),
+        );
+        for workspace in [true, false] {
+            for (i, keys) in keys.indexed_labels(workspace) {
+                let (verb, action) = if workspace {
+                    ("Switch to workspace", KeybindAction::SwitchWorkspace(i))
+                } else {
+                    ("Focus agent", KeybindAction::FocusAgent(i))
+                };
+                rows.push(Self {
+                    label: format!("{verb} {}", i + 1),
+                    keys,
+                    action: Run::Index(action),
+                });
+            }
+        }
+        for (name, label) in [
+            ("navigate_back", "Navigation: back"),
+            ("navigate_up", "Navigation: up"),
+            ("navigate_down", "Navigation: down"),
+            ("navigate_open", "Navigation: open"),
+        ] {
+            let keys = keys.window_label(name);
+            if !keys.is_empty() {
+                rows.push(Self {
+                    label: label.to_owned(),
+                    keys,
+                    action: Run::Navigation,
+                });
+            }
+        }
+        rows.sort_by_key(|r| r.keys.is_empty());
+        rows
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Menus {
     popup: popup::Popup,
     destination: Option<WindowDestination>,
-    commands: Vec<shepr_client::WindowCommand>,
+    commands: Vec<Command>,
     query: String,
     selected: usize,
     scroll: ScrollHandle,
@@ -38,7 +105,7 @@ impl Menus {
         self.commands
             .iter()
             .enumerate()
-            .map(|(i, c)| (i, c.label, c.keys.as_str()))
+            .map(|(i, c)| (i, c.label.as_str(), c.keys.as_str()))
             .chain([(self.commands.len(), "New session", "")])
             .filter(|(_, label, keys)| matches_query(label, keys, &self.query))
     }
@@ -65,7 +132,34 @@ impl Desktop {
     fn disabled(&self, index: usize) -> Option<&'static str> {
         let command = self.menus.commands.get(index)?;
         let (spaces, panes, agents) = self.display.nav.command_counts();
-        command.disabled_reason(self.display.destination()?, spaces, panes, agents)
+        match &command.action {
+            Run::Shell(shell) => {
+                shell.disabled_reason(self.display.destination()?, spaces, panes, agents)
+            }
+            Run::Index(KeybindAction::SwitchWorkspace(i)) if *i >= spaces => {
+                Some("No workspace at this number")
+            }
+            Run::Index(KeybindAction::FocusAgent(i)) if *i >= agents => {
+                Some("No agent at this number")
+            }
+            Run::Local("limits") if self.display.accounts.is_empty() => Some("No limits available"),
+            Run::Local("attention") if self.display.nav.next_blocked().is_none() => {
+                Some("No blocked agent")
+            }
+            Run::Local("next_machine")
+                if !self
+                    .display
+                    .nav
+                    .machines
+                    .iter()
+                    .any(|m| !m.selected && m.target.is_some()) =>
+            {
+                Some("No other connected machine")
+            }
+            Run::Local("commands") => Some("Commands is open"),
+            Run::Navigation => Some("Available while navigating"),
+            _ => None,
+        }
     }
 
     fn command_destination(&self) -> Option<&WindowDestination> {
@@ -74,12 +168,12 @@ impl Desktop {
             .filter(|d| self.display.nav.focused(d))
     }
 
-    fn open_commands(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn open_commands(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(destination) = self.command_destination().cloned()
             && let Some(keys) = &self.display.nav.bindings
         {
             self.menus = Menus {
-                commands: shepr_client::WindowCommand::list(keys),
+                commands: Command::list(keys),
                 destination: Some(destination),
                 ..Default::default()
             };
@@ -93,7 +187,7 @@ impl Desktop {
         }
     }
 
-    fn run_command(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+    fn run_command(&mut self, index: usize, window: &mut gpui::Window, cx: &mut Context<'_, Self>) {
         if self.menus.destination.as_ref() != self.command_destination()
             || self.display.surface.is_none()
         {
@@ -110,9 +204,23 @@ impl Desktop {
         if let Some(destination) = self.menus.destination.take()
             && let Some(command) = self.menus.commands.get(index)
         {
-            let _result = self
-                .actions
-                .send(Action::Dispatch(command.run(destination)));
+            match &command.action {
+                Run::Navigation => {}
+                Run::Local(name) => self.local_command(name, window, cx),
+                Run::Shell(command) => {
+                    let _result = self
+                        .actions
+                        .send(Action::Dispatch(command.run(destination)));
+                }
+                Run::Index(binding) => {
+                    let _result =
+                        self.actions
+                            .send(Action::Dispatch(shepr_client::WindowAction::Binding(
+                                destination,
+                                *binding,
+                            )));
+                }
+            }
         }
         self.marked.clear();
         cx.notify();
@@ -122,6 +230,7 @@ impl Desktop {
         &mut self,
         k: &Keystroke,
         kind: Kind,
+        window: &mut gpui::Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
         if kind == Kind::Press
@@ -135,22 +244,7 @@ impl Desktop {
         }
         let m = k.modifiers;
         if !self.menus.open() {
-            if !(m.control && m.shift && !m.alt && !m.platform && k.key == "p") {
-                return false;
-            }
-            if self
-                .display
-                .surface
-                .as_ref()
-                .is_none_or(|s| !s.destination.terminal)
-                || self.configured(k, kind)
-            {
-                return false;
-            }
-            if kind == Kind::Press {
-                self.open_commands(cx);
-            }
-            return true;
+            return false;
         }
         if kind == Kind::Release {
             return true;
@@ -165,7 +259,7 @@ impl Desktop {
             "escape" => self.menus = Menus::default(),
             "enter" | "return" if kind == Kind::Press => {
                 if let Some(&index) = matching.get(self.menus.selected) {
-                    self.run_command(index, cx);
+                    self.run_command(index, window, cx);
                 }
             }
             "up" => self.menus.selected = self.menus.selected.saturating_sub(1),
@@ -438,7 +532,7 @@ impl Desktop {
                 } else {
                     item.cursor_pointer()
                         .hover(|s| s.bg(rgb(style.hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.run_command(index, cx)))
+                        .on_click(cx.listener(move |this, _, w, cx| this.run_command(index, w, cx)))
                 });
                 count += 1;
             }

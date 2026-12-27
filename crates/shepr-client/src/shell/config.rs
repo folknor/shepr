@@ -32,6 +32,10 @@ pub(in crate::shell) struct ClientShellLayout {
 }
 
 impl ClientShellConfig {
+    pub(crate) fn set_window_bindings(&mut self, keys: LiveKeybindConfig) {
+        self.keybinds = keys;
+    }
+
     pub(crate) fn from_validated_config(config: &shepr_config::ValidatedClientConfig) -> Self {
         Self::from_config_with_configured(
             config.ui(),

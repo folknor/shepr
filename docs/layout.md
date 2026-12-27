@@ -36,6 +36,7 @@ Undo to the shipped source removes the override.
 Apply and reset keep up to eight shared undo steps, newest in previous.lua. Direct edits
 have no automatic backup. Save atomically to avoid intermediate changes.
 
+The shortcuts here are the defaults in `[window_keys]` (see `shepr man config`).
 Windows poll for edits about every 160 ms. Removing the file or pressing
 **Ctrl+Shift+L** in chat or the terminal view restores the embedded default.
 The key and reset command move the file aside even if it cannot run.
@@ -70,8 +71,7 @@ shepr-gui shot --window 12345 --output pane.png
 The command prints the path to a new owner-only PNG. The default is
 `shots/` beside layout.lua. A relative output path starts in the calling
 shell's directory. Existing files are never overwritten. **Ctrl+Shift+S**
-in the window saves to the default directory and briefly shows the path
-unless the key is bound in client.toml.
+in the window saves to the default directory and briefly shows the path.
 
 GPUI renders at the window's own pixel size, even when covered or
 minimized. The command neither focuses nor restores it. Only shepr's
@@ -98,8 +98,8 @@ Changes affect every local window of this profile and share the
 command-line undo history. The server needs matching sibling shepr-gui and
 shepr-layout executables and the same local state directory as the GUI.
 
-**Ctrl+Shift+M** opens chat unless bound in client.toml and always closes an open chat.
-**Ctrl+Shift+L** always recovers the default layout and also opens chat
+**Ctrl+Shift+M** opens and closes chat.
+**Ctrl+Shift+L** recovers the default layout and also opens chat
 when the previous layout left no usable master slot. Finish any login
 prompt first.
 

@@ -49,28 +49,61 @@ it.
 
 ## Sharing client.toml with the window
 
-The window uses the same prefix, action bindings, navigation keys, machine
-list, fleet policy, mouse capture and copy-on-select setting. Keep terminal
-sidebar column widths and row templates in this file. Window widget sizes,
-positions and styles belong in the local Lua layout (see `shepr man layout`).
-No extra TOML section is needed. When sharing a file across builds, use only
-settings understood by the oldest reader, even on hosts without a display.
+Both clients use the machine list, fleet policy, mouse capture and
+copy-on-select settings. Use Lua for window sizes, positions and styles
+(see `shepr man layout`). The terminal sidebar has its own column widths
+and row templates. A bad setting in either key table fails the whole file.
 
-Choose Commands on the tab strip or press Ctrl+Shift+P in a pane to search
-actions by name or shortcut, including actions with no shortcut. A configured
-binding for that chord takes priority. Use Go to (the `goto` binding) to
-search for a machine, workspace or pane. In the window, `toggle_sidebar`
-hides the machine, workspace, agent, Master and usage widgets together.
-It keeps the tab strip and status visible if the layout includes them.
+## [window_keys]
 
-Login dialogs take over the window. Otherwise dictation shortcuts and
-Ctrl+Shift+L (reset layout) are reserved. See `shepr man drive` before
-using speech. In panes the prefix and configured shortcuts win over
-Ctrl+Shift+M (Master), Commands and pane paste. Chat has its own editor.
-Ctrl+Shift+M closes it even with a conflicting pane binding.
+Only the window uses these shortcuts. Ctrl+A reaches the pane by default.
+Choose Commands or press Ctrl+Shift+P to search the list by action or key.
+Go to searches machines, workspaces and panes. Toggle sidebar hides the
+machine, workspace, agent, Master and usage widgets together.
 
-A desktop or keyboard layout can intercept function keys before they reach
-the window. In particular Ctrl+Alt+function keys can switch virtual terminals.
+| Setting | Default | Action |
+|---|---|---|
+| `commands` | Ctrl+Shift+P | Show Commands and shortcuts |
+| `master` | Ctrl+Shift+M | Show or hide Master |
+| `new_workspace`, `close_workspace` | Ctrl+Shift+T, W | Create or close a workspace |
+| `next_workspace`, `previous_workspace` | Ctrl+Tab, Ctrl+Shift+Tab | Change workspace |
+| `switch_workspace` | Ctrl+Alt+1 through 9 | Select workspace by number |
+| `next_machine` | Ctrl+Shift+N | Cycle connected machines |
+| `attention` | Ctrl+Shift+A | Go to the next blocked agent |
+| `split_vertical`, `split_horizontal` | Ctrl+Shift+D, O | Split side by side or stacked |
+| `close_pane`, `zoom`, `resize_mode` | Ctrl+Shift+X, Z, R | Close, zoom or resize a pane |
+| `focus_pane_left`, `focus_pane_down`, `focus_pane_up`, `focus_pane_right` | Ctrl+Alt+H, J, K, L | Move focus |
+| `swap_pane_left`, `swap_pane_down`, `swap_pane_up`, `swap_pane_right` | Ctrl+Alt+Shift+H, J, K, L | Swap with a neighbour |
+| `copy`, `paste`, `copy_mode` | Ctrl+Shift+C, V, F | Copy selection, paste clipboard or enter copy mode |
+| `toggle_sidebar` | Ctrl+Shift+B | Show or hide sidebar |
+| `picture` | Ctrl+Shift+S | Save a window picture |
+| `limits` | Ctrl+Shift+Y | Show account limits |
+| `reset_layout` | Ctrl+Shift+L | Restore the embedded layout |
+| `speech`, `speech_master` | Alt, Alt+Shift | Speak here or to Master |
+| `toggle_speech`, `toggle_speech_master` | unbound | Start or finish hands-free dictation |
+| `toggle_speech`, `toggle_speech_master` | Unbound | Start or finish hands-free dictation here or in Master |
+| `language`, `microphone` | Ctrl+Shift+G, I | Switch language or choose input |
+
+In a group, keep the modifiers for each letter. The other action names
+under `[keys]` also work here and start unbound. The four navigate keys
+have the same defaults in both tables. Each table is independent. The
+syntax, indexed ranges and conflict checks below apply to both. The window
+starts with no prefix. Set one before using `prefix+`. Use a modified
+key or a special key for it. For example,
+
+```toml
+[window_keys]
+prefix = "ctrl+a"
+zoom = ["prefix+z", "ctrl+shift+z"]
+swap_pane_left = ""
+speech = "f8"
+```
+
+Only the two hold actions accept `alt` and `alt+shift` alone. Hold Alt
+to speak, or double tap to start and tap once to finish. Escape cancels.
+Read `shepr man drive` before speaking. A release can submit a prompt.
+Login dialogs own input. A desktop shortcut can intercept a key before
+it reaches the window.
 
 ## Errors fail the launch
 
@@ -273,6 +306,8 @@ rows = [["state_icon", "workspace"], [{ token = "branch", dim = true, rules = [{
 Inline tables must stay on one line in TOML; the outer arrays may span lines.
 
 ## [keys]
+
+These bindings belong to the TUI alone.
 
 ### Key syntax
 

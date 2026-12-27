@@ -271,6 +271,7 @@ pub(super) fn relocate(index: usize, old: &[Account], new: &[Account]) -> Option
 }
 
 pub(super) fn usage(
+    shortcut: String,
     accounts: &std::sync::Arc<Vec<Account>>,
     style: Style,
     scroll: &gpui::ScrollHandle,
@@ -296,7 +297,7 @@ pub(super) fn usage(
                     .flex()
                     .justify_between()
                     .child("LIMITS LEFT")
-                    .child("Ctrl+Shift+Y"),
+                    .child(shortcut),
             )
         })
         .children(accounts.iter().enumerate().map(|(i, a)| {
@@ -356,7 +357,14 @@ impl Desktop {
                         div()
                             .id("close-usage")
                             .cursor_pointer()
-                            .child("Close (Esc)")
+                            .child({
+                                let keys = self.shortcut_label("limits");
+                                if keys.is_empty() {
+                                    "Close (Esc)".to_owned()
+                                } else {
+                                    format!("Close (Esc / {keys})")
+                                }
+                            })
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.usage_detail = None;
                                 cx.notify();

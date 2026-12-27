@@ -160,6 +160,17 @@ mod tests {
             documented.ui.sidebar_start_collapsed,
             Some(*validated.ui().sidebar_start_collapsed.value())
         );
+        let explicit = ValidatedClientConfig::validate(&documented, None, test_paths())
+            .expect("documented window shortcuts validate");
+        assert_eq!(explicit.window_keys.prefix, validated.window_keys.prefix);
+        assert_eq!(explicit.window_keys.window, validated.window_keys.window);
+        for action in ["switch_workspace", "focus_agent"] {
+            assert_eq!(
+                explicit.window_keys.window_label(action),
+                validated.window_keys.window_label(action)
+            );
+        }
+        documented.window_keys.clear();
         documented.ui.sidebar_width = None;
         documented.ui.sidebar_start_collapsed = None;
         assert_eq!(documented, defaults);
@@ -436,6 +447,7 @@ mod tests {
         let mut fields = BTreeSet::new();
         record_config_fields!(fields, config, "", ClientConfig {
             keys => keys,
+            window_keys => _,
             ui => ui,
             local => local,
             fleet_clients => _,

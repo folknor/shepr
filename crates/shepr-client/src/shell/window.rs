@@ -500,6 +500,8 @@ pub enum WindowInput {
     Key(shepr_term::key::TerminalKey),
     Commit(String),
     Paste(String),
+    Dictation(String),
+    Copy,
     Mouse {
         kind: shepr_protocol::ClientMouseKind,
         modifiers: shepr_protocol::WireModifiers,
@@ -517,16 +519,6 @@ pub struct WindowFrame {
     pub destination: WindowDestination,
     pub modal_paste: bool,
     pub receipt: WindowReceipt,
-}
-
-impl WindowFrame {
-    pub fn bound(
-        config: &shepr_config::LiveKeybindConfig,
-        key: &shepr_term::key::TerminalKey,
-    ) -> bool {
-        config.prefix.matches(key)
-            || shepr_termio::input::resolve_direct_binding(&config.keybinds, key).is_some()
-    }
 }
 
 pub struct WindowReceipt(WindowTarget, Box<super::view::FrameCommit>);
@@ -694,6 +686,24 @@ impl ClientShellState {
         let event = match event {
             WindowInput::Key(key) => RawInputEvent::Key(key),
             WindowInput::Paste(text) => RawInputEvent::Paste(text),
+            WindowInput::Copy => {
+                let mut outcome = ClientShellInput::default();
+                self.request_selection_copy(&mut outcome);
+                return Some(outcome);
+            }
+            WindowInput::Dictation(text) => {
+                if !self.mode.is(ClientShellMode::Terminal) || self.overlay.is_some() {
+                    return None;
+                }
+                let mut outcome = ClientShellInput::default();
+                self.route_committed_text(
+                    text,
+                    ClientPaneInputEvent::Dictation,
+                    &mut outcome,
+                    &mut Default::default(),
+                );
+                return Some(outcome);
+            }
             WindowInput::Commit(text) => {
                 let mut outcome = ClientShellInput::default();
                 self.route_committed_text(

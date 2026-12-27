@@ -34,6 +34,7 @@ enum TitleGesture {
 }
 
 struct Desktop {
+    prefix: bool,
     title_gesture: std::rc::Rc<std::cell::Cell<TitleGesture>>,
     opening: Option<sidebar::Opening>,
     usage_detail: Option<usize>,
@@ -96,6 +97,7 @@ impl Desktop {
         cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             if !active {
+                this.prefix = false;
                 this.voice.interrupted();
                 this.marked.clear();
                 cx.notify();
@@ -146,6 +148,7 @@ impl Desktop {
                             != display.dialog.as_ref().map(std::sync::Arc::as_ptr)
                         {
                             this.secret.clear();
+                            this.prefix = false;
                             this.voice.interrupted();
                             this.marked.clear();
                             this.painted.replace(None);
@@ -167,6 +170,7 @@ impl Desktop {
         })
         .detach();
         Self {
+            prefix: false,
             voice: voice::Dictation::new(),
             title_gesture: Default::default(),
             opening: None,
@@ -373,6 +377,7 @@ impl Desktop {
                 }
                 Widget::Tabs => d.child(self.tabs(bounds.size.width, cx)),
                 Widget::Usage => d.child(usage::usage(
+                    self.shortcut_label("limits"),
                     &self.display.accounts,
                     style,
                     self.scrolls.entry(widget).or_default(),
@@ -448,7 +453,15 @@ impl Desktop {
                             .id("layout-error")
                             .max_h(viewport.height * 0.45)
                             .overflow_y_scroll()
-                            .child("Layout rejected. Ctrl+Shift+L restores the default.")
+                            .child({
+                                let key = self.shortcut_label("reset_layout");
+                                if key.is_empty() {
+                                    "Layout rejected. Use Restore default layout in Commands."
+                                        .to_owned()
+                                } else {
+                                    format!("Layout rejected. {key} restores the default.")
+                                }
+                            })
                             .child(div().child(error.clone())),
                     ),
             );

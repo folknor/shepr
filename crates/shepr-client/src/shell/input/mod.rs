@@ -616,6 +616,7 @@ impl ClientShellState {
         }
         self.mouse_selection.word_gesture = None;
         if self.copy_or_terminal_mode() != ClientShellMode::Copy
+            && !self.config.native_window
             && !self.config.copy_on_select
             && is_retained_selection_copy_key(key)
             && self

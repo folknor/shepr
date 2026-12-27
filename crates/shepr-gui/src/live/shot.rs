@@ -2,7 +2,7 @@
 //! Wait for one readback to finish before allocating the next texture.
 use super::Files;
 use crate::{Desktop, limits};
-use gpui::{Context, Div, FrameReadback, Keystroke, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FrameReadback, Window, div, prelude::*, px, rgb};
 use std::{
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
@@ -168,58 +168,43 @@ pub(crate) fn listen(window: &Window, cx: &Context<'_, Desktop>) {
         .detach();
 }
 
-fn shortcut(d: &Desktop, k: &Keystroke) -> bool {
-    k.key == "s"
-        && k.modifiers == gpui::Modifiers::control_shift()
-        && !d.configured(k, shepr_protocol::ClientKeyKind::Press)
-}
-
 impl Desktop {
-    pub(crate) fn with_shot(&self, root: Div, cx: &Context<'_, Self>) -> Div {
-        root.capture_key_down(cx.listener(|d, e: &gpui::KeyDownEvent, window, cx| {
-            if !shortcut(d, &e.keystroke) {
-                return;
-            }
-            cx.stop_propagation();
-            if e.is_held || d.live.saving {
-                return;
-            }
-            d.live.saving = true;
-            cx.spawn_in(window, async move |this, cx| {
-                let frame = capture(cx);
-                let result = worker(move || {
-                    let path = Files::local()
-                        .map_err(io::Error::other)?
-                        .default_path(&std::process::id().to_string())?;
-                    save(&path, frame?)?;
-                    Ok::<_, io::Error>(path.display().to_string())
-                })
-                .await;
-                let message = match result {
-                    Ok(path) => format!("Saved {path}"),
-                    Err(e) => format!("Cannot save picture: {e}"),
-                };
-                let _shown = this.update(cx, |d, cx| {
-                    d.live.saving = false;
-                    d.live.shot = Some(message.clone());
-                    cx.notify();
-                });
-                cx.background_executor().timer(limits::SHOT_NOTICE).await;
-                let _hidden = this.update(cx, |d, cx| {
-                    if d.live.shot.as_ref() == Some(&message) {
-                        d.live.shot = None;
-                        cx.notify();
-                    }
-                });
+    pub(crate) fn save_picture(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.live.saving {
+            return;
+        }
+        self.live.saving = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let frame = capture(cx);
+            let result = worker(move || {
+                let path = Files::local()
+                    .map_err(io::Error::other)?
+                    .default_path(&std::process::id().to_string())?;
+                save(&path, frame?)?;
+                Ok::<_, io::Error>(path.display().to_string())
             })
-            .detach();
-        }))
-        .capture_key_up(cx.listener(|d, e: &gpui::KeyUpEvent, _, cx| {
-            if shortcut(d, &e.keystroke) {
-                cx.stop_propagation();
-            }
-        }))
-        .when_some(self.live.shot.clone(), |root, text| {
+            .await;
+            let message = match result {
+                Ok(path) => format!("Saved {path}"),
+                Err(e) => format!("Cannot save picture: {e}"),
+            };
+            let _shown = this.update(cx, |d, cx| {
+                d.live.saving = false;
+                d.live.shot = Some(message.clone());
+                cx.notify();
+            });
+            cx.background_executor().timer(limits::SHOT_NOTICE).await;
+            let _hidden = this.update(cx, |d, cx| {
+                if d.live.shot.as_ref() == Some(&message) {
+                    d.live.shot = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    pub(crate) fn with_shot(&self, root: Div, _cx: &Context<'_, Self>) -> Div {
+        root.when_some(self.live.shot.clone(), |root, text| {
             root.child(
                 gpui::deferred(
                     div()

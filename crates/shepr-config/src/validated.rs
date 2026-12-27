@@ -471,6 +471,7 @@ pub(crate) fn validate_client(
         sidebar_bounds.and_then(|bounds| bounds.checked_width(sidebar_width));
 
     let mut diagnostics = keybind_validation.diagnostics;
+    let window_keys = config.validate_window_keys(&mut diagnostics);
     if sidebar_bounds.is_none() {
         diagnostics.push(super::ConfigDiagnostic::validation_related(
             super::ConfigKeyPath::root()
@@ -536,6 +537,7 @@ pub(crate) fn validate_client(
             Ok(ValidatedClientConfig {
                 paths,
                 live_keybinds,
+                window_keys,
                 ui: ValidatedClientUiConfig::from_config(&config.ui, sidebar_bounds, sidebar_width),
                 local_hue,
                 local_label,
@@ -554,6 +556,7 @@ pub(crate) fn validate_client(
 pub struct ValidatedClientConfig {
     paths: AppPaths,
     live_keybinds: super::LiveKeybindConfig,
+    pub window_keys: super::LiveKeybindConfig,
     ui: ValidatedClientUiConfig,
     /// The local server's hue: this host's own machine entry's palette, or
     /// the default.

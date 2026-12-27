@@ -90,7 +90,7 @@ impl Desktop {
             // A resize can leave too little room for the panel.
             r.meter.read(cx).clear();
         }
-        let recording = v.recording.as_ref().filter(|r| !r.cancelled);
+        let recording = v.recording.as_ref().filter(|r| !r.cancelled && !r.hidden);
         if recording.is_none() && v.notice.is_none() && v.saved.is_empty() {
             return None;
         }
@@ -285,13 +285,44 @@ impl Desktop {
     }
 
     fn listening(&self, r: &super::Recording, bounds: Rect, cx: &Context<'_, Self>) -> Div {
-        let target = r.target.label();
-        let finish = match (r.ending, r.held, r.master_key) {
-            (true, _, _) => "Transcribing...",
-            (_, true, true) => "Release Ctrl+Alt+Space",
-            (_, true, false) => "Release Ctrl+Shift+Space",
-            (_, false, true) => "Press Ctrl+Alt+M",
-            (_, false, false) => "Press Ctrl+Shift+D",
+        let target = match &r.target {
+            super::Target::Pane(Some(dest), label) => {
+                let verb = if (!r.ending || r.can_submit) && self.display.nav.prompt_agent(dest) {
+                    "Send"
+                } else {
+                    "Paste"
+                };
+                format!("{verb} in {label}")
+            }
+            other => other.label(),
+        };
+        let hold = self.shortcut_label(if r.master_key {
+            "speech_master"
+        } else {
+            "speech"
+        });
+        let toggle = self.shortcut_label(if r.master_key {
+            "toggle_speech_master"
+        } else {
+            "toggle_speech"
+        });
+        let finish = if r.ending {
+            "Transcribing...".to_owned()
+        } else if r.held {
+            if let Some(key) = &r.hold_key {
+                format!("Release {key}")
+            } else {
+                "Release Alt".to_owned()
+            }
+        } else if let Some(key) = hold
+            .split(" / ")
+            .find(|k| matches!(*k, "alt" | "alt+shift"))
+        {
+            format!("Tap {key}")
+        } else if let Some(key) = toggle.split(" / ").find(|k| !k.is_empty()) {
+            format!("Press {key}")
+        } else {
+            "Stop via Commands".to_owned()
         };
         // No interactive elements or occluding hitboxes. Keep pointer events
         // on the underlying conversation, editor or terminal.

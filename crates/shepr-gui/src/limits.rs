@@ -31,3 +31,8 @@ pub(crate) const MASTER_ROW_HEIGHT: f32 = 80.;
 pub(crate) const MASTER_CACHE_PAGES: usize = 12;
 pub(crate) const MASTER_PREVIEW_CHARS: usize = 180;
 pub(crate) const MASTER_BAR_VISIBLE: Duration = Duration::from_millis(750);
+
+pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
+pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);
+
+pub(crate) const SPEECH_CHORD_SETTLE: Duration = Duration::from_millis(35);

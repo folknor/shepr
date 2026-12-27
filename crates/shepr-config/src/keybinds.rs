@@ -2,6 +2,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use serde::Deserialize;
 
 use super::ClientConfig;
+mod window;
 use crate::limits::{
     FIRST_INDEXED_BINDING_KEY, LAST_INDEXED_BINDING_KEY, MAX_FUNCTION_KEY_NUMBER,
     MIN_FUNCTION_KEY_NUMBER,
@@ -13,6 +14,7 @@ use shepr_term::key::{CanonicalKey, KeyChord, TerminalKey, single_case_char};
 pub struct LiveKeybindConfig {
     pub prefix: KeyChord,
     pub keybinds: Keybinds,
+    pub window: std::collections::BTreeMap<&'static str, ActionKeybinds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -342,7 +344,7 @@ impl BindingRegistry {
     }
 
     fn reserve_direct(&mut self, chord: KeyChord, field: &str, source: BindingSource) {
-        let is_prefix = field == "keys.prefix";
+        let is_prefix = field.ends_with(".prefix");
         self.direct
             .entry(chord.canonical())
             .or_insert_with(|| RegisteredBinding {
@@ -478,7 +480,11 @@ impl ClientConfig {
         }
 
         let live = match (diagnostics.is_empty(), prefix) {
-            (true, Some(prefix)) => Some(LiveKeybindConfig { prefix, keybinds }),
+            (true, Some(prefix)) => Some(LiveKeybindConfig {
+                prefix,
+                keybinds,
+                window: Default::default(),
+            }),
             _ => None,
         };
         KeybindValidation { diagnostics, live }
@@ -522,7 +528,19 @@ fn parse_action_bindings(
         if raw.is_empty() {
             continue;
         }
-        match parse_binding_string(raw) {
+        let gesture = matches!(field, "window_keys.speech" | "window_keys.speech_master")
+            .then(|| match raw.to_ascii_lowercase().as_str() {
+                "alt" => Some(KeyModifiers::ALT),
+                "alt+shift" | "shift+alt" => Some(KeyModifiers::ALT | KeyModifiers::SHIFT),
+                _ => None,
+            })
+            .flatten()
+            .map(|m| {
+                ParsedBinding::Single(ResolvedBinding {
+                    trigger: BindingTrigger::Direct(KeyChord::new(KeyCode::Null, m)),
+                })
+            });
+        match gesture.or_else(|| parse_binding_string(raw)) {
             Some(ParsedBinding::Single(binding)) => {
                 if reject_binding(field, &binding, registry, diagnostics, source) {
                     continue;
@@ -547,7 +565,7 @@ fn parse_action_bindings(
 }
 
 fn parse_navigate_bindings(
-    field: &'static str,
+    field: &str,
     config: &BindingConfig,
     registry: &mut BindingRegistry,
     diagnostics: &mut Vec<ConfigDiagnostic>,
@@ -691,7 +709,11 @@ fn reject_binding(
     {
         let prefix = format_key_chord(prefix_chord);
         let key = ConfigKeyPath::from_dotted(field);
-        let prefix_key = ConfigKeyPath::from_dotted("keys.prefix");
+        let prefix_key = ConfigKeyPath::from_dotted(if field.starts_with("window_keys.") {
+            "window_keys.prefix"
+        } else {
+            "keys.prefix"
+        });
         let diag = if source == BindingSource::Default
             && registry.prefix_source == BindingSource::User
         {
@@ -840,6 +862,7 @@ pub fn format_key_chord(chord: KeyChord) -> String {
     let mut parts = modifier_labels(modifiers, code);
 
     let key = match code {
+        KeyCode::Null => return parts.join("+"),
         KeyCode::Char(' ') => "space".to_string(),
         KeyCode::Char('+') => "plus".to_string(),
         KeyCode::Char(c) => c.to_string(),

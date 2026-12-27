@@ -2,6 +2,7 @@
 //! and update channel. Only a complete, uncancelled result can leave here.
 mod bar;
 mod devices;
+mod hold;
 mod meter;
 mod preferences;
 pub(crate) use meter::Root;
@@ -33,6 +34,9 @@ impl Target {
 }
 
 struct Recording {
+    can_submit: bool,
+    hidden: bool,
+    hold_key: Option<String>,
     target: Target,
     control: Arc<Control>,
     held: bool,
@@ -63,21 +67,20 @@ enum Shortcut {
     Dismiss,
 }
 
-fn shortcut(k: &Keystroke) -> Option<Shortcut> {
-    let m = k.modifiers;
-    if m.platform {
-        return None;
+fn shortcut(d: &Desktop, k: &Keystroke) -> Option<Shortcut> {
+    if k.key == "escape" {
+        return Some(Shortcut::Dismiss);
     }
-    match (m.control, m.shift, m.alt, k.key.as_str()) {
-        (true, true, false, "space") => Some(Shortcut::Hold(false)),
-        (true, false, true, "space") => Some(Shortcut::Hold(true)),
-        (true, true, false, "d") => Some(Shortcut::Toggle(false)),
-        (true, false, true, "m") => Some(Shortcut::Toggle(true)),
-        (true, true, false, "g") => Some(Shortcut::Language),
-        (true, true, false, "i") => Some(Shortcut::Microphone),
-        (_, _, _, "escape") => Some(Shortcut::Dismiss),
-        _ => None,
-    }
+    [
+        ("speech", Shortcut::Hold(false)),
+        ("speech_master", Shortcut::Hold(true)),
+        ("toggle_speech", Shortcut::Toggle(false)),
+        ("toggle_speech_master", Shortcut::Toggle(true)),
+        ("language", Shortcut::Language),
+        ("microphone", Shortcut::Microphone),
+    ]
+    .into_iter()
+    .find_map(|(name, action)| d.window_binding(name, k).then_some(action))
 }
 
 fn transcript(result: Result<Outcome, String>, heard: String) -> (String, Option<String>) {
@@ -104,6 +107,7 @@ struct ResultText {
 }
 
 pub(super) struct Dictation {
+    gesture: crate::input::gesture::Gesture,
     worker: Worker,
     device: Device,
     picker: Option<Vec<Device>>,
@@ -125,6 +129,7 @@ impl Dictation {
     pub(super) fn new() -> Self {
         let (device, english) = preferences::load();
         Self {
+            gesture: Default::default(),
             worker: Worker::new(),
             device,
             picker: None,
@@ -145,7 +150,7 @@ impl Dictation {
         let r = self.recording.as_ref()?;
         match &r.target {
             Target::Master((target, _))
-                if !r.cancelled && target == id && !self.text.is_empty() =>
+                if !r.hidden && !r.cancelled && target == id && !self.text.is_empty() =>
             {
                 Some(&self.text)
             }
@@ -154,7 +159,9 @@ impl Dictation {
     }
 
     pub(super) fn idle(&self) -> bool {
-        self.recording.is_none() && self.saved.is_empty() && self.notice.is_none()
+        self.recording.as_ref().is_none_or(|r| r.hidden)
+            && self.saved.is_empty()
+            && self.notice.is_none()
     }
 
     pub(super) fn cancel(&mut self) {
@@ -174,16 +181,9 @@ impl Dictation {
     }
 
     pub(super) fn interrupted(&mut self) {
-        self.leave_pane();
+        self.gesture = Default::default();
         self.pressed.clear();
-        if let Some(r) = &mut self.recording
-            && !r.ending
-        {
-            if let Target::Master((_, revision)) = &mut r.target {
-                *revision = None;
-            }
-            self.stop(false);
-        }
+        self.cancel();
     }
 
     fn stop(&mut self, cancel: bool) {
@@ -307,6 +307,15 @@ impl Desktop {
         window: &mut gpui::Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
+        if kind != Kind::Release {
+            let escape = k.key == "escape" && self.voice.recording.is_some();
+            self.chord(false, cx);
+            if escape {
+                self.voice.cancel();
+                cx.notify();
+                return true;
+            }
+        }
         if let Some(released) = self.voice.pressed.get_mut(&k.key) {
             // X11 can split the synthetic release/press pair for auto-repeat
             // across event batches. A repeat before paint rescinds release.
@@ -318,13 +327,12 @@ impl Desktop {
                         return;
                     }
                     d.voice.pressed.remove(&key);
-                    if key == "space"
-                        && d.voice
-                            .recording
-                            .as_ref()
-                            .is_some_and(|r| r.held && !r.ending)
+                    if d.voice
+                        .recording
+                        .as_ref()
+                        .is_some_and(|r| r.hold_key.as_ref() == Some(&key) && !r.ending)
                     {
-                        d.voice.stop(false);
+                        d.finish_voice();
                         cx.notify();
                     }
                 });
@@ -335,7 +343,7 @@ impl Desktop {
         if self.usage_detail.is_some() && self.voice.recording.is_none() {
             return false;
         }
-        let Some(action) = shortcut(k) else {
+        let Some(action) = shortcut(self, k) else {
             return false;
         };
         if action == Shortcut::Dismiss && self.menus.open() && self.voice.recording.is_none() {
@@ -347,25 +355,20 @@ impl Desktop {
         if kind != Kind::Press {
             return true;
         }
+        self.prefix = false;
         self.voice.pressed.insert(k.key.clone(), false);
         match action {
             Shortcut::Microphone => self.microphones(cx),
             Shortcut::Dismiss => self.voice.dismiss(),
             Shortcut::Language => self.switch_language(cx),
-            Shortcut::Hold(master) | Shortcut::Toggle(master) => {
-                let held = matches!(action, Shortcut::Hold(_));
-                if self.voice.recording.is_none() {
-                    self.start_voice(master, held, cx);
-                } else if !held
-                    && self
-                        .voice
-                        .recording
-                        .as_ref()
-                        .is_some_and(|r| !r.held && !r.ending)
-                {
-                    self.voice.stop(false);
+            Shortcut::Hold(master) if self.voice.recording.is_none() => {
+                self.start_voice(master, true, cx);
+                if let Some(r) = &mut self.voice.recording {
+                    r.hold_key = Some(k.key.clone());
                 }
             }
+            Shortcut::Hold(_) => {}
+            Shortcut::Toggle(master) => self.toggle_speech(master, cx),
         }
         cx.notify();
         true
@@ -380,19 +383,16 @@ impl Desktop {
         let painted = self.painted.borrow();
         let shown = painted.as_ref()?;
         let latest = self.display.surface.as_ref()?;
-        (!shown.modal_paste
+        (shown.destination.terminal
+            && !shown.modal_paste
             && !latest.modal_paste
             && shown.destination == latest.destination
             && self.display.nav.focused(&shown.destination))
         .then(|| shown.destination.clone())
     }
 
-    fn start_voice(&mut self, master_key: bool, held: bool, cx: &mut Context<'_, Self>) {
-        if self.voice.picker.is_some() {
-            self.voice.dismiss();
-        }
-        self.voice.notice = None;
-        let target = if master_key || self.master.open {
+    fn speech_destination(&self, master_key: bool) -> Option<Target> {
+        if master_key || self.master.open {
             self.master.speech_target().map(Target::Master)
         } else {
             let pane = self.pane_destination();
@@ -404,7 +404,15 @@ impl Desktop {
                 .find(|m| m.selected && m.target.is_some());
             pane.zip(machine)
                 .map(|(destination, m)| Target::Pane(Some(destination), m.label.clone()))
-        };
+        }
+    }
+
+    fn start_voice(&mut self, master_key: bool, held: bool, cx: &mut Context<'_, Self>) {
+        if self.voice.picker.is_some() {
+            self.voice.dismiss();
+        }
+        self.voice.notice = None;
+        let target = self.speech_destination(master_key);
         self.voice.scroll = Default::default();
         let Some(target) = target else {
             self.voice.notify_briefly("No draft or pane available", cx);
@@ -428,7 +436,11 @@ impl Desktop {
                 .worker
                 .start(Arc::clone(&control), device.clone(), language, levels);
 
+        let token = Arc::clone(&control);
         self.voice.recording = Some(Recording {
+            can_submit: false,
+            hidden: false,
+            hold_key: None,
             target,
             control,
             held,
@@ -438,6 +450,11 @@ impl Desktop {
             cancelled: false,
         });
         cx.spawn(async move |this, cx| {
+            if held {
+                cx.background_executor()
+                    .timer(crate::limits::SPEECH_HOLD)
+                    .await;
+            }
             loop {
                 let update = if rx.changed().await.is_ok() {
                     rx.borrow_and_update().clone()
@@ -452,10 +469,20 @@ impl Desktop {
                 let done = matches!(update, Update::Done(..));
                 if this
                     .update(cx, |d, cx| {
+                        if !d
+                            .voice
+                            .recording
+                            .as_ref()
+                            .is_some_and(|r| Arc::ptr_eq(&r.control, &token))
+                        {
+                            return false;
+                        }
                         d.voice_update(update, cx);
                         cx.notify();
+                        true
                     })
-                    .is_err()
+                    .ok()
+                    != Some(true)
                     || done
                 {
                     break;
@@ -569,7 +596,11 @@ impl Desktop {
                                     .actions
                                     .send(Action::Dispatch(WindowAction::Host(
                                         destination,
-                                        WindowInput::Paste(v.text.clone()),
+                                        if r.can_submit {
+                                            WindowInput::Dictation(v.text.clone())
+                                        } else {
+                                            WindowInput::Paste(v.text.clone())
+                                        },
                                     )))
                                     .is_ok()
                         }) {
@@ -589,6 +620,13 @@ impl Desktop {
 
     pub(super) fn with_voice(&self, root: Div, cx: &Context<'_, Self>) -> Div {
         let root = root
+            .on_modifiers_changed(cx.listener(|d, e: &gpui::ModifiersChangedEvent, w, cx| {
+                d.modifiers_changed(e.modifiers, w, cx);
+            }))
+            .capture_any_mouse_down(cx.listener(|d, _, _, cx| {
+                d.prefix = false;
+                d.chord(true, cx);
+            }))
             .capture_key_down(cx.listener(|d, e: &gpui::KeyDownEvent, window, cx| {
                 let kind = if e.is_held { Kind::Repeat } else { Kind::Press };
                 if d.voice_key(&e.keystroke, kind, window, cx) {
@@ -671,21 +709,5 @@ mod tests {
             "hei verden [A"
         );
         assert!(single_line("\n\r\u{3}").is_empty());
-    }
-
-    #[test]
-    fn escape_still_cancels_while_the_master_chord_is_held() {
-        let mut key = Keystroke {
-            key: "space".into(),
-            modifiers: gpui::Modifiers {
-                control: true,
-                alt: true,
-                ..Default::default()
-            },
-            key_char: None,
-        };
-        assert!(shortcut(&key) == Some(Shortcut::Hold(true)));
-        key.key = "escape".into();
-        assert!(shortcut(&key) == Some(Shortcut::Dismiss));
     }
 }

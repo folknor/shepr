@@ -132,6 +132,7 @@ pub(crate) fn validated_sidebar_bounds(min: u16, max: u16) -> Option<SidebarBoun
 #[serde(default)]
 pub struct ClientConfig {
     pub keys: KeysConfig,
+    pub window_keys: std::collections::BTreeMap<String, BindingConfig>,
     pub ui: ClientUiConfig,
     pub local: super::LocalConfig,
     /// Local labels allowed to initiate fleet connections. Unset permits all.

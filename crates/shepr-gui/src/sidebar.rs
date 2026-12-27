@@ -41,6 +41,7 @@ pub(crate) struct Space {
 }
 
 struct Agent {
+    queues: bool,
     machine: usize,
     pane: PublicPaneId,
     name: String,
@@ -98,6 +99,37 @@ impl Navigation {
             panes,
             self.agents.iter().filter(|a| !a.stale).count(),
         )
+    }
+
+    pub(crate) fn next_blocked(&self) -> Option<WindowAction> {
+        let current = self
+            .agents
+            .iter()
+            .position(|a| a.focused && self.machines[a.machine].selected);
+        self.agents
+            .iter()
+            .cycle()
+            .skip(current.map_or(0, |i| i + 1))
+            .take(self.agents.len())
+            .filter(|a| !a.stale && a.state == AgentStatus::Blocked)
+            .find_map(|a| {
+                self.machines[a.machine]
+                    .target
+                    .clone()
+                    .map(|t| WindowAction::Navigate(t, LocationTarget::Pane(a.pane)))
+            })
+    }
+
+    pub(crate) fn prompt_agent(&self, d: &shepr_client::WindowDestination) -> bool {
+        self.agents.iter().any(|a| {
+            a.queues
+                && !a.stale
+                && a.state != AgentStatus::Blocked
+                && self.machines[a.machine]
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| d.reached(t, Some(a.pane)))
+        })
     }
 
     pub(super) fn focused(&self, destination: &shepr_client::WindowDestination) -> bool {
@@ -272,6 +304,7 @@ impl Navigation {
                 name.push_str(&format!("  {label}"));
             }
             nav.agents.push(Agent {
+                queues: matches!(a.agent.label(), "claude" | "codex"),
                 machine,
                 pane: row.pane,
                 name,

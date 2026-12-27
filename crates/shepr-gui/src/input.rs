@@ -1,5 +1,7 @@
 //! The window supplies physical pixels and semantic keys. The shared shell
 //! chooses between a pane, a binding, selection, copy mode and an overlay.
+pub(crate) mod commands;
+pub(crate) mod gesture;
 use super::{Action, Desktop, Grid};
 use gpui::{
     Bounds, ClipboardItem, Context, Div, EntityInputHandler, Keystroke, Modifiers, MouseButton,
@@ -82,6 +84,14 @@ fn button(b: MouseButton) -> Option<Button> {
 }
 
 impl Desktop {
+    pub(crate) fn shortcut_label(&self, action: &str) -> String {
+        self.display
+            .nav
+            .bindings
+            .as_ref()
+            .map_or_else(String::new, |keys| keys.window_label(action))
+    }
+
     fn send_input(&self, event: WindowInput) {
         if self.pane_input()
             && let Some(surface) = self.painted.borrow().as_ref()
@@ -93,23 +103,40 @@ impl Desktop {
         }
     }
 
-    pub(super) fn configured(&self, k: &Keystroke, kind: Kind) -> bool {
-        self.display.nav.bindings.as_ref().is_some_and(|keys| {
-            key(k, kind).is_some_and(|key| shepr_client::WindowFrame::bound(keys, &key))
-        })
+    pub(crate) fn window_binding(&self, action: &str, k: &Keystroke) -> bool {
+        self.display
+            .nav
+            .bindings
+            .as_ref()
+            .and_then(|keys| keys.window.get(action))
+            .is_some_and(|binding| {
+                key(k, Kind::Press).is_some_and(|key| {
+                    if self.prefix {
+                        binding.matches_prefix_key(&key)
+                    } else {
+                        binding.matches_direct_key(&key)
+                    }
+                })
+            })
     }
 
-    fn keyboard(&mut self, k: &Keystroke, kind: Kind, cx: &mut Context<'_, Self>) {
+    fn keyboard(
+        &mut self,
+        k: &Keystroke,
+        kind: Kind,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let m = modifiers(k.modifiers);
-        if k.key == "l" && m == (Mods::CONTROL | Mods::SHIFT) {
+        let usage = self.window_binding("limits", k);
+        if self.window_binding("reset_layout", k) {
             if kind == Kind::Press {
-                self.usage_detail = None;
-                self.reset_layout();
+                self.prefix = false;
+                self.local_command("reset_layout", window, cx);
             }
             cx.stop_propagation();
             return;
         }
-        let usage = k.key == "y" && m == (Mods::CONTROL | Mods::SHIFT);
         if let Some(i) = self.usage_detail {
             if kind != Kind::Release {
                 let last = self.display.accounts.len().saturating_sub(1);
@@ -132,27 +159,68 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if usage
-            && !self.display.accounts.is_empty()
-            && !self.menus.open()
-            && !self.configured(k, kind)
-        {
+        if self.menu_key(k, kind, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let terminal = self.display.destination().is_some_and(|d| d.terminal);
+        let prefix = self
+            .display
+            .nav
+            .bindings
+            .as_ref()
+            .is_some_and(|keys| key(k, kind).is_some_and(|k| keys.prefix.matches(&k)));
+        if prefix && (self.master.open || terminal) {
             if kind == Kind::Press {
-                self.open_usage(0, cx);
+                if self.prefix
+                    && !self.master.open
+                    && let Some(key) = key(k, kind)
+                {
+                    self.send_input(WindowInput::Key(key.clone()));
+                    self.send_input(WindowInput::Key(key));
+                }
+                self.prefix = !self.prefix;
             }
             cx.stop_propagation();
             return;
         }
-        if !self.master.open && self.menu_key(k, kind, cx) {
+        if let Some((name, _)) = commands::LOCAL
+            .iter()
+            .find(|(name, _)| self.window_binding(name, k))
+        {
+            if kind == Kind::Press {
+                self.prefix = false;
+                if self.master.open && matches!(*name, "copy" | "paste") {
+                    let editor_key = Keystroke {
+                        key: if *name == "copy" { "c" } else { "v" }.into(),
+                        key_char: None,
+                        modifiers: Modifiers {
+                            control: true,
+                            ..Default::default()
+                        },
+                    };
+                    self.master.key(&editor_key, false, cx);
+                } else {
+                    self.local_command(name, window, cx);
+                }
+            }
             cx.stop_propagation();
             return;
         }
-        if k.key == "m"
-            && m == (Mods::CONTROL | Mods::SHIFT)
-            && (self.master.open || !self.configured(k, kind))
-        {
+        if self.prefix {
             if kind == Kind::Press {
-                self.show_master(!self.master.open, cx);
+                self.prefix = false;
+                if let Some(keys) = &self.display.nav.bindings
+                    && let Some(k) = key(k, kind)
+                    && let Some(action) =
+                        shepr_termio::input::resolve_prefix_binding(&keys.keybinds, &k)
+                    && let Some(dest) = self.display.destination()
+                {
+                    let _result = self.actions.send(Action::Dispatch(WindowAction::Binding(
+                        dest.clone(),
+                        action,
+                    )));
+                }
             }
             cx.stop_propagation();
             return;
@@ -160,7 +228,11 @@ impl Desktop {
         if self.master.open {
             if k.key == "escape" && kind == Kind::Press {
                 self.show_master(false, cx);
-            } else if kind != Kind::Release {
+            } else if kind != Kind::Release
+                && !(matches!(k.key.as_str(), "c" | "v")
+                    && k.modifiers.control
+                    && m != Mods::CONTROL)
+            {
                 self.marked.clear();
                 self.master.key(k, kind == Kind::Repeat, cx);
             }
@@ -172,11 +244,8 @@ impl Desktop {
             .borrow()
             .as_ref()
             .is_some_and(|s| s.modal_paste);
-        let paste = (k.key == "v"
-            && (m == (Mods::CONTROL | Mods::SHIFT) || (modal && m == Mods::CONTROL)))
-            || (k.key == "insert" && m == Mods::SHIFT)
-            || k.key == "paste";
-        if paste && (modal || !self.configured(k, kind)) {
+        let paste = (k.key == "v" && modal && m == Mods::CONTROL) || k.key == "paste";
+        if paste {
             if kind == Kind::Press
                 && let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
             {
@@ -229,7 +298,7 @@ impl Desktop {
     pub(super) fn keys(&self, root: Div, cx: &Context<'_, Self>) -> Div {
         root.track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
-                if this.master.open && e.keystroke.key == "tab" {
+                if this.master.open && e.keystroke.key == "tab" && !e.keystroke.modifiers.control {
                     window.focus(&this.focus, cx);
                     cx.stop_propagation();
                     return;
@@ -237,11 +306,12 @@ impl Desktop {
                 this.keyboard(
                     &e.keystroke,
                     if e.is_held { Kind::Repeat } else { Kind::Press },
+                    window,
                     cx,
                 );
             }))
-            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
-                this.keyboard(&e.keystroke, Kind::Release, cx);
+            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, window, cx| {
+                this.keyboard(&e.keystroke, Kind::Release, window, cx);
             }))
     }
     pub(super) fn interactive(&self, root: Div, cx: &Context<'_, Self>) -> Div {

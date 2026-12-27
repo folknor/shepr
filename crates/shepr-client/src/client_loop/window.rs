@@ -86,11 +86,12 @@ impl WindowSession {
             })?;
         let mut shell_config = ClientShellConfig::from_validated_config(config);
         shell_config.native_window = true;
+        shell_config.set_window_bindings(config.window_keys.clone());
         prepared.supervisors.window_login = true;
         let mut state = prepared.state(
             shell_config,
             Window {
-                bindings: std::sync::Arc::new(config.live_keybinds().clone()),
+                bindings: std::sync::Arc::new(config.window_keys.clone()),
                 detached: false,
                 mouse_capture,
                 capture_active: mouse_capture,

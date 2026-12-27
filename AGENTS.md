@@ -17,9 +17,12 @@ session boundaries but exclude earlier orders and evidence from new sessions.
 Bind decisions and session choices to the displayed revision. Keep drafts
 in the window and a submitted order awaiting a session choice on the server.
 Lua arranges native widgets
-live. Keep the last good layout and Ctrl+Shift+L recovery outside Lua.
+live. Keep the last good layout and configurable layout recovery (Ctrl+Shift+L by default) outside Lua.
 
-Dictation stays local and pins its target at press. Pane paste omits Enter.
+Dictation stays local and pins its target at press. Only the owning server
+may append Enter to final pane dictation, with a
+recognised foreground agent, an empty prompt and an idle or queueing state.
+A blocker or missing evidence means paste only. Ordinary paste omits Enter.
 Release can send from an empty draft or decide a visible approval.
 Keep uncertain text for review. Cancellation must never send or paste.
 
