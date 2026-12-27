@@ -22,6 +22,7 @@ resolver = "3"
 # ~/.cargo/registry/src/*/alacritty_terminal-<version>/).
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 anyhow = "1"
+async-io = "2"
 base64 = "0.23.1"
 bytes = "1"
 # clap is the CLI parser (src/cli/spec.rs). error-context makes usage errors
@@ -44,6 +45,7 @@ memchr = "2"
 # in src/cli/man/render.rs. Neither needs a default feature:
 # pulldown-cmark's are its HTML writer and command-line binary.
 owo-colors = { version = "4", default-features = false }
+png = "0.18"
 pulldown-cmark = { version = "0.13", default-features = false }
 # The client initializes Ratatui with Crossterm; other optional backends, the
 # calendar widget, layout cache, macros and underline-color support are unused.
@@ -195,7 +197,10 @@ shepr-test-support = { path = "crates/shepr-test-support" }
 tokio = { workspace = true }
 toml = { workspace = true }
 
-# GPUI Linux 0.3.0 with herdr-app L1 and L5. Update this patch list with
+# GPUI 0.3.0 with herdr-app Linux L1 and L5 and offscreen window readback
+# (Window, Linux X11 and Wayland, wgpu). Update this patch list with
 # the vendor source so the build identity includes the change.
 [patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

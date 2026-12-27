@@ -5,7 +5,7 @@ project = "shepr"
 # The manifest-comments script checks their non-string text independently;
 # only TOML strings and quoted screen examples in comments are exempt there.
 [gremlins]
-exclude = ["crates/shepr-detect/src/manifests", "vendor/gpui_platform_linux"]
+exclude = ["crates/shepr-detect/src/manifests", "vendor/gpui_platform_linux", "vendor/gpui", "vendor/gpui_renderer_wgpu"]
 
 [test]
 debug = true
@@ -917,7 +917,7 @@ run = { command = "python3 desktop/install.py" }
 
 [manifest]
 # Registry source, outside this workspace.
-shape_exclude = ["vendor/gpui_platform_linux/Cargo.toml"]
+shape_exclude = ["vendor/gpui_platform_linux/Cargo.toml", "vendor/gpui/Cargo.toml", "vendor/gpui_renderer_wgpu/Cargo.toml"]
 sort_dependencies = true
 lints_workspace_required = true
 
@@ -1184,7 +1184,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-gui-layer"
 from = "shepr-gui"
-allow = ["gpui", "gpui_platform", "pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "shepr-voice", "tokio"]
+allow = ["async-io", "gpui", "gpui_platform", "png", "pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "shepr-voice", "tokio"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument

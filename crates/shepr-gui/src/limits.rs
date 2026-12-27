@@ -20,3 +20,7 @@ pub(crate) const OPEN_PANE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const FRAME_EDGE: f32 = 6.;
 pub(crate) const TITLE_HEIGHT: f32 = 28.;
+
+pub(crate) const SHOT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SHOT_NOTICE: Duration = Duration::from_secs(4);
+pub(crate) const SHOT_PATH_BYTES: u64 = 4096;

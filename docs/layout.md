@@ -53,6 +53,30 @@ up to two seconds for live windows and report rejection or timeout with
 nonzero exit status. Check status again after timeout. Without a window
 a successful change confirms only a save.
 
+## Save a picture of a window
+
+Run `shepr-gui shot` on the window's host, including from a plain SSH
+shell. Use the same profile and state directory as the open window.
+The command lists the process IDs and layout reports if several windows
+are open. Choose one with `--window PID`. For example,
+
+```sh
+shepr-gui layout status
+shepr-gui shot --window 12345 --output pane.png
+```
+
+The command prints the path to a new owner-only PNG. The default is
+`shots/` beside layout.lua. A relative output path starts in the calling
+shell's directory. Existing files are never overwritten. **Ctrl+Shift+S**
+in the window saves to the default directory and briefly shows the path
+unless the key is bound in client.toml.
+
+GPUI renders at the window's own pixel size, even when covered or
+minimized. The command neither focuses nor restores it. Only shepr's
+content is included. Desktop menus, compositor decorations and the
+mouse pointer stay out. Anyone with access to the window commands can
+capture private content, including drafts and open dialogs.
+
 ## Asking the master
 
 Try "move the sidebar to the right", "hide the workspace list" or

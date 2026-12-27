@@ -1778,6 +1778,14 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn readback(&self, scene: &Scene) -> anyhow::Result<gpui::FrameReadback> {
+        self.0.state.borrow_mut()
+            .renderer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Window renderer is gone"))?
+            .readback(scene)
+    }
+
     fn draw(&self, scene: &Scene) {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;

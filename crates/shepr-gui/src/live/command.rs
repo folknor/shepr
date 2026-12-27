@@ -93,8 +93,10 @@ pub(crate) fn cli() -> Option<std::process::ExitCode> {
     let first = args.next()?;
     let result = if first == "layout" {
         command(&args.collect::<Vec<_>>())
+    } else if first == "shot" {
+        super::shot::command(&args.collect::<Vec<_>>())
     } else {
-        Err(io::Error::other("expected shepr-gui layout"))
+        Err(io::Error::other("expected shepr-gui layout or shot"))
     };
     let (text, code) = match result {
         Ok(text) => (text, std::process::ExitCode::SUCCESS),

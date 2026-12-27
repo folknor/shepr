@@ -96,26 +96,30 @@ exec nano --ignorercfiles sample.txt
 def capture(binary, env, output):
     sample(output.parent)
     with running([binary], env=env) as gui:
+        def shot(path):
+            # Use exactly the environment available to an SSH caller.
+            caller = {k: v for k, v in env.items()
+                      if k not in {"DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"}}
+            subprocess.run([binary, "shot", "--window", str(gui.pid), "--output", path],
+                           env=caller, check=True, timeout=20)
+            colors = subprocess.check_output(["identify", "-format", "%k", path])
+            if int(colors) <= 1:
+                raise SystemExit(f"Empty window in {path}")
+
         deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
+        while not (output.parent / "ready").exists():
             if gui.poll() is not None:
                 raise SystemExit(f"GUI exited before capture ({gui.returncode})")
-            info = subprocess.run(["xwininfo", "-name", "shepr"], env=env, timeout=3,
-                                  capture_output=True, text=True)
-            if "Map State: IsViewable" in info.stdout and (output.parent / "ready").exists():
-                # Mapping precedes the first software-rendered frame.
-                time.sleep(1)
-                subprocess.run(["import", "-silent", "-window", "shepr", str(output)],
-                               env=env, check=True, timeout=10)
-                colors = subprocess.check_output(["identify", "-format", "%k", output])
-                if int(colors) > 1:
-                    (output.parent / "fullscreen").touch()
-                    time.sleep(1)
-                    subprocess.run(["import", "-silent", "-window", "shepr", str(REPORTS / "fullscreen.png")],
-                                   env=env, check=True, timeout=10)
-                    return
+            if time.monotonic() >= deadline:
+                raise SystemExit("No sample pane within 30 seconds")
             time.sleep(0.15)
-        raise SystemExit("No painted shepr window within 30 seconds")
+        time.sleep(1)
+        shot(output)
+        (output.parent / "fullscreen").touch()
+        time.sleep(1)
+        fullscreen = output.parent / "fullscreen.png"
+        shot(fullscreen)
+        fullscreen.replace(REPORTS / fullscreen.name)
 
 
 @contextmanager
@@ -170,12 +174,14 @@ systemd-run --user --quiet --wait --pipe --collect --working-directory="$PWD" \
                         "-C", "plantasjen", command], stdin=stream, check=True)
 
 
-def wayland(directory):
+def wayland(directory, hardware=False):
     # No inherited bus, display, PipeWire connection, SSH agent or config.
     # The extension, virtual devices and screenshots live in this home only.
     env = dict(PATH="/usr/bin:/bin", HOME=str(directory), LANG="C.UTF-8",
                XDG_RUNTIME_DIR=str(directory), TMPDIR=str(directory),
                VK_DRIVER_FILES="/usr/share/vulkan/icd.d/lvp_icd.json")
+    if hardware:
+        del env["VK_DRIVER_FILES"]
     extension = directory / ".local/share/gnome-shell/extensions/preview@shepr"
     extension.mkdir(parents=True)
     version = subprocess.check_output(["gnome-shell", "--version"], env=env,
@@ -211,11 +217,11 @@ test "$exit_code" = 0 && test -e done
                        cwd=directory, env=env, stdout=log, stderr=log, check=True)
 
 
-def input_preview(directory, remote):
+def input_preview(directory, remote, hardware=False):
     output = REPORTS / "WAYLAND-WINDOW"
     output.mkdir(exist_ok=True)
     if remote:
-        # Bound the run and collect the log even for failed assertions.
+        # Keep pictures private on the host that rendered them.
         command = """
 set -eu
 cd "$HOME/Programs/shepr"
@@ -225,10 +231,13 @@ trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
 tar xf -
 exit_code=0
-python3 -c 'import preview_gui as p; p.wayland(p.Path.cwd())' || exit_code=$?
-tar cf - session.log $(find . -maxdepth 1 -name "*.png")
+python3 -c 'import preview_gui as p; p.wayland(p.Path.cwd(), HARDWARE)' || exit_code=$?
+report=$(mktemp -d "$HOME/Programs/shepr/.reports/gui/wayland.XXXXXXXX")
+mv session.log "$report"
+find . -maxdepth 1 -name "*.png" -exec mv -t "$report" {} +
+echo "plantasjen:$report"
 exit "$exit_code"
-"""
+""".replace("HARDWARE", str(hardware))
         with tempfile.TemporaryFile(dir=directory) as bundle:
             with tarfile.open(fileobj=bundle, mode="w") as archive:
                 for name in ("shepr-layout", "shepr", "shepr-gui", "shepr-server"):
@@ -236,21 +245,17 @@ exit "$exit_code"
                 for path in (Path(__file__), Path(__file__).with_suffix(".js")):
                     archive.add(path, arcname=path.name)
             bundle.seek(0)
-            with tempfile.TemporaryFile(dir=directory) as result:
-                run = subprocess.run(["ssh", "-F", Path.home() / ".ssh/config", "-o",
-                                      "BatchMode=yes", "-C", "plantasjen", command],
-                                     stdin=bundle, stdout=result)
-                result.seek(0)
-                with tarfile.open(fileobj=result) as archive:
-                    archive.extractall(output, filter="data")
-                run.check_returncode()
+            subprocess.run(["ssh", "-F", Path.home() / ".ssh/config", "-o",
+                            "BatchMode=yes", "-C", "plantasjen", command],
+                           stdin=bundle, check=True)
+            return
     else:
         try:
-            wayland(directory)
+            wayland(directory, hardware)
         finally:
             for path in [directory / "session.log", *directory.glob("*.png")]:
                 if path.exists():
-                    shutil.copy(path, output)
+                    path.replace(output / path.name)
     print(output)
 
 
@@ -263,7 +268,11 @@ def main():
                       help="private GNOME Wayland input on plantasjen")
     mode.add_argument("--desktop", action="store_true",
                         help="open on plantasjen for up to 20 seconds instead of capturing locally")
+    parser.add_argument("--hardware", action="store_true",
+                        help="allow native graphics drivers in the private Wayland session")
     args = parser.parse_args()
+    if args.hardware and not (args.input or args.plantasjen):
+        parser.error("--hardware requires --input or --plantasjen")
     os.chdir(ROOT)
     build_env = os.environ.copy()
     remote = args.plantasjen or (args.input and not shutil.which("gnome-shell"))
@@ -278,7 +287,7 @@ def main():
                                              env=build_env, text=True).strip()
             shutil.copy(binary, directory / name)
         if args.input or remote:
-            input_preview(directory, remote)
+            input_preview(directory, remote, args.hardware)
             return
         if args.desktop:
             desktop(directory)

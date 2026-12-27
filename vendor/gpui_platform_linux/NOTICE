@@ -8,3 +8,5 @@ compositor's size on unmaximize when one was supplied.
 The seat selection in wayland/client.rs follows herdr-app patch L5
 (6a74125), Apache-2.0. Ignore additional seats while the backend owns
 a single set of input and clipboard devices.
+
+Wayland and X11 window.rs forward offscreen readback to the active renderer.

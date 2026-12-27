@@ -17,6 +17,7 @@ use std::{
 };
 
 mod command;
+pub(super) mod shot;
 pub(super) use command::cli;
 
 pub(super) type Source = Result<Option<String>, String>;
@@ -375,6 +376,8 @@ impl Drop for Report {
 pub(super) struct Live {
     pub(super) viewport: Viewport,
     pub(super) error: Option<String>,
+    shot: Option<String>,
+    saving: bool,
     active: String,
     reset: bool,
 }
@@ -401,6 +404,8 @@ pub(super) fn initial() -> (Layout, Live, Source) {
             viewport,
             error,
             active,
+            shot: None,
+            saving: false,
             reset: false,
         },
         source,

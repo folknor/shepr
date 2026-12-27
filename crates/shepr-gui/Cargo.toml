@@ -7,8 +7,10 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+async-io.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+png.workspace = true
 pulldown-cmark.workspace = true
 serde_json.workspace = true
 shepr-api = { path = "../shepr-api" }

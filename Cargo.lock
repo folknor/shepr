@@ -2010,8 +2010,6 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2362,8 +2360,6 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5188,8 +5184,10 @@ dependencies = [
 name = "shepr-gui"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "gpui",
  "gpui_platform",
+ "png",
  "pulldown-cmark",
  "serde_json",
  "shepr-api",

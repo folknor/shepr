@@ -94,6 +94,7 @@ impl Desktop {
             this.sync_pane_focus(active);
         })
         .detach();
+        live::shot::listen(window, cx);
         Self::watch_layout(cx, source);
         let grid = Grid::new(window).geometry(
             window_plan(&layout, &frame::Frame::new(window), false, false)
@@ -240,7 +241,10 @@ impl Render for Desktop {
         let title_voice =
             !plan.widgets.iter().any(|(w, _)| *w == Widget::Voice) && self.display.dialog.is_none();
         let content = self.content(&frame, plan, window, cx);
-        frame.draw(content, title_voice.then_some(self), window, cx)
+        self.with_shot(
+            frame.draw(content, title_voice.then_some(self), window, cx),
+            cx,
+        )
     }
 }
 

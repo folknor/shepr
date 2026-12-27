@@ -2,7 +2,6 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const wait = ms => new Promise(resolve => GLib.timeout_add(0, ms, () => {
@@ -54,9 +53,18 @@ export default class Preview {
             await wait(400);
             const r = rect();
             console.log(name, r.x, r.y, r.width, r.height);
-            const stream = file(name + '.png').replace(null, false, 0, null);
-            await new Shell.Screenshot().screenshot(false, stream);
-            stream.close(null);
+            const home = GLib.get_home_dir();
+            const shot = Gio.Subprocess.new([home + '/shepr-gui', 'shot', '--output',
+                home + '/' + name + '.png'], Gio.SubprocessFlags.NONE);
+            await new Promise((resolve, reject) => {
+                shot.wait_check_async(null, (process, result) => {
+                    try {
+                        resolve(process.wait_check_finish(result));
+                    } catch (error) {
+                        reject(error);
+                    }
+                });
+            });
             return r;
         };
         await wait(1500);
