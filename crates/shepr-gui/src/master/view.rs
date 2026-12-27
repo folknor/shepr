@@ -484,11 +484,11 @@ impl Desktop {
     pub(crate) fn chat(
         &self,
         origin: gpui::Point<gpui::Pixels>,
-        tabs: bool,
+        _tabs: bool,
         size: crate::layout::Viewport,
         cx: &Context<'_, Self>,
     ) -> Div {
-        let chat = self.conversation(tabs, size, cx);
+        let chat = self.conversation(size, cx);
         if !self.reviewing() {
             return chat;
         }
@@ -503,37 +503,19 @@ impl Desktop {
         ))
     }
 
-    pub(crate) fn chat_tabs(
-        &self,
-        _width: gpui::Pixels,
-        _commands: bool,
-        cx: &Context<'_, Self>,
-    ) -> Div {
-        div().flex().children(self.tab_gap(cx))
-    }
-
-    fn conversation(
-        &self,
-        tabs: bool,
-        size: crate::layout::Viewport,
-        cx: &Context<'_, Self>,
-    ) -> Div {
+    fn conversation(&self, size: crate::layout::Viewport, cx: &Context<'_, Self>) -> Div {
         let m = &self.master;
         let style = self.chat_style();
-        let mut root = self
-            .keys(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(terminal::BACKGROUND))
-                    .text_size(px(15.))
-                    .line_height(px(22.)),
-                cx,
-            )
-            .when(!tabs, |root| {
-                root.child(self.chat_tabs(size.width, false, cx))
-            });
+        let mut root = self.keys(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(terminal::BACKGROUND))
+                .text_size(px(15.))
+                .line_height(px(22.)),
+            cx,
+        );
         if !m.error.is_empty() {
             root = root.child(div().text_color(rgb(style.blocked)).child(m.error.clone()));
         }

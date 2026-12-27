@@ -46,3 +46,30 @@ Newer models ignore the top-level user setting. Skip unknowns. The
 hover text distinguishes the sources. Managed policy, a provider
 fallback and changes between launch and observation can still differ
 from inferred values. No Claude prompt was used to test this.
+
+## Verification
+
+The timestamp, selection, Markdown and effort commits used private
+source and matching debug siblings while other edits were in progress.
+The private gate reached 4255 passes with 10 ignored. Shared attempts
+initially saw a key binding visibility error, a voice timing lint and
+other preview copies scanned as project files. Keep copies under target.
+After the workspace row landed, removed the empty fallback. The caller
+in main.rs still passes true. Remove that argument and the unused
+parameter together when the window entry point is free.
+
+On bygg, checked two replies, the date tooltip, nested lists, quotes,
+tasks, table cells and a long word at 1150 and 545 pixels. Checked a
+web destination tooltip and pasted code with indentation and final
+newline. Dragged across messages and copied with Ctrl+C and Ctrl+Shift+C.
+A selection survived another message, partial output and commitment.
+Saved effort low and environment high both appeared with source on hover.
+A strict list card accepted typed denial.
+
+In a private headless Gnome Wayland session on plantasjen, used the
+compositor's virtual mouse to drag across two stand-in replies and an
+owner message. Compared primary and clipboard byte for byte, pasted
+into the draft, double-clicked a word and triple-clicked a line.
+Inspected the window shots. No browser launch, microphone, real agent,
+live deploy, owner desktop or old conversation tested. No claim about
+selection spanning unloaded pages or copying a private deploy snapshot.
