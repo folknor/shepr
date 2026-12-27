@@ -357,6 +357,8 @@ impl Desktop {
                 row = row.child(
                     div()
                         .id(label)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
                         .p_2()
                         .cursor_pointer()
                         .rounded_md()

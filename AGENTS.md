@@ -210,6 +210,10 @@ Use `brokkr fmt`, `brokkr check`, `brokkr test -p PACKAGE FILTER`,
   Both clients launch their sibling server. The GUI also needs the sibling
   layout worker. `brokkr run` builds only the named target.
 
+Before committing window changes, drive a private instance with
+`scripts/window.py` and inspect its pictures. See `scripts/window/README.md`
+for scenarios, named controls and concurrent runs.
+
 ### Running a dev build next to the installed one
 
 A dev build uses sibling `shepr-dev` runtime and data directories, and shares

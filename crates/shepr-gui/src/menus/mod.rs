@@ -173,6 +173,8 @@ impl Desktop {
                     d.cursor_pointer()
                         .hover(move |s| s.text_color(rgb(accent)))
                         .on_click(cx.listener(|this, _, _, cx| this.open_commands(cx)))
+                        .role(gpui::Role::Button)
+                        .aria_label("Commands")
                         .child("Commands")
                 },
                 |d| d.child("Commands unavailable"),
@@ -236,6 +238,8 @@ impl Desktop {
                         div().flex().justify_between().child(title.clone()).child(
                             div()
                                 .id("dismiss-card")
+                                .role(gpui::Role::Button)
+                                .aria_label("Dismiss")
                                 .cursor_pointer()
                                 .text_color(rgb(accent))
                                 .on_click(cx.listener(move |this, _, _, _| {
@@ -276,6 +280,9 @@ impl Desktop {
         let row = |i: usize, label: String, detail: String, selected: bool| {
             div()
                 .id(("choice", i))
+                .role(gpui::Role::ListBoxOption)
+                .aria_label(label.clone())
+                .aria_selected(selected)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -339,6 +346,8 @@ impl Desktop {
                 buttons = buttons.child(
                     div()
                         .id(("button", i))
+                        .role(gpui::Role::Button)
+                        .aria_label(button.label.clone())
                         .px_3()
                         .py_1()
                         .rounded_md()

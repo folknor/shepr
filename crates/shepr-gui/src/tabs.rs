@@ -94,6 +94,8 @@ impl Desktop {
             .child(
                 div()
                     .id("add-tab")
+                    .role(gpui::Role::Button)
+                    .aria_label("+")
                     .flex_none()
                     .w(px(38.))
                     .h_full()
@@ -143,6 +145,9 @@ impl Desktop {
         );
         div()
             .id(("tab", id.number()))
+            .role(gpui::Role::Tab)
+            .aria_label(w.name.clone())
+            .aria_selected(selected)
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
@@ -184,6 +189,8 @@ impl Desktop {
                 d.child(
                     div()
                         .id("close")
+                        .role(gpui::Role::Button)
+                        .aria_label("Close workspace")
                         .flex_none()
                         .px_1()
                         .text_color(rgb(self.layout.style.muted))

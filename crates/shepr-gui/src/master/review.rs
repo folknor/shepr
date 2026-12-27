@@ -121,6 +121,8 @@ impl Desktop {
         let button = |name: &'static str, color| {
             div()
                 .id(name)
+                .role(gpui::Role::Button)
+                .aria_label(name)
                 .px_2()
                 .py_1()
                 .rounded_md()

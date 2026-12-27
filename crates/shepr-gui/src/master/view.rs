@@ -61,6 +61,9 @@ impl Desktop {
         let state = self.master.chat.state();
         line()
             .id("master")
+            .role(gpui::Role::Button)
+            .aria_label("Master")
+            .aria_selected(self.master.open)
             .h_full()
             .px_4()
             .cursor_pointer()
@@ -93,6 +96,15 @@ impl Desktop {
             .and_then(|m| m.target.clone());
         let link = link.clone();
         let pane = link.pane_id;
+        let label = format!(
+            "{} on {}",
+            if target.is_some() {
+                "Open pane"
+            } else {
+                "Offline"
+            },
+            link.machine
+        );
         div()
             .id(("agent", i))
             .px_2()
@@ -100,15 +112,8 @@ impl Desktop {
             .rounded_md()
             .bg(rgb(0x203c43))
             .text_color(rgb(0x86e3cc))
-            .child(format!(
-                "{} on {}",
-                if target.is_some() {
-                    "Open pane"
-                } else {
-                    "Offline"
-                },
-                link.machine
-            ))
+            .role(gpui::Role::Button).aria_label(label.clone())
+            .aria_disabled(target.is_none()).child(label)
             .when_some(target, |d, t| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(0x315660)))
@@ -274,6 +279,10 @@ impl Desktop {
             {
                 row = row.child(muted(style).child("Receipt unknown. Codex may pick up queued text later, even on resume. Do not resend."));
             }
+            let label = format!(
+                "{result}   {}",
+                if expanded { "Hide details" } else { "Details" }
+            );
             row = row.child(
                 line()
                     .flex_wrap()
@@ -283,10 +292,9 @@ impl Desktop {
                             .id(("report", i))
                             .cursor_pointer()
                             .hover(|s| s.text_color(rgb(style.text)))
-                            .child(format!(
-                                "{result}   {}",
-                                if expanded { "Hide details" } else { "Details" }
-                            ))
+                            .role(gpui::Role::Button)
+                            .aria_label(label.clone())
+                            .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let m = &mut this.master;
                                 let set = &mut m.chat.expanded;
@@ -336,6 +344,8 @@ impl Desktop {
             list = list.child(
                 muted(style)
                     .id("older")
+                    .role(gpui::Role::Button)
+                    .aria_label("Earlier messages")
                     .cursor_pointer()
                     .child("Earlier messages")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -350,6 +360,8 @@ impl Desktop {
             list = list.child(
                 div()
                     .id("latest")
+                    .role(gpui::Role::Button)
+                    .aria_label("Back to latest")
                     .cursor_pointer()
                     .child("Back to latest")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -565,6 +577,7 @@ impl Desktop {
                 &t.draft[t.caret..]
             )
         };
+        let editor_value = text.clone();
         let text = gpui::StyledText::new(text);
         let layout = text.layout().clone();
         let hit = layout.clone();
@@ -576,6 +589,9 @@ impl Desktop {
 
         let editor = div()
             .id(if showing_preview { "preview" } else { "draft" })
+            .role(gpui::Role::TextInput)
+            .aria_label("Message")
+            .aria_value(editor_value)
             .when_else(
                 showing_preview,
                 |d| {
@@ -645,6 +661,8 @@ impl Desktop {
             root = root.child(
                 div()
                     .id("restore")
+                    .role(gpui::Role::Button)
+                    .aria_label("Restore a copy to draft")
                     .cursor_pointer()
                     .child("Restore a copy to draft")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -666,6 +684,10 @@ impl Desktop {
                 parts.push(format!("{level} effort"));
             }
             let summary = parts.join(", ");
+            let label = format!(
+                "{summary}    {} folder",
+                if m.show_folder { "Hide" } else { "Show" }
+            );
             footer = footer.child(
                 muted(style)
                     .id("master-runtime")
@@ -677,10 +699,9 @@ impl Desktop {
                             cx.new(|_| crate::sidebar::Hint(source.clone())).into()
                         })
                     })
-                    .child(format!(
-                        "{summary}    {} folder",
-                        if m.show_folder { "Hide" } else { "Show" }
-                    ))
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .child(label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.master.show_folder = !this.master.show_folder;
                         cx.notify();
@@ -729,6 +750,9 @@ impl Desktop {
                         .child(
                             div()
                                 .id("send")
+                                .role(gpui::Role::Button)
+                                .aria_label("Send")
+                                .aria_disabled(!ready)
                                 .tooltip(|_, cx| cx.new(|_| crate::sidebar::Hint(
                                     "Enter to send    Shift+Enter for a new line    Esc for panes".into()
                                 )).into())

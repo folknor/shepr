@@ -78,6 +78,8 @@ impl Frame {
             Some(
                 div()
                     .id(kind.id())
+                    .role(gpui::Role::Button)
+                    .aria_label(kind.id())
                     .flex()
                     .items_center()
                     .justify_center()

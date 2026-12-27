@@ -53,10 +53,44 @@ remaining in the mixed case. Rejected mixed target/debug binaries.
 Convergence and exhaustion have synthetic tests. A successful cache fill
 on a quiet checkout remains to check.
 
-Only some controls have roles. Pending shared files include sidebar.rs
-(machine, workspace and agent rows), usage.rs (account and login controls),
-main.rs (startup and restart buttons) and menus/popup.rs (entries). Use
-their displayed strings with role, ID, selected and disabled as applicable.
-The tab and frame annotations and the short build section in AGENTS.md
-share files with other work. The former use the workspace name, close
-and plus buttons and title control IDs. Check the diff before landing.
+The tab and frame annotations use the workspace name, close and plus
+buttons and title control IDs. The private index separates the window
+paragraph in AGENTS.md from other pending edits.
+
+## Landing record
+
+Commit 29de8555 on master owns the driver, scenarios, tests, documentation,
+preview integration, version probes, GPUI inspection and quota seam. Its
+shared check passed with 4267 tests and 10 ignored. No push. In the shared
+tree the remaining edits are the window paragraph in AGENTS.md and role,
+label, value and state metadata in crates/shepr-gui/src/frame.rs, tabs.rs,
+login.rs, master/review.rs, master/view.rs and menus/mod.rs. The login
+and extra Master links were added after the picture run. The private check uses
+`target/DEV-WINDOW/src` with just those edits on 29de8555. The earlier
+test checkout at target/dev-window/fixed is a snapshot of the whole busy
+tree, for pictures only. No unique edits there. The verified binaries
+are in its target/debug. Test with python3 scripts/window/test.py --bin
+followed by that directory. Both private copies are removed after landing.
+
+Shared checks for the labels stopped on textlint in the resume handoff.
+One live build retry was interrupted waiting for the global lock. A cache
+test with real binaries and simulated builds confirmed reuse and the last
+matching set hint. Looking up the desktop as the window root failed because
+the voice overlay owns the root. The listener uses the weak Desktop entity
+instead. Cached GPUI views need a forced fresh draw to visit controls.
+
+## Left
+
+Leave open files to their owners. Check sidebar.rs, usage.rs, main.rs,
+voice/bar.rs, master/markdown.rs and master/navigation for missing metadata
+on clickable rows, picker, copy, history and restart buttons. The popup
+agent already has MenuItem roles in the open popup.rs. Painted labels can
+still be found. Interactive Wayland, multiple hosts and synthetic ages
+remain as above. No end to end test of every login error, mock deploy,
+external token command or release binary. The local preview scenario was
+tested directly. The preview wrapper's remote modes were not exercised.
+
+For checks in nested checkouts, set `SHEPR_TEST_SCRATCH_DIR` to an absolute
+short directory from mktemp -d "$PWD/target/dw.XXXX" at the original root.
+The default under the private clone exhausted the Unix socket path budget
+in shepr-test-support before any affected test could run.
