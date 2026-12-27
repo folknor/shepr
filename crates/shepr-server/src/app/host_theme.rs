@@ -33,7 +33,6 @@ impl App {
         if theme.is_empty() {
             return false;
         }
-        self.resume_schedule.note_live_theme();
         if !self.state.record_host_theme(theme) {
             return false;
         }

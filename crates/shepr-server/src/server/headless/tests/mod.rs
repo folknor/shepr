@@ -451,10 +451,7 @@ fn retained_test_server_with_control(
     server
         .clients
         .set_foreground_client_id(Some(ClientId::test_new(1)));
-    assert!(server.claim_unowned_shell_workspace_geometry(
-        ClientId::test_new(1),
-        client_views::PendingResumes::Start
-    ));
+    assert!(server.claim_unowned_shell_workspace_geometry(ClientId::test_new(1),));
 
     (server, client_control_rx, client_rx, pane_id)
 }

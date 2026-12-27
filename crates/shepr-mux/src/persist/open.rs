@@ -2,7 +2,6 @@
 //! the restored session and the persister that owns its files from then on.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use tokio::sync::Notify;
 
@@ -22,8 +21,6 @@ use super::restore::{RestoredSession, plan_restore};
 pub struct SessionOpenOptions<'a> {
     pub geometry: WorkspaceChrome,
     pub launcher: &'a PaneLauncher,
-    pub resume_agents_on_restore: bool,
-    pub now: Instant,
 }
 
 /// The opened session, ready for the server to build its state from.
@@ -69,7 +66,6 @@ struct SessionRestoreSummary {
     workspaces: usize,
     resumes_planned: usize,
     resumes_dropped: usize,
-    resume_enabled: bool,
     outcome: SessionRestoreOutcome,
 }
 
@@ -102,7 +98,6 @@ fn log_restore(path: &std::path::Path, summary: SessionRestoreSummary) {
         workspaces = summary.workspaces,
         resumes_planned = summary.resumes_planned,
         resumes_dropped = summary.resumes_dropped,
-        resume_enabled = summary.resume_enabled,
         "session restore evaluated"
     );
 }
@@ -139,14 +134,9 @@ fn open_and_summarize(
             SessionLoad::Loaded(snapshot) => {
                 backup_policy = SessionBackupPolicy::NoBackupNeeded;
                 host_theme = Some(snapshot.host_theme.to_theme());
-                let restored_session = plan_restore(
-                    &snapshot,
-                    options.geometry,
-                    options.resume_agents_on_restore,
-                    options.now,
-                    &mut workspace_ids,
-                )
-                .launch(options.launcher);
+                let restored_session =
+                    plan_restore(&snapshot, options.geometry, &mut workspace_ids)
+                        .launch(options.launcher);
                 let RestoredSession {
                     workspaces,
                     terminal_runtimes,
@@ -190,7 +180,6 @@ fn open_and_summarize(
                     workspaces: workspaces.len(),
                     resumes_planned,
                     resumes_dropped,
-                    resume_enabled: options.resume_agents_on_restore,
                     outcome,
                 });
                 restored = Some((workspaces, terminal_runtimes, active));
@@ -300,8 +289,6 @@ mod tests {
             &SessionOpenOptions {
                 geometry: geometry(),
                 launcher: &launcher,
-                resume_agents_on_restore: false,
-                now: Instant::now(),
             },
             Arc::new(Notify::new()),
         )
@@ -343,6 +330,7 @@ mod tests {
             label: None,
             agent_session: None,
             unusable_agent_session: None,
+            agent: None,
         }
     }
 
@@ -409,7 +397,6 @@ mod tests {
                 workspaces: 2,
                 resumes_planned: 0,
                 resumes_dropped: 0,
-                resume_enabled: false,
                 outcome: SessionRestoreOutcome::Restored,
             })
         );
@@ -433,7 +420,6 @@ mod tests {
                 workspaces: 0,
                 resumes_planned: 0,
                 resumes_dropped: 0,
-                resume_enabled: false,
                 outcome: SessionRestoreOutcome::Empty,
             })
         );
@@ -526,7 +512,6 @@ mod tests {
                 workspaces: 1,
                 resumes_planned: 0,
                 resumes_dropped: 0,
-                resume_enabled: false,
                 outcome: SessionRestoreOutcome::Partial,
             })
         );

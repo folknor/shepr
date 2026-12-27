@@ -41,7 +41,7 @@ pub struct TerminalConfig {
     pub new_cwd: NewTerminalCwdConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 pub struct SessionConfig {
     pub master_approve_all: bool,
@@ -49,16 +49,6 @@ pub struct SessionConfig {
     pub master_model: Option<String>,
     #[serde(deserialize_with = "master_effort")]
     pub master_effort: Option<String>,
-    /// Resume supported AI-agent panes into their native conversation sessions
-    /// when restoring a Shepr session. Default: true.
-    pub resume_agents_on_restore: bool,
-    /// Time between automatic agent resumes on restore. Fresh shells start
-    /// together; zero resumes agents without spacing.
-    #[serde(
-        rename = "agent_resume_spacing_ms",
-        deserialize_with = "deserialize_millis"
-    )]
-    pub agent_resume_spacing: std::time::Duration,
 }
 
 fn master_model<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -78,18 +68,6 @@ fn master_effort<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
         _ => Err(de::Error::custom(
             "expected low, medium, high, xhigh, max or ultracode",
         )),
-    }
-}
-
-impl Default for SessionConfig {
-    fn default() -> Self {
-        Self {
-            resume_agents_on_restore: true,
-            master_approve_all: false,
-            master_model: None,
-            master_effort: None,
-            agent_resume_spacing: crate::limits::DEFAULT_AGENT_RESUME_SPACING,
-        }
     }
 }
 
@@ -270,16 +248,6 @@ pub struct AdvancedConfig {
     pub scrollback_limit_bytes: usize,
 }
 
-/// A duration written in the TOML as whole milliseconds.
-fn deserialize_millis<'de, D>(deserializer: D) -> Result<std::time::Duration, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(std::time::Duration::from_millis(
-        u32::deserialize(deserializer)?.into(),
-    ))
-}
-
 fn deserialize_cjk_ime_agents<'de, D>(deserializer: D) -> Result<Vec<crate::ConfigAgent>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -429,28 +397,6 @@ new_cwd = "~/Projects"
         assert_eq!(
             padded.terminal.new_cwd,
             NewTerminalCwdConfig::Path(" home ".into())
-        );
-    }
-
-    #[test]
-    fn resume_agents_on_restore_defaults_on_and_parses() {
-        let default_config = ServerConfig::default();
-        assert!(default_config.session.resume_agents_on_restore);
-        assert_eq!(
-            default_config.session.agent_resume_spacing,
-            crate::limits::DEFAULT_AGENT_RESUME_SPACING
-        );
-
-        let toml = r#"
-[session]
-resume_agents_on_restore = false
-agent_resume_spacing_ms = 0
-"#;
-        let config: ServerConfig = toml::from_str(toml).expect("test precondition");
-        assert!(!config.session.resume_agents_on_restore);
-        assert_eq!(
-            config.session.agent_resume_spacing,
-            std::time::Duration::ZERO
         );
     }
 

@@ -57,12 +57,6 @@ impl PaneRecord {
         self.right_click_passthrough = on;
         changed
     }
-
-    /// Replaces the pane's terminal state in place; its number and input flag
-    /// stay.
-    pub(crate) fn replace_terminal(&mut self, terminal: TerminalState) {
-        self.terminal = terminal;
-    }
 }
 
 /// A workspace's panes: the layout, a record per leaf, the root pane, the

@@ -1,0 +1,2 @@
+restore = true
+steps = ["text:Resume", "text:Close pane"]

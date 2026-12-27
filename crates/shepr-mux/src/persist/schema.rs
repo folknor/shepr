@@ -233,6 +233,8 @@ pub struct PaneSnapshot {
     pub public_number: shepr_protocol::PanePublicNumber,
     pub label: Option<Label>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<shepr_agent::Agent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_session: Option<PersistedAgentSession>,
     /// A saved agent session this build cannot use (an agent it no longer
     /// knows, a reference its resume support refuses), in place of
@@ -260,6 +262,7 @@ struct SavedPaneSnapshot {
     public_number: shepr_protocol::PanePublicNumber,
     #[serde(deserialize_with = "required_nullable")]
     label: Option<Label>,
+    agent: Option<shepr_agent::Agent>,
     #[serde(default, deserialize_with = "deserialize_agent_session")]
     agent_session: Option<Result<PersistedAgentSession, UnusableAgentSession>>,
 }
@@ -273,6 +276,7 @@ impl<'de> Deserialize<'de> for PaneSnapshot {
             cwd,
             public_number,
             label,
+            agent,
             agent_session,
         } = SavedPaneSnapshot::deserialize(deserializer)?;
         let (agent_session, unusable_agent_session) = match agent_session {
@@ -284,6 +288,7 @@ impl<'de> Deserialize<'de> for PaneSnapshot {
             cwd,
             public_number,
             label,
+            agent,
             agent_session,
             unusable_agent_session,
         })
@@ -451,6 +456,7 @@ mod tests {
             label: None,
             agent_session: None,
             unusable_agent_session: None,
+            agent: None,
         }
     }
 

@@ -35,6 +35,7 @@ fn saved_pane(public_number: usize, cwd: &str) -> PaneSnapshot {
         label: None,
         agent_session: None,
         unusable_agent_session: None,
+        agent: None,
     }
 }
 

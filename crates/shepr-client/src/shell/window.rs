@@ -354,6 +354,7 @@ pub struct WindowDestination {
     notice_revision: u64,
     pub notice: Option<std::sync::Arc<(String, String)>>,
     pub terminal: bool,
+    pub awaiting_restore: bool,
     pub collapsed: bool,
 }
 
@@ -362,6 +363,7 @@ impl PartialEq for WindowDestination {
         self.target == other.target
             && self.pane == other.pane
             && self.terminal == other.terminal
+            && self.awaiting_restore == other.awaiting_restore
             && self.panel.as_ref().map(|p| &p.subject) == other.panel.as_ref().map(|p| &p.subject)
     }
 }
@@ -517,6 +519,15 @@ impl ClientShellState {
         }
     }
 
+    fn focused_restore_card(&self) -> bool {
+        self.pane_surface().is_some_and(|surface| {
+            surface
+                .panes
+                .iter()
+                .any(|pane| pane.focused && pane.restore_buttons.is_some())
+        })
+    }
+
     pub(crate) fn window_frame(&self, cols: u16, rows: u16) -> Option<WindowFrame> {
         self.window_view().paired?;
         let target = self
@@ -531,6 +542,7 @@ impl ClientShellState {
             destination: WindowDestination {
                 target,
                 pane: self.focused_pane_id(),
+                awaiting_restore: self.focused_restore_card(),
                 panel: self.window_panel().map(std::sync::Arc::new),
                 notice_revision: self.notices.revision,
                 notice: self
@@ -630,6 +642,7 @@ impl ClientShellState {
             }
             WindowAction::Host(destination, event)
                 if shown(&destination.target)
+                    && destination.awaiting_restore == self.focused_restore_card()
                     && (matches!(event, WindowInput::Mouse { .. })
                         || destination.pane == self.focused_pane_id()) =>
             {
@@ -750,6 +763,7 @@ mod tests {
             notice_revision: 0,
             notice: None,
             terminal: false,
+            awaiting_restore: false,
             collapsed: false,
             panel: None,
         };
@@ -826,6 +840,7 @@ mod tests {
             notice_revision: 0,
             notice: None,
             terminal: true,
+            awaiting_restore: false,
             collapsed: true,
             panel: None,
         };

@@ -70,10 +70,7 @@ async fn geometry_claims_recompute_their_viewers_without_advancing_the_shared_ep
 
     // Client 8 takes the first workspace's geometry, then focus returns it to
     // client 7. Each change owes only the viewers of that workspace.
-    assert!(server.claim_shell_workspace_geometry(
-        ClientId::test_new(8),
-        client_views::PendingResumes::Defer,
-    ));
+    assert!(server.claim_shell_workspace_geometry(ClientId::test_new(8),));
     let plan = server.render_plan(false);
     let report = server.render_pass(&plan, &HashSet::new());
     assert_eq!(
@@ -449,10 +446,7 @@ async fn focused_surface_reassertion_reclaims_workspace_geometry() {
 
     let (other_control, _) = connect_test_shell(&mut server, 7, 68, 17);
     let _ = other_control.recv().expect("other client snapshot");
-    assert!(server.claim_shell_workspace_geometry(
-        ClientId::test_new(7),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_shell_workspace_geometry(ClientId::test_new(7),));
     assert_eq!(server.app.test_runtime(pane_id).current_size(), (15, 65));
 
     request_active_surface(&mut server, 8);
@@ -557,9 +551,7 @@ async fn unchanged_geometry_application_does_not_force_surface_recompute() {
     );
     let applied_size = server.app.test_runtime(pane_id).current_size();
 
-    assert!(
-        !server.reapply_controlled_shell_workspace_geometry(client_views::PendingResumes::Defer)
-    );
+    assert!(!server.reapply_controlled_shell_workspace_geometry());
     assert!(
         !server.clients[&ClientId::test_new(7)]
             .render_state

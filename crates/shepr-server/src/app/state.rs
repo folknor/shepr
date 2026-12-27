@@ -427,10 +427,6 @@ use crate::test_support::{ValidatedServerConfigFixture as _, WorkspaceFixture as
 
 #[cfg(test)]
 impl AppState {
-    pub(crate) fn test_workspaces_mut(&mut self) -> &mut WorkspaceSet {
-        &mut self.workspaces
-    }
-
     /// Bookmarks the workspace at `index` (or nothing), without marking the
     /// session changed: tests seed it this way.
     pub(crate) fn seed_bookmark_index(&mut self, index: Option<usize>) {

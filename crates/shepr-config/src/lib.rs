@@ -493,11 +493,9 @@ mod tests {
             new_cwd => _,
         });
         record_config_fields!(fields, session, "session", SessionConfig {
-            resume_agents_on_restore => _,
             master_approve_all => _,
             master_model => _,
             master_effort => _,
-            agent_resume_spacing as "agent_resume_spacing_ms" => _,
         });
         record_config_fields!(fields, server, "server", HeadlessConfig {
             headless_cols => _,

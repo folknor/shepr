@@ -12,6 +12,8 @@ pub struct PaneSurfacePane {
     pub scrollbar_rect: Option<SurfaceRect>,
     pub scroll: Option<PaneSurfaceScrollMetrics>,
     pub focused: bool,
+    /// Primary and close button cells relative to the displayed content.
+    pub restore_buttons: Option<[SurfaceRect; 2]>,
     pub mouse_reporting: bool,
     /// Whether the child asked for mode 1016 and the one extent it was told,
     /// the same for every client viewing the pane.

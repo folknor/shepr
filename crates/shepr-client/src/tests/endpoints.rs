@@ -138,6 +138,7 @@ pub(crate) fn surface(
             scrollbar_rect: None,
             scroll: None,
             focused: true,
+            restore_buttons: None,
             mouse_reporting: false,
             pixel_mouse: shepr_term::mouse::PanePixelMouse::OFF,
             alternate_screen_active: false,

@@ -86,6 +86,10 @@ Report selection and disabled state where applicable.
 Use empty, everything, many, long, trouble, approval, audio or preview, or pass a
 TOML file. Preview shows Bash then Nano, as in scripts/preview_gui.py. Copy one of the adjacent files to start. All fields are optional.
 
+The restore scenario seeds a private saved layout with a Codex session, a
+Claude pane without a session ID and a plain shell. Try Enter on Saved
+and Ctrl+Delete on Unknown. Only the stand-ins are available here.
+
 - `panes` lists shell commands, one per workspace. The first pane starts
   in Bash. Try terminal (set lines and content), nano, claude or codex
   followed by idle, working, permission, question or finished. Type /working,

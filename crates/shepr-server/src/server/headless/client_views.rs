@@ -14,8 +14,7 @@
 //!
 //! These stay `HeadlessServer` methods rather than a client-view component:
 //! the size rule itself is a free function over `ClientRegistry`, but applying
-//! it resizes PTYs, starts pending agent resumes and sends pane focus reports,
-//! all through `App`.
+//! it resizes PTYs and sends pane focus reports through `App`.
 
 use super::*;
 use crate::app::{DefaultWorkspace, PaneResizeTiming, SpawnGeometry};
@@ -83,16 +82,6 @@ pub(super) enum GeometryClaimReason {
         /// resize), so the panes it resizes follow once it settles.
         gesture_step: bool,
     },
-}
-
-/// Whether a geometry application also starts the agent resumes that were
-/// waiting for a settled geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PendingResumes {
-    /// Leave them waiting for a later application.
-    Defer,
-    /// Start them now.
-    Start,
 }
 
 /// Which surface a workspace's PTY geometry comes from
@@ -343,7 +332,7 @@ impl HeadlessServer {
                 .set_geometry_controller(workspace.id(), client_id);
         }
         self.reconcile_client_shell_locations();
-        self.reapply_controlled_shell_workspace_geometry(PendingResumes::Defer);
+        self.reapply_controlled_shell_workspace_geometry();
         self.sync_pane_focus();
         true
     }
@@ -362,6 +351,7 @@ impl HeadlessServer {
             .presenting()
             .filter(|(_, client)| client.shell_state().outer_terminal_focus.is_focused())
             .filter_map(|(&client_id, _)| self.shell_focus_target(client_id))
+            .filter(|target| self.app.pane_runtime(target.pane_id).is_some())
             .collect()
     }
 
@@ -374,37 +364,7 @@ impl HeadlessServer {
     /// is told whether or not its child has reporting on, and tells a child
     /// that turns reporting on while its pane holds focus focus-in then.
     pub(super) fn sync_pane_focus(&mut self) {
-        self.sync_pane_focus_after(&[]);
-    }
-
-    /// [`Self::sync_pane_focus`] after `replaced` panes got a new runtime (an
-    /// agent resume starting its shell).
-    pub(super) fn sync_pane_focus_after(&mut self, replaced: &[shepr_core::layout::PaneId]) {
         let focused = self.panes_holding_focus();
-        // A pane whose runtime was replaced stays in the set, so the set diff
-        // never tells the new runtime; it is told focus-in here. A replaced
-        // pane that newly gains focus is told by the diff below. The new
-        // runtime's shell has not run yet, so it has focus reporting off: the
-        // runtime records the focus and reports it once its child turns
-        // reporting on.
-        for &pane_id in replaced {
-            let Some(workspace_id) = self
-                .app
-                .state()
-                .pane(pane_id)
-                .map(|pane| pane.workspace().id())
-            else {
-                continue;
-            };
-            let key = ShellFocusTarget {
-                workspace_id,
-                pane_id,
-            };
-            if focused.contains(&key) && self.focused_panes.contains(&key) {
-                self.app
-                    .send_pane_focus_event(pane_id, shepr_vt::FocusEvent::Gained);
-            }
-        }
         if focused == self.focused_panes {
             return;
         }
@@ -674,42 +634,6 @@ impl HeadlessServer {
         changed
     }
 
-    /// Every resume entry point applies the same view and focus effects.
-    pub(super) fn finish_pending_agent_resume_pass(&mut self, now: std::time::Instant) -> bool {
-        let resumed = self.app.start_pending_agent_resumes(now);
-        if resumed.consumed {
-            for client in self.clients.values_mut() {
-                client.request_recompute();
-            }
-            self.sync_pane_focus_after(&resumed.installed_runtimes);
-        }
-        resumed.consumed
-    }
-
-    fn finish_shell_workspace_geometry_change(
-        &mut self,
-        geometry_changed: bool,
-        pending_resumes: PendingResumes,
-    ) -> bool {
-        if pending_resumes == PendingResumes::Defer {
-            return geometry_changed;
-        }
-        let now = self.app.clock().now;
-        geometry_changed | self.finish_pending_agent_resume_pass(now)
-    }
-
-    /// Applies the PTY size rule to every workspace and has its viewers
-    /// recompute when pane or recorded geometry changed. Pending resumes are
-    /// settled even when this application repeats the current geometry.
-    fn apply_shell_geometry(
-        &mut self,
-        pending_resumes: PendingResumes,
-        timing: PaneResizeTiming,
-    ) -> bool {
-        let geometry_changed = self.apply_all_workspace_geometry(timing);
-        self.finish_shell_workspace_geometry_change(geometry_changed, pending_resumes)
-    }
-
     /// Whether the PTY size rule sizes some workspace for `client_id`.
     fn is_geometry_source(&self, client_id: ClientId) -> bool {
         self.app.state().workspaces().iter().any(|workspace| {
@@ -721,10 +645,7 @@ impl HeadlessServer {
     /// Settles a stale controller to the lowest-id outer-focused viewer, or
     /// the lowest-id viewer when none is focused, then applies the view-derived
     /// PTY size rule to every workspace.
-    pub(super) fn reapply_controlled_shell_workspace_geometry(
-        &mut self,
-        pending_resumes: PendingResumes,
-    ) -> bool {
+    pub(super) fn reapply_controlled_shell_workspace_geometry(&mut self) -> bool {
         // Persist exactly the source selected by the PTY size rule. Remember
         // only viewers: a sole presenter sizes hidden workspaces without
         // taking their next viewer's claim away.
@@ -737,7 +658,7 @@ impl HeadlessServer {
                     .set_geometry_controller(workspace_id, client_id);
             }
         }
-        self.apply_shell_geometry(pending_resumes, PaneResizeTiming::Immediate)
+        self.apply_all_workspace_geometry(PaneResizeTiming::Immediate)
     }
 
     /// Owns claim policy as well as the geometry settlement required by each reason.
@@ -747,15 +668,10 @@ impl HeadlessServer {
         reason: GeometryClaimReason,
     ) -> bool {
         match reason {
-            GeometryClaimReason::Connect => {
-                self.claim_unowned_shell_workspace_geometry(client_id, PendingResumes::Start)
-            }
+            GeometryClaimReason::Connect => self.claim_unowned_shell_workspace_geometry(client_id),
             GeometryClaimReason::Activate => {
-                let resized = self.resize_shell_workspaces_sized_for(
-                    client_id,
-                    PendingResumes::Start,
-                    PaneResizeTiming::Immediate,
-                );
+                let resized =
+                    self.resize_shell_workspaces_sized_for(client_id, PaneResizeTiming::Immediate);
                 let focused_viewer =
                     self.shell_target_for_client(client_id)
                         .is_some_and(|workspace| {
@@ -765,12 +681,11 @@ impl HeadlessServer {
                                     && self.shell_target_for_client(other_id) == Some(workspace)
                             })
                         });
-                let claimed = !focused_viewer
-                    && self.claim_shell_workspace_geometry(client_id, PendingResumes::Start);
+                let claimed = !focused_viewer && self.claim_shell_workspace_geometry(client_id);
                 resized || claimed
             }
             GeometryClaimReason::Focus | GeometryClaimReason::Interaction => {
-                self.claim_shell_workspace_geometry(client_id, PendingResumes::Defer)
+                self.claim_shell_workspace_geometry(client_id)
             }
             GeometryClaimReason::Command {
                 claims,
@@ -782,13 +697,13 @@ impl HeadlessServer {
                     return false;
                 }
                 if topology {
-                    self.reapply_controlled_shell_workspace_geometry(PendingResumes::Defer)
+                    self.reapply_controlled_shell_workspace_geometry()
                 } else if navigated {
                     if let Some(workspace) = self.shell_target_for_client(client_id) {
                         self.clients.claim_geometry(workspace, client_id);
                     }
                     // Navigation must settle even when the destination remembers this owner.
-                    self.reapply_controlled_shell_workspace_geometry(PendingResumes::Defer)
+                    self.reapply_controlled_shell_workspace_geometry()
                 } else {
                     // A split ratio or pane resize command can be one step of
                     // a drag, so the panes follow once it settles; any other
@@ -799,12 +714,8 @@ impl HeadlessServer {
                     } else {
                         PaneResizeTiming::Immediate
                     };
-                    self.claim_shell_workspace_geometry(client_id, PendingResumes::Defer)
-                        || self.resize_shell_workspaces_sized_for(
-                            client_id,
-                            PendingResumes::Defer,
-                            timing,
-                        )
+                    self.claim_shell_workspace_geometry(client_id)
+                        || self.resize_shell_workspaces_sized_for(client_id, timing)
                 }
             }
         }
@@ -812,34 +723,26 @@ impl HeadlessServer {
 
     /// Makes `client_id` the geometry controller of the workspace it views
     /// and, if that changed the controller, applies the PTY size rule.
-    pub(super) fn claim_shell_workspace_geometry(
-        &mut self,
-        client_id: ClientId,
-        pending_resumes: PendingResumes,
-    ) -> bool {
+    pub(super) fn claim_shell_workspace_geometry(&mut self, client_id: ClientId) -> bool {
         let Some(workspace_id) = self.shell_target_for_client(client_id) else {
             return false;
         };
         if !self.clients.claim_geometry(workspace_id, client_id) {
             return false;
         }
-        self.apply_shell_geometry(pending_resumes, PaneResizeTiming::Immediate)
+        self.apply_all_workspace_geometry(PaneResizeTiming::Immediate)
     }
 
     /// As `claim_shell_workspace_geometry`, for a workspace no client controls
     /// yet.
-    pub(super) fn claim_unowned_shell_workspace_geometry(
-        &mut self,
-        client_id: ClientId,
-        pending_resumes: PendingResumes,
-    ) -> bool {
+    pub(super) fn claim_unowned_shell_workspace_geometry(&mut self, client_id: ClientId) -> bool {
         let Some(workspace_id) = self.shell_target_for_client(client_id) else {
             return false;
         };
         if !self.clients.claim_unowned_geometry(workspace_id, client_id) {
             return false;
         }
-        self.apply_shell_geometry(pending_resumes, PaneResizeTiming::Immediate)
+        self.apply_all_workspace_geometry(PaneResizeTiming::Immediate)
     }
 
     /// Re-applies the PTY size rule after `client_id`'s own geometry changed
@@ -848,13 +751,12 @@ impl HeadlessServer {
     pub(super) fn resize_shell_workspaces_sized_for(
         &mut self,
         client_id: ClientId,
-        pending_resumes: PendingResumes,
         timing: PaneResizeTiming,
     ) -> bool {
         if !self.is_geometry_source(client_id) {
             return false;
         }
-        self.apply_shell_geometry(pending_resumes, timing)
+        self.apply_all_workspace_geometry(timing)
     }
 }
 
@@ -1022,26 +924,23 @@ mod tests {
             },
         );
         assert!(
-            server.focused_panes.contains(&ShellFocusTarget {
+            !server.focused_panes.contains(&ShellFocusTarget {
                 workspace_id,
-                pane_id,
+                pane_id
             }),
-            "the pane holds focus before its resume launches"
+            "there is no runtime to report focus to yet"
         );
         assert!(
             server.app.test_runtimes_mut().get(&pane_id).is_none(),
-            "the resume waits for a host theme, so it has not launched yet"
+            "the resume waits for a choice, so it has not launched yet"
         );
 
-        // The resume launches on the loop's schedule once the theme wait ends.
-        server.handle_scheduled_tasks_headless(server.app.clock().now);
-        if server.app.test_runtimes_mut().get(&pane_id).is_none() {
-            let deadline = server
-                .app
-                .pending_agent_resume_wakeup()
-                .expect("the pending resume has a wakeup");
-            server.handle_scheduled_tasks_headless(deadline);
-        }
+        let public_id = server.app.state().pane(pane_id).expect("pane").public_id();
+        server
+            .app
+            .start_restored_pane(public_id)
+            .expect("choose resume");
+        server.sync_pane_focus();
         assert!(
             server.app.test_runtimes_mut().get(&pane_id).is_some(),
             "the resume launched"

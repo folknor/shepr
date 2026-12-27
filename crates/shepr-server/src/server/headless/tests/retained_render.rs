@@ -396,8 +396,7 @@ async fn retained_patches_only_reach_shells_viewing_the_dirty_workspace() {
     assert!(server.place_test_client_on_workspace(ClientId::test_new(8), &second_workspace_id));
     // Both shells are the same size, so the claim moves the controller without
     // changing any recorded geometry.
-    let _ = server
-        .claim_shell_workspace_geometry(ClientId::test_new(8), client_views::PendingResumes::Defer);
+    let _ = server.claim_shell_workspace_geometry(ClientId::test_new(8));
     assert_eq!(
         server.clients.geometry_controller(&second_workspace_id),
         Some(ClientId::test_new(8))

@@ -103,9 +103,6 @@ pub(crate) const DEFAULT_WORKSPACE_RETRY_MIN: Duration = Duration::from_millis(2
 /// Cap on the doubling retry delay of automatic workspace creation, so it
 /// still recovers soon after the shell or working directory becomes usable.
 pub(crate) const DEFAULT_WORKSPACE_RETRY_MAX: Duration = Duration::from_secs(30);
-/// Wait briefly for live host colors; afterward the saved theme, if any, stays
-/// the fallback for resumed agents.
-pub(crate) const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
 
 // ---------------------------------------------------------------------------
 // Client connections

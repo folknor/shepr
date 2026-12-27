@@ -138,6 +138,26 @@ def microphone(scene):
         # Both FDs stay open until the instance exits.
 
 
+def restore_fixture():
+    def workspace(number, name, **owner):
+        pane = dict(cwd="/work/Programs/fern", public_number=1, label=None, **owner)
+        return dict(
+            id=f"w{number}", name=name, next_public_pane_number=2, layout={"Pane": pane},
+            zoomed=False, focused=1, root_pane=1,
+        )
+
+    session = dict(source="shepr:codex", session_ref=dict(kind="id", value="fixture-session"))
+    write("state/shepr-dev/session.json", dict(
+        version=3, active=0,
+        host_theme=dict(foreground=None, background=None, palette=[None] * 256),
+        workspaces=[
+            workspace(1, "Saved", agent_session=session),
+            workspace(2, "Unknown", agent="claude"),
+            workspace(3, "Terminal"),
+        ],
+    ))
+
+
 def setup(scene):
     for program in PROGRAMS:
         (HOME / "mock" / program).symlink_to("/tools/program.py")
@@ -157,6 +177,8 @@ def setup(scene):
         (HOME / "mock/login").symlink_to("/tools/program.py")
     if "agy" in scene:
         write(".gemini/antigravity-cli/antigravity-oauth-token", "fixture")
+    if scene.get("restore"):
+        restore_fixture()
     quotas(scene.get("accounts", []))
     microphone(scene)
 

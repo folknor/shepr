@@ -410,6 +410,11 @@ impl Desktop {
             self.voice.notify_briefly("No draft or pane available", cx);
             return;
         };
+        if matches!(&target, Target::Pane(Some(destination), _) if destination.awaiting_restore) {
+            self.voice
+                .notify_briefly("Choose Resume or New shell before dictating", cx);
+            return;
+        }
         let control = Arc::new(Control::default());
         let language = if self.voice.english {
             Language::ENGLISH

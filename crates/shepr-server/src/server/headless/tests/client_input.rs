@@ -230,10 +230,7 @@ async fn client_shell_text_input_renders_only_when_resetting_scrollback() {
     // Own the geometry and settle the client first, so the input's own effect
     // is what the client's settle point shows: a geometry claim would
     // otherwise be the reason it is owed a surface.
-    assert!(server.claim_unowned_shell_workspace_geometry(
-        ClientId::test_new(11),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_unowned_shell_workspace_geometry(ClientId::test_new(11),));
     // The claim resized the pane to the client's grid, which dropped the
     // scrolled-back position; give it history and scroll back again.
     {
@@ -312,10 +309,7 @@ async fn client_shell_mouse_motion_delivers_without_render_when_foreground() {
     server
         .clients
         .set_foreground_client_id(Some(ClientId::test_new(11)));
-    assert!(server.claim_unowned_shell_workspace_geometry(
-        ClientId::test_new(11),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_unowned_shell_workspace_geometry(ClientId::test_new(11),));
 
     let render_impact = server.test_handle_server_event(ServerEvent::ShellPaneInput {
         client_id: ClientId::test_new(11),

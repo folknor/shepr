@@ -17,6 +17,7 @@ mod ledger;
 pub(crate) use ledger::{ClientShellEndpointRequest, DropReason};
 mod mode;
 
+mod restore_choice;
 mod state;
 mod transitions;
 

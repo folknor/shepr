@@ -1,6 +1,8 @@
 mod chrome;
 mod pane_surface;
 mod panes;
+mod restore_card;
+pub(crate) use restore_card::RestoreCard;
 mod scrollbar;
 mod surface;
 mod text;

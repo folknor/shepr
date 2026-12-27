@@ -353,7 +353,7 @@ mod tests {
         let server_file = Some(server_config_file(&paths));
         for source in [
             "[terminal]\ndefault_shell = '/bin/sh'\n",
-            "[session]\nresume_agents_on_restore = true\n",
+            "[session]\nmaster_approve_all = true\n",
             "[server]\nheadless_cols = 120\n",
             "[advanced]\nscrollback_limit_bytes = 1000\n",
             "[experimental]\nreveal_hidden_cursor_for_cjk_ime = true\n",

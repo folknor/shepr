@@ -19,6 +19,7 @@ pub struct TerminalTitleChange {
 pub enum AgentResumeState {
     #[default]
     None,
+    UnknownSession(shepr_agent::Agent),
     Planned(shepr_agent::resume::AgentResumePlan),
     Launching {
         plan: shepr_agent::resume::AgentResumePlan,
@@ -30,7 +31,7 @@ impl AgentResumeState {
     pub fn plan(&self) -> Option<&shepr_agent::resume::AgentResumePlan> {
         match self {
             Self::Planned(plan) | Self::Launching { plan, .. } => Some(plan),
-            Self::None => None,
+            Self::None | Self::UnknownSession(_) => None,
         }
     }
 
@@ -42,9 +43,10 @@ impl AgentResumeState {
         matches!(self, Self::Launching { .. })
     }
 
-    pub fn candidate(&self, has_runtime: bool) -> Option<&shepr_agent::resume::AgentResumePlan> {
+    pub fn waiting_agent(&self) -> Option<shepr_agent::Agent> {
         match self {
-            Self::Planned(plan) if !has_runtime => Some(plan),
+            Self::UnknownSession(agent) => Some(*agent),
+            Self::Planned(plan) => Some(plan.agent()),
             _ => None,
         }
     }
@@ -284,12 +286,10 @@ impl TerminalState {
     pub fn agent_resume(&self) -> &AgentResumeState {
         &self.agent_resume
     }
-    /// Fixture seam for seeding a pending plan in dependent crates' tests.
-    /// Production restore uses the consuming constructor before scheduling;
-    /// injecting a plan after the server schedule retires will not run it.
-    /// Tests must seed an existing terminal without replacing its other state;
-    /// the fixture crate cannot depend on mux. Textlint rejects production
-    /// calls, so restore remains the only production writer of Planned.
+    pub fn wait_for_shell(&mut self, agent: shepr_agent::Agent) {
+        self.agent_resume = AgentResumeState::UnknownSession(agent);
+    }
+
     pub fn plan_agent_resume(&mut self, plan: shepr_agent::resume::AgentResumePlan) {
         self.agent_resume = AgentResumeState::Planned(plan);
     }

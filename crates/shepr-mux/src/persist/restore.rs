@@ -1,26 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::Label;
 use crate::pane::PaneRuntime;
 use crate::terminal::{PaneStartFailure, TerminalState};
 use crate::workspace::{PaneTree, SavedTreeState, TreePlan, Workspace, WorkspaceChrome};
-use shepr_agent::{AgentState, resume::PersistedAgentSession};
+
 use shepr_core::absolute_path::AbsolutePath;
 use shepr_core::layout::PaneId;
 use shepr_protocol::{PublicPaneId, WorkspaceId};
 
 use super::schema::PaneSnapshot;
 use super::schema::{SessionSnapshot, WorkspaceSnapshot};
-
-struct PaneRestoreStartup {
-    restore_plan: Option<shepr_agent::resume::AgentResumePlan>,
-    duplicate_agent_session: bool,
-}
-
-struct RestorePlanContext {
-    chrome: WorkspaceChrome,
-    now: std::time::Instant,
-}
 
 /// Validated state plus child launch descriptions. Building this plan requires
 /// no runtime, PTY, channels, or filesystem probes.
@@ -31,7 +20,6 @@ pub(super) struct SessionRestorePlan {
     damage: shepr_protocol::SessionRestoreDamage,
     launches: Vec<RestoredLaunch>,
     theme: shepr_term::host::TerminalTheme,
-    now: std::time::Instant,
 }
 
 /// A running pane's launch, before the workspace around it exists to size it.
@@ -41,8 +29,6 @@ struct UnsizedLaunch {
     pane_id: PaneId,
     public_id: PublicPaneId,
     saved_cwd: AbsolutePath,
-    saved_label: Option<Label>,
-    saved_agent_session: Option<PersistedAgentSession>,
 }
 
 impl UnsizedLaunch {
@@ -53,8 +39,6 @@ impl UnsizedLaunch {
             public_id: self.public_id,
             geometry,
             saved_cwd: self.saved_cwd,
-            saved_label: self.saved_label,
-            saved_agent_session: self.saved_agent_session,
         }
     }
 }
@@ -66,8 +50,6 @@ struct RestoredLaunch {
     public_id: PublicPaneId,
     geometry: shepr_core::geometry::PaneGeometry,
     saved_cwd: AbsolutePath,
-    saved_label: Option<Label>,
-    saved_agent_session: Option<PersistedAgentSession>,
 }
 
 impl SessionRestorePlan {
@@ -89,25 +71,14 @@ impl SessionRestorePlan {
                 Err(err) => {
                     // Every launcher refusal logs its stage and both pane identities.
                     // Keep this restore path silent to avoid reporting it twice.
-                    // The planned terminal is replaced, in place, by one that
-                    // keeps the saved state verbatim, including a saved agent
-                    // session a running duplicate would have withdrawn. Only a
-                    // pane with a resume plan reserves its session, and such a
-                    // pane has no launch here, so the resumed-session set
-                    // needs no rollback.
-                    let terminal = restored_terminal(
-                        &launch.saved_cwd,
-                        launch.saved_label.as_ref(),
-                        launch.saved_agent_session.as_ref(),
-                        RestoredPaneStart::Unavailable(PaneStartFailure::shell_start_failed(&err)),
-                        self.now,
-                    );
                     let record = self
                         .workspaces
                         .get_mut(launch.workspace)
                         .and_then(|workspace| workspace.pane_mut(launch.pane_id));
                     match record {
-                        Some(record) => record.replace_terminal(terminal),
+                        Some(record) => record
+                            .terminal_mut()
+                            .record_start_failure(PaneStartFailure::shell_start_failed(&err)),
                         None => shepr_platform::structured_log!(
                             ERROR, event = persist.restore, outcome = Missing,
                             public_pane_id = %launch.public_id,
@@ -143,23 +114,6 @@ pub(super) struct RestoredSession {
     pub(super) restore_loss: Option<shepr_protocol::SessionRestoreDamage>,
 }
 
-/// How a restored pane comes back. Every saved field is carried forward the
-/// same way for all of them (`restored_terminal`); only what this decides
-/// differs.
-enum RestoredPaneStart {
-    /// A fresh shell is running for the pane. `duplicate_agent_session`: the
-    /// pane's saved agent session is resumed by an earlier pane of this
-    /// restore, which owns it now. A named bool: the variant has no other
-    /// field to swap it with, and its consumers read it by name.
-    Running { duplicate_agent_session: bool },
-    /// The pane waits for the event loop to type its agent's resume command
-    /// into a fresh shell.
-    PendingResume(shepr_agent::resume::AgentResumePlan),
-    /// Nothing could be started (the reason is shown in the pane). The pane
-    /// keeps its saved state verbatim so the next start can try again.
-    Unavailable(PaneStartFailure),
-}
-
 // Plain validated data only: constructing these never launches children or
 // reserves agent sessions. The whole snapshot is planned before execution.
 struct WorkspaceRestorePlan<'a> {
@@ -178,8 +132,6 @@ struct WorkspaceRestorePlan<'a> {
 pub(super) fn plan_restore(
     snapshot: &SessionSnapshot,
     chrome: WorkspaceChrome,
-    resume_agents_on_restore: bool,
-    now: std::time::Instant,
     workspace_ids: &mut crate::workspace::WorkspaceIdAllocator,
 ) -> SessionRestorePlan {
     let mut workspaces = Vec::new();
@@ -194,7 +146,7 @@ pub(super) fn plan_restore(
     // workspace owns.
     workspace_ids.reserve(snapshot.workspaces.iter().map(|ws| &ws.id));
     let mut used_ids = HashSet::new();
-    let plan_context = RestorePlanContext { chrome, now };
+
     for (plan, saved) in plans.into_iter().zip(&snapshot.workspaces) {
         let saved_id = saved.id;
         let Some(plan) = plan else {
@@ -220,8 +172,8 @@ pub(super) fn plan_restore(
             plan,
             workspace_id,
             workspaces.len(),
-            &plan_context,
-            resume_agents_on_restore.then_some(&mut resumed_agent_sessions),
+            &chrome,
+            &mut resumed_agent_sessions,
         );
         if let Some((workspace, restored_launches, dropped_sessions)) = restored {
             if workspace_id != saved_id {
@@ -262,7 +214,6 @@ pub(super) fn plan_restore(
         damage,
         launches,
         theme: host_theme,
-        now,
     }
 }
 
@@ -297,70 +248,6 @@ fn restored_workspace_id(
         return Some(saved);
     }
     workspace_ids.try_allocate()
-}
-
-/// The terminal metadata of one restored pane, whichever way it comes back.
-/// Layout and public identity belong to its pane record; `start` decides
-/// the metadata that differs:
-///
-/// - cwd and label: always kept.
-/// - agent session: always kept, except by a running duplicate whose session
-///   an earlier pane of this restore resumes.
-fn restored_terminal(
-    cwd: &AbsolutePath,
-    label: Option<&Label>,
-    agent_session: Option<&PersistedAgentSession>,
-    start: RestoredPaneStart,
-    now: std::time::Instant,
-) -> TerminalState {
-    let mut terminal = TerminalState::new(cwd.clone());
-    if let Some(label) = label {
-        terminal.set_manual_label(label.clone());
-    }
-    let duplicate_agent_session = matches!(
-        start,
-        RestoredPaneStart::Running {
-            duplicate_agent_session: true
-        }
-    );
-    if let Some(session) = restored_terminal_agent_session(agent_session, duplicate_agent_session) {
-        terminal
-            .ownership_mut()
-            .set_persisted_agent_session(session);
-    }
-    match start {
-        RestoredPaneStart::Running { .. } => {}
-        RestoredPaneStart::PendingResume(plan) => {
-            let plan_agent = plan.agent();
-            terminal = terminal.with_pending_agent_resume_plan(plan);
-            // Seeded so the sidebar shows the agent while its resume waits to
-            // launch and while the resumed process starts. Once the shell
-            // runs, the pane's detector holds back its "no agent" report
-            // (`withhold_agent_absence` in `pane/agent_detection.rs`) until
-            // it identifies the agent, which replaces the seed without a gap,
-            // or until the hold expires. The seed does not outlive a failed
-            // resume: at expiry the detector publishes a no-agent `Unknown`
-            // update, which withdraws it. A resume that can never launch
-            // leaves no detector, so abandoning it withdraws the seed
-            // (`abandon_agent_resume`).
-            let _ = terminal
-                .ownership_mut()
-                .set_detected_state_with_screen_signals_at(
-                    Some(plan_agent),
-                    AgentState::Idle,
-                    false,
-                    false,
-                    now,
-                );
-        }
-        RestoredPaneStart::Unavailable(reason) => {
-            // The failed launch was already logged once, with both pane
-            // identities, by `SessionRestorePlan::launch`; this constructor
-            // only keeps the failure for the pane surface.
-            terminal.record_start_failure(reason);
-        }
-    }
-    terminal
 }
 
 /// One saved workspace, or `None` when a layout defect leaves nothing usable
@@ -420,15 +307,14 @@ fn plan_workspace(snapshot: &WorkspaceSnapshot) -> Option<WorkspaceRestorePlan<'
 /// planning, before any agent session was reserved; what can still refuse
 /// the workspace guards internal invariants only. Also returns the panes
 /// whose saved agent session was dropped, because this build cannot use it
-/// or an earlier pane of this restore already resumes it: each is restored
-/// as a plain shell, logged here once.
+/// or an earlier pane already owns it.
 /// `workspace_index` is where the workspace will sit in the plan's list.
 fn restore_workspace(
     plan: WorkspaceRestorePlan<'_>,
     workspace_id: WorkspaceId,
     workspace_index: usize,
-    plan_context: &RestorePlanContext,
-    mut resumed_agent_sessions: Option<&mut HashSet<shepr_agent::resume::AgentResumeKey>>,
+    chrome: &WorkspaceChrome,
+    resumed_agent_sessions: &mut HashSet<shepr_agent::resume::AgentResumeKey>,
 ) -> Option<(Workspace, Vec<RestoredLaunch>, Vec<PublicPaneId>)> {
     let WorkspaceRestorePlan {
         snapshot,
@@ -446,7 +332,7 @@ fn restore_workspace(
                 public_pane_id = %public_id,
                 source = unusable.source.as_deref().unwrap_or("unknown"),
                 error = %unusable.error,
-                "dropping saved agent session this build cannot use; the pane restores as a plain shell"
+                "dropping saved agent session this build cannot use"
             );
             dropped_sessions.push(public_id);
         }
@@ -455,56 +341,41 @@ fn restore_workspace(
         // would hold the server before it serves anyone. The pane's launch
         // enters it by chdir (never falling back), and a directory that is
         // gone or unreadable settles that launch as a placeholder pane.
-        let PaneRestoreStartup {
-            restore_plan,
-            duplicate_agent_session,
-        } = pane_restore_startup(saved.agent_session.as_ref(), resumed_agent_sessions.as_deref_mut());
-
-        if duplicate_agent_session {
-            let public_id = PublicPaneId::new(&workspace_id, saved.public_number);
-            if let Some(session) = saved.agent_session.as_ref() {
-                shepr_platform::structured_log!(
-                    WARN, event = persist.restore, outcome = Duplicate,
-                    workspace = %workspace_id,
-                    public_pane_id = %public_id,
-                    agent = session.agent().label(),
-                    session_ref = session.session_ref().value_str(),
-                    "saved agent session is already reserved by another restored pane; restoring a plain shell"
-                );
+        let mut terminal = TerminalState::new(saved.cwd.clone());
+        if let Some(label) = &saved.label {
+            terminal.set_manual_label(label.clone());
+        }
+        if let Some(session) = &saved.agent_session {
+            let plan = session.resume_plan();
+            if resumed_agent_sessions.insert(plan.key().clone()) {
+                terminal
+                    .ownership_mut()
+                    .set_persisted_agent_session(session.clone());
+                return terminal.with_pending_agent_resume_plan(plan);
             }
-            dropped_sessions.push(public_id);
-        }
-        if let Some(resume) = restore_plan {
-            return restored_terminal(
-                &saved.cwd,
-                saved.label.as_ref(),
-                saved.agent_session.as_ref(),
-                RestoredPaneStart::PendingResume(resume),
-                plan_context.now,
+            // Never offer the same conversation twice, even in different workspaces.
+            let public_id = PublicPaneId::new(&workspace_id, saved.public_number);
+            shepr_platform::structured_log!(
+                WARN, event = persist.restore, outcome = Duplicate,
+                public_pane_id = %public_id,
+                "another restored pane already owns this session"
             );
+            dropped_sessions.push(public_id);
+            terminal.wait_for_shell(session.agent());
+            return terminal;
         }
-
-        // Planned as running; a launch that fails replaces this terminal with
-        // an unavailable one under the same id (`SessionRestorePlan::launch`).
-        // No detected-agent seeding: a pane with a resume plan took the
-        // deferred branch above, so this shell has no agent until detection
-        // or a hook reports one.
-        let terminal = restored_terminal(
-            &saved.cwd,
-            saved.label.as_ref(),
-            saved.agent_session.as_ref(),
-            RestoredPaneStart::Running {
-                duplicate_agent_session,
-            },
-            plan_context.now,
-        );
+        if let Some(agent) = saved.agent.or_else(|| {
+            let source = saved.unusable_agent_session.as_ref()?.source.as_deref()?;
+            shepr_agent::AgentSource::parse(source).map(shepr_agent::AgentSource::agent)
+        }) {
+            terminal.wait_for_shell(agent);
+            return terminal;
+        }
         launches.push(UnsizedLaunch {
             workspace: workspace_index,
             pane_id,
             public_id: PublicPaneId::new(&workspace_id, saved.public_number),
             saved_cwd: saved.cwd.clone(),
-            saved_label: saved.label.clone(),
-            saved_agent_session: saved.agent_session.clone(),
         });
         terminal
     });
@@ -525,9 +396,7 @@ fn restore_workspace(
 
     // Restore runs before any client has attached, so there is no cell
     // size to give the shell; the first client geometry pass supplies it.
-    let spawn_sizes = plan_context
-        .chrome
-        .resume_panes(tree.layout(), tree.zoomed());
+    let spawn_sizes = chrome.resume_panes(tree.layout(), tree.zoomed());
     let launches = launches
         .into_iter()
         .map(|launch| {
@@ -541,7 +410,7 @@ fn restore_workspace(
                     None,
                 ),
                 None => {
-                    let grid = plan_context.chrome.sole_pane_size();
+                    let grid = chrome.sole_pane_size();
                     shepr_core::geometry::PaneGeometry::with_cell(grid.cols(), grid.rows(), None)
                 }
             };
@@ -556,45 +425,6 @@ fn restore_workspace(
         tree,
     );
     Some((workspace, launches, dropped_sessions))
-}
-
-fn pane_restore_startup(
-    session: Option<&PersistedAgentSession>,
-    resumed_sessions: Option<&mut HashSet<shepr_agent::resume::AgentResumeKey>>,
-) -> PaneRestoreStartup {
-    let Some(resumed_sessions) = resumed_sessions else {
-        return PaneRestoreStartup {
-            restore_plan: None,
-            duplicate_agent_session: false,
-        };
-    };
-    let restore_plan = session.map(PersistedAgentSession::resume_plan);
-    // Reserve the session so later panes in the same restore pass cannot
-    // launch the same native agent session. A reserving pane always defers its
-    // launch, so no restore-time spawn failure can leave a stale reservation.
-    let duplicate_agent_session = restore_plan
-        .as_ref()
-        .is_some_and(|plan| !resumed_sessions.insert(plan.key().clone()));
-    // The duplicate is accidental saved state: nothing resumes in this pane,
-    // which starts as a plain shell.
-    let restore_plan = restore_plan.filter(|_| !duplicate_agent_session);
-
-    PaneRestoreStartup {
-        restore_plan,
-        duplicate_agent_session,
-    }
-}
-
-fn restored_terminal_agent_session(
-    session: Option<&PersistedAgentSession>,
-    duplicate_agent_session: bool,
-) -> Option<PersistedAgentSession> {
-    if duplicate_agent_session {
-        return None;
-    }
-    // Snapshot decoding already validated this identity. Preserve it verbatim;
-    // re-validation here would duplicate the schema boundary without new input.
-    session.cloned()
 }
 
 #[cfg(test)]
@@ -613,12 +443,10 @@ fn restore(
     scrollback_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     socket_path: &std::path::Path,
-    resume_agents_on_restore: bool,
     events: &mpsc::Sender<AppEvent>,
     render_notify: &Arc<Notify>,
     render_dirty: &Arc<RenderSignal>,
     pane_teardowns: &Arc<crate::pane::PaneTeardownTracker>,
-    now: std::time::Instant,
 ) -> RestoredSession {
     let launcher = crate::pane::PaneLauncher::new(
         crate::pane::PaneSpawnHandles {
@@ -635,8 +463,6 @@ fn restore(
     plan_restore(
         snapshot,
         chrome,
-        resume_agents_on_restore,
-        now,
         &mut crate::workspace::WorkspaceIdAllocator::new(),
     )
     .launch(&launcher)
@@ -651,6 +477,7 @@ mod tests {
         DirectionSnapshot, LayoutSnapshot, SNAPSHOT_VERSION, SavedHostTheme,
     };
     use super::*;
+    use crate::Label;
     use crate::workspace::{PaneRecord, WorkspaceSet};
     use shepr_protocol::PanePublicNumber;
 
@@ -678,10 +505,6 @@ mod tests {
         .expect("test session is valid")
     }
 
-    fn test_restore_now() -> std::time::Instant {
-        std::time::Instant::now()
-    }
-
     fn restore_test_path(name: &str) -> PathBuf {
         RESTORE_TEST_SCRATCH.with(|scratch| scratch.join(name))
     }
@@ -689,10 +512,6 @@ mod tests {
     /// A saved cwd from a path the test knows is absolute.
     fn abs(path: impl Into<PathBuf>) -> AbsolutePath {
         AbsolutePath::new(path).expect("test cwd is absolute")
-    }
-
-    fn test_session_path(name: &str) -> String {
-        restore_test_path(name).display().to_string()
     }
 
     fn test_restore_shell() -> &'static str {
@@ -719,6 +538,7 @@ mod tests {
             label: None,
             agent_session: None,
             unusable_agent_session: None,
+            agent: None,
         }
     }
 
@@ -818,8 +638,6 @@ mod tests {
         let plan = plan_restore(
             &snapshot,
             test_geometry(12, 40),
-            false,
-            test_restore_now(),
             &mut crate::workspace::WorkspaceIdAllocator::new(),
         );
         assert_eq!(plan.workspaces.len(), 1);
@@ -840,7 +658,69 @@ mod tests {
     }
 
     #[test]
-    fn complete_restore_plan_defers_one_resume_and_plans_duplicate_as_shell() {
+    fn mixed_zoomed_workspaces_wait_across_two_restarts() {
+        let mut snapshot = session(
+            (1..=30)
+                .map(|n| {
+                    let mut ws = workspace_snapshot(
+                        &WorkspaceId::from_number(n).expect("id").to_string(),
+                        "mixed",
+                        split(leaf(1), leaf(2)),
+                    );
+                    ws.zoomed = true;
+                    let pane = ws.layout.pane_mut(number(1)).expect("agent");
+                    if n % 2 == 0 {
+                        pane.agent_session = Some(persisted_test_session(
+                            "shepr:codex",
+                            shepr_agent::resume::AgentSessionRef::id(format!("session-{n}"))
+                                .expect("id"),
+                        ));
+                    } else {
+                        pane.agent = Some(shepr_agent::Agent::Claude);
+                    }
+                    ws
+                })
+                .collect(),
+            Some(0),
+        );
+        for _ in 0..2 {
+            let mut ids = crate::workspace::WorkspaceIdAllocator::new();
+            let plan = plan_restore(&snapshot, test_geometry(24, 80), &mut ids);
+            assert_eq!(plan.launches.len(), 30);
+            assert!(
+                plan.launches
+                    .iter()
+                    .all(|launch| launch.public_id.to_string().ends_with(":p2"))
+            );
+            let workspaces = WorkspaceSet::restored(ids, plan.workspaces, plan.active);
+            assert_eq!(
+                workspaces
+                    .records()
+                    .filter(|(_, r)| r.terminal().agent_resume().waiting_agent().is_some())
+                    .count(),
+                30
+            );
+            assert_eq!(
+                workspaces
+                    .records()
+                    .filter(|(_, r)| r.terminal().agent_resume().plan().is_some())
+                    .count(),
+                15
+            );
+            let saved = crate::persist::capture(
+                &workspaces,
+                &Default::default(),
+                &AbsolutePath::root(),
+                Default::default(),
+            )
+            .expect("capture");
+            snapshot =
+                serde_json::from_str(&serde_json::to_string(&saved).expect("save")).expect("read");
+        }
+    }
+
+    #[test]
+    fn only_one_pane_offers_a_duplicate_session() {
         let cwd = Path::new("/__shepr_plan_agent_directory__");
         let mut snapshot = one_pane_session_in(cwd);
         let workspace = &mut snapshot.workspaces[0];
@@ -857,21 +737,24 @@ mod tests {
         let plan = plan_restore(
             &snapshot,
             test_geometry(12, 40),
-            true,
-            test_restore_now(),
             &mut crate::workspace::WorkspaceIdAllocator::new(),
         );
         let tree = plan.workspaces[0].tree();
         assert_eq!(tree.len(), 2);
         assert_eq!(
             tree.panes()
-                .filter(|(_, record)| record.terminal().agent_resume().is_pending())
+                .filter(|(_, record)| record.terminal().agent_resume().plan().is_some())
                 .count(),
             1
         );
-        assert_eq!(plan.launches.len(), 1);
-        let shell = terminal_of(&plan.workspaces[0], plan.launches[0].pane_id);
-        assert!(shell.ownership().persisted_agent_session().is_none());
+        assert!(plan.launches.is_empty());
+        assert!(
+            tree.panes().all(|(_, record)| record
+                .terminal()
+                .agent_resume()
+                .waiting_agent()
+                .is_some())
+        );
         // The duplicate loses its session record, so the drop is restore
         // damage: reported by pane and backed up before the first save.
         assert_eq!(
@@ -922,8 +805,6 @@ mod tests {
         let plan = plan_restore(
             &snapshot,
             test_geometry(24, 80),
-            false,
-            test_restore_now(),
             &mut crate::workspace::WorkspaceIdAllocator::new(),
         );
 
@@ -992,6 +873,9 @@ mod tests {
                 shepr_agent::resume::AgentSessionRef::id("codex-session")
                     .expect("test precondition"),
             ));
+            if !resume {
+                pane.agent_session = None;
+            }
             if missing_cwd {
                 pane.cwd = abs(pane.cwd.join("__shepr_missing_restore_directory__"));
                 assert!(!pane.cwd.try_exists().expect("test stat"));
@@ -1015,12 +899,10 @@ mod tests {
                     false,
                 ),
                 &restore_test_path("server.sock"),
-                resume,
                 &events,
                 &Arc::new(Notify::new()),
                 &Arc::new(RenderSignal::new()),
                 &Arc::default(),
-                test_restore_now(),
             );
             let case =
                 format!("resume={resume} missing_cwd={missing_cwd} missing_shell={missing_shell}");
@@ -1052,7 +934,7 @@ mod tests {
                 pane.agent_session
                     .as_ref()
                     .map(|session| session.session_ref().value_str()),
-                Some("codex-session"),
+                resume.then_some("codex-session"),
                 "{case}"
             );
             for (_, runtime) in runtimes.drain() {
@@ -1090,8 +972,6 @@ mod tests {
         let plan = plan_restore(
             &snapshot,
             test_geometry(5, 40),
-            false,
-            test_restore_now(),
             &mut crate::workspace::WorkspaceIdAllocator::new(),
         );
 
@@ -1148,12 +1028,10 @@ mod tests {
                 false,
             ),
             &restore_test_path("server.sock"),
-            false,
             &events,
             &Arc::new(Notify::new()),
             &Arc::new(RenderSignal::new()),
             &Arc::default(),
-            test_restore_now(),
         );
         assert!(restored.terminal_runtimes.is_empty());
         restored
@@ -1277,13 +1155,7 @@ mod tests {
             Some(0),
         );
 
-        let restored = plan_restore(
-            &snapshot,
-            test_geometry(5, 40),
-            false,
-            test_restore_now(),
-            &mut workspace_ids,
-        );
+        let restored = plan_restore(&snapshot, test_geometry(5, 40), &mut workspace_ids);
 
         let ids: Vec<_> = restored.workspaces.iter().map(Workspace::id).collect();
         assert_eq!(
@@ -1325,13 +1197,7 @@ mod tests {
         );
         let mut workspace_ids = crate::workspace::WorkspaceIdAllocator::new();
 
-        let restored = plan_restore(
-            &snapshot,
-            test_geometry(5, 40),
-            false,
-            test_restore_now(),
-            &mut workspace_ids,
-        );
+        let restored = plan_restore(&snapshot, test_geometry(5, 40), &mut workspace_ids);
 
         assert_eq!(restored.damage.renamed_workspaces, 0);
         assert_eq!(restored.damage.dropped_workspaces, 1);
@@ -1372,8 +1238,6 @@ mod tests {
         let plan = plan_restore(
             &snapshot,
             test_geometry(5, 40),
-            true,
-            test_restore_now(),
             &mut crate::workspace::WorkspaceIdAllocator::new(),
         );
 
@@ -1387,108 +1251,6 @@ mod tests {
             "the surviving pane resumes the session"
         );
         assert!(plan.launches.is_empty(), "it is not planned as a shell");
-    }
-
-    #[test]
-    fn restore_plan_respects_opt_in_and_allowlist() {
-        let pi_session_path = test_session_path("pi-session.jsonl");
-        let session = persisted_test_session(
-            "shepr:pi",
-            shepr_agent::resume::AgentSessionRef::path(pi_session_path.clone())
-                .expect("test precondition"),
-        );
-
-        assert!(
-            pane_restore_startup(Some(&session), None)
-                .restore_plan
-                .is_none()
-        );
-        assert_eq!(
-            pane_restore_startup(Some(&session), Some(&mut HashSet::new()))
-                .restore_plan
-                .expect("test precondition")
-                .to_shell_command(),
-            shepr_core::shell_quote::join_argv(["pi", "--session", pi_session_path.as_str()])
-        );
-
-        assert!(
-            shepr_agent::resume::PersistedAgentSession::new(
-                shepr_agent::AgentSource::parse("shepr:claude").expect("bundled source"),
-                shepr_agent::resume::AgentSessionRef::path(test_session_path("claude-session",))
-                    .expect("test precondition"),
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn pane_restore_startup_resumes_a_session_once_and_starts_duplicates_as_shells() {
-        let session = persisted_test_session(
-            "shepr:pi",
-            shepr_agent::resume::AgentSessionRef::path(test_session_path("pi-session.jsonl"))
-                .expect("test precondition"),
-        );
-        let mut resumed = HashSet::new();
-
-        let first = pane_restore_startup(Some(&session), Some(&mut resumed));
-        let duplicate = pane_restore_startup(Some(&session), Some(&mut resumed));
-
-        assert!(first.restore_plan.is_some());
-        assert!(!first.duplicate_agent_session);
-        assert!(duplicate.restore_plan.is_none());
-        assert!(duplicate.duplicate_agent_session);
-    }
-
-    #[test]
-    fn pane_restore_startup_plans_no_resume_when_resume_is_off() {
-        let session = persisted_test_session(
-            "shepr:pi",
-            shepr_agent::resume::AgentSessionRef::path(test_session_path("pi-session.jsonl"))
-                .expect("test precondition"),
-        );
-        let startup = pane_restore_startup(Some(&session), None);
-
-        assert!(startup.restore_plan.is_none());
-        assert!(!startup.duplicate_agent_session);
-    }
-
-    #[test]
-    fn restore_rehydrates_agent_session_metadata() {
-        let session = persisted_test_session(
-            "shepr:codex",
-            shepr_agent::resume::AgentSessionRef::id("codex-session").expect("test precondition"),
-        );
-
-        let terminal = restored_terminal(
-            &abs(restore_test_path("metadata")),
-            None,
-            Some(&session),
-            RestoredPaneStart::Running {
-                duplicate_agent_session: false,
-            },
-            test_restore_now(),
-        );
-        let preserved = terminal
-            .ownership()
-            .persisted_agent_session()
-            .expect("restore should preserve metadata");
-        assert_eq!(preserved.source().as_str(), "shepr:codex");
-        assert_eq!(preserved.agent().label(), "codex");
-        assert_eq!(preserved.session_ref().value_str(), "codex-session");
-    }
-
-    #[test]
-    fn restore_does_not_rehydrate_duplicate_agent_session_metadata() {
-        let session = persisted_test_session(
-            "shepr:pi",
-            shepr_agent::resume::AgentSessionRef::path(test_session_path("pi-session.jsonl"))
-                .expect("test precondition"),
-        );
-        let mut resumed = HashSet::new();
-        assert!(!pane_restore_startup(Some(&session), Some(&mut resumed)).duplicate_agent_session);
-        assert!(pane_restore_startup(Some(&session), Some(&mut resumed)).duplicate_agent_session);
-
-        assert!(restored_terminal_agent_session(Some(&session), true).is_none());
     }
 
     #[tokio::test]
@@ -1530,11 +1292,6 @@ mod tests {
             let failed = only_pane_mut(&mut snapshot.workspaces[0]);
             failed.cwd = abs(missing.clone());
             failed.label = Some(Label::new("keep my pane").expect("test label"));
-            failed.agent_session = Some(persisted_test_session(
-                "shepr:opencode",
-                shepr_agent::resume::AgentSessionRef::id("keep-my-session")
-                    .expect("test precondition"),
-            ));
             let (events, mut events_rx) = mpsc::channel(32);
             let RestoredSession {
                 workspaces,
@@ -1553,12 +1310,10 @@ mod tests {
                     false,
                 ),
                 &restore_test_path("server.sock"),
-                false,
                 &events,
                 &Arc::new(Notify::new()),
                 &Arc::new(RenderSignal::new()),
                 &Arc::default(),
-                test_restore_now(),
             );
             let runtimes = crate::pane::PaneRuntimeRegistry::from(runtimes);
             let workspaces = WorkspaceSet::restored(
@@ -1584,14 +1339,7 @@ mod tests {
                 "fallback cwd must not replace saved intent"
             );
             assert_eq!(pane.label.as_ref().map(Label::as_str), Some("keep my pane"));
-            assert_eq!(
-                pane.agent_session
-                    .as_ref()
-                    .expect("test precondition")
-                    .session_ref()
-                    .value_str(),
-                "keep-my-session"
-            );
+
             let root = workspaces.as_slice()[0].tree().root();
             let terminal = terminal_of(&workspaces.as_slice()[0], root);
             if missing_shell {
@@ -1646,7 +1394,7 @@ mod tests {
     /// A launch that fails (no shell can be started) replaces the pane's
     /// planned terminal in place with one that keeps everything saved.
     #[test]
-    fn a_failed_launch_keeps_the_saved_state_on_the_pane() {
+    fn a_waiting_pane_keeps_the_saved_state_without_a_shell() {
         let mut snapshot = session(vec![one_pane_workspace("w1", "failed", 4)], Some(0));
         let pane = only_pane_mut(&mut snapshot.workspaces[0]);
         pane.label = Some(Label::new("keep me").expect("test label"));
@@ -1665,7 +1413,7 @@ mod tests {
             .expect("the root pane is restored");
         assert_eq!(record.number(), number(4));
         let terminal = record.terminal();
-        assert!(terminal.start_failure().is_some());
+        assert!(terminal.agent_resume().is_pending());
         assert_eq!(terminal.manual_label(), Some("keep me"));
         assert_eq!(terminal.cwd(), &saved_cwd);
         assert_eq!(
@@ -1703,12 +1451,10 @@ mod tests {
             0,
             crate::pane::PaneShellConfig::new(&test_shell(test_restore_shell()), false),
             &restore_test_path("server.sock"),
-            false,
             &events,
             &Arc::new(Notify::new()),
             &Arc::new(RenderSignal::new()),
             &Arc::default(),
-            test_restore_now(),
         );
 
         let terminal = root_terminal(&workspaces[0]);
@@ -1745,12 +1491,10 @@ mod tests {
             0,
             crate::pane::PaneShellConfig::new(&test_shell(test_restore_shell()), false),
             &restore_test_path("server.sock"),
-            false,
             &events,
             &Arc::new(Notify::new()),
             &Arc::new(RenderSignal::new()),
             &Arc::default(),
-            test_restore_now(),
         );
 
         let workspace = workspaces.first().expect("workspace should restore");
@@ -1777,7 +1521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cold_restore_with_gapped_public_pane_numbers_starts_a_plain_shell_without_an_agent() {
+    async fn waiting_pane_with_gapped_public_numbers_has_no_live_agent() {
         let scratch = crate::test_support::ScratchDir::new("restore-public-pane-cwd");
         let cwd = abs(scratch.to_path_buf());
         let mut layout = split(leaf(4), leaf(7));
@@ -1808,12 +1552,10 @@ mod tests {
             0,
             crate::pane::PaneShellConfig::new(&test_shell(test_restore_shell()), false),
             &restore_test_path("server.sock"),
-            false,
             &events,
             &Arc::new(Notify::new()),
             &Arc::new(RenderSignal::new()),
             &Arc::default(),
-            test_restore_now(),
         );
 
         let workspace = workspaces.first().expect("workspace should restore");
@@ -1856,22 +1598,16 @@ mod tests {
             0,
             crate::pane::PaneShellConfig::new(&test_shell(test_restore_shell()), false),
             &restore_test_path("server.sock"),
-            true,
             &events,
             &Arc::new(Notify::new()),
             &Arc::new(RenderSignal::new()),
             &Arc::default(),
-            test_restore_now(),
         );
 
         let terminal = root_terminal(&workspaces[0]);
         assert!(
             terminal.agent_resume().is_pending(),
-            // The launch waits for the event loop, not for a client: once a
-            // view exists it starts after a short wait for a host theme, at
-            // the headless size when no client is attached (see the headless
-            // test `headless_scheduled_tasks_start_pending_agent_resume_without_foreground_client`).
-            "restored native agent panes should defer resume to the event loop"
+            "only an explicit choice launches the agent"
         );
         assert!(
             runtimes.is_empty(),
@@ -1913,12 +1649,10 @@ mod tests {
                 0,
                 crate::pane::PaneShellConfig::new(&test_shell(test_restore_shell()), false),
                 &restore_test_path("server.sock"),
-                false,
                 &events,
                 &Arc::new(Notify::new()),
                 &Arc::new(RenderSignal::new()),
                 &Arc::default(),
-                test_restore_now(),
             );
             let workspace = &workspaces[0];
             assert_eq!(workspace.tree().zoomed(), zoomed);

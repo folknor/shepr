@@ -517,6 +517,16 @@ define_endpoint_commands! {
             changes_topology: false,
             claims_shell_geometry: true,
         };
+        PaneRestore(PaneTarget) => "pane.restore" {
+            changes_focus: false,
+            changes_topology: false,
+            claims_shell_geometry: true,
+        };
+        PaneDiscard(PaneTarget) => "pane.discard" {
+            changes_focus: true,
+            changes_topology: true,
+            claims_shell_geometry: true,
+        };
         PaneClose(PaneTarget) => "pane.close" {
             changes_focus: true,
             changes_topology: true,
@@ -658,6 +668,8 @@ impl CommandKind {
             | Self::PaneResize
             | Self::PaneClear
             | Self::PaneInputSet
+            | Self::PaneRestore
+            | Self::PaneDiscard
             | Self::PaneClose => matches!(reply, EndpointReply::Done),
         }
     }

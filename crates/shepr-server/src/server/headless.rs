@@ -842,7 +842,7 @@ impl HeadlessServer {
         self.sync_pane_focus();
         self.refresh_client_view_keys();
         if self.lifecycle.phase() != ShutdownPhase::Stopping {
-            self.reapply_controlled_shell_workspace_geometry(client_views::PendingResumes::Start);
+            self.reapply_controlled_shell_workspace_geometry();
             self.mark_view_changed();
         }
         foreground_changed
@@ -1285,7 +1285,6 @@ impl HeadlessServer {
                 // panes' PTYs follow once the size settles.
                 self.resize_shell_workspaces_sized_for(
                     client_id,
-                    client_views::PendingResumes::Start,
                     crate::app::PaneResizeTiming::Settled,
                 );
             }
@@ -1550,10 +1549,7 @@ impl HeadlessServer {
             }
         }
 
-        // The resume schedule derives its own wakeup and keeps its theme wait
-        // across passes, so running this on every iteration (a pane printing
-        // keeps one busy) cannot postpone the first restored agent.
-        changed | self.finish_pending_agent_resume_pass(now)
+        changed
     }
 }
 

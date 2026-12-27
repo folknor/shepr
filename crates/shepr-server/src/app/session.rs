@@ -1866,6 +1866,7 @@ mod tests {
             label: None,
             agent_session: None,
             unusable_agent_session: None,
+            agent: None,
         };
         let workspace = |id: &str, name: &str, layout: LayoutSnapshot, next: usize| {
             let first = layout.panes()[0].public_number;

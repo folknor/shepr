@@ -9,18 +9,9 @@ impl TerminalState {
         self
     }
 
-    /// The deferred resume cannot continue, and the pane is left without a
-    /// runtime: none was ever started, or the caller retires the one it had.
-    /// Ends the resume, records why (with the plan, when there was one, so
-    /// the failure can name the agent, session and command for a manual
-    /// resume), and withdraws the detection
-    /// `restored_terminal` seeded for the resumed agent: with no detector to
-    /// ever report the pane empty, that seed would show an idle agent on a
-    /// dead pane indefinitely. The saved session identity stays in ownership,
-    /// as for any unavailable restored pane, so a later save writes it back.
-    // Failure presentation and persistence are handled by the resume caller.
-    // Removing its synthetic detected identity is not a new agent activity
-    // transition: Unknown and Idle have the same sidebar presentation.
+    /// No detector remains after a failed launch. Clear any detection
+    /// the child managed to publish and keep the plan for manual recovery.
+    /// The saved session stays in ownership for the next restore.
     pub fn abandon_agent_resume(
         &mut self,
         error: super::PaneStartFailure,

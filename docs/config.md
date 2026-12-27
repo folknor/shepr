@@ -30,7 +30,7 @@ reload and no option to point at another file.
 - To apply a change to `server.toml`, the server has to restart. `shepr stop`
   stops the local server, ending every pane process in it; the next `shepr`
   starts a new server, which restores the saved layout with fresh shells and
-  resumes agents (see `[session]`). For a machine reached over SSH, run
+  asks about each agent (see `[session]`). For a machine reached over SSH, run
   `shepr stop` on that machine, or `shepr stop --all` to stop every host's
   server at once (from a terminal outside shepr: in a pane of the local
   server it refuses, since stopping that server would end the command). A stopped
@@ -465,7 +465,7 @@ its workspaces or agents:
 |---|---|
 | Connect | No server runs there. Choosing it starts the machine's server and attaches. Until then the client waits, over its SSH connection, for a server to appear (say, from `shepr` run on that machine) and attaches when one does. |
 | Starting... / Stopping... | The machine's server is starting or stopping. |
-| Restart (other build) | The machine's server is another shepr build. Choosing it asks first: restarting ends every pane process on that machine, and the saved layout is restored with fresh shells and agents resumed. |
+| Restart (other build) | The machine's server is another shepr build. Choosing it asks first: restarting ends every pane process on that machine, and the saved layout is restored with fresh shells and a choice for each agent. |
 | Offline | The machine did not answer. The badge on the machine's row shows why; the client keeps trying. |
 | Needs SSH login | SSH refused the client. The client does not retry by itself, because repeated refused logins can get your address banned by the machine. Fix access (ssh to the machine yourself to check), then choose the entry to try again, or run `shepr` again to be prompted. |
 | Unavailable | The machine answered but cannot be used until it is fixed there. The badge on its row shows why. |
@@ -664,8 +664,6 @@ says why.
 
 | Setting | Type | Default | What it does |
 |---|---|---|---|
-| `resume_agents_on_restore` | boolean | `true` | When the server restarts and restores its layout, resume supported agent panes into their own conversations. |
-| `agent_resume_spacing_ms` | integer (milliseconds) | 100 | Time between automatic agent resumes on restore. Fresh shells start together; `0` resumes agents without spacing. |
 | `master_approve_all` | boolean | false | Ask before every master tool request, including observations, layout changes and deploy surveys. A real deploy always asks. A send includes its receipt check. See `shepr man drive`. |
 | `master_model` | string | unset | Claude Code model alias or ID for Master, e.g. `"opus"`. Use printable ASCII without spaces or a leading dash. |
 | `master_effort` | string | unset | Master effort, one of `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` or `"ultracode"`. |
@@ -679,10 +677,16 @@ Master launch flag and Claude Code user settings. A policy override or
 model fallback may change the effective level. Click the model line to see the fixed working folder, `master`
 under the server data directory.
 
-Resuming needs the agent's session, which shepr learns from the hooks a
-release server installs into each agent's own config at launch, for every
-agent present on that host. Dev builds do not install them, so dev panes do
-not resume agents.
+After a restart, plain terminals open fresh shells. Each saved agent pane
+shows the agent and its directory. Click **Resume** or press Enter in the
+focused pane to open its conversation. **Close pane** (Ctrl+Del) closes the pane
+and leaves the conversation on disk. If the session is unknown, Enter
+opens a **New shell** instead. Release servers learn session IDs from
+agent hooks. Dev servers do not install hooks.
+
+No program starts in that pane until you choose. The choice is shared
+by all clients and can wait across restarts. While it waits, the pane
+refuses prompts and dictation.
 
 Drive uses inline Python for Claude Stop feedback (registered in release,
 process-local for dev starts) and Codex completion (process-local in both).

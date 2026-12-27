@@ -306,6 +306,10 @@ fn capture_workspace(
                 .ownership()
                 .current_session_identity_for_persistence(),
             unusable_agent_session: None,
+            agent: terminal
+                .agent_resume()
+                .waiting_agent()
+                .or_else(|| terminal.ownership().effective_agent()),
         }
     });
     let Some(shape) = shape else {

@@ -227,6 +227,10 @@ and release never talk to each other's server.
 
 ## Server lifecycle
 
+- Restore starts fresh shells for plain terminals. An agent pane stays
+  without a runtime until one client chooses Resume (New shell when no
+  session is known) or Close pane. Keep unanswered choices across saves.
+  Refuse prompts and dictation while waiting.
 - Startup takes the data-directory lease, binds the socket, restores panes, then
   opens the client protocol (`start_server`). Shutdown saves, retires the lease,
   then removes the socket (`HeadlessServer::release_socket_after_save`). Keep

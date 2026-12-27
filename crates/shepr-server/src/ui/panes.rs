@@ -81,6 +81,11 @@ pub(super) fn render_panes(
         if let Some(rt) = workspace_runtime(ws, terminal_runtimes, info.id) {
             draws.push((info.id, rt.read().render_into(frame, info.content_rect)));
             render_pane_scrollbar(frame, info, rt);
+        } else if let Some((terminal, card)) = ws.tree().pane(info.id).and_then(|record| {
+            let terminal = record.terminal();
+            super::RestoreCard::new(terminal, info.content_rect).map(|card| (terminal, card))
+        }) {
+            card.draw(frame, info.content_rect, terminal);
         } else if let Some(reason) = ws
             .tree()
             .pane(info.id)

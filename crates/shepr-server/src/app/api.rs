@@ -202,6 +202,26 @@ impl App {
             EndpointAppCommand::PaneShow(target) => self.handle_pane_show(&target),
             EndpointAppCommand::PaneInputSet(params) => self.handle_pane_input_set(&params),
             EndpointAppCommand::PaneRename(params) => self.handle_pane_rename(params),
+            EndpointAppCommand::PaneRestore(target) => {
+                self.start_restored_pane(target.pane_id)?;
+                endpoint::Handled::done_with_effects(endpoint::EndpointEffects {
+                    pane_surface_changed: true,
+                    ..Default::default()
+                })
+            }
+            EndpointAppCommand::PaneDiscard(target) => {
+                if !self
+                    .state
+                    .resolve_pane(&target.pane_id)
+                    .is_some_and(|pane| pane.terminal().agent_resume().waiting_agent().is_some())
+                {
+                    return Err(shepr_protocol::command::EndpointError::Unavailable(
+                        "This pane is no longer waiting for a choice".into(),
+                    )
+                    .into());
+                }
+                self.handle_pane_close(&target)
+            }
             EndpointAppCommand::PaneClose(target) => self.handle_pane_close(&target),
         }
     }

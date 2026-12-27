@@ -17,7 +17,6 @@ mod master;
 mod outputs;
 mod pane_launch;
 mod pane_resize;
-mod resume_schedule;
 mod runtime;
 mod session;
 pub(crate) mod state;
@@ -69,7 +68,7 @@ pub(crate) struct Outcome {
     pub(crate) view_changed: bool,
 }
 
-use crate::limits::{APP_EVENT_CHANNEL_CAPACITY, PENDING_AGENT_RESUME_THEME_WAIT};
+use crate::limits::APP_EVENT_CHANNEL_CAPACITY;
 
 use tokio::sync::{Notify, mpsc};
 
@@ -103,8 +102,6 @@ pub(crate) struct App {
     clock: AppClock,
     terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry,
     git_refresh: git_refresh::GitRefreshScheduler,
-    /// When deferred agent resumes may be attempted; see `resume_schedule`.
-    resume_schedule: resume_schedule::ResumeSchedule,
     session_saver: session::SessionSaver,
     /// Workspaces whose panes wait for their geometry to settle before their
     /// PTYs are resized; see `pane_resize`.
@@ -141,25 +138,6 @@ impl App {
         paths: &shepr_paths::AppPaths,
         lease: shepr_mux::persist::DataDirLease,
         clock: AppClock,
-    ) -> (Self, AppOutputs) {
-        Self::open_with_resume_theme_wait(
-            config,
-            paths,
-            lease,
-            clock,
-            PENDING_AGENT_RESUME_THEME_WAIT,
-        )
-    }
-
-    /// Opens the app with an explicit host-theme wait for deferred resumes.
-    /// The production entry point uses the server limit; this boundary lets
-    /// app-level callers control the wait without reaching into the schedule.
-    pub(crate) fn open_with_resume_theme_wait(
-        config: &shepr_config::ValidatedServerConfig,
-        paths: &shepr_paths::AppPaths,
-        lease: shepr_mux::persist::DataDirLease,
-        clock: AppClock,
-        resume_theme_wait: Duration,
     ) -> (Self, AppOutputs) {
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
@@ -202,8 +180,6 @@ impl App {
             &shepr_mux::persist::SessionOpenOptions {
                 geometry: settings.chrome_in(settings.headless_rect()),
                 launcher: &pane_launcher,
-                resume_agents_on_restore: config.session().resume_agents_on_restore,
-                now: clock.now,
             },
             std::sync::Arc::clone(&save_finished),
         );
@@ -229,10 +205,6 @@ impl App {
             drive: drive::Sessions::default(),
             terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry::default(),
             git_refresh,
-            resume_schedule: resume_schedule::ResumeSchedule::new(
-                resume_theme_wait,
-                config.session().agent_resume_spacing,
-            ),
             session_saver: session::SessionSaver::new(persister),
             pending_pane_resizes: pane_resize::PendingPaneResizes::default(),
             pane_teardowns,
@@ -353,13 +325,11 @@ impl App {
     }
 
     /// The earliest instant the app itself needs the loop awake: the Git
-    /// refresh (when `git_refresh` asks for it), the next pending agent
-    /// resume, the session save and the deferred pane resizes.
+    /// refresh (when `git_refresh` asks for it), the session save and the deferred pane resizes.
     pub(crate) fn next_deadline(&self, git_refresh: bool) -> Option<Instant> {
         [
             git_refresh.then(|| self.git_refresh_deadline()).flatten(),
             self.usage_deadline(),
-            self.pending_agent_resume_wakeup(),
             self.session_saver.deadline().wakeup(self.clock.now),
             self.pane_resize_deadline(),
         ]

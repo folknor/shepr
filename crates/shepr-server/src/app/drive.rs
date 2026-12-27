@@ -314,6 +314,13 @@ impl App {
 
     pub(super) fn drive_prompt(&mut self, params: &DrivePrompt) -> ApiResult {
         let (_, pane) = self.json_pane_with_id(&params.pane_id)?;
+        if self
+            .state
+            .terminal(pane)
+            .is_some_and(|terminal| terminal.agent_resume().waiting_agent().is_some())
+        {
+            return Err(invalid("pane is waiting for a restore choice"));
+        }
         let ResponseResult::Drive(status) = self.drive_read(&params.pane_id)? else {
             unreachable!()
         };

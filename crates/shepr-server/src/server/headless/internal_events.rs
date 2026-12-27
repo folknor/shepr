@@ -127,7 +127,7 @@ impl HeadlessServer {
         self.host_input_modes_dirty = true;
         self.reconcile_client_shell_locations();
         self.sync_pane_focus();
-        self.reapply_controlled_shell_workspace_geometry(client_views::PendingResumes::Defer);
+        self.reapply_controlled_shell_workspace_geometry();
 
         true
     }

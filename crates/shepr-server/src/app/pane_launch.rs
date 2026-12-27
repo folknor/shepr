@@ -145,7 +145,7 @@ impl App {
 
     /// A deferred agent resume that cannot go on ends its shell too: the pane
     /// becomes a placeholder that says why and keeps the saved agent session,
-    /// so a save writes it back and the next restore resumes it. The failure
+    /// so a save writes it back and the next restore offers it. The failure
     /// is drawn only on a pane without a runtime; a live shell's rows are its
     /// own, and its PTY patches would repaint any notice laid over them.
     ///
@@ -349,7 +349,13 @@ mod tests {
                 .to_string()
                 .contains(ResumeUnavailableReason::LaunchStatusUnavailable.as_str())
         );
-        assert!(!app.has_pending_agent_resumes());
+        assert!(
+            !app.state
+                .terminal(pane_id)
+                .expect("pane")
+                .agent_resume()
+                .is_pending()
+        );
         assert!(app.terminal_runtimes.get(&pane_id).is_none());
     }
 
@@ -452,7 +458,13 @@ mod tests {
             Some(shepr_mux::terminal::PaneStartFailure::ResumeFailed { .. })
         ));
         assert!(terminal.ownership().persisted_agent_session().is_some());
-        assert!(!app.has_pending_agent_resumes());
+        assert!(
+            !app.state
+                .terminal(pane_id)
+                .expect("pane")
+                .agent_resume()
+                .is_pending()
+        );
         // The unconfirmed launch is retired before its queued exit can remove
         // the pane and its saved session.
         assert!(app.terminal_runtimes.get(&pane_id).is_none());

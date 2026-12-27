@@ -426,8 +426,7 @@ async fn pane_focus_replaces_a_diverged_client_shell_projection() {
     assert!(server.place_test_client_on_workspace(ClientId::test_new(9), &second_workspace_id));
     // The sole shell already sized every workspace, so the claim only records
     // the controller.
-    let _ = server
-        .claim_shell_workspace_geometry(ClientId::test_new(9), client_views::PendingResumes::Defer);
+    let _ = server.claim_shell_workspace_geometry(ClientId::test_new(9));
     assert_eq!(
         server.clients.geometry_controller(&second_workspace_id),
         Some(ClientId::test_new(9))
@@ -644,10 +643,7 @@ fn client_shell_focus_promotes_and_reaches_reporting_pane() {
         server
             .clients
             .set_foreground_client_id(Some(ClientId::test_new(2)));
-        assert!(server.claim_unowned_shell_workspace_geometry(
-            ClientId::test_new(2),
-            client_views::PendingResumes::Start
-        ));
+        assert!(server.claim_unowned_shell_workspace_geometry(ClientId::test_new(2),));
         assert_eq!(
             server
                 .app

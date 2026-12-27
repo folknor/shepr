@@ -154,11 +154,16 @@ pub(super) fn render_pane_surface(
                 scrollbar_rect: pane.scrollbar_rect.map(surface_rect),
                 scroll: None,
                 focused: pane.is_focused,
+                restore_buttons: None,
                 mouse_reporting: false,
                 pixel_mouse: shepr_term::mouse::PanePixelMouse::OFF,
                 alternate_screen_active: false,
             };
             metadata.apply(&mut surface_pane);
+            if let Some(card) = crate::ui::RestoreCard::new(record.terminal(), pane.content_rect) {
+                surface_pane.mouse_reporting = true;
+                surface_pane.restore_buttons = Some(card.buttons.map(surface_rect));
+            }
             panes.push(surface_pane);
             pane_identities.push(ClientPaneIdentity {
                 workspace_id,

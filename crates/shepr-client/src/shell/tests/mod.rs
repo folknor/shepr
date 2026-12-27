@@ -106,6 +106,7 @@ pub(in crate::shell) fn surface() -> PaneSurfaceFrame {
                 shepr_term::AbsRow(0),
             )),
             focused: true,
+            restore_buttons: None,
             mouse_reporting: false,
             pixel_mouse: shepr_term::mouse::PanePixelMouse::OFF,
             alternate_screen_active: false,

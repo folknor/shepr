@@ -37,7 +37,7 @@ pub(super) enum ShellInputDisposition {
 
 pub(super) fn finish_client_shell_input<H>(
     state: &mut ClientState<H>,
-    outcome: shell::ClientShellInput,
+    mut outcome: shell::ClientShellInput,
     hub: &mut endpoint::EndpointHub,
     now: std::time::Instant,
 ) -> Result<ShellInputDisposition, LoopExit>
@@ -48,6 +48,7 @@ where
         hub.detach(&state.shell);
         return Ok(ShellInputDisposition::Detach);
     }
+    state.shell.route_restore_choices(&mut outcome);
     let repaint = outcome.repaint;
     if outcome.resize {
         resize_views(state, hub);

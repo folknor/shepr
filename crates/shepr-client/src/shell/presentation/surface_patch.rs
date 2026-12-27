@@ -240,6 +240,7 @@ mod tests {
                 shepr_term::AbsRow(0),
             )),
             focused,
+            restore_buttons: None,
             mouse_reporting: false,
             pixel_mouse: shepr_term::mouse::PanePixelMouse::OFF,
             alternate_screen_active: false,

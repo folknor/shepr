@@ -17,10 +17,6 @@ pub const DEFAULT_HEADLESS_COLS: u16 = 120;
 /// attached client's real geometry is available.
 pub const DEFAULT_HEADLESS_ROWS: u16 = 40;
 
-/// Default spacing between automatic agent resumes during session restore.
-pub(crate) const DEFAULT_AGENT_RESUME_SPACING: std::time::Duration =
-    std::time::Duration::from_millis(100);
-
 /// Maximum length in bytes of an SSH target.
 ///
 /// Bounds a value that ends up on an ssh command line.

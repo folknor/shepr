@@ -48,13 +48,6 @@
 # Use a model alias or ID. Effort can be low, medium, high, xhigh, max or ultracode.
 # master_model = "opus"
 # master_effort = "high"
-# Resume supported AI-agent panes into their native conversation sessions after
-# a shepr server restart. Needs the agent's hooks, which the server installs at
-# launch for every agent present on its host.
-# resume_agents_on_restore = true
-# Time between automatic agent resumes on restore. Fresh shells start together;
-# 0 resumes agents without spacing.
-# agent_resume_spacing_ms = 100
 
 [experimental]
 # Expose the focused pane's cursor to the outer terminal so input

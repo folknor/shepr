@@ -310,17 +310,11 @@ async fn geometry_reapply_replaces_a_controller_that_left_the_workspace() {
     let _ = second_control.recv().expect("second snapshot");
 
     assert!(server.place_test_client_on_workspace(ClientId::test_new(67), &second_workspace_id));
-    assert!(server.claim_shell_workspace_geometry(
-        ClientId::test_new(67),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_shell_workspace_geometry(ClientId::test_new(67),));
     assert!(server.place_test_client_on_workspace(ClientId::test_new(67), &third_workspace_id));
     // The workspace is already sized for this client, so only the controller
     // moves and no geometry changes.
-    let _ = server.claim_shell_workspace_geometry(
-        ClientId::test_new(67),
-        client_views::PendingResumes::Defer,
-    );
+    let _ = server.claim_shell_workspace_geometry(ClientId::test_new(67));
     assert_eq!(
         server.clients.geometry_controller(&third_workspace_id),
         Some(ClientId::test_new(67))
@@ -341,9 +335,7 @@ async fn geometry_reapply_replaces_a_controller_that_left_the_workspace() {
         .outer_terminal_focus = crate::server::clients::OuterFocus::Focused;
     let stale_size = server.app.test_runtime(second_pane).current_size();
 
-    assert!(
-        server.reapply_controlled_shell_workspace_geometry(client_views::PendingResumes::Defer)
-    );
+    assert!(server.reapply_controlled_shell_workspace_geometry());
 
     assert_eq!(
         server.clients.geometry_controller(&second_workspace_id),
@@ -384,16 +376,10 @@ async fn controller_disconnect_hands_geometry_to_a_remaining_viewer() {
     let _ = third_control.recv().expect("third snapshot");
 
     assert!(server.place_test_client_on_workspace(ClientId::test_new(32), &second_workspace_id));
-    assert!(server.claim_shell_workspace_geometry(
-        ClientId::test_new(32),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_shell_workspace_geometry(ClientId::test_new(32),));
     let remaining_viewer_size = server.app.test_runtime(second_pane).current_size();
     assert!(server.place_test_client_on_workspace(ClientId::test_new(31), &second_workspace_id));
-    assert!(server.claim_shell_workspace_geometry(
-        ClientId::test_new(31),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_shell_workspace_geometry(ClientId::test_new(31),));
     assert_ne!(
         server.app.test_runtime(second_pane).current_size(),
         remaining_viewer_size
@@ -460,10 +446,7 @@ async fn client_shell_workspaces_render_accept_input_and_resize_independently() 
     let _ = second_control.recv().expect("second snapshot");
 
     assert!(server.place_test_client_on_workspace(ClientId::test_new(22), &second_workspace_id));
-    assert!(server.claim_shell_workspace_geometry(
-        ClientId::test_new(22),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_shell_workspace_geometry(ClientId::test_new(22),));
     let second_size = server.app.test_runtime(second_pane).current_size();
     assert_ne!(first_size, second_size);
     assert_eq!(
@@ -515,10 +498,7 @@ async fn client_shell_workspaces_render_accept_input_and_resize_independently() 
     );
 
     assert!(server.place_test_client_on_workspace(ClientId::test_new(21), &second_workspace_id));
-    assert!(server.claim_shell_workspace_geometry(
-        ClientId::test_new(21),
-        client_views::PendingResumes::Defer
-    ));
+    assert!(server.claim_shell_workspace_geometry(ClientId::test_new(21),));
     assert_ne!(
         server.app.test_runtime(second_pane).current_size(),
         resized_second
