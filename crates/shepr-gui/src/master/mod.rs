@@ -156,6 +156,7 @@ pub(crate) struct Master {
     chats: Vec<Chat>,
     active: usize,
     tabs: ScrollHandle,
+    shown_tab: std::cell::Cell<Option<(usize, gpui::Pixels, bool)>>,
     error: String,
     tx: mpsc::UnboundedSender<Command>,
 }
@@ -390,8 +391,17 @@ impl Master {
             runtime: Runtime::default(),
             show_folder: false,
             tabs: ScrollHandle::default(),
+            shown_tab: Default::default(),
             error: String::new(),
         }
+    }
+
+    // A poll or keystroke must not undo a manual scroll through the tabs.
+    // While Lua catches up to a resize the fallback row can have the same
+    // outer width as the shared row but no Commands button.
+    fn tab_to_reveal(&self, width: gpui::Pixels, commands: bool) -> Option<usize> {
+        let shown = Some((self.active, width, commands));
+        (self.shown_tab.replace(shown) != shown).then_some(self.active)
     }
 
     fn add(&mut self) {
@@ -402,7 +412,6 @@ impl Master {
                     id: format!("gui-{id:016x}"),
                     ..Default::default()
                 });
-                self.tabs.scroll_to_item(self.active);
             }
             Err(e) => self.error = e.to_string(),
         }
@@ -601,9 +610,24 @@ mod tests {
             runtime: Runtime::default(),
             show_folder: false,
             tabs: ScrollHandle::default(),
+            shown_tab: Default::default(),
             error: String::new(),
             tx,
         }
+    }
+
+    #[test]
+    fn reveal_chat_on_resize_or_selection_but_leave_manual_scroll_alone() {
+        let mut m = master();
+        m.chats.resize_with(8, Chat::default);
+        m.select(7);
+        assert_eq!(m.tab_to_reveal(gpui::px(960.), true), Some(7));
+        assert_eq!(m.tab_to_reveal(gpui::px(700.), true), Some(7));
+        assert_eq!(m.tab_to_reveal(gpui::px(390.), false), Some(7));
+        assert_eq!(m.tab_to_reveal(gpui::px(390.), true), Some(7));
+        assert_eq!(m.tab_to_reveal(gpui::px(390.), true), None);
+        m.select(3);
+        assert_eq!(m.tab_to_reveal(gpui::px(390.), true), Some(3));
     }
 
     #[test]
@@ -804,6 +828,7 @@ mod tests {
             runtime: Runtime::default(),
             show_folder: false,
             tabs: ScrollHandle::default(),
+            shown_tab: Default::default(),
             error: String::new(),
             tx,
         };

@@ -387,9 +387,17 @@ impl Desktop {
         ))
     }
 
-    pub(crate) fn chat_tabs(&self, cx: &Context<'_, Self>) -> Div {
+    pub(crate) fn chat_tabs(
+        &self,
+        width: gpui::Pixels,
+        commands: bool,
+        cx: &Context<'_, Self>,
+    ) -> Div {
         let m = &self.master;
         let style = self.chat_style();
+        if let Some(index) = m.tab_to_reveal(width, commands) {
+            m.tabs.scroll_to_item(index);
+        }
         let mut tabs = div()
             .id("conversations")
             .h(px(34.))
@@ -473,7 +481,9 @@ impl Desktop {
                     .line_height(px(22.)),
                 cx,
             )
-            .when(!tabs, |root| root.child(self.chat_tabs(cx)));
+            .when(!tabs, |root| {
+                root.child(self.chat_tabs(size.width, false, cx))
+            });
         if !m.error.is_empty() {
             root = root.child(div().text_color(rgb(style.blocked)).child(m.error.clone()));
         }

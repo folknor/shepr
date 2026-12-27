@@ -338,7 +338,11 @@ impl Desktop {
                     chat_tabs = true;
                     d.flex()
                         .items_center()
-                        .child(self.chat_tabs(cx).flex_1().min_w_0())
+                        .child(
+                            self.chat_tabs(bounds.size.width, true, cx)
+                                .flex_1()
+                                .min_w_0(),
+                        )
                         .child(self.command_launcher(cx))
                 }
                 Widget::Tabs => d.child(self.tabs(bounds.size.width, cx)),

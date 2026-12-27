@@ -111,5 +111,19 @@ session. Tested both views maximized and tiled (1440 and 720) with
 one and eight tabs. Used the name grip to move the window during
 capture. The loss of focus ended capture. Also checked resize, menu,
 maximize, tile and close. Did not exercise minimize or measure frame
-time. In a crowded chat strip the selected tab can scroll out of view
-on narrowing the window, including when idle.
+time.
+
+## Keep the selected chat visible
+
+Master now reveals the selected tab on selection or width changes.
+It also accounts for Commands returning after a resize. The temporary
+fallback row can have the same width but more room for tabs. Polling
+and typing leave a manual scroll alone.
+
+Compare oldresize.png and resize.png under the same report directory.
+With eight chats in Xvfb, narrowing from 1170 through 960 to 390
+pixels used to hide the selected tab. The full tab now stays visible
+for Chat 8 and Chat 7, including during capture and with a panes-only
+Lua layout. The unit test covers when to request scrolling. The
+pictures check actual positioning. Did not repeat the Wayland run
+for this follow-up.
