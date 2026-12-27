@@ -117,7 +117,9 @@ and Ctrl+Delete on Unknown. Only the stand-ins are available here.
 - `wav` selects a recorded mono 16 kHz PCM16 WAV relative to the scenario.
   The ALSA default input plays it in real time then supplies silence.
   Use only existing recordings. audio uses the local parliament clip.
-  No model files are imported. Without a recording the device is missing.
+  Set `models` to a folder relative to the scenario. Its stt and vad folders
+  are copied into the private config at rost/models using reflinks when
+  available. audio uses .reports/voice. Without a recording the device is missing.
   mic can also be busy or failure.
 
 The instance backend currently drives X11. Keep using the existing

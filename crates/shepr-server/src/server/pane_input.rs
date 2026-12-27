@@ -243,6 +243,35 @@ pub(super) fn apply_client_pane_input_events(
     }
 }
 
+fn empty_agent_prompt(
+    read: shepr_mux::pane::PaneRead<'_>,
+    revision: Option<shepr_mux::pane::ContentRevision>,
+    agent: shepr_agent::Agent,
+    screen: &str,
+) -> bool {
+    // Both composers start after one marker and one space. Home on a
+    // draft puts the cursor there too, so require faint ink throughout.
+    shepr_detect::manifest::agent_prompt_row(agent, screen)
+        .is_some_and(|row| revision.and_then(|r| read.blank_or_faint_cursor_row(r, 2)) == Some(row))
+}
+
+fn dialog_blocks_enter(
+    agent: shepr_agent::Agent,
+    input: &shepr_mux::pane::AgentDetectionInputs,
+) -> bool {
+    let detected = shepr_detect::detect_agent_with_osc(
+        Some(agent),
+        &input.screen_text,
+        input.osc_title.as_deref(),
+        input.osc_progress.as_deref(),
+    );
+    // A stale working title can outrank an on-screen permission question.
+    detected.state() == shepr_agent::AgentState::Blocked
+        || ((input.osc_title.is_some() || input.osc_progress.is_some())
+            && shepr_detect::detect_agent_with_osc(Some(agent), &input.screen_text, None, None)
+                .visible_blocker())
+}
+
 pub(super) fn dictate(
     runtime: &shepr_mux::pane::PaneRuntime,
     text: &str,
@@ -277,15 +306,8 @@ pub(super) fn dictate(
         let Ok(input) = runtime.read().agent_detection_inputs() else {
             return false;
         };
-        shepr_detect::manifest::empty_agent_prompt(agent, &input.screen_text)
-            && shepr_detect::detect_agent_with_osc(
-                Some(agent),
-                &input.screen_text,
-                input.osc_title.as_deref(),
-                input.osc_progress.as_deref(),
-            )
-            .state()
-                != AgentState::Blocked
+        empty_agent_prompt(runtime.read(), revision, agent, &input.screen_text)
+            && !dialog_blocks_enter(agent, &input)
     });
     if let Err(e) = runtime.try_send_dictation(text, revision.filter(|_| submit)) {
         failures.errors.push(send_error(&e, InputKind::Paste));
@@ -521,6 +543,62 @@ mod tests {
         assert_eq!(failures.surface_change(), SurfaceChange::Changed);
         assert_eq!(failures.dropped_for_backpressure(), 1);
         assert_eq!(runtime.scroll_reset(), SurfaceChange::Unchanged);
+    }
+
+    #[test]
+    fn dictation_distinguishes_hints_from_drafts_even_at_home() {
+        use shepr_agent::Agent::{Claude, Codex};
+        let rule = "\u{2500}".repeat(30);
+        for (agent, marker) in [(Claude, "\u{276f}\u{a0}"), (Codex, "\u{203a} ")] {
+            for (body, empty) in [
+                ("", true),
+                ("\x1b[2mexample", true),
+                ("example", false),
+                ("\x1b[7me\x1b[27mxample", false),
+                ("\x1b[2mexampl\x1b[0me", false),
+                ("\x1b[2mexample\r\n  draft", false),
+            ] {
+                let bottom = if agent == Claude { rule.as_str() } else { "" };
+                let screen = format!("{rule}\r\n{marker}{body}\x1b[0m\r\n{bottom}\x1b[2;3H");
+                let runtime =
+                    shepr_mux::pane::PaneRuntime::test_with_screen_bytes(40, 6, screen.as_bytes());
+                let read = runtime.read();
+                assert_eq!(
+                    empty_agent_prompt(
+                        read,
+                        read.content_revision(),
+                        agent,
+                        &read.detection_text()
+                    ),
+                    empty,
+                    "{screen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dictation_pastes_without_enter_even_before_the_dialog_state_tick() {
+        use shepr_agent::{Agent, AgentState};
+        let (runtime, mut rx) = shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
+            60, 5, 0, b"\x1b]0;\xe2\xa0\x8b Working\x07Allow command?\r\npress enter to confirm or esc to cancel", 2,
+        );
+        let input = runtime.read().agent_detection_inputs().expect("screen");
+        assert!(dialog_blocks_enter(Agent::Codex, &input));
+        for state in [AgentState::Blocked, AgentState::Idle, AgentState::Working] {
+            dictate(&runtime, "hello", Some(Agent::Codex), state).expect("dialog");
+            assert_eq!(
+                rx.try_recv().expect("paste only"),
+                Bytes::from_static(b"hello")
+            );
+        }
+        apply_client_pane_input_events(&runtime, &[ClientPaneInputEvent::Paste("one\ntwo".into())])
+            .expect("ordinary paste");
+        assert_eq!(
+            rx.try_recv().expect("unchanged paste"),
+            Bytes::from_static(b"one\ntwo")
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

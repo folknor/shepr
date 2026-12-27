@@ -207,6 +207,20 @@ impl PaneRead<'_> {
             .collect_dirty_patch_snapshot(area_width, area_height)
     }
 
+    /// Only final dictation needs cell attributes. Keep them out of the
+    /// detection loop and bind the cursor observation to the screen read.
+    pub fn blank_or_faint_cursor_row(
+        &self,
+        revision: super::ContentRevision,
+        column: usize,
+    ) -> Option<usize> {
+        let core = self.terminal.core.lock().ok()?;
+        if !core.unchanged_prompt(revision) {
+            return None;
+        }
+        core.terminal.blank_or_faint_cursor_row(column)
+    }
+
     /// The render revision; `None` when the core is poisoned, which must
     /// never certify a stable surface ([`ContentRevision::certify`]).
     pub fn content_revision(&self) -> Option<super::ContentRevision> {
@@ -237,6 +251,16 @@ fn place_cursor(cursor: crate::pane::CursorRead, area: Rect) -> crate::pane::Cur
 mod tests {
     use super::*;
     use crate::pane::{CursorRead, PaneRuntime};
+
+    #[test]
+    fn dictation_cursor_evidence_expires_on_redraw() {
+        let runtime = PaneRuntime::test_with_screen_bytes(30, 4, b"> \x1b[2mexample\x1b[0m\x1b[3G");
+        let read = runtime.read();
+        let revision = read.content_revision().expect("revision");
+        assert_eq!(read.blank_or_faint_cursor_row(revision, 2), Some(0));
+        runtime.test_process_pty_bytes(b"\x1b[K");
+        assert_eq!(read.blank_or_faint_cursor_row(revision, 2), None);
+    }
 
     #[test]
     fn alternate_screen_and_scroll_metrics_are_captured_together() {

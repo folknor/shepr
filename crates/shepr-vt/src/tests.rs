@@ -1085,6 +1085,26 @@ fn osc52_writes_complete_for_bel_and_st_without_queries() {
 }
 
 #[test]
+fn dictation_checks_the_whole_cursor_tail_and_the_painted_cursor() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(24, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(0),
+    );
+    terminal.write(b"\r\n> \x1b[2mexample hint\x1b[0m\x1b[3G");
+    assert_eq!(terminal.blank_or_faint_cursor_row(2), Some(1));
+    terminal.write(b"\x1b[?25l");
+    assert_eq!(terminal.blank_or_faint_cursor_row(2), None);
+    terminal.write(b"\x1b[2;7me\x1b[0m\x1b[3G");
+    assert_eq!(terminal.blank_or_faint_cursor_row(2), Some(1));
+    terminal.write(b"\x1b[14Gt\x1b[3G");
+    assert_eq!(terminal.blank_or_faint_cursor_row(2), None);
+    terminal.write(b"\x1b[K\x1b[7m \x1b[0m");
+    assert_eq!(terminal.blank_or_faint_cursor_row(2), None);
+    terminal.write(b"\x1b[3G");
+    assert_eq!(terminal.blank_or_faint_cursor_row(2), Some(1));
+}
+
+#[test]
 fn active_screen_and_cursor_visibility_contract() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(12, 3),

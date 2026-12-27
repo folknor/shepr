@@ -657,15 +657,20 @@ const CLAUDE_BACKGROUND_AGENT_DONE: &str = "\
 ";
 
 #[test]
-fn dictation_recognises_a_working_prompt_and_preserves_an_existing_draft() {
-    assert!(empty_agent_prompt(
-        Agent::Claude,
-        CLAUDE_BACKGROUND_AGENT_RUNNING
-    ));
-    assert!(!empty_agent_prompt(
-        Agent::Claude,
-        CLAUDE_BACKGROUND_AGENT_DONE
-    ));
+fn dictation_locates_the_composer_even_with_a_background_agent_list() {
+    for screen in [
+        CLAUDE_BACKGROUND_AGENT_RUNNING,
+        CLAUDE_BACKGROUND_AGENT_DONE,
+    ] {
+        let row = agent_prompt_row(Agent::Claude, screen).expect("composer");
+        assert!(
+            screen
+                .lines()
+                .nth(row)
+                .expect("line")
+                .starts_with('\u{276f}')
+        );
+    }
 }
 
 #[test]
@@ -1658,25 +1663,30 @@ fn fallback_reason_spellings_round_trip() {
 }
 
 #[test]
-fn require_an_empty_current_prompt() {
+fn dictation_requires_the_current_prompt_geometry() {
     let rule = "\u{2500}".repeat(28);
-    for body in ["\u{276f} draft", "\u{276f}\n  second line", "1. Yes"] {
-        assert!(!empty_agent_prompt(
-            Agent::Claude,
-            &format!("{rule}\n{body}\n{rule}")
-        ));
+    for body in ["\u{276f}\n  second line", "1. Yes", "\u{276f}x"] {
+        assert_eq!(
+            agent_prompt_row(Agent::Claude, &format!("{rule}\n{body}\n{rule}")),
+            None
+        );
     }
-    assert!(empty_agent_prompt(
-        Agent::Claude,
-        &format!("{rule}\n\u{276f} \n{rule}")
-    ));
-    assert!(empty_agent_prompt(Agent::Codex, "\u{203a} \n\n  model"));
+    assert_eq!(
+        agent_prompt_row(
+            Agent::Claude,
+            &format!("{rule}\n\u{276f}\u{a0}hint\n{rule}")
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        agent_prompt_row(Agent::Codex, "\u{203a} old\n\n\u{203a} hint\n\n  model"),
+        Some(2)
+    );
     for body in [
         "$ ",
-        "\u{203a} draft",
         "\u{203a}\n  second line",
         "\u{203a}\n\n\u{2022} response",
     ] {
-        assert!(!empty_agent_prompt(Agent::Codex, body));
+        assert_eq!(agent_prompt_row(Agent::Codex, body), None);
     }
 }

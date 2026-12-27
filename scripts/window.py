@@ -297,6 +297,14 @@ def start(args):
             shutil.copy(path, home / "tools")
         if clip := scenario.get("wav"):
             shutil.copyfile(source.parent / clip, home / "input.wav")
+        if models := scenario.get("models"):
+            destination = home / "config/rost/models"
+            destination.mkdir(parents=True)
+            for part in ("stt", "vad"):
+                subprocess.run(
+                    ["cp", "-r", "--reflink=auto", source.parent / models / part, destination],
+                    check=True,
+                )
         (home / "scenario").write_text(
             json.dumps({"scenario": scenario, "idle": args.idle, "report": str(report)})
         )

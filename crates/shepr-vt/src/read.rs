@@ -28,6 +28,32 @@ impl Terminal {
         Some(self.row_wrap(line))
     }
 
+    /// Live row (zero based) if the cursor is at the given column and
+    /// everything from there to the margin is blank or faint. Some TUIs
+    /// hide the hardware cursor and paint an inverse cell in its place.
+    pub fn blank_or_faint_cursor_row(&self, column: usize) -> Option<usize> {
+        let term = &self.emu.term;
+        let grid = term.grid();
+        let point = grid.cursor.point;
+        if point.column.0 != column {
+            return None;
+        }
+        let cells = &grid[point.line][..];
+        let tail = cells.get(column..grid.columns())?;
+        if !term.mode().contains(TermMode::SHOW_CURSOR)
+            && !tail.first()?.flags.contains(Flags::INVERSE)
+        {
+            return None;
+        }
+        if tail.iter().any(|cell| {
+            !cell.flags.contains(Flags::DIM)
+                && (cell.c != ' ' || cell.zerowidth().is_some_and(|marks| !marks.is_empty()))
+        }) {
+            return None;
+        }
+        usize::try_from(point.line.0).ok()
+    }
+
     /// The wrap flags of screen row `y`, `None` when the row is not retained.
     pub fn screen_row_wrap(&self, y: ScreenRow) -> Option<RowWrap> {
         self.screen_line(y).map(|line| self.row_wrap(line))

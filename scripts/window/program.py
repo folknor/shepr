@@ -6,7 +6,9 @@ import fcntl
 import json
 import os
 import sys
+import termios
 import time
+import tty
 import uuid
 from pathlib import Path
 
@@ -89,6 +91,46 @@ def master():
         break
 
 
+def composer(codex):
+    hint = "Ask Codex to do anything" if codex else 'Try "explain this code"'
+    print("\0337", end="")  # Save the origin across wrapped draft redraws.
+    draft = ""
+    saved = termios.tcgetattr(0)
+    tty.setcbreak(0, termios.TCSANOW)
+    try:
+        while True:
+            print("\0338\033[J", end="")
+            if codex:
+                body = draft or "\033[2m" + hint + "\033[0m\033[3G"
+                marker = "\033[1m\u203a\033[0m "
+            else:
+                width = os.get_terminal_size().columns
+                rule = "\u2500" * (width - 1)
+                rows = 1 + (2 + len(draft or hint)) // width
+                print(f"\033[?25l{rule}\n\033[{rows}B{rule}\r\033[{rows}A", end="")
+                marker = "\u276f\u00a0"
+                body = (
+                    draft + "\033[7m \033[0m\033[D"
+                    if draft
+                    else "\033[2;7m" + hint[0] + "\033[27m" + hint[1:] + "\033[0m\033[3G"
+                )
+            print(marker + body, end="", flush=True)
+            ch = sys.stdin.read(1)
+            if not ch or ch == "\x04":
+                return "/exit"
+            if ch in "\r\n":
+                return draft
+            if ch in "\x7f\b":
+                draft = draft[:-1]
+            elif ch == "\x15":
+                draft = ""
+            elif ch.isprintable():
+                draft += ch
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, saved)
+        print("\033[?25h", end="", flush=True)
+
+
 def pane():
     state = args[0] if args else "idle"
     prompt = ""
@@ -140,7 +182,7 @@ def pane():
             time.sleep(scene.get("work", 1))
             state = "finished"
             continue
-        line = input(("\u203a " if codex else "\u276f ") if state in ("idle", "finished") else "")
+        line = input() if state in ("permission", "question") else composer(codex)
         record(prompt=line)
         if line == "/exit":
             break
