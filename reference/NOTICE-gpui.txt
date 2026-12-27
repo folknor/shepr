@@ -1,0 +1,10 @@
+GPUI and sluggrs
+
+shepr uses the Linux window and rendering code from
+https://github.com/folknor/gpui, a fork of https://github.com/zed-industries/gpui,
+and its glyph renderer https://github.com/folknor/sluggrs.
+Both are distributed under the Apache License, Version 2.0 (see LICENSE).
+
+The earlier shepr changes to Wayland seat selection, window sizing and
+frame wake after readback followed herdr-app's gpui-pre-linux and gpui-pre
+(Apache-2.0).

@@ -5,7 +5,7 @@ project = "shepr"
 # The manifest-comments script checks their non-string text independently;
 # only TOML strings and quoted screen examples in comments are exempt there.
 [gremlins]
-exclude = ["crates/shepr-detect/src/manifests", "vendor/gpui_platform_linux", "vendor/gpui", "vendor/gpui_renderer_wgpu"]
+exclude = ["crates/shepr-detect/src/manifests"]
 
 [test]
 debug = true
@@ -931,8 +931,6 @@ name = "shepr-desktop"
 run = { command = "python3 desktop/install.py" }
 
 [manifest]
-# Registry source, outside this workspace.
-shape_exclude = ["vendor/gpui_platform_linux/Cargo.toml", "vendor/gpui/Cargo.toml", "vendor/gpui_renderer_wgpu/Cargo.toml"]
 sort_dependencies = true
 lints_workspace_required = true
 
@@ -943,7 +941,7 @@ lints_workspace_required = true
 name = "no-native-gui-dependencies"
 sweep = "workspace"
 from = "*"
-forbid = ["freetype-sys", "yeslogic-fontconfig-sys", "zed-font-kit", "xkbcommon", "xcb"]
+forbid = ["freetype-sys", "yeslogic-fontconfig-sys", "font-kit", "zed-font-kit", "xkbcommon", "xcb"]
 kinds = ["normal", "build"]
 
 [[dependency_rule]]

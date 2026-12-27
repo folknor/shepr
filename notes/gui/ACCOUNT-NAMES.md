@@ -41,6 +41,4 @@ changes were simulated with successive input sets. No live SSH or
 Wayland checks. The open details card still follows a list position, so
 if accounts reorder it can show another account while open.
 
-Keep disposable source copies under a target directory. The text
-lint for structured logging picked up the nested vendor directory even
-under .reports. The screenshots and preview helpers remain.
+Keep disposable source copies under a target directory. The screenshots and preview helpers remain.

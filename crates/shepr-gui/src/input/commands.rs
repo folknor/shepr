@@ -109,7 +109,10 @@ impl Desktop {
             }
             "copy" => self.send_input(WindowInput::Copy),
             "paste" => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                if let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|i| i.text())
+                {
                     self.send_input(WindowInput::Paste(text));
                 }
             }

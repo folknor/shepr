@@ -47,7 +47,7 @@ one, a file needs two clues or a distinctive spelling. A single plain
 alphabetic stem or folder always needs a trigger or another clue. Distinctiveness is
 based on the first 20000 FrequencyWords entries in each language plus
 technical vocabulary. The prefix-coded data adds 113976 bytes before code
-and alignment. See `common-notice.txt` beside matching.rs. A common heard word
+and alignment. See `NOTICE-frequency-words.txt` beside matching.rs. A common heard word
 cannot be fuzzily corrected without a trigger. Numbers and ordinals
 through twelve, single letters, joined names, ae/oe/aa, slash/skraastrek and dot/punktum are supported.
 

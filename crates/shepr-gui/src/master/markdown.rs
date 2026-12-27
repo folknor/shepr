@@ -132,7 +132,10 @@ impl Answer {
                 let Some(answer) = answers.get(&i).filter(|a| Rc::ptr_eq(&a.1, &copied)) else {
                     return;
                 };
-                cx.write_to_clipboard(ClipboardItem::new_string(answer.plain()));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(answer.plain()),
+                );
                 let delay = crate::limits::MASTER_COPY_NOTICE;
                 copied.set(Some(Instant::now() + delay));
                 cx.notify();
@@ -490,7 +493,10 @@ pub(super) fn answer(
                         .child("Copy")
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            cx.write_clipboard(
+                                gpui::ClipboardKind::Standard,
+                                ClipboardItem::new_string(code.clone()),
+                            );
                         }),
                 );
         } else {

@@ -43,6 +43,9 @@ def main():
     for notice in (
         "crates/shepr-gui/src/fonts/OFL-JetBrainsMono.txt",
         "crates/shepr-gui/src/fonts/Twemoji.txt",
+        "crates/shepr-server/src/server/headless/names/NOTICE-frequency-words.txt",
+        "LICENSE",
+        "reference/NOTICE-gpui.txt",
         "reference/NOTICE-sheprd.txt",
         "reference/voice/NOTICE-roest.txt",
         "reference/voice/NOTICE-roest-whisper.txt",

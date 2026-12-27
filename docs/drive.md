@@ -433,7 +433,7 @@ The server's common-word data adapts Hermit Dave's FrequencyWords
 English and Norwegian OpenSubtitles 2018 lists. The adapted data is
 licensed under CC BY-SA 4.0. The lists were truncated, supplemented
 with technical vocabulary, normalized, combined and prefix compressed.
-See `crates/shepr-server/src/server/headless/names/common-notice.txt`.
+See `crates/shepr-server/src/server/headless/names/NOTICE-frequency-words.txt`.
 
 https://github.com/hermitdave/FrequencyWords
 https://creativecommons.org/licenses/by-sa/4.0/

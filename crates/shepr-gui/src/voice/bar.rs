@@ -236,7 +236,10 @@ impl Desktop {
             buttons = buttons.child(button("copy", "Copy text").child("Copy text").on_click(
                 cx.listener(|d, _, _, cx| {
                     if let Some(last) = d.voice.saved.last() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(last.text.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(last.text.clone()),
+                        );
                     }
                 }),
             ));
@@ -247,7 +250,10 @@ impl Desktop {
                 button("copy-error", "Copy error")
                     .child("Copy error")
                     .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(error.clone()),
+                        );
                     }),
             );
         }

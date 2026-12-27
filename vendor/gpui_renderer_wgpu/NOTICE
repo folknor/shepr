@@ -1,7 +1,0 @@
-gpui_renderer_wgpu 0.3.0, Apache-2.0. See LICENSE-APACHE.
-Upstream https://github.com/zed-industries/gpui
-
-Modified for shepr. Render into a temporary texture and read it back in wgpu_renderer.rs.
-Examples and standalone test and bench targets omitted.
-Replace font-kit and the distance heuristic with a Rust matcher for
-normal-width requests following CSS Fonts 3 and zed-font-kit 0.3.0.

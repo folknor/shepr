@@ -1,7 +1,7 @@
 # No C dependencies
 
 On a GPUI refresh keep the renderer's Rust CSS 3 matcher, x11rb
-`dl-libxcb`, the xkbcommon-dl adapter and wayland-backend without
+`dl-libxcb`, the libloading XKB adapter and wayland-backend without
 `log`. The latter removes both C shims. libwayland keeps its own log
 handler and Rust backend diagnostics go to stderr. Neither is forwarded
 to Rust log. X11, XKB, Wayland and graphics libraries are runtime needs.
@@ -10,7 +10,8 @@ On bygg a temporary headless probe compared face indices against
 zed-font-kit 0.3.0 on all 17 families (47 faces, matching fc-list).
 Normal, italic and oblique at 0.5 through 1000 by 0.5 gave 102000
 matches and no differences. The fontdb inventories compared equal.
-Run `brokkr test -p shepr-gui fonts::matching` for synthetic cases.
+The GPUI fork tests the matcher, including variable weight ranges, in
+`gpui_renderer_wgpu`.
 
 Recheck `brokkr deps`, actual build script outputs and `ldd` on all four
 programs. The workspace rule can guard named packages, not features or

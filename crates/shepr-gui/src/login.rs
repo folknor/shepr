@@ -294,7 +294,8 @@ impl Desktop {
                     }
                     _ if secret => {
                         let text = if k.key == "v" && k.modifiers.control {
-                            cx.read_from_clipboard().and_then(|i| i.text())
+                            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                                .and_then(|i| i.text())
                         } else {
                             k.key_char.clone()
                         };

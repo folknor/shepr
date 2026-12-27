@@ -638,20 +638,25 @@ impl Master {
             "c" | "x" if m.control && !m.alt && !m.shift => {
                 let range = chat.range();
                 if !range.is_empty() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                        chat.draft[range].to_owned(),
-                    ));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        gpui::ClipboardItem::new_string(chat.draft[range].to_owned()),
+                    );
                     if k.key == "x" {
                         chat.edit("delete", false, false);
                     }
                 } else if k.key == "c" && !chat.selection.text.is_empty() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                        chat.selection.text.clone(),
-                    ));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        gpui::ClipboardItem::new_string(chat.selection.text.clone()),
+                    );
                 }
             }
             "v" if m.control && !m.alt => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                if let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|i| i.text())
+                {
                     chat.insert(&text);
                 }
             }

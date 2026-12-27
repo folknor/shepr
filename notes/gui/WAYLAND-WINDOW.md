@@ -37,12 +37,9 @@ in the preview. The old trial and the owner's desktop were left alone.
   gpui-kit dependency is for diagrams. Keep the small editor with per-chat
   drafts and decision binding. Reviewed tty7's client decoration request
   and herdr-app's titlebar. No code taken from those two window modules.
-- Kept the official 0.3.0 stack. Only the Linux platform crate is vendored,
-  with its license and attribution. Compare it to the registry source on update.
-  The two guards follow herdr-app's gpui-pre-linux L1 and L5. Even its
-  later pre-release needed both. The public API cannot recover a discarded
-  configure size or a released seat. Keep the patch list in Cargo.toml
-  current because the build identity hashes that manifest and skips vendor.
+- The GPUI fork handles both cases in its Wayland backend. It stays on
+  the first seat until removal and uses the compositor's window geometry
+  before considering a saved size on unmaximize.
 - L1 reproduced with Super+Up then Super+Left. Mutter asked for 720 by
   868, the old backend sent the prior floating size. Now the tile fills
   exactly half the monitor. L3 did not reproduce. Norwegian dead diaeresis

@@ -297,7 +297,10 @@ impl Desktop {
                 self.menus.selected = 0;
             }
             "v" if m.control => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                if let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|i| i.text())
+                {
                     self.menus.insert(&text);
                 }
             }

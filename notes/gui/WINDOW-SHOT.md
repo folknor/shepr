@@ -18,22 +18,12 @@ There is no capture cache, per-frame copy or dependency on compositor
 callbacks. The CLI waits for the save with a timeout. If the reply is
 lost, check the destination before taking another picture.
 
-GPUI 0.3.0 gates its image method on test support and has no Linux
-implementation for real windows. Keep the three crates together. Compare
-vendor with the matching registry sources when updating. Each `NOTICE`
-describes its changes. Keep the patch list in Cargo.toml current because
-vendor is outside the build identity. The new copies omit examples,
-standalone tests and benches. No GPUI test or benchmark feature is needed.
-
-Window::readback draws pending invalidations and otherwise uses the
-current scene. It does not present. Followed herdr-app's gpui-pre
-render_current_to_image (Apache-2.0) in waking normal presentation after a
-draw. X11 and Wayland forward to the real wgpu renderer. The temporary
-attachment uses the configured pixel size, format, transparent clear,
-same shaders and live atlas. The returned closure owns the texture,
-device and queue handles. A worker does the copy, bounded wait, row
-unpadding, channel swap and PNG write. Based on GPUI's own headless
-readback. The other clients reviewed, Sheprd and tty7, supplied no code.
+The GPUI fork supplies Window::readback without test or benchmark
+features. It draws a fresh scene even for a clean window, since an old
+scene can refer to atlases lost during device recovery. It schedules
+normal presentation after drawing. X11 and Wayland share the wgpu
+readback path. A worker calls the returned closure for packed RGBA8
+pixels and writes the PNG.
 
 The account card moves by provider and verified identity. Where no
 identity is known, two logins on one host can be indistinguishable.

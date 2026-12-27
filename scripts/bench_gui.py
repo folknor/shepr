@@ -186,10 +186,13 @@ def bench(home, env, seconds, host):
             window.latency(True)
             window.x('mousemove', '--window', window.id, 60, 62, 'click', 1)
             time.sleep(.6)
-            for key in ['v', 'minus', 'k', 'v', 'j', 'v', 'h', 'h', 'minus', 'k', 'v', 'j', 'v']:
+            vertical, horizontal = 'ctrl+shift+d', 'ctrl+shift+o'
+            up, down, left = 'ctrl+alt+k', 'ctrl+alt+j', 'ctrl+alt+h'
+            for key in [vertical, horizontal, up, vertical, down, vertical,
+                        left, left, horizontal, up, vertical, down, vertical]:
                 count = panes()
-                window.x('key', '--delay', 30, 'ctrl+a', key)
-                if key in ('v', 'minus'):
+                window.x('key', '--delay', 30, key)
+                if key in (vertical, horizontal):
                     wait_for(lambda: panes() > count)
                 time.sleep(.12)
             time.sleep(1)

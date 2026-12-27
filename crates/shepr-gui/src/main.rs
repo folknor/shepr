@@ -139,8 +139,14 @@ impl Desktop {
                             && let Ok(mut slot) = clipboard.lock()
                             && let Some(text) = slot.take()
                         {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                            cx.write_to_primary(gpui::ClipboardItem::new_string(text));
+                            cx.write_clipboard(
+                                gpui::ClipboardKind::Standard,
+                                gpui::ClipboardItem::new_string(text.clone()),
+                            );
+                            cx.write_clipboard(
+                                gpui::ClipboardKind::Primary,
+                                gpui::ClipboardItem::new_string(text),
+                            );
                         }
                         if display.surface.as_ref().map(|s| &s.destination)
                             != this.display.surface.as_ref().map(|s| &s.destination)

@@ -49,7 +49,6 @@ def fingerprint(env):
             "-z",
             "src",
             "crates",
-            "vendor",
             "docs",
             "*.toml",
             "Cargo.lock",

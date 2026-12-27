@@ -71,8 +71,3 @@ mod tests {
         }
     }
 }
-
-// Exercise the vendored matcher in workspace tests.
-#[cfg(test)]
-#[path = "../../../vendor/gpui_renderer_wgpu/src/cosmic_text_system/matching.rs"]
-mod matching;

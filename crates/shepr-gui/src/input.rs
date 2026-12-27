@@ -306,7 +306,9 @@ impl Desktop {
         let paste = (k.key == "v" && modal && m == Mods::CONTROL) || k.key == "paste";
         if paste {
             if kind == Kind::Press
-                && let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
+                && let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|i| i.text())
             {
                 self.send_input(WindowInput::Paste(text));
             }
@@ -341,7 +343,8 @@ impl Desktop {
         let (x, y) =
             Grid::new(window, self.settings.terminal()).pixels(position - self.origin.get());
         let primary = if kind == Mouse::Down(Button::Middle) {
-            cx.read_from_primary().and_then(|i| i.text())
+            cx.read_clipboard(gpui::ClipboardKind::Primary)
+                .and_then(|i| i.text())
         } else {
             None
         };
@@ -387,9 +390,11 @@ impl Desktop {
             .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, w, cx| {
                 let delta = match e.delta {
                     ScrollDelta::Lines(p) => p.map(|v| v.clamp(-1., 1.)),
-                    ScrollDelta::Pixels(p) => {
+                    delta => {
                         let height = Grid::new(w, this.settings.terminal()).line_height();
-                        p.map(|v| f32::from(v) / height)
+                        delta
+                            .pixel_delta(gpui::px(height), w.viewport_size())
+                            .map(|v| f32::from(v) / height)
                     }
                 };
                 this.scroll += delta;

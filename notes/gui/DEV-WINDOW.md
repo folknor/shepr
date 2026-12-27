@@ -10,7 +10,7 @@ This worked across calls on bygg. The viewer can use a finished build
 without waiting on another workspace's brokkr lock.
 
 GPUI has roles and IDs but only gathers nodes while active. Its debug JSON
-omitted positions. The vendor change requests a single accessibility
+omitted positions. The GPUI fork requests a single accessibility
 prepaint, leaves the platform activation flag alone and includes physical
 bounds and disabled state. Plain strings and StyledText lack stable IDs,
 so inspection collects their painted boxes separately. The terminal value

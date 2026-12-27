@@ -130,7 +130,10 @@ impl Chat {
     pub(super) fn primary(&self, cx: &mut Context<'_, crate::Desktop>) {
         let range = self.range();
         if !range.is_empty() {
-            cx.write_to_primary(ClipboardItem::new_string(self.draft[range].to_owned()));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Primary,
+                ClipboardItem::new_string(self.draft[range].to_owned()),
+            );
         }
     }
 
@@ -526,7 +529,9 @@ impl Desktop {
                 MouseButton::Middle,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     if this.marked.is_empty()
-                        && let Some(text) = cx.read_from_primary().and_then(|i| i.text())
+                        && let Some(text) = cx
+                            .read_clipboard(gpui::ClipboardKind::Primary)
+                            .and_then(|i| i.text())
                     {
                         let chat = &mut this.master.chat;
                         chat.press(e);

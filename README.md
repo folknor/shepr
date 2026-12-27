@@ -32,9 +32,10 @@ uses the adjacent CLI for drive and the GUI uses the adjacent layout worker.
 Use `shepr-gui layout check` to exercise the worker without opening a window.
 
 The Python 3 post-install step writes the menu entry, hicolor SVG and
-notices under `$XDG_DATA_HOME` (default `~/.local/share`). The launcher
-uses the installed directory and adds it and `~/.local/bin` to the desktop
-PATH. Put other agent directories on the desktop session PATH before
+notices under `$XDG_DATA_HOME` (default `~/.local/share`). Include the
+contents of `$XDG_DATA_HOME/licenses/shepr` when distributing the binaries.
+The launcher uses the installed directory and adds it and `~/.local/bin`
+to the desktop PATH. Put other agent directories on the desktop session PATH before
 starting the server. No interactive shell startup files are sourced by the
 launcher. For a custom install prefix, export `CARGO_INSTALL_ROOT` so the
 post-install step sees it too.

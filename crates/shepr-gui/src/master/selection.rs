@@ -223,7 +223,10 @@ impl Document {
                   cx: &mut Context<'_, Desktop>| {
             let selection = &mut this.master.chat.selection;
             if std::mem::take(&mut selection.dragging) && !selection.text.is_empty() {
-                cx.write_to_primary(ClipboardItem::new_string(selection.text.clone()));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Primary,
+                    ClipboardItem::new_string(selection.text.clone()),
+                );
             }
         };
         root.on_mouse_down(
@@ -316,7 +319,10 @@ fn link_nodes(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(url.clone()),
+                        );
                     })
                     .into_any_element();
                 button.prepaint_as_root(
