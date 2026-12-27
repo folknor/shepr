@@ -393,7 +393,7 @@ impl Desktop {
         m: &Machine,
         id: LocationTarget,
         focused: bool,
-        body: Div,
+        (label, body): (String, Div),
         hint: String,
     ) -> impl IntoElement {
         let sender = self.actions.clone();
@@ -406,6 +406,10 @@ impl Desktop {
             .filter(|_| id == LocationTarget::Machine);
         div()
             .id(gpui::SharedString::from(format!("{}-{id:?}", m.label)))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(label)
+            .aria_selected(m.selected && (focused || id == LocationTarget::Machine))
+            .aria_disabled(target.is_none() && action.is_none())
             .on_mouse_down(gpui::MouseButton::Right, {
                 let endpoint = endpoint.clone();
                 let state = m.state;
@@ -499,7 +503,7 @@ impl Desktop {
                     m,
                     LocationTarget::Machine,
                     false,
-                    header,
+                    (m.label.clone(), header),
                     m.hint.clone(),
                 ));
             }
@@ -507,17 +511,16 @@ impl Desktop {
                 continue;
             }
             for (i, w) in m.spaces.iter().enumerate() {
+                let label = if widget == Widget::Workspaces && w.directory.is_some() {
+                    format!("{} / {}", w.name, m.label)
+                } else if widget == Widget::Workspaces {
+                    format!("{} / {}", m.label, w.name)
+                } else {
+                    w.name.clone()
+                };
                 let heading = line()
                     .child(muted(style).flex_none().child((i + 1).to_string()))
-                    .child(title(
-                        if widget == Widget::Workspaces && w.directory.is_some() {
-                            format!("{} / {}", w.name, m.label)
-                        } else if widget == Widget::Workspaces {
-                            format!("{} / {}", m.label, w.name)
-                        } else {
-                            w.name.clone()
-                        },
-                    ))
+                    .child(title(label.clone()))
                     .when(w.panes > 1, |d| {
                         d.child(muted(style).flex_none().child(format!("{} panes", w.panes)))
                     })
@@ -538,7 +541,7 @@ impl Desktop {
                     m,
                     LocationTarget::Workspace(w.id),
                     w.focused,
-                    body,
+                    (format!("{} {label}", i + 1), body),
                     format!(
                         "{}  {}  {}",
                         w.name,
@@ -580,7 +583,7 @@ impl Desktop {
                 &nav.machines[a.machine],
                 LocationTarget::Pane(a.pane),
                 a.focused,
-                body,
+                (format!("{} {}", a.name, a.detail), body),
                 format!("{}\n{}", a.name, a.detail),
             ));
         }

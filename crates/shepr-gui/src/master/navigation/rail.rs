@@ -261,6 +261,7 @@ impl Navigation {
     pub(super) fn overlay(
         &self,
         chat: &super::Chat,
+        accessible: bool,
         cx: &Context<'_, Desktop>,
     ) -> impl IntoElement + use<> {
         let view = cx.weak_entity();
@@ -310,6 +311,35 @@ impl Navigation {
             .absolute()
             .size_full(),
         );
+        if accessible && let Some(scale) = self.scale() {
+            let marks = scale.marks();
+            let top = self.list.viewport_bounds().top();
+            for i in 0..=marks.last {
+                let turn = scale.index(marks.y(i));
+                let row = self.turns[turn];
+                let label = match chat.event(row) {
+                    Some(super::Event::Owner { text }) => format!(
+                        "Message {}  {}",
+                        turn + 1,
+                        text.chars()
+                            .take(crate::limits::MASTER_PREVIEW_CHARS)
+                            .collect::<String>()
+                    ),
+                    _ => format!("Message {}", turn + 1),
+                };
+                layer = layer.child(
+                    div()
+                        .id(("turn", row))
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .absolute()
+                        .left(px(8.))
+                        .top(marks.y(i) - top - px(2.))
+                        .w(px(16.))
+                        .h(px(4.)),
+                );
+            }
+        }
         if let Some(scale) = self.scale()
             && let Some(i) = self.rail.hover
             && let Some(&row) = self.turns.get(i)
@@ -338,7 +368,13 @@ impl Navigation {
             let reply = (row + 1..end.min(row + 32))
                 .rev()
                 .find_map(|r| match chat.event(r) {
-                    Some(super::Event::Answer { text }) => Some(preview(text)),
+                    Some(super::Event::Answer { text }) => Some(
+                        chat.answers
+                            .borrow_mut()
+                            .entry(r)
+                            .or_insert_with(|| super::super::markdown::parse(text))
+                            .preview(),
+                    ),
                     _ => None,
                 })
                 .unwrap_or_default();

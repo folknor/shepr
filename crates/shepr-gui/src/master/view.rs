@@ -474,32 +474,12 @@ impl Desktop {
         }
     }
 
-    // The parent slot is clipped to Lua geometry. Defer this layer so
-    // review gets the entire window, above diagnostics. A login dialog
-    // replaces the window tree before the chat is even constructed.
     pub(crate) fn chat(
         &self,
-        origin: gpui::Point<gpui::Pixels>,
-        _tabs: bool,
         size: crate::layout::Viewport,
+        accessible: bool,
         cx: &Context<'_, Self>,
     ) -> Div {
-        let chat = self.conversation(size, cx);
-        if !self.reviewing() {
-            return chat;
-        }
-
-        div().child(gpui::deferred(
-            gpui::anchored().position(origin).child(
-                chat.w(size.width)
-                    .h(size.height)
-                    .occlude()
-                    .text_color(rgb(0xdce5ef)),
-            ),
-        ))
-    }
-
-    fn conversation(&self, size: crate::layout::Viewport, cx: &Context<'_, Self>) -> Div {
         let m = &self.master;
         let style = self.chat_style();
         let mut root = self.keys(
@@ -508,6 +488,7 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .bg(rgb(terminal::BACKGROUND))
+                .text_color(rgb(style.text))
                 .text_size(px(15.))
                 .line_height(px(22.)),
             cx,
@@ -536,7 +517,7 @@ impl Desktop {
                     }),
             );
         }
-        root = root.child(self.transcript(t, cx));
+        root = root.child(self.transcript(t, accessible, cx));
         if let Some(Event::Approval { action }) = t.events.last()
             && t.latest()
         {
@@ -714,29 +695,44 @@ impl Desktop {
                 parts.push(format!("{level} effort"));
             }
             let (context, mut detail) = super::session::context(report);
-            parts.push(context);
+            if report.window.is_some() || report.used.is_some() {
+                parts.push(context);
+            }
             if let Some((_, source)) = &m.effort {
                 detail.push_str(&format!("  {source}"));
             }
-            let summary = parts.join(", ");
-            let label = format!(
-                "{summary}    {} folder",
-                if m.show_folder { "Hide" } else { "Show" }
-            );
+            let label = if m.show_folder {
+                "Hide folder"
+            } else {
+                "Show folder"
+            };
+            let mut status = line().flex_wrap();
+            if !parts.is_empty() {
+                status = status.child(
+                    muted(style)
+                        .id("master-runtime")
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| crate::sidebar::Hint(detail.clone())).into()
+                        })
+                        .child(parts.join(", ")),
+                );
+            }
             footer = footer.child(
-                muted(style)
-                    .id("master-runtime")
-                    .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(detail.clone())).into())
-                    .flex_none()
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(style.text)))
-                    .role(gpui::Role::Button)
-                    .aria_label(label.clone())
-                    .child(label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.master.show_folder = !this.master.show_folder;
-                        cx.notify();
-                    })),
+                status.child(
+                    muted(style)
+                        .id("master-folder")
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(rgb(self.accent()))
+                        .hover(|s| s.text_color(rgb(style.text)))
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .child(label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.master.show_folder = !this.master.show_folder;
+                            cx.notify();
+                        })),
+                ),
             );
             if m.show_folder {
                 footer = footer.child(muted(style).child(m.runtime.directory.clone()));

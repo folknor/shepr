@@ -192,16 +192,9 @@ fn fetch(id: &str, row: usize, end: usize) -> Result<(usize, Page), String> {
     Err("Missing history page".into())
 }
 
-impl Navigation {
-    pub(super) fn key(&mut self, key: &str, cx: &mut Context<'_, Desktop>) -> bool {
-        let action = match key {
-            "up" => "master_previous",
-            "down" => "master_next",
-            "home" => "master_start",
-            "end" => "master_end",
-            _ => return false,
-        };
-        let nav = self;
+impl super::Master {
+    pub(crate) fn navigate_transcript(&mut self, action: &str, cx: &mut Context<'_, Desktop>) {
+        let nav = &mut self.chat.nav;
         if let Some(row) = nav.target(action) {
             nav.step = (action != "master_start").then_some(row);
             nav.jump(row);
@@ -210,11 +203,15 @@ impl Navigation {
         }
         nav.flash(cx);
         cx.notify();
-        true
     }
 }
 impl Desktop {
-    pub(super) fn transcript(&self, t: &Chat, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
+    pub(super) fn transcript(
+        &self,
+        t: &Chat,
+        accessible: bool,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
         let nav = &t.nav;
         nav.resize(t.end);
         let view = cx.entity();
@@ -255,7 +252,7 @@ impl Desktop {
                 if let Some(preview) = t.nav.preview_row() {
                     t.load(preview, cx);
                 }
-                let mut doc = Document::default();
+                let mut doc = Document::new(accessible);
                 let body = d.message_row(row, &mut doc, cx);
                 div()
                     .id(("event", row))
@@ -282,7 +279,7 @@ impl Desktop {
                 }
             }))
             .child(rows)
-            .child(nav.overlay(t, cx))
+            .child(nav.overlay(t, accessible, cx))
             .when(nav.failed.is_some(), |d| {
                 d.child(
                     div()

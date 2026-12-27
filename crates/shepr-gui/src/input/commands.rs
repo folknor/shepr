@@ -1,6 +1,13 @@
 use super::*;
 use shepr_client::LocationTarget;
 
+pub(crate) const TRANSCRIPT: &[(&str, &str)] = &[
+    ("master_previous", "Previous Master question"),
+    ("master_next", "Next Master question"),
+    ("master_start", "Start of Master transcript"),
+    ("master_end", "Latest Master message"),
+];
+
 pub(crate) const LOCAL: &[(&str, &str)] = &[
     ("commands", "Commands and shortcuts"),
     ("master", "Toggle Master"),
@@ -36,6 +43,17 @@ impl Desktop {
             "reset_layout" => {
                 self.usage_detail = None;
                 self.reset_layout();
+            }
+            "copy" | "paste" if self.master.open => {
+                let editor_key = Keystroke {
+                    key: if name == "copy" { "c" } else { "v" }.into(),
+                    key_char: None,
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                };
+                self.master.key(&editor_key, false, cx);
             }
             "copy" => self.send_input(WindowInput::Copy),
             "paste" => {

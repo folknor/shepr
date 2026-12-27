@@ -557,9 +557,6 @@ impl Master {
     pub(super) fn key(&mut self, k: &Keystroke, repeat: bool, cx: &mut Context<'_, Desktop>) {
         let chat = &mut self.chat;
         let m = k.modifiers;
-        if m.control && !m.alt && !m.shift && !m.platform && chat.nav.key(&k.key, cx) {
-            return;
-        }
         match k.key.as_str() {
             "1" | "2"
                 if m.control

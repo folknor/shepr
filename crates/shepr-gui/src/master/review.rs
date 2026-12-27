@@ -120,7 +120,7 @@ impl Desktop {
         let mut controls = div().flex().gap_2().items_center().flex_wrap();
         let button = |name: &'static str, color| {
             div()
-                .id(name)
+                .id(format!("review-{}-{revision}-{name}", t.id))
                 .role(gpui::Role::Button)
                 .aria_label(name)
                 .px_2()
@@ -145,7 +145,12 @@ impl Desktop {
                 }
             }
         }
-        let ready = page == last && !t.pending && self.master.error.is_empty();
+        let ready = !self.menus.open()
+            && self.usage_detail.is_none()
+            && !self.popup_open()
+            && page == last
+            && !t.pending
+            && self.master.error.is_empty();
         if ready {
             for (name, approve) in [("Approve", true), ("Deny", false)] {
                 let id = t.id.clone();
@@ -185,8 +190,7 @@ impl Desktop {
                             |_, _, _| (),
                             move |bounds, (), window, _| {
                                 if ready
-                                    && bounds.top() >= px(0.)
-                                    && bounds.bottom() <= window.viewport_size().height
+                                    && window.content_mask().bounds.intersect(&bounds) == bounds
                                 {
                                     painted.set(Some(revision));
                                 }

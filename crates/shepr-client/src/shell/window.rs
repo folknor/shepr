@@ -152,6 +152,15 @@ enum Choice {
 }
 
 impl WindowButton {
+    pub fn accessible_name(&self) -> String {
+        if matches!(self.choice, Choice::Go(..)) && !self.detail.is_empty() {
+            // The navigator can list several panes with the same title.
+            format!("{} {}", self.label.trim(), self.detail)
+        } else {
+            self.label.clone()
+        }
+    }
+
     pub fn separator_before(&self) -> bool {
         use ContextMenuAction as A;
         matches!(

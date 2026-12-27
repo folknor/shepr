@@ -1,64 +1,44 @@
-# Third window trial on plantasjen
+# Window trials on plantasjen
 
-## Try the staged dev build
-
-The stage in the plantasjen shepr checkout is from `2ae74210`, build
-`b088d725fd5bc6fd`. From any pane, run the desired command in that folder.
-The wrapper always uses the desktop runtime directory for desktop services.
+Each trial is a set of dev programs with its own settings, models and saved
+state in `.reports/gui-trial-N` of the shepr checkout on plantasjen. It never
+touches the installed shepr. The newest folder is the one to use:
 
 ```sh
-cd ~/Programs/shepr/.reports/gui-trial-3
-sh trial.sh start
-sh trial.sh status
-sh trial.sh tui
-sh trial.sh stop
+sh ~/Programs/shepr/.reports/gui-trial-N/trial.sh          # open the window
+sh ~/Programs/shepr/.reports/gui-trial-N/trial.sh tui      # the same panes in the TUI
+sh ~/Programs/shepr/.reports/gui-trial-N/trial.sh status
+sh ~/Programs/shepr/.reports/gui-trial-N/trial.sh stop     # ends the trial's panes
 ```
 
-Use stop when finished with trial panes. Window handling, Master and
-dictation have worked for the owner. No dictation failure appeared in
-the log. The cause of the earlier ALSA errors remains unknown.
+Closing the window leaves its panes running until stop.
 
-## Things to try
+## Worth trying
 
-Drag the title bar, double-click to maximize, right-click for the menu,
-and drag a corner to resize. Buttons follow desktop settings. Click
-Master, then try Tab, a click in the draft and Ctrl+Shift+M from a pane.
-The blue caret should appear even before typing. Check that a Norwegian
-dead key composes once. Esc returns to panes. Every action needs approval.
-
-The models are staged. Python 3.11+ checks NbAiLab Whisper and Silero and asks before downloading
-missing files (about 178 MB). Use Ctrl+Shift+I or Mic and select MXL AC-44
-Mono. Both this input and default have worked in a separate probe. Choose again
-in each window. Escape dismisses the panel. Ctrl+Shift+G switches Norsk and English.
-
-1. Type in the shell. Click Master and type "List projects on plantasjen".
-   Deny once, ask again and approve. Try "Move the sidebar to the right",
-   then "Undo that change". Approve inspection and edit separately.
-   Ctrl+Shift+L resets.
-2. Escape back to a shell pane. Hold Ctrl+Shift+Space and speak. Release pastes without Enter.
-   Clear with Ctrl+U. Try Ctrl+Shift+D to toggle and Escape to cancel.
-3. Hold Ctrl+Alt+Space from a pane to speak to Master. In chat you can
-   also hold Ctrl+Shift+Space. **Release sends.** Ctrl+Alt+M toggles.
-   Ask to list projects. Compare the voice panel with your message and
-   the proposed action. With the card visible, say just "ja" or "nei".
-   Type a draft before recording to review instead of sending.
-4. Ask Master to start Claude in shepr on plantasjen to summarize README
-   without edits. Review every action. Check Details for the exact accepted
-   submission, then ask for a follow-up. Never resend on unknown. Use
-   Open pane and take over. Run `sh trial.sh tui` in the trial folder to
-   visit that pane. Ctrl+A then q detaches.
-
-Close the window and run `sh trial.sh stop` to end trial panes. Dev restores shells without agent resume.
-No remote machines are configured here. Recognition and intent need your
-judgment. History is plaintext and closing loses drafts.
+1. Hold Alt over an agent pane and speak. Release sends to an idle or working
+   Claude or Codex with an empty prompt. With a draft, a question or a plain
+   shell the text is only pasted. Alt+Shift speaks to Master from anywhere.
+   Double tap for hands-free, Escape cancels.
+2. Ctrl+Shift+M for Master, Ctrl+Shift+P for Commands with every shortcut.
+   The line under the message box shows the model, how full the context is
+   and Show folder.
+3. Leave Master for the time in `master_session_ttl_minutes` (55 by default),
+   then write. It asks to continue or start a new session.
+4. In a long talk: the lines at the left edge, Ctrl+Up and Ctrl+Down,
+   Ctrl+Home and Ctrl+End, and the scroll bar.
+5. Drag the window by any empty part of the title bar. Double-click the empty
+   part of the tab row for a new workspace. Right-click a pane, a tab and a
+   workspace.
+6. Agent panes ask Resume or Close pane after a server restart. A dev server
+   installs no hooks and knows no session ids, so in a trial these offer
+   New shell instead.
 
 ## Install for real
 
-Once each checkout has the tested changes, in a fresh shell run
-`cd ~/Programs/shepr && brokkr install` on each host from the same revision.
-On plantasjen run `python3 reference/voice/install.py` for the normal config.
-Set `master_approve_all = true` under `[session]` in server.toml if desired.
-Run `shepr-gui` or use the menu. Defer any restart until old panes can end.
-Release installs hooks. Remote starts can trigger advisory fleet fetches.
-To go back to the TUI, close the window and run `shepr`. To revert a build,
-reinstall the previous revision on each host when safe to restart.
+Once each checkout has the tested changes, run `brokkr install` in a fresh
+shell on each host, from the same revision. On plantasjen run
+`python3 reference/voice/install.py` for the normal config. First look for
+removed settings in server.toml on every host (`resume_agents_on_restore` and
+`agent_resume_spacing_ms`): shepr refuses to start with unknown keys. Restart
+each server when its panes can end. To go back, close the window and run
+`shepr`, or reinstall the previous revision.

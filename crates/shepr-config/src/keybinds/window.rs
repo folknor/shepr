@@ -47,6 +47,10 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("navigate_open", "enter"),
     ("commands", "ctrl+shift+p"),
     ("master", "ctrl+shift+m"),
+    ("master_previous", "ctrl+up"),
+    ("master_next", "ctrl+down"),
+    ("master_start", "ctrl+home"),
+    ("master_end", "ctrl+end"),
     ("picture", "ctrl+shift+s"),
     ("limits", "ctrl+shift+y"),
     ("reset_layout", "ctrl+shift+l"),
@@ -256,6 +260,10 @@ mod tests {
         assert_eq!(keys.indexed_labels(true)[1].0, 1);
         assert_eq!(keys.modifier_speech(false), Some(false));
         assert_eq!(keys.modifier_speech(true), Some(true));
+        assert_eq!(keys.window_label("master_previous"), "ctrl+up");
+        assert_eq!(keys.window_label("master_next"), "ctrl+down");
+        assert_eq!(keys.window_label("master_start"), "ctrl+home");
+        assert_eq!(keys.window_label("master_end"), "ctrl+end");
         for (name, default) in DEFAULTS {
             assert!(crate::DEFAULT_CLIENT_CONFIG.contains(&format!("# {name} = \"{default}\"\n")));
         }
@@ -268,10 +276,18 @@ mod tests {
         );
         config
             .window_keys
+            .insert("master_previous".into(), BindingConfig::one("prefix+p"));
+        config
+            .window_keys
+            .insert("master_end".into(), BindingConfig::empty());
+        config
+            .window_keys
             .insert("speech".into(), BindingConfig::empty());
         let keys = config.validate_window_keys(&mut errors);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(keys.window_label("master"), "ctrl+a m / f5");
+        assert_eq!(keys.window_label("master_previous"), "ctrl+a p");
+        assert_eq!(keys.window_label("master_end"), "");
         assert_eq!(keys.modifier_speech(false), None);
     }
     #[test]

@@ -307,6 +307,8 @@ pub(super) fn usage(
                     d.flex_none().w(px(f32::from(style.font) * 17.))
                 })
                 .id(("account", i))
+                .role(gpui::Role::Button)
+                .aria_label(a.label.clone())
                 .cursor_pointer()
                 .hover(move |d| d.bg(rgb(style.hover)))
                 .on_click(cx.listener(move |d, _, _, cx| {
@@ -336,6 +338,12 @@ impl Desktop {
             self.usage_detail = None;
             return root;
         };
+        let keys = self.shortcut_label("limits");
+        let close = if keys.is_empty() {
+            "Close (Esc)".to_owned()
+        } else {
+            format!("Close (Esc / {keys})")
+        };
         let card = div()
             .w_full()
             .max_w(px(480.))
@@ -356,15 +364,10 @@ impl Desktop {
                     .child(
                         div()
                             .id("close-usage")
+                            .role(gpui::Role::Button)
+                            .aria_label(close.clone())
                             .cursor_pointer()
-                            .child({
-                                let keys = self.shortcut_label("limits");
-                                if keys.is_empty() {
-                                    "Close (Esc)".to_owned()
-                                } else {
-                                    format!("Close (Esc / {keys})")
-                                }
-                            })
+                            .child(close)
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.usage_detail = None;
                                 cx.notify();

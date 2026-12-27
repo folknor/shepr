@@ -65,6 +65,8 @@ machine, workspace, agent, Master and usage widgets together.
 |---|---|---|
 | `commands` | Ctrl+Shift+P | Show Commands and shortcuts |
 | `master` | Ctrl+Shift+M | Show or hide Master |
+| `master_previous`, `master_next` | Ctrl+Up, Ctrl+Down | Previous or next question in Master |
+| `master_start`, `master_end` | Ctrl+Home, Ctrl+End | First or latest message in Master |
 | `new_workspace`, `close_workspace` | Ctrl+Shift+T, W | Create or close a workspace |
 | `next_workspace`, `previous_workspace` | Ctrl+Tab, Ctrl+Shift+Tab | Change workspace |
 | `switch_workspace` | Ctrl+Alt+1 through 9 | Select workspace by number |

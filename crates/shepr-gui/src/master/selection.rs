@@ -30,9 +30,17 @@ struct Target {
 #[derive(Default)]
 pub(super) struct Document {
     targets: Vec<Target>,
+    accessible: bool,
 }
 
 impl Document {
+    pub(super) fn new(accessible: bool) -> Self {
+        Self {
+            accessible,
+            targets: Vec::new(),
+        }
+    }
+
     pub(super) fn text(
         &mut self,
         event: usize,
@@ -51,31 +59,42 @@ impl Document {
         let range = selection.range(key, &text);
         let styled =
             StyledText::new(text.clone()).with_highlights(highlights(text.len(), runs, range));
-        self.targets.push(Target {
+        let target = Target {
             key,
             layout: styled.layout().clone(),
             visible: None,
             text,
             separator,
-        });
+        };
         let body = div().min_w_0().cursor_text();
         if links.is_empty() {
+            self.targets.push(target);
             return body.child(styled);
         }
+        let nodes = self.accessible.then(|| {
+            let labels = links
+                .iter()
+                .map(|(r, _)| (r.clone(), target.text[r.clone()].to_owned()))
+                .collect();
+            link_nodes(key, styled.layout().clone(), labels)
+        });
+        self.targets.push(target);
         let ranges = links.iter().map(|(r, _)| r.clone()).collect();
         let destinations: Vec<_> = links.iter().map(|(_, url)| url.clone()).collect();
-        body.child(
-            InteractiveText::new(("link", self.targets.len()), styled)
-                .on_click(ranges, move |i, _, cx| {
-                    if let Some(url) = destinations.get(i) {
-                        cx.open_url(url);
-                    }
-                })
-                .tooltip(move |i, _, cx| {
-                    let (_, url) = links.iter().find(|(r, _)| r.contains(&i))?;
-                    Some(cx.new(|_| crate::sidebar::Hint(url.clone())).into())
-                }),
-        )
+        body.relative()
+            .child(
+                InteractiveText::new(("link", self.targets.len()), styled)
+                    .on_click(ranges, move |i, _, cx| {
+                        if let Some(url) = destinations.get(i) {
+                            cx.open_url(url);
+                        }
+                    })
+                    .tooltip(move |i, _, cx| {
+                        let (_, url) = links.iter().find(|(r, _)| r.contains(&i))?;
+                        Some(cx.new(|_| crate::sidebar::Hint(url.clone())).into())
+                    }),
+            )
+            .children(nodes)
     }
 
     pub(super) fn plain(&mut self, event: usize, text: String, selection: &Selection) -> Div {
@@ -203,6 +222,58 @@ impl Document {
         .on_mouse_up(MouseButton::Left, cx.listener(up))
         .on_mouse_up_out(MouseButton::Left, cx.listener(up))
     }
+}
+
+fn link_nodes(
+    (event, part): Key,
+    layout: TextLayout,
+    labels: Vec<(Range<usize>, String)>,
+) -> impl IntoElement {
+    gpui::canvas(
+        move |_, window, cx| {
+            let mut nodes = Vec::new();
+            // InteractiveText owns clicks and selection. Give each link
+            // its own hit location on the first line of its label.
+            for (range, label) in labels {
+                let Some(start) = layout.position_for_index(range.start) else {
+                    continue;
+                };
+                let Some(end) = layout.position_for_index(range.end) else {
+                    continue;
+                };
+                let right = if start.y == end.y {
+                    end.x
+                } else {
+                    layout.bounds().right()
+                };
+                if right <= start.x {
+                    continue;
+                }
+                let mut node = div()
+                    .id(format!("link-{event}-{part}-{}", range.start))
+                    .role(gpui::Role::Link)
+                    .aria_label(label)
+                    .w(right - start.x)
+                    .h(layout.line_height())
+                    .into_any_element();
+                node.prepaint_as_root(
+                    start,
+                    layout.bounds().size.map(gpui::AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                nodes.push(node);
+            }
+            nodes
+        },
+        |_, nodes, window, cx| {
+            for mut node in nodes {
+                node.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 impl Target {

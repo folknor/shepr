@@ -57,6 +57,20 @@ struct Block {
 #[derive(Default)]
 pub(super) struct Answer(Vec<Block>);
 
+impl Answer {
+    pub(super) fn preview(&self) -> String {
+        self.0
+            .iter()
+            .flat_map(|block| std::iter::once(&block.text).chain(block.table.iter().flatten()))
+            .flat_map(|text| text.body.chars().chain([' ']))
+            .take(crate::limits::MASTER_PREVIEW_CHARS)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 fn web(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://"))
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -311,6 +325,8 @@ pub(super) fn answer(
                 .child(
                     div()
                         .id(format!("copy-{event}-{i}"))
+                        .role(gpui::Role::Button)
+                        .aria_label("Copy")
                         .absolute()
                         .top_1()
                         .right_1()
@@ -352,6 +368,14 @@ pub(super) fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_uses_rendered_words_and_link_labels() {
+        assert_eq!(
+            parse("## Answer 9\n\n**See** [guide](https://example.org) and `code`").preview(),
+            "Answer 9 See guide and code"
+        );
+    }
+
     #[test]
     fn nested_blocks_and_table_cells_are_separate() {
         let a = parse(

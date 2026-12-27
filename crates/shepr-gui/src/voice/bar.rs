@@ -14,9 +14,19 @@ impl Desktop {
             for (index, device) in choices.iter().enumerate() {
                 let selected = v.device.pcm == device.pcm;
                 let choice = device.clone();
+                let duplicate = choices
+                    .iter()
+                    .any(|other| other.label == device.label && other.pcm != device.pcm);
                 inputs = inputs.child(
                     div()
                         .id(("input", index))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_selected(selected)
+                        .aria_label(if duplicate {
+                            format!("{} {}", device.label, device.pcm)
+                        } else {
+                            device.label.clone()
+                        })
                         .cursor_pointer()
                         .rounded_md()
                         .px_2()
@@ -24,19 +34,14 @@ impl Desktop {
                         .when(selected, |row| row.bg(rgb(0x334155)))
                         .hover(|row| row.bg(rgb(0x475569)))
                         .child(div().child(device.label.clone()))
-                        .when(
-                            choices.iter().any(|other| {
-                                other.label == device.label && other.pcm != device.pcm
-                            }),
-                            |row| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0xaec2d5))
-                                        .child(device.pcm.clone()),
-                                )
-                            },
-                        )
+                        .when(duplicate, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xaec2d5))
+                                    .child(device.pcm.clone()),
+                            )
+                        })
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.voice.device = choice.clone();
                             d.voice.missing = false;
@@ -69,6 +74,8 @@ impl Desktop {
                     .child(
                         div()
                             .id("close-picker")
+                            .role(gpui::Role::Button)
+                            .aria_label("Close (Esc)")
                             .cursor_pointer()
                             .p_1()
                             .text_color(rgb(0x83cfed))
@@ -155,16 +162,11 @@ impl Desktop {
         let Some(panel) = feedback else { return chat };
         let limit = std::rc::Rc::new(std::cell::Cell::new(None));
         let composer = std::rc::Rc::clone(&limit);
-        let review = self.reviewing();
-        let chat = chat.when(!review, |chat| {
-            chat.on_children_prepainted(move |children, _, _| {
-                composer.set(children.last().map(Bounds::top));
-            })
+        let chat = chat.on_children_prepainted(move |children, _, _| {
+            composer.set(children.last().map(Bounds::top));
         });
         let overlay = gpui::canvas(
             move |area, window, cx| {
-                // Full-window approval has a separate deferred surface and
-                // a two-line reply field with a single line of help.
                 let bottom = limit.get().unwrap_or(area.bottom() - px(120.));
                 let space = (bottom - area.top() - px(16.)).max(px(0.));
                 let mut element = div()
@@ -205,9 +207,11 @@ impl Desktop {
             return bar;
         };
         let small = width < px(410.);
-        let button = |id: &'static str| {
+        let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
                 .flex_none()
                 .cursor_pointer()
                 .px(px(if small { 3. } else { 8. }))
@@ -216,25 +220,27 @@ impl Desktop {
         };
         let mut buttons = div().flex().items_center().flex_none();
         if !result.text.is_empty() {
-            buttons = buttons.child(button("copy").child("Copy text").on_click(cx.listener(
-                |d, _, _, cx| {
+            buttons = buttons.child(button("copy", "Copy text").child("Copy text").on_click(
+                cx.listener(|d, _, _, cx| {
                     if let Some(last) = d.voice.saved.last() {
                         cx.write_to_clipboard(ClipboardItem::new_string(last.text.clone()));
                     }
-                },
-            )));
+                }),
+            ));
         }
         if let Some(error) = &result.problem {
             let error = error.clone();
-            buttons = buttons.child(button("copy-error").child("Copy error").on_click(
-                move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
-                },
-            ));
+            buttons = buttons.child(
+                button("copy-error", "Copy error")
+                    .child("Copy error")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
+                    }),
+            );
         }
         if result.issue == super::Issue::Microphone {
             buttons = buttons.child(
-                button("choose-mic")
+                button("choose-mic", "Choose microphone")
                     .child("Choose microphone")
                     .on_click(cx.listener(|d, _, _, cx| d.microphones(cx))),
             );
@@ -245,7 +251,7 @@ impl Desktop {
             "Close and discard this recovery copy"
         };
         buttons = buttons.child(
-            button("voice-close")
+            button("voice-close", hint)
                 .text_size(px(16.))
                 .child("\u{00d7}")
                 .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.into())).into())

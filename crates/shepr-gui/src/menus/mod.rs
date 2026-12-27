@@ -11,10 +11,12 @@ use shepr_protocol::ClientKeyKind as Kind;
 
 use shepr_termio::input::KeybindAction;
 
+#[derive(Clone)]
 enum Run {
     Local(&'static str),
     Shell(shepr_client::WindowCommand),
     Index(KeybindAction),
+    Transcript(&'static str),
     Navigation,
 }
 
@@ -33,6 +35,15 @@ impl Command {
                 action: Run::Local(name),
             })
             .collect::<Vec<_>>();
+        rows.extend(
+            crate::input::commands::TRANSCRIPT
+                .iter()
+                .map(|&(name, label)| Self {
+                    label: label.into(),
+                    keys: keys.window_label(name),
+                    action: Run::Transcript(name),
+                }),
+        );
         rows.extend(
             shepr_client::WindowCommand::list(keys)
                 .into_iter()
@@ -157,6 +168,7 @@ impl Desktop {
                 Some("No other connected machine")
             }
             Run::Local("commands") => Some("Commands is open"),
+            Run::Transcript(_) if !self.master.open => Some("Open Master first"),
             Run::Navigation => Some("Available while navigating"),
             _ => None,
         }
@@ -179,18 +191,13 @@ impl Desktop {
             };
             self.voice.leave_pane();
             self.pressed = None;
-            if self.master.open {
-                self.show_master(false, cx);
-            }
             self.marked.clear();
             cx.notify();
         }
     }
 
     fn run_command(&mut self, index: usize, window: &mut gpui::Window, cx: &mut Context<'_, Self>) {
-        if self.menus.destination.as_ref() != self.command_destination()
-            || self.display.surface.is_none()
-        {
+        if self.menus.destination.as_ref() != self.command_destination() {
             return;
         }
         if self.disabled(index).is_some() {
@@ -202,22 +209,25 @@ impl Desktop {
             return;
         }
         if let Some(destination) = self.menus.destination.take()
-            && let Some(command) = self.menus.commands.get(index)
+            && let Some(action) = self.menus.commands.get(index).map(|c| c.action.clone())
         {
-            match &command.action {
+            match action {
                 Run::Navigation => {}
+                Run::Transcript(name) => self.master.navigate_transcript(name, cx),
                 Run::Local(name) => self.local_command(name, window, cx),
                 Run::Shell(command) => {
+                    self.show_master(false, cx);
                     let _result = self
                         .actions
                         .send(Action::Dispatch(command.run(destination)));
                 }
                 Run::Index(binding) => {
+                    self.show_master(false, cx);
                     let _result =
                         self.actions
                             .send(Action::Dispatch(shepr_client::WindowAction::Binding(
                                 destination,
-                                *binding,
+                                binding,
                             )));
                 }
             }
@@ -309,13 +319,9 @@ impl Desktop {
     }
 
     pub(super) fn with_menus(&mut self, mut root: Div, cx: &Context<'_, Self>) -> Div {
-        if self.master.open {
-            self.menus = Menus::default();
+        if self.master.open && !self.menus.open() {
             return root;
         }
-        let Some(surface) = &self.display.surface else {
-            return root;
-        };
         // A reconnect cannot redirect a query or turn the next key into
         // terminal input. Leave dismissal to the user.
         if self.menus.open() && self.menus.destination.as_ref() != self.command_destination() {
@@ -336,6 +342,9 @@ impl Desktop {
                     ),
             );
         }
+        let Some(destination) = self.display.destination() else {
+            return root;
+        };
         let style = self.layout.style;
         let accent = self.accent();
         let card = || {
@@ -354,8 +363,10 @@ impl Desktop {
                 .border_color(rgb(style.hover))
                 .max_w_full()
         };
-        if let Some((title, body)) = surface.destination.notice.as_deref() {
-            let dismiss = surface.destination.clone();
+        if !self.master.open
+            && let Some((title, body)) = destination.notice.as_deref()
+        {
+            let dismiss = destination.clone();
             root = root.child(
                 card()
                     .absolute()
@@ -387,18 +398,14 @@ impl Desktop {
                     ),
             );
         }
-        if !self.menus.open() && surface.destination.panel.is_none() {
+        if !self.menus.open() && destination.panel.is_none() {
             self.menus.revealed = None;
             return root;
         }
         if self.context_destination().is_some() {
             return root;
         }
-        let dialog = surface
-            .destination
-            .panel
-            .as_ref()
-            .is_some_and(|p| p.is_dialog());
+        let dialog = destination.panel.as_ref().is_some_and(|p| p.is_dialog());
         let mut panel = card()
             .w(px(if dialog { 340. } else { 560. }))
             .max_h_full()
@@ -422,7 +429,6 @@ impl Desktop {
             div()
                 .id(("choice", i))
                 .role(gpui::Role::ListBoxOption)
-                .aria_label(label.clone())
                 .aria_selected(selected)
                 .flex_none()
                 .flex()
@@ -444,7 +450,7 @@ impl Desktop {
                 )
         };
         let empty;
-        if let Some(model) = &surface.destination.panel {
+        if let Some(model) = &destination.panel {
             self.menus.reveal(model.selected);
             panel = panel.child(heading(model.title.clone()));
             if !model.body.is_empty() {
@@ -460,7 +466,7 @@ impl Desktop {
                 panel = panel.child(field(text, *cursor, &self.marked, accent));
             }
             for (i, choice) in model.rows.iter().enumerate() {
-                let destination = surface.destination.clone();
+                let destination = destination.clone();
                 let item = choice.clone();
                 list = list.child(
                     row(
@@ -469,6 +475,8 @@ impl Desktop {
                         item.detail.clone(),
                         item.enabled && model.selected == Some(i),
                     )
+                    .aria_label(item.accessible_name())
+                    .aria_disabled(!item.enabled)
                     .when(item.enabled, |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(rgb(style.hover)))
@@ -483,7 +491,7 @@ impl Desktop {
             empty = model.rows.is_empty() && model.selected.is_some();
             for (i, button) in model.buttons.iter().enumerate() {
                 let item = button.clone();
-                let destination = surface.destination.clone();
+                let destination = destination.clone();
                 buttons = buttons.child(
                     div()
                         .id(("button", i))
@@ -524,11 +532,14 @@ impl Desktop {
             ));
             let mut count = 0;
             for (index, label, keys) in self.menus.matching() {
-                let item = row(index, label.into(), keys.into(), selected == Some(count));
+                let item = row(index, label.into(), keys.into(), selected == Some(count))
+                    .aria_label(label.to_owned());
                 list = list.child(if let Some(reason) = self.disabled(index) {
-                    item.opacity(0.38).tooltip(move |_, cx| {
-                        cx.new(|_| crate::sidebar::Hint(reason.into())).into()
-                    })
+                    item.aria_disabled(true)
+                        .opacity(0.38)
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| crate::sidebar::Hint(reason.into())).into()
+                        })
                 } else {
                     item.cursor_pointer()
                         .hover(|s| s.bg(rgb(style.hover)))
@@ -545,13 +556,12 @@ impl Desktop {
             list = list.child("No matches");
         }
         panel = panel.child(list).child(buttons);
-        let cancel = surface
-            .destination
+        let cancel = destination
             .panel
             .as_ref()
             .and_then(|p| p.buttons.first())
             .cloned();
-        let destination = surface.destination.clone();
+        let destination = destination.clone();
         let overlay = div()
             .absolute()
             .inset_0()

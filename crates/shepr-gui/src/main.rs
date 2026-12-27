@@ -359,7 +359,7 @@ impl Desktop {
                 .overflow_hidden()
                 .bg(rgb(style.chrome))
         };
-        if prompt || (self.master.open && self.reviewing()) {
+        if prompt {
             plan.widgets.clear();
             plan.panes = Bounds::new(gpui::point(px(0.), px(0.)), viewport);
         }
@@ -410,7 +410,7 @@ impl Desktop {
             );
         }
         if self.master.open {
-            let chat = self.chat(frame.origin + plan.panes.origin, false, plan.panes.size, cx);
+            let chat = self.chat(plan.panes.size, window.is_a11y_active(), cx);
             root = root.child(slot(plan.panes).child(self.chat_feedback(chat, feedback)));
             if let Some(text) = message {
                 root = root.child(

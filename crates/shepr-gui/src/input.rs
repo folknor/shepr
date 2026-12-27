@@ -184,25 +184,25 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if self.master.open
+            && let Some((name, _)) = commands::TRANSCRIPT
+                .iter()
+                .find(|(name, _)| self.window_binding(name, k))
+        {
+            if kind != Kind::Release {
+                self.prefix = false;
+                self.master.navigate_transcript(name, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some((name, _)) = commands::LOCAL
             .iter()
             .find(|(name, _)| self.window_binding(name, k))
         {
             if kind == Kind::Press {
                 self.prefix = false;
-                if self.master.open && matches!(*name, "copy" | "paste") {
-                    let editor_key = Keystroke {
-                        key: if *name == "copy" { "c" } else { "v" }.into(),
-                        key_char: None,
-                        modifiers: Modifiers {
-                            control: true,
-                            ..Default::default()
-                        },
-                    };
-                    self.master.key(&editor_key, false, cx);
-                } else {
-                    self.local_command(name, window, cx);
-                }
+                self.local_command(name, window, cx);
             }
             cx.stop_propagation();
             return;
