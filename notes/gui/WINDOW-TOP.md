@@ -55,7 +55,7 @@ menu. Dragged the frame from the name, spare space, both edges and
 over close, including while recording or showing a microphone error.
 Checked maximize and the window menu.
 
-Before the move to a floating panel, an instrumented build replayed a
+Before and after moving the panel, an instrumented build replayed a
 one-pixel down, move and release through GPUI dispatch at each of the
 948 by 28 title coordinates in private Gnome. All 26544 positions
 requested exactly one move each while idle, recording and showing a
@@ -64,3 +64,46 @@ microphone error. That sweep counted requests instead of moving Mutter
 
 No owner desktop, staged trial, live microphone, physical hotplug,
 speech recognition quality or remote workspace creation test.
+
+## Landing state
+
+On master, 80087e16 contains title gestures, tab double-click, local
+preferences and result handling. 639148c4 supersedes the shared tab
+row and inline design with the floating panel, removes the Master row,
+collapses legacy slots and updates docs/layout.md. Both passed isolated
+brokkr checks. The latter ran 4260 tests with 10 ignored. The shared
+tree also has other agents' pending edits. The temporary move counter
+was only in the test copy in `.reports/gui/WINDOW-TOP/target/src`.
+All production work from that copy is committed. The final handoff
+check uses `target/WINDOW-TOP`. Both folders are disposable after
+landing. The private test directory on plantasjen was removed.
+
+## Left
+
+- `CONTEXT-MENUS` still has crates/shepr-gui/src/menus open. No edits
+  made there by `WINDOW-TOP`. Add Choose microphone and Dictation
+  language: Norwegian, switch to English (and the reverse) to Commands.
+  `WINDOW-KEYS` already has both actions in input/commands.rs in the
+  shared tree. Use that list once, with the current language label
+  derived from voice.language(). Actions call microphones(cx) and
+  switch_language(cx). Keep shortcut labels from shortcut_label.
+  Verify filtering, Enter and click with scripts/window.py.
+- In the combined working copy Ctrl+Shift+P did nothing in Master.
+  input.rs dispatch and menus/mod.rs must allow Commands from Master.
+  The terminal surface is parked there. Use display.destination()
+  rather than requiring display.surface when opening. Preserve the
+  destination check before dispatch. Verify opening via keyboard
+  without the tab row.
+- `WINDOW-KEYS` owns the uncommitted gesture fields in voice/mod.rs and
+  hold.rs. The corresponding adaptation in voice/bar.rs is in the
+  shared tree only. Keep it with those changes. It skips hidden holds,
+  predicts Send or Paste via prompt_agent and can_submit, and shows
+  Release Alt, Tap Alt or the configured shortcut. The committed overlay
+  uses the shortcuts and plain pane paste of its base revision.
+  Reconcile docs/drive.md with the overlay, English language names,
+  Commands and Copy error or Copy text when its owner has landed.
+- My first Xvfb double tap run used a one-shot `FIFO` writer. A cancelled
+  tap could consume it, leaving the next open waiting. Use a persistent
+  writer that reopens after BrokenPipeError. Verified silence expiry
+  this way. Private Gnome and Xvfb both showed the combined key changes.
+  Master approval and long drafts were not separately exercised.
