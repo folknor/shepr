@@ -20,6 +20,9 @@ pub(crate) const LOCAL: &[(&str, &str, bool)] = &[
     ("copy", "Copy selection", true),
     ("paste", "Paste clipboard", false),
     ("picture", "Save window picture", false),
+    ("meters", "Toggle performance meters", false),
+    ("copy_meters", "Copy performance figures", false),
+    ("vector_text", "Toggle vector text", false),
     ("limits", "Account limits", true),
     ("settings", "Open settings", true),
     ("reset_layout", "Restore default layout", false),
@@ -52,6 +55,9 @@ pub(crate) fn master_command(name: &str) -> bool {
             | "copy"
             | "paste"
             | "picture"
+            | "meters"
+            | "copy_meters"
+            | "vector_text"
             | "limits"
             | "settings"
             | "reset_layout"
@@ -90,6 +96,16 @@ impl Desktop {
             "interrupt" | "interrupt_master" | "interrupt_agent" => self.interrupt_work(name, cx),
             "master" => self.show_master(!self.master.open, cx),
             "picture" => self.save_picture(window, cx),
+            "meters" => self.toggle_meters(cx),
+            "vector_text" => self.toggle_vector(cx),
+            "copy_meters" => {
+                if let Some(text) = self.figures() {
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        gpui::ClipboardItem::new_string(text),
+                    );
+                }
+            }
             "limits" if !self.display.accounts.is_empty() => self.open_usage(0, cx),
             "settings" => self.open_settings(cx),
             "reset_layout" => {

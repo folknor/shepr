@@ -101,6 +101,7 @@ impl Face {
 
 pub(crate) struct Settings {
     pub open: bool,
+    vector: bool,
     pub problems: Vec<String>,
     faces: [Face; 3],
     names: Vec<String>,
@@ -122,11 +123,14 @@ impl Settings {
         names.insert(0, FAMILY.into());
         let mut problems = Vec::new();
         let faces = [Title, Body, Terminal].map(|r| Face::load(r, &names, cx, &mut problems));
-        Self::new(names, faces, problems)
+        let mut settings = Self::new(names, faces, problems);
+        settings.vector = settings.flag("vector-text");
+        settings
     }
     fn new(names: Vec<String>, faces: [Face; 3], problems: Vec<String>) -> Self {
         Self {
             open: false,
+            vector: false,
             problems,
             faces,
             names,
@@ -139,6 +143,40 @@ impl Settings {
             scroll: gpui::UniformListScrollHandle::new(),
             active: Body,
             page_scroll: Default::default(),
+        }
+    }
+    pub(super) fn flag(&mut self, key: &str) -> bool {
+        preferences::read(
+            key,
+            |b| match b {
+                b"true" => Some(true),
+                b"false" => Some(false),
+                _ => None,
+            },
+            &mut self.problems,
+        )
+        .unwrap_or_default()
+    }
+    pub(super) fn save_flag(&mut self, key: &str, value: bool) {
+        self.problems.retain(|e| !e.contains(key));
+        if let Err(e) = preferences::write(key, value.to_string().as_bytes()) {
+            self.problems.push(format!("Cannot save {key}: {e}"));
+        }
+    }
+    pub(super) fn apply_text(&self, cx: &mut App) {
+        cx.set_glyph_rendering(if self.vector {
+            gpui::GlyphRendering::Vector
+        } else {
+            gpui::GlyphRendering::Sprites
+        });
+    }
+    // GPUI draws sprites where the adapter cannot do outlines, and has no
+    // public way to ask. Name the request, not the result.
+    pub(super) fn mode(&self) -> &'static str {
+        if self.vector {
+            "Vector requested"
+        } else {
+            "Sprites"
         }
     }
     pub(crate) fn terminal(&self) -> &Face {
@@ -180,6 +218,13 @@ enum Change {
 }
 
 impl Desktop {
+    pub(super) fn toggle_vector(&mut self, cx: &mut Context<'_, Self>) {
+        let s = &mut self.settings;
+        s.vector = !s.vector;
+        s.apply_text(cx);
+        s.save_flag("vector-text", s.vector);
+        cx.notify();
+    }
     fn set_font(&mut self, role: Role, change: Change, cx: &mut Context<'_, Self>) {
         self.marked.clear();
         let face = &mut self.settings.faces[role as usize];

@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 crossterm = { workspace = true }
 libc = { workspace = true }
+libloading.workspace = true
 sha2 = { workspace = true }
 shepr-core = { path = "../shepr-core" }
 tracing = { workspace = true }

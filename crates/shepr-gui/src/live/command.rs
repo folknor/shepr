@@ -95,6 +95,13 @@ pub(crate) fn cli() -> Option<std::process::ExitCode> {
         Ok(format!("shepr-gui {}", shepr_protocol::build_version()))
     } else if first == "layout" {
         command(&args.collect::<Vec<_>>())
+    } else if first == "meters" {
+        super::tree::command(&args.collect::<Vec<_>>()).and_then(|tree| {
+            serde_json::from_str::<serde_json::Value>(&tree)?["meters"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other("Enable performance meters and wait for a sample"))
+        })
     } else if first == "tree" {
         super::tree::command(&args.collect::<Vec<_>>())
     } else if first == "shot" {

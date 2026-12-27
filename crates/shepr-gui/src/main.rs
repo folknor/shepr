@@ -8,6 +8,7 @@ mod live;
 mod login;
 mod master;
 mod menus;
+mod meters;
 mod session;
 mod settings;
 mod sidebar;
@@ -45,6 +46,7 @@ struct Desktop {
     menus: menus::Menus,
     voice: voice::Dictation,
     settings: settings::Settings,
+    meters: Option<meters::Meters>,
     master: master::Master,
     strip: tabs::Strip,
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
@@ -114,6 +116,8 @@ impl Desktop {
         live::shot::listen(window, cx);
         Self::watch_layout(cx, source);
         let mut settings = settings::Settings::load(cx);
+        settings.apply_text(cx);
+        let meters = settings.flag("meters").then(meters::Meters::default);
         let voice = voice::Dictation::new(&mut settings.problems);
         let mut layout = layout;
         settings.apply(&mut layout.style);
@@ -191,6 +195,7 @@ impl Desktop {
             prefix: false,
             consumed_keys: Default::default(),
             voice,
+            meters,
             settings,
             title_gesture: Default::default(),
             opening: None,
@@ -248,6 +253,7 @@ impl Render for Desktop {
                 gpui::size(frame.size.width, px(limits::TITLE_HEIGHT)),
             )
         });
+        let content = self.with_meters(content, frame.size.height, window, cx);
         let root = frame.draw(content, &self.settings, window, cx);
         // Cover the whole frame so an outside press cannot drag the
         // title, resize the window or click a control behind a popup.

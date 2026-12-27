@@ -188,6 +188,12 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.window_binding("meters", k) {
+            if !held {
+                self.toggle_meters(cx);
+            }
+            return;
+        }
         if self.window_binding("reset_layout", k) {
             if !held {
                 self.local_command("reset_layout", w, cx);
@@ -291,6 +297,26 @@ impl Desktop {
             .on_click(cx.listener(move |d, _, _, cx| action(d, cx)))
     }
 
+    fn switch(
+        &self,
+        label: &'static str,
+        on: bool,
+        cx: &Context<'_, Self>,
+        action: fn(&mut Self, &mut Context<'_, Self>),
+    ) -> Div {
+        let value = if on { "On" } else { "Off" };
+        self.settings.setting(label).child(
+            self.settings
+                .field(on)
+                .id(label)
+                .role(gpui::Role::Button)
+                .aria_label(format!("Toggle {label}"))
+                .aria_value(value)
+                .aria_selected(on)
+                .child(value)
+                .on_click(cx.listener(move |d, _, _, cx| action(d, cx))),
+        )
+    }
     fn font_rows(
         &self,
         mut rows: gpui::Stateful<Div>,
@@ -394,6 +420,14 @@ impl Desktop {
                 .mt_1()
                 .child("Arrows select and resize. Enter picks a font."),
         )
+        .child(self.switch("Vector text", s.vector, cx, Self::toggle_vector))
+        .child(s.group("Debug"))
+        .child(self.switch(
+            "Performance meters",
+            self.meters.is_some(),
+            cx,
+            Self::toggle_meters,
+        ))
         .child(s.group("Dictation"))
         .child(
             s.setting("Input device")

@@ -167,3 +167,7 @@ pub(super) const PROCESS_ENVIRON_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 /// is not returned at all, so one process with a huge command line cannot turn
 /// every detection probe into an unbounded procfs read and allocation.
 pub(super) const PROCESS_CMDLINE_BYTE_LIMIT: usize = 16 * 1024;
+
+pub(super) const METER_CONNECT: Duration = Duration::from_millis(100);
+pub(super) const NVML_PROCESSES: usize = 256;
+pub(super) const NVML_SAMPLES: usize = 1024;

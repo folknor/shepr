@@ -168,6 +168,9 @@ impl Desktop {
             Run::Index(KeybindAction::FocusAgent(i)) if *i >= agents => {
                 Some("No agent at this number")
             }
+            Run::Local("copy_meters") if self.figures().is_none() => {
+                Some("Enable meters and wait for a sample")
+            }
             Run::Local("limits") if self.display.accounts.is_empty() => Some("No limits available"),
             Run::Local("attention") if self.display.nav.next_blocked().is_none() => {
                 Some("No blocked agent")
@@ -741,6 +744,9 @@ mod tests {
                     | "Copy selection"
                     | "Paste clipboard"
                     | "Save window picture"
+                    | "Toggle performance meters"
+                    | "Copy performance figures"
+                    | "Toggle vector text"
                     | "Account limits"
                     | "Open settings"
                     | "Restore default layout"

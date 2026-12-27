@@ -991,7 +991,7 @@ fn peer_uid(stream: &LocalStream) -> io::Result<libc::uid_t> {
     Ok(peer_credentials(stream.as_raw_fd())?.uid)
 }
 
-fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<libc::ucred> {
+pub(crate) fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,

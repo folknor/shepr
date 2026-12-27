@@ -71,6 +71,34 @@ the bundled JetBrains Mono. Reset beside a size restores that size alone.
 Use Up and Down to select a role, Left and Right to resize and 0 to reset
 its size. Lua may set chrome sizes explicitly. See `shepr man layout`.
 
+Under Fonts, Vector text switches the whole window from sprites to
+unhinted, grayscale vector outlines. It starts off. GPUI still uses sprites
+for emoji and glyphs without usable outlines, and for all text where the
+graphics adapter cannot draw outlines. It does not report which, so the
+meters say Vector requested. Commands has Toggle vector text as well.
+
+Under Debug, Performance meters toggles the top right overlay. It starts
+off. Use Ctrl+Shift+K or Toggle performance meters in Commands. Both
+switches are remembered. For a text report choose Copy performance figures
+after the first sample. With meters on, `shepr-gui meters` prints the latest
+sample once. Add `--window PID` to select one of several windows.
+
+- FPS counts GPUI draws, including the overlay. Draw covers CPU work to
+  build the scene. Submit measures the platform submission call. Each
+  shows the last time and the worst over five seconds, in milliseconds.
+  Neither measures GPU completion or monitor refresh.
+- CPU uses 100% per core. RSS is resident memory. Server always means the
+  local server. The layout helper exits after each evaluation.
+- GPU and VRAM each identify the window or the whole card. Nvidia uses
+  the installed NVML library when available. DRM reports the busiest
+  engine class and resident video memory when exposed by the driver.
+  Missing figures show as unavailable or n/a.
+- While enabled, one background thread samples about once a second.
+  GPUI collects timing events and the overlay can add one draw per second
+  to an idle window. The figures include this work. The overlay moves
+  to the left beside Settings, and yields to voice feedback and short
+  Master windows.
+
 Microphone and dictation language use the same choices as the dictation
 shortcuts. System default and Norwegian are the initial values.
 
@@ -173,6 +201,9 @@ machine, workspace, agent, Master and usage widgets together.
 | `copy`, `paste`, `copy_mode` | Ctrl+Shift+C, V, F | Copy selection, paste clipboard or enter copy mode |
 | `toggle_sidebar` | Ctrl+Shift+B | Show or hide sidebar |
 | `picture` | Ctrl+Shift+S | Save a window picture |
+| `meters` | Ctrl+Shift+K | Toggle performance meters |
+| `copy_meters` | | Copy performance figures |
+| `vector_text` | | Toggle vector text |
 | `limits` | Ctrl+Shift+Y | Show account limits |
 | `reset_layout` | Ctrl+Shift+L | Restore the embedded layout |
 | `speech`, `speech_master` | Alt, Alt+Shift | Speak here or to Master |

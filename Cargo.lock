@@ -1827,6 +1827,7 @@ dependencies = [
  "gpui_sum_tree",
  "gpui_util",
  "hashlink",
+ "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "inventory",
@@ -2310,6 +2311,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "hdrhistogram"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
+dependencies = [
+ "byteorder",
+ "num-traits",
 ]
 
 [[package]]
@@ -4864,6 +4875,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "libc",
+ "libloading",
  "sha2",
  "shepr-core",
  "shepr-test-support",

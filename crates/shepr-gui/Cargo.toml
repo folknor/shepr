@@ -8,7 +8,9 @@ publish = false
 
 [dependencies]
 async-io.workspace = true
-gpui.workspace = true
+# The profiler gives the meters their draw and submit times. Not
+# bench-support: it brings Criterion and compiles C.
+gpui = { workspace = true, features = ["profiler"] }
 gpui_platform.workspace = true
 jiff.workspace = true
 png.workspace = true

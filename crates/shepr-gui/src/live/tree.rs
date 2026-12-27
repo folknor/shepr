@@ -54,6 +54,7 @@ fn snapshot(cx: &mut gpui::AsyncApp, this: &gpui::WeakEntity<Desktop>) -> io::Re
                 .map_err(io::Error::other)?;
             let root = this.upgrade().ok_or_else(|| io::Error::other("no desktop"))?;
             let desktop = root.read(app);
+            tree["meters"]=json!(desktop.figures());
             tree["startup"] = json!(desktop.display.startup);
             tree["layout_error"] = json!(desktop.live.error);
             tree["status"] = json!(desktop.display.status);

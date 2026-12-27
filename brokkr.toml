@@ -954,7 +954,7 @@ kinds = ["normal", "build"]
 [[dependency_rule]]
 name = "shepr-platform-layer"
 from = "shepr-platform"
-allow = ["crossterm", "libc", "sha2", "shepr-core", "tracing", "tracing-subscriber"]
+allow = ["crossterm", "libc", "libloading", "sha2", "shepr-core", "tracing", "tracing-subscriber"]
 kinds = ["normal"]
 
 # Terminal vocabulary and pure child-facing encoding, below the emulator and

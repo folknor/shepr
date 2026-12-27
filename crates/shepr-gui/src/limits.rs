@@ -44,3 +44,6 @@ pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
 pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);
 
 pub(crate) const SPEECH_CHORD_SETTLE: Duration = Duration::from_millis(35);
+
+pub(crate) const METER_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const METER_HISTORY: Duration = Duration::from_secs(5);

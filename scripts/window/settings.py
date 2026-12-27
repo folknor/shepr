@@ -72,6 +72,17 @@ def exercise():
             return selected["name"]
 
         try:
+            rows = tree("key:ctrl+shift+e", "until:Toggle Vector text")
+            assert rows["Toggle Vector text"]["value"] == "Off"
+            assert rows["Toggle Performance meters"]["value"] == "Off"
+            rows = tree("click:Toggle Vector text")
+            assert rows["Toggle Vector text"]["value"] == "On"
+            assert tree("click:Toggle Vector text")["Toggle Vector text"]["value"] == "Off"
+            tree("click:Toggle Vector text", "click:Toggle Performance meters", "key:Escape")
+            rows = tree("key:ctrl+shift+e")
+            assert rows["Toggle Performance meters"]["value"] == "On"
+            assert tree("key:ctrl+shift+k")["Toggle Performance meters"]["value"] == "Off"
+            tree("key:Escape")
             keyboard("key:ctrl+shift+e")
             assert "paneone" in tree("type:paneone")["Terminal"]["value"]
             keyboard("key:ctrl+shift+p", "type:settings", "key:Return")
@@ -129,20 +140,27 @@ def exercise():
                     command, "do", name, "until:Settings",
                     "click:Settings", "until:Body font", "click:Body font",
                     "type:jetbrains", "key:Return", "click:Increase Body size", "key:Right",
+                    "move:Body font", "wheel:down,8", "still",
                     "click:Dictation language", "text:English", "still", "shot:saved",
+                    "key:ctrl+shift+k", "key:Escape", "text:FPS",
                 ],
                 check=True,
             )
             gui = window.BASE / ("w-" + name) / "state/shepr-dev-client/gui"
             for key, value in [
                 ("body-font", "JetBrains Mono"), ("body-size", "16"),
-                ("dictation-language", "English"),
+                ("dictation-language", "English"), ("vector-text", "true"), ("meters", "true"),
             ]:
                 assert (gui / key).read_text() == value
                 shutil.copy(gui / key, saved)
         finally:
             subprocess.run([command, "stop", name], check=True)
-        run("key:ctrl+shift+e", "text:English", "text:16 px", "still", "shot:restart")
+        run(
+            "text:Vector", "text:FPS", "key:ctrl+shift+k", "key:ctrl+shift+e",
+            "until:Toggle Vector text", "text:16 px", "move:Body font", "wheel:down,8",
+            "text:English", "still", "shot:restart",
+        )
+        (saved / "meters").write_text("false")
         (saved / "listening").write_text("true")
         (saved / "speech.json").write_text(json.dumps([
             "nb-whisper-small-q5_0.bin", "absent.onnx", 50, False, [],

@@ -45,6 +45,7 @@ jiff = "1.1"
 jsonc-parser = { version = "0.34.0", default-features = false, features = ["cst", "serde_json"] }
 # Also the PTY layer (crates/shepr-pty/src/backend.rs): openpty, session setup, pre-exec.
 libc = "0.2"
+libloading = "0.8.9"
 memchr = "2"
 # `shepr man` renders the bundled docs to the terminal through the renderer
 # in src/cli/man/render.rs. Neither needs a default feature:
