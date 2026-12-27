@@ -45,7 +45,6 @@ impl Frame {
     pub(super) fn draw(
         self,
         content: Div,
-        voice: Option<&crate::Desktop>,
         window: &Window,
         cx: &gpui::Context<'_, crate::Desktop>,
     ) -> Div {
@@ -106,11 +105,10 @@ impl Frame {
             .items_center()
             .px_3()
             .child("shepr")
-            .on_mouse_down(MouseButton::Left, move |e, w, _| {
-                if e.click_count == 2 && controls.maximize {
+            .id("title-grip")
+            .on_click(move |e, w, _| {
+                if e.click_count() == 2 && controls.maximize {
                     w.zoom_window();
-                } else {
-                    w.start_window_move();
                 }
             })
             .on_mouse_down(MouseButton::Right, move |e, w, _| {
@@ -118,28 +116,6 @@ impl Frame {
                     w.show_window_menu(e.position);
                 }
             });
-        let left = layout
-            .left
-            .into_iter()
-            .flatten()
-            .filter_map(button)
-            .collect::<Vec<_>>();
-        let right = layout
-            .right
-            .into_iter()
-            .flatten()
-            .filter_map(button)
-            .collect::<Vec<_>>();
-        let tools = voice.map(|desktop| {
-            let buttons = left.iter().chain(&right).fold(px(0.), |n, _| n + px(36.));
-            let width = (self.size.width - buttons - px(72.)).max(px(0.));
-            let width = if desktop.voice.idle() {
-                width.min(px(300.))
-            } else {
-                width
-            };
-            div().w(width).h_full().child(desktop.voice_bar(width, cx))
-        });
         let bar = div()
             .flex()
             .h(px(HEIGHT))
@@ -147,10 +123,9 @@ impl Frame {
             .text_color(rgb(0xbad1e6))
             .text_size(px(14.))
             .font_family(crate::terminal::FAMILY)
-            .children(left)
+            .children(layout.left.into_iter().flatten().filter_map(button))
             .child(grip)
-            .children(tools)
-            .children(right);
+            .children(layout.right.into_iter().flatten().filter_map(button));
         div()
             .size_full()
             .relative()

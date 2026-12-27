@@ -11,7 +11,6 @@ use tokio::sync::watch;
 pub(super) type Levels = [f32; 96];
 
 pub(super) struct Meter {
-    pub(super) gap: Rc<Cell<Option<Bounds<Pixels>>>>,
     slot: Rc<Cell<Option<Bounds<Pixels>>>>,
     levels: Levels,
 }
@@ -36,7 +35,6 @@ impl Meter {
             })
             .detach();
             Self {
-                gap: Rc::default(),
                 slot: Rc::default(),
                 levels: [0.; 96],
             }
@@ -44,9 +42,23 @@ impl Meter {
         (view, tx)
     }
 
+    pub(super) fn clear(&self) {
+        self.slot.set(None);
+    }
+
     pub(super) fn space(&self) -> impl IntoElement + use<> {
         let slot = Rc::clone(&self.slot);
-        canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, (), _, _| ()).size_full()
+        canvas(
+            move |bounds, window, _| {
+                let clipped = bounds.intersect(&window.content_mask().bounds);
+                slot.set(
+                    (clipped.size.height >= px(2.) && clipped.size.width > px(0.))
+                        .then_some(clipped),
+                );
+            },
+            |_, (), _, _| (),
+        )
+        .size_full()
     }
 }
 
@@ -58,7 +70,8 @@ impl Render for Meter {
             |_, _, _| (),
             move |_, (), window, _| {
                 let Some(bounds) = slot.get() else { return };
-                let mut x = bounds.right() - px(3.);
+                let step = bounds.size.width / 96.;
+                let mut x = bounds.right() - step;
                 for level in levels.into_iter().rev() {
                     if x < bounds.left() {
                         break;
@@ -67,12 +80,12 @@ impl Render for Meter {
                     let top = bounds.center().y - height * 0.5;
                     window.paint_quad(
                         fill(
-                            Bounds::new(point(x, top), size(px(2.), height)),
+                            Bounds::new(point(x, top), size((step * 0.6).max(px(1.)), height)),
                             rgb(0xe2f3ff).opacity(0.45 + 0.55 * level),
                         )
                         .corner_radii(px(1.)),
                     );
-                    x -= px(4.);
+                    x -= step;
                 }
             },
         )
@@ -92,8 +105,16 @@ impl Render for Root {
             .voice
             .recording
             .as_ref()
-            .filter(|r| !r.ending && desktop.display.dialog.is_none())
-            .map(|r| r.meter.clone());
+            .filter(|r| !r.cancelled && desktop.display.dialog.is_none())
+            .map(|r| {
+                if desktop.master.open {
+                    gpui::deferred(r.meter.clone())
+                        .with_priority(2)
+                        .into_any_element()
+                } else {
+                    r.meter.clone().into_any_element()
+                }
+            });
         div()
             .relative()
             .size_full()

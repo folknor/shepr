@@ -31,12 +31,25 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(layout: &Layout, viewport: Viewport, usage: bool, notices: bool) -> Self {
+        Self::for_view(layout, viewport, usage, notices, false)
+    }
+
+    pub(super) fn for_view(
+        layout: &Layout,
+        viewport: Viewport,
+        usage: bool,
+        notices: bool,
+        master: bool,
+    ) -> Self {
         let full = Bounds::new(point(px(0.), px(0.)), viewport);
         let mut plan = Self {
             panes: full,
             widgets: Vec::new(),
         };
         plan.place(&layout.root, full, &|w| match w {
+            // Old layouts may still name the retired dictation slot.
+            Widget::Voice => false,
+            Widget::Tabs => !master,
             Widget::Usage => usage,
             Widget::Notices => notices,
             _ => true,
@@ -113,7 +126,7 @@ impl Plan {
     }
 }
 
-pub(super) fn present(node: &Node, visible: &impl Fn(Widget) -> bool) -> bool {
+fn present(node: &Node, visible: &impl Fn(Widget) -> bool) -> bool {
     match &node.content {
         Content::Widget(w) => visible(*w),
         Content::Group { children, .. } => children.iter().any(|c| present(c, visible)),
@@ -143,6 +156,42 @@ pub(super) fn initial() -> (Layout, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_voice_and_hidden_tabs_collapse_with_their_gaps() {
+        let layout = Layout {
+            style: Default::default(),
+            root: Node {
+                size: Length::Weight(1),
+                content: Content::Group {
+                    axis: Axis::Column,
+                    gap: 5,
+                    children: vec![
+                        Node {
+                            size: Length::Pixels(28),
+                            content: Content::Widget(Widget::Voice),
+                        },
+                        Node {
+                            size: Length::Pixels(38),
+                            content: Content::Widget(Widget::Tabs),
+                        },
+                        Node {
+                            size: Length::Weight(1),
+                            content: Content::Widget(Widget::Panes),
+                        },
+                    ],
+                },
+            },
+        };
+        let window = opening_size();
+        assert_eq!(
+            Plan::new(&layout, window, false, false).panes.top(),
+            px(43.)
+        );
+        let chat = Plan::for_view(&layout, window, false, false, true);
+        assert!(chat.widgets.is_empty());
+        assert_eq!(chat.panes.size, window);
+    }
 
     #[test]
     fn gaps_and_absent_widgets_do_not_steal_pane_space() {

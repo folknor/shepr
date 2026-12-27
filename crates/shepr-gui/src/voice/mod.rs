@@ -25,9 +25,9 @@ impl Target {
     fn label(&self) -> String {
         match self {
             Self::Master((_, Some(_))) => "Send to Master".into(),
-            Self::Master(_) => "Master draft".into(),
+            Self::Master(_) => "Paste in Master draft".into(),
             Self::Pane(None, _) => "Save text for copying".into(),
-            Self::Pane(Some(_), label) => format!("Pane {label}"),
+            Self::Pane(Some(_), label) => format!("Paste in {label}"),
         }
     }
 }
@@ -595,24 +595,8 @@ impl Desktop {
                     cx.stop_propagation();
                 }
             }));
-        if self.voice.recording.is_some()
-            && let Some((message, _)) = &self.voice.notice
-        {
-            // Leave the recording line free for the pinned target and language.
-            root.child(gpui::deferred(
-                gpui::div()
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .max_w_full()
-                    .p_2()
-                    .bg(gpui::rgb(0x203c43))
-                    .text_color(gpui::rgb(0xffffff))
-                    .text_size(gpui::px(13.))
-                    .child(*message),
-            ))
-        } else if self.voice.picker.is_some() {
-            root.child(gpui::deferred(self.microphone_menu(cx)).with_priority(1))
+        if self.voice.picker.is_some() {
+            root.child(gpui::deferred(self.microphone_menu(cx)).with_priority(3))
         } else {
             root
         }

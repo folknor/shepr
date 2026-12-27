@@ -2,7 +2,7 @@
 
 The GUI runs the embedded default.lua through its sibling shepr-layout. Use `shepr man layout` for the guide matching your build.
 On desktops without compositor decorations, drag the title bar to move,
-including over dictation and buttons. Click a button without dragging to
+including over the window buttons. Click a button without dragging to
 activate it. Outside buttons, double-click to maximize or restore and
 right-click for the window menu.
 Drag an untiled edge or corner to resize. Lua receives the remaining
@@ -140,7 +140,7 @@ return {
 ## Widgets
 
 Use each name at most once. Only `panes` is required. Omission hides a
-widget except for automatic placement of voice. Rust owns widget contents and input.
+widget. Rust owns widget contents and input.
 
 | Name | Contents |
 |---|---|
@@ -150,32 +150,32 @@ widget except for automatic placement of voice. Rust owns widget contents and in
 | `agents` | Ordered agents across all machines |
 | `master` | Master entry and combined state (Ctrl+Shift+M also opens it) |
 | `tabs` | Workspace tabs, Commands and the new workspace button |
-| `voice` | Dictation level, destination, language and recovery |
 | `panes` | Active content, either the pane grid or the Master conversation |
 | `status` | Window and connection status |
 | `usage` | Account limits |
 | `notices` | Startup notice with Dismiss, otherwise collapsed |
 
-With no `voice` widget, dictation shares the title bar where shepr draws
-one. Otherwise it reserves a fixed row at the top. To move it, put
-`{ widget = "voice", px = 28 }` in a wide column. Allow at least 180 by
-28 pixels. Smaller slots use automatic placement. Full-window review
-and restart prompts keep dictation at the top. Recording never resizes
-the grid. The strip is quiet between recordings. "No speech" clears by
-itself. If a microphone fails, use Choose microphone. Copy error copies
-the diagnostic and Copy text copies rescued words. Closing a result
-discards that recovery copy. See `shepr man drive` for delivery rules.
+In panes, drag a workspace tab onto another to reorder them. Double-click
+the empty space after the last tab or click + to create a workspace on
+the displayed machine. In Master the entire tabs row collapses to give
+the conversation more room. Use the sidebar to return to a workspace.
+Ctrl+Shift+P opens Commands.
 
-The window remembers your microphone and dictation language in
-`microphone.json` and `dictation-language` beside layout.lua. The first
-choice is the system default. If a chosen input is absent, the window
-uses the system default and checks again on the next recording.
+While you dictate, a waveform floats over the upper right of the content.
+The line below it shows the destination, intended action, language and
+how to finish. Keep using the window underneath, including scrolling.
+The panel disappears when transcription finishes. In Master, interim
+words appear in the message box. See `shepr man drive` for delivery rules.
 
-The same workspace tabs appear in Master and panes. Master leaves all
-tabs unselected. Click a tab to open its panes or drag it onto another
-tab to reorder them. Double-click the empty space after the last tab or
-click + to create a workspace on the displayed machine. The recording
-indicator can occupy part of that space. Commands opens the pane menu.
+In Commands, choose a microphone or switch dictation language. The window
+remembers both in `microphone.json` and `dictation-language` beside
+layout.lua. It follows the system default until you choose another input.
+If that input is absent, the window uses the default, tells you once and
+checks for the preferred microphone again on each recording.
+
+"No speech" clears by itself. If a microphone fails, use Choose microphone
+on the error. Copy error copies the diagnostic and Copy text copies
+rescued words. Closing a result discards that recovery copy.
 
 Use either `sidebar` or any subset of `machines`, `workspaces` and `agents`.
 Each list scrolls independently. Empty usage and groups with no visible
@@ -184,8 +184,7 @@ overlay. While in chat the terminal disconnect overlay is hidden. Keep
 `machines` or `sidebar` and `status` visible to follow connections.
 Master reports its own local connection errors. Return to panes to see
 terminal messages. Login, restart and layout recovery work without widgets.
-If panes would get less than 160 by 84, the grid takes the space below
-the automatic voice controls.
+If panes would get less than 160 by 84, the grid takes the full content area.
 
 ## Choosing a workspace
 
@@ -239,10 +238,10 @@ They cannot change terminal cells, fonts in panes, key bindings or prompts.
 Try these complete scripts in the source tree under `examples/layout/`.
 
 - `right.lua` moves navigation to the right with agents above workspaces
-  and puts tabs below the grid. Below 700 pixels only grid, tabs and automatic voice remain.
+  and puts tabs below the grid. Below 700 pixels only the grid and tabs remain.
 - `compact.lua` uses tight rows, no workspace list, a status line and the
-  grid with automatic voice on narrow or short windows.
-- `strip.lua` puts usage across the top and voice and tabs below, without a sidebar.
+  grid on narrow or short windows.
+- `strip.lua` puts usage across the top and tabs below, without a sidebar.
 
 ## Node rules
 

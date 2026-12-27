@@ -64,13 +64,10 @@ impl Desktop {
             .track_scroll(&self.strip.scroll);
         // Resizing the rail and adding a duplicate name can both push the
         // selected tab out of view without changing its position in the list.
-        if self.master.open {
-            self.strip.shown = None;
-        }
         let mut wide = 0;
         for (i, w) in machine.spaces.iter().enumerate() {
             wide += usize::from(w.directory.is_some());
-            if w.focused && !self.master.open {
+            if w.focused {
                 let shown = (target.clone(), w.id, i, width, wide);
                 if self.strip.shown.as_ref() != Some(&shown) {
                     self.strip.scroll.scroll_to_item(i);
@@ -87,8 +84,6 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .h_full()
-            .flex()
-            .children(self.tab_gap(cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 if event.click_count() == 2 {
                     this.add_workspace(&add, cx);
@@ -131,7 +126,7 @@ impl Desktop {
         cx: &Context<'_, Self>,
     ) -> impl IntoElement {
         let id = w.id;
-        let selected = w.focused && !self.master.open;
+        let selected = w.focused;
         let drag = Drag {
             target: target.clone(),
             id,

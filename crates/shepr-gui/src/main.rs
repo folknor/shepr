@@ -106,7 +106,7 @@ impl Desktop {
         live::shot::listen(window, cx);
         Self::watch_layout(cx, source);
         let grid = Grid::new(window).geometry(
-            window_plan(&layout, &frame::Frame::new(window), false, false)
+            Plan::new(&layout, frame::Frame::new(window).size, false, false)
                 .panes
                 .size,
         );
@@ -197,39 +197,6 @@ impl Desktop {
     }
 }
 
-// Layouts without a usable voice slot share the title grip. Fullscreen
-// and server decorations need a permanent row of their own instead.
-fn window_plan(layout: &Layout, frame: &frame::Frame, usage: bool, notices: bool) -> Plan {
-    let mut plan = Plan::new(layout, frame.size, usage, notices);
-    let usable = plan.widgets.iter().any(|(w, r)| {
-        *w == Widget::Voice && r.size.width >= px(180.) && r.size.height >= px(limits::TITLE_HEIGHT)
-    });
-    if usable {
-        return plan;
-    }
-    if frame.has_title() {
-        plan.widgets.retain(|(w, _)| *w != Widget::Voice);
-        return plan;
-    }
-    let height = px(limits::TITLE_HEIGHT).min(frame.size.height);
-    let mut size = frame.size;
-    size.height -= height;
-    plan = Plan::new(layout, size, usage, notices);
-    plan.widgets.retain(|(w, _)| *w != Widget::Voice);
-    plan.panes.origin.y += height;
-    for (_, r) in &mut plan.widgets {
-        r.origin.y += height;
-    }
-    plan.widgets.push((
-        Widget::Voice,
-        Bounds::new(
-            gpui::point(px(0.), px(0.)),
-            gpui::size(frame.size.width, height),
-        ),
-    ));
-    plan
-}
-
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if self.display.detached {
@@ -242,46 +209,22 @@ impl Render for Desktop {
             .destination()
             .filter(|d| d.collapsed)
             .map(|_| menus::compact_layout(&self.layout));
-        let plan = window_plan(
+        let plan = Plan::for_view(
             compact.as_ref().unwrap_or(&self.layout),
-            &frame,
+            frame.size,
             !self.display.accounts.is_empty(),
             !self.dismissed_startup && !self.display.startup.is_empty(),
+            self.master.open,
         );
-        let title_voice =
-            !plan.widgets.iter().any(|(w, _)| *w == Widget::Voice) && self.display.dialog.is_none();
         let content = self.content(&frame, plan, window, cx);
-        let title_voice = title_voice && !self.voice.idle();
         let title = frame.has_title().then(|| {
             Bounds::new(
                 gpui::point(frame.origin.x, frame.origin.y - px(limits::TITLE_HEIGHT)),
                 gpui::size(frame.size.width, px(limits::TITLE_HEIGHT)),
             )
         });
-        let root = frame.draw(content, title_voice.then_some(self), window, cx);
+        let root = frame.draw(content, window, cx);
         self.with_shot(root, cx).when_some(title, |root, title| {
-            // Intercept the built-in grip's press before its immediate move.
-            // Match Frame::draw's button slots and reserved name width.
-            let buttons = cx
-                .button_layout()
-                .unwrap_or_else(gpui::WindowButtonLayout::linux_default);
-            let controls = window.window_controls();
-            let button_width = |side: &[Option<gpui::WindowButton>]| {
-                side.iter()
-                    .flatten()
-                    .filter(|button| match button {
-                        gpui::WindowButton::Maximize => controls.maximize,
-                        gpui::WindowButton::Minimize => controls.minimize,
-                        gpui::WindowButton::Close => true,
-                    })
-                    .fold(px(0.), |width, _| width + px(36.))
-            };
-            let start = title.left() + button_width(&buttons.left);
-            let mut end = title.right() - button_width(&buttons.right);
-            if title_voice {
-                end = end.min(start + px(72.));
-            }
-            let grip = move |point: Point<gpui::Pixels>| point.x >= start && point.x < end;
             // The very first motion can already be outside the window.
             // Listen during capture without requiring a hovered hitbox.
             let gesture = std::rc::Rc::clone(&self.title_gesture);
@@ -292,7 +235,7 @@ impl Render for Desktop {
                         |_, _, _| (),
                         move |_, (), window, _| {
                             let down = std::rc::Rc::clone(&gesture);
-                            window.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, _, cx| {
+                            window.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, _, _| {
                                 if !phase.capture() || e.button != gpui::MouseButton::Left {
                                     return;
                                 }
@@ -300,9 +243,6 @@ impl Render for Desktop {
                                 down.set(TitleGesture::Idle);
                                 if title.contains(&e.position) {
                                     down.set(TitleGesture::Pressed(e.position));
-                                    if grip(e.position) {
-                                        cx.stop_propagation();
-                                    }
                                 }
                             });
                             let motion = std::rc::Rc::clone(&gesture);
@@ -317,22 +257,12 @@ impl Render for Desktop {
                                     cx.stop_propagation();
                                 }
                             });
-                            window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, w, cx| {
+                            window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
                                 if !phase.capture() || e.button != gpui::MouseButton::Left {
                                     return;
                                 }
-                                match gesture.take() {
-                                    TitleGesture::Moving => cx.stop_propagation(),
-                                    TitleGesture::Pressed(start) if grip(start) => {
-                                        if controls.maximize
-                                            && e.click_count == 2
-                                            && start == e.position
-                                        {
-                                            w.zoom_window();
-                                        }
-                                        cx.stop_propagation();
-                                    }
-                                    _ => {}
+                                if matches!(gesture.take(), TitleGesture::Moving) {
+                                    cx.stop_propagation();
                                 }
                             });
                         },
@@ -373,7 +303,7 @@ impl Desktop {
         let viewport = frame.size;
         self.live.viewport = viewport;
         let grid = metrics.geometry(plan.panes.size);
-        if grid != self.grid {
+        if visible && grid != self.grid {
             self.grid = grid;
             let _result = self.actions.send(Action::Resize(grid));
         }
@@ -401,18 +331,11 @@ impl Desktop {
                 .overflow_hidden()
                 .bg(rgb(style.chrome))
         };
-        // Approval and connection prompts replace the Lua tree, including
-        // any custom voice placement. Keep a fixed row above their content.
         if prompt || (self.master.open && self.reviewing()) {
-            plan.widgets.retain(|(w, _)| *w == Widget::Voice);
+            plan.widgets.clear();
             plan.panes = Bounds::new(gpui::point(px(0.), px(0.)), viewport);
-            if let Some((_, bounds)) = plan.widgets.first_mut() {
-                let height = px(limits::TITLE_HEIGHT).min(viewport.height);
-                *bounds = Bounds::new(plan.panes.origin, gpui::size(viewport.width, height));
-                plan.panes.origin.y += height;
-                plan.panes.size.height -= height;
-            }
         }
+        let feedback = self.dictation_feedback(plan.panes, &metrics, cx);
         let mut startup = true;
         for (widget, bounds) in plan.widgets {
             if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
@@ -424,7 +347,6 @@ impl Desktop {
                     let scroll = self.scrolls.entry(widget).or_default().clone();
                     d.child(self.sidebar(cx, widget, &scroll))
                 }
-                Widget::Voice => d.child(self.voice_strip(bounds.size.width, cx)),
                 Widget::Tabs => d.child(self.tabs(bounds.size.width, cx)),
                 Widget::Usage => d.child(usage::usage(
                     &self.display.accounts,
@@ -447,21 +369,20 @@ impl Desktop {
                     )
                 }
                 Widget::Master => d.child(self.master_entry(cx)),
-                Widget::Panes => continue,
+                Widget::Voice | Widget::Panes => continue,
             };
             root = root.child(child);
         }
         if prompt {
             root = root.child(slot(plan.panes).child(self.panes(metrics, cx, true)));
-            return self.with_voice(self.with_layout_error(root, viewport), cx);
+            return self.with_voice(
+                self.with_layout_error(root.children(feedback), viewport),
+                cx,
+            );
         }
         if self.master.open {
-            root = root.child(slot(plan.panes).child(self.chat(
-                frame.origin + plan.panes.origin,
-                true,
-                plan.panes.size,
-                cx,
-            )));
+            let chat = self.chat(frame.origin + plan.panes.origin, false, plan.panes.size, cx);
+            root = root.child(slot(plan.panes).child(self.chat_feedback(chat, feedback)));
             if let Some(text) = message {
                 root = root.child(
                     div()
@@ -475,7 +396,9 @@ impl Desktop {
                 );
             }
         } else {
-            root = root.child(slot(plan.panes).child(self.panes(metrics, cx, startup)));
+            root = root
+                .child(slot(plan.panes).child(self.panes(metrics, cx, startup)))
+                .children(feedback);
         }
         let root = self.with_menus(root, cx);
         let root = self.with_voice(self.with_layout_error(root, viewport), cx);

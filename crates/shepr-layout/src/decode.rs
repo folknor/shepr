@@ -148,7 +148,7 @@ impl Tree {
             b"master" => Widget::Master,
             b"notices" => Widget::Notices,
             _ => bail!(
-                "{path}: unknown widget '{}', expected sidebar, machines, workspaces, agents, tabs, voice, panes, status, usage, master or notices",
+                "{path}: unknown widget '{}', expected sidebar, machines, workspaces, agents, tabs, panes, status, usage, master or notices",
                 label(name)
             ),
         };

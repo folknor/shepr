@@ -3,7 +3,6 @@ return {
     column = {
         { widget = "usage", px = 96 },
         "panes",
-        { widget = "voice", px = 30 },
         { widget = "tabs", px = 34 },
     },
 }
