@@ -1605,6 +1605,22 @@ fn current_codex_prompt_start(content: &str) -> Option<usize> {
     prompt_start
 }
 
+/// Positive evidence only. A hint indistinguishable from a draft also
+/// leaves Enter to the owner. Check the live tail, never scrollback.
+pub fn empty_agent_prompt(agent: Agent, screen: &str) -> bool {
+    match agent {
+        Agent::Claude => {
+            claude_prompt_box_body(screen).is_some_and(|body| body.trim() == "\u{276f}")
+        }
+        Agent::Codex => current_codex_prompt_start(screen).is_some_and(|start| {
+            let mut lines = screen[start..].lines();
+            lines.next().is_some_and(|line| line.trim() == "\u{203a}")
+                && lines.next().is_none_or(|line| line.trim().is_empty())
+        }),
+        _ => false,
+    }
+}
+
 fn codex_prompt_line(line: &str) -> bool {
     line == "›" || line.starts_with("› ")
 }

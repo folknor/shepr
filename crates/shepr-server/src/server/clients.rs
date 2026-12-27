@@ -778,7 +778,8 @@ impl ClientConnection {
                 }
                 | ClientPaneInputEvent::TextCommit(_)
                 | ClientPaneInputEvent::Mouse { .. }
-                | ClientPaneInputEvent::Paste(_) => {}
+                | ClientPaneInputEvent::Paste(_)
+                | ClientPaneInputEvent::Dictation(_) => {}
             }
         }
     }

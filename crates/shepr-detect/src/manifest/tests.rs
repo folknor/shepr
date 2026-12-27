@@ -657,6 +657,18 @@ const CLAUDE_BACKGROUND_AGENT_DONE: &str = "\
 ";
 
 #[test]
+fn dictation_recognises_a_working_prompt_and_preserves_an_existing_draft() {
+    assert!(empty_agent_prompt(
+        Agent::Claude,
+        CLAUDE_BACKGROUND_AGENT_RUNNING
+    ));
+    assert!(!empty_agent_prompt(
+        Agent::Claude,
+        CLAUDE_BACKGROUND_AGENT_DONE
+    ));
+}
+
+#[test]
 fn claude_background_agent_list_keeps_the_pane_working_without_a_title_spinner() {
     let claude = bundled_loaded(Agent::Claude);
     // The spinner shows while the subagent generates and wins on its own.
@@ -1642,5 +1654,29 @@ fn fallback_reason_spellings_round_trip() {
                 .expect("deserialize enum"),
             *value
         );
+    }
+}
+
+#[test]
+fn require_an_empty_current_prompt() {
+    let rule = "\u{2500}".repeat(28);
+    for body in ["\u{276f} draft", "\u{276f}\n  second line", "1. Yes"] {
+        assert!(!empty_agent_prompt(
+            Agent::Claude,
+            &format!("{rule}\n{body}\n{rule}")
+        ));
+    }
+    assert!(empty_agent_prompt(
+        Agent::Claude,
+        &format!("{rule}\n\u{276f} \n{rule}")
+    ));
+    assert!(empty_agent_prompt(Agent::Codex, "\u{203a} \n\n  model"));
+    for body in [
+        "$ ",
+        "\u{203a} draft",
+        "\u{203a}\n  second line",
+        "\u{203a}\n\n\u{2022} response",
+    ] {
+        assert!(!empty_agent_prompt(Agent::Codex, body));
     }
 }

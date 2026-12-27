@@ -406,6 +406,10 @@ impl PaneTerminalCore {
         self.detection_seq
     }
 
+    pub(super) fn unchanged_prompt(&self, revision: ContentRevision) -> bool {
+        self.content_revision == revision && !self.terminal.sync_update_buffering()
+    }
+
     fn sync_state(&self) -> SyncState {
         if self.terminal.sync_update_buffering() {
             SyncState::Active

@@ -296,6 +296,7 @@ pub enum ClientPaneInputEvent {
         lines: u16,
     },
     Paste(String),
+    Dictation(String),
 }
 
 /// Messages sent from the client to the server over the client protocol socket.

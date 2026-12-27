@@ -243,6 +243,57 @@ pub(super) fn apply_client_pane_input_events(
     }
 }
 
+pub(super) fn dictate(
+    runtime: &shepr_mux::pane::PaneRuntime,
+    text: &str,
+    agent: Option<shepr_agent::Agent>,
+    state: shepr_agent::AgentState,
+) -> Result<SurfaceChange, PaneInputFailures> {
+    use shepr_agent::AgentState;
+    let mut failures = PaneInputFailures::default();
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    if text.trim().is_empty() {
+        return Ok(failures.surface_change());
+    }
+    failures.changed = runtime.scroll_reset().is_changed();
+    let revision = runtime.read().content_revision();
+    let submit = agent.is_some_and(|agent| {
+        if !matches!(state, AgentState::Idle | AgentState::Working) {
+            return false;
+        }
+        // A shell can already be back before the next detection tick.
+        let Some(group) = runtime
+            .child_pid()
+            .and_then(shepr_platform::foreground_process_group_id)
+        else {
+            return false;
+        };
+        let Some(job) = shepr_platform::foreground_group_leader_job(group) else {
+            return false;
+        };
+        if shepr_detect::identify_agent_in_job(&job).map(|(a, _)| a) != Some(agent) {
+            return false;
+        }
+        let Ok(input) = runtime.read().agent_detection_inputs() else {
+            return false;
+        };
+        shepr_detect::manifest::empty_agent_prompt(agent, &input.screen_text)
+            && shepr_detect::detect_agent_with_osc(
+                Some(agent),
+                &input.screen_text,
+                input.osc_title.as_deref(),
+                input.osc_progress.as_deref(),
+            )
+            .state()
+                != AgentState::Blocked
+    });
+    if let Err(e) = runtime.try_send_dictation(text, revision.filter(|_| submit)) {
+        failures.errors.push(send_error(&e, InputKind::Paste));
+        return Err(failures);
+    }
+    Ok(failures.surface_change())
+}
+
 fn apply_client_pane_input_event(
     runtime: &shepr_mux::pane::PaneRuntime,
     event: &ClientPaneInputEvent,
@@ -286,6 +337,9 @@ fn apply_client_pane_input_event(
             *lines,
             changed,
         ),
+        ClientPaneInputEvent::Dictation(_) => {
+            Err(PaneInputError::Other("dictation must arrive alone".into()))
+        }
         ClientPaneInputEvent::Paste(text) => {
             *changed |= runtime.scroll_reset().is_changed();
             send_paste(runtime, text.clone(), InputKind::Paste)
@@ -467,6 +521,51 @@ mod tests {
         assert_eq!(failures.surface_change(), SurfaceChange::Changed);
         assert_eq!(failures.dropped_for_backpressure(), 1);
         assert_eq!(runtime.scroll_reset(), SurfaceChange::Unchanged);
+    }
+
+    #[tokio::test]
+    async fn dictation_has_one_queue_slot_and_redraw_revokes_enter() {
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
+                40,
+                5,
+                0,
+                b"\x1b[?2004h",
+                1,
+            );
+        let revision = runtime.read().content_revision();
+        runtime
+            .try_send_dictation("hello".into(), revision)
+            .expect("send");
+        assert_eq!(
+            rx.try_recv().expect("one write"),
+            Bytes::from_static(b"\x1b[200~hello\x1b[201~\r")
+        );
+        runtime.test_process_pty_bytes(b"Allow?");
+        runtime
+            .try_send_dictation("hello".into(), revision)
+            .expect("paste");
+        assert_eq!(
+            rx.try_recv().expect("paste only"),
+            Bytes::from_static(b"\x1b[200~hello\x1b[201~")
+        );
+        for state in [
+            shepr_agent::AgentState::Unknown,
+            shepr_agent::AgentState::Blocked,
+            shepr_agent::AgentState::Idle,
+        ] {
+            dictate(
+                &runtime,
+                "hello\r\n",
+                Some(shepr_agent::Agent::Claude),
+                state,
+            )
+            .expect("no live foreground agent");
+            assert_eq!(
+                rx.try_recv().expect("no enter"),
+                Bytes::from_static(b"\x1b[200~hello\x1b[201~")
+            );
+        }
     }
 
     #[tokio::test]

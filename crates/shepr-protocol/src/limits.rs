@@ -87,7 +87,11 @@ impl crate::ClientPaneInputEvent {
                 lines,
                 ..
             } => usize::from((*lines).max(1)),
-            Self::Key { .. } | Self::TextCommit(_) | Self::Mouse { .. } | Self::Paste(_) => 1,
+            Self::Key { .. }
+            | Self::TextCommit(_)
+            | Self::Mouse { .. }
+            | Self::Paste(_)
+            | Self::Dictation(_) => 1,
         }
     }
 
@@ -97,7 +101,7 @@ impl crate::ClientPaneInputEvent {
     pub fn text_bytes(&self) -> usize {
         match self {
             Self::Key { generated_text, .. } => generated_text.as_ref().map_or(0, String::len),
-            Self::TextCommit(text) | Self::Paste(text) => text.len(),
+            Self::TextCommit(text) | Self::Paste(text) | Self::Dictation(text) => text.len(),
             Self::Mouse { .. } => 0,
         }
     }

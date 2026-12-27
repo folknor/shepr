@@ -44,6 +44,31 @@ impl PaneRuntime {
         self.try_send_bytes(self.paste_payload(text))
     }
 
+    /// One queue admission, with Enter outside the bracketed paste.
+    pub fn try_send_dictation(
+        &self,
+        text: String,
+        submit: Option<ContentRevision>,
+    ) -> Result<(), shepr_pty::ChildIoSendError> {
+        let payload = self.paste_payload(text);
+        let Some(revision) = submit else {
+            return self.try_send_bytes(payload);
+        };
+        let mut bytes = payload.to_vec();
+        bytes.extend(self.encode_terminal_key(shepr_term::key::TerminalKey::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        )));
+        // PTY parsing runs concurrently with the server. A redraw during
+        // recognition of the prompt revokes Enter, even for the same agent.
+        let core = self.terminal.core.lock();
+        if core.as_ref().is_ok_and(|c| c.unchanged_prompt(revision)) {
+            self.try_send_bytes(bytes.into())
+        } else {
+            self.try_send_bytes(payload)
+        }
+    }
+
     pub(super) fn paste_payload(&self, text: String) -> Bytes {
         let bracketed = self.read().bracketed_paste_enabled();
         let payload = if bracketed {
