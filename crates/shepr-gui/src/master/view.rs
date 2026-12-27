@@ -7,6 +7,14 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use shepr_api::schema::master::{Action, AgentLink};
 use shepr_protocol::AgentStatus;
 
+fn local_time(seconds: u64) -> Option<jiff::Zoned> {
+    Some(
+        jiff::Timestamp::from_second(seconds.try_into().ok()?)
+            .ok()?
+            .to_zoned(jiff::tz::TimeZone::system()),
+    )
+}
+
 fn status(state: State) -> AgentStatus {
     match state {
         State::Idle => AgentStatus::Idle,
@@ -351,6 +359,10 @@ impl Desktop {
                 );
         }
         let block = || div().flex_none().w_full().max_w(px(840.));
+        let latest = t
+            .events
+            .iter()
+            .rposition(|e| matches!(e, Event::Answer { .. }));
         for (i, event) in t.events.iter().enumerate() {
             let body = match event {
                 Event::Owner { text } => div().flex().justify_end().w_full().child(
@@ -387,7 +399,30 @@ impl Desktop {
                 }
                 Event::Report { .. } => continue,
             };
-            list = list.child(block().child(body));
+            let mut message = block().group("message").child(body);
+            if let Some(time) = t.times.get(i).copied().flatten().and_then(local_time) {
+                let short = time.strftime("%H:%M").to_string();
+                let full = time.strftime("%Y-%m-%d %H:%M:%S %:z").to_string();
+                message = message.child(
+                    div()
+                        .flex()
+                        .when(matches!(event, Event::Owner { .. }), Div::justify_end)
+                        .child(
+                            muted(style)
+                                .id(("time", start + i))
+                                .text_size(px(11.))
+                                .line_height(px(15.))
+                                .when(latest != Some(i), |d| {
+                                    d.opacity(0.).group_hover("message", |s| s.opacity(1.))
+                                })
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| crate::sidebar::Hint(full.clone())).into()
+                                })
+                                .child(short),
+                        ),
+                );
+            }
+            list = list.child(message);
         }
         if !t.stream.is_empty() {
             list = list

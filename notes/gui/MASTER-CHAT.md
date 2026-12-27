@@ -11,3 +11,10 @@ Event times are optional Unix seconds in page order.
 
 Inspected Bash, Nano and a stand-in reply in Xvfb on bygg. Pictures
 under `.reports/gui/MASTER-CHAT` stay private.
+
+## Times
+
+Use jiff, already in the dependency graph, for the window's time zone.
+Reserve a small line below each dated message. Show the last answer
+time on the page and reveal the others on hover. The tooltip includes
+the local date, seconds and offset.

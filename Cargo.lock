@@ -5187,6 +5187,7 @@ dependencies = [
  "async-io",
  "gpui",
  "gpui_platform",
+ "jiff",
  "png",
  "pulldown-cmark",
  "serde_json",

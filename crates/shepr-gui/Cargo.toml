@@ -10,6 +10,7 @@ publish = false
 async-io.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+jiff.workspace = true
 png.workspace = true
 pulldown-cmark.workspace = true
 serde_json.workspace = true
