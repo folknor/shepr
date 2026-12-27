@@ -1,3 +1,4 @@
+use super::selection::Document;
 use super::{Chat, Desktop, Event, State, markdown};
 use crate::{
     sidebar::{dot, line, muted, title},
@@ -148,8 +149,10 @@ impl Desktop {
         i: usize,
         action: &Action,
         approval: bool,
+        doc: &mut Document,
         cx: &Context<'_, Self>,
     ) -> Div {
+        let event = t.end - t.events.len() + i;
         let (label, prompt) = action.description();
         let style = self.chat_style();
         let next = t.events.get(i + 1);
@@ -180,8 +183,10 @@ impl Desktop {
             .when(!decision.is_empty(), |d| {
                 d.child(div().text_color(rgb(self.accent())).child(decision))
             })
-            .child(label)
-            .when_some(prompt, |d, text| d.child(text.to_owned()));
+            .child(doc.plain(event, label, &t.selection))
+            .when_some(prompt, |d, text| {
+                d.child(doc.plain(event, text.to_owned(), &t.selection))
+            });
         if !approval
             && matches!(next, Some(Event::Answer { .. }))
             && matches!(
@@ -293,9 +298,17 @@ impl Desktop {
                     ),
             );
             if expanded {
-                row = row.child(muted(style).child(format!("{output:#}")));
+                row = row.child(muted(style).child(doc.plain(
+                    event,
+                    format!("{output:#}"),
+                    &t.selection,
+                )));
                 if let Some((_, r)) = pair {
-                    row = row.child(muted(style).child(format!("{r:#}")));
+                    row = row.child(muted(style).child(doc.plain(
+                        event,
+                        format!("{r:#}"),
+                        &t.selection,
+                    )));
                 }
             }
         }
@@ -304,6 +317,7 @@ impl Desktop {
 
     fn transcript(&self, t: &Chat, cx: &Context<'_, Self>) -> impl IntoElement {
         let style = self.chat_style();
+        let mut doc = Document::default();
         let mut list = div()
             .id("messages")
             .flex_1()
@@ -364,41 +378,45 @@ impl Desktop {
             .iter()
             .rposition(|e| matches!(e, Event::Answer { .. }));
         for (i, event) in t.events.iter().enumerate() {
-            let body = match event {
-                Event::Owner { text } => div().flex().justify_end().w_full().child(
-                    div()
-                        .max_w(gpui::relative(0.9))
-                        .rounded_lg()
-                        .px_3()
-                        .py_2()
-                        .bg(rgb(0x273d55))
-                        .child(text.clone()),
-                ),
-                Event::Answer { text } => markdown::answer(
-                    t.answers
-                        .borrow_mut()
-                        .entry(t.end - t.events.len() + i)
-                        .or_insert_with(|| markdown::parse(text)),
-                    self.accent(),
-                ),
-                Event::Approval { .. }
-                    if matches!(t.events.get(i + 1), Some(Event::Running { .. })) =>
-                {
-                    continue;
-                }
-                Event::Approval { .. } if i + 1 == t.events.len() && t.latest() => continue,
-                Event::Approval { action } => self.action_row(t, i, action, true, cx),
-                Event::Running {
-                    action: Action::Wait { .. },
-                } if i >= 2 && receipt(&t.events[i - 2..]).is_some() => continue,
-                Event::Running { action } => self.action_row(t, i, action, false, cx),
-                Event::Denied if i > 0 => continue,
-                Event::Denied => muted(style).child("Denied"),
-                Event::Fault { message } => {
-                    div().text_color(rgb(style.blocked)).child(message.clone())
-                }
-                Event::Report { .. } => continue,
-            };
+            let body =
+                match event {
+                    Event::Owner { text } => div().flex().justify_end().w_full().child(
+                        div()
+                            .max_w(gpui::relative(0.9))
+                            .rounded_lg()
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(0x273d55))
+                            .child(doc.plain(start + i, text.clone(), &t.selection)),
+                    ),
+                    Event::Answer { text } => markdown::answer(
+                        t.answers
+                            .borrow_mut()
+                            .entry(t.end - t.events.len() + i)
+                            .or_insert_with(|| markdown::parse(text)),
+                        self.accent(),
+                        &mut doc,
+                        start + i,
+                        &t.selection,
+                    ),
+                    Event::Approval { .. }
+                        if matches!(t.events.get(i + 1), Some(Event::Running { .. })) =>
+                    {
+                        continue;
+                    }
+                    Event::Approval { .. } if i + 1 == t.events.len() && t.latest() => continue,
+                    Event::Approval { action } => self.action_row(t, i, action, true, &mut doc, cx),
+                    Event::Running {
+                        action: Action::Wait { .. },
+                    } if i >= 2 && receipt(&t.events[i - 2..]).is_some() => continue,
+                    Event::Running { action } => self.action_row(t, i, action, false, &mut doc, cx),
+                    Event::Denied if i > 0 => continue,
+                    Event::Denied => muted(style).child("Denied"),
+                    Event::Fault { message } => div()
+                        .text_color(rgb(style.blocked))
+                        .child(doc.plain(start + i, message.clone(), &t.selection)),
+                    Event::Report { .. } => continue,
+                };
             let mut message = block().group("message").child(body);
             if let Some(time) = t.times.get(i).copied().flatten().and_then(local_time) {
                 let short = time.strftime("%H:%M").to_string();
@@ -425,8 +443,13 @@ impl Desktop {
             list = list.child(message);
         }
         if !t.stream.is_empty() {
-            list = list
-                .child(block().child(markdown::answer(&markdown::parse(&t.stream), self.accent())));
+            list = list.child(block().child(markdown::answer(
+                &markdown::parse(&t.stream),
+                self.accent(),
+                &mut doc,
+                t.end,
+                &t.selection,
+            )));
         }
         if t.latest() && t.state() == State::Working {
             list = list.child(
@@ -439,7 +462,7 @@ impl Desktop {
                 )),
             );
         }
-        list
+        doc.bind(list, cx)
     }
 
     pub(crate) fn reviewing(&self) -> bool {

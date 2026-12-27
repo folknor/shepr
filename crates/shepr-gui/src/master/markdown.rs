@@ -1,12 +1,18 @@
 //! CommonMark text runs. Links show their destination, never open it.
-use gpui::{Div, FontStyle, FontWeight, HighlightStyle, StyledText, div, prelude::*, px, rgb};
+use gpui::{Div, FontStyle, FontWeight, HighlightStyle, div, prelude::*, px, rgb};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 pub(super) type Answer = Vec<Event<'static>>;
 pub(super) fn parse(text: &str) -> Answer {
     Parser::new(text).map(Event::into_static).collect()
 }
-pub(super) fn answer(events: &[Event<'_>], accent: u32) -> Div {
+pub(super) fn answer(
+    events: &[Event<'_>],
+    accent: u32,
+    doc: &mut super::selection::Document,
+    event_id: usize,
+    selection: &super::selection::Selection,
+) -> Div {
     let mut body = div().flex().flex_col().gap_1().w_full();
     let mut line = String::new();
     let mut runs = vec![];
@@ -71,15 +77,20 @@ pub(super) fn answer(events: &[Event<'_>], accent: u32) -> Div {
                 line.push_str(&s);
                 runs.push((start..line.len(), style));
             }
-            Event::SoftBreak => line.push(' '),
-            Event::HardBreak => line.push('\n'),
+            Event::SoftBreak | Event::HardBreak => line.push('\n'),
             Event::Rule => body = body.child(div().h(px(1.)).bg(rgb(0x34404e))),
             Event::End(
                 TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_) | TagEnd::CodeBlock,
             ) => {
                 if !line.is_empty() {
-                    let text = StyledText::new(std::mem::take(&mut line))
-                        .with_highlights(std::mem::take(&mut runs));
+                    let text = doc.text(
+                        event_id,
+                        std::mem::take(&mut line),
+                        std::mem::take(&mut runs),
+                        vec![],
+                        "\n",
+                        selection,
+                    );
                     body = body.child(
                         div()
                             .flex_none()

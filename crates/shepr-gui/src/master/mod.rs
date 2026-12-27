@@ -1,6 +1,7 @@
 //! Window draft and scroll position. The server owns every committed event.
 mod markdown;
 mod review;
+mod selection;
 mod view;
 use crate::{Desktop, limits};
 use gpui::{Context, Keystroke, ScrollHandle};
@@ -20,6 +21,7 @@ struct Chat {
     id: String,
     events: Vec<Event>,
     times: Vec<Option<u64>>,
+    selection: selection::Selection,
     summary: Option<Conversation>,
     end: usize,
     before: Option<usize>,
@@ -56,6 +58,7 @@ impl Chat {
         self.painted_approval.set(None);
         self.events.clear();
         self.times.clear();
+        self.selection = Default::default();
         self.end = 0;
         self.stream.clear();
         self.expanded.clear();
@@ -496,6 +499,9 @@ impl Master {
             }
             "enter" | "return" if m.shift => chat.insert("\n"),
             "enter" | "return" if !repeat => self.send(),
+            "c" if m.control && !m.alt && !chat.selection.text.is_empty() => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(chat.selection.text.clone()));
+            }
             "v" if m.control => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     chat.insert(&text);
