@@ -9,11 +9,11 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use shepr_api::schema::master::Action;
 use shepr_protocol::AgentStatus;
 
-pub(super) fn local_time(seconds: u64) -> Option<jiff::Zoned> {
+pub(super) fn local_time(seconds: u64) -> Option<jiff::ZonedDateTime> {
     Some(
         jiff::Timestamp::from_second(seconds.try_into().ok()?)
             .ok()?
-            .to_zoned(jiff::tz::TimeZone::system()),
+            .to_zoned_datetime(jiff::tz::TimeZone::system()),
     )
 }
 
