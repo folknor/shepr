@@ -241,6 +241,7 @@ impl Service {
                 }));
             }
             Command::Session { id, .. }
+            | Command::Turns { id, .. }
             | Command::Recent { id, .. }
             | Command::Read { id, .. }
             | Command::Say { id, .. }
@@ -269,6 +270,14 @@ impl Service {
                 } else {
                     (revision, choice)
                 }
+            }
+            Command::Turns { after, before, .. } => {
+                if after > before || before > conversation.revision || before - after > 8192 {
+                    return Ok(invalid("invalid turn range"));
+                }
+                return Ok(Ok(ResponseResult::MasterTurns {
+                    rows: self.history.owners(after, before),
+                }));
             }
             Command::Recent { before, .. } => {
                 if before == 0 || before > conversation.revision {

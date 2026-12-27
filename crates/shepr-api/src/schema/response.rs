@@ -64,6 +64,9 @@ pub enum ResponseResult {
         conversation: super::master::Conversation,
     },
     MasterPage(super::master::Page),
+    MasterTurns {
+        rows: Vec<usize>,
+    },
     DriveList {
         workspaces: Vec<super::DriveWorkspace>,
     },

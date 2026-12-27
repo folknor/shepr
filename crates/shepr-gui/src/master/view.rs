@@ -8,7 +8,7 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use shepr_api::schema::master::{Action, AgentLink};
 use shepr_protocol::AgentStatus;
 
-fn local_time(seconds: u64) -> Option<jiff::Zoned> {
+pub(super) fn local_time(seconds: u64) -> Option<jiff::Zoned> {
     Some(
         jiff::Timestamp::from_second(seconds.try_into().ok()?)
             .ok()?
@@ -25,7 +25,13 @@ fn status(state: State) -> AgentStatus {
 }
 
 // A wait belongs to a send only when all three identifiers agree.
-fn receipt(events: &[Event]) -> Option<(&serde_json::Value, &serde_json::Value)> {
+fn receipt(t: &Chat, i: usize) -> Option<(&serde_json::Value, &serde_json::Value)> {
+    let events = [
+        t.event(i)?,
+        t.event(i + 1)?,
+        t.event(i + 2)?,
+        t.event(i + 3)?,
+    ];
     let [
         Event::Running {
             action: Action::Start { .. } | Action::Prompt { .. },
@@ -40,7 +46,6 @@ fn receipt(events: &[Event]) -> Option<(&serde_json::Value, &serde_json::Value)>
                 },
         },
         Event::Report { output: result, .. },
-        ..,
     ] = events
     else {
         return None;
@@ -157,18 +162,18 @@ impl Desktop {
         doc: &mut Document,
         cx: &Context<'_, Self>,
     ) -> Div {
-        let event = t.end - t.events.len() + i;
+        let event = i;
         let (label, prompt) = action.description();
         let style = self.chat_style();
-        let next = t.events.get(i + 1);
-        let previous = i.checked_sub(1).and_then(|n| t.events.get(n));
+        let next = t.event(i + 1);
+        let previous = i.checked_sub(1).and_then(|n| t.event(n));
         let decision = if approval && matches!(next, Some(Event::Denied)) {
             "Denied"
         } else if !approval && matches!(previous, Some(Event::Approval { .. })) {
             "Approved"
         } else if approval {
             "Proposal"
-        } else if next.is_none() && t.latest() {
+        } else if i + 1 == t.end && t.latest() {
             "Running"
         } else {
             ""
@@ -203,7 +208,7 @@ impl Desktop {
                     }
             )
         {
-            let revision = t.end - t.events.len() + i + 1;
+            let revision = i + 1;
             let id = t.id.clone();
             let visible = t.private_output.as_ref().filter(|(r, _)| *r == revision);
             let hide = visible.is_some();
@@ -264,7 +269,7 @@ impl Desktop {
         }
         if let Some(Event::Report { output, started }) = next {
             let expanded = t.expanded.contains(&i);
-            let pair = receipt(&t.events[i..]);
+            let pair = receipt(t, i);
             let outcome = pair.map_or(output, |(_, r)| r);
             let result = outcome["outcome"]
                 .as_str()
@@ -323,55 +328,16 @@ impl Desktop {
         row
     }
 
-    fn transcript(&self, t: &Chat, cx: &Context<'_, Self>) -> impl IntoElement {
+    pub(super) fn message_row(&self, i: usize, doc: &mut Document, cx: &Context<'_, Self>) -> Div {
+        let t = &self.master.chat;
         let style = self.chat_style();
-        let mut doc = Document::default();
         let mut list = div()
-            .id("messages")
-            .flex_1()
-            .min_h_0()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&t.scroll)
             .flex()
             .flex_col()
             .items_center()
-            .gap_3()
             .px_5()
-            .py_4();
-        let start = t.end - t.events.len();
-        if start > 0 {
-            list = list.child(
-                muted(style)
-                    .id("older")
-                    .role(gpui::Role::Button)
-                    .aria_label("Earlier messages")
-                    .cursor_pointer()
-                    .child("Earlier messages")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let m = &mut this.master;
-                        m.chat.before = Some(start);
-                        m.refresh();
-                        cx.notify();
-                    })),
-            );
-        }
-        if t.before.is_some() {
-            list = list.child(
-                div()
-                    .id("latest")
-                    .role(gpui::Role::Button)
-                    .aria_label("Back to latest")
-                    .cursor_pointer()
-                    .child("Back to latest")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let m = &mut this.master;
-                        m.chat.before = None;
-                        m.refresh();
-                        cx.notify();
-                    })),
-            );
-        }
+            .pt_3();
         if t.events.is_empty() && !t.pending && t.latest() && t.summary.is_some() {
             list = list
                 .child(
@@ -389,67 +355,63 @@ impl Desktop {
             .events
             .iter()
             .rposition(|e| matches!(e, Event::Answer { .. }));
-        for (i, event) in t.events.iter().enumerate() {
-            let body =
-                match event {
-                    Event::NewSession | Event::Recovered => {
-                        let time = t
-                            .times
-                            .get(i)
-                            .copied()
-                            .flatten()
-                            .and_then(local_time)
-                            .map_or_else(String::new, |t| t.strftime("%H:%M").to_string());
-                        let label = if matches!(event, Event::Recovered) {
-                            "Claude could not resume. Starting a new session with a short recap."
-                        } else {
-                            "New session"
-                        };
-                        muted(style)
-                            .border_t_1()
-                            .border_color(rgb(style.muted))
-                            .child(format!("{label}   {time}"))
-                    }
-                    Event::Compacted => muted(style).child("Claude compacted the conversation."),
-                    Event::Owner { text } => div().flex().justify_end().w_full().child(
-                        div()
-                            .max_w(gpui::relative(0.9))
-                            .rounded_lg()
-                            .px_3()
-                            .py_2()
-                            .bg(rgb(0x273d55))
-                            .child(doc.plain(start + i, text.clone(), &t.selection)),
-                    ),
-                    Event::Answer { text } => markdown::answer(
-                        t.answers
-                            .borrow_mut()
-                            .entry(t.end - t.events.len() + i)
-                            .or_insert_with(|| markdown::parse(text)),
-                        self.accent(),
-                        &mut doc,
-                        start + i,
-                        &t.selection,
-                    ),
-                    Event::Approval { .. }
-                        if matches!(t.events.get(i + 1), Some(Event::Running { .. })) =>
-                    {
-                        continue;
-                    }
-                    Event::Approval { .. } if i + 1 == t.events.len() && t.latest() => continue,
-                    Event::Approval { action } => self.action_row(t, i, action, true, &mut doc, cx),
-                    Event::Running {
-                        action: Action::Wait { .. },
-                    } if i >= 2 && receipt(&t.events[i - 2..]).is_some() => continue,
-                    Event::Running { action } => self.action_row(t, i, action, false, &mut doc, cx),
-                    Event::Denied if i > 0 => continue,
-                    Event::Denied => muted(style).child("Denied"),
-                    Event::Fault { message } => div()
-                        .text_color(rgb(style.blocked))
-                        .child(doc.plain(start + i, message.clone(), &t.selection)),
-                    Event::Held { .. } | Event::Continued | Event::Report { .. } => continue,
-                };
+        if let Some(event) = t.event(i) {
+            let body = match event {
+                Event::NewSession | Event::Recovered => {
+                    let time = t
+                        .time(i)
+                        .and_then(local_time)
+                        .map_or_else(String::new, |t| t.strftime("%H:%M").to_string());
+                    let label = if matches!(event, Event::Recovered) {
+                        "Claude could not resume. Starting a new session with a short recap."
+                    } else {
+                        "New session"
+                    };
+                    muted(style)
+                        .border_t_1()
+                        .border_color(rgb(style.muted))
+                        .child(format!("{label}   {time}"))
+                }
+                Event::Compacted => muted(style).child("Claude compacted the conversation."),
+                Event::Owner { text } => div().flex().justify_end().w_full().child(
+                    div()
+                        .max_w(gpui::relative(0.9))
+                        .rounded_lg()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(0x273d55))
+                        .child(doc.plain(i, text.clone(), &t.selection)),
+                ),
+                Event::Answer { text } => markdown::answer(
+                    t.answers
+                        .borrow_mut()
+                        .entry(i)
+                        .or_insert_with(|| markdown::parse(text)),
+                    self.accent(),
+                    doc,
+                    i,
+                    &t.selection,
+                ),
+                Event::Approval { .. } if matches!(t.event(i + 1), Some(Event::Running { .. })) => {
+                    return div();
+                }
+                Event::Approval { .. } if i + 1 == t.end && t.latest() => return div(),
+                Event::Approval { action } => self.action_row(t, i, action, true, doc, cx),
+                Event::Running {
+                    action: Action::Wait { .. },
+                } if i >= 2 && receipt(t, i - 2).is_some() => return div(),
+                Event::Running { action } => self.action_row(t, i, action, false, doc, cx),
+                Event::Denied if i > 0 => return div(),
+                Event::Denied => muted(style).child("Denied"),
+                Event::Fault { message } => div().text_color(rgb(style.blocked)).child(doc.plain(
+                    i,
+                    message.clone(),
+                    &t.selection,
+                )),
+                Event::Held { .. } | Event::Continued | Event::Report { .. } => return div(),
+            };
             let mut message = block().group("message").child(body);
-            if let Some(time) = t.times.get(i).copied().flatten().and_then(local_time) {
+            if let Some(time) = t.time(i).and_then(local_time) {
                 let short = time.strftime("%H:%M").to_string();
                 let full = time.strftime("%Y-%m-%d %H:%M:%S %:z").to_string();
                 message = message.child(
@@ -458,10 +420,10 @@ impl Desktop {
                         .when(matches!(event, Event::Owner { .. }), Div::justify_end)
                         .child(
                             muted(style)
-                                .id(("time", start + i))
+                                .id(("time", i))
                                 .text_size(px(11.))
                                 .line_height(px(15.))
-                                .when(latest != Some(i), |d| {
+                                .when(latest.map(|n| t.end - t.events.len() + n) != Some(i), |d| {
                                     d.opacity(0.).group_hover("message", |s| s.opacity(1.))
                                 })
                                 .tooltip(move |_, cx| {
@@ -471,13 +433,13 @@ impl Desktop {
                         ),
                 );
             }
-            list = list.child(message);
+            return list.child(message);
         }
         if !t.stream.is_empty() {
             list = list.child(block().child(markdown::answer(
                 &markdown::parse(&t.stream),
                 self.accent(),
-                &mut doc,
+                doc,
                 t.end,
                 &t.selection,
             )));
@@ -493,7 +455,7 @@ impl Desktop {
                 )),
             );
         }
-        doc.bind(list, cx)
+        list
     }
 
     pub(crate) fn reviewing(&self) -> bool {
@@ -783,8 +745,6 @@ impl Desktop {
             Some("Master unavailable. You can keep typing here.")
         } else if t.state() == State::Working {
             Some("Master is working. You can draft the next message.")
-        } else if t.before.is_some() {
-            Some("History only. Back to latest to send.")
         } else if !runtime {
             Some("Enter to send    Shift+Enter for a new line    Esc for panes")
         } else {

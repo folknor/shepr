@@ -1,11 +1,11 @@
 //! Like Sheprd's GPUI chat selection, keep logical text separate from the
-//! shaped layouts for this frame. Here the whole page is mounted at once.
+//! shaped layouts for this frame. Only painted rows register selection targets.
 use crate::Desktop;
 use gpui::{
     ClipboardItem, Context, Div, HighlightStyle, InteractiveText, MouseButton, Pixels, Point,
     StyledText, TextLayout, div, prelude::*, rgb,
 };
-use std::{ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 type Key = (usize, usize);
 type Position = (Key, usize);
@@ -22,6 +22,7 @@ pub(super) struct Selection {
 struct Target {
     key: Key,
     layout: TextLayout,
+    visible: Option<Rc<std::cell::Cell<bool>>>,
     text: String,
     separator: &'static str,
 }
@@ -53,6 +54,7 @@ impl Document {
         self.targets.push(Target {
             key,
             layout: styled.layout().clone(),
+            visible: None,
             text,
             separator,
         });
@@ -80,24 +82,77 @@ impl Document {
         self.text(event, text, vec![], vec![], "\n", selection)
     }
 
+    pub(super) fn fixed_lines(
+        &mut self,
+        height: Pixels,
+        build: impl FnOnce(&mut Self) -> Div,
+    ) -> Div {
+        // Preserve logical text for copying. Only shape the part of a
+        // fixed-height code block or table that touches the viewport.
+        let first = self.targets.len();
+        let body = build(self);
+        let visible = Rc::new(std::cell::Cell::new(false));
+        for target in &mut self.targets[first..] {
+            target.visible = Some(Rc::clone(&visible));
+        }
+        div().w_full().h(height).flex_none().child(
+            gpui::canvas(
+                move |bounds, window, cx| {
+                    if !window.content_mask().bounds.intersects(&bounds) {
+                        return None;
+                    }
+                    visible.set(true);
+                    let mut child = body.into_any_element();
+                    child.prepaint_as_root(
+                        bounds.origin,
+                        bounds.size.map(gpui::AvailableSpace::Definite),
+                        window,
+                        cx,
+                    );
+                    Some(child)
+                },
+                |_, child, window, cx| {
+                    if let Some(mut child) = child {
+                        child.paint(window, cx);
+                    }
+                },
+            )
+            .size_full(),
+        )
+    }
+
     fn nearest(&self, p: Point<Pixels>) -> Option<&Target> {
-        self.targets.iter().min_by(|a, b| {
-            let distance = |t: &Target| {
-                let r = t.layout.bounds();
-                let dx = p.x - p.x.clamp(r.left(), r.right());
-                let dy = p.y - p.y.clamp(r.top(), r.bottom());
-                f32::from(dx).hypot(f32::from(dy))
-            };
-            distance(a).total_cmp(&distance(b))
-        })
+        self.targets
+            .iter()
+            .filter(|t| t.visible.as_ref().is_none_or(|v| v.get()))
+            .min_by(|a, b| {
+                let distance = |t: &Target| {
+                    let r = t.layout.bounds();
+                    let dx = p.x - p.x.clamp(r.left(), r.right());
+                    let dy = p.y - p.y.clamp(r.top(), r.bottom());
+                    f32::from(dx).hypot(f32::from(dy))
+                };
+                distance(a).total_cmp(&distance(b))
+            })
+    }
+
+    pub(super) fn register(self, frame: Rc<RefCell<Document>>) -> impl IntoElement {
+        // GPUI measures overdraw and may visit rows in reverse. Only paint
+        // runs once per visible row in document order.
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, (), _, _| {
+                frame.borrow_mut().targets.extend(self.targets);
+            },
+        )
+        .absolute()
     }
 
     pub(super) fn bind(
-        self,
+        doc: Rc<RefCell<Self>>,
         root: gpui::Stateful<Div>,
         cx: &Context<'_, Desktop>,
     ) -> gpui::Stateful<Div> {
-        let doc = Rc::new(self);
         let down = Rc::clone(&doc);
         let up = |this: &mut Desktop,
                   _: &gpui::MouseUpEvent,
@@ -112,6 +167,7 @@ impl Document {
             MouseButton::Left,
             cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                 let s = &mut this.master.chat.selection;
+                let down = down.borrow();
                 *s = Selection::default();
                 if let Some(t) = down.nearest(e.position)
                     && t.layout.bounds().contains(&e.position)
@@ -134,6 +190,7 @@ impl Document {
         )
         .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
             let s = &mut this.master.chat.selection;
+            let doc = doc.borrow();
             if s.dragging
                 && e.pressed_button == Some(MouseButton::Left)
                 && let Some((anchor, _)) = s.span

@@ -1335,3 +1335,39 @@ fn recovery_recaps_only_this_session_and_keeps_the_active_order() {
     assert_eq!(input.matches("now").count(), 1);
     assert!(input.contains("desk"));
 }
+
+#[test]
+fn turns_index_survives_reopen_and_ignores_non_messages() {
+    let dir = ScratchDir::new("master-turns");
+    let mut app = service(&dir);
+    let id = app.history.summary().id;
+    for event in [
+        Event::Owner { text: "one".into() },
+        Event::Answer {
+            text: "done".into(),
+        },
+        Event::Denied,
+        Event::Owner { text: "two".into() },
+        Event::Answer {
+            text: "done".into(),
+        },
+    ] {
+        app.history.record(event).expect("save");
+    }
+    assert_eq!(app.history.owners(0, 3), vec![0]);
+    drop(app);
+    let mut app = service(&dir);
+    assert_eq!(app.history.owners(1, 5), vec![3]);
+    assert!(
+        app.request(Command::Turns {
+            id: id.clone(),
+            after: 2,
+            before: 1
+        })
+        .expect("response")
+        .is_err()
+    );
+    assert!(
+        matches!(app.request(Command::Turns{id,after:0,before:5}).expect("response"), Ok(ResponseResult::MasterTurns{rows}) if rows==[0,3])
+    );
+}

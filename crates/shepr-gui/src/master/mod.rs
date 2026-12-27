@@ -1,6 +1,7 @@
 //! Window draft and scroll position. The server owns every committed event.
 mod effort;
 mod markdown;
+mod navigation;
 mod review;
 mod selection;
 mod session;
@@ -26,7 +27,6 @@ struct Chat {
     selection: selection::Selection,
     summary: Option<Conversation>,
     end: usize,
-    before: Option<usize>,
     submitted: Option<(usize, String)>,
     answers: std::cell::RefCell<HashMap<usize, markdown::Answer>>,
     stream: String,
@@ -37,7 +37,7 @@ struct Chat {
     painted_approval: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     caret: usize,
     pending: bool,
-    scroll: ScrollHandle,
+    nav: navigation::Navigation,
     editor: ScrollHandle,
     expanded: HashSet<usize>,
     private_output: Option<(usize, String)>,
@@ -53,11 +53,12 @@ impl Chat {
         }
     }
     fn latest(&self) -> bool {
-        self.before.is_none() && self.end == self.summary.as_ref().map_or(0, |c| c.revision)
+        self.end == self.summary.as_ref().map_or(0, |c| c.revision)
     }
     fn clear_page(&mut self) {
         self.private_output = None;
         self.painted_approval.set(None);
+        self.nav = navigation::Navigation::default();
         self.events.clear();
         self.times.clear();
         self.selection = Default::default();
@@ -77,7 +78,7 @@ impl Chat {
         }
     }
     fn page(&mut self, end: usize, page: Page) -> bool {
-        if self.before.unwrap_or(page.conversation.revision) != end {
+        if page.conversation.revision != end {
             return false;
         }
         let start = end - page.events.len();
@@ -92,11 +93,6 @@ impl Chat {
         }
         if self.end == end && self.stream == page.draft {
             return false;
-        }
-        if self.events.is_empty()
-            || self.scroll.max_offset().y + self.scroll.offset().y <= gpui::px(4.)
-        {
-            self.scroll.scroll_to_bottom();
         }
         if self.end != end {
             self.private_output = None;
@@ -172,16 +168,17 @@ struct Poll {
     uncertain: bool,
     summary: Option<Conversation>,
     page: Option<(usize, Page)>,
+    turns: Vec<usize>,
     error: String,
 }
 
-type Selection = (String, usize, Option<usize>);
+type Selection = (String, usize);
 
 fn cursor(selected: Option<Selection>, c: &Conversation) -> Option<(String, usize, bool)> {
-    let (id, end, before) = selected?;
-    let (end, before) = if id == c.id { (end, before) } else { (0, None) };
-    let until = before.unwrap_or(c.revision);
-    if until == end && (before.is_some() || c.state != State::Working) {
+    let (id, end) = selected?;
+    let end = if id == c.id { end } else { 0 };
+    let until = c.revision;
+    if until == end && c.state != State::Working {
         return None;
     }
     Some((c.id.clone(), until, end == until))
@@ -232,9 +229,29 @@ fn poll(
         };
     }
     out.runtime = runtime;
+    let mut after = selected
+        .as_ref()
+        .filter(|(id, _)| *id == conversation.id)
+        .map_or(0, |(_, end)| *end);
     let next = cursor(selected, &conversation);
     out.summary = Some(conversation);
     if let Some((id, before, draft_only)) = next {
+        while after < before {
+            let until = (after + 8192).min(before);
+            let ResponseResult::MasterTurns { rows } = request(
+                &api,
+                Command::Turns {
+                    id: id.clone(),
+                    after,
+                    before: until,
+                },
+            )?
+            else {
+                return Err("Missing Master turn index".into());
+            };
+            out.turns.extend(rows);
+            after = until;
+        }
         let cmd = if draft_only {
             Command::Read { id, after: before }
         } else {
@@ -294,7 +311,6 @@ impl Master {
             if t.id != c.id {
                 self.navigation += 1;
                 t.clear_page();
-                t.before = None;
                 t.decision_revision = None;
                 t.id = c.id.clone();
                 t.pending = false;
@@ -314,6 +330,9 @@ impl Master {
         } else if let Some((end, page)) = out.page
             && page.conversation.id == t.id
         {
+            if end > t.end && end == page.conversation.revision {
+                t.nav.turns.extend(out.turns);
+            }
             changed |= t.page(end, page);
         }
         changed
@@ -327,8 +346,7 @@ impl Master {
                     let m = &d.master;
                     (
                         m.open || !d.display.nav.machines.is_empty(),
-                        m.open
-                            .then(|| (m.chat.id.clone(), m.chat.end, m.chat.before)),
+                        m.open.then(|| (m.chat.id.clone(), m.chat.end)),
                         m.runtime.clone(),
                     )
                 }) else {
@@ -365,7 +383,6 @@ impl Master {
                         }
                         m.open
                             && m.error.is_empty()
-                            && m.chat.before.is_none()
                             && (!m.chat.latest() || m.chat.state() == State::Working)
                     }) else {
                         break;
@@ -521,7 +538,7 @@ impl Master {
         chat.pending = true;
         chat.warning.clear();
         chat.caret = 0;
-        chat.scroll.scroll_to_bottom();
+        chat.nav.latest();
         chat.submitted = Some((revision, std::mem::take(&mut chat.draft)));
         true
     }
@@ -529,6 +546,9 @@ impl Master {
     pub(super) fn key(&mut self, k: &Keystroke, repeat: bool, cx: &mut Context<'_, Desktop>) {
         let chat = &mut self.chat;
         let m = k.modifiers;
+        if m.control && !m.alt && !m.shift && !m.platform && chat.nav.key(&k.key, cx) {
+            return;
+        }
         match k.key.as_str() {
             "1" | "2"
                 if m.control

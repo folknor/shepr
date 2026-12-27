@@ -26,3 +26,8 @@ pub(crate) const SHOT_PATH_BYTES: u64 = 4096;
 
 /// Tail shown on explicit request in a Master conversation.
 pub(crate) const PRIVATE_OUTPUT_BYTES: usize = 32 * 1024;
+
+pub(crate) const MASTER_ROW_HEIGHT: f32 = 80.;
+pub(crate) const MASTER_CACHE_PAGES: usize = 12;
+pub(crate) const MASTER_PREVIEW_CHARS: usize = 180;
+pub(crate) const MASTER_BAR_VISIBLE: Duration = Duration::from_millis(750);

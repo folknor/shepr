@@ -30,6 +30,7 @@ struct Thread {
     session: Session,
     start: usize,
     held: Option<String>,
+    owners: Vec<usize>,
     times: Vec<Option<u64>>,
     last: Option<Event>,
     attempts: usize,
@@ -39,6 +40,7 @@ impl Thread {
     fn push(&mut self, offset: u64, time: Option<u64>, event: Event) {
         match event {
             Event::Owner { .. } => {
+                self.owners.push(self.offsets.len());
                 self.held = None;
                 self.attempts = 0;
             }
@@ -132,6 +134,13 @@ impl History {
                 )?;
         }
         Ok(history)
+    }
+
+    pub(super) fn owners(&self, after: usize, before: usize) -> Vec<usize> {
+        let rows = &self.thread.owners;
+        let start = rows.partition_point(|i| *i < after);
+        let end = rows.partition_point(|i| *i < before);
+        rows[start..end].to_vec()
     }
 
     pub(super) fn times(&self, end: usize, count: usize) -> Vec<Option<u64>> {

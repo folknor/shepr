@@ -60,6 +60,12 @@ pub enum Command {
         revision: usize,
         new: bool,
     },
+    /// Zero-based owner event indices in [after, before).
+    Turns {
+        id: String,
+        after: usize,
+        before: usize,
+    },
     /// One bounded page ending just before this event count.
     Recent {
         id: String,

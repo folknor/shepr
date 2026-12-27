@@ -203,30 +203,62 @@ pub(super) fn answer(
                 .border_t_1()
                 .border_l_1()
                 .border_color(rgb(0x415164));
-            for (r, cells) in b.table.iter().enumerate() {
-                let mut tr = div().flex().w_full().when(r == 0, |d| {
-                    d.bg(rgb(0x223142)).font_weight(FontWeight::BOLD)
+            let long = b.table.len() > 32;
+            if long {
+                let columns = b.table[0].len();
+                let longest = b
+                    .table
+                    .iter()
+                    .flatten()
+                    .map(|cell| cell.body.chars().count())
+                    .max()
+                    .unwrap_or_default();
+                table = table.min_w(px(columns as f32 * (24. + 13. * longest as f32).max(78.)));
+            }
+            for (start, chunk) in b.table.chunks(8).enumerate() {
+                let build = |doc: &mut Document| {
+                    let mut rows = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .when(long, |d| d.line_height(px(21.)).whitespace_nowrap());
+                    for (r, cells) in chunk.iter().enumerate() {
+                        let mut tr = div()
+                            .flex()
+                            .w_full()
+                            .flex_none()
+                            .when(start == 0 && r == 0, |d| {
+                                d.bg(rgb(0x223142)).font_weight(FontWeight::BOLD)
+                            });
+                        for (c, cell) in cells.iter().enumerate() {
+                            tr = tr.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(78.))
+                                    .border_r_1()
+                                    .border_b_1()
+                                    .border_color(rgb(0x415164))
+                                    .px_2()
+                                    .py_1()
+                                    .child(cell.render(
+                                        doc,
+                                        event,
+                                        s,
+                                        accent,
+                                        if c == 0 { "\n" } else { "\t" },
+                                    )),
+                            );
+                        }
+                        rows = rows.child(tr);
+                    }
+
+                    rows
+                };
+                table = table.child(if long {
+                    doc.fixed_lines(px(30. * chunk.len() as f32), build)
+                } else {
+                    build(doc)
                 });
-                for (c, cell) in cells.iter().enumerate() {
-                    tr = tr.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(78.))
-                            .border_r_1()
-                            .border_b_1()
-                            .border_color(rgb(0x415164))
-                            .px_2()
-                            .py_1()
-                            .child(cell.render(
-                                doc,
-                                event,
-                                s,
-                                accent,
-                                if c == 0 { "\n" } else { "\t" },
-                            )),
-                    );
-                }
-                table = table.child(tr);
             }
             row = row.child(
                 div()
@@ -237,6 +269,35 @@ pub(super) fn answer(
             );
         } else if b.code {
             let code = b.text.body.clone();
+            let lines: Vec<_> = code.lines().collect();
+            let content = if lines.len() > 32 {
+                let width = lines
+                    .iter()
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or_default();
+                let mut content = div()
+                    .w_full()
+                    .min_w(px(width as f32 * 12.))
+                    .flex()
+                    .flex_col();
+                for chunk in lines.chunks(16) {
+                    content = content.child(doc.fixed_lines(px(21. * chunk.len() as f32), |doc| {
+                        doc.plain(event, chunk.join("\n"), s)
+                            .line_height(px(21.))
+                            .whitespace_nowrap()
+                    }));
+                }
+                div().child(
+                    div()
+                        .id(("code-scroll", i))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(content),
+                )
+            } else {
+                b.text.render(doc, event, s, accent, "\n")
+            };
             row = row
                 .group("code")
                 .relative()
@@ -246,7 +307,7 @@ pub(super) fn answer(
                 .bg(rgb(0x17212c))
                 .px_3()
                 .py_2()
-                .child(b.text.render(doc, event, s, accent, "\n"))
+                .child(content)
                 .child(
                     div()
                         .id(format!("copy-{event}-{i}"))
