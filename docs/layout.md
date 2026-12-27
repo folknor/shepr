@@ -2,7 +2,9 @@
 
 The GUI runs the embedded default.lua through its sibling shepr-layout. Use `shepr man layout` for the guide matching your build.
 On desktops without compositor decorations, drag the title bar to move,
-double-click to maximize or restore, and right-click for the window menu.
+including over dictation and buttons. Click a button without dragging to
+activate it. Outside buttons, double-click to maximize or restore and
+right-click for the window menu.
 Drag an untiled edge or corner to resize. Lua receives the remaining
 content area. The title bar stays available even in a panes-only layout.
 
@@ -147,9 +149,9 @@ widget except for automatic placement of voice. Rust owns widget contents and in
 | `workspaces` | Workspaces with their host names |
 | `agents` | Ordered agents across all machines |
 | `master` | Master entry and combined state (Ctrl+Shift+M also opens it) |
-| `tabs` | Workspace tabs or, in Master, conversation tabs and Commands |
-| `voice` | Dictation level, destination, language, microphone and recovery |
-| `panes` | Active content, either the pane grid or master conversations |
+| `tabs` | Workspace tabs, Commands and the new workspace button |
+| `voice` | Dictation level, destination, language and recovery |
+| `panes` | Active content, either the pane grid or the Master conversation |
 | `status` | Window and connection status |
 | `usage` | Account limits |
 | `notices` | Startup notice with Dismiss, otherwise collapsed |
@@ -159,11 +161,21 @@ one. Otherwise it reserves a fixed row at the top. To move it, put
 `{ widget = "voice", px = 28 }` in a wide column. Allow at least 180 by
 28 pixels. Smaller slots use automatic placement. Full-window review
 and restart prompts keep dictation at the top. Recording never resizes
-the grid. See `shepr man drive` for keys and delivery rules.
+the grid. The strip is quiet between recordings. "No speech" clears by
+itself. If a microphone fails, use Choose microphone. Copy error copies
+the diagnostic and Copy text copies rescued words. Closing a result
+discards that recovery copy. See `shepr man drive` for delivery rules.
 
-In Master a tab slot at least 300 by 28 replaces the chat's own tab row.
-Panes returns to the selected workspace. Commands opens the pane menu.
-Without a usable slot, chat still has conversation tabs.
+The window remembers your microphone and dictation language in
+`microphone.json` and `dictation-language` beside layout.lua. The first
+choice is the system default. If a chosen input is absent, the window
+uses the system default and checks again on the next recording.
+
+The same workspace tabs appear in Master and panes. Master leaves all
+tabs unselected. Click a tab to open its panes or drag it onto another
+tab to reorder them. Double-click the empty space after the last tab or
+click + to create a workspace on the displayed machine. The recording
+indicator can occupy part of that space. Commands opens the pane menu.
 
 Use either `sidebar` or any subset of `machines`, `workspaces` and `agents`.
 Each list scrolls independently. Empty usage and groups with no visible

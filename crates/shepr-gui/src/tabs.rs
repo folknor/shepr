@@ -64,10 +64,13 @@ impl Desktop {
             .track_scroll(&self.strip.scroll);
         // Resizing the rail and adding a duplicate name can both push the
         // selected tab out of view without changing its position in the list.
+        if self.master.open {
+            self.strip.shown = None;
+        }
         let mut wide = 0;
         for (i, w) in machine.spaces.iter().enumerate() {
             wide += usize::from(w.directory.is_some());
-            if w.focused {
+            if w.focused && !self.master.open {
                 let shown = (target.clone(), w.id, i, width, wide);
                 if self.strip.shown.as_ref() != Some(&shown) {
                     self.strip.scroll.scroll_to_item(i);
@@ -78,7 +81,20 @@ impl Desktop {
             strip = strip.child(self.tab(target.clone(), w, i, next, cx));
         }
         let target = target.clone();
-        root.child(strip.children(self.tab_gap(cx)))
+        let add = target.clone();
+        let gap = div()
+            .id("tab-gap")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .children(self.tab_gap(cx))
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.add_workspace(&add, cx);
+                }
+            }));
+        root.child(strip.child(gap))
             .child(self.command_launcher(cx))
             .child(
                 div()
@@ -93,13 +109,17 @@ impl Desktop {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(self.layout.style.hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_master(false, cx);
-                        let _result = this
-                            .actions
-                            .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
+                        this.add_workspace(&target, cx);
                     }))
                     .child("+"),
             )
+    }
+
+    fn add_workspace(&mut self, target: &WindowTarget, cx: &mut Context<'_, Self>) {
+        self.show_master(false, cx);
+        let _result = self
+            .actions
+            .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
     }
 
     fn tab(
@@ -111,6 +131,7 @@ impl Desktop {
         cx: &Context<'_, Self>,
     ) -> impl IntoElement {
         let id = w.id;
+        let selected = w.focused && !self.master.open;
         let drag = Drag {
             target: target.clone(),
             id,
@@ -142,7 +163,7 @@ impl Desktop {
             .px(px(12.))
             .w(px(if w.directory.is_some() {
                 238.
-            } else if w.focused {
+            } else if selected {
                 176.
             } else {
                 142.
@@ -150,7 +171,7 @@ impl Desktop {
             .border_b_2()
             .border_color(rgb(self.layout.style.selected))
             .cursor_pointer()
-            .when(w.focused, |d| {
+            .when(selected, |d| {
                 d.bg(rgb(crate::terminal::BACKGROUND))
                     .border_color(rgb(self.accent()))
             })
@@ -164,7 +185,7 @@ impl Desktop {
                         .child(label),
                 )
             })
-            .when(w.focused, |d| {
+            .when(selected, |d| {
                 d.child(
                     div()
                         .id("close")

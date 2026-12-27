@@ -8,11 +8,19 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Issue {
+    #[default]
+    Temporary,
+    Microphone,
+    Models,
+}
+
 #[derive(Clone)]
 pub(super) enum Update {
     Starting,
-    Live(Progress),
-    Done(Result<Outcome, String>, String),
+    Live(Progress, bool),
+    Done(Result<Outcome, String>, String, Issue),
 }
 
 struct Job {
@@ -73,9 +81,17 @@ impl Worker {
                     voice = load();
                 }
                 let mut heard = String::new();
+                // Recheck at each press, off the window thread. Never change
+                // devices in the middle of an utterance or overwrite the preference.
+                let fallback = job.device != "default"
+                    && !super::devices::list(&job.device)
+                        .iter()
+                        .any(|d| d.pcm == job.device);
+                let device = if fallback { "default" } else { &job.device };
+                let mut issue = Issue::Temporary;
                 let result = match &mut voice {
                     Ok(engine) => engine
-                        .record(&job.device, job.language, &job.control, |p| {
+                        .record(device, job.language, &job.control, |p| {
                             if let Progress::Level(level) = p {
                                 // Compress peaks and smooth the release. A separate
                                 // channel cannot displace a preview or final result.
@@ -88,34 +104,25 @@ impl Worker {
                                 return;
                             }
                             remember_preview(&mut heard, &p);
-                            job.progress.send_replace(Update::Live(p));
+                            job.progress.send_replace(Update::Live(p, fallback));
                         })
                         .map_err(|e| {
-                            let mut message = format!("{e:#}");
+                            let message = format!("{e:#}");
                             let mic = shepr_voice::microphone_error(&e);
-                            failure(
-                                &job.device,
-                                mic.map_or("record", |(call, _)| call),
-                                &message,
-                            );
-                            if matches!(mic, Some((_, io::ErrorKind::NotFound))) {
-                                message.push_str(
-                                    " Choose another microphone with Mic or Ctrl+Shift+I.",
-                                );
+                            failure(device, mic.map_or("record", |(call, _)| call), &message);
+                            if mic.is_some() || message.contains("microphone stalled") {
+                                issue = Issue::Microphone;
                             }
                             message
                         }),
                     Err(error) => {
-                        failure(&job.device, "load models", error);
+                        issue = Issue::Models;
+                        failure(device, "load models", error);
                         Err(error.clone())
                     }
                 };
-                if let Ok(Outcome::Text(text)) = &result
-                    && text.chars().all(|c| c.is_whitespace() || c.is_control())
-                {
-                    failure(&job.device, "finish dictation", "Empty transcript");
-                }
-                job.progress.send_replace(Update::Done(result, heard));
+                job.progress
+                    .send_replace(Update::Done(result, heard, issue));
             }
         });
         Self {
@@ -173,6 +180,6 @@ mod tests {
         let failure = "transcription failed in piece 3: unknown language";
         let (text, reason) = super::super::transcript(Err(failure.into()), heard);
         assert_eq!(text, "opaque-first opaque-last");
-        assert_eq!(reason, Some(format!("Recognition stopped: {failure}")));
+        assert_eq!(reason, Some(format!("Dictation stopped: {failure}")));
     }
 }
