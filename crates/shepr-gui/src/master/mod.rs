@@ -36,6 +36,7 @@ struct Chat {
     scroll: ScrollHandle,
     editor: ScrollHandle,
     expanded: HashSet<usize>,
+    private_output: Option<(usize, String)>,
     warning: String,
 }
 
@@ -51,6 +52,7 @@ impl Chat {
         self.before.is_none() && self.end == self.summary.as_ref().map_or(0, |c| c.revision)
     }
     fn clear_page(&mut self) {
+        self.private_output = None;
         self.painted_approval.set(None);
         self.events.clear();
         self.end = 0;
@@ -91,6 +93,7 @@ impl Chat {
             self.scroll.scroll_to_bottom();
         }
         if self.end != end {
+            self.private_output = None;
             self.review_page = 0;
             self.painted_approval.set(None);
             if self.end - self.events.len() != start {

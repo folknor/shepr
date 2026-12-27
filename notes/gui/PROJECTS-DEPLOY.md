@@ -52,7 +52,7 @@ conflicts, fallback and broken files. A generated proposal alone cannot
 start a deploy. The model still interprets intent and negation. The
 server requires both names in a new order and a separate owner decision.
 Only the recognized state and progress words in output are retained.
-For a detailed journal use deploy directly.
+The window can now read a private journal tail separately.
 
 Private Xvfb on this host with disposable home and stand-ins. Inspected
 Bash, Nano, the initial card, a second card after a simulated push and
@@ -60,13 +60,18 @@ the denial transcript under `.reports/gui/PROJECTS-DEPLOY/`. A stale
 GUI build in the first preview showed connection refused. Rebuilt all
 siblings and verified matching build identity. No desktop, microphone,
 real Claude, deploy, SSH, gh, cowbell or live project configs tested.
-The server records the attempt before executing. Stopping it drops the
-child, which can leave server steps running. Reopen reports interruption
-and never retries. No live shutdown or recovery test.
+The server records the attempt before executing. The detached supervisor
+inherits an exclusive file lock through stdin, gives deploy closed input
+and sends both streams to the same private file. It atomically publishes
+an exit record before releasing the lock. A stopped server drops only
+its waiter. The next Master worker observes the same chat and revision.
+No process number or command line is evidence. A missing result and free
+lock mean unknown. No automatic replay. The owner window reads a bounded
+tail directly, outside the model API and Markdown renderer.
 
 The two private root images trip the debris gate. Used temporary exact
 local exclusions for the checks. Brokkr also warned of under ten percent
-free space on the build filesystem. No cleanup attempted.
+free space on the build filesystem. Removed my private build copies only.
 
 Closed the private GUI during a four-second stand-in run. Reopened to
 one approved attempt and a successful answer with filtered tail. See
@@ -74,3 +79,22 @@ running.png and reopened.png. Repeated with explicit progress messages
 and verified the running message. The window also says Writing while a
 progress message streams. The matching fixture test checks the message. Different build identities are
 easy to hit during concurrent edits even with successive debug builds.
+
+## Detached execution and private output
+
+Ran two isolated dev server stop trials with the fixture deploy, gh, Git
+and model on Xvfb. Local stop warned both times. Reopening during the
+run showed running and then failed. Waiting until after completion before
+reopening showed failed immediately. Each trial produced one exit file.
+Inspected still-running.png, recovered.png, output.png and journal.png.
+The private output buttons showed the complete invented messages with
+the privacy notice. Verified those messages in the private files and their
+absence from events.jsonl. The window shows the last 32 KiB, as plain
+text with control characters removed. The files do not expire. Decide
+separately if retention needs a limit.
+
+The worker test also leaves a stale record containing a live but unrelated
+process number and expects unknown. No actual deployment, installed update,
+host reboot or power loss tested. Losing the supervisor itself can leave
+the result unknown. One unrelated platform deadline test failed once
+during the shared check and passed on rerun without changes.

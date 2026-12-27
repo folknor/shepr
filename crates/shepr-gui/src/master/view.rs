@@ -184,6 +184,76 @@ impl Desktop {
             })
             .child(label)
             .when_some(prompt, |d, text| d.child(text.to_owned()));
+        if !approval
+            && matches!(next, Some(Event::Answer { .. }))
+            && matches!(
+                action,
+                Action::Publish { .. }
+                    | Action::Deployment {
+                        operation: shepr_api::schema::master::DeployOperation::Logs,
+                        ..
+                    }
+            )
+        {
+            let revision = t.end - t.events.len() + i + 1;
+            let id = t.id.clone();
+            let visible = t.private_output.as_ref().filter(|(r, _)| *r == revision);
+            let hide = visible.is_some();
+            row = row.child(
+                div()
+                    .id(("private-output", revision))
+                    .cursor_pointer()
+                    .text_color(rgb(self.accent()))
+                    .hover(|s| s.text_color(rgb(style.text)))
+                    .child(if hide {
+                        "Hide private output"
+                    } else {
+                        "Show private output"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let m = &mut this.master;
+                        let chat = &mut m.chats[m.active];
+                        if chat.id != id {
+                            return;
+                        }
+                        if hide {
+                            chat.private_output = None;
+                        } else {
+                            chat.private_output = Some((revision, "Reading...".into()));
+                            let key = id.clone();
+                            let id_for_update = id.clone();
+                            cx.spawn(async move |this, cx| {
+                                let text = cx
+                                    .background_executor()
+                                    .spawn(async move { private_tail(&key, revision) })
+                                    .await;
+                                let _result = this.update(cx, |this, cx| {
+                                    let m = &mut this.master;
+                                    if let Some(chat) =
+                                        m.chats.iter_mut().find(|c| c.id == id_for_update)
+                                        && let Some((r, body)) = &mut chat.private_output
+                                        && *r == revision
+                                    {
+                                        *body = text;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                        cx.notify();
+                    })),
+            );
+            if let Some((_, text)) = visible {
+                row = row
+                    .child(
+                        div().text_color(rgb(style.working)).child(
+                            "Private output. Not shared with Master or kept in chat history.",
+                        ),
+                    )
+                    .child(div().bg(rgb(style.chrome)).p_2().child(text.clone()));
+            }
+        }
         if let Some(Event::Report { output, started }) = next {
             let expanded = t.expanded.contains(&i);
             let pair = receipt(&t.events[i..]);
@@ -717,6 +787,25 @@ impl Desktop {
                 )
                 .child(footer),
         )
+    }
+}
+
+// The server never puts this in an event. Render as plain text only.
+fn private_tail(id: &str, revision: usize) -> String {
+    let text = shepr_paths::AppPaths::resolve().ok().and_then(|paths| {
+        let record = shepr_paths::deploy_record(&paths.data_dir().join("master"), id, revision);
+        shepr_paths::deploy_tail(&record, crate::limits::PRIVATE_OUTPUT_BYTES).ok()
+    });
+    match text {
+        Some(mut text) => {
+            text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+            if text.trim().is_empty() {
+                "No output.".into()
+            } else {
+                text
+            }
+        }
+        None => "Private output unavailable.".into(),
     }
 }
 

@@ -216,13 +216,26 @@ branch, with config and directory handling as reported by its survey.
 commit or plan pin. A push or server change after the last check can
 change the result. Do not approve if you require an immutable revision.
 
-The local server continues when the window closes. Review the result
-in that conversation. Progress and journal tails retain recognized state
-and event words only. Raw output can include private values. Success
-requires deploy to exit successfully. An interruption or lost connection
-may leave server work running. A shepr server restart expires pending
-approvals and leaves unfinished attempts unknown. Check status, including
-any recovery warning, before acting. Master never retries automatically.
+Once running, deploy continues through closing the window, stopping shepr
+or updating it. Local `shepr stop` warns when a deploy is running.
+Reopen Master to follow it in the same conversation. Stopping before
+launch can interrupt the approval checks. Pending decisions expire.
+Master never launches again on recovery.
+
+A detached supervisor uses `/usr/bin/python3` and keeps the output and
+exit status in private files beside Master history. The next server
+checks the live lock and the saved result. Success requires a successful
+exit. A lost connection or missing result can leave the outcome unknown
+even if work continues remotely. Check status and recovery warnings
+before giving any further order.
+
+Chat and model input contain only filtered progress and journal summaries.
+After a service log query or a deploy, click Show private output to read
+the last 32 KiB of the local output in the window. Hide private output
+closes it. This is a snapshot. Ask for logs again for newer entries.
+The files can contain secrets. They are separate from chat history and
+remain in the profile's `master` data directory without automatic expiry.
+Do not share screenshots of private output or delete files for a live run.
 
 ## Dictation in the window
 

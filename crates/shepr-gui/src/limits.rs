@@ -24,3 +24,6 @@ pub(crate) const TITLE_HEIGHT: f32 = 28.;
 pub(crate) const SHOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const SHOT_NOTICE: Duration = Duration::from_secs(4);
 pub(crate) const SHOT_PATH_BYTES: u64 = 4096;
+
+/// Tail shown on explicit request in a Master conversation.
+pub(crate) const PRIVATE_OUTPUT_BYTES: usize = 32 * 1024;
