@@ -11,9 +11,12 @@ fields and migration code freely.
 
 ## Scope
 
-Master lives in the window sidebar. Its Claude Code chats run on the local
-server and launch interactive agents in workspace panes. Bind decisions
-to the displayed revision. Keep drafts per chat in the window. Lua arranges native widgets
+Master lives in the window sidebar. One Claude Code session runs on the
+local server, resuming by id on each step. Keep the transcript across
+session boundaries but exclude earlier orders and evidence from new sessions.
+Bind decisions and session choices to the displayed revision. Keep drafts
+in the window and a submitted order awaiting a session choice on the server.
+Lua arranges native widgets
 live. Keep the last good layout and Ctrl+Shift+L recovery outside Lua.
 
 Dictation stays local and pins its target at press. Pane paste omits Enter.

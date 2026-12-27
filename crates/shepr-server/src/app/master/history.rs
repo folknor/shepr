@@ -7,9 +7,29 @@ use shepr_api::schema::master::{Conversation, Event, Page, State};
 
 use crate::limits::MASTER_CONTEXT;
 
+pub(super) fn now() -> Option<u64> {
+    // clock-io-ok: session expiry must survive server restarts.
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+// Separate log rows never move the public revision or split action/report pairs.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Session {
+    pub id: Option<String>,
+    pub reply: Option<u64>,
+    pub report: super::ProcessReport,
+    pub cursor: usize,
+}
+
 #[derive(Default)]
 struct Thread {
     offsets: Vec<u64>,
+    session: Session,
+    start: usize,
+    held: Option<String>,
     times: Vec<Option<u64>>,
     last: Option<Event>,
     attempts: usize,
@@ -18,7 +38,20 @@ struct Thread {
 impl Thread {
     fn push(&mut self, offset: u64, time: Option<u64>, event: Event) {
         match event {
-            Event::Owner { .. } => self.attempts = 0,
+            Event::Owner { .. } => {
+                self.held = None;
+                self.attempts = 0;
+            }
+            Event::Held { ref text } => self.held = Some(text.clone()),
+            Event::NewSession => {
+                self.start = self.offsets.len() + 1;
+                self.session = Session {
+                    cursor: self.start,
+                    ..Default::default()
+                };
+            }
+            Event::Continued => self.session.reply = None,
+            Event::Recovered => self.session = Session::default(),
             Event::Running { .. } => self.attempts += 1,
             _ => {}
         }
@@ -64,6 +97,8 @@ impl History {
             if line.starts_with(b"\"") {
                 id = serde_json::from_slice(&line)?;
                 thread = Thread::default();
+            } else if line.starts_with(b"{") {
+                thread.session = serde_json::from_slice(&line)?;
             } else {
                 let (time, event) = serde_json::from_slice(&line)?;
                 thread.push(offset, time, event);
@@ -117,11 +152,7 @@ impl History {
         }
     }
     pub(super) fn record(&mut self, event: Event) -> io::Result<()> {
-        // clock-io-ok: record the wall time of the durable event.
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_secs());
+        let time = now();
         let offset = self.append(serde_json::to_vec(&(time, &event))?)?;
         self.thread.push(offset, time, event);
         Ok(())
@@ -162,7 +193,40 @@ impl History {
     }
 
     pub(super) fn context(&mut self) -> io::Result<Vec<Event>> {
-        self.recent(self.summary().revision, usize::MAX)
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        let mut owner = false;
+        for offset in self.thread.offsets[self.thread.start..].iter().rev() {
+            let (event, size) = Self::read(&mut self.file, *offset)?;
+            bytes += size;
+            if owner && bytes > MASTER_CONTEXT {
+                break;
+            }
+            owner |= matches!(event, Event::Owner { .. });
+            events.push(event);
+        }
+        events.reverse();
+        Ok(events)
+    }
+
+    pub(super) fn session(&self) -> &Session {
+        &self.thread.session
+    }
+    pub(super) fn held(&self) -> Option<&str> {
+        self.thread.held.as_deref()
+    }
+    pub(super) fn expired(&self, minutes: u32, now: Option<u64>) -> bool {
+        self.summary().state == State::Idle
+            && (self.held().is_some()
+                || (minutes != 0
+                    && self.session().reply.zip(now).is_some_and(|(then, now)| {
+                        now.saturating_sub(then) >= u64::from(minutes) * 60
+                    })))
+    }
+    pub(super) fn checkpoint(&mut self, session: Session) -> io::Result<()> {
+        self.append(serde_json::to_vec(&session)?)?;
+        self.thread.session = session;
+        Ok(())
     }
 
     pub(super) fn recent(&mut self, before: usize, count: usize) -> io::Result<Vec<Event>> {

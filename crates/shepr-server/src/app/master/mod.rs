@@ -28,6 +28,7 @@ struct Location {
     drive: fn(&Location) -> io::Result<PathBuf>,
     directory: PathBuf,
     socket: PathBuf,
+    ttl: u32,
     strict: bool,
     model: Option<String>,
     effort: Option<String>,
@@ -61,6 +62,7 @@ impl super::App {
                     .as_ref()
                     .map_or_else(super::usage::ReplyLimits::default, |u| u.limits.clone()),
                 drive: |_| Ok(shepr_platform::launch_executable()?.with_file_name("shepr")),
+                ttl: self.master_session.master_session_ttl_minutes,
                 strict: self.master_session.master_approve_all,
                 model: self.master_session.master_model.clone(),
                 effort: self.master_session.master_effort.clone(),
@@ -125,10 +127,9 @@ struct Turn {
 }
 
 struct Service {
-    report: Option<watch::Receiver<ProcessReport>>,
+    report: Option<watch::Receiver<process::Call>>,
     location: Arc<Location>,
     history: History,
-    ready: Option<tokio::process::Child>,
     turn: Turn,
     job: Option<Job>,
 }
@@ -142,7 +143,6 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     };
     let mut service = Service {
         report: None,
-        ready: process::prepare(&location).ok(),
         turn: Turn::default(),
         location: Arc::new(location),
         history,
@@ -150,7 +150,6 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     };
     service.resume_deploy();
     loop {
-        let had_ready = service.ready.is_some();
         tokio::select! {
             Some((event, orders)) = service.run_job(), if service.job.is_some() => {
                 if service.complete(event, orders).is_err() { break; }
@@ -165,9 +164,6 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
                     }
                 }
             }
-        }
-        if had_ready && service.ready.is_none() {
-            service.ready = process::prepare(&service.location).ok();
         }
     }
 }
@@ -215,21 +211,37 @@ impl Service {
 
     fn request(&mut self, command: Command) -> io::Result<ApiResult> {
         let conversation = self.history.summary();
+        let expired = self.history.expired(self.location.ttl, history::now());
         let id = match &command {
             Command::Status => {
                 return Ok(Ok(ResponseResult::MasterStatus {
                     conversation,
                     runtime: Runtime {
+                        expired,
+                        held: self.history.held().map(str::to_owned),
                         directory: self.location.directory.display().to_string(),
                         requested_effort: self.location.effort.clone(),
-                        report: self
-                            .report
-                            .as_ref()
-                            .map_or_else(ProcessReport::default, |rx| rx.borrow().clone()),
+                        report: self.report.as_ref().map_or_else(
+                            || self.history.session().report.clone(),
+                            |rx| {
+                                let call = rx.borrow();
+                                let previous = &self.history.session().report;
+                                if !call.compacted
+                                    && (call.report.model.is_none()
+                                        || (call.report.model == previous.model
+                                            && call.report.used.is_none()))
+                                {
+                                    previous.clone()
+                                } else {
+                                    call.report.clone()
+                                }
+                            },
+                        ),
                     },
                 }));
             }
-            Command::Recent { id, .. }
+            Command::Session { id, .. }
+            | Command::Recent { id, .. }
             | Command::Read { id, .. }
             | Command::Say { id, .. }
             | Command::Decide { id, .. } => id,
@@ -239,6 +251,25 @@ impl Service {
         }
         let (revision, event) = match command {
             Command::Status => unreachable!(),
+            Command::Session { revision, new, .. } => {
+                if conversation.state != State::Idle
+                    || revision != conversation.revision
+                    || (!new && !expired)
+                {
+                    return Ok(invalid("Session changed or busy"));
+                }
+                let choice = if new {
+                    Event::NewSession
+                } else {
+                    Event::Continued
+                };
+                if let Some(text) = self.history.held().map(str::to_owned) {
+                    self.history.record(choice)?;
+                    (revision, Event::Owner { text })
+                } else {
+                    (revision, choice)
+                }
+            }
             Command::Recent { before, .. } => {
                 if before == 0 || before > conversation.revision {
                     return Ok(invalid("invalid page"));
@@ -308,7 +339,17 @@ impl Service {
                 if conversation.state != State::Idle {
                     return Ok(invalid("conversation busy"));
                 }
-                (revision, Event::Owner { text })
+                if self.history.held().is_some() {
+                    return Ok(invalid("Choose Continue or New session first"));
+                }
+                (
+                    revision,
+                    if expired {
+                        Event::Held { text }
+                    } else {
+                        Event::Owner { text }
+                    },
+                )
             }
             Command::Decide {
                 revision, approve, ..
@@ -336,6 +377,28 @@ impl Service {
     }
 
     fn complete(&mut self, mut event: Event, orders: Vec<Action>) -> io::Result<()> {
+        if let Some(rx) = self.report.take() {
+            let call = rx.borrow().clone();
+            if call.refused
+                && !call.replayed
+                && !call.finished
+                && self.history.session().id.is_some()
+            {
+                return self.advance(Event::Recovered);
+            }
+            if call.compacted {
+                self.history.record(Event::Compacted)?;
+            }
+            if call.finished {
+                self.history.checkpoint(history::Session {
+                    id: call.id,
+                    reply: history::now(),
+                    report: call.report,
+                    cursor: self.history.summary().revision
+                        + usize::from(matches!(event, Event::Answer { .. })),
+                })?;
+            }
+        }
         // A preview or a changed plan returns directly from the server.
         // Only its card may pass to Decide. Model JSON can never mint one.
         if matches!(
@@ -500,9 +563,19 @@ impl Service {
         let model_call = if matches!(context.last(), Some(Event::Running { .. })) {
             None
         } else {
-            let (report, rx) = watch::channel(ProcessReport::default());
+            let session = self.history.session();
+            let resume = session.id.clone();
+            let count = self
+                .history
+                .summary()
+                .revision
+                .saturating_sub(session.cursor);
+            let (report, rx) = watch::channel(process::Call {
+                id: resume.clone(),
+                ..Default::default()
+            });
             self.report = Some(rx);
-            Some((self.ready.take(), report))
+            Some((resume, count, report))
         };
         let routes = Arc::clone(&turn.routes);
         let record = shepr_paths::deploy_record(
@@ -518,32 +591,10 @@ impl Service {
                         .await
                         .map(|event| (event, vec![]))
                 } else {
-                    if !context
-                        .iter()
-                        .any(|event| matches!(event, Event::Owner { .. }))
-                    {
-                        return Ok((Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() },vec![]));
-                    }
-                    let (ready, report) =
+                    let (resume, count, report) =
                         model_call.ok_or_else(|| io::Error::other("missing model call"))?;
-                    let child = match ready {
-                        Some(mut child) => {
-                            if child.try_wait()?.is_none() {
-                                child
-                            } else {
-                                process::prepare(&location)?
-                            }
-                        }
-                        _ => process::prepare(&location)?,
-                    };
-                    let mut input = serde_json::to_value(&context)?;
-                    if let Some(owner) = input
-                        .as_array_mut()
-                        .and_then(|rows| rows.iter_mut().rev().find(|e| e["kind"] == "owner"))
-                    {
-                        owner["machines"] = routes.labels()?;
-                    }
-                    process::claude(child, input.to_string(), draft, report, &location.limits).await
+                    let input = model_input(&context, count, routes.labels())?;
+                    process::claude(&location, resume.as_deref(), input, draft, report).await
                 }
             };
             let result = if matches!(
@@ -577,6 +628,59 @@ impl Service {
         }));
         Ok(())
     }
+}
+
+fn model_input(
+    context: &[Event],
+    count: usize,
+    machines: io::Result<serde_json::Value>,
+) -> io::Result<String> {
+    let owner = context
+        .iter()
+        .rposition(|e| matches!(e, Event::Owner { .. }))
+        .ok_or_else(|| io::Error::other("missing order"))?;
+    let mut rows = Vec::new();
+    let recovering = matches!(context.last(), Some(Event::Recovered));
+    let start = if recovering {
+        let mut recap = context[..owner]
+            .iter()
+            .rev()
+            .filter_map(|e| match e {
+                Event::Owner { text } => Some(("owner", text)),
+                Event::Answer { text } => Some(("answer", text)),
+                _ => None,
+            })
+            .take(crate::limits::MASTER_RECAP_MESSAGES)
+            .map(|(speaker, text)| {
+                (
+                    speaker,
+                    text.chars()
+                        .take(crate::limits::MASTER_RECAP_CHARS)
+                        .collect::<String>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        recap.reverse();
+        rows.push(serde_json::json!({"kind":"recap","background":recap}));
+        owner
+    } else {
+        context.len().saturating_sub(count)
+    };
+    let machines = machines?;
+    for e in &context[start..] {
+        if matches!(
+            e,
+            Event::Held { .. } | Event::Continued | Event::Compacted | Event::Recovered
+        ) {
+            continue;
+        }
+        let mut row = serde_json::to_value(e)?;
+        if matches!(e, Event::Owner { .. }) {
+            row["machines"] = machines.clone();
+        }
+        rows.push(row);
+    }
+    Ok(serde_json::to_string(&rows)?)
 }
 
 #[cfg(test)]

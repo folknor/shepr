@@ -629,6 +629,7 @@ pub struct ValidatedServerUiConfig {
 /// Session restore resolved by the server at launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedSessionConfig {
+    pub master_session_ttl_minutes: u32,
     pub master_approve_all: bool,
     pub master_model: Option<String>,
     pub master_effort: Option<String>,
@@ -695,6 +696,7 @@ fn validate_server_with_fixture_default_shell(
                 pane_gaps: config.ui.pane_gaps,
             },
             session: ValidatedSessionConfig {
+                master_session_ttl_minutes: config.session.master_session_ttl_minutes,
                 master_approve_all: config.session.master_approve_all,
                 master_model: config.session.master_model.clone(),
                 master_effort: config.session.master_effort.clone(),

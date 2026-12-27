@@ -664,6 +664,7 @@ says why.
 
 | Setting | Type | Default | What it does |
 |---|---|---|---|
+| `master_session_ttl_minutes` | integer | 55 | After this many minutes since the last Claude reply, ask whether to continue or start fresh when idle. Zero disables the question. |
 | `master_approve_all` | boolean | false | Ask before every master tool request, including observations, layout changes and deploy surveys. A real deploy always asks. A send includes its receipt check. See `shepr man drive`. |
 | `master_model` | string | unset | Claude Code model alias or ID for Master, e.g. `"opus"`. Use printable ASCII without spaces or a leading dash. |
 | `master_effort` | string | unset | Master effort, one of `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` or `"ultracode"`. |

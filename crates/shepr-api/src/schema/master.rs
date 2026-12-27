@@ -4,11 +4,14 @@
 //! `shepr_api::schema::Method::Master` with a command from `schema::master`.
 //! Use nonsensitive request ids. The socket grants the same trust as drive.
 //! Anyone with access can read the conversation, issue orders and approve sends.
-//! The model receives recent events, including drive results and agent replies.
+//! The model receives new events, including drive results and agent replies.
 //!
 //! - Status returns the server-issued generation id, state and revision.
 //!   Say takes nonblank text
 //!   up to 16384 bytes when Idle. When Blocked only a decision is valid.
+//!   When expired Say appends Held and waits. Session requires an idle
+//!   matching revision and releases the held message once, if any. New
+//!   session preserves the id and advances the revision.
 //! - Read from zero or the number of events already held. Append events in
 //!   order until caught up to the returned revision. Replace the draft,
 //!   including when empty. Poll during Working even at the same revision.
@@ -32,10 +35,9 @@
 //! on reopen. It never replays an action. Pending decisions expire with the checked routes.
 //!
 //! The worker runs Claude Code in that directory with tools, hooks, slash
-//! commands and session persistence disabled and strict MCP configuration.
-//! Each call uses recent events (about 256 KiB) and a fresh process.
-//! The worker prepares one unused process ahead of the next request.
-//! Older history remains readable. Only an exact input replay and successful
+//! commands disabled and strict MCP configuration. Each call resumes the
+//! recorded Claude session with only new events. Only an exact input replay
+//! and a successful, session-matched
 //! final result can request an action. Model text never becomes shell code.
 //! The worker pipes a JSON argument vector to the sibling CLI on private
 //! stdin. Interactive agent arguments can still expose prompt text.
@@ -52,6 +54,12 @@ use shepr_protocol::PublicPaneId;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Status,
+    /// Continue an expired session or start fresh. Releases a held order once.
+    Session {
+        id: String,
+        revision: usize,
+        new: bool,
+    },
     /// One bounded page ending just before this event count.
     Recent {
         id: String,
@@ -103,6 +111,13 @@ pub struct Page {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
+    Held {
+        text: String,
+    },
+    Continued,
+    NewSession,
+    Recovered,
+    Compacted,
     Owner {
         text: String,
     },
@@ -129,8 +144,17 @@ impl Event {
     pub fn state(&self) -> State {
         match self {
             Self::Approval { .. } => State::Blocked,
-            Self::Owner { .. } | Self::Running { .. } | Self::Report { .. } => State::Working,
-            Self::Answer { .. } | Self::Denied | Self::Fault { .. } => State::Idle,
+            Self::Recovered
+            | Self::Compacted
+            | Self::Owner { .. }
+            | Self::Running { .. }
+            | Self::Report { .. } => State::Working,
+            Self::Held { .. }
+            | Self::Continued
+            | Self::NewSession
+            | Self::Answer { .. }
+            | Self::Denied
+            | Self::Fault { .. } => State::Idle,
         }
     }
 }
@@ -237,9 +261,11 @@ pub struct Edit {
     pub replace: String,
 }
 
-/// Last process report in this server boot. Requests are not evidence.
+/// Last report for this session. Requests are not evidence.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Runtime {
+    pub expired: bool,
+    pub held: Option<String>,
     pub directory: String,
     pub requested_effort: Option<String>,
     pub report: ProcessReport,
@@ -247,6 +273,10 @@ pub struct Runtime {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProcessReport {
+    pub used: Option<u64>,
+    pub window: Option<u64>,
+    pub compact_at: Option<u64>,
+    pub auto_compact: Option<bool>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }

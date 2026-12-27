@@ -3,6 +3,7 @@ mod effort;
 mod markdown;
 mod review;
 mod selection;
+mod session;
 mod view;
 use crate::{Desktop, limits};
 use gpui::{Context, Keystroke, ScrollHandle};
@@ -84,7 +85,7 @@ impl Chat {
             && revision
                 .checked_sub(start)
                 .and_then(|i| page.events.get(i))
-                .is_some_and(|e| matches!(e,Event::Owner{text:t} if t==text))
+                .is_some_and(|e| matches!(e,Event::Owner{text:t}|Event::Held{text:t} if t==text))
         {
             self.submitted = None;
             self.warning.clear();
@@ -272,6 +273,7 @@ impl Master {
         if sent == Some(t.id.as_str()) {
             t.pending = false;
             if out.sent {
+                t.warning.clear();
                 t.submitted = None;
             } else if out.uncertain {
                 t.warning = "Delivery unknown. Check history before restoring this message.".into();
@@ -335,9 +337,11 @@ impl Master {
                 let mut delay = limits::MASTER_STREAM;
                 if ready || mutation.is_some() {
                     let sent = match &mutation {
-                        Some(Command::Say { id, .. } | Command::Decide { id, .. }) => {
-                            Some(id.clone())
-                        }
+                        Some(
+                            Command::Session { id, .. }
+                            | Command::Say { id, .. }
+                            | Command::Decide { id, .. },
+                        ) => Some(id.clone()),
                         _ => None,
                     };
                     let command = mutation.take();
@@ -418,6 +422,13 @@ impl Master {
             && self
                 .speech_target()
                 .is_some_and(|(current, rev)| current == id && rev == revision);
+        if send
+            && self.open
+            && self.runtime.expired
+            && let Some(new) = session::choice(text)
+        {
+            return self.choose_session(self.chat.end, new);
+        }
         self.insert(id, text);
         send && self.send_at(revision)
     }
@@ -486,6 +497,10 @@ impl Master {
             chat.caret = 0;
             return true;
         }
+        if self.runtime.held.is_some() {
+            chat.warning = "Choose a session for the waiting message first.".into();
+            return false;
+        }
         if chat.draft.len() > 16384 {
             chat.warning = "Shorten the message to 16384 bytes".into();
             return false;
@@ -515,6 +530,17 @@ impl Master {
         let chat = &mut self.chat;
         let m = k.modifiers;
         match k.key.as_str() {
+            "1" | "2"
+                if m.control
+                    && !m.alt
+                    && !m.shift
+                    && !repeat
+                    && self.runtime.expired
+                    && chat.latest() =>
+            {
+                let revision = chat.end;
+                self.choose_session(revision, k.key == "2");
+            }
             "pageup" | "pagedown" if chat.state() == State::Blocked => {
                 chat.turn_page(k.key == "pagedown");
             }
@@ -559,7 +585,7 @@ impl Desktop {
 mod tests {
     use super::*;
 
-    fn master() -> Master {
+    pub(super) fn master() -> Master {
         let (tx, _rx) = mpsc::unbounded_channel();
         Master {
             open: true,
@@ -838,5 +864,39 @@ mod tests {
         chat.edit("left");
         chat.edit("backspace");
         assert_eq!(chat.caret, "a\u{301}".len());
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    #[test]
+    fn expiry_during_typing_or_speech_keeps_the_message_and_sends_one_choice() {
+        for speech in [true, false] {
+            let mut m = super::tests::master();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            m.tx = tx;
+            let (id, rev) = m.speech_target().expect("target");
+            if !speech {
+                m.commit("hello");
+            }
+            m.runtime.expired = true;
+            if speech {
+                assert!(m.speech(&id, rev, "hello"));
+            } else {
+                m.send();
+            }
+            assert!(matches!(rx.try_recv(),Ok(Command::Say{text,..}) if text=="hello"));
+            m.chat.pending = false;
+            m.chat.submitted = None;
+            m.runtime.held = Some("hello".into());
+            assert!(m.speech(&id, rev, "Fortsett."));
+            assert!(!m.choose_session(0, false));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Command::Session { new: false, .. })
+            ));
+            assert!(rx.try_recv().is_err());
+        }
     }
 }

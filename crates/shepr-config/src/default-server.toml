@@ -44,6 +44,10 @@
 # Require a decision for every master tool request, including observations and layout changes.
 # master_approve_all = false
 
+# Ask whether to continue after this many minutes since the last Master reply.
+# Zero disables expiry.
+# master_session_ttl_minutes = 55
+
 # Optional Claude Code overrides for Master only. Omit to use Claude Code settings.
 # Use a model alias or ID. Effort can be low, medium, high, xhigh, max or ultracode.
 # master_model = "opus"

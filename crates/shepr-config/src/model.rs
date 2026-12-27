@@ -41,14 +41,26 @@ pub struct TerminalConfig {
     pub new_cwd: NewTerminalCwdConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
+    pub master_session_ttl_minutes: u32,
     pub master_approve_all: bool,
     #[serde(deserialize_with = "master_model")]
     pub master_model: Option<String>,
     #[serde(deserialize_with = "master_effort")]
     pub master_effort: Option<String>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            master_session_ttl_minutes: 55,
+            master_approve_all: false,
+            master_model: None,
+            master_effort: None,
+        }
+    }
 }
 
 fn master_model<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {

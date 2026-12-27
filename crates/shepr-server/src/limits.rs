@@ -233,3 +233,7 @@ pub(crate) const DEPLOY_LINES: usize = 20;
 pub(crate) const MASTER_OUTPUT: usize = 128 * 1024;
 pub(crate) const MASTER_STREAM_LINE: u64 = 2 * 1024 * 1024;
 pub(crate) const MASTER_ACTIVE: usize = 8;
+
+/// Short fallback after a refused native resume.
+pub(crate) const MASTER_RECAP_CHARS: usize = 400;
+pub(crate) const MASTER_RECAP_MESSAGES: usize = 6;

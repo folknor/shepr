@@ -131,6 +131,36 @@ History lives in `master/conversation.jsonl`. The older multi-chat file
 `master/events.jsonl` stays untouched and is no longer loaded. Finish any
 old deploy before switching builds.
 
+Master resumes one Claude Code session across messages, window closes
+and server restarts. Its transcript uses Claude Code storage for the
+private Master working directory and follows Claude Code retention.
+Claude may compact long conversations. Master marks reported compactions
+in chat. If Claude explicitly refuses a resume, Master announces it and
+starts fresh with short recent excerpts and the current order and reports.
+An ambiguous failure stops the turn.
+
+The model line shows the latest input tokens including cache reads and
+writes as a fraction of the reported model window. Hover for counts and
+distance to automatic compaction as a percentage of its own threshold.
+The threshold can be smaller than the window. Missing readings stay
+unknown. A model change can change both numbers.
+
+After 55 minutes since the last reply, choose Continue (Ctrl+1) or
+New session (Ctrl+2) above the editor. With Master open and an empty
+draft you can also say "continue" or "new session" ("fortsett" or
+"ny økt"). A message submitted first waits on the server for the
+choice. Check what is waiting before choosing. The choice sends that
+message once. Unsent typing stays in the editor. The server never
+expires a running turn or a pending approval. Set
+`session.master_session_ttl_minutes` in `server.toml` to change the
+interval or set it to 0 to disable it.
+
+The default gives some warning before a one-hour cache would expire.
+Cache lifetime and reuse depend on Claude. Continuing may reload the
+full input shown, plus newer output. Commands also offers New session
+while idle. The timestamped line marks where Claude starts without the
+earlier conversation. You can still read it above the line.
+
 Review the proposed action on the card. A batch asks separately for
 each send that needs approval. Long tasks and layout edits use numbered
 pages. Use Next and Back or Page Down and Page Up. Decisions become

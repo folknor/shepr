@@ -392,6 +392,25 @@ impl Desktop {
         for (i, event) in t.events.iter().enumerate() {
             let body =
                 match event {
+                    Event::NewSession | Event::Recovered => {
+                        let time = t
+                            .times
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .and_then(local_time)
+                            .map_or_else(String::new, |t| t.strftime("%H:%M").to_string());
+                        let label = if matches!(event, Event::Recovered) {
+                            "Claude could not resume. Starting a new session with a short recap."
+                        } else {
+                            "New session"
+                        };
+                        muted(style)
+                            .border_t_1()
+                            .border_color(rgb(style.muted))
+                            .child(format!("{label}   {time}"))
+                    }
+                    Event::Compacted => muted(style).child("Claude compacted the conversation."),
                     Event::Owner { text } => div().flex().justify_end().w_full().child(
                         div()
                             .max_w(gpui::relative(0.9))
@@ -427,7 +446,7 @@ impl Desktop {
                     Event::Fault { message } => div()
                         .text_color(rgb(style.blocked))
                         .child(doc.plain(start + i, message.clone(), &t.selection)),
-                    Event::Report { .. } => continue,
+                    Event::Held { .. } | Event::Continued | Event::Report { .. } => continue,
                 };
             let mut message = block().group("message").child(body);
             if let Some(time) = t.times.get(i).copied().flatten().and_then(local_time) {
@@ -558,6 +577,51 @@ impl Desktop {
         {
             root = root.child(self.review(t, action, size, cx));
         }
+        if m.runtime.expired && !t.pending && t.latest() {
+            let revision = t.end;
+            let cost = m.runtime.report.used.map_or_else(
+                || "Reload size unknown".into(),
+                |n| format!("May reload about {n} tokens"),
+            );
+            let mut bar = line()
+                .flex_wrap()
+                .px_5()
+                .py_1()
+                .child(muted(style).child(cost));
+            for (id, new, label) in [
+                ("continue-session", false, "Continue  Ctrl+1"),
+                ("new-session", true, "New session  Ctrl+2"),
+            ] {
+                bar = bar.child(
+                    div()
+                        .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .bg(rgb(style.selected))
+                        .hover(|s| s.bg(rgb(style.hover)))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.master.runtime.expired {
+                                this.master.choose_session(revision, new);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            if let Some(text) = &m.runtime.held {
+                bar = bar.child(
+                    muted(style)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Waiting to send: {text}")),
+                );
+            }
+            root = root.child(bar);
+        }
         let entity = cx.entity();
         let focus = self.focus.clone();
         let empty = t.draft.is_empty() && self.marked.is_empty();
@@ -651,7 +715,8 @@ impl Desktop {
                 .absolute()
                 .size_full(),
             );
-        let ready = m.error.is_empty()
+        let ready = m.runtime.held.is_none()
+            && m.error.is_empty()
             && (!self.reviewing() || t.review_page >= t.review_last.get())
             && t.submitted.is_none()
             && t.latest()
@@ -673,7 +738,7 @@ impl Desktop {
             );
         }
         let mut footer = div().mt_1();
-        let runtime = !self.reviewing() && !m.runtime.directory.is_empty();
+        let runtime = !m.runtime.directory.is_empty();
         if runtime {
             let report = &m.runtime.report;
             let mut parts = Vec::new();
@@ -683,6 +748,11 @@ impl Desktop {
             if let Some((level, _)) = &m.effort {
                 parts.push(format!("{level} effort"));
             }
+            let (context, mut detail) = super::session::context(report);
+            parts.push(context);
+            if let Some((_, source)) = &m.effort {
+                detail.push_str(&format!("  {source}"));
+            }
             let summary = parts.join(", ");
             let label = format!(
                 "{summary}    {} folder",
@@ -691,14 +761,10 @@ impl Desktop {
             footer = footer.child(
                 muted(style)
                     .id("master-runtime")
+                    .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(detail.clone())).into())
                     .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.text_color(rgb(style.text)))
-                    .when_some(m.effort.clone(), |d, (_, source)| {
-                        d.tooltip(move |_, cx| {
-                            cx.new(|_| crate::sidebar::Hint(source.clone())).into()
-                        })
-                    })
                     .role(gpui::Role::Button)
                     .aria_label(label.clone())
                     .child(label)

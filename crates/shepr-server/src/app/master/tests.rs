@@ -22,13 +22,14 @@ fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
     Service {
         report: None,
-        ready: None,
+
         turn: Turn::default(),
         history: History::open(&directory).expect("open"),
         location: Arc::new(Location {
             limits: Default::default(),
             drive: |loc| Ok(loc.directory.join("shepr")),
             directory,
+            ttl: 55,
             strict: false,
             model: None,
             effort: None,
@@ -1229,4 +1230,108 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     let (event, _) = restored.run_job().await.expect("unknown");
     assert!(matches!(event,Event::Answer{text} if text.contains("unknown")));
     assert!(restored.job.is_none());
+}
+
+#[test]
+fn expiry_holds_an_order_across_restart_and_releases_it_once() {
+    for new in [true, false] {
+        let dir = ScratchDir::new("session-choice");
+        let mut s = service(&dir);
+        s.history
+            .record(Event::Answer {
+                text: "previous".into(),
+            })
+            .expect("answer");
+        s.history
+            .checkpoint(history::Session {
+                id: Some("native".into()),
+                reply: Some(1),
+                cursor: 1,
+                ..Default::default()
+            })
+            .expect("save");
+        assert!(!s.history.expired(55, Some(3300)));
+        assert!(s.history.expired(55, Some(3301)));
+        assert!(!s.history.expired(0, Some(3301)));
+        let id = s.history.summary().id;
+        s.request(Command::Say {
+            id: id.clone(),
+            revision: 1,
+            text: "next".into(),
+        })
+        .expect("request")
+        .expect("held");
+        assert!(s.job.is_none());
+        drop(s);
+        let mut s = service(&dir);
+        assert_eq!(s.history.held(), Some("next"));
+        let choice = Command::Session {
+            id,
+            revision: 2,
+            new,
+        };
+        s.request(choice.clone())
+            .expect("request")
+            .expect("accepted");
+        assert!(s.request(choice).expect("request").is_err());
+        assert!(s.job.is_some());
+        assert!(!s.history.expired(55, Some(9999)));
+        assert_eq!(s.history.session().id.is_none(), new);
+        assert!(s.history.held().is_none());
+        assert_eq!(
+            s.history.page(0, String::new()).expect("page").events.len(),
+            4
+        );
+        let events = s.history.context().expect("context");
+        let input = model_input(&events, 3, Ok(json!(["desk"]))).expect("input");
+        assert!(!input.contains("previous"));
+        assert_eq!(input.matches("next").count(), 1);
+    }
+}
+
+#[test]
+fn expiry_waits_for_approvals_and_active_steps() {
+    let dir = ScratchDir::new("session-running");
+    let mut s = service(&dir);
+    s.history
+        .checkpoint(history::Session {
+            reply: Some(1),
+            ..Default::default()
+        })
+        .expect("save");
+    for event in [
+        Event::Owner {
+            text: "task".into(),
+        },
+        Event::Approval { action: start() },
+        Event::Running { action: start() },
+        Event::Running {
+            action: Action::Publish {
+                project: "p".into(),
+                target: "h".into(),
+                sha: String::new(),
+                tree: String::new(),
+                steps: String::new(),
+                binding: 1,
+            },
+        },
+    ] {
+        s.history.record(event).expect("write");
+        assert!(!s.history.expired(1, Some(9999)));
+    }
+}
+
+#[test]
+fn recovery_recaps_only_this_session_and_keeps_the_active_order() {
+    let events = [
+        Event::Answer {
+            text: "background".into(),
+        },
+        Event::Owner { text: "now".into() },
+        Event::Recovered,
+    ];
+    let input = model_input(&events, 3, Ok(json!(["desk"]))).expect("context");
+    assert!(input.contains("recap") && input.contains("background"));
+    assert_eq!(input.matches("now").count(), 1);
+    assert!(input.contains("desk"));
 }

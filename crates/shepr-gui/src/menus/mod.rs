@@ -38,8 +38,9 @@ impl Menus {
         self.commands
             .iter()
             .enumerate()
-            .filter(|(_, c)| matches_query(c.label, &c.keys, &self.query))
             .map(|(i, c)| (i, c.label, c.keys.as_str()))
+            .chain([(self.commands.len(), "New session", "")])
+            .filter(|(_, label, keys)| matches_query(label, keys, &self.query))
     }
 
     fn reveal(&mut self, index: Option<usize>) {
@@ -99,6 +100,11 @@ impl Desktop {
             return;
         }
         if self.disabled(index).is_some() {
+            return;
+        }
+        if index == self.menus.commands.len() {
+            self.show_master(true, cx);
+            self.master.new_session();
             return;
         }
         if let Some(destination) = self.menus.destination.take()

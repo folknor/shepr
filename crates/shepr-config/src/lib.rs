@@ -493,6 +493,7 @@ mod tests {
             new_cwd => _,
         });
         record_config_fields!(fields, session, "session", SessionConfig {
+            master_session_ttl_minutes => _,
             master_approve_all => _,
             master_model => _,
             master_effort => _,
