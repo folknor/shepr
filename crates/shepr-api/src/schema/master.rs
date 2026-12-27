@@ -1,14 +1,13 @@
-//! # Master conversations
+//! # Master conversation
 //!
 //! A client uses the local server's JSON socket and the same build. Use
 //! `shepr_api::schema::Method::Master` with a command from `schema::master`.
 //! Use nonsensitive request ids. The socket grants the same trust as drive.
-//! Anyone with access can read conversations, issue orders and approve sends.
+//! Anyone with access can read the conversation, issue orders and approve sends.
 //! The model receives recent events, including drive results and agent replies.
 //!
-//! - List gives conversation ids, states and revisions. A revision counts
-//!   committed events. To begin, Say with a fresh random id (1 to 64 ASCII
-//!   letters, digits or hyphens) and revision zero. Say takes nonblank text
+//! - Status returns the server-issued generation id, state and revision.
+//!   Say takes nonblank text
 //!   up to 16384 bytes when Idle. When Blocked only a decision is valid.
 //! - Read from zero or the number of events already held. Append events in
 //!   order until caught up to the returned revision. Replace the draft,
@@ -26,7 +25,7 @@
 //!   rules in `docs/drive.md`. A link alone cannot prove launch or acceptance.
 //!
 //! One lazy worker per server owns the private `master` directory under its
-//! profile data directory. It appends and syncs events to `events.jsonl` and
+//! profile data directory. It appends and syncs events to `conversation.jsonl` and
 //! holds an offset index. The log contains plaintext and has no automatic
 //! expiry. The server stops the worker before releasing the data lease.
 //! Recovery discards a torn final line. An interrupted turn ends with a fault
@@ -52,7 +51,7 @@ use shepr_protocol::PublicPaneId;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    List,
+    Status,
     /// One bounded page ending just before this event count.
     Recent {
         id: String,
@@ -62,7 +61,6 @@ pub enum Command {
         id: String,
         after: usize,
     },
-    /// A new conversation takes a fresh caller-generated id and revision zero.
     Say {
         id: String,
         revision: usize,
@@ -96,6 +94,8 @@ pub struct Page {
     pub conversation: Conversation,
     /// Append these in order. Read again if the cursor is below revision.
     pub events: Vec<Event>,
+    /// Unix seconds in event order, absent when the clock was unavailable.
+    pub times: Vec<Option<u64>>,
     /// Replace on every read. Cleared when the final event arrives.
     pub draft: String,
 }
@@ -237,12 +237,12 @@ pub struct Edit {
     pub replace: String,
 }
 
-/// Last process report per chat in this server boot. Requests are not evidence.
+/// Last process report in this server boot. Requests are not evidence.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Runtime {
     pub directory: String,
     pub requested_effort: Option<String>,
-    pub reports: std::collections::HashMap<String, ProcessReport>,
+    pub report: ProcessReport,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -487,6 +487,7 @@ mod tests {
                 revision: 1,
                 state: State::Blocked,
             },
+            times: vec![None],
             events: vec![Event::Approval {
                 action: action.clone(),
             }],

@@ -136,7 +136,7 @@ impl Desktop {
                     controls = controls.child(button(name, 0x394655).on_click(cx.listener(
                         move |this, _, _, cx| {
                             let m = &mut this.master;
-                            m.chats[m.active].turn_page(forward);
+                            m.chat.turn_page(forward);
                             cx.notify();
                         },
                     )));

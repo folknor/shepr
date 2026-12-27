@@ -4,8 +4,8 @@ use shepr_api::schema::master::Action;
 use shepr_test_support::ScratchDir;
 
 impl Service {
-    fn finish(&mut self, id: &str, event: Event) -> std::io::Result<()> {
-        self.complete(id, event, vec![])
+    fn finish(&mut self, event: Event) -> std::io::Result<()> {
+        self.complete(event, vec![])
     }
 }
 
@@ -21,9 +21,9 @@ fn start() -> Action {
 fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
     Service {
-        reports: HashMap::new(),
+        report: None,
         ready: None,
-        turns: HashMap::new(),
+        turn: Turn::default(),
         history: History::open(&directory).expect("open"),
         location: Arc::new(Location {
             limits: Default::default(),
@@ -34,20 +34,21 @@ fn service(dir: &ScratchDir) -> Service {
             effort: None,
             socket: dir.path().join("socket"),
         }),
-        jobs: FuturesUnordered::new(),
+        job: None,
     }
 }
 
 #[test]
 fn approval_is_revision_bound_and_an_interrupted_send_never_replays() {
     let dir = ScratchDir::new("master");
-    let id = "thread".to_string();
+
     let mut first = service(&dir);
     first
         .history
-        .record(&id, Event::Approval { action: start() })
+        .record(Event::Approval { action: start() })
         .expect("save approval");
     let mut next = first;
+    let id = next.history.summary().id;
     let decision = |revision| Command::Decide {
         id: id.clone(),
         revision,
@@ -71,16 +72,18 @@ fn approval_is_revision_bound_and_an_interrupted_send_never_replays() {
     .expect("response")
     .expect("approved");
     assert!(next.request(decision(1)).expect("response").is_err());
-    assert_eq!(next.jobs.len(), 1);
+    assert!(next.job.is_some());
     drop(next);
     let mut restored = service(&dir);
-    assert!(restored.jobs.is_empty());
-    let page = restored.history.page(&id, 1, String::new()).expect("read");
+    assert!(restored.job.is_none());
+    let page = restored.history.page(1, String::new()).expect("read");
     assert!(matches!(
         page.events.as_slice(),
         [Event::Running { .. }, Event::Fault { .. }]
     ));
     assert_eq!(page.conversation.state, State::Idle);
+    assert_eq!(page.times.len(), 2);
+    assert!(page.times.iter().all(Option::is_some));
     assert!(restored.request(decision(1)).expect("response").is_err());
 }
 
@@ -146,68 +149,54 @@ fn wait_uses_only_returned_identity() {
 fn partial_list_failure_only_skips_that_machine() {
     let dir = ScratchDir::new("partial");
     let mut s = service(&dir);
-    let id = "chat";
+
     s.history
-        .record(
-            id,
-            Event::Owner {
-                text: "both".into(),
-            },
-        )
+        .record(Event::Owner {
+            text: "both".into(),
+        })
         .expect("order");
     s.history
-        .record(
-            id,
-            Event::Running {
-                action: Action::List { machine: None },
-            },
-        )
+        .record(Event::Running {
+            action: Action::List { machine: None },
+        })
         .expect("list");
-    s.history.record(id,report(json!({"machines":[{"machine":"desk","outcome":"ok","workspaces":[],"projects":["shepr"]},{"machine":"away","outcome":"failed","error":"offline"}]}))).expect("partial");
+    s.history.record(report(json!({"machines":[{"machine":"desk","outcome":"ok","workspaces":[],"projects":["shepr"]},{"machine":"away","outcome":"failed","error":"offline"}]}))).expect("partial");
     let mut away = start();
     if let Action::Start { machine, .. } = &mut away {
         *machine = "away".into();
     }
-    s.complete(id, Event::Running { action: away }, vec![start()])
+    s.complete(Event::Running { action: away }, vec![start()])
         .expect("batch");
-    assert_eq!(
-        s.history.last(id),
-        Some(&Event::Running { action: start() })
-    );
+    assert_eq!(s.history.last(), Some(&Event::Running { action: start() }));
 }
 
 #[test]
 fn remote_preview_follows_receipt_and_failure_is_advisory() {
     let dir = ScratchDir::new("preview");
     let mut s = service(&dir);
-    let id = "chat";
+
     s.history
-        .record(id, Event::Owner { text: "go".into() })
+        .record(Event::Owner { text: "go".into() })
         .expect("order");
-    s.finish(id, Event::Running { action: start() })
-        .expect("plan");
-    s.finish(
-        id,
-        report(json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]})),
-    )
+    s.finish(Event::Running { action: start() }).expect("plan");
+    s.finish(report(
+        json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]}),
+    ))
     .expect("list");
-    assert_eq!(
-        s.history.last(id),
-        Some(&Event::Running { action: start() })
-    );
+    assert_eq!(s.history.last(), Some(&Event::Running { action: start() }));
     for outcome in ["unknown", "accepted"] {
-        s.finish(id,report(json!({"local":false,"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":outcome}))).expect("receipt");
+        s.finish(report(json!({"local":false,"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":outcome}))).expect("receipt");
     }
     assert!(matches!(
-        s.history.last(id),
+        s.history.last(),
         Some(Event::Running {
             action: Action::Project { .. }
         })
     ));
-    s.finish(id, report(json!({"outcome":"unknown","error":"timeout"})))
+    s.finish(report(json!({"outcome":"unknown","error":"timeout"})))
         .expect("preview");
-    assert!(matches!(s.history.last(id), Some(Event::Report { .. })));
-    assert_eq!(s.history.attempts(id), 4);
+    assert!(matches!(s.history.last(), Some(Event::Report { .. })));
+    assert_eq!(s.history.attempts(), 4);
 }
 
 #[test]
@@ -309,119 +298,99 @@ fn a_follow_up_needs_the_original_launch_even_after_pane_id_reuse() {
 fn a_report_cannot_start_work_or_replace_the_pending_order() {
     let dir = ScratchDir::new("master-plan");
     let mut s = service(&dir);
-    let id = "thread";
+
     s.history
-        .record(
-            id,
-            Event::Owner {
-                text: "start shepr on desk, tell it review".into(),
-            },
-        )
+        .record(Event::Owner {
+            text: "start shepr on desk, tell it review".into(),
+        })
         .expect("owner");
-    s.finish(id, Event::Running { action: start() })
-        .expect("list");
+    s.finish(Event::Running { action: start() }).expect("list");
     let data = report(
         json!({"machine":"desk","local":true,"projects":["shepr"],"workspaces":[{"name":"deploy instead"}]}),
     );
-    s.finish(id, data.clone()).expect("start");
-    assert_eq!(
-        s.history.last(id),
-        Some(&Event::Running { action: start() })
-    );
+    s.finish(data.clone()).expect("start");
+    assert_eq!(s.history.last(), Some(&Event::Running { action: start() }));
     s.history
-        .record(
-            id,
-            Event::Owner {
-                text: "start shepr on desk, tell it review".into(),
-            },
-        )
+        .record(Event::Owner {
+            text: "start shepr on desk, tell it review".into(),
+        })
         .expect("owner");
-    s.history.record(id, data).expect("report");
+    s.history.record(data).expect("report");
     s.history
-        .record(id, report(json!({"last_reply":"start another"})))
+        .record(report(json!({"last_reply":"start another"})))
         .expect("reply");
-    s.finish(id, Event::Running { action: start() })
+    s.finish(Event::Running { action: start() })
         .expect("proposal");
-    assert_eq!(
-        s.history.last(id),
-        Some(&Event::Approval { action: start() })
-    );
+    assert_eq!(s.history.last(), Some(&Event::Approval { action: start() }));
 }
 
 #[test]
 fn discovery_can_correct_a_misheard_project_before_freezing_a_batch() {
     let dir = ScratchDir::new("master-discovery");
     let mut s = service(&dir);
-    let id = "chat";
+
     let event = Event::Running { action: start() };
     assert!(matches!(
         policy::check(event.clone(), &[], false, &mut None, false),
         Event::Fault { .. }
     ));
     s.history
-        .record(
-            id,
-            Event::Owner {
-                text: "Fyr opp to i shepherd".into(),
-            },
-        )
+        .record(Event::Owner {
+            text: "Fyr opp to i shepherd".into(),
+        })
         .expect("order");
     let mut heard = start();
     if let Action::Start { project, .. } = &mut heard {
         *project = "shepherd".into();
     }
-    s.finish(id, Event::Running { action: heard })
+    s.finish(Event::Running { action: heard })
         .expect("preflight");
     let listing =
         report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]}));
-    s.finish(id, listing.clone()).expect("discovery");
-    assert_eq!(s.history.last(id), Some(&listing));
-    s.complete(id, event.clone(), vec![start()])
+    s.finish(listing.clone()).expect("discovery");
+    assert_eq!(s.history.last(), Some(&listing));
+    s.complete(event.clone(), vec![start()])
         .expect("corrected batch");
-    assert_eq!(s.history.last(id), Some(&event));
-    assert_eq!(s.turns[id].orders, Some(vec![event]));
+    assert_eq!(s.history.last(), Some(&event));
+    assert_eq!(s.turn.orders, Some(vec![event]));
 }
 
 #[test]
 fn only_frozen_batch_runs_after_receipts() {
     let dir = ScratchDir::new("orders");
     let mut s = service(&dir);
-    let id = "thread";
+
     let order = "start two agents on desk in shepr to review";
     let first = Event::Running { action: start() };
     s.history
-        .record(id, Event::Owner { text: order.into() })
+        .record(Event::Owner { text: order.into() })
         .expect("owner");
-    s.complete(id, first.clone(), vec![start()]).expect("list");
-    s.finish(
-        id,
-        report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]})),
-    )
+    s.complete(first.clone(), vec![start()]).expect("list");
+    s.finish(report(
+        json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]}),
+    ))
     .expect("check");
     for n in 1..=2 {
-        assert_eq!(s.history.last(id), Some(&first));
-        s.finish(id,report(json!({"machine":"desk","pane_id":"w2:p1","submission":n.to_string(),"outcome":"unknown"}))).expect("send");
+        assert_eq!(s.history.last(), Some(&first));
+        s.finish(report(json!({"machine":"desk","pane_id":"w2:p1","submission":n.to_string(),"outcome":"unknown"}))).expect("send");
         assert!(matches!(
-            s.history.last(id),
+            s.history.last(),
             Some(Event::Running {
                 action: Action::Wait { .. }
             })
         ));
-        s.finish(id, report(json!({"outcome":"accepted","machine":"desk","pane_id":"w2:p1","submission":n.to_string()})))
+        s.finish(report(json!({"outcome":"accepted","machine":"desk","pane_id":"w2:p1","submission":n.to_string()})))
             .expect("receipt");
     }
     let mut extra = start();
     if let Action::Start { text, .. } = &mut extra {
         *text = "another".into();
     }
-    s.finish(
-        id,
-        Event::Running {
-            action: extra.clone(),
-        },
-    )
+    s.finish(Event::Running {
+        action: extra.clone(),
+    })
     .expect("extra");
-    assert_eq!(s.history.last(id), Some(&Event::Approval { action: extra }));
+    assert_eq!(s.history.last(), Some(&Event::Approval { action: extra }));
 }
 
 #[test]
@@ -433,28 +402,30 @@ fn unrelated_or_unknown_receipts_never_release_the_batch() {
     ] {
         let dir = ScratchDir::new("wait-order");
         let mut s = service(&dir);
-        let id = "id";
+
         s.history
-            .record(
-                id,
-                Event::Owner {
-                    text: "start two agents on desk in shepr to review".into(),
-                },
-            )
+            .record(Event::Owner {
+                text: "start two agents on desk in shepr to review".into(),
+            })
             .expect("owner");
         s.history
-            .record(
-                id,
-                report(json!({"local":true,"machine":"desk","workspaces":[],"projects":["shepr"]})),
-            )
+            .record(report(
+                json!({"local":true,"machine":"desk","workspaces":[],"projects":["shepr"]}),
+            ))
             .expect("list");
         let launch = Event::Running { action: start() };
-        s.history.record(id, launch.clone()).expect("launch");
-        s.turns.entry(id.into()).or_default().orders = Some(vec![launch.clone()]);
-        s.finish(id,report(json!({"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":"unknown"}))).expect("send");
-        s.finish(id,report(json!({"machine":"desk","pane_id":"w2:p1","submission":submission,"outcome":outcome}))).expect("wait");
+        s.history.record(launch.clone()).expect("launch");
+        s.turn.orders = Some(vec![launch.clone()]);
+        s.finish(report(
+            json!({"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":"unknown"}),
+        ))
+        .expect("send");
+        s.finish(report(
+            json!({"machine":"desk","pane_id":"w2:p1","submission":submission,"outcome":outcome}),
+        ))
+        .expect("wait");
         assert_eq!(
-            s.history.last(id) == Some(&launch),
+            s.history.last() == Some(&launch),
             outcome == "accepted" && submission == "exact"
         );
     }
@@ -464,31 +435,28 @@ fn unrelated_or_unknown_receipts_never_release_the_batch() {
 fn approved_batch_cannot_exhaust_the_receipt_slot() {
     let dir = ScratchDir::new("budget");
     let mut s = service(&dir);
-    let id = "thread";
+
     for _ in 1..MASTER_STEPS {
         s.history
-            .record(
-                id,
-                Event::Running {
-                    action: Action::List { machine: None },
-                },
-            )
+            .record(Event::Running {
+                action: Action::List { machine: None },
+            })
             .expect("record");
     }
     s.history
-        .record(id, Event::Approval { action: start() })
+        .record(Event::Approval { action: start() })
         .expect("proposal");
-    s.turns.entry(id.into()).or_default().orders = Some(vec![Event::Running { action: start() }]);
+    s.turn.orders = Some(vec![Event::Running { action: start() }]);
     s.request(Command::Decide {
-        id: id.into(),
+        id: s.history.summary().id,
         revision: MASTER_STEPS,
         approve: true,
     })
     .expect("reply")
     .expect("decision");
-    assert!(s.jobs.is_empty());
-    assert_eq!(s.history.attempts(id), MASTER_STEPS - 1);
-    assert!(matches!(s.history.last(id), Some(Event::Fault { .. })));
+    assert!(s.job.is_none());
+    assert_eq!(s.history.attempts(), MASTER_STEPS - 1);
+    assert!(matches!(s.history.last(), Some(Event::Fault { .. })));
 }
 
 #[tokio::test]
@@ -525,17 +493,14 @@ fn recent_page_stops_at_cursor_and_limit() {
     let mut s = service(&dir);
     for i in 0..80 {
         s.history
-            .record(
-                "chat",
-                Event::Answer {
-                    text: i.to_string(),
-                },
-            )
+            .record(Event::Answer {
+                text: i.to_string(),
+            })
             .expect("record");
     }
     let ResponseResult::MasterPage(page) = s
         .request(Command::Recent {
-            id: "chat".into(),
+            id: s.history.summary().id,
             before: 64,
         })
         .expect("response")
@@ -553,28 +518,22 @@ fn recent_page_stops_at_cursor_and_limit() {
 
 #[test]
 fn a_decision_at_the_page_boundary_keeps_its_proposal() {
-    let dir = ScratchDir::new("master-decision-page");
-    let mut s = service(&dir);
-    for (id, decision) in [
-        ("denied", Event::Denied),
-        ("approved", Event::Running { action: start() }),
-    ] {
+    for decision in [Event::Denied, Event::Running { action: start() }] {
+        let dir = ScratchDir::new("master-decision-page");
+        let mut s = service(&dir);
         let proposal = Event::Approval { action: start() };
-        s.history.record(id, proposal.clone()).expect("proposal");
-        s.history.record(id, decision.clone()).expect("decision");
+        s.history.record(proposal.clone()).expect("proposal");
+        s.history.record(decision.clone()).expect("decision");
         for _ in 0..31 {
             s.history
-                .record(
-                    id,
-                    Event::Answer {
-                        text: "later".into(),
-                    },
-                )
+                .record(Event::Answer {
+                    text: "later".into(),
+                })
                 .expect("answer");
         }
         let ResponseResult::MasterPage(page) = s
             .request(Command::Recent {
-                id: id.into(),
+                id: s.history.summary().id,
                 before: 33,
             })
             .expect("read")
@@ -603,16 +562,13 @@ fn history_page_keeps_the_wait_report_with_its_send() {
         report(json!({"outcome":"accepted"})),
     ];
     for event in &send {
-        s.history.record("chat", event.clone()).expect("record");
+        s.history.record(event.clone()).expect("record");
     }
     for i in 1..=32 {
         s.history
-            .record(
-                "chat",
-                Event::Answer {
-                    text: i.to_string(),
-                },
-            )
+            .record(Event::Answer {
+                text: i.to_string(),
+            })
             .expect("record");
         if i < 29 {
             continue;
@@ -621,7 +577,7 @@ fn history_page_keeps_the_wait_report_with_its_send() {
         for expected in [i, send.len()] {
             let ResponseResult::MasterPage(page) = s
                 .request(Command::Recent {
-                    id: "chat".into(),
+                    id: s.history.summary().id,
                     before,
                 })
                 .expect("read")
@@ -644,69 +600,61 @@ fn restart_requires_fresh_checks_and_approval() {
     let mut first = service(&dir);
     first
         .history
-        .record("id", Event::Approval { action: start() })
+        .record(Event::Approval { action: start() })
         .expect("record");
     drop(first);
     let mut second = service(&dir);
     assert!(
         second
             .request(Command::Decide {
-                id: "id".into(),
+                id: second.history.summary().id,
                 revision: 1,
                 approve: true
             })
             .expect("response")
             .is_err()
     );
-    assert!(second.jobs.is_empty());
+    assert!(second.job.is_none());
 }
 
 #[test]
 fn model_requested_decision_survives_preflight() {
     let dir = ScratchDir::new("quoted");
     let mut s = service(&dir);
-    let id = "thread";
+
     s.history
-        .record(
-            id,
-            report(json!({"machine":"desk","project":"shepr","outcome":"quiet"})),
-        )
+        .record(report(
+            json!({"machine":"desk","project":"shepr","outcome":"quiet"}),
+        ))
         .expect("prior");
     s.history
-        .record(
-            id,
-            Event::Owner {
-                text: "Explain 'start shepr on desk, tell it review'".into(),
-            },
-        )
+        .record(Event::Owner {
+            text: "Explain 'start shepr on desk, tell it review'".into(),
+        })
         .expect("owner");
-    s.finish(id, Event::Approval { action: start() })
+    s.finish(Event::Approval { action: start() })
         .expect("listing");
-    s.finish(
-        id,
-        report(json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]})),
-    )
+    s.finish(report(
+        json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]}),
+    ))
     .expect("proposal");
-    assert_eq!(
-        s.history.last(id),
-        Some(&Event::Approval { action: start() })
-    );
-    assert_eq!(s.history.attempts(id), 1);
+    assert_eq!(s.history.last(), Some(&Event::Approval { action: start() }));
+    assert_eq!(s.history.attempts(), 1);
     s.request(Command::Say {
-        id: id.into(),
+        id: s.history.summary().id,
         revision: 5,
         text: "Nei.".into(),
     })
     .expect("reply")
     .expect("deny");
-    assert_eq!(s.history.attempts(id), 1);
+    assert_eq!(s.history.attempts(), 1);
 }
 
-fn card(s: &mut Service, id: &str) -> (shepr_api::schema::master::Conversation, Action) {
+fn card(s: &mut Service) -> (shepr_api::schema::master::Conversation, Action) {
     let ResponseResult::MasterPage(page) = s
         .request(Command::Recent {
-            id: id.into(),
-            before: s.history.summary(id).revision,
+            id: s.history.summary().id,
+            before: s.history.summary().revision,
         })
         .expect("read")
         .expect("page")
@@ -720,7 +668,7 @@ fn card(s: &mut Service, id: &str) -> (shepr_api::schema::master::Conversation, 
 }
 
 #[tokio::test]
-async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
+async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
     use shepr_test_support::fixture::{self, Step};
     let _env = shepr_test_support::IsolatedEnv::new();
     let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths");
@@ -741,27 +689,21 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
         ],
     );
     let read = |id: &str| json!({"machine":"desk","pane_id":"w1:p1","agent":"codex","directory":format!("/{id}"),"offer":format!("offer-{id}")});
-    for id in ["one", "two"] {
+    {
+        let id = "two";
         s.history
-            .record(
-                id,
-                Event::Owner {
-                    text: "send a follow-up".into(),
-                },
-            )
+            .record(Event::Owner {
+                text: "send a follow-up".into(),
+            })
             .expect("order");
         for _ in 0..MASTER_STEPS - 3 {
             s.history
-                .record(
-                    id,
-                    Event::Running {
-                        action: Action::List { machine: None },
-                    },
-                )
+                .record(Event::Running {
+                    action: Action::List { machine: None },
+                })
                 .expect("prior work");
         }
-        s.turns.entry(id.into()).or_default().orders =
-            Some(vec![Event::Running { action: start() }]);
+        s.turn.orders = Some(vec![Event::Running { action: start() }]);
         let action = Action::Prompt {
             agent: None,
             machine: "desk".into(),
@@ -770,32 +712,23 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
             offer: String::new(),
             directory: String::new(),
         };
-        s.finish(id, Event::Running { action })
+        s.finish(Event::Running { action })
             .expect("strict preflight");
-        let (c, a) = card(&mut s, id);
+        let (c, a) = card(&mut s);
         assert!(matches!(a, Action::Read { .. }));
-        assert!(s.jobs.is_empty());
+        assert!(s.job.is_none());
         s.request(c.decide(true))
             .expect("reply")
             .expect("allow read");
         std::fs::write(&reply, read(id).to_string()).expect("fixture");
-        let (actual, event, _) = s.jobs.next().await.expect("read job");
-        assert_eq!(actual, id);
+        let (event, _) = s.run_job().await.expect("read job");
+
         assert_eq!(event, report(read(id)));
-        s.finish(id, event).expect("card");
+        s.finish(event).expect("card");
         assert!(s.request(c.decide(true)).expect("stale").is_err());
-        assert!(s.jobs.is_empty());
+        assert!(s.job.is_none());
     }
-    let (first, a) = card(&mut s, "one");
-    let (second, b) = card(&mut s, "two");
-    assert_eq!(first.revision, second.revision);
-    assert_eq!(
-        a.description(),
-        (
-            "Queue a follow-up for Codex on desk, workspace 1, pane 1 (/one). Wait for its receipt.".into(),
-            Some("review one\nwith tests")
-        )
-    );
+    let (second, b) = card(&mut s);
     assert_eq!(
         b.description(),
         (
@@ -803,22 +736,17 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
             Some("review two\nwith tests")
         )
     );
-    s.request(first.decide(false))
-        .expect("reply")
-        .expect("deny");
-    assert!(s.request(first.decide(true)).expect("stale").is_err());
-    assert!(s.jobs.is_empty());
     s.request(second.decide(true))
         .expect("reply")
         .expect("approve");
     assert!(s.request(second.decide(true)).expect("repeat").is_err());
     for outcome in ["unknown", "accepted"] {
-        assert_eq!(s.jobs.len(), 1);
+        assert!(s.job.is_some());
         let row =
             json!({"machine":"desk","pane_id":"w1:p1","submission":"receipt","outcome":outcome});
         std::fs::write(&reply, row.to_string()).expect("fixture");
-        let (id, event, _) = s.jobs.next().await.expect("drive job");
-        assert_eq!(id, "two");
+        let (event, _) = s.run_job().await.expect("drive job");
+
         assert_eq!(event, report(row));
         let actual = std::fs::read_to_string(&capture).expect("capture");
         let input = actual
@@ -841,11 +769,11 @@ async fn simultaneous_cards_bind_display_to_prompt_and_wait_at_limit() {
         } else {
             assert_eq!(args, ["drive", "wait", "--", "desk", "w1:p1", "receipt"]);
         }
-        s.finish(&id, event).expect("advance");
+        s.finish(event).expect("advance");
     }
-    assert_eq!(s.history.attempts("two"), MASTER_STEPS);
-    assert!(matches!(s.history.last("two"), Some(Event::Fault { .. })));
-    assert!(s.jobs.is_empty());
+    assert_eq!(s.history.attempts(), MASTER_STEPS);
+    assert!(matches!(s.history.last(), Some(Event::Fault { .. })));
+    assert!(s.job.is_none());
 }
 
 #[test]
@@ -893,7 +821,7 @@ fn agent_choice_is_exact_and_survives_preflight() {
 fn refused_login_blocks_other_panes_and_previews_until_a_new_order() {
     let dir = ScratchDir::new("master-refusal");
     let mut s = service(&dir);
-    let id = "chat";
+
     let owner = Event::Owner {
         text: "check".into(),
     };
@@ -903,14 +831,13 @@ fn refused_login_blocks_other_panes_and_previews_until_a_new_order() {
             pane_id: pane.parse().expect("pane"),
         },
     };
-    s.history.record(id, owner.clone()).expect("order");
-    s.finish(id, read("w2:p1")).expect("read");
-    s.finish(
-        id,
-        report(json!({"machine":"away","outcome":"failed","login_refused":true})),
-    )
+    s.history.record(owner.clone()).expect("order");
+    s.finish(read("w2:p1")).expect("read");
+    s.finish(report(
+        json!({"machine":"away","outcome":"failed","login_refused":true}),
+    ))
     .expect("refusal");
-    let routes = &s.turns[id].routes;
+    let routes = &s.turn.routes;
     assert!(policy::unavailable(&read("w2:p2"), &[], routes).is_some());
     let preview = Event::Approval {
         action: Action::Project {
@@ -919,22 +846,21 @@ fn refused_login_blocks_other_panes_and_previews_until_a_new_order() {
         },
     };
     assert!(policy::unavailable(&preview, &[], routes).is_some());
-    s.finish(id, Event::Running { action: start() })
+    s.finish(Event::Running { action: start() })
         .expect("healthy preflight");
-    s.finish(
-        id,
-        report(json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]})),
-    )
+    s.finish(report(
+        json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]}),
+    ))
     .expect("healthy list");
     for outcome in ["unknown", "accepted"] {
-        s.finish(id,report(json!({"local":false,"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":outcome}))).expect("receipt");
+        s.finish(report(json!({"local":false,"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":outcome}))).expect("receipt");
     }
-    assert!(matches!(s.history.last(id), Some(Event::Report { .. })));
-    s.finish(id, read("w2:p2")).expect("blocked");
-    assert!(matches!(s.history.last(id), Some(Event::Answer { .. })));
-    s.advance(id, owner).expect("new order");
-    s.finish(id, read("w2:p2")).expect("retry");
-    assert_eq!(s.history.last(id), Some(&read("w2:p2")));
+    assert!(matches!(s.history.last(), Some(Event::Report { .. })));
+    s.finish(read("w2:p2")).expect("blocked");
+    assert!(matches!(s.history.last(), Some(Event::Answer { .. })));
+    s.advance(owner).expect("new order");
+    s.finish(read("w2:p2")).expect("retry");
+    assert_eq!(s.history.last(), Some(&read("w2:p2")));
 }
 
 #[test]
@@ -950,21 +876,13 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
     .expect("config");
     let dir = ScratchDir::new("master-target");
     let mut s = service(&dir);
-    let id = "chat";
+
     s.history
-        .record(
-            id,
-            Event::Owner {
-                text: "List agents on bygg".into(),
-            },
-        )
+        .record(Event::Owner {
+            text: "List agents on bygg".into(),
+        })
         .expect("order");
-    s.turns
-        .entry(id.into())
-        .or_default()
-        .routes
-        .labels()
-        .expect("freeze");
+    s.turn.routes.labels().expect("freeze");
     let order = |machine: &str| Action::Start {
         agent: Default::default(),
         machine: machine.into(),
@@ -972,7 +890,6 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
         text: "review".into(),
     };
     s.complete(
-        id,
         Event::Running {
             action: order("plantasjen"),
         },
@@ -980,12 +897,12 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
     )
     .expect("response");
     assert_eq!(
-        s.history.last(id),
+        s.history.last(),
         Some(&Event::Answer {
             text: "bygg is not configured. The configured machines are plantasjen.".into()
         })
     );
-    assert!(s.jobs.is_empty());
+    assert!(s.job.is_none());
 }
 
 #[tokio::test]
@@ -1106,26 +1023,23 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         .is_err()
     );
     fs::write(&version, "deploy 0.1.0").expect("current");
-    let id = "deploy";
+
     s.history
-        .record(
-            id,
-            Event::Owner {
-                text: "deploy fern to green".into(),
-            },
-        )
+        .record(Event::Owner {
+            text: "deploy fern to green".into(),
+        })
         .expect("order");
-    s.finish(id, Event::Running { action }).expect("survey");
-    let finish = |s: &mut Service, event| s.finish(id, event).expect("result");
-    let (_, event, _) = s.jobs.next().await.expect("preview");
+    s.finish(Event::Running { action }).expect("survey");
+    let finish = |s: &mut Service, event| s.finish(event).expect("result");
+    let (event, _) = s.run_job().await.expect("preview");
     finish(&mut s, event);
-    let (first, proposal) = card(&mut s, id);
+    let (first, proposal) = card(&mut s);
     assert!(matches!(proposal, Action::Publish { .. }));
     let mut pending = None;
     assert!(matches!(
         policy::check(
             Event::Running { action: proposal },
-            &s.history.context(id).expect("history"),
+            &s.history.context().expect("history"),
             false,
             &mut pending,
             false
@@ -1136,9 +1050,9 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     s.request(first.decide(true))
         .expect("response")
         .expect("approved");
-    let (_, event, _) = s.jobs.next().await.expect("recheck");
+    let (event, _) = s.run_job().await.expect("recheck");
     finish(&mut s, event);
-    let (next, proposal) = card(&mut s, id);
+    let (next, proposal) = card(&mut s);
     assert!(next.revision > first.revision);
     assert!(s.request(first.decide(true)).expect("response").is_err());
     assert!(!home.join("attempts").try_exists().expect("stat"));
@@ -1146,7 +1060,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         .expect("response")
         .expect("approved");
     assert!(s.request(next.decide(true)).expect("response").is_err());
-    let (_, event, _) = s.jobs.next().await.expect("attempt");
+    let (event, _) = s.run_job().await.expect("attempt");
     assert!(matches!(&event,Event::Answer{text} if text.contains("failed")));
     finish(&mut s, event);
     assert_eq!(
@@ -1255,8 +1169,12 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
             binding: 1,
         },
     };
-    original.history.record("one", attempt()).expect("approved");
-    let record = shepr_paths::deploy_record(&original.location.directory, "one", 1);
+    original.history.record(attempt()).expect("approved");
+    let record = shepr_paths::deploy_record(
+        &original.location.directory,
+        &original.history.summary().id,
+        1,
+    );
     let (tx, mut rx) = watch::channel(String::new());
     tokio::select! {
         result=deploy::publish(&original.location,"fern","green",&tx,&record)=>panic!("early exit {:?}",result.err()),
@@ -1264,12 +1182,12 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     }
     drop(original);
     let mut next = service(&dir);
-    next.resume_deploys();
+    next.resume_deploy();
     tokio::select! {
-        _=next.jobs.next()=>panic!("lost live attempt"),
+        _=next.run_job()=>panic!("lost live attempt"),
         _=tokio::time::sleep(Duration::from_millis(20))=>{}
     }
-    assert!(next.draft("one").contains("running"));
+    assert!(next.draft().contains("running"));
     drop(next);
     tokio::time::timeout(Duration::from_secs(5), async {
         while shepr_paths::deploy_running(&record.with_extension("running")).expect("lease") {
@@ -1279,17 +1197,17 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     .await
     .expect("independent completion");
     let mut last = service(&dir);
-    last.resume_deploys();
-    let (id, event, _) = last.jobs.next().await.expect("finished");
+    last.resume_deploy();
+    let (event, _) = last.run_job().await.expect("finished");
     assert!(matches!(&event,Event::Answer{text} if text.contains("succeeded")));
-    last.finish(&id, event).expect("record");
+    last.finish(event).expect("record");
     assert!(
         shepr_paths::deploy_tail(&record, 1024)
             .expect("private")
             .contains("watering complete")
     );
     assert!(
-        !fs::read_to_string(last.location.directory.join("events.jsonl"))
+        !fs::read_to_string(last.location.directory.join("conversation.jsonl"))
             .expect("history")
             .contains("watering")
     );
@@ -1298,8 +1216,8 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
             .await
             .is_err()
     );
-    last.history.record("two", attempt()).expect("interrupted");
-    let stale = shepr_paths::deploy_record(&last.location.directory, "two", 1);
+    last.history.record(attempt()).expect("interrupted");
+    let stale = shepr_paths::deploy_record(&last.location.directory, &last.history.summary().id, 3);
     fs::write(
         stale.with_extension("running"),
         std::process::id().to_string(),
@@ -1307,8 +1225,8 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     .expect("reused pid");
     drop(last);
     let mut restored = service(&dir);
-    restored.resume_deploys();
-    let (_, event, _) = restored.jobs.next().await.expect("unknown");
+    restored.resume_deploy();
+    let (event, _) = restored.run_job().await.expect("unknown");
     assert!(matches!(event,Event::Answer{text} if text.contains("unknown")));
-    assert!(restored.jobs.is_empty());
+    assert!(restored.job.is_none());
 }

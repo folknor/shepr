@@ -49,17 +49,7 @@ fn receipt(events: &[Event]) -> Option<(&serde_json::Value, &serde_json::Value)>
 impl Desktop {
     pub(crate) fn master_entry(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let style = self.layout.style;
-        let state = self
-            .master
-            .chats
-            .iter()
-            .map(Chat::state)
-            .max_by_key(|s| match s {
-                State::Blocked => 2,
-                State::Working => 1,
-                State::Idle => 0,
-            })
-            .unwrap_or(State::Idle);
+        let state = self.master.chat.state();
         line()
             .id("master")
             .h_full()
@@ -135,7 +125,7 @@ impl Desktop {
                                     return;
                                 }
                                 let m = &mut this.master;
-                                m.chats[m.active].warning =
+                                m.chat.warning =
                                     "Historical link. Could not verify the original agent on this connection.".into();
                                 cx.notify();
                             });
@@ -212,7 +202,7 @@ impl Desktop {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let m = &mut this.master;
-                        let chat = &mut m.chats[m.active];
+                        let chat = &mut m.chat;
                         if chat.id != id {
                             return;
                         }
@@ -229,8 +219,8 @@ impl Desktop {
                                     .await;
                                 let _result = this.update(cx, |this, cx| {
                                     let m = &mut this.master;
-                                    if let Some(chat) =
-                                        m.chats.iter_mut().find(|c| c.id == id_for_update)
+                                    let chat = &mut m.chat;
+                                    if chat.id == id_for_update
                                         && let Some((r, body)) = &mut chat.private_output
                                         && *r == revision
                                     {
@@ -286,7 +276,7 @@ impl Desktop {
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let m = &mut this.master;
-                                let set = &mut m.chats[m.active].expanded;
+                                let set = &mut m.chat.expanded;
                                 if !set.remove(&i) {
                                     set.insert(i);
                                 }
@@ -328,8 +318,8 @@ impl Desktop {
                     .child("Earlier messages")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let m = &mut this.master;
-                        m.chats[m.active].before = Some(start);
-                        m.select(m.active);
+                        m.chat.before = Some(start);
+                        m.refresh();
                         cx.notify();
                     })),
             );
@@ -342,13 +332,13 @@ impl Desktop {
                     .child("Back to latest")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let m = &mut this.master;
-                        m.chats[m.active].before = None;
-                        m.select(m.active);
+                        m.chat.before = None;
+                        m.refresh();
                         cx.notify();
                     })),
             );
         }
-        if t.events.is_empty() && !t.pending && t.summary.is_none() {
+        if t.events.is_empty() && !t.pending && t.latest() && t.summary.is_some() {
             list = list
                 .child(
                     div()
@@ -418,10 +408,8 @@ impl Desktop {
     }
 
     pub(crate) fn reviewing(&self) -> bool {
-        self.master
-            .chats
-            .get(self.master.active)
-            .is_some_and(|t| t.latest() && matches!(t.events.last(), Some(Event::Approval { .. })))
+        let t = &self.master.chat;
+        t.latest() && matches!(t.events.last(), Some(Event::Approval { .. }))
     }
 
     fn chat_style(&self) -> shepr_layout::Style {
@@ -459,77 +447,11 @@ impl Desktop {
 
     pub(crate) fn chat_tabs(
         &self,
-        width: gpui::Pixels,
-        commands: bool,
+        _width: gpui::Pixels,
+        _commands: bool,
         cx: &Context<'_, Self>,
     ) -> Div {
-        let m = &self.master;
-        let style = self.chat_style();
-        if let Some(index) = m.tab_to_reveal(width, commands) {
-            m.tabs.scroll_to_item(index);
-        }
-        let mut tabs = div()
-            .id("conversations")
-            .h(px(34.))
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .overflow_x_scroll()
-            .track_scroll(&m.tabs);
-        for (i, t) in m.chats.iter().enumerate() {
-            let label = if t.label.is_empty() {
-                format!("Chat {}", i + 1)
-            } else {
-                t.label.clone()
-            };
-            tabs = tabs.child(
-                line()
-                    .id(("chat", i))
-                    .flex_none()
-                    .w(px(174.))
-                    .h(px(34.))
-                    .px_3()
-                    .cursor_pointer()
-                    .when(m.active == i, |d| {
-                        d.bg(rgb(style.selected))
-                            .border_b_2()
-                            .border_color(rgb(self.accent()))
-                    })
-                    .hover(|s| s.bg(rgb(style.hover)))
-                    .child(dot(style, status(t.state())))
-                    .child(title(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.master.select(i);
-                        this.marked.clear();
-                        cx.notify();
-                    })),
-            );
-        }
-        line()
-            .flex_none()
-            .bg(rgb(style.chrome))
-            .child(tabs.children(self.tab_gap(cx)))
-            .child(
-                div()
-                    .id("new")
-                    .px_2()
-                    .cursor_pointer()
-                    .text_color(rgb(self.accent()))
-                    .child("+ New")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.master.add();
-                        this.marked.clear();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                muted(style)
-                    .id("back")
-                    .px_2()
-                    .cursor_pointer()
-                    .child("Panes")
-                    .on_click(cx.listener(|this, _, _, cx| this.show_master(false, cx))),
-            )
+        div().flex().children(self.tab_gap(cx))
     }
 
     fn conversation(
@@ -557,9 +479,7 @@ impl Desktop {
         if !m.error.is_empty() {
             root = root.child(div().text_color(rgb(style.blocked)).child(m.error.clone()));
         }
-        let Some(t) = m.chats.get(m.active) else {
-            return root;
-        };
+        let t = &m.chat;
         if !t.warning.is_empty() {
             root = root.child(
                 div()
@@ -610,7 +530,7 @@ impl Desktop {
         let hit = layout.clone();
         let caret = t.caret + self.marked.len();
         // Interim words are a one-line placeholder, never editor input.
-        // The real caret and per-chat scroll position stay untouched.
+        // The real caret and scroll position stay untouched.
         let scroll = t.editor.clone();
         let showing_preview = preview.is_some();
 
@@ -633,7 +553,7 @@ impl Desktop {
                             .index_for_position(e.position)
                             .unwrap_or_else(std::convert::identity);
                         let m = &mut this.master;
-                        let chat = &mut m.chats[m.active];
+                        let chat = &mut m.chat;
                         chat.caret = super::repair_caret(&chat.draft, index.min(chat.draft.len()));
                         cx.notify();
                     }
@@ -689,7 +609,7 @@ impl Desktop {
                     .child("Restore a copy to draft")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let m = &mut this.master;
-                        m.chats[m.active].recover();
+                        m.chat.recover();
                         cx.notify();
                     })),
             );
@@ -697,11 +617,9 @@ impl Desktop {
         let mut footer = div().mt_1();
         let runtime = !self.reviewing() && !m.runtime.directory.is_empty();
         if runtime {
-            let report = m.runtime.reports.get(&t.id);
-            let model = report
-                .and_then(|r| r.model.as_deref())
-                .unwrap_or("Model not reported");
-            let effort = if let Some(level) = report.and_then(|r| r.effort.as_deref()) {
+            let report = &m.runtime.report;
+            let model = report.model.as_deref().unwrap_or("Model not reported");
+            let effort = if let Some(level) = report.effort.as_deref() {
                 format!("Effort {level}")
             } else if let Some(level) = &m.runtime.requested_effort {
                 format!("Effort requested: {level}")

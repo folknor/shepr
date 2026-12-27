@@ -59,9 +59,9 @@ impl DetectionCapture {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseResult {
-    MasterList {
+    MasterStatus {
         runtime: super::master::Runtime,
-        conversations: Vec<super::master::Conversation>,
+        conversation: super::master::Conversation,
     },
     MasterPage(super::master::Page),
     DriveList {

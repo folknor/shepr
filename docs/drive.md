@@ -115,8 +115,8 @@ syncing.
 ## Master orders
 
 Name Codex in a start order to use it. Otherwise the master starts Claude.
-In the GUI, click Master or press Ctrl+Shift+M. Each conversation has its
-own draft. Use + New for another, Enter to send, Shift+Enter for a line
+In the GUI, click Master or press Ctrl+Shift+M. Master has one conversation
+and a draft in each window. Use Enter to send, Shift+Enter for a line
 break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
 start to visit its machine and pane. The window checks the launch origin
 and the displayed server boot before navigating. Missing or mismatched
@@ -127,6 +127,10 @@ A refused message returns ahead of any new typing. On an uncertain
 response the window keeps a separate copy. Check history before using
 Restore a copy to draft. Never resend an uncertain order. Closing the
 window loses drafts and recovery copies.
+History lives in `master/conversation.jsonl`. The older multi-chat file
+`master/events.jsonl` stays untouched and is no longer loaded. Finish any
+old deploy before switching builds.
+
 Review the proposed action on the card. A batch asks separately for
 each send that needs approval. Long tasks and layout edits use numbered
 pages. Use Next and Back or Page Down and Page Up. Decisions become
@@ -248,10 +252,10 @@ text to Master or an agent can share it with its provider.
 | Destination | Hold | Toggle |
 |---|---|---|
 | Focused pane or open chat | Ctrl+Shift+Space | Ctrl+Shift+D |
-| Selected Master conversation, even from a pane | Ctrl+Alt+Space | Ctrl+Alt+M |
+| Master, even from a pane | Ctrl+Alt+Space | Ctrl+Alt+M |
 
 The waveform follows microphone level. The destination is fixed at press.
-In the selected target chat an empty message box shows tentative words.
+In Master an empty message box shows tentative words.
 It follows the latest words. Typing hides this preview. Existing drafts
 and panes receive no interim text.
 
@@ -267,7 +271,7 @@ even while finishing. Losing focus during capture ends it without sending.
 - An empty, idle Master draft can send on completion. A displayed decision
   accepts only a standalone yes, ja, no or nei at the same revision.
   A hidden decision, changed chat or revision, busy chat or existing draft
-  keeps text in the original conversation for review. After interruption,
+  keeps text for review. After interruption,
   failure or the two-minute limit, check for a partial draft.
 - Check the pane or Master history after finishing. The strip clears
   on local submission, before any remote confirmation. Check the order,
