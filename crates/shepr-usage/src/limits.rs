@@ -95,5 +95,7 @@ pub(crate) const MAX_TOMBSTONES: usize = 256;
 /// backoff is never dropped.
 pub(crate) const MAX_GATES: usize = 512;
 
-/// Both attempts share the deadline when the selected login changes.
+/// Bound lock-state checks and the proxy readiness handshake separately.
+pub(crate) const AGY_BUS_TIMEOUT: Duration = Duration::from_secs(3);
+/// The entire query, including desktop setup.
 pub(crate) const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(30);

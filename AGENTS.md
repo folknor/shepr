@@ -165,13 +165,14 @@ rules hold the layering, and their comments say why. From low to high:
   refresh tokens or write agent files. The owner accepts old or missing
   figures and forbids prompting Claude solely to measure limits because
   that spends the usage being measured. For Google OAuth quota only, run
-  `agy usage --json` with a disposable private copy of the selected file
-  login. The CLI may renew Google access and write inside that copy because
-  it owns the quota query. Never replace the live login or use this flow
-  for a rotating refresh grant. Google is strict about this: its agents are
-  used only through `agy` or their ACP, so shepr never contacts Google with
-  agy's login itself, for usage or anything else. t3code's way is known to be
-  accepted; stay with it.
+  `agy usage --json`. Give agy a disposable private copy of the selected
+  file login. Never write a renewal back or copy a rotating refresh grant.
+  Without a file, let agy use and renew its own desktop login with the real
+  home, no SSH markers and a prompt-free connection to the user's session
+  bus. Skip the query if that is unavailable or the keyring is locked.
+  Never read keyring contents or launch interactive login. Google agents
+  are used only through agy or their ACP. Never contact Google directly
+  with agy's login, for usage or anything else.
 - `shepr-mux`: terminals, panes, workspaces, events and persistence.
 - `shepr-server`: application state, pane UI and serving.
 - `shepr-client`: shared endpoint loop, window session and TUI presentation.

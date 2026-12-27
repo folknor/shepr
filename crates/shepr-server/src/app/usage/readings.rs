@@ -260,7 +260,8 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
             return unavailable(
                 Provider::Agy,
                 match problem {
-                    Problem::Missing => Health::Missing,
+                    Problem::Locked => Health::KeyringLocked,
+                    Problem::Unreachable => Health::KeyringUnreachable,
                     Problem::SignIn => Health::LoggedOut,
                     Problem::Update => Health::UpdateAgy,
                     Problem::Install => Health::InstallAgy,

@@ -1,5 +1,6 @@
-//! Google OAuth only. As in t3code, agy can renew its access token inside a
-//! disposable home. Never write back over a concurrently changed login.
+//! agy owns Google OAuth. Isolate file renewals, and let agy alone use
+//! the desktop login through a noninteractive Secret Service connection.
+mod desktop;
 use crate::limits::{MAX_CREDENTIAL_FILE_BYTES, MAX_RESPONSE_BODY_BYTES, USAGE_POLL_CADENCE};
 use crate::secret::SecretBuffer;
 use serde::Deserialize;
@@ -23,7 +24,8 @@ const MARKER: &str = "antigravity-oauth-token-unified-session";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Problem {
-    Missing,
+    Locked,
+    Unreachable,
     SignIn,
     Update,
     Admin,
@@ -135,26 +137,15 @@ fn decode(bytes: &[u8]) -> Result<Vec<Bucket>, Problem> {
     Ok(buckets)
 }
 
-#[derive(Deserialize)]
-struct Login {
-    id_token_email: Option<String>,
-}
-
-fn identity(log: &[u8], login: &[u8]) -> Option<[u8; 32]> {
-    let saved = serde_json::from_slice::<Login>(login).ok();
-    let email = std::str::from_utf8(log)
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                let (_, tail) = line.split_once("server_oauth.go:")?;
-                let (line_no, tail) = tail.split_once("] applyAuthResult: email=")?;
-                line_no.parse::<u32>().ok()?;
-                Some(tail.split_once(", authMethod=")?.0)
-            })
-        })
-        .or_else(|| saved.as_ref()?.id_token_email.as_deref())?
-        .trim();
-    if !email.contains('@') || email.contains(char::is_whitespace) {
+fn identity(log: &[u8]) -> Option<[u8; 32]> {
+    let mut emails = std::str::from_utf8(log).ok()?.lines().filter_map(|line| {
+        let (_, tail) = line.split_once("server_oauth.go:")?;
+        let (line_no, tail) = tail.split_once("] applyAuthResult: email=")?;
+        line_no.parse::<u32>().ok()?;
+        Some(tail.split_once(", authMethod=")?.0.trim())
+    });
+    let email = emails.next()?;
+    if !email.contains('@') || email.contains(char::is_whitespace) || emails.any(|e| e != email) {
         return None;
     }
     Some(
@@ -200,18 +191,42 @@ pub struct Probe {
     pub unified: bool,
 }
 
+struct FileLogin {
+    name: &'static str,
+    bytes: SecretBuffer,
+}
+
+impl FileLogin {
+    fn key(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.name)
+            .chain_update(&self.bytes.0)
+            .finalize()
+            .into()
+    }
+}
+
+struct Cache {
+    file: Option<[u8; 32]>,
+    due: Instant,
+}
+
 impl Probe {
-    fn login(&self) -> io::Result<(&'static str, SecretBuffer)> {
+    fn login(&self) -> io::Result<Option<FileLogin>> {
         let dir = self.home.join(DIRECTORY);
         let name = if self.unified && dir.join(MARKER).try_exists()? {
             UNIFIED
         } else {
             LEGACY
         };
-        Ok((name, read(&dir.join(name), MAX_CREDENTIAL_FILE_BYTES)?))
+        match read(&dir.join(name), MAX_CREDENTIAL_FILE_BYTES) {
+            Ok(bytes) => Ok(Some(FileLogin { name, bytes })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
-    fn run(&self, name: &str, bytes: &[u8], deadline: Instant) -> Result<Sample, Problem> {
+    fn run(&self, file: Option<&FileLogin>, deadline: Instant) -> Result<Sample, Problem> {
         static BUDGET: ChildBudget = ChildBudget::new("agy-usage", 1);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -227,30 +242,43 @@ impl Probe {
         let home = Home(root);
         let dir = home.0.join(DIRECTORY);
         let log = home.0.join("usage.log");
-        let setup = || -> io::Result<()> {
-            shepr_platform::create_private_directory_all(&dir)?;
-            shepr_platform::create_private_file(&dir.join(name))?.write_all(bytes)?;
-            if name == UNIFIED {
-                shepr_platform::create_private_file(&dir.join(MARKER))?;
-            }
-            Ok(())
-        };
-        setup().map_err(|_| Problem::Failed)?;
         let mut command = shepr_platform::child_command("agy", &home.0);
         command
             .env_clear()
             .env("PATH", &self.path)
-            .env("HOME", &home.0)
-            .env("USERPROFILE", &home.0)
             .env("TMPDIR", &home.0)
-            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-            .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
-            .env("AGY_UNIFIED_LOGIN", if self.unified { "1" } else { "0" })
             .arg("--log-file")
             .arg(&log)
             .args(["usage", "--json"]);
+        let mut proxy = if let Some(FileLogin { name, bytes }) = file {
+            let setup = || -> io::Result<()> {
+                shepr_platform::create_private_directory_all(&dir)?;
+                shepr_platform::create_private_file(&dir.join(name))?.write_all(&bytes.0)?;
+                if *name == UNIFIED {
+                    shepr_platform::create_private_file(&dir.join(MARKER))?;
+                }
+                Ok(())
+            };
+            setup().map_err(|_| Problem::Failed)?;
+            command
+                .env("HOME", &home.0)
+                .env("USERPROFILE", &home.0)
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+                .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+                .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+                .env("AGY_UNIFIED_LOGIN", if self.unified { "1" } else { "0" });
+            None
+        } else {
+            if !std::env::split_paths(&self.path).any(|dir| {
+                dir.is_absolute()
+                    && shepr_platform::classify_executable(&dir.join("agy"))
+                        == shepr_platform::ExecutableStatus::Executable
+            }) {
+                return Err(Problem::Install);
+            }
+            Some(self.desktop(&home.0, &mut command, deadline)?)
+        };
         let run = SupervisedRun {
             budget: &BUDGET,
             extra_pipes: 0,
@@ -282,61 +310,74 @@ impl Probe {
         };
         if !status.success() {
             let text = String::from_utf8_lossy(&report.streams[1].bytes).to_ascii_lowercase();
-            return Err(if text.contains("please sign in") {
-                Problem::SignIn
-            } else if text.contains("unexpected argument \"usage\"") {
-                Problem::Update
-            } else {
-                Problem::Failed
-            });
+            if let Some(proxy) = &mut proxy {
+                if !proxy.running() {
+                    return Err(Problem::Unreachable);
+                }
+                self.unlocked(deadline)?;
+            }
+            return Err(
+                if text.contains("keyring is locked") || text.contains("collection is locked") {
+                    Problem::Locked
+                } else if text.contains("please sign in") {
+                    Problem::SignIn
+                } else if text.contains("unexpected argument \"usage\"")
+                    || text.contains("unknown command \"usage\"")
+                {
+                    Problem::Update
+                } else {
+                    Problem::Failed
+                },
+            );
         }
         let buckets = decode(&report.streams[0].bytes)?;
         let log = read(&log, MAX_RESPONSE_BODY_BYTES).ok();
         Ok(Sample {
-            identity: identity(log.as_ref().map_or(&[], |b| b.0.as_slice()), bytes),
+            identity: log.as_ref().and_then(|b| identity(&b.0)),
             buckets,
             at: SystemTime::now(),
         })
     }
 
-    // Recheck the selector and file on every active tick. Only the digest
-    // stays on this thread between ticks. No cached quota survives a switch.
-    fn poll(&self, cache: &mut Option<([u8; 32], Instant)>) -> Option<Result<Sample, Problem>> {
-        let deadline = Instant::now() + crate::limits::AGY_PROBE_TIMEOUT;
-        for _ in 0..2 {
-            let (name, login) = match self.login() {
-                Ok(login) => login,
-                Err(e) => {
-                    *cache = None;
-                    return Some(Err(if e.kind() == io::ErrorKind::NotFound {
-                        Problem::Missing
-                    } else {
-                        Problem::Failed
-                    }));
-                }
-            };
-            let key = Sha256::new()
-                .chain_update(name)
-                .chain_update(&login.0)
-                .finalize()
-                .into();
-            if cache.is_some_and(|(old, due)| old == key && Instant::now() < due) {
-                return None;
+    // Drop a switched file's figures promptly, but never launch another
+    // query before the cadence expires. Desktop switches are observable
+    // only through the next agy invocation and its own fresh log.
+    fn poll(&self, cache: &mut Option<Cache>) -> Option<Result<Sample, Problem>> {
+        let Ok(file) = self.login() else {
+            return Some(Err(Problem::Failed));
+        };
+        let key = file.as_ref().map(FileLogin::key);
+        if let Some(previous) = cache
+            && Instant::now() < previous.due
+        {
+            if previous.file != key {
+                previous.file = key;
+                return Some(Err(Problem::Changed));
             }
-            *cache = None;
-            let result = self.run(name, &login.0, deadline);
-            if self
-                .login()
-                .is_ok_and(|(now, bytes)| now == name && bytes.0 == login.0)
-            {
-                *cache = Some((key, Instant::now() + USAGE_POLL_CADENCE));
-                return Some(result);
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
+            return None;
         }
-        Some(Err(Problem::Changed))
+        let result = self.run(
+            file.as_ref(),
+            Instant::now() + crate::limits::AGY_PROBE_TIMEOUT,
+        );
+        if let Err(problem @ (Problem::Locked | Problem::Unreachable | Problem::Failed)) = result {
+            shepr_platform::structured_log!(
+                WARN,
+                event = usage.agy_probe,
+                outcome = Error,
+                error = ?problem,
+                "agy limits unavailable"
+            );
+        }
+        *cache = Some(Cache {
+            file: key,
+            due: Instant::now() + USAGE_POLL_CADENCE,
+        });
+        Some(match self.login() {
+            Ok(now) if now.as_ref().map(FileLogin::key) == key => result,
+            Ok(_) => Err(Problem::Changed),
+            Err(_) => Err(Problem::Failed),
+        })
     }
 
     pub fn start(self) -> io::Result<Worker> {
@@ -431,13 +472,18 @@ mod tests {
         ]);
         let mut cache = None;
         let sample = probe.poll(&mut cache).expect("poll").expect("sample");
-        assert!(sample.identity.is_some());
+        assert!(sample.identity.is_none());
         assert_eq!(
             fs::read_to_string(dir.join(UNIFIED)).expect("source"),
             original
         );
         assert!(probe.poll(&mut cache).is_none());
         fs::remove_file(dir.join(MARKER)).expect("switch");
+        assert!(matches!(
+            probe.poll(&mut cache),
+            Some(Err(Problem::Changed))
+        ));
+        cache.as_mut().expect("poll time").due = Instant::now();
         let changed = probe.poll(&mut cache).expect("new poll").expect("legacy");
         assert!(changed.identity.is_none());
         assert_eq!(
@@ -445,5 +491,100 @@ mod tests {
             "unused"
         );
         assert_eq!(fs::read_dir(scratch.path()).expect("runtime").count(), 0);
+    }
+
+    fn desktop_probe(env: &IsolatedEnv, scratch: &ScratchDir) -> Probe {
+        Probe {
+            home: env.home(),
+            runtime: scratch.to_path_buf(),
+            path: env.home().into_os_string(),
+            unified: true,
+        }
+    }
+
+    fn unlocked(home: &Path) {
+        let _bus = stand_in(home, "busctl", &[Step::Print("b false\n".into())]);
+        let _proxy = stand_in(
+            home,
+            "xdg-dbus-proxy",
+            &[
+                Step::Print("1".into()),
+                Step::Sleep(std::time::Duration::from_secs(5)),
+            ],
+        );
+    }
+
+    #[test]
+    fn desktop_uses_real_home_and_fresh_log_only() {
+        let env = IsolatedEnv::new();
+        let scratch = ScratchDir::new("agy-desktop");
+        let probe = desktop_probe(&env, &scratch);
+        unlocked(&probe.home);
+        let marker = |name: &str| {
+            format!(
+                "server_oauth.go:91] applyAuthResult: email={name}@example.org, authMethod=test\n"
+            )
+        };
+        let first = marker("one");
+        let second = marker("two");
+        assert!(identity(format!("{first}{second}").as_bytes()).is_none());
+        let log = probe.home.join("auth");
+        let vars = probe.home.join("env");
+        let _cli = stand_in(&probe.home, "agy", &[
+            Step::Print(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"a","window":"weekly","remaining_fraction":1},{"id":"b","window":"5h","remaining_fraction":1}]},{"name":"Claude and GPT models","buckets":[{"id":"c","window":"weekly","remaining_fraction":1},{"id":"d","window":"5h","remaining_fraction":1}]}]}}}"#.into()),
+            Step::To("usage.log".into()), Step::PrintFile(log.clone()),
+            Step::To(vars.clone()), Step::PrintEnv("HOME".into()),
+            Step::PrintEnv("SSH_CONNECTION".into()), Step::PrintEnv("SSH_CLIENT".into()),
+            Step::PrintEnv("SSH_TTY".into()), Step::PrintEnv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into()),
+            Step::PrintEnv("AGY_UNIFIED_LOGIN".into()), Step::PrintEnv("DBUS_SESSION_BUS_ADDRESS".into()),
+        ]);
+        let mut cache = None;
+        for line in [first, second, String::new()] {
+            fs::write(&log, &line).expect("login");
+            let sample = probe.poll(&mut cache).expect("poll").expect("sample");
+            assert_eq!(sample.identity, identity(line.as_bytes()));
+            assert_eq!(sample.identity.is_some(), !line.is_empty());
+            assert_eq!(sample.buckets.len(), 4);
+            assert!(sample.buckets.iter().all(|b| b.reset.is_none()));
+            assert!(probe.poll(&mut cache).is_none());
+            cache.as_mut().expect("cadence").due = Instant::now();
+        }
+        let values = fs::read_to_string(vars).expect("environment");
+        assert!(values.starts_with(&format!(
+            "{}\n\n\n\n\n\nunix:path={}/",
+            probe.home.display(),
+            probe.runtime.display()
+        )));
+        assert_eq!(fs::read_dir(scratch.path()).expect("runtime").count(), 0);
+    }
+
+    #[test]
+    fn desktop_requires_a_reachable_unlocked_bus_before_reporting_sign_out() {
+        let env = IsolatedEnv::new();
+        let scratch = ScratchDir::new("agy-errors");
+        let probe = desktop_probe(&env, &scratch);
+        let problem = || probe.poll(&mut None).expect("poll").err();
+        assert_eq!(problem(), Some(Problem::Install));
+        let cli = stand_in(
+            &probe.home,
+            "agy",
+            &[Step::PrintErr("Please sign in".into()), Step::Exit(1)],
+        );
+        assert_eq!(problem(), Some(Problem::Unreachable));
+        let bus = stand_in(&probe.home, "busctl", &[Step::Print("b true\n".into())]);
+        assert_eq!(problem(), Some(Problem::Locked));
+        fs::remove_file(bus).expect("replace bus");
+        unlocked(&probe.home);
+        assert_eq!(problem(), Some(Problem::SignIn));
+        fs::remove_file(cli).expect("replace agy");
+        let _old_cli = stand_in(
+            &probe.home,
+            "agy",
+            &[
+                Step::PrintErr("unexpected argument \"usage\"".into()),
+                Step::Exit(1),
+            ],
+        );
+        assert_eq!(problem(), Some(Problem::Update));
     }
 }
