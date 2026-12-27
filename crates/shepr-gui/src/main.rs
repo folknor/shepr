@@ -224,53 +224,77 @@ impl Render for Desktop {
             )
         });
         let root = frame.draw(content, window, cx);
-        self.with_shot(root, cx).when_some(title, |root, title| {
-            // The very first motion can already be outside the window.
-            // Listen during capture without requiring a hovered hitbox.
-            let gesture = std::rc::Rc::clone(&self.title_gesture);
-            div()
-                .size_full()
-                .child(
-                    gpui::canvas(
-                        |_, _, _| (),
-                        move |_, (), window, _| {
-                            let down = std::rc::Rc::clone(&gesture);
-                            window.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, _, _| {
-                                if !phase.capture() || e.button != gpui::MouseButton::Left {
-                                    return;
-                                }
-                                // Mutter can consume release after taking over a drag.
-                                down.set(TitleGesture::Idle);
-                                if title.contains(&e.position) {
-                                    down.set(TitleGesture::Pressed(e.position));
-                                }
-                            });
-                            let motion = std::rc::Rc::clone(&gesture);
-                            window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
-                                if phase.capture()
-                                    && e.dragging()
-                                    && let TitleGesture::Pressed(start) = motion.get()
-                                    && start != e.position
-                                {
-                                    motion.set(TitleGesture::Moving);
-                                    w.start_window_move();
-                                    cx.stop_propagation();
-                                }
-                            });
-                            window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
-                                if !phase.capture() || e.button != gpui::MouseButton::Left {
-                                    return;
-                                }
-                                if matches!(gesture.take(), TitleGesture::Moving) {
-                                    cx.stop_propagation();
-                                }
-                            });
-                        },
+        // Cover the whole frame so an outside press cannot drag the
+        // title, resize the window or click a control behind a popup.
+        let root = if self.display.dialog.is_none()
+            && self.display.question.is_none()
+            && self.usage_detail.is_none()
+        {
+            self.with_menus(root, cx)
+        } else {
+            root
+        };
+        let root = self.with_popups(root, window, cx);
+        let modal = self.popup_open()
+            || self.menus.open()
+            || self
+                .display
+                .destination()
+                .is_some_and(|d| d.panel.is_some());
+        self.with_shot(root, cx)
+            .when_some(title.filter(|_| !modal), |root, title| {
+                // The very first motion can already be outside the window.
+                // Listen during capture without requiring a hovered hitbox.
+                let gesture = std::rc::Rc::clone(&self.title_gesture);
+                div()
+                    .size_full()
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |_, (), window, _| {
+                                let down = std::rc::Rc::clone(&gesture);
+                                window.on_mouse_event(
+                                    move |e: &gpui::MouseDownEvent, phase, _, _| {
+                                        if !phase.capture() || e.button != gpui::MouseButton::Left {
+                                            return;
+                                        }
+                                        // Mutter can consume release after taking over a drag.
+                                        down.set(TitleGesture::Idle);
+                                        if title.contains(&e.position) {
+                                            down.set(TitleGesture::Pressed(e.position));
+                                        }
+                                    },
+                                );
+                                let motion = std::rc::Rc::clone(&gesture);
+                                window.on_mouse_event(
+                                    move |e: &gpui::MouseMoveEvent, phase, w, cx| {
+                                        if phase.capture()
+                                            && e.dragging()
+                                            && let TitleGesture::Pressed(start) = motion.get()
+                                            && start != e.position
+                                        {
+                                            motion.set(TitleGesture::Moving);
+                                            w.start_window_move();
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                                window.on_mouse_event(
+                                    move |e: &gpui::MouseUpEvent, phase, _, cx| {
+                                        if !phase.capture() || e.button != gpui::MouseButton::Left {
+                                            return;
+                                        }
+                                        if matches!(gesture.take(), TitleGesture::Moving) {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute(),
                     )
-                    .absolute(),
-                )
-                .child(root)
-        })
+                    .child(root)
+            })
     }
 }
 
@@ -400,7 +424,6 @@ impl Desktop {
                 .child(slot(plan.panes).child(self.panes(metrics, cx, startup)))
                 .children(feedback);
         }
-        let root = self.with_menus(root, cx);
         let root = self.with_voice(self.with_layout_error(root, viewport), cx);
         self.usage_panel(root, cx)
     }

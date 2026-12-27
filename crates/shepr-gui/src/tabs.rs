@@ -154,7 +154,9 @@ impl Desktop {
                     this.workspace_menu(context_target.clone(), id, cx);
                 }),
             )
-            .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.clone())).into())
+            .when(!self.popup_open(), |d| {
+                d.tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.clone())).into())
+            })
             .flex_none()
             .h_full()
             .flex()

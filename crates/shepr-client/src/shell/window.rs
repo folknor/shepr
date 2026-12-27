@@ -21,7 +21,82 @@ pub struct WindowCommand {
     binding: KeybindAction,
 }
 
+fn shortcut(config: &shepr_config::LiveKeybindConfig, label: Option<String>) -> String {
+    label.unwrap_or_default().replace(
+        "prefix+",
+        &format!("{} ", shepr_config::format_key_chord(config.prefix)),
+    )
+}
+
 impl WindowCommand {
+    pub fn new_workspace_keys(config: &shepr_config::LiveKeybindConfig) -> String {
+        shortcut(config, config.keybinds.new_workspace.label())
+    }
+
+    pub fn disabled_reason(
+        &self,
+        destination: &WindowDestination,
+        workspaces: usize,
+        panes: usize,
+        agents: usize,
+    ) -> Option<&'static str> {
+        use KeybindAction as A;
+        if let Some((area, width, height)) = destination.split {
+            let edge = match self.binding {
+                A::FocusPaneLeft | A::SwapPaneLeft => area.x == 0,
+                A::FocusPaneRight | A::SwapPaneRight => area.x.saturating_add(area.width) >= width,
+                A::FocusPaneUp | A::SwapPaneUp => area.y == 0,
+                A::FocusPaneDown | A::SwapPaneDown => area.y.saturating_add(area.height) >= height,
+                _ => false,
+            };
+            if edge {
+                return Some("There is no pane in that direction");
+            }
+        }
+        match self.binding {
+            A::PreviousWorkspace | A::NextWorkspace if workspaces < 2 => {
+                Some("There is no other workspace")
+            }
+            A::PreviousAgent | A::NextAgent if agents == 0 => Some("There are no agents"),
+            A::LastPane if !destination.previous => Some("There is no previous pane"),
+            A::RenameWorkspace | A::CloseWorkspace if workspaces == 0 => {
+                Some("Open a workspace first")
+            }
+            A::SplitVertical
+            | A::SplitHorizontal
+            | A::ClosePane
+            | A::RenamePane
+            | A::ClearPane
+            | A::CopyMode
+                if destination.pane.is_none() =>
+            {
+                Some("Open a pane first")
+            }
+            A::Zoom
+            | A::EnterResizeMode
+            | A::EqualizePanes
+            | A::CyclePaneNext
+            | A::CyclePanePrevious
+            | A::FocusPaneLeft
+            | A::FocusPaneDown
+            | A::FocusPaneUp
+            | A::FocusPaneRight
+            | A::SwapPaneLeft
+            | A::SwapPaneDown
+            | A::SwapPaneUp
+            | A::SwapPaneRight
+            | A::ResizePaneLeft
+            | A::ResizePaneDown
+            | A::ResizePaneUp
+            | A::ResizePaneRight
+                if panes < 2 =>
+            {
+                Some("Split the workspace into two or more panes first")
+            }
+            _ => None,
+        }
+    }
+
     pub fn list(config: &shepr_config::LiveKeybindConfig) -> Vec<WindowCommand> {
         let keys = &config.keybinds;
         let commands;
@@ -31,7 +106,7 @@ impl WindowCommand {
             => {
                 commands = vec![$(WindowCommand {
                     label: $label,
-                    keys: keys.$field.label().unwrap_or_default(),
+                    keys: shortcut(config, keys.$field.label()),
                     binding: KeybindAction::$variant,
                 },)*];
             }
@@ -43,7 +118,10 @@ impl WindowCommand {
     }
 }
 
-use super::overlays::{Overlay, context_menu::ContextMenuTarget};
+use super::overlays::{
+    Overlay,
+    context_menu::{ContextMenuAction, ContextMenuTarget},
+};
 use crossterm::event::{KeyCode, KeyModifiers};
 #[derive(Clone, PartialEq, Eq)]
 enum Subject {
@@ -69,11 +147,22 @@ pub struct WindowButton {
 #[derive(Clone, PartialEq, Eq)]
 enum Choice {
     Key(KeyCode, KeyModifiers),
-    Item(usize),
+    Item(usize, ContextMenuAction),
     Go(Location, Option<WindowTarget>),
 }
 
 impl WindowButton {
+    pub fn separator_before(&self) -> bool {
+        use ContextMenuAction as A;
+        matches!(
+            self.choice,
+            Choice::Item(
+                _,
+                A::SplitRight | A::ToggleRightClickPassthrough | A::Close | A::ClosePane
+            )
+        )
+    }
+
     pub fn press(&self, destination: WindowDestination) -> WindowAction {
         WindowAction::Button(destination, Box::new(self.clone()))
     }
@@ -90,6 +179,16 @@ pub struct WindowPanel {
 }
 
 impl WindowPanel {
+    pub fn is_context_menu(&self) -> bool {
+        self.rows
+            .first()
+            .is_some_and(|row| matches!(row.choice, Choice::Item(..)))
+    }
+
+    pub fn is_dialog(&self) -> bool {
+        !matches!(self.subject, Subject::Help | Subject::Navigator) && !self.is_context_menu()
+    }
+
     fn new(title: &str, subject: &Subject) -> Self {
         let mut panel = Self {
             subject: subject.clone(),
@@ -146,17 +245,35 @@ impl ClientShellState {
                     ContextMenuTarget::Pane { .. } => "Pane",
                 };
                 let mut panel = WindowPanel::new(title, &subject);
+                let config = &self.config.keybinds;
+                let keys = &config.keybinds;
                 panel.selected = Some(menu.highlighted);
                 panel.rows = menu
                     .items()
                     .into_iter()
                     .enumerate()
+                    // A sidebar agent can belong to another workspace.
+                    // Keep the shell indices when omitting an impossible swap.
+                    .filter(|(_, item)| item.action != ContextMenuAction::SwapWithFocusedPane || matches!(&menu.target,
+                        ContextMenuTarget::Pane { pane_id, source_pane_id: Some(from), .. } if pane_id.workspace_id() == from.workspace_id()))
                     .map(|(index, item)| WindowButton {
                         label: item.label.into(),
-                        detail: String::new(),
+                        detail: shortcut(
+                            config,
+                            match item.action {
+                                ContextMenuAction::Rename => keys.rename_workspace.label(),
+                                ContextMenuAction::Close => keys.close_workspace.label(),
+                                ContextMenuAction::RenamePane => keys.rename_pane.label(),
+                                ContextMenuAction::SplitRight => keys.split_vertical.label(),
+                                ContextMenuAction::SplitDown => keys.split_horizontal.label(),
+                                ContextMenuAction::Zoom => keys.zoom.label(),
+                                ContextMenuAction::ClosePane => keys.close_pane.label(),
+                                _ => None,
+                            },
+                        ),
                         enabled: item.enabled,
                         subject: subject.clone(),
-                        choice: Choice::Item(index),
+                        choice: Choice::Item(index, item.action),
                     })
                     .collect();
                 panel
@@ -306,7 +423,7 @@ impl ClientShellState {
             return None;
         }
         let key = match (self.overlay.as_mut()?, button.choice) {
-            (Overlay::ContextMenu(menu), Choice::Item(i)) => {
+            (Overlay::ContextMenu(menu), Choice::Item(i, _)) => {
                 menu.highlighted = i;
                 (KeyCode::Enter, KeyModifiers::NONE)
             }
@@ -351,6 +468,10 @@ pub struct WindowDestination {
     pub panel: Option<std::sync::Arc<WindowPanel>>,
     target: WindowTarget,
     pane: Option<PublicPaneId>,
+    previous: bool,
+    // The surface omits hidden panes when zoomed. Only a visible split
+    // gives evidence for disabling a direction on the outside edge.
+    split: Option<(shepr_core::geometry::Rect, u16, u16)>,
     notice_revision: u64,
     pub notice: Option<std::sync::Arc<(String, String)>>,
     pub terminal: bool,
@@ -414,6 +535,7 @@ pub enum WindowAction {
     DismissNotice(WindowTarget, u64),
     Button(WindowDestination, Box<WindowButton>),
     Binding(WindowDestination, KeybindAction),
+    PaneMenu(WindowTarget, PublicPaneId),
     WorkspaceMenu(WindowTarget, shepr_protocol::WorkspaceId),
     Drawn(WindowReceipt),
     Host(WindowDestination, WindowInput),
@@ -529,7 +651,12 @@ impl ClientShellState {
     }
 
     pub(crate) fn window_frame(&self, cols: u16, rows: u16) -> Option<WindowFrame> {
-        self.window_view().paired?;
+        let (_, surface) = self.window_view().paired?;
+        let split = surface
+            .panes
+            .iter()
+            .find(|p| p.focused && surface.panes.len() > 1)
+            .map(|p| (p.rect, surface.frame.width(), surface.frame.height()));
         let target = self
             .window_endpoints()
             .find(|e| Some(e.id) == self.endpoints.choice().live())?
@@ -544,6 +671,8 @@ impl ClientShellState {
                 pane: self.focused_pane_id(),
                 awaiting_restore: self.focused_restore_card(),
                 panel: self.window_panel().map(std::sync::Arc::new),
+                previous: self.endpoints.active.previous_pane_id().is_some(),
+                split,
                 notice_revision: self.notices.revision,
                 notice: self
                     .window_view()
@@ -659,6 +788,10 @@ impl ClientShellState {
             {
                 self.record_binding(&binding, &mut outcome);
             }
+            WindowAction::PaneMenu(target, id) if shown(&target) && self.overlay.is_none() => {
+                self.open_pane_context_menu(id, 0, 0);
+                outcome.repaint = true;
+            }
             WindowAction::WorkspaceMenu(target, id) if shown(&target) && self.overlay.is_none() => {
                 self.open_workspace_context_menu(id, 0, 0);
                 outcome.repaint = true;
@@ -760,6 +893,8 @@ mod tests {
         let dest = WindowDestination {
             target: target.clone(),
             pane: Some(pane),
+            previous: false,
+            split: None,
             notice_revision: 0,
             notice: None,
             terminal: false,
@@ -789,6 +924,31 @@ mod tests {
             .iter()
             .find(|row| row.label == "Zoom in")
             .expect("zoom");
+        assert!(menu.is_context_menu());
+        assert!(!dialog.is_context_menu());
+        assert!(dialog.is_dialog());
+        assert!(!zoom.detail.is_empty());
+        assert!(menu.rows.last().is_some_and(WindowButton::separator_before));
+        let zoom_command = WindowCommand::list(config.live_keybinds())
+            .into_iter()
+            .find(|c| c.binding == KeybindAction::Zoom)
+            .expect("zoom");
+        assert_eq!(zoom_command.keys, zoom.detail);
+        assert!(zoom_command.disabled_reason(&dest, 1, 1, 0).is_some());
+        assert!(zoom_command.disabled_reason(&dest, 1, 2, 0).is_none());
+        let mut side = dest.clone();
+        side.split = Some((shepr_core::geometry::Rect::new(0, 0, 40, 24), 80, 24));
+        for command in WindowCommand::list(config.live_keybinds()) {
+            match command.binding {
+                KeybindAction::FocusPaneLeft | KeybindAction::SwapPaneUp => {
+                    assert!(command.disabled_reason(&side, 1, 2, 0).is_some());
+                }
+                KeybindAction::FocusPaneRight => {
+                    assert!(command.disabled_reason(&side, 1, 2, 0).is_none());
+                }
+                _ => {}
+            }
+        }
         assert!(!zoom.enabled);
         assert!(shell.window_action(zoom.press(dest.clone())).is_none());
         assert!(shell.window_action(dialog.buttons[1].press(dest)).is_none());
@@ -837,6 +997,8 @@ mod tests {
         let palette = WindowDestination {
             target: target.clone(),
             pane: Some(pane_id),
+            previous: false,
+            split: None,
             notice_revision: 0,
             notice: None,
             terminal: true,

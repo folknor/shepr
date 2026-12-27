@@ -89,6 +89,17 @@ fn collision_names(rows: &[shepr_protocol::ClientShellWorkspace]) -> HashMap<Wor
 }
 
 impl Navigation {
+    pub(crate) fn command_counts(&self) -> (usize, usize, usize) {
+        let machine = self.machines.iter().find(|m| m.selected);
+        let spaces = machine.map_or(&[][..], |m| m.spaces.as_slice());
+        let panes = spaces.iter().find(|s| s.focused).map_or(0, |s| s.panes);
+        (
+            spaces.len(),
+            panes,
+            self.agents.iter().filter(|a| !a.stale).count(),
+        )
+    }
+
     pub(super) fn focused(&self, destination: &shepr_client::WindowDestination) -> bool {
         self.machines.iter().any(|m| {
             m.selected
@@ -362,18 +373,15 @@ impl Desktop {
             .filter(|_| id == LocationTarget::Machine);
         div()
             .id(gpui::SharedString::from(format!("{}-{id:?}", m.label)))
-            .when(m.selected, |d| {
-                d.on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        if let (Some(target), LocationTarget::Workspace(workspace)) = (&context, id)
-                        {
-                            this.workspace_menu(target.clone(), workspace, cx);
-                        }
-                    }),
-                )
+            .on_mouse_down(gpui::MouseButton::Right, {
+                let endpoint = endpoint.clone();
+                let state = m.state;
+                let selected = m.selected;
+                cx.listener(move |this, _, _, cx| {
+                    this.sidebar_menu(endpoint.clone(), context.clone(), id, state, selected, cx);
+                })
             })
-            .when(!hint.is_empty(), |d| {
+            .when(!self.popup_open() && !hint.is_empty(), |d| {
                 d.tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
             })
             .flex_none()

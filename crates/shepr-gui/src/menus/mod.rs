@@ -1,6 +1,7 @@
 //! Rust-owned popovers stay reachable even when Lua hides the sidebar.
-//! Only the command query lives here. Shell dialogs keep the same editors,
+//! The window owns popup gestures and command queries. Shell dialogs keep editors,
 //! selection, confirmation and endpoint checks as terminal input.
+mod popup;
 use crate::{Action, Desktop, terminal};
 use gpui::{
     Context, Div, FontWeight, Keystroke, MouseButton, ScrollHandle, div, prelude::*, px, rgb, rgba,
@@ -10,6 +11,7 @@ use shepr_protocol::ClientKeyKind as Kind;
 
 #[derive(Default)]
 pub(super) struct Menus {
+    popup: popup::Popup,
     destination: Option<WindowDestination>,
     commands: Vec<shepr_client::WindowCommand>,
     query: String,
@@ -32,6 +34,14 @@ impl Menus {
         self.selected = 0;
     }
 
+    fn matching(&self) -> impl Iterator<Item = (usize, &str, &str)> {
+        self.commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches_query(c.label, &c.keys, &self.query))
+            .map(|(i, c)| (i, c.label, c.keys.as_str()))
+    }
+
     fn reveal(&mut self, index: Option<usize>) {
         if self.revealed != index {
             self.revealed = index;
@@ -51,6 +61,12 @@ fn matches_query(label: &str, keys: &str, query: &str) -> bool {
 }
 
 impl Desktop {
+    fn disabled(&self, index: usize) -> Option<&'static str> {
+        let command = self.menus.commands.get(index)?;
+        let (spaces, panes, agents) = self.display.nav.command_counts();
+        command.disabled_reason(self.display.destination()?, spaces, panes, agents)
+    }
+
     fn command_destination(&self) -> Option<&WindowDestination> {
         self.display
             .destination()
@@ -82,6 +98,9 @@ impl Desktop {
         {
             return;
         }
+        if self.disabled(index).is_some() {
+            return;
+        }
         if let Some(destination) = self.menus.destination.take()
             && let Some(command) = self.menus.commands.get(index)
         {
@@ -99,6 +118,15 @@ impl Desktop {
         kind: Kind,
         cx: &mut Context<'_, Self>,
     ) -> bool {
+        if kind == Kind::Press
+            && !self.popup_open()
+            && self.display.destination().is_none_or(|d| d.panel.is_none())
+        {
+            self.menus.popup.anchor = None;
+        }
+        if self.popup_key(k, kind, cx) {
+            return true;
+        }
         let m = k.modifiers;
         if !self.menus.open() {
             if !(m.control && m.shift && !m.alt && !m.platform && k.key == "p") {
@@ -121,23 +149,23 @@ impl Desktop {
         if kind == Kind::Release {
             return true;
         }
-        let mut matching = self
+        let matching: Vec<_> = self
             .menus
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| matches_query(c.label, &c.keys, &self.menus.query));
+            .matching()
+            .map(|(i, _, _)| i)
+            .filter(|i| self.disabled(*i).is_none())
+            .collect();
         match k.key.as_str() {
             "escape" => self.menus = Menus::default(),
             "enter" | "return" if kind == Kind::Press => {
-                if let Some((index, _)) = matching.nth(self.menus.selected) {
+                if let Some(&index) = matching.get(self.menus.selected) {
                     self.run_command(index, cx);
                 }
             }
             "up" => self.menus.selected = self.menus.selected.saturating_sub(1),
             "down" => {
                 self.menus.selected =
-                    (self.menus.selected + 1).min(matching.count().saturating_sub(1));
+                    (self.menus.selected + 1).min(matching.len().saturating_sub(1));
             }
             "backspace" => {
                 self.menus.query.pop();
@@ -166,7 +194,7 @@ impl Desktop {
             .id("commands")
             .flex_none()
             .px_2()
-            .text_color(rgb(self.layout.style.muted))
+            .child("Commands")
             .when_else(
                 self.command_destination().is_some(),
                 |d| {
@@ -175,9 +203,8 @@ impl Desktop {
                         .on_click(cx.listener(|this, _, _, cx| this.open_commands(cx)))
                         .role(gpui::Role::Button)
                         .aria_label("Commands")
-                        .child("Commands")
                 },
-                |d| d.child("Commands unavailable"),
+                |d| d.when(self.context_destination().is_none(), |d| d.opacity(0.38)),
             )
     }
 
@@ -213,6 +240,9 @@ impl Desktop {
         let accent = self.accent();
         let card = || {
             div()
+                .font_family(terminal::FAMILY)
+                .text_color(rgb(style.text))
+                .text_size(px(style.font.into()))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -261,7 +291,18 @@ impl Desktop {
             self.menus.revealed = None;
             return root;
         }
-        let mut panel = card().w(px(560.)).max_h_full().overflow_hidden();
+        if self.context_destination().is_some() {
+            return root;
+        }
+        let dialog = surface
+            .destination
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.is_dialog());
+        let mut panel = card()
+            .w(px(if dialog { 340. } else { 560. }))
+            .max_h_full()
+            .overflow_hidden();
         let mut list = div()
             .id("menu-list")
             .flex()
@@ -326,7 +367,7 @@ impl Desktop {
                         i,
                         item.label.clone(),
                         item.detail.clone(),
-                        model.selected == Some(i),
+                        item.enabled && model.selected == Some(i),
                     )
                     .when(item.enabled, |d| {
                         d.cursor_pointer()
@@ -364,7 +405,15 @@ impl Desktop {
                 );
             }
         } else {
-            self.menus.reveal(Some(self.menus.selected));
+            let enabled: Vec<_> = self
+                .menus
+                .matching()
+                .enumerate()
+                .filter_map(|(row, (i, _, _))| self.disabled(i).is_none().then_some(row))
+                .collect();
+            self.menus.selected = self.menus.selected.min(enabled.len().saturating_sub(1));
+            let selected = enabled.get(self.menus.selected).copied();
+            self.menus.reveal(selected);
             panel = panel.child(heading("Commands".into())).child(field(
                 &self.menus.query,
                 shepr_term::width::text_width(&self.menus.query)
@@ -374,24 +423,17 @@ impl Desktop {
                 accent,
             ));
             let mut count = 0;
-            for (index, command) in self
-                .menus
-                .commands
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| matches_query(c.label, &c.keys, &self.menus.query))
-            {
-                list = list.child(
-                    row(
-                        index,
-                        command.label.into(),
-                        command.keys.clone(),
-                        self.menus.selected == count,
-                    )
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(style.hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.run_command(index, cx))),
-                );
+            for (index, label, keys) in self.menus.matching() {
+                let item = row(index, label.into(), keys.into(), selected == Some(count));
+                list = list.child(if let Some(reason) = self.disabled(index) {
+                    item.opacity(0.38).tooltip(move |_, cx| {
+                        cx.new(|_| crate::sidebar::Hint(reason.into())).into()
+                    })
+                } else {
+                    item.cursor_pointer()
+                        .hover(|s| s.bg(rgb(style.hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.run_command(index, cx)))
+                });
                 count += 1;
             }
             empty = count == 0;
@@ -410,31 +452,35 @@ impl Desktop {
             .and_then(|p| p.buttons.first())
             .cloned();
         let destination = surface.destination.clone();
-        root.child(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x080e1677))
-                .p_3()
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(cancel) = &cancel {
-                            let _result = this
-                                .actions
-                                .send(Action::Dispatch(cancel.press(destination.clone())));
-                        } else {
-                            this.menus = Menus::default();
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())),
-        )
+        let overlay = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                if let Some(cancel) = &cancel {
+                    let _result = this
+                        .actions
+                        .send(Action::Dispatch(cancel.press(destination.clone())));
+                } else {
+                    this.menus = Menus::default();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }));
+        let panel = panel.on_any_mouse_down(|_, _, cx| cx.stop_propagation());
+        if dialog && let Some(at) = self.menus.popup.anchor {
+            root.child(overlay.child(gpui::anchored().position(at).child(panel)))
+        } else {
+            root.child(
+                overlay
+                    .bg(rgba(0x080e1677))
+                    .p_3()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(panel),
+            )
+        }
     }
 }
 
