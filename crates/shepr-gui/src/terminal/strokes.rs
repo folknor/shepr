@@ -57,6 +57,22 @@ impl Tile {
             return false;
         };
         let code = u32::from(ch);
+        if (0x2800..=0x28ff).contains(&code) {
+            // Braille spinners and plots need the same dot lattice in
+            // every cell. Unicode adds the bottom two dots after the
+            // original six, which are numbered down each column.
+            let dot = (2. * self.scale).round().max(1.);
+            for (bits, left) in [([1, 2, 4, 64], 0.25), ([8, 16, 32, 128], 0.75)] {
+                let x = (left * self.w - dot / 2.).round();
+                for (bit, top) in bits.into_iter().zip([0.125, 0.375, 0.625, 0.875]) {
+                    if code & bit != 0 {
+                        let y = (top * self.h - dot / 2.).round();
+                        self.rect(window, ink, x, y, dot, dot);
+                    }
+                }
+            }
+            return true;
+        }
         if (0x2580..=0x2595).contains(&code) {
             self.block(code, ink, window);
             return true;

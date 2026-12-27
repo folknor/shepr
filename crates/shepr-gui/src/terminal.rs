@@ -365,6 +365,9 @@ impl Tile {
         // normal shaping path.
         let emoji = emoji_cluster(text, self.span);
         let mut face = font(if emoji { "shepr Emoji Set" } else { FAMILY });
+        if !emoji && !text.is_ascii() {
+            face.fallbacks = Some(crate::fonts::symbols());
+        }
         if bold {
             face.weight = FontWeight::BOLD;
         }
@@ -384,6 +387,7 @@ impl Tile {
         };
         let font_size = if emoji { FONT_SIZE + 2. } else { FONT_SIZE };
         let mut line = shape(text, font_size);
+        let mut rendered = text;
         // The platform shaper tries installed fallbacks first.
         if line.runs.is_empty()
             || line
@@ -391,11 +395,12 @@ impl Tile {
                 .iter()
                 .any(|r| r.glyphs.iter().any(|g| g.id.0 == 0))
         {
-            return shape("\u{fffd}", FONT_SIZE);
+            rendered = crate::fonts::substitute(text);
+            line = shape(rendered, FONT_SIZE);
         }
         let width = f32::from(line.width) * self.scale;
         if width > self.w + 0.5 {
-            line = shape(text, font_size * self.w / width);
+            line = shape(rendered, font_size * self.w / width);
         }
         line
     }
