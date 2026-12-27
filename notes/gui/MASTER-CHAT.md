@@ -34,3 +34,15 @@ Keep list and quote depths per block. Use task markers and table cells
 from pulldown-cmark. Columns can scroll horizontally. Copy in a code
 frame takes the parsed body including its final newline. Web links show
 the destination on hover. Other schemes stay inert.
+
+## Effort
+
+Use the actual model and effort reported by the process. On missing
+effort, the background poll checks the local server's inherited effort
+and user settings path with the existing process environment reader.
+Claude Code only loads the user setting source here. Prefer the
+environment, then the launch flag, then the saved model setting.
+Newer models ignore the top-level user setting. Skip unknowns. The
+hover text distinguishes the sources. Managed policy, a provider
+fallback and changes between launch and observation can still differ
+from inferred values. No Claude prompt was used to test this.

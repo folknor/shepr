@@ -676,22 +676,27 @@ impl Desktop {
         let runtime = !self.reviewing() && !m.runtime.directory.is_empty();
         if runtime {
             let report = &m.runtime.report;
-            let model = report.model.as_deref().unwrap_or("Model not reported");
-            let effort = if let Some(level) = report.effort.as_deref() {
-                format!("Effort {level}")
-            } else if let Some(level) = &m.runtime.requested_effort {
-                format!("Effort requested: {level}")
-            } else {
-                "Effort from Claude Code settings".into()
-            };
+            let mut parts = Vec::new();
+            if let Some(model) = &report.model {
+                parts.push(super::effort::name(model));
+            }
+            if let Some((level, _)) = &m.effort {
+                parts.push(format!("{level} effort"));
+            }
+            let summary = parts.join(", ");
             footer = footer.child(
                 muted(style)
                     .id("master-runtime")
                     .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.text_color(rgb(style.text)))
+                    .when_some(m.effort.clone(), |d, (_, source)| {
+                        d.tooltip(move |_, cx| {
+                            cx.new(|_| crate::sidebar::Hint(source.clone())).into()
+                        })
+                    })
                     .child(format!(
-                        "{model}    {effort}    {} folder",
+                        "{summary}    {} folder",
                         if m.show_folder { "Hide" } else { "Show" }
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {

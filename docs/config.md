@@ -673,8 +673,10 @@ says why.
 Restart the local server to change these options. Each omitted value leaves
 Claude Code's own settings in effect. Only Master receives these flags.
 Support depends on the installed Claude Code and model. Master chat shows
-the model Claude reports and labels the effort source when no level is
-reported. Click the model line to see the fixed working folder, `master`
+the reported model and known effort. Hover over the line for the source.
+When Claude omits effort, the window checks the server environment,
+Master launch flag and Claude Code user settings. A policy override or
+model fallback may change the effective level. Click the model line to see the fixed working folder, `master`
 under the server data directory.
 
 Resuming needs the agent's session, which shepr learns from the hooks a

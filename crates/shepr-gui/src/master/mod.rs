@@ -1,4 +1,5 @@
 //! Window draft and scroll position. The server owns every committed event.
+mod effort;
 mod markdown;
 mod review;
 mod selection;
@@ -146,6 +147,7 @@ pub(crate) struct Master {
     pub open: bool,
     navigation: u64,
     runtime: Runtime,
+    effort: Option<(String, String)>,
     show_folder: bool,
     chat: Chat,
     error: String,
@@ -164,6 +166,7 @@ fn request(api: &ApiClient, command: Command) -> Result<ResponseResult, String> 
 #[derive(Default)]
 struct Poll {
     runtime: Runtime,
+    effort: Option<(String, String)>,
     sent: bool,
     uncertain: bool,
     summary: Option<Conversation>,
@@ -215,6 +218,18 @@ fn poll(
     else {
         return Err("Missing master status".into());
     };
+    if out.runtime != runtime {
+        out.effort = if let Some(level) = &runtime.report.effort {
+            Some((level.clone(), "Reported by Claude Code".into()))
+        } else {
+            effort::fallback(
+                server.boot_id.process_id(),
+                &runtime.directory,
+                &runtime.report,
+                runtime.requested_effort.as_deref(),
+            )
+        };
+    }
     out.runtime = runtime;
     let next = cursor(selected, &conversation);
     out.summary = Some(conversation);
@@ -268,6 +283,7 @@ impl Master {
         self.error = out.error;
         if self.runtime != out.runtime {
             self.runtime = out.runtime;
+            self.effort = out.effort;
             changed = true;
         }
         if let Some(c) = out.summary
@@ -305,12 +321,13 @@ impl Master {
         cx.spawn(async move |this, cx| {
             let mut mutation = None;
             loop {
-                let Ok((ready, selected)) = this.read_with(cx, |d, _| {
+                let Ok((ready, selected, runtime)) = this.read_with(cx, |d, _| {
                     let m = &d.master;
                     (
                         m.open || !d.display.nav.machines.is_empty(),
                         m.open
                             .then(|| (m.chat.id.clone(), m.chat.end, m.chat.before)),
+                        m.runtime.clone(),
                     )
                 }) else {
                     break;
@@ -327,7 +344,10 @@ impl Master {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            let mut out = Poll::default();
+                            let mut out = Poll {
+                                runtime,
+                                ..Poll::default()
+                            };
                             if let Err(e) = poll(selected, command, &mut out) {
                                 out.error = e;
                             }
@@ -363,6 +383,7 @@ impl Master {
             chat: Chat::default(),
             navigation: 0,
             runtime: Runtime::default(),
+            effort: None,
             show_folder: false,
             error: "Connecting to the local server...".into(),
         }
@@ -553,6 +574,7 @@ mod tests {
             },
             navigation: 0,
             runtime: Runtime::default(),
+            effort: None,
             show_folder: false,
             error: String::new(),
             tx,
