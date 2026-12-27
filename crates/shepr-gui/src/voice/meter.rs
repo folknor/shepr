@@ -8,16 +8,17 @@ use gpui::{
 use std::{cell::Cell, rc::Rc};
 use tokio::sync::watch;
 
-pub(super) type Levels = [f32; 64];
+pub(super) type Levels = [f32; 96];
 
 pub(super) struct Meter {
+    pub(super) gap: Rc<Cell<Option<Bounds<Pixels>>>>,
     slot: Rc<Cell<Option<Bounds<Pixels>>>>,
     levels: Levels,
 }
 
 impl Meter {
     pub(super) fn start(cx: &mut Context<'_, Desktop>) -> (Entity<Self>, watch::Sender<Levels>) {
-        let (tx, mut rx) = watch::channel([0.; 64]);
+        let (tx, mut rx) = watch::channel([0.; 96]);
         let view = cx.new(|cx: &mut Context<'_, Self>| {
             cx.spawn(async move |this, cx| {
                 while rx.changed().await.is_ok() {
@@ -35,8 +36,9 @@ impl Meter {
             })
             .detach();
             Self {
+                gap: Rc::default(),
                 slot: Rc::default(),
-                levels: [0.; 64],
+                levels: [0.; 96],
             }
         });
         (view, tx)
@@ -66,7 +68,7 @@ impl Render for Meter {
                     window.paint_quad(
                         fill(
                             Bounds::new(point(x, top), size(px(2.), height)),
-                            rgb(0xc2e8f7).opacity(0.42 + 0.58 * level),
+                            rgb(0xe2f3ff).opacity(0.45 + 0.55 * level),
                         )
                         .corner_radii(px(1.)),
                     );

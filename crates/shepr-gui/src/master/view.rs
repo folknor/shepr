@@ -392,6 +392,7 @@ impl Desktop {
         let style = self.chat_style();
         let mut tabs = div()
             .id("conversations")
+            .h(px(34.))
             .flex()
             .flex_1()
             .min_w_0()
@@ -429,7 +430,7 @@ impl Desktop {
         line()
             .flex_none()
             .bg(rgb(style.chrome))
-            .child(tabs)
+            .child(tabs.children(self.tab_gap(cx)))
             .child(
                 div()
                     .id("new")

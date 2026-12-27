@@ -82,3 +82,34 @@ For repeat builds, a changing source tree can give different build IDs
 to the two siblings. Check the pictures for actual content. The shared
 check also saw temporary copies in other preview directories. Keep
 scratch trees below a target directory.
+
+## Taller waveform
+
+The two automatic rows share their spare width during capture. A
+flexible spacer after the last tab measures the visible gap before
+New or Commands. Only the intersection with the title slot is usable,
+so the name grip and desktop buttons stay clear. The indicator waits
+for both measurements in the same frame. It cannot change either row's
+layout. An explicit Lua voice widget uses its own rectangle.
+
+Allow 244 pixels for the waveform and its quiet line, plus 8 pixels
+on either side. The meter shows up to 96 recent levels across 384
+pixels. With one tab the default gives it about 46 to 50 pixels of
+height. Crowded tabs and narrow windows keep the compact indicator.
+The input name stays in the idle controls.
+
+Under the same report directory, see xheads.png and the big-master,
+big-pane, many-master and many-pane pictures. The Xvfb widths are
+1170, 960 and 390. The big-stop, big-new, big-first, big-back and
+big-commands captures exercise the controls during recording.
+Big-custom uses strip.lua. Compared the wide capture beside the
+owner's reference in memory only. The private picture stays out of
+the reports.
+
+See wayheads.png and tall/`WAYLAND-WINDOW` for the headless Gnome
+session. Tested both views maximized and tiled (1440 and 720) with
+one and eight tabs. Used the name grip to move the window during
+capture. The loss of focus ended capture. Also checked resize, menu,
+maximize, tile and close. Did not exercise minimize or measure frame
+time. In a crowded chat strip the selected tab can scroll out of view
+on narrowing the window, including when idle.

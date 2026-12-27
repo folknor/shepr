@@ -113,7 +113,7 @@ impl Plan {
     }
 }
 
-fn present(node: &Node, visible: &impl Fn(Widget) -> bool) -> bool {
+pub(super) fn present(node: &Node, visible: &impl Fn(Widget) -> bool) -> bool {
     match &node.content {
         Content::Widget(w) => visible(*w),
         Content::Group { children, .. } => children.iter().any(|c| present(c, visible)),

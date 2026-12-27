@@ -1,5 +1,7 @@
 use crate::Desktop;
-use gpui::{ClipboardItem, Context, Div, Pixels, div, prelude::*, px, rgb};
+use gpui::{
+    Bounds, ClipboardItem, Context, Div, Pixels, canvas, div, point, prelude::*, px, rgb, size,
+};
 
 impl Desktop {
     pub(super) fn microphone_menu(&self, cx: &Context<'_, Self>) -> Div {
@@ -201,77 +203,157 @@ impl Desktop {
         }
     }
 
+    // A zero-basis spacer after the last tab gets only unused space.
+    // Its clipped bounds account for scrolling, font sizes and button widths.
+    pub(crate) fn tab_gap(&self, cx: &Context<'_, Self>) -> Option<Div> {
+        let r = self.voice.recording.as_ref()?;
+        if r.ending
+            || crate::layout::present(&self.layout.root, &|w| w == shepr_layout::Widget::Voice)
+        {
+            return None;
+        }
+        let gap = std::rc::Rc::clone(&r.meter.read(cx).gap);
+        Some(
+            div().flex_1().min_w_0().h_full().child(
+                canvas(
+                    move |bounds, window, _| {
+                        gap.set(Some(bounds.intersect(&window.content_mask().bounds)));
+                    },
+                    |_, (), _, _| (),
+                )
+                .size_full(),
+            ),
+        )
+    }
+
     fn listening(&self, r: &super::Recording, width: Pixels, cx: &Context<'_, Self>) -> Div {
-        let v = &self.voice;
-        let narrow = width < px(520.);
+        let meter = r.meter.read(cx);
+        let gap = std::rc::Rc::clone(&meter.gap);
+        gap.set(None);
         let key = match (r.held, r.master_key) {
             (true, _) => "Release Space",
             (false, true) => "Stop Ctrl+Alt+M",
             (false, false) => "Stop Ctrl+Shift+D",
         };
         let target = r.target.label();
-        let mut row = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_1()
-            .text_color(rgb(0xbad1e6))
-            .child(div().min_w_0().truncate().child(target));
-        let wave = || {
+        let language = self.voice.language();
+        let short = if self.voice.english { "EN" } else { "NO" };
+        let ending = r.ending;
+        let finish = if ending {
             div()
-                .flex_1()
-                .min_w_0()
-                .max_w(px(256.))
-                .h(px(if narrow { 12. } else { 23. }))
-                .when(!r.ending, |d| d.child(r.meter.read(cx).space()))
+                .child(if r.cancelled {
+                    "Cancelling"
+                } else {
+                    "Transcribing..."
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id("finish")
+                .flex_none()
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(0xffffff)))
+                .child(key)
+                .on_click(cx.listener(|d, _, _, cx| {
+                    d.voice.stop(false);
+                    cx.notify();
+                }))
+                .into_any_element()
         };
-        if !narrow {
-            row = row.child(wave()).child(
-                div()
-                    .max_w(width * 0.2)
-                    .truncate()
-                    .child(v.device.label.clone()),
-            );
-        }
-        row = row.child(if narrow {
-            if v.english { "EN" } else { "NO" }
-        } else {
-            v.language()
-        });
-        if r.ending {
-            row = row.child(if r.cancelled {
-                "Cancelling"
-            } else {
-                "Transcribing..."
-            });
-        } else {
-            row = row.child(
-                div()
-                    .id("finish")
-                    .flex_none()
-                    .cursor_pointer()
-                    .rounded_sm()
-                    .hover(|s| s.text_color(rgb(0xffffff)))
-                    .child(key)
-                    .on_click(cx.listener(|d, _, _, cx| {
-                        d.voice.stop(false);
-                        cx.notify();
-                    })),
-            );
-        }
-        let root = div().size_full().flex().items_center().overflow_hidden();
-        if narrow {
-            root.flex_col()
-                .justify_center()
-                .text_size(px(10.))
-                .line_height(px(14.))
-                .child(wave().w_full().flex_none())
-                .child(row.w_full().justify_between())
-        } else {
-            root.justify_end()
-                .text_size(px(12.))
-                .line_height(px(20.))
-                .child(row.w_full().justify_end())
-        }
+        let wave = meter.space();
+        // Wait for both rows to have real bounds before choosing a shape.
+        // Neither form participates in sizing the tabs or the title bar.
+        div().size_full().child(gpui::deferred(
+            canvas(
+                move |bar, window, cx| {
+                    let bounds = recording_bounds(bar, gap.get());
+                    let stacked = bounds.size.height >= px(50.) || width < px(520.);
+                    let mut line = div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_1()
+                        .child(div().min_w_0().truncate().child(target));
+                    let wave = div().flex_1().min_w_0().when(!ending, |d| d.child(wave));
+                    let root = div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .font_family(crate::terminal::FAMILY)
+                        .text_color(rgb(0x9cb0c6));
+                    let view = if stacked {
+                        line = line
+                            .child(if bounds.size.width < px(270.) {
+                                short
+                            } else {
+                                language
+                            })
+                            .child(finish);
+                        root.flex_col()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .child(wave.w_full().mt(px(2.)))
+                            .child(line.w_full().justify_between().flex_none())
+                    } else {
+                        root.justify_end()
+                            .text_size(px(12.))
+                            .line_height(px(20.))
+                            .child(
+                                line.w_full()
+                                    .justify_end()
+                                    .child(wave.max_w(px(256.)).h_full())
+                                    .child(language)
+                                    .child(finish)
+                                    .h_full(),
+                            )
+                    };
+                    let mut element = view.into_any_element();
+                    element.prepaint_as_root(
+                        bounds.origin,
+                        bounds.size.map(gpui::AvailableSpace::Definite),
+                        window,
+                        cx,
+                    );
+                    element
+                },
+                |_, mut element, window, cx| element.paint(window, cx),
+            )
+            .size_full(),
+        ))
+    }
+}
+
+type Rect = Bounds<Pixels>;
+
+fn recording_bounds(bar: Rect, gap: Option<Rect>) -> Rect {
+    let Some(gap) = gap else { return bar };
+    let right = bar.right().min(gap.right()) - px(8.);
+    let width = (right - bar.left().max(gap.left()) - px(8.)).min(px(384.));
+    let height = gap.bottom() - bar.top();
+    if width < px(244.) || height < px(54.) || (gap.top() - bar.bottom()).abs() > px(3.) {
+        return bar;
+    }
+    Bounds::new(point(right - width, bar.top()), size(width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_uses_only_adjacent_free_space_in_both_rows() {
+        let bar = Bounds::new(point(px(72.), px(6.)), size(px(780.), px(28.)));
+        let mut gap = Bounds::new(point(px(438.), px(36.)), size(px(450.), px(34.)));
+        let tall = recording_bounds(bar, Some(gap));
+        assert_eq!(tall.top(), bar.top());
+        assert_eq!(tall.bottom(), gap.bottom());
+        assert!(tall.left() > gap.left() && tall.right() < bar.right());
+        assert_eq!(recording_bounds(bar, None), bar);
+        gap.origin.y += px(38.);
+        assert_eq!(recording_bounds(bar, Some(gap)), bar);
+        gap.origin.y -= px(38.);
+        gap.size.width = px(160.);
+        assert_eq!(recording_bounds(bar, Some(gap)), bar);
     }
 }

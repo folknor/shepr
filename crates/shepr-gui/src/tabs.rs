@@ -78,26 +78,28 @@ impl Desktop {
             strip = strip.child(self.tab(target.clone(), w, i, next, cx));
         }
         let target = target.clone();
-        root.child(strip).child(self.command_launcher(cx)).child(
-            div()
-                .id("add-tab")
-                .flex_none()
-                .w(px(38.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(21.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(self.layout.style.hover)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_master(false, cx);
-                    let _result = this
-                        .actions
-                        .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
-                }))
-                .child("+"),
-        )
+        root.child(strip.children(self.tab_gap(cx)))
+            .child(self.command_launcher(cx))
+            .child(
+                div()
+                    .id("add-tab")
+                    .flex_none()
+                    .w(px(38.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(21.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(self.layout.style.hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_master(false, cx);
+                        let _result = this
+                            .actions
+                            .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
+                    }))
+                    .child("+"),
+            )
     }
 
     fn tab(
