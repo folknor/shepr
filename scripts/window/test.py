@@ -87,6 +87,45 @@ def isolation():
 barrier = threading.Barrier(4, timeout=120)
 
 
+def master_repeat():
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        scene = Path(directory) / "repeat.toml"
+        scene.write_text(
+            'panes = ["claude working"]\nclient = """\n[window_keys]\n'
+            'prefix = "ctrl+b"\nclose_pane = ["prefix+x", "ctrl+q"]\n"""\n'
+        )
+        output = call(
+            "run", "--scenario", scene, *sys.argv[1:],
+            "key:ctrl+shift+m", "type:keep", "key:ctrl+b",
+            "keydown:x", "wait:1.1", "keyup:x",
+            "keydown:ctrl+q", "wait:1.1", "keyup:ctrl+q",
+            "still", "tree", "status",
+        )
+        rows = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+        assert any(r["name"] == "Message" and r["value"] == "keep" for r in rows)
+        assert '"pane_id": "w1:p1"' in output
+
+
+def master_shortcuts(name):
+    def panes():
+        return [(p["pane_id"], p.get("agent")) for p in json.loads(call("do", name, "status"))]
+
+    before = panes()
+    assert len(before) == 9 and ("w9:p1", "claude") in before, before
+    call("do", name, "key:ctrl+shift+m", "type:keep", "still")
+    for key in "xwdr":
+        call("do", name, "key:ctrl+shift+" + key, "wait:0.3", "still")
+        after = panes()
+        assert after == before, (key, before, after)
+        rows = [json.loads(row) for row in call("tree", name).splitlines()]
+        assert any(r["name"] == "Message" and r["value"] == "keep" for r in rows), key
+    call("do", name, "key:ctrl+shift+p", "still")
+    rows = [json.loads(row) for row in call("tree", name).splitlines()]
+    for label in ("close pane", "close workspace", "clear pane", "split vertical"):
+        assert any(r["name"].lower() == label and r["disabled"] for r in rows), label
+    call("do", name, "key:Escape", "key:ctrl+shift+m")
+
+
 def exercise(scene):
     name = call("start", "--scenario", scene, *sys.argv[1:])
     try:
@@ -99,6 +138,8 @@ def exercise(scene):
         }
         print(scene, name, call("do", name, *steps[scene], "still", "shot:proof"), flush=True)
         assert name in call("list").splitlines()
+        if scene == "many":
+            master_shortcuts(name)
         if scene == "approval":
             rows = [json.loads(row) for row in call("tree", name).splitlines()]
             assert any(
@@ -114,6 +155,7 @@ if __name__ == "__main__":
     races()
     isolation()
     startup_error()
+    master_repeat()
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         list(pool.map(exercise, ["everything", "many", "long", "approval"]))
     name = call("start", "--idle", "1", *sys.argv[1:])
