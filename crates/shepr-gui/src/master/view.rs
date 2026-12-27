@@ -372,6 +372,9 @@ impl Desktop {
                         .border_color(rgb(style.muted))
                         .child(format!("{label}   {time}"))
                 }
+                Event::Advisory { text } => muted(style)
+                    .text_color(rgb(style.blocked))
+                    .child(text.clone()),
                 Event::Compacted => muted(style).child("Claude compacted the conversation."),
                 Event::Owner { text } => div().flex().justify_end().w_full().child(
                     div()

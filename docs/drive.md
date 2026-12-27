@@ -161,6 +161,16 @@ full input shown, plus newer output. Commands also offers New session
 while idle. The timestamped line marks where Claude starts without the
 earlier conversation. You can still read it above the line.
 
+Ask Master how much usage is left. An order carries the issuing window's
+sidebar readings, including connected machines, account names, login
+states, window percentages, ages and reset countdowns. The figures go
+to the model with your order when changed. Missing or outdated readings
+are uncertain. A disconnected machine can have no figures. Reading the
+snapshot requires no approval even in strict mode and makes no provider
+query. The model can suggest another agent or machine. A candidate
+account at 10% or less triggers a warning before a start. Your choice
+still stands. The readings can change while an order waits for approval.
+
 Review the proposed action on the card. A batch asks separately for
 each send that needs approval. Long tasks and layout edits use numbered
 pages. Use Next and Back or Page Down and Page Up. Decisions become

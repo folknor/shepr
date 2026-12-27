@@ -56,6 +56,7 @@ pub enum Command {
     Status,
     /// Continue an expired session or start fresh. Releases a held order once.
     Session {
+        accounts: Vec<Account>,
         id: String,
         revision: usize,
         new: bool,
@@ -76,6 +77,7 @@ pub enum Command {
         after: usize,
     },
     Say {
+        accounts: Vec<Account>,
         id: String,
         revision: usize,
         text: String,
@@ -124,6 +126,9 @@ pub enum Event {
     NewSession,
     Recovered,
     Compacted,
+    Advisory {
+        text: String,
+    },
     Owner {
         text: String,
     },
@@ -151,6 +156,7 @@ impl Event {
         match self {
             Self::Approval { .. } => State::Blocked,
             Self::Recovered
+            | Self::Advisory { .. }
             | Self::Compacted
             | Self::Owner { .. }
             | Self::Running { .. }
@@ -287,7 +293,26 @@ pub struct ProcessReport {
     pub effort: Option<String>,
 }
 
+/// Sanitized sidebar projection. No login identifiers or paths.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    pub name: String,
+    pub provider: shepr_protocol::usage::Provider,
+    pub hosts: Vec<(String, shepr_protocol::usage::Health)>,
+    pub windows: Vec<Limit>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    pub name: String,
+    pub left: Option<u8>,
+    pub reset_minutes: Option<u64>,
+    pub age_minutes: Option<u64>,
+}
+
 opaque!(
+    Account,
+    Limit,
     Runtime,
     ProcessReport,
     LayoutTool,
@@ -504,6 +529,7 @@ mod tests {
         let request = Request {
             id: "master".into(),
             method: Method::Master(Command::Say {
+                accounts: vec![],
                 id: marker.into(),
                 revision: 0,
                 text: marker.into(),

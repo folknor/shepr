@@ -4,6 +4,7 @@ mod deploy;
 mod history;
 mod policy;
 mod process;
+mod readings;
 mod routes;
 
 use std::io;
@@ -127,6 +128,7 @@ struct Turn {
 }
 
 struct Service {
+    readings: readings::Readings,
     report: Option<watch::Receiver<process::Call>>,
     location: Arc<Location>,
     history: History,
@@ -142,6 +144,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
         return;
     };
     let mut service = Service {
+        readings: Default::default(),
         report: None,
         turn: Turn::default(),
         location: Arc::new(location),
@@ -252,12 +255,21 @@ impl Service {
         }
         let (revision, event) = match command {
             Command::Status => unreachable!(),
-            Command::Session { revision, new, .. } => {
+            Command::Session {
+                revision,
+                new,
+                accounts,
+                ..
+            } => {
                 if conversation.state != State::Idle
                     || revision != conversation.revision
                     || (!new && !expired)
                 {
                     return Ok(invalid("Session changed or busy"));
+                }
+                self.readings.current = accounts;
+                if new {
+                    self.readings.delivered = None;
                 }
                 let choice = if new {
                     Event::NewSession
@@ -331,7 +343,12 @@ impl Service {
                     self.history.page(after, draft)?,
                 )));
             }
-            Command::Say { id, revision, text } => {
+            Command::Say {
+                id,
+                revision,
+                text,
+                accounts,
+            } => {
                 if text.trim().is_empty() || text.len() > 16384 {
                     return Ok(invalid("invalid order"));
                 }
@@ -351,6 +368,10 @@ impl Service {
                 if self.history.held().is_some() {
                     return Ok(invalid("Choose Continue or New session first"));
                 }
+                if revision != conversation.revision {
+                    return Ok(invalid("stale conversation"));
+                }
+                self.readings.current = accounts;
                 (
                     revision,
                     if expired {
@@ -395,7 +416,13 @@ impl Service {
             {
                 return self.advance(Event::Recovered);
             }
+            if call.finished
+                && let Some(snapshot) = call.snapshot
+            {
+                self.readings.delivered = Some(snapshot);
+            }
             if call.compacted {
+                self.readings.delivered = None;
                 self.history.record(Event::Compacted)?;
             }
             if call.finished {
@@ -547,6 +574,12 @@ impl Service {
             Some(Event::Running { action }) => policy::wait(action, &event),
             _ => None,
         };
+        if let Event::Approval { action } | Event::Running { action } = &event
+            && !matches!(self.history.last(), Some(Event::Approval { .. }))
+            && let Some(text) = self.readings.warning(action)
+        {
+            self.history.record(Event::Advisory { text })?;
+        }
         self.history.record(event)?;
         if let Some(action) = wait {
             self.history.record(Event::Running { action })?;
@@ -579,12 +612,14 @@ impl Service {
                 .summary()
                 .revision
                 .saturating_sub(session.cursor);
+            let readings = matches!(context.last(), Some(Event::Owner { .. } | Event::Recovered))
+                .then(|| self.readings.clone());
             let (report, rx) = watch::channel(process::Call {
                 id: resume.clone(),
                 ..Default::default()
             });
             self.report = Some(rx);
-            Some((resume, count, report))
+            Some((resume, count, report, readings))
         };
         let routes = Arc::clone(&turn.routes);
         let record = shepr_paths::deploy_record(
@@ -600,9 +635,17 @@ impl Service {
                         .await
                         .map(|event| (event, vec![]))
                 } else {
-                    let (resume, count, report) =
+                    let (resume, count, report, readings) =
                         model_call.ok_or_else(|| io::Error::other("missing model call"))?;
-                    let input = model_input(&context, count, routes.labels())?;
+                    let labels = routes.labels()?;
+                    let mut extra = serde_json::json!({});
+                    if let Some(readings) = readings {
+                        readings.attach(&mut extra, &labels, resume.is_none());
+                        if extra.get("limits").is_some() {
+                            report.send_modify(|r| r.snapshot = Some(readings.current));
+                        }
+                    }
+                    let input = model_input(&context, count, Ok(labels), &extra)?;
                     process::claude(&location, resume.as_deref(), input, draft, report).await
                 }
             };
@@ -643,6 +686,7 @@ fn model_input(
     context: &[Event],
     count: usize,
     machines: io::Result<serde_json::Value>,
+    extra: &serde_json::Value,
 ) -> io::Result<String> {
     let owner = context
         .iter()
@@ -686,6 +730,9 @@ fn model_input(
         let mut row = serde_json::to_value(e)?;
         if matches!(e, Event::Owner { .. }) {
             row["machines"] = machines.clone();
+            if let (Some(target), Some(data)) = (row.as_object_mut(), extra.as_object()) {
+                target.extend(data.clone());
+            }
         }
         rows.push(row);
     }

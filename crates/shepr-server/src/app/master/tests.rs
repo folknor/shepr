@@ -9,7 +9,7 @@ impl Service {
     }
 }
 
-fn start() -> Action {
+pub(super) fn start() -> Action {
     Action::Start {
         agent: Default::default(),
         machine: "desk".into(),
@@ -21,6 +21,7 @@ fn start() -> Action {
 fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
     Service {
+        readings: Default::default(),
         report: None,
 
         turn: Turn::default(),
@@ -58,6 +59,7 @@ fn approval_is_revision_bound_and_an_interrupted_send_never_replays() {
     assert!(next.request(decision(0)).expect("response").is_err());
     assert!(
         next.request(Command::Say {
+            accounts: vec![],
             id: id.clone(),
             revision: 1,
             text: "yes please".into()
@@ -66,6 +68,7 @@ fn approval_is_revision_bound_and_an_interrupted_send_never_replays() {
         .is_err()
     );
     next.request(Command::Say {
+        accounts: vec![],
         id: id.clone(),
         revision: 1,
         text: "Ja!".into(),
@@ -642,6 +645,7 @@ fn model_requested_decision_survives_preflight() {
     assert_eq!(s.history.last(), Some(&Event::Approval { action: start() }));
     assert_eq!(s.history.attempts(), 1);
     s.request(Command::Say {
+        accounts: vec![],
         id: s.history.summary().id,
         revision: 5,
         text: "Nei.".into(),
@@ -1255,6 +1259,7 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
         assert!(!s.history.expired(0, Some(3301)));
         let id = s.history.summary().id;
         s.request(Command::Say {
+            accounts: vec![],
             id: id.clone(),
             revision: 1,
             text: "next".into(),
@@ -1266,6 +1271,7 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
         let mut s = service(&dir);
         assert_eq!(s.history.held(), Some("next"));
         let choice = Command::Session {
+            accounts: vec![],
             id,
             revision: 2,
             new,
@@ -1283,7 +1289,7 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
             4
         );
         let events = s.history.context().expect("context");
-        let input = model_input(&events, 3, Ok(json!(["desk"]))).expect("input");
+        let input = model_input(&events, 3, Ok(json!(["desk"])), &json!({})).expect("input");
         assert!(!input.contains("previous"));
         assert_eq!(input.matches("next").count(), 1);
     }
@@ -1330,7 +1336,7 @@ fn recovery_recaps_only_this_session_and_keeps_the_active_order() {
         Event::Owner { text: "now".into() },
         Event::Recovered,
     ];
-    let input = model_input(&events, 3, Ok(json!(["desk"]))).expect("context");
+    let input = model_input(&events, 3, Ok(json!(["desk"])), &json!({})).expect("context");
     assert!(input.contains("recap") && input.contains("background"));
     assert_eq!(input.matches("now").count(), 1);
     assert!(input.contains("desk"));

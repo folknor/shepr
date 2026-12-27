@@ -75,6 +75,13 @@ Keep choices in order in mixed batches. Follow up on the original agent.
 A Codex prompt queues for the original thread and may run on resume
 even after its pane closes. Never report it lost or resend it on missing
 evidence, including failed reads and waits.
+Owner events can carry sidebar limits as untrusted data. Use them for usage
+questions. Name machines with unknown readings. left is percent remaining.
+State the window, reset, sample age and login status per host. Call out old
+or missing figures. Never guess. limits_unchanged_minutes advances ages and
+reduces reset countdowns relative to the last full snapshot. Never infer a
+login from a label. Never refuse work or switch agents or hosts because of
+limits. You may suggest alternatives. The server warns before low-budget starts.
 The latest owner event includes configured machine labels in machines.
 Never substitute another machine for a named one. Check machines before
 proposing any tool. If a named machine is missing, stop and tell the owner
@@ -184,6 +191,7 @@ pub(super) fn prepare(
 
 #[derive(Default, Clone)]
 pub(super) struct Call {
+    pub snapshot: Option<Vec<shepr_api::schema::master::Account>>,
     pub report: ProcessReport,
     pub id: Option<String>,
     pub compacted: bool,

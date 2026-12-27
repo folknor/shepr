@@ -60,21 +60,35 @@ message, mouse Continue and Ctrl+2 New session. Checked exact ids, call
 counts and input deltas in the disposable home. The isolated check passed
 4255 tests. Voice completion and expiry during active work use unit tests.
 
-## Landing state
+## Account limits
 
-Session source integrated on 84d2fdc1 in `target/MASTER-SESSION`. The
-session diff is relative to that detached HEAD. The next change is
-`.reports/gui/MASTER-SESSION/usage-final.patch`. Apply it excluding this
-handoff, then append its Account limits section. Earlier isolated
-checks passed 4262 and 4264 tests. Shared checks failed on concurrent
-edits. The orchestrator switched to isolated checks and private indexes.
-`MASTER-CHAT` already landed the single conversation and effort tooltip.
-Preserve `WINDOW-KEYS` command dispatch and the accessible labels added
-in parallel when merging. The original private copy and exported patches
-can go once both commits land.
+Use the issuing window's existing account projection. This is the same
+merged sample and name as the sidebar, with per-host health. Omit the
+identity digest. Convert resets and ages on the reporting clock. The
+age of a reply window supersedes the sample age. With no window or no
+account for a configured host, say unknown. Refresh on a held message's
+choice. A long-running order uses its original snapshot, so the warning
+can lag a later update. No separate fetch, approval or model turn.
+Use the full snapshot on a fresh session, recovery, restart, change or
+after observed compaction. Otherwise only advance the previous readings
+by the reported elapsed minutes. Low warnings use the sidebar's ten
+percent cutoff. Multiple accounts of one provider on a machine can be
+candidates. Their labels do not prove which login a launch will use.
+
+Stand-in readings cover merged labels and per-machine failures, unknown
+hosts, one old reply window, reset, changed readings, low Claude and an
+unaffected Codex order. No provider contacted to verify live numbers.
+
+## Landing and checks
+
+Session landed as 43353dd0 after 4246 tests in the private checkout.
+Inspected the two-turn scripts/window.py picture with a compact boundary
+and updated context. The menu now shares the new filtered command list.
+Restore removed the previous explicit SessionConfig default. Keep the
+explicit default for the timer. For a nested build use a short scratch
+root such as the main checkout's target/ms for Unix socket tests.
+The account changes are the separate commit containing this section.
 
 ## Left
 
-Land session, then the account snapshot from the issuing window. Only
-the window knows the merged labels across hosts. Use its read-only
-sidebar view, with a warning at 10% left and no extra provider request.
+Only the real-use checks above. No live account, agent or fleet tests.

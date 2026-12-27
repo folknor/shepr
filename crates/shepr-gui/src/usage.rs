@@ -36,6 +36,40 @@ fn limit(window: &Window, minute: u64) -> (String, Option<u8>, String) {
     (label, window.remaining_percent, reset)
 }
 
+pub(super) fn master_accounts(accounts: &[Account]) -> Vec<shepr_api::schema::master::Account> {
+    accounts
+        .iter()
+        .map(|a| {
+            let r = &a.reading;
+            let windows = r
+                .windows
+                .iter()
+                .map(|w| {
+                    let (name, left, _) = limit(w, r.minute);
+                    shepr_api::schema::master::Limit {
+                        name,
+                        left: if r.health == Health::Current {
+                            left
+                        } else {
+                            None
+                        },
+                        reset_minutes: remaining_minutes(w, r.minute),
+                        age_minutes: w
+                            .reply_at
+                            .or(r.observed_at)
+                            .map(|at| r.minute.saturating_sub(at / 60)),
+                    }
+                })
+                .collect();
+            shepr_api::schema::master::Account {
+                name: a.label.clone(),
+                provider: r.provider,
+                hosts: a.hosts.clone(),
+                windows,
+            }
+        })
+        .collect()
+}
 fn urgent(h: Health) -> bool {
     matches!(
         h,
@@ -431,5 +465,44 @@ mod tests {
         assert_eq!(limit(&w, 1440).2, "1h 0m");
         assert_eq!(limit(&w, 1499).2, "1m");
         assert_eq!(limit(&w, 1500).1, None);
+    }
+}
+#[cfg(test)]
+mod master_tests {
+    use super::*;
+    use shepr_protocol::usage::{Provider, Reading, Scope};
+
+    #[test]
+    fn master_receives_the_sidebar_name_and_each_window_clock_without_identities() {
+        let mut a = Account {
+            label: "Claude desk ash".into(),
+            hosts: vec![
+                ("desk".into(), Health::Current),
+                ("remote".into(), Health::LoggedOut),
+            ],
+            reading: Reading {
+                provider: Provider::Claude,
+                identity: Some([123; 32]),
+                health: Health::Current,
+                observed_at: Some(60),
+                minute: 10,
+                windows: vec![Window {
+                    reply_at: Some(300),
+                    scope: Scope::Main,
+                    seconds: Some(18000),
+                    remaining_percent: Some(8),
+                    reset_at: Some(660),
+                }],
+            },
+        };
+        let snapshot = master_accounts(std::slice::from_ref(&a));
+        let item = &snapshot[0];
+        assert_eq!(item.name, a.label);
+        assert_eq!(item.hosts, a.hosts);
+        assert_eq!(item.windows[0].left, Some(8));
+        assert_eq!(item.windows[0].age_minutes, Some(5));
+        assert_eq!(item.windows[0].reset_minutes, Some(1));
+        a.reading.minute = 11;
+        assert_eq!(master_accounts(&[a])[0].windows[0].left, None);
     }
 }

@@ -26,6 +26,7 @@ impl Master {
         t.pending = self
             .tx
             .send(Command::Session {
+                accounts: vec![],
                 id: t.id.clone(),
                 revision,
                 new,

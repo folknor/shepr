@@ -362,7 +362,17 @@ impl Master {
                         ) => Some(id.clone()),
                         _ => None,
                     };
-                    let command = mutation.take();
+                    let mut command = mutation.take();
+                    if let Some(Command::Say { accounts, .. } | Command::Session { accounts, .. }) =
+                        &mut command
+                    {
+                        let Ok(snapshot) = this.read_with(cx, |d, _| {
+                            crate::usage::master_accounts(&d.display.accounts)
+                        }) else {
+                            break;
+                        };
+                        *accounts = snapshot;
+                    }
                     let result = cx
                         .background_executor()
                         .spawn(async move {
@@ -526,6 +536,7 @@ impl Master {
         if self
             .tx
             .send(Command::Say {
+                accounts: vec![],
                 id: chat.id.clone(),
                 revision,
                 text: chat.draft.clone(),
@@ -739,7 +750,7 @@ mod tests {
         let (id, revision) = m.speech_target().expect("chat");
         assert!(m.speech(&id, revision, "final"));
         assert!(
-            matches!(rx.try_recv(),Ok(Command::Say {id, revision:9, text}) if id=="chat" && text=="final")
+            matches!(rx.try_recv(),Ok(Command::Say {id, revision:9, text,..}) if id=="chat" && text=="final")
         );
         assert!(rx.try_recv().is_err());
         for before in [true, false] {
