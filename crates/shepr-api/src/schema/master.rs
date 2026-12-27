@@ -207,7 +207,13 @@ pub enum Action {
         tool: LayoutTool,
     },
     List {
+        #[serde(default)]
+        show: bool,
         machine: Option<String>,
+    },
+    Show {
+        machine: String,
+        pane_id: PublicPaneId,
     },
     Project {
         machine: String,
@@ -223,6 +229,8 @@ pub enum Action {
         submission: String,
     },
     Start {
+        #[serde(default)]
+        show: bool,
         #[serde(default)]
         agent: super::drive::DriveAgent,
         machine: String,
@@ -413,13 +421,15 @@ impl Action {
                 (description, None)
             }
             Action::Start {
+                show,
                 agent,
                 machine,
                 project,
                 text,
             } => (
                 format!(
-                    "Start {agent:?} in a new workspace for {project} on {machine}. Send this task and wait for its receipt."
+                    "Start {agent:?} in a new workspace for {project} on {machine}{}. Send this task and wait for its receipt.",
+                    if *show { " and open its pane" } else { "" }
                 ),
                 Some(text),
             ),
@@ -444,10 +454,19 @@ impl Action {
                     Some(text),
                 )
             }
-            Action::List { machine } => (
+            Action::Show { machine, pane_id } => (
+                format!("Open {} on {machine}. Nothing is sent.", pane(pane_id)),
+                None,
+            ),
+            Action::List { machine, show } => (
                 format!(
-                    "Look up the projects, workspaces, panes and agents on {}. Read only. Nothing changes.",
-                    machine.as_deref().unwrap_or("all configured machines")
+                    "Look up the projects, workspaces, panes and agents on {}. {}",
+                    machine.as_deref().unwrap_or("all configured machines"),
+                    if *show {
+                        "Find the pane you asked to open."
+                    } else {
+                        "Read only. Nothing changes."
+                    }
                 ),
                 None,
             ),
@@ -486,6 +505,7 @@ mod tests {
     #[test]
     fn review_includes_scope_and_literal_replacements() {
         let list = Action::List {
+            show: false,
             machine: Some("desk".into()),
         };
         assert_eq!(

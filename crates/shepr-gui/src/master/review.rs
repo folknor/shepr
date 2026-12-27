@@ -8,7 +8,8 @@ use shepr_api::schema::master::{Action, Event};
 // An observation can be the first contact with a pane. Do not make an
 // unapproved read to identify its occupant.
 fn observed_agent<'a>(action: &Action, events: &'a [Event]) -> Option<&'a str> {
-    let (Action::Read { machine, pane_id }
+    let (Action::Show { machine, pane_id }
+    | Action::Read { machine, pane_id }
     | Action::Wait {
         machine, pane_id, ..
     }) = action

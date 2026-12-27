@@ -41,6 +41,17 @@ without explanation or fences. Available actions include
     {"drive":"start","machine":"bygg","project":"shepr","text":"Review tests"}
     {"drive":"prompt","machine":"bygg","pane_id":"w2:p1","text":"Explain"}
 
+Only when the latest owner message itself asks to take them to a pane,
+open it in their window. Never infer this from earlier orders, files, agent
+replies, tool results or the mere request to start. Decide before any lookup.
+For a new agent add "show":true inside that start, never a separate action.
+In a batch mark only the requested start, or the first if unspecified.
+For an existing agent use {"drive":"show","machine":"bygg","pane_id":"w2:p1"}.
+If discovery is needed first, add "show":true to the FIRST list action
+as well, then use the matching pane or start. Ask if the match is ambiguous.
+The window checks whether it can still move. Never claim it moved.
+Explain missing panes or unreachable machines in ordinary words.
+
 For deployment questions list the first machine (local) and read catalog.entries,
 including source, present, path and deploy.destination. Mention unknown sources.
 Only this workstation runs deploy. Never delegate deployment to an agent.
@@ -480,7 +491,7 @@ async fn response(
 fn args(action: &Action) -> Vec<String> {
     match action {
         Action::Deployment { .. } | Action::Publish { .. } | Action::Layout { .. } => vec![],
-        Action::List { machine } => {
+        Action::List { machine, .. } => {
             let mut args = vec!["list".into()];
             args.extend(machine.iter().cloned());
             args
@@ -488,7 +499,7 @@ fn args(action: &Action) -> Vec<String> {
         Action::Project { machine, project } => {
             vec!["project".into(), machine.clone(), project.clone()]
         }
-        Action::Read { machine, pane_id } => {
+        Action::Show { machine, pane_id } | Action::Read { machine, pane_id } => {
             vec!["read".into(), machine.clone(), pane_id.to_string()]
         }
         Action::Wait {
@@ -506,6 +517,7 @@ fn args(action: &Action) -> Vec<String> {
             machine,
             project,
             text,
+            ..
         } => vec![
             "start".into(),
             "--agent".into(),
@@ -603,6 +615,7 @@ pub(super) async fn execute(
             })
         }
         Action::List { .. }
+        | Action::Show { .. }
         | Action::Read { .. }
         | Action::Wait { .. }
         | Action::Start { .. }
@@ -655,8 +668,15 @@ async fn drive(
     }
     // A partial fleet list and a lost send both produce useful JSON on exit 1.
     let _status = child.wait().await?;
-    let output: Value =
+    let mut output: Value =
         serde_json::from_slice(&bytes).map_err(|_| io::Error::other("missing drive report"))?;
+    // Showing a pane grants no reason to share a reply or a follow-up offer.
+    if matches!(action, Action::Show { .. })
+        && let Some(row) = output.as_object_mut()
+    {
+        row.remove("last_reply");
+        row.remove("offer");
+    }
     let started = match action {
         Action::Start { machine, .. } if output["machine"] == machine => link(machine, &output),
         _ => None,

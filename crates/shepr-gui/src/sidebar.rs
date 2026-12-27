@@ -595,6 +595,7 @@ pub(super) struct Opening {
     navigation: u64,
     target: WindowTarget,
     pane: PublicPaneId,
+    dispatched: bool,
     pub(super) failed: bool,
     _deadline: gpui::Task<()>,
 }
@@ -624,12 +625,12 @@ impl Desktop {
         pane: PublicPaneId,
         cx: &mut gpui::Context<'_, Self>,
     ) {
-        let action = WindowAction::Navigate(target.clone(), LocationTarget::Pane(pane));
         self.opening = Some(Opening {
             navigation,
             target,
             pane,
-            failed: self.actions.send(Action::Dispatch(action)).is_err(),
+            dispatched: false,
+            failed: false,
             _deadline: cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(crate::limits::OPEN_PANE_TIMEOUT)
@@ -645,7 +646,11 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn check_chat_pane(&mut self, cx: &mut gpui::Context<'_, Self>) -> Option<String> {
+    pub(super) fn check_chat_pane(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<'_, Self>,
+    ) -> Option<String> {
         let opening = self.opening.as_mut()?;
         if !self.master.current_navigation(opening.navigation) {
             self.opening = None;
@@ -658,8 +663,19 @@ impl Desktop {
             .machines
             .iter()
             .find(|m| m.target.as_ref() == Some(&opening.target));
+        // Drive can see a new pane before the window's next snapshot.
+        // Wait on this connection under the same deadline, then send once.
+        let present = machine.is_some_and(|m| m.panes.contains(&pane));
+        if !opening.dispatched && !opening.failed && machine.is_some() {
+            if !present {
+                return Some(format!("Opening {pane}..."));
+            }
+            let action = WindowAction::Navigate(opening.target.clone(), LocationTarget::Pane(pane));
+            opening.failed = self.actions.send(Action::Dispatch(action)).is_err();
+            opening.dispatched = true;
+        }
         let state = arrival(
-            machine.is_some_and(|m| m.panes.contains(&pane)),
+            present,
             machine.is_some_and(|m| m.selected && m.focused == Some(pane) && m.preview.is_none()),
             self.display
                 .surface
@@ -673,10 +689,23 @@ impl Desktop {
             ));
         }
         if state == Arrival::Ready && self.display.dialog.is_none() {
-            self.opening = None;
-            // show_master clears the input destination until the canvas paints.
-            self.show_master(false, cx);
-            return None;
+            // GPUI may draw synchronously to route an incoming key, without
+            // presenting that draw. Keep Master in charge of that key. Only
+            // hand off at a frame boundary, after checking the pair again.
+            let navigation = opening.navigation;
+            cx.on_next_frame(window, move |this, _, cx| {
+                if this.master.current_navigation(navigation)
+                    && this.display.dialog.is_none()
+                    && let Some(opening) = &this.opening
+                    && !opening.failed
+                    && let Some(s) = &this.display.surface
+                    && s.destination.reached(&opening.target, Some(pane))
+                    && this.display.nav.focused(&s.destination)
+                {
+                    this.opening = None;
+                    this.show_master(false, cx);
+                }
+            });
         }
         Some(format!("Opening {pane}..."))
     }

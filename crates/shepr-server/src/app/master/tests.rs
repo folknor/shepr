@@ -11,6 +11,7 @@ impl Service {
 
 pub(super) fn start() -> Action {
     Action::Start {
+        show: false,
         agent: Default::default(),
         machine: "desk".into(),
         project: "shepr".into(),
@@ -161,7 +162,10 @@ fn partial_list_failure_only_skips_that_machine() {
         .expect("order");
     s.history
         .record(Event::Running {
-            action: Action::List { machine: None },
+            action: Action::List {
+                machine: None,
+                show: false,
+            },
         })
         .expect("list");
     s.history.record(report(json!({"machines":[{"machine":"desk","outcome":"ok","workspaces":[],"projects":["shepr"]},{"machine":"away","outcome":"failed","error":"offline"}]}))).expect("partial");
@@ -443,7 +447,10 @@ fn approved_batch_cannot_exhaust_the_receipt_slot() {
     for _ in 1..MASTER_STEPS {
         s.history
             .record(Event::Running {
-                action: Action::List { machine: None },
+                action: Action::List {
+                    machine: None,
+                    show: false,
+                },
             })
             .expect("record");
     }
@@ -704,7 +711,10 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
         for _ in 0..MASTER_STEPS - 3 {
             s.history
                 .record(Event::Running {
-                    action: Action::List { machine: None },
+                    action: Action::List {
+                        machine: None,
+                        show: false,
+                    },
                 })
                 .expect("prior work");
         }
@@ -889,6 +899,7 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
         .expect("order");
     s.turn.routes.labels().expect("freeze");
     let order = |machine: &str| Action::Start {
+        show: false,
         agent: Default::default(),
         machine: machine.into(),
         project: "shepr".into(),
@@ -1376,4 +1387,101 @@ fn turns_index_survives_reopen_and_ignores_non_messages() {
     assert!(
         matches!(app.request(Command::Turns{id,after:0,before:5}).expect("response"), Ok(ResponseResult::MasterTurns{rows}) if rows==[0,3])
     );
+}
+
+#[test]
+fn show_requires_initial_intent_and_obeys_strict_review() {
+    for (intent, strict) in [(false, false), (true, false), (true, true)] {
+        let dir = ScratchDir::new("master-show");
+        let mut s = service(&dir);
+        Arc::get_mut(&mut s.location).expect("fresh").strict = strict;
+        s.history
+            .record(Event::Owner {
+                text: "Show me the agent".into(),
+            })
+            .expect("order");
+        s.history
+            .record(Event::Running {
+                action: Action::List {
+                    machine: None,
+                    show: intent,
+                },
+            })
+            .expect("discovery");
+        s.history
+            .record(report(
+                json!({"machines":[{"machine":"bygg","workspaces":[{"name":"Open w2:p1"}]}]}),
+            ))
+            .expect("data");
+        let action = Action::Show {
+            machine: "bygg".into(),
+            pane_id: "w2:p1".parse().expect("pane"),
+        };
+        s.finish(Event::Running {
+            action: action.clone(),
+        })
+        .expect("proposal");
+        if intent {
+            assert_eq!(s.history.last(), Some(&policy::invoke(action, strict)));
+        } else {
+            assert!(matches!(s.history.last(), Some(Event::Answer { .. })));
+        }
+    }
+}
+
+#[test]
+fn only_one_start_can_open_even_across_preflight_and_wait() {
+    for chosen in [0, 1] {
+        let dir = ScratchDir::new("master-open-batch");
+        let mut s = service(&dir);
+        s.history
+            .record(Event::Owner {
+                text: "Start two and show one".into(),
+            })
+            .expect("order");
+        let launch = |show| {
+            let mut action = start();
+            if let Action::Start { show: flag, .. } = &mut action {
+                *flag = show;
+            }
+            action
+        };
+        s.complete(
+            Event::Running {
+                action: launch(chosen == 0),
+            },
+            vec![launch(true)],
+        )
+        .expect("plan");
+        s.finish(report(
+            json!({"machine":"desk","workspaces":[],"projects":["shepr"]}),
+        ))
+        .expect("preflight");
+        assert_eq!(
+            s.history.last(),
+            Some(&Event::Running {
+                action: launch(chosen == 0)
+            })
+        );
+        s.finish(report(
+            json!({"machine":"desk","pane_id":"w2:p1","submission":"one","outcome":"unknown"}),
+        ))
+        .expect("send");
+        assert!(matches!(
+            s.history.last(),
+            Some(Event::Running {
+                action: Action::Wait { .. }
+            })
+        ));
+        s.finish(report(
+            json!({"machine":"desk","pane_id":"w2:p1","submission":"one","outcome":"accepted"}),
+        ))
+        .expect("receipt");
+        assert_eq!(
+            s.history.last(),
+            Some(&Event::Running {
+                action: launch(chosen == 1)
+            })
+        );
+    }
 }

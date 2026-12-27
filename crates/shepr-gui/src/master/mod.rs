@@ -1,6 +1,7 @@
 //! Window draft and scroll position. The server owns every committed event.
 mod editor;
 mod effort;
+mod jump;
 mod markdown;
 mod navigation;
 mod review;
@@ -9,6 +10,7 @@ mod session;
 mod view;
 use crate::{Desktop, limits};
 use gpui::{Context, Keystroke, ScrollHandle};
+use jump::Follow;
 use shepr_api::{
     client::{ApiClient, ApiClientError},
     schema::{
@@ -22,6 +24,8 @@ use tokio::sync::mpsc;
 
 #[derive(Default)]
 struct Chat {
+    navigation: u64,
+    follow: Option<Follow>,
     id: String,
     events: Vec<Event>,
     times: Vec<Option<u64>>,
@@ -117,7 +121,7 @@ impl Chat {
 }
 pub(crate) struct Master {
     pub open: bool,
-    navigation: u64,
+    boot: Option<shepr_protocol::BootId>,
     runtime: Runtime,
     effort: Option<(String, String)>,
     show_folder: bool,
@@ -137,6 +141,8 @@ fn request(api: &ApiClient, command: Command) -> Result<ResponseResult, String> 
 
 #[derive(Default)]
 struct Poll {
+    boot: Option<shepr_protocol::BootId>,
+    order: Option<usize>,
     runtime: Runtime,
     effort: Option<(String, String)>,
     sent: bool,
@@ -170,14 +176,29 @@ fn poll(
     if !server.build_id.is_this_build() || server.starting || server.stopping {
         return Err("Need a matching local server".into());
     }
+    out.boot = Some(server.boot_id.clone());
     if let Some(command) = command
         && command != Command::Status
     {
+        let order = match &command {
+            Command::Say { revision, .. } => Some(*revision),
+            _ => None,
+        };
         match api.request(&Request {
             id: "master".into(),
             method: Method::Master(command),
         }) {
-            Ok(_) => out.sent = true,
+            Ok(reply) => {
+                out.sent = true;
+                if let (Some(index), ResponseResult::MasterPage(page)) = (order, reply.result) {
+                    out.order = match page.events.first() {
+                        Some(Event::Owner { .. }) => Some(index),
+                        // Held, then Continued or NewSession, then Owner.
+                        Some(Event::Held { .. }) => Some(index + 2),
+                        _ => None,
+                    };
+                }
+            }
             Err(e) => {
                 out.uncertain = !matches!(e,ApiClientError::ErrorResponse(ref r) if r.error.code==shepr_api::error::ApiErrorCode::InvalidRequest);
                 return Err(e.to_string());
@@ -246,12 +267,13 @@ impl Master {
     // Both the drive read and the subsequent frame wait belong to one click.
     // A conversation id alone survives leaving and reopening Master.
     pub(super) fn navigate(&mut self) -> u64 {
-        self.navigation += 1;
-        self.navigation
+        self.chat.follow = None;
+        self.chat.navigation += 1;
+        self.chat.navigation
     }
 
     pub(super) fn current_navigation(&self, navigation: u64) -> bool {
-        self.open && self.navigation == navigation
+        self.open && self.chat.navigation == navigation
     }
 
     fn refresh(&mut self) {
@@ -260,10 +282,17 @@ impl Master {
     }
 
     fn update(&mut self, sent: Option<&str>, out: Poll) -> bool {
+        if !out.error.is_empty() || self.boot != out.boot {
+            self.interrupt_jump();
+        }
+        self.boot = out.boot;
         let mut changed = self.error != out.error || sent.is_some();
         let t = &mut self.chat;
         if sent == Some(t.id.as_str()) {
             t.pending = false;
+            if matches!(t.follow, Some(Follow::Sending)) {
+                t.follow = out.order.map(Follow::Order);
+            }
             if out.sent {
                 t.warning.clear();
                 t.submitted = None;
@@ -284,7 +313,8 @@ impl Master {
             && t.summary.as_ref() != Some(&c)
         {
             if t.id != c.id {
-                self.navigation += 1;
+                t.navigation += 1;
+                t.follow = None;
                 t.clear_page();
                 t.reset_editor();
                 t.id = c.id.clone();
@@ -300,7 +330,7 @@ impl Master {
             t.summary = Some(c);
             changed = true;
         }
-        if !self.open {
+        if !self.open && t.follow.is_none() {
             t.clear_page();
         } else if let Some((end, page)) = out.page
             && page.conversation.id == t.id
@@ -321,7 +351,8 @@ impl Master {
                     let m = &d.master;
                     (
                         m.open || !d.display.nav.machines.is_empty(),
-                        m.open.then(|| (m.chat.id.clone(), m.chat.end)),
+                        (m.open || m.chat.follow.is_some())
+                            .then(|| (m.chat.id.clone(), m.chat.end)),
                         m.runtime.clone(),
                     )
                 }) else {
@@ -366,7 +397,9 @@ impl Master {
                         if m.update(sent.as_deref(), result) {
                             cx.notify();
                         }
-                        m.open
+                        d.follow_order(cx);
+                        let m = &d.master;
+                        (m.open || m.chat.follow.is_some())
                             && m.error.is_empty()
                             && (!m.chat.latest() || m.chat.state() == State::Working)
                     }) else {
@@ -387,7 +420,7 @@ impl Master {
             tx,
             open: false,
             chat: Chat::default(),
-            navigation: 0,
+            boot: None,
             runtime: Runtime::default(),
             effort: None,
             show_folder: false,
@@ -529,6 +562,8 @@ impl Master {
             chat.warning = "Master unavailable. Draft kept.".into();
             return false;
         }
+        chat.navigation += 1;
+        chat.follow = Some(Follow::Sending);
         chat.pending = true;
         chat.warning.clear();
         chat.caret = 0;
@@ -626,7 +661,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
-            navigation: 0,
+            boot: None,
             runtime: Runtime::default(),
             effort: None,
             show_folder: false,
@@ -804,6 +839,7 @@ mod tests {
                     }),
                     events: vec![Event::Approval {
                         action: shepr_api::schema::master::Action::List {
+                            show: false,
                             machine: Some(id.into()),
                         },
                     }],

@@ -181,6 +181,9 @@ impl Chat {
     }
 
     fn changed(&mut self) {
+        if self.draft.is_empty() || self.decision_revision.is_none() {
+            self.interrupt_jump();
+        }
         self.selection = Default::default();
         self.input.layout.replace(None);
     }

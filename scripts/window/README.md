@@ -102,7 +102,9 @@ and Ctrl+Delete on Unknown. Only the stand-ins are available here.
   `turns`. Set reply or action (a TOML table), delay in seconds, stream
   seconds per ten characters, error, exit, tokens, context, threshold,
   compact and limits (the rate_limit_info object). Extra turns say Ready.
-  Calls log the exact requests. Mock agents do not fabricate drive receipts.
+  Calls log the exact requests. By default mock agents send no drive receipts.
+  Set receipt_delay in seconds to have a drive-launched Claude acknowledge
+  its exact initial message after that delay.
 - `accounts` accepts claude and codex rows with used percent, reset seconds,
   HTTP status or a custom body. Use problem missing, logout, invalid,
   expired or scope (Claude), key (Codex). A dev server accepts

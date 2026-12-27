@@ -1,3 +1,4 @@
+use super::jump::Link;
 use super::selection::Document;
 use super::{Chat, Desktop, Event, State, markdown};
 use crate::{
@@ -5,7 +6,7 @@ use crate::{
     terminal,
 };
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
-use shepr_api::schema::master::{Action, AgentLink};
+use shepr_api::schema::master::Action;
 use shepr_protocol::AgentStatus;
 
 pub(super) fn local_time(seconds: u64) -> Option<jiff::Zoned> {
@@ -91,7 +92,7 @@ impl Desktop {
             }))
     }
 
-    fn agent_link(&self, link: &AgentLink, i: usize, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn agent_link(&self, link: Link, i: usize, cx: &Context<'_, Self>) -> impl IntoElement {
         let target = self
             .display
             .nav
@@ -99,8 +100,7 @@ impl Desktop {
             .iter()
             .find(|m| m.label == link.machine)
             .and_then(|m| m.target.clone());
-        let link = link.clone();
-        let pane = link.pane_id;
+
         let label = format!(
             "{} on {}",
             if target.is_some() {
@@ -117,39 +117,14 @@ impl Desktop {
             .rounded_md()
             .bg(rgb(0x203c43))
             .text_color(rgb(0x86e3cc))
-            .role(gpui::Role::Button).aria_label(label.clone())
-            .aria_disabled(target.is_none()).child(label)
-            .when_some(target, |d, t| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x315660)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let navigation = this.master.navigate();
-                        cx.notify();
-                        let target = t.clone();
-                        let check = link.clone();
-                        let boot = target.boot_id().to_owned();
-                        let machine = link.machine.clone();
-                        cx.spawn(async move |this, cx| {
-                            let valid = cx.background_executor()
-                                .spawn(async move { live_link(&check, &boot) }).await;
-                            let _result = this.update(cx, |this, cx| {
-                                if !this.master.current_navigation(navigation) {
-                                    return;
-                                }
-                                let current = this.display.nav.machines.iter()
-                                    .find(|m| m.label == machine)
-                                    .and_then(|m| m.target.as_ref());
-                                if valid && current == Some(&target) {
-                                    this.open_chat_pane(navigation, target, pane, cx);
-                                    return;
-                                }
-                                let m = &mut this.master;
-                                m.chat.warning =
-                                    "Historical link. Could not verify the original agent on this connection.".into();
-                                cx.notify();
-                            });
-                        }).detach();
-                    }))
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_disabled(target.is_none())
+            .child(label)
+            .when(target.is_some(), |d| {
+                d.cursor_pointer().hover(|s| s.bg(rgb(0x315660))).on_click(
+                    cx.listener(move |this, _, _, cx| this.visit(link.clone(), false, cx)),
+                )
             })
     }
 
@@ -267,7 +242,7 @@ impl Desktop {
                     .child(div().bg(rgb(style.chrome)).p_2().child(text.clone()));
             }
         }
-        if let Some(Event::Report { output, started }) = next {
+        if let Some(report @ Event::Report { output, .. }) = next {
             let expanded = t.expanded.contains(&i);
             let pair = receipt(t, i);
             let outcome = pair.map_or(output, |(_, r)| r);
@@ -291,7 +266,9 @@ impl Desktop {
             row = row.child(
                 line()
                     .flex_wrap()
-                    .when_some(started.as_ref(), |d, l| d.child(self.agent_link(l, i, cx)))
+                    .when_some(Link::report(action, report), |d, l| {
+                        d.child(self.agent_link(l, i, cx))
+                    })
                     .child(
                         muted(style)
                             .id(("report", i))
@@ -736,66 +713,5 @@ fn private_tail(id: &str, revision: usize) -> String {
             }
         }
         None => "Private output unavailable.".into(),
-    }
-}
-
-fn same_agent(link: &AgentLink, boot: &str, row: &serde_json::Value) -> bool {
-    !boot.is_empty()
-        && row["boot_id"] == boot
-        && row["machine"] == link.machine
-        && row["pane_id"] == link.pane_id.to_string()
-        && row["origin"] == link.submission
-        && !link.submission.is_empty()
-        && row["outcome"] != "failed"
-        && row.get("error").is_none()
-}
-
-fn live_link(link: &AgentLink, boot: &str) -> bool {
-    let Ok(executable) = shepr_platform::launch_executable() else {
-        return false;
-    };
-    let Some(parent) = executable.parent() else {
-        return false;
-    };
-    let Ok(output) = shepr_platform::child_command(parent.join("shepr"), parent)
-        .args([
-            "drive",
-            "read",
-            "--",
-            &link.machine,
-            &link.pane_id.to_string(),
-        ])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success()
-        && serde_json::from_slice(&output.stdout).is_ok_and(|row| same_agent(link, boot, &row))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn replaced_or_removed_agents_are_historical() {
-        let link = AgentLink {
-            machine: "desk".into(),
-            pane_id: "w2:p1".parse().expect("pane"),
-            submission: "original".into(),
-        };
-        for (origin, valid) in [
-            (Some("original"), true),
-            (Some("other"), false),
-            (None, false),
-        ] {
-            let row = serde_json::json!({"machine":"desk","pane_id":"w2:p1","origin":origin,"boot_id":"first"});
-            assert_eq!(same_agent(&link, "first", &row), valid);
-            assert!(!same_agent(&link, "second", &row));
-        }
-        assert!(!same_agent(
-            &link,
-            "first",
-            &serde_json::json!({"error":"no pane"})
-        ));
     }
 }

@@ -406,7 +406,7 @@ impl Service {
         )))
     }
 
-    fn complete(&mut self, mut event: Event, orders: Vec<Action>) -> io::Result<()> {
+    fn complete(&mut self, mut event: Event, mut orders: Vec<Action>) -> io::Result<()> {
         if let Some(rx) = self.report.take() {
             let call = rx.borrow().clone();
             if call.refused
@@ -509,6 +509,24 @@ impl Service {
         if matches!(event, Event::Running { .. } | Event::Approval { .. }) {
             let context = self.history.context()?;
             if !resumed {
+                if let Event::Approval { action } | Event::Running { action } = &mut event {
+                    let mut allowed = policy::allow_show(&context);
+                    for next in std::iter::once(action).chain(orders.iter_mut().rev()) {
+                        match next {
+                            Action::Show { .. } if !allowed => {
+                                return self.advance(Event::Answer {
+                                    text: "Please ask me directly to open that pane.".into(),
+                                });
+                            }
+                            Action::List { show, .. } => *show &= allowed,
+                            Action::Start { show, .. } if *show => {
+                                *show = allowed;
+                                allowed = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let ask = policy::needs_decision(&context);
                 if ask
                     && let Event::Running {

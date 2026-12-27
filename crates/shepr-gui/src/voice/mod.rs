@@ -34,6 +34,7 @@ impl Target {
 }
 
 struct Recording {
+    interrupted_jump: bool,
     can_submit: bool,
     hidden: bool,
     hold_key: Option<String>,
@@ -155,6 +156,9 @@ impl Dictation {
         }
     }
 
+    pub(crate) fn busy_for_jump(&self) -> bool {
+        self.recording.is_some() || self.picker.is_some()
+    }
     pub(super) fn idle(&self) -> bool {
         self.recording.as_ref().is_none_or(|r| r.hidden)
             && self.saved.is_empty()
@@ -408,6 +412,7 @@ impl Desktop {
             self.voice.dismiss();
         }
         self.voice.notice = None;
+        self.master.speaking();
         let target = self.speech_destination(master_key);
         self.voice.scroll = Default::default();
         let Some(target) = target else {
@@ -434,6 +439,7 @@ impl Desktop {
 
         let token = Arc::clone(&control);
         self.voice.recording = Some(Recording {
+            interrupted_jump: false,
             can_submit: false,
             hidden: false,
             hold_key: None,
@@ -525,6 +531,7 @@ impl Desktop {
                     return;
                 };
                 if r.cancelled || matches!(result, Ok(Outcome::Cancelled)) {
+                    self.master.interrupt_jump();
                     v.text.clear();
                     v.scroll = Default::default();
                     return;
@@ -540,6 +547,7 @@ impl Desktop {
                 v.text = text;
                 v.scroll = Default::default();
                 if v.text.is_empty() {
+                    self.master.interrupt_jump();
                     if issue != Issue::Temporary {
                         v.recover(reason, issue);
                     } else if reason.is_some() {
@@ -558,6 +566,7 @@ impl Desktop {
                             }),
                             &v.text,
                         ) {
+                            self.master.interrupt_jump();
                             // The draft already holds the words, even behind panes.
                             if reason.is_none() && self.master.active_id().as_ref() == Some(&id) {
                                 v.text.clear();
@@ -574,8 +583,12 @@ impl Desktop {
                             }
                             return;
                         }
+                        if r.interrupted_jump {
+                            self.master.interrupt_jump();
+                        }
                     }
                     Target::Pane(destination, label) => {
+                        self.master.interrupt_jump();
                         if let Some(message) = reason {
                             v.recover(Some(format!("{message}. Nothing pasted")), issue);
                             return;
@@ -614,6 +627,17 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn owner_input(&mut self) {
+        // Recognition may still be finishing after release. The order
+        // can still be sent, but must not take over the keyboard later.
+        if let Some(r) = self.voice.recording.as_mut()
+            && r.ending
+        {
+            r.interrupted_jump = true;
+        }
+        self.master.owner_input();
+    }
+
     pub(super) fn with_voice(&self, root: Div, cx: &Context<'_, Self>) -> Div {
         let root = root
             .on_modifiers_changed(cx.listener(|d, e: &gpui::ModifiersChangedEvent, w, cx| {
@@ -624,6 +648,7 @@ impl Desktop {
                 d.chord(true, cx);
             }))
             .capture_key_down(cx.listener(|d, e: &gpui::KeyDownEvent, window, cx| {
+                d.owner_input();
                 let kind = if e.is_held { Kind::Repeat } else { Kind::Press };
                 if d.voice_key(&e.keystroke, kind, window, cx) {
                     cx.stop_propagation();

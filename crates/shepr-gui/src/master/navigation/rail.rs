@@ -118,7 +118,7 @@ impl Navigation {
         (turn(top), turn(last))
     }
 
-    pub(super) fn jump(&self, row: usize) {
+    pub(in crate::master) fn jump(&self, row: usize) {
         self.list.scroll_to(ListOffset {
             item_ix: row,
             offset_in_item: px(0.),

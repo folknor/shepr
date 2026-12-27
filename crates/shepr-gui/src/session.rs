@@ -10,9 +10,16 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Panes {
+    Hidden,
+    Opening,
+    Visible,
+}
+
 pub(super) enum Action {
     Resize(HostGeometry),
-    Panes(bool),
+    Panes(Panes),
     Decide(String, RestartDecision),
     Dispatch(WindowAction),
     Machine(ClientEndpointId, MachineAction),
@@ -163,7 +170,7 @@ async fn drive(
     let mut pending = None;
     let mut fleet = None;
     let mut deferred = false;
-    let mut visible = true;
+    let mut panes = Panes::Visible;
     loop {
         tokio::select! {
             result = async { match &mut pending {
@@ -180,13 +187,17 @@ async fn drive(
                     }
                 }
                 Some(Action::Resize(grid)) => session.resize(grid, Instant::now())?,
-                Some(Action::Panes(show)) if show != visible => {
-                    visible = show;
+                Some(Action::Panes(next)) if next != panes => {
+                    let previous = panes;
+                    panes = next;
+                    if previous == Panes::Opening && next == Panes::Visible {
+                        continue;
+                    }
                     deferred = false;
                     let mut display = updates.borrow().clone();
-                    if show {
+                    if panes != Panes::Hidden {
                         // Retain the last image through a pairing gap.
-                        display.surface = display.parked.take();
+                        if previous == Panes::Hidden { display.surface = display.parked.take(); }
                         display.compose(session);
                     } else {
                         display.parked = display.surface.take();
@@ -247,9 +258,11 @@ async fn drive(
                     // Leave one frame outstanding. While the canvas is hidden
                     // keep decoding and pairing, then compose the latest pair
                     // on its first paint. Never suppress fleet or clipboard work.
-                    deferred = !changed && display.surface.as_ref().is_some_and(|s|
+                    // During Open pane Master still owns the canvas. No
+                    // paint receipt can arrive for an intermediate frame.
+                    deferred = panes == Panes::Visible && !changed && display.surface.as_ref().is_some_and(|s|
                         s.receipt.lock().is_ok_and(|slot| slot.is_some()));
-                    if visible && !deferred {
+                    if panes != Panes::Hidden && !deferred {
                         changed |= display.compose(session);
                     }
                 }

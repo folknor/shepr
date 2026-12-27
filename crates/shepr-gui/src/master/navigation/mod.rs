@@ -59,6 +59,10 @@ impl Navigation {
         }
     }
 
+    pub(super) fn following(&self) -> bool {
+        self.list.is_following_tail()
+    }
+
     pub(super) fn latest(&mut self) {
         self.step = None;
         self.list.set_follow_mode(FollowMode::Tail);

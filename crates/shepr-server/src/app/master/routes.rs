@@ -76,7 +76,9 @@ impl Routes {
         let name = match action {
             Action::List {
                 machine: Some(name),
+                ..
             }
+            | Action::Show { machine: name, .. }
             | Action::Read { machine: name, .. }
             | Action::Wait { machine: name, .. }
             | Action::Project { machine: name, .. }
@@ -84,7 +86,7 @@ impl Routes {
             | Action::Prompt { machine: name, .. } => name,
             Action::Deployment { .. }
             | Action::Publish { .. }
-            | Action::List { machine: None }
+            | Action::List { machine: None, .. }
             | Action::Layout { .. } => return None,
         };
         let mapping = self.mapping.get()?;
@@ -215,6 +217,7 @@ mod tests {
         let mut routes = Routes::default();
         routes.labels().expect("freeze");
         let list = |name: &str| shepr_api::schema::master::Action::List {
+            show: false,
             machine: Some(name.into()),
         };
         assert_eq!(

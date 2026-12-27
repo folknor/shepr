@@ -107,7 +107,10 @@ pub(super) fn unavailable(
         return None;
     };
     let machine = match action {
-        Action::List { machine: Some(m) }
+        Action::List {
+            machine: Some(m), ..
+        }
+        | Action::Show { machine: m, .. }
         | Action::Read { machine: m, .. }
         | Action::Prompt { machine: m, .. }
         | Action::Start { machine: m, .. }
@@ -158,6 +161,43 @@ fn machine_row<'a>(output: &'a serde_json::Value, machine: &str) -> &'a serde_js
         .as_array()
         .and_then(|rows| rows.iter().find(|row| row["machine"] == machine))
         .unwrap_or(output)
+}
+
+// Opening a pane does not make an otherwise identical send a new task.
+fn same_attempt(a: &Action, b: &Action) -> bool {
+    match (a, b) {
+        (
+            Action::Start {
+                agent,
+                machine,
+                project,
+                text,
+                ..
+            },
+            Action::Start {
+                agent: x,
+                machine: y,
+                project: z,
+                text: t,
+                ..
+            },
+        ) => (agent, machine, project, text) == (x, y, z, t),
+        _ => a == b,
+    }
+}
+
+// The first model response must request navigation before any tools
+// return data. A lookup can defer the choice of pane, once per order.
+pub(super) fn allow_show(context: &[Event]) -> bool {
+    let mut runs = context
+        .iter()
+        .rev()
+        .take_while(|e| !matches!(e, Event::Owner { .. }))
+        .filter_map(|e| match e {
+            Event::Running { action } => Some(action),
+            _ => None,
+        });
+    runs.all(|a| matches!(a, Action::List { show: true, .. }))
 }
 
 pub(super) fn check(
@@ -221,7 +261,7 @@ pub(super) fn check(
         )
         && current
             .clone()
-            .any(|prior| matches!(prior, Event::Running { action: earlier } if earlier == &action))
+            .any(|prior| matches!(prior, Event::Running { action: earlier } if same_attempt(earlier,&action)))
     {
         return answer("I already tried that in this turn. I won't repeat it.".into());
     }
@@ -240,6 +280,7 @@ pub(super) fn check(
                 .find(|row| row["machine"] == *machine && row["workspaces"].is_array());
             match listing {
                 None => Some(Action::List {
+                    show: false,
                     machine: Some(machine.clone()),
                 }),
                 Some(row)

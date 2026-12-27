@@ -17,7 +17,7 @@ mod voice;
 use gpui::{
     App, Bounds, Context, Point, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
 };
-use session::{Action, Display};
+use session::{Action, Display, Panes};
 use shepr_core::geometry::HostGeometry;
 use shepr_launch::restart::RestartDecision;
 use terminal::Grid;
@@ -52,7 +52,7 @@ struct Desktop {
     pressed: Option<gpui::MouseButton>,
     painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
     pane_focused: bool,
-    panes_visible: bool,
+    panes: Panes,
     focus: gpui::FocusHandle,
     marked: String,
     secret: String,
@@ -163,6 +163,7 @@ impl Desktop {
                             this.usage_detail =
                                 usage::relocate(index, &this.display.accounts, &display.accounts);
                         }
+                        this.check_jump_connection(&display);
                         this.display = display;
                         cx.notify();
                     })
@@ -191,7 +192,7 @@ impl Desktop {
             pressed: None,
             painted: Default::default(),
             pane_focused: true,
-            panes_visible: true,
+            panes: Panes::Visible,
             focus,
             marked: String::new(),
             secret: String::new(),
@@ -250,6 +251,38 @@ impl Render for Desktop {
                 .display
                 .destination()
                 .is_some_and(|d| d.panel.is_some());
+        // Capture before a child can consume a click or a drag. GPUI
+        // also translates external drops into drag and mouse-up events.
+        let input = cx.listener(|d, _: &(), _, _| d.owner_input());
+        let root = div()
+            .size_full()
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        let input = std::rc::Rc::new(input);
+                        let down = std::rc::Rc::clone(&input);
+                        window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, w, cx| {
+                            if phase.capture() {
+                                down(&(), w, cx);
+                            }
+                        });
+                        let drag = std::rc::Rc::clone(&input);
+                        window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
+                            if phase.capture() && e.pressed_button.is_some() {
+                                drag(&(), w, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, w, cx| {
+                            if phase.capture() && cx.has_active_drag() {
+                                input(&(), w, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute(),
+            )
+            .child(root);
         self.with_shot(root, cx)
             .when_some(title.filter(|_| !modal), |root, title| {
                 // The very first motion can already be outside the window.
@@ -321,22 +354,36 @@ impl Desktop {
         {
             self.usage_detail = None;
         }
-        let message = self.check_chat_pane(cx);
+        if self.menus.open()
+            || self.popup_open()
+            || self.usage_detail.is_some()
+            || !self.marked.is_empty()
+        {
+            self.master.interrupt_jump();
+        }
+        let message = self.check_chat_pane(window, cx);
         self.sync_pane_focus(window.is_window_active());
         // Open pane waits for a paired frame before yielding chat input.
-        let visible = self.display.dialog.is_none()
-            && (!self.master.open || self.opening.as_ref().is_some_and(|o| !o.failed));
-        if visible != self.panes_visible {
-            self.panes_visible = visible;
+        let panes = if self.display.dialog.is_some() {
+            Panes::Hidden
+        } else if !self.master.open {
+            Panes::Visible
+        } else if self.opening.as_ref().is_some_and(|o| !o.failed) {
+            Panes::Opening
+        } else {
+            Panes::Hidden
+        };
+        if panes != self.panes {
+            self.panes = panes;
             self.painted.replace(None);
             self.blink = None;
-            let _result = self.actions.send(Action::Panes(visible));
+            let _result = self.actions.send(Action::Panes(panes));
         }
         let metrics = Grid::new(window);
         let viewport = frame.size;
         self.live.viewport = viewport;
         let grid = metrics.geometry(plan.panes.size);
-        if visible && grid != self.grid {
+        if panes != Panes::Hidden && grid != self.grid {
             self.grid = grid;
             let _result = self.actions.send(Action::Resize(grid));
         }

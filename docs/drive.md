@@ -119,8 +119,19 @@ In the GUI, click Master or press Ctrl+Shift+M. Master has one conversation
 and a draft in each window. Use Enter to send, Shift+Enter for a line
 break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
 start to visit its machine and pane. The window checks the launch origin
-and the displayed server boot before navigating. Missing or mismatched
-identities leave chat open.
+and server boot first.
+
+Ask "Start Claude in shepr on bygg and take me there" or "Show me the
+agent in cowbell". Only the window that sent the order can move. Master
+opens one pane only on request, the first start unless you specify another.
+The start and jump share one decision. Opening an existing pane needs
+approval only with `master_approve_all`. Receipt checks continue in Master.
+Continuing to work in a pane or the window cancels the jump, including
+after a spoken order. Moving the pointer or scrolling is fine. If you are
+reading earlier messages when the result arrives, Master stays put.
+Reconnecting cancels the jump. Answering the approval still works
+by button, keyboard or voice. Use Open pane later if you stayed in chat.
+
 Details expands the drive reports. Use Earlier messages and Back to latest
 to page through a long conversation. Only the latest page takes orders.
 A refused message returns ahead of any new typing. On an uncertain

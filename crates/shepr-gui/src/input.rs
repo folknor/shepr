@@ -286,6 +286,13 @@ impl Desktop {
                     && m != Mods::CONTROL)
             {
                 self.marked.clear();
+                if kind == Kind::Press
+                    && matches!(k.key.as_str(), "enter" | "return")
+                    && !k.modifiers.shift
+                {
+                    // The key that sends or approves can outlive Master.
+                    self.consumed_keys.insert(k.key.clone(), false);
+                }
                 self.master.key(k, kind == Kind::Repeat, cx);
             }
             cx.stop_propagation();
@@ -432,6 +439,9 @@ impl Desktop {
     }
 
     fn commit(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+        if !text.is_empty() {
+            self.owner_input();
+        }
         self.marked.clear();
         if self.usage_detail.is_some() {
             return;
@@ -481,6 +491,7 @@ impl EntityInputHandler for Desktop {
         cx.notify();
     }
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<'_, Self>) {
+        self.owner_input();
         if let Some(text) = item.text() {
             if self.master.open && self.usage_detail.is_none() && !self.menus.open() {
                 self.marked.clear();
@@ -510,6 +521,9 @@ impl EntityInputHandler for Desktop {
         _: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !text.is_empty() {
+            self.owner_input();
+        }
         text.clone_into(&mut self.marked);
         cx.notify();
     }

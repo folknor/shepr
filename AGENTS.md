@@ -16,6 +16,9 @@ local server, resuming by id on each step. Keep the transcript across
 session boundaries but exclude earlier orders and evidence from new sessions.
 Bind decisions and session choices to the displayed revision. Keep drafts
 in the window and a submitted order awaiting a session choice on the server.
+Only the window that sent an order may follow its explicit request to open
+one agent pane. Use the live Open pane checks as soon as a start returns.
+Keep receipt waits independent. Never follow history or interrupt new work.
 Lua arranges native widgets
 live. Keep the last good layout and configurable layout recovery (Ctrl+Shift+L by default) outside Lua.
 

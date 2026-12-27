@@ -135,10 +135,12 @@ def pane():
     state = args[0] if args else "idle"
     prompt = ""
     codex = name == "codex"
+    launched = not codex and "--session-id" in args
+    session = args[args.index("--session-id") + 1] if launched else str(uuid.uuid4())
     hook = {
         "pane_id": os.getenv("SHEPR_PANE_ID"),
         "source": "shepr:" + name,
-        "agent_session_id": str(uuid.uuid4()),
+        "agent_session_id": session,
     }
     if scene.get("hooks", True) and hook["pane_id"]:
         record(
@@ -146,6 +148,12 @@ def pane():
                 "pane.report_agent_session", **hook, seq=time.time_ns(), session_start_source="startup"
             )
         )
+    if launched and "receipt_delay" in scene:
+        time.sleep(scene["receipt_delay"])
+        record(receipt=api(
+            "drive.observe", pane_id=hook["pane_id"], source=hook["source"], session=session,
+            seq=time.time_ns(), offer=uuid.uuid4().hex, receipt=args[-1],
+        ))
     while True:
         title = {
             "working": "\u280b Working",

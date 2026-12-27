@@ -106,6 +106,64 @@ def master_repeat():
         assert '"pane_id": "w1:p1"' in output
 
 
+def spoken_jump():
+    # The audio scenario requires the owner's local speech models.
+    root = command.parents[1]
+    wav = root / "research/rost/brokkr.d/speech/npsc-short.wav"
+    models = root / ".reports/voice"
+    if not wav.exists() or not all((models / d).is_dir() for d in ("stt", "vad")):
+        print("Skipping spoken jump without the audio fixtures")
+        return
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        scene = Path(directory) / "spoken.toml"
+        scene.write_text(
+            f'wav="{wav}"\nmodels="{models}"\n[[turns]]\ndelay=4\n'
+            'action={routine={drive="start",machine="studio",project="fern",text="Review",show=true}}\n'
+        )
+        output = call(
+            "run", "--scenario", scene, *sys.argv[1:], "size:1200,760", "wait:0.5",
+            "keydown:Alt_L", "keydown:Shift_L", "wait:3", "keyup:Shift_L", "keyup:Alt_L",
+            "wait:3", "type:echo one", "state:w2:p1,idle", "wait:2", "type: two", "still", "tree",
+        )
+        print("Spoken order with typing", output.splitlines()[-1], flush=True)
+        rows = [json.loads(row) for row in output.splitlines() if row.startswith("{")]
+        assert any(r["role"] == "Terminal" and "echo one two" in r["value"] for r in rows)
+
+
+def master_jump():
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        scene = Path(directory) / "jump.toml"
+        start = 'drive="start",machine="studio",project="fern",text="Review"'
+        show = "{" + start + ",show=true}"
+        terminal = 'text:Try "explain this code"'
+        link = "until:Open pane on studio"
+
+        def run(order, action, *steps, setup="", delay=0):
+            scene.write_text(f"{setup}\n[[turns]]\ndelay={delay}\naction={{{action}}}\n")
+            output = call(
+                "run", "--scenario", scene, *sys.argv[1:], "key:ctrl+shift+m",
+                "type:" + order, "key:Return", *steps, "still", "tree",
+            )
+            print(order, output.splitlines()[-1], flush=True)
+            return [json.loads(row) for row in output.splitlines() if row.startswith("{")]
+
+        order = "Start Claude in fern and take me there"
+        # No mock receipt. Keyboard focus must arrive during the wait.
+        run(order, "routine=" + show, terminal, "type:hello", "text:hello", "key:ctrl+shift+m", link)
+        run("Start Claude in fern", "routine={" + start + "}", link, "until:Message")
+        rows = run(order, "routine=" + show, "type:keep", link, delay=1)
+        assert any(r["name"] == "Message" and r["value"] == "keep" for r in rows)
+        for decision in [("click:Approve",), ("type:yes", "key:Return")]:
+            run(order, start + ",show=true", "until:Approve", *decision, terminal)
+        run("Show my agent", 'drive="show",machine="studio",pane_id="w1:p1"', terminal,
+            setup='panes=["claude idle",""]')
+        run("Show the missing pane", 'drive="show",machine="studio",pane_id="w9:p1"',
+            "text:may have closed", "until:Message")
+        rows = run("Start two and show the second", "orders=[{" + start + "}," + show + "]",
+                   "state:w3:p1,idle", terminal, setup="receipt_delay=0.2")
+        assert any(r["name"].startswith("3 w3 ") and r["selected"] for r in rows)
+
+
 def master_shortcuts(name):
     def panes():
         return [(p["pane_id"], p.get("agent")) for p in json.loads(call("do", name, "status"))]
@@ -156,6 +214,8 @@ if __name__ == "__main__":
     isolation()
     startup_error()
     master_repeat()
+    master_jump()
+    spoken_jump()
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         list(pool.map(exercise, ["everything", "many", "long", "approval"]))
     name = call("start", "--idle", "1", *sys.argv[1:])
