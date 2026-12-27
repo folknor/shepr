@@ -263,7 +263,7 @@ mod tests {
         let watch = DirectoryWatch::new(scratch.path()).expect("watch the scratch directory");
         let (input, _input_peer) =
             std::os::unix::net::UnixStream::pair().expect("an input that stays open");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         let binder = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             std::os::unix::net::UnixListener::bind(&socket).expect("bind the test socket")

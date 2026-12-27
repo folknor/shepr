@@ -61,7 +61,8 @@ pub(crate) fn test_paths() -> shepr_paths::AppPaths {
 /// Paths under `root`, with no home or current directory.
 #[cfg(test)]
 pub(crate) fn test_paths_at(root: &std::path::Path) -> shepr_paths::AppPaths {
-    shepr_paths::AppPaths::rooted_at(root, None, None).expect("scratch roots fit a socket")
+    shepr_paths::AppPaths::rooted_at(&shepr_test_support::socket_route(root), None, None)
+        .expect("scratch roots fit a socket")
 }
 
 #[cfg(test)]

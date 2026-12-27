@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn an_attach_only_bridge_starts_no_server_and_reports_none() {
         let scratch = shepr_test_support::ScratchDir::new("bridge-attach-only");
-        let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch roots fit a socket");
         let runtime_before = std::fs::read_dir(paths.runtime_dir()).map_or(0, Iterator::count);
 

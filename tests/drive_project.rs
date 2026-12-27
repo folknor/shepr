@@ -58,7 +58,7 @@ fn check_preview(home: &Path, code: i32, expected: &str) {
             "/bin/sh".into(),
             "-c".into(),
             r#"echo "$HOME ssh" >> "$LOG"
-export HOME="$REMOTE" XDG_RUNTIME_DIR="$REMOTE"
+export HOME="$REMOTE" XDG_RUNTIME_DIR="$REMOTE_RUNTIME"
 exec /bin/sh -s"#
                 .into(),
         ])],
@@ -90,6 +90,7 @@ exec /bin/sh -s"#
         .env("PATH", root.path())
         .env("LOG", &log)
         .env("REMOTE", &receiver)
+        .env("REMOTE_RUNTIME", root.socket_root().join("receiver"))
         .output()
         .expect("drive project");
     let row: Value =

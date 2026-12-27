@@ -27,8 +27,8 @@ fn read(name: &str) -> Option<Vec<u8>> {
 pub(super) fn load() -> (Device, bool) {
     let mic = read("microphone.json")
         .and_then(|bytes| {
-            let (pcm, label) = serde_json::from_slice::<(String, String)>(&bytes).ok()?;
-            Some(Device { pcm, label })
+            let (source, label) = serde_json::from_slice::<(String, String)>(&bytes).ok()?;
+            Some(Device { source, label })
         })
         .unwrap_or_default();
     (
@@ -39,7 +39,10 @@ pub(super) fn load() -> (Device, bool) {
 
 pub(super) fn save(device: Option<&Device>, language: &str) -> io::Result<()> {
     let (name, data) = match device {
-        Some(d) => ("microphone.json", serde_json::to_vec(&(&d.pcm, &d.label))?),
+        Some(d) => (
+            "microphone.json",
+            serde_json::to_vec(&(&d.source, &d.label))?,
+        ),
         None => ("dictation-language", language.as_bytes().to_vec()),
     };
     publish_private(
@@ -60,22 +63,22 @@ mod tests {
         let env = shepr_test_support::IsolatedEnv::new();
         env.set("XDG_STATE_HOME", env.path().join("state"));
         let (mic, english) = load();
-        assert_eq!(mic.pcm, "default");
+        assert_eq!(mic.source, "default");
         assert!(!english);
         save(
             Some(&Device {
-                pcm: "pipewire:NODE=desk".into(),
+                source: "desk".into(),
                 label: "Desk".into(),
             }),
             "Norwegian",
         )?;
         save(None, "English")?;
         let (mic, english) = load();
-        assert_eq!(mic.pcm, "pipewire:NODE=desk");
+        assert_eq!(mic.source, "desk");
         assert!(english);
         save(Some(&Device::default()), "Norwegian")?;
         let (mic, english) = load();
-        assert_eq!(mic.pcm, "default");
+        assert_eq!(mic.source, "default");
         assert!(english);
         Ok(())
     }

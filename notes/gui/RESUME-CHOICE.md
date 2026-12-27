@@ -35,8 +35,7 @@ The clean copy in `target/RESUME-CHOICE` starts at 29de8555. It contains
 only this item, including the config removal, drive refusal, recording
 guard, docs and window scenario. The earlier prototype in target/rc/src
 included unrelated concurrent work. It passed brokkr check with 4242
-tests after setting SHEPR_TEST_SCRATCH_DIR to the shorter absolute
-target/rc/t. A long scratch base exceeds the Unix socket budget.
+tests.
 The initial checks also caught an unused test helper from the scheduler
 and two window test destinations needing the new flag. Both are fixed.
 

@@ -1,6 +1,6 @@
 //! The microphone and both decoders live off the window thread.
 use shepr_core::env;
-use shepr_voice::{Control, Language, Outcome, Progress, Voice};
+use shepr_voice::{Control, Language, MicrophoneStep, Outcome, Progress, Voice};
 use std::{
     io,
     sync::{Arc, mpsc},
@@ -12,14 +12,14 @@ use tokio::sync::watch;
 pub(super) enum Issue {
     #[default]
     Temporary,
-    Microphone,
+    Microphone(&'static str),
     Models,
 }
 
 #[derive(Clone)]
 pub(super) enum Update {
     Starting,
-    Live(Progress, bool),
+    Live(Progress),
     Done(Result<Outcome, String>, String, Issue),
 }
 
@@ -39,12 +39,13 @@ pub(super) struct Worker {
 // Only pass diagnostics here. Progress, outcomes and draft text never
 // belong in a tracing event.
 pub(super) fn failure(device: &str, step: &str, error: &str) {
-    use env::EnvVar;
     shepr_platform::structured_log!(
-        ERROR, event = client.dictation, outcome = Error,
-        device, step, error,
-        xdg_runtime_dir = ?env::read_path(EnvVar::XdgRuntimeDir),
-        pipewire_runtime_dir = ?env::read_path(EnvVar::PipewireRuntimeDir),
+        ERROR,
+        event = client.dictation,
+        outcome = Error,
+        device,
+        step,
+        error,
         "dictation failed"
     );
 }
@@ -81,13 +82,7 @@ impl Worker {
                     voice = load();
                 }
                 let mut heard = String::new();
-                // Recheck at each press, off the window thread. Never change
-                // devices in the middle of an utterance or overwrite the preference.
-                let fallback = job.device != "default"
-                    && !super::devices::list(&job.device)
-                        .iter()
-                        .any(|d| d.pcm == job.device);
-                let device = if fallback { "default" } else { &job.device };
+                let device = &job.device;
                 let mut issue = Issue::Temporary;
                 let result = match &mut voice {
                     Ok(engine) => engine
@@ -104,14 +99,26 @@ impl Worker {
                                 return;
                             }
                             remember_preview(&mut heard, &p);
-                            job.progress.send_replace(Update::Live(p, fallback));
+                            job.progress.send_replace(Update::Live(p));
                         })
                         .map_err(|e| {
                             let message = format!("{e:#}");
-                            let mic = shepr_voice::microphone_error(&e);
-                            failure(device, mic.map_or("record", |(call, _)| call), &message);
-                            if mic.is_some() || message.contains("microphone stalled") {
-                                issue = Issue::Microphone;
+                            if let Some(step) = e.downcast_ref::<MicrophoneStep>() {
+                                failure(device, &step.to_string(), &message);
+                                issue = Issue::Microphone(match step {
+                                    MicrophoneStep::Stalled => {
+                                        "Microphone stalled. Recording stopped."
+                                    }
+                                    MicrophoneStep::Read | MicrophoneStep::Invalid => {
+                                        "Microphone lost. Recording incomplete."
+                                    }
+                                    MicrophoneStep::Connect => "Cannot connect to sound server.",
+                                    MicrophoneStep::Open | MicrophoneStep::List => {
+                                        "Microphone unavailable."
+                                    }
+                                });
+                            } else {
+                                failure(device, "record", &message);
                             }
                             message
                         }),

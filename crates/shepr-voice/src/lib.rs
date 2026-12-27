@@ -22,12 +22,14 @@ use sha2::{Digest, Sha256};
 
 mod limits;
 mod microphone;
-pub use microphone::{capture_devices, microphone_error};
+mod pulse;
+pub use microphone::{MicrophoneStep, capture_devices};
 
 /// Share a fresh one with the worker for each press. Cancellation takes
 /// precedence over release, including while the final decode runs.
 #[derive(Default)]
 pub struct Control {
+    setup: pulse::Interrupt,
     released: AtomicBool,
     cancelled: AtomicBool,
 }
@@ -35,10 +37,12 @@ pub struct Control {
 impl Control {
     pub fn finish(&self) {
         self.released.store(true, Ordering::Relaxed);
+        self.setup.stop();
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.setup.stop();
     }
 
     fn active(&self) -> bool {
@@ -48,7 +52,9 @@ impl Control {
 
 #[derive(Clone)]
 pub enum Progress {
-    Recording,
+    Recording {
+        fallback: bool,
+    },
     /// RMS amplitude of a captured block, normalized to full scale.
     Level(f32),
     /// Replace the entire displayed draft. Never send previews to a pane.
@@ -127,7 +133,7 @@ impl Voice {
         })
     }
 
-    /// Blocking. Use "default" for the desktop ALSA device. Publish progress
+    /// Blocking. Use "default" for the sound server default. Publish progress
     /// without blocking. Bind all events and the result to the original press
     /// and discard late deliveries after cancellation or a target change.
     pub fn record(

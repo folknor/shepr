@@ -665,7 +665,7 @@ mod tests {
         let dev = resolve_paths_with_config_from_env(BuildProfile::Dev, CurrentDirOrigin::Process)
             .expect("dev paths resolve");
         let state = env.home().join(".local/state");
-        let runtime = env.path().join("runtime");
+        let runtime = env.socket_root().join("runtime");
 
         // Release: exactly the locations every release install has used.
         assert_eq!(release.data_dir(), state.join("shepr"));
@@ -712,11 +712,14 @@ mod tests {
     #[test]
     fn a_socket_override_beats_the_profile_runtime_directory() {
         let env = shepr_test_support::IsolatedEnv::new();
-        env.set(EnvVar::SheprSocketPath, env.path().join("api.sock"));
+        env.set(EnvVar::SheprSocketPath, env.socket_root().join("api.sock"));
         for profile in [BuildProfile::Release, BuildProfile::Dev] {
             let paths = resolve_paths_from_env(profile, CurrentDirOrigin::Process)
                 .expect("override resolves");
-            assert_eq!(paths.server_address().socket(), env.path().join("api.sock"));
+            assert_eq!(
+                paths.server_address().socket(),
+                env.socket_root().join("api.sock")
+            );
             assert_eq!(
                 paths.runtime_dir().file_name(),
                 Some(std::ffi::OsStr::new(profile.app_dir_name()))
@@ -727,19 +730,22 @@ mod tests {
     #[test]
     fn a_socket_override_with_a_matching_marker_wins() {
         let env = shepr_test_support::IsolatedEnv::new();
-        env.set(EnvVar::SheprSocketPath, env.path().join("api.sock"));
+        env.set(EnvVar::SheprSocketPath, env.socket_root().join("api.sock"));
         for profile in [BuildProfile::Release, BuildProfile::Dev] {
             env.set(EnvVar::SheprBuildProfile, profile.marker());
             let paths = resolve_paths_from_env(profile, CurrentDirOrigin::Process)
                 .expect("override resolves");
-            assert_eq!(paths.server_address().socket(), env.path().join("api.sock"));
+            assert_eq!(
+                paths.server_address().socket(),
+                env.socket_root().join("api.sock")
+            );
         }
     }
 
     #[test]
     fn a_socket_override_with_another_profiles_marker_is_ignored() {
         let env = shepr_test_support::IsolatedEnv::new();
-        env.set(EnvVar::SheprSocketPath, env.path().join("api.sock"));
+        env.set(EnvVar::SheprSocketPath, env.socket_root().join("api.sock"));
         for (profile, owner) in [
             (BuildProfile::Dev, BuildProfile::Release),
             (BuildProfile::Release, BuildProfile::Dev),
@@ -747,7 +753,10 @@ mod tests {
             env.set(EnvVar::SheprBuildProfile, owner.marker());
             let paths =
                 resolve_paths_from_env(profile, CurrentDirOrigin::Process).expect("paths resolve");
-            let runtime = env.path().join("runtime").join(profile.app_dir_name());
+            let runtime = env
+                .socket_root()
+                .join("runtime")
+                .join(profile.app_dir_name());
             assert_eq!(
                 paths.server_address().socket(),
                 crate::server_socket_path(&runtime)
@@ -782,10 +791,10 @@ mod tests {
             paths.state_dir(),
             env.home().join(".local/state").join(SHARED_APP_DIR_NAME)
         );
-        assert_eq!(paths.xdg_runtime_dir(), env.path().join("runtime"));
+        assert_eq!(paths.xdg_runtime_dir(), env.socket_root().join("runtime"));
         assert_eq!(
             paths.runtime_dir(),
-            env.path()
+            env.socket_root()
                 .join("runtime")
                 .join(BuildProfile::current().app_dir_name())
         );

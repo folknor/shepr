@@ -249,7 +249,7 @@ mod tests {
         let scratch = shepr_test_support::ScratchDir::new("server-wait-replaced");
         let dir = scratch.join("runtime");
         std::fs::create_dir(&dir).expect("runtime directory");
-        let socket = dir.join("server.sock");
+        let socket = shepr_test_support::socket_route(&dir).join("server.sock");
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("open input");
         let (replace, replacement) = std::sync::mpsc::channel();
         let binder = {
@@ -291,7 +291,7 @@ mod tests {
     fn the_wait_ends_when_a_server_socket_appears() {
         let scratch = shepr_test_support::ScratchDir::new("server-wait-socket");
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("an open input");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         let unrelated = scratch.join("client-lock.lock");
         let (unrelated_created, wait_for_unrelated) = std::sync::mpsc::sync_channel(1);
         let binder = {

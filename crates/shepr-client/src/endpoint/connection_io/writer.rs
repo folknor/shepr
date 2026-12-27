@@ -353,7 +353,9 @@ mod tests {
     }
 
     fn streams() -> (LocalStream, LocalStream) {
-        let path = shepr_test_support::ScratchDir::new("writer").join("s.sock");
+        let path = shepr_test_support::ScratchDir::new("writer")
+            .socket_root()
+            .join("s.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let accepting = std::thread::spawn(move || listener.accept().expect("test precondition").0);

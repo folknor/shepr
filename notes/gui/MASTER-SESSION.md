@@ -85,8 +85,7 @@ Session landed as 43353dd0 after 4246 tests in the private checkout.
 Inspected the two-turn scripts/window.py picture with a compact boundary
 and updated context. The menu now shares the new filtered command list.
 Restore removed the previous explicit SessionConfig default. Keep the
-explicit default for the timer. For a nested build use a short scratch
-root such as the main checkout's target/ms for Unix socket tests.
+explicit default for the timer.
 The account changes are the separate commit containing this section.
 
 ## Left

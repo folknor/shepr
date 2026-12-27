@@ -263,7 +263,7 @@ impl Desktop {
     fn remember_voice(&mut self, mic: bool, cx: &mut Context<'_, Self>) {
         let v = &mut self.voice;
         if let Err(error) = preferences::save(mic.then_some(&v.device), v.language()) {
-            worker::failure(&v.device.pcm, "save preferences", &error.to_string());
+            worker::failure(&v.device.source, "save preferences", &error.to_string());
             v.notify_briefly("Could not save dictation settings", cx);
         } else if !mic {
             v.notify_briefly(
@@ -285,7 +285,7 @@ impl Desktop {
             self.voice.dismiss();
         } else {
             self.voice.picker = Some(vec![]);
-            let selected = self.voice.device.pcm.clone();
+            let selected = self.voice.device.source.clone();
             self.voice.scan = Some(cx.spawn(async move |this, cx| {
                 let choices = cx
                     .background_executor()
@@ -430,7 +430,7 @@ impl Desktop {
         } else {
             Language::NORWEGIAN
         };
-        let device = self.voice.device.pcm.clone();
+        let device = self.voice.device.source.clone();
         let (meter, levels) = meter::Meter::start(cx);
         let mut rx =
             self.voice
@@ -505,8 +505,8 @@ impl Desktop {
             return;
         };
         match update {
-            Update::Starting | Update::Live(Progress::Level(_), _) => {}
-            Update::Live(Progress::Recording, fallback) => {
+            Update::Starting | Update::Live(Progress::Level(_)) => {}
+            Update::Live(Progress::Recording { fallback }) => {
                 // A successful open resolves old setup errors, never recovered words.
                 v.saved
                     .retain(|r| !r.text.is_empty() || r.issue == Issue::Temporary);
@@ -516,14 +516,11 @@ impl Desktop {
                 v.missing = fallback;
             }
             Update::Live(..) if r.ending => {}
-            Update::Live(Progress::Finalizing, _) => v.stop(false),
-            Update::Live(
-                Progress::Preview {
-                    committed,
-                    tentative,
-                },
-                _,
-            ) => {
+            Update::Live(Progress::Finalizing) => v.stop(false),
+            Update::Live(Progress::Preview {
+                committed,
+                tentative,
+            }) => {
                 v.text = single_line(&format!("{committed} {tentative}"));
             }
             Update::Done(result, heard, issue) => {
@@ -613,7 +610,11 @@ impl Desktop {
                                     )))
                                     .is_ok()
                         }) {
-                            worker::failure(&v.device.pcm, "paste", "Pane changed or unavailable");
+                            worker::failure(
+                                &v.device.source,
+                                "paste",
+                                "Pane changed or unavailable",
+                            );
                             v.retain_result(Some(
                                 "Pane changed or unavailable. Copy the text to keep it.".into(),
                             ));

@@ -39,8 +39,8 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 use xim::{AttributeName, Client, InputStyle, x11rb::X11rbClient};
-use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
-use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
+use xkbcommon_dl::x11::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
+use crate::linux::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
@@ -223,7 +223,7 @@ pub struct X11ClientState {
     pub last_modifiers_changed_event: Modifiers,
     pub last_capslock_changed_event: Capslock,
 
-    pub(crate) compose_state: Option<xkbc::compose::State>,
+    pub(crate) compose_state: Option<xkbc::Compose>,
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
@@ -459,16 +459,11 @@ impl X11Connection {
         )?;
 
         let xkb_context = new_xkb_context()?;
-        let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
-        let xkb_state = {
-            let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                &xkb_context,
-                &xcb_connection,
-                xkb_device_id,
-                xkbc::KEYMAP_COMPILE_NO_FLAGS,
-            );
-            xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
+        let x11 = xkbcommon_dl::x11::xkbcommon_x11_option().context("missing libxkbcommon-x11")?;
+        let xkb_device_id = unsafe {
+            (x11.xkb_x11_get_core_keyboard_device_id)(xcb_connection.get_raw_xcb_connection())
         };
+        let xkb_state = xkb_context.device_state(&xcb_connection, xkb_device_id)?;
         let compose_state = get_xkb_compose_state(&xkb_context);
         let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
         let layout_name = xkb_state
@@ -1094,20 +1089,9 @@ impl X11Client {
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                let xkb_state = {
-                    let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                        &state.xkb_context,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                        xkbc::KEYMAP_COMPILE_NO_FLAGS,
-                    );
-                    xkbc::x11::state_new_from_device(
-                        &xkb_keymap,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                    )
-                };
-                state.xkb = xkb_state;
+                state.xkb = state.xkb_context
+                    .device_state(&state.xcb_connection, state.xkb_device_id)
+                    .log_err()?;
                 drop(state);
                 self.handle_keyboard_layout_change();
             }
@@ -1171,14 +1155,14 @@ impl X11Client {
                     if let Some(mut compose_state) = state.compose_state.take() {
                         compose_state.feed(keysym);
                         match compose_state.status() {
-                            xkbc::Status::Composed => {
+                            xkbc::Status::XKB_COMPOSE_COMPOSED => {
                                 state.pre_edit_text.take();
                                 keystroke.key_char = compose_state.utf8();
                                 if let Some(keysym) = compose_state.keysym() {
                                     keystroke.key = xkbc::keysym_get_name(keysym);
                                 }
                             }
-                            xkbc::Status::Composing => {
+                            xkbc::Status::XKB_COMPOSE_COMPOSING => {
                                 keystroke.key_char = None;
                                 state.pre_edit_text = compose_state
                                     .utf8()
@@ -1189,7 +1173,7 @@ impl X11Client {
                                 window.handle_ime_preedit(pre_edit);
                                 state = self.0.borrow_mut();
                             }
-                            xkbc::Status::Cancelled => {
+                            xkbc::Status::XKB_COMPOSE_CANCELLED => {
                                 let pre_edit = state.pre_edit_text.take();
                                 drop(state);
                                 if let Some(pre_edit) = pre_edit {
@@ -2873,11 +2857,11 @@ fn valid_scale_factor(scale_factor: f32) -> bool {
 #[inline]
 fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -> xkbc::State {
     let keymap = xkb.get_keymap();
-    let mut key_event_state = xkbc::State::new(&keymap);
+    let mut key_event_state = xkbc::State::new(keymap);
 
     let latched_modifiers = xkb.serialize_mods(xkbc::STATE_MODS_LATCHED);
     let locked_modifiers = xkb.serialize_mods(xkbc::STATE_MODS_LOCKED);
-    let active_modifier_mask: xkbc::ModMask = u16::from(
+    let active_modifier_mask: u32 = u16::from(
         event_state
             & (xproto::KeyButMask::SHIFT
                 | xproto::KeyButMask::LOCK
@@ -2907,29 +2891,18 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 mod tests {
     use super::*;
 
-    fn test_keymap(layouts: &str) -> xkbc::Keymap {
+    fn test_keymap(layouts: &str) -> Rc<xkbc::Keymap> {
         test_keymap_with_variant(layouts, "")
     }
 
-    fn test_keymap_with_variant(layouts: &str, variant: &str) -> xkbc::Keymap {
+    fn test_keymap_with_variant(layouts: &str, variant: &str) -> Rc<xkbc::Keymap> {
         // These fixtures compile layout names from local files, unlike server keymaps.
-        let context = xkbc::Context::new(xkbc::CONTEXT_NO_FLAGS);
-        assert!(!context.get_raw_ptr().is_null());
-        xkbc::Keymap::new_from_names(
-            &context,
-            "",
-            "pc105",
-            layouts,
-            variant,
-            None,
-            xkbc::COMPILE_NO_FLAGS,
-        )
-        .expect("test keymap should compile")
+        xkbc::Keymap::test(layouts, variant)
     }
 
     // Returns a state where the second layout is active via a temporary
     // mechanism (holding a key down or one-shot), not a permanent toggle.
-    fn state_with_non_locked_layout(keymap: &xkbc::Keymap) -> xkbc::State {
+    fn state_with_non_locked_layout(keymap: &Rc<xkbc::Keymap>) -> xkbc::State {
         let mut depressed_layout_state = xkbc::State::new(keymap);
         depressed_layout_state.update_mask(0, 0, 0, 1, 0, 0);
         if depressed_layout_state.serialize_layout(STATE_LAYOUT_EFFECTIVE) == 1 {
@@ -3035,7 +3008,7 @@ mod tests {
 
         // Simulate the user having toggled CapsLock on (it's now permanently
         // active until pressed again).
-        let lock_mod = u16::from(xproto::KeyButMask::LOCK) as xkbc::ModMask;
+        let lock_mod = u16::from(xproto::KeyButMask::LOCK) as u32;
         server_state.update_mask(0, 0, lock_mod, 0, 0, 0);
 
         // Simulate pressing the "a" key while CapsLock is on.
@@ -3085,7 +3058,7 @@ mod tests {
             .expect("test key should exist in the keymap");
 
         // Simulate the level 3 modifier being latched (one-shot active).
-        let mod5 = u16::from(xproto::KeyButMask::MOD5) as xkbc::ModMask;
+        let mod5 = u16::from(xproto::KeyButMask::MOD5) as u32;
         server_state.update_mask(0, mod5, 0, 0, 0, 0);
 
         let key_event_state = xkb_state_for_key_event(&server_state, xproto::KeyButMask::MOD5);

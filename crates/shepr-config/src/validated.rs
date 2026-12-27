@@ -797,7 +797,7 @@ mod tests {
     #[test]
     fn optional_chrome_settings_keep_their_default_or_explicit_origin() {
         let scratch = shepr_test_support::ScratchDir::new("validated-client-chrome-origin");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), None)
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch roots fit a socket");
         let defaults =
             ValidatedClientConfig::validate(&ClientConfig::default(), None, paths.clone())
@@ -830,7 +830,7 @@ mod tests {
         config.server.headless_cols = 92;
         config.server.headless_rows = 31;
         config.terminal.new_cwd = NewTerminalCwdConfig::Path("relative/worktree".to_owned());
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
 
         let validated =
@@ -858,7 +858,7 @@ mod tests {
             .expect("the shared grid budget fits in u16 rows");
         config.server.headless_cols = cols;
         config.server.headless_rows = rows;
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
 
         let validated = ValidatedServerConfig::validate(&config, paths)
@@ -879,7 +879,7 @@ mod tests {
         std::fs::create_dir_all(&configured_cwd).expect("create home cwd");
         let mut config = ServerConfig::default();
         config.terminal.new_cwd = NewTerminalCwdConfig::Path("~/work".to_owned());
-        let paths = AppPaths::rooted_at(scratch.path(), Some(&home), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&home), Some(&scratch))
             .expect("scratch roots fit a socket");
 
         let validated =
@@ -897,7 +897,7 @@ mod tests {
     fn validated_config_rejects_empty_and_missing_new_cwd_paths() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("validated-config-invalid-cwd");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
 
         for (path, expected) in [("", "must not be empty"), ("missing", "unavailable")] {
@@ -918,7 +918,7 @@ mod tests {
     fn validation_reports_shell_and_new_cwd_errors_together() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("validated-config-multiple-path-errors");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         let mut config = ServerConfig::default();
         config.terminal.default_shell =
@@ -946,7 +946,7 @@ mod tests {
     fn launch_rejects_a_configured_shell_that_is_missing_or_unrecognised() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("validated-config-shell");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         let not_a_shell = shepr_test_support::fixture::stand_in(scratch.path(), "not-a-shell", &[]);
         let nu = shepr_test_support::fixture::stand_in(scratch.path(), "nu", &[]);
@@ -984,7 +984,7 @@ mod tests {
     fn a_configured_shell_wins_over_an_unusable_inherited_shell() {
         let env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("validated-config-shell-override");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         let inherited = scratch.join("missing/inherited-shell");
         env.set("SHELL", &inherited);
@@ -1008,7 +1008,7 @@ mod tests {
         let scratch = shepr_test_support::ScratchDir::new("validated-config-bare-shell");
         let shell = shepr_test_support::fixture::stand_in(scratch.path(), "zsh", &[]);
         env.set("PATH", scratch.path());
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         let mut config = ServerConfig::default();
         config.terminal.default_shell = Some("zsh".into());
@@ -1023,7 +1023,7 @@ mod tests {
     fn shell_inputs_reject_surrounding_whitespace_without_trimming() {
         let env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("shell-whitespace");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         for value in [" /bin/sh", "/bin/sh\t", " ", "\u{2003}/bin/sh"] {
             assert!(
@@ -1049,7 +1049,7 @@ mod tests {
         std::fs::create_dir(&directory).expect("create non-UTF-8 directory");
         let shell = shepr_test_support::fixture::stand_in(&directory, "zsh", &[]);
         env.set("SHELL", &shell);
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         assert_eq!(
             resolve_default_shell(None, &paths)
@@ -1066,7 +1066,7 @@ mod tests {
     fn an_unset_shell_setting_takes_the_inherited_shell_and_rejects_an_unusable_one() {
         let env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("validated-config-inherited-shell");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         let config = ServerConfig::default();
         let validate = || ValidatedServerConfig::validate(&config, paths.clone());

@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn metadata_path_is_keyed_by_ssh_target() {
         let scratch = shepr_test_support::ScratchDir::new("ssh-metadata-key");
-        let paths = shepr_paths::AppPaths::rooted_at(&scratch, None, None)
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), None, None)
             .expect("scratch roots fit a socket");
         let target = |value: &str| SshTarget::parse(value).expect("test precondition");
         let build_target = target("dev@build.example");

@@ -186,7 +186,7 @@ rules hold the layering, and their comments say why. From low to high:
 - `shepr-server`: application state, pane UI and serving.
 - `shepr-client`: shared endpoint loop, window session and TUI presentation.
 - `shepr-layout`: supervised Lua window layout evaluator and worker.
-- `shepr-voice`: local models, ALSA capture and dictation.
+- `shepr-voice`: local models, PulseAudio socket capture and dictation.
 - `shepr-gui`: GPUI window, tabs, Master chat, layout and voice controls.
 - `shepr-daemon`: the `shepr-server` executable, a thin `main`, kept apart so
   the client links no server-only crate.
@@ -316,6 +316,13 @@ and release never talk to each other's server.
 - Tests that read or write the process environment hold a
   `shepr_test_support::IsolatedEnv`. Tests that write files use a
   `shepr_test_support::ScratchDir`, never fixed or shared temp paths.
+  Use `ScratchDir::socket_root` or `shepr_test_support::socket_route` for
+  sockets and runtime roots. Finish child socket use before the test process
+  exits. Keep other paths physical.
+- Each checkout uses its own target/t. A full `brokkr check` clears it before
+  tests and leaves the results for inspection, including on failure. A live
+  scratch user blocks the clear. Direct tests, `brokkr test` and the tmploop
+  profile only clear individual trees as they claim them.
 
 ## Terminal core
 

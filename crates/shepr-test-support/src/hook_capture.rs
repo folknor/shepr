@@ -67,6 +67,7 @@ pub fn capture_hook(
     pane_id: &str,
     input: &[u8],
 ) -> HookCapture {
+    let socket_path = &crate::socket_route(socket_path);
     match std::fs::remove_file(socket_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

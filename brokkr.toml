@@ -755,6 +755,13 @@ region = "code"
 message = "key a failure on a tracing event `error` (error = %err), not `err`"
 
 [[script_check]]
+name = "clear-test-scratch"
+command = "python3 scripts/test_tree.py"
+expect = "test scratch cleared"
+match = "last-line"
+stage = "pre-test"
+
+[[script_check]]
 name = "cited-paths"
 command = "python3 scripts/check_cited_paths.py"
 expect = "cited paths ok"
@@ -920,6 +927,16 @@ run = { command = "python3 desktop/install.py" }
 shape_exclude = ["vendor/gpui_platform_linux/Cargo.toml", "vendor/gpui/Cargo.toml", "vendor/gpui_renderer_wgpu/Cargo.toml"]
 sort_dependencies = true
 lints_workspace_required = true
+
+# No dependency C compilation or link-time GUI libraries. Guard known
+# paths transitively. wayland-backend always depends on cc, but only runs
+# it with log enabled. Check features and ldd when updating GPUI.
+[[dependency_rule]]
+name = "no-native-gui-dependencies"
+sweep = "workspace"
+from = "*"
+forbid = ["freetype-sys", "yeslogic-fontconfig-sys", "zed-font-kit", "xkbcommon", "xcb"]
+kinds = ["normal", "build"]
 
 [[dependency_rule]]
 # Core owns geometry and plain utilities; agent vocabulary belongs in shepr-agent.
@@ -1176,7 +1193,7 @@ kinds = ["normal", "build"]
 [[dependency_rule]]
 name = "shepr-voice-layer"
 from = "shepr-voice"
-allow = ["alsa", "anyhow", "roest", "sha2"]
+allow = ["anyhow", "roest", "sha2", "shepr-core", "shepr-platform"]
 kinds = ["normal"]
 
 # A sibling of the CLI/TUI binary. GPUI stays here, above shared client

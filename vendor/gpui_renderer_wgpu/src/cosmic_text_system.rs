@@ -21,6 +21,16 @@ use swash::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+mod matching;
+
+fn face_style(style: Style) -> gpui::FontStyle {
+    match style {
+        Style::Normal => gpui::FontStyle::Normal,
+        Style::Italic => gpui::FontStyle::Italic,
+        Style::Oblique => gpui::FontStyle::Oblique,
+    }
+}
+
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -107,11 +117,7 @@ impl CosmicTextSystem {
             .db()
             .face(font.font.id())
             .context("font face not found")?;
-        let style = match face.style {
-            cosmic_text::Style::Normal => gpui::FontStyle::Normal,
-            cosmic_text::Style::Italic => gpui::FontStyle::Italic,
-            cosmic_text::Style::Oblique => gpui::FontStyle::Oblique,
-        };
+        let style = face_style(face.style);
         Ok((gpui::FontWeight(face.weight.0 as f32), style))
     }
 
@@ -947,77 +953,32 @@ fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontR
     clipped
 }
 
-#[cfg(feature = "font-kit")]
 fn find_best_match(
     font: &Font,
     candidates: &[FontId],
     state: &CosmicTextSystemState,
 ) -> Result<usize> {
-    let candidate_properties = candidates
-        .iter()
-        .map(|font_id| {
-            let database_id = state.loaded_font(*font_id).font.id();
-            let face_info = state
-                .font_system
-                .db()
-                .face(database_id)
-                .context("font face not found in database")?;
-            Ok(face_info_into_properties(face_info))
-        })
-        .collect::<Result<SmallVec<[_; 4]>>>()?;
-
-    let ix =
-        font_kit::matching::find_best_match(&candidate_properties, &font_into_properties(font))
-            .context("requested font family contains no font matching the other parameters")?;
-
-    Ok(ix)
-}
-
-#[cfg(not(feature = "font-kit"))]
-fn find_best_match(
-    font: &Font,
-    candidates: &[FontId],
-    state: &CosmicTextSystemState,
-) -> Result<usize> {
-    if candidates.is_empty() {
-        anyhow::bail!("requested font family contains no font matching the other parameters");
-    }
-    if candidates.len() == 1 {
-        return Ok(0);
-    }
-
-    let target_weight = font.weight.0;
-    let target_italic = matches!(
-        font.style,
-        gpui::FontStyle::Italic | gpui::FontStyle::Oblique
-    );
-
-    let mut best_index = 0;
-    let mut best_score = u32::MAX;
-
+    let mut best = None;
     for (index, font_id) in candidates.iter().enumerate() {
         let database_id = state.loaded_font(*font_id).font.id();
-        let face_info = state
+        let face = state
             .font_system
             .db()
             .face(database_id)
             .context("font face not found in database")?;
-
-        let is_italic = matches!(
-            face_info.style,
-            cosmic_text::Style::Italic | cosmic_text::Style::Oblique
+        let rank = matching::rank(
+            font.style,
+            font.weight.0,
+            face.stretch.to_number(),
+            face_style(face.style),
+            face.weight.0,
         );
-        let style_penalty: u32 = if is_italic == target_italic { 0 } else { 1000 };
-        let weight_diff = (face_info.weight.0 as i32 - target_weight as i32).unsigned_abs();
-        let score = style_penalty + weight_diff;
-
-        if score < best_score {
-            best_score = score;
-            best_index = index;
+        if best.is_none_or(|(key, _)| rank < key) {
+            best = Some((rank, index));
         }
     }
-
-    Ok(best_index)
+    best.map(|(_, index)| index)
+        .context("requested font family contains no font matching the other parameters")
 }
 
 /// one contiguous slice of a `FontRun` that maps to a single slot. `slot` is
@@ -1143,44 +1104,6 @@ fn cosmic_font_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
         result.set(tag, feature.1);
     }
     Ok(result)
-}
-
-#[cfg(feature = "font-kit")]
-fn font_into_properties(font: &gpui::Font) -> font_kit::properties::Properties {
-    font_kit::properties::Properties {
-        style: match font.style {
-            gpui::FontStyle::Normal => font_kit::properties::Style::Normal,
-            gpui::FontStyle::Italic => font_kit::properties::Style::Italic,
-            gpui::FontStyle::Oblique => font_kit::properties::Style::Oblique,
-        },
-        weight: font_kit::properties::Weight(font.weight.0),
-        stretch: Default::default(),
-    }
-}
-
-#[cfg(feature = "font-kit")]
-fn face_info_into_properties(
-    face_info: &cosmic_text::fontdb::FaceInfo,
-) -> font_kit::properties::Properties {
-    font_kit::properties::Properties {
-        style: match face_info.style {
-            cosmic_text::Style::Normal => font_kit::properties::Style::Normal,
-            cosmic_text::Style::Italic => font_kit::properties::Style::Italic,
-            cosmic_text::Style::Oblique => font_kit::properties::Style::Oblique,
-        },
-        weight: font_kit::properties::Weight(face_info.weight.0.into()),
-        stretch: match face_info.stretch {
-            cosmic_text::Stretch::Condensed => font_kit::properties::Stretch::CONDENSED,
-            cosmic_text::Stretch::Expanded => font_kit::properties::Stretch::EXPANDED,
-            cosmic_text::Stretch::ExtraCondensed => font_kit::properties::Stretch::EXTRA_CONDENSED,
-            cosmic_text::Stretch::ExtraExpanded => font_kit::properties::Stretch::EXTRA_EXPANDED,
-            cosmic_text::Stretch::Normal => font_kit::properties::Stretch::NORMAL,
-            cosmic_text::Stretch::SemiCondensed => font_kit::properties::Stretch::SEMI_CONDENSED,
-            cosmic_text::Stretch::SemiExpanded => font_kit::properties::Stretch::SEMI_EXPANDED,
-            cosmic_text::Stretch::UltraCondensed => font_kit::properties::Stretch::ULTRA_CONDENSED,
-            cosmic_text::Stretch::UltraExpanded => font_kit::properties::Stretch::ULTRA_EXPANDED,
-        },
-    }
 }
 
 fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {

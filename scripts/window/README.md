@@ -117,12 +117,17 @@ and Ctrl+Delete on Unknown. Only the stand-ins are available here.
   stdout and exit. Unconfigured commands fail. client and server are
   literal TOML config strings.
 - `wav` selects a recorded mono 16 kHz PCM16 WAV relative to the scenario.
-  The ALSA default input plays it in real time then supplies silence.
+  A private fake PulseAudio server streams it in real time on each
+  uncork, then supplies silence. Mic lists the recorded PipeWire source.
   Use only existing recordings. audio uses the local parliament clip.
   Set `models` to a folder relative to the scenario. Its stt and vad folders
   are copied into the private config at rost/models using reflinks when
   available. audio uses .reports/voice. Without a recording the device is missing.
-  mic can also be busy or failure.
+  Set `mic = "failure"` for a missing device or `mic = "busy"` for a
+  refusal. With a clip, `mic = "lost"` kills the stream after two seconds
+  and `mic = "stall"` withholds samples. Hold Alt for a pane or Alt+Shift
+  for Master. For example, run
+  `scripts/window.py run --scenario audio keydown:Alt_L wait:2 shot:wave wait:3 keyup:Alt_L wait:3`.
 
 The instance backend currently drives X11. Keep using the existing
 `scripts/preview_gui.py --input` for its separate fixed Gnome trial.

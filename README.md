@@ -65,12 +65,13 @@ desktop, GPU, sound device or speech models. A dedicated minimal server
 only needs the CLI and daemon at runtime. There is no separate headless
 install profile.
 
-Budget for a C toolchain, pkg-config and development libraries including
-FreeType, Fontconfig, XCB, xkbcommon and xkbcommon-x11. Voice also needs
-ALSA development files. On Debian the corresponding packages include
-`libfreetype-dev libfontconfig-dev libxcb1-dev libxkbcommon-dev
-libxkbcommon-x11-dev libasound2-dev`. Opening the GUI needs X11 or Wayland
-and a working graphics driver (tested with Vulkan).
+Use the usual Rust linker and libc development files. Dependencies need
+no C compilation, pkg-config or GUI development packages. Opening the GUI
+needs a working graphics driver (tested with Vulkan) and runtime libraries
+for the display and keyboard. On Debian use `libxkbcommon0` with
+`libwayland-client0` for Wayland or `libxcb1` and `libxkbcommon-x11-0`
+for X11. Dictation uses the local PulseAudio socket provided by
+pipewire-pulse or PulseAudio. It links no native sound library.
 
 Release builds use incremental compilation to speed up reinstalls after
 source edits. Keep the build cache between installs and budget extra disk

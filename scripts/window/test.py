@@ -116,6 +116,19 @@ def spoken_jump():
         return
     with tempfile.TemporaryDirectory(dir=base) as directory:
         scene = Path(directory) / "spoken.toml"
+        for mode in ("failure", "lost"):
+            scene.write_text(f'wav="{wav}"\nmodels="{models}"\nmic="{mode}"\n')
+            output = call(
+                "run", "--scenario", scene, *sys.argv[1:], "size:1200,760", "wait:0.5",
+                "text:studio $", "tree", "keydown:Alt_L", "until:Choose microphone",
+                "keyup:Alt_L", "still", "tree",
+            )
+            rows = [json.loads(row) for row in output.splitlines() if row.startswith("{")]
+            before, after = [r["value"] for r in rows if r["role"] == "Terminal"]
+            assert before == after, mode
+            message = "Microphone lost" if mode == "lost" else "Microphone unavailable"
+            assert any(message in r["name"] for r in rows), mode
+            print("Microphone", mode, output.splitlines()[-1], flush=True)
         scene.write_text(
             f'wav="{wav}"\nmodels="{models}"\n[[turns]]\ndelay=4\n'
             'action={routine={drive="start",machine="studio",project="fern",text="Review",show=true}}\n'

@@ -729,8 +729,12 @@ mod tests {
         // directory is; this covers how the missing root is classified.
         let scratch = shepr_test_support::ScratchDir::new("machine-runtime-root-recovery");
         let xdg_runtime = scratch.join("xdg-runtime");
-        let paths = shepr_paths::AppPaths::rooted_at(&xdg_runtime, None, None)
-            .expect("scratch roots fit a socket");
+        let paths = shepr_paths::AppPaths::rooted_at(
+            &shepr_test_support::socket_route(&xdg_runtime),
+            None,
+            None,
+        )
+        .expect("scratch roots fit a socket");
         let target = SshTarget::parse("build.example").expect("test precondition");
         let mut ssh = None;
 
@@ -756,7 +760,7 @@ mod tests {
     fn startup_refusal_reaches_the_supervisor_without_a_new_login() {
         use crate::preflight::{MachineCheck, PreflightOutcome};
         let scratch = shepr_test_support::ScratchDir::new("preflight-denied");
-        let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch paths");
         let outcome = PreflightOutcome {
             machine: shepr_config::MachineConfig {
@@ -782,7 +786,7 @@ mod tests {
     #[test]
     fn connector_reuses_the_executable_verified_by_preflight() {
         let scratch = shepr_test_support::ScratchDir::new("preflight-connector");
-        let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch roots fit a socket");
         let machine = shepr_config::MachineConfig {
             label: MachineLabel::parse("build").expect("test label"),
@@ -823,7 +827,7 @@ mod tests {
     }
 
     fn cache_in(scratch: &shepr_test_support::ScratchDir) -> SshMetadataCache {
-        let paths = shepr_paths::AppPaths::rooted_at(scratch, None, None)
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), None, None)
             .expect("scratch roots fit a socket");
         SshMetadataCache::new(
             &paths,
@@ -845,7 +849,7 @@ mod tests {
         env.set("PATH", scratch.path());
         env.set("HOME", scratch.path());
         env.set("CARGO_HOME", scratch.path());
-        let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)?;
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)?;
         let target = SshTarget::parse("build.example").map_err(io::Error::other)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let ssh = RemoteSsh::for_test(target.clone(), &paths)?;
@@ -925,7 +929,7 @@ mod tests {
                 Step::Exit(42),
             ],
         );
-        let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch roots");
         let target = SshTarget::parse("build.example").expect("target");
         let mut connector = test_connector(&paths, &target);
@@ -1063,7 +1067,7 @@ mod tests {
         env.set("PATH", scratch.path());
         env.set("HOME", scratch.path());
         env.set("CARGO_HOME", scratch.path());
-        let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch roots");
         let mut connector =
             test_connector(&paths, &SshTarget::parse("build.example").expect("target"));
@@ -1329,8 +1333,9 @@ mod tests {
                 &[Step::Print(output), Step::Exit(255)],
             );
             env.set("PATH", scratch.path());
-            let paths = shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None)
-                .expect("scratch roots");
+            let paths =
+                shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+                    .expect("scratch roots");
             let target = SshTarget::parse("build.example").expect("target");
             let mut connector = test_connector(&paths, &target);
             connector.state.probe.executable =

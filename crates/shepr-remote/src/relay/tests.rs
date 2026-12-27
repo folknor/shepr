@@ -43,7 +43,9 @@ struct Bridge {
 
 impl Bridge {
     fn start() -> Self {
-        let path = shepr_test_support::ScratchDir::new("bridge").join("s.sock");
+        let path = shepr_test_support::ScratchDir::new("bridge")
+            .socket_root()
+            .join("s.sock");
         let listener = UnixListener::bind(&path).expect("test precondition");
         listener.set_nonblocking(true).expect("test precondition");
         let mut command = shepr_test_support::command_in_scratch(

@@ -154,16 +154,17 @@ mod tests {
 
         let _env = crate::test_support::IsolatedEnv::new();
         let scratch = crate::test_support::ScratchDir::new("preflight-connector-admission");
+        let scratch = scratch.socket_root();
         // The server socket fits at the longest permitted Linux socket path, but SSH's
         // control socket staging path needs more room below the runtime directory.
         let server_socket_tail = "/runtime/shepr.sock";
-        let scratch_len = scratch.path().as_os_str().as_bytes().len();
+        let scratch_len = scratch.as_os_str().as_bytes().len();
         let root_len = shepr_core::socket_path::UNIX_SOCKET_PATH_MAX - server_socket_tail.len();
         let padding = root_len
             .checked_sub(scratch_len + 1)
             .filter(|padding| *padding > 0)
             .expect("scratch directory leaves room for a root component");
-        let root = scratch.path().join("x".repeat(padding));
+        let root = scratch.join("x".repeat(padding));
         std::fs::create_dir_all(root.join("runtime")).expect("test runtime directory");
         for directory in [root.clone(), root.join("runtime")] {
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))

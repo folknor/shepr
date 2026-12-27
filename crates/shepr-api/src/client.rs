@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn an_expired_request_budget_cannot_connect() {
         let scratch = shepr_test_support::ScratchDir::new("expired-request-budget");
-        let path = scratch.join("api.sock");
+        let path = scratch.socket_root().join("api.sock");
         let _listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let error = ApiClient::for_socket(path)
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn request_timeout_on_a_stalled_server_is_reported_as_timed_out() {
         let scratch = shepr_test_support::ScratchDir::new("request-timeout");
-        let path = scratch.join("api.sock");
+        let path = scratch.socket_root().join("api.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn partial_responses_cannot_extend_the_response_deadline() {
         let scratch = shepr_test_support::ScratchDir::new("partial-response");
-        let path = scratch.join("api.sock");
+        let path = scratch.socket_root().join("api.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let server = std::thread::spawn(move || {
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn a_response_with_another_request_id_is_invalid_data() {
         let scratch = shepr_test_support::ScratchDir::new("response-id-mismatch");
-        let path = scratch.join("api.sock");
+        let path = scratch.socket_root().join("api.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let server = std::thread::spawn(move || {

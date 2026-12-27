@@ -472,8 +472,10 @@ mod tests {
             let abandoned = fixture(1, Some(dead.as_str()));
             if socket_content {
                 drop(
-                    std::os::unix::net::UnixListener::bind(content_path(&abandoned))
-                        .expect("fixture socket"),
+                    std::os::unix::net::UnixListener::bind(shepr_test_support::socket_route(
+                        content_path(&abandoned),
+                    ))
+                    .expect("fixture socket"),
                 );
             } else {
                 fs::write(content_path(&abandoned), "Host *\n").expect("fixture config");
@@ -487,8 +489,10 @@ mod tests {
             );
             if socket_content {
                 drop(
-                    std::os::unix::net::UnixListener::bind(content_path(&uppercase))
-                        .expect("fixture socket"),
+                    std::os::unix::net::UnixListener::bind(shepr_test_support::socket_route(
+                        content_path(&uppercase),
+                    ))
+                    .expect("fixture socket"),
                 );
             } else {
                 fs::write(content_path(&uppercase), "Host *\n").expect("fixture config");

@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn dropping_the_handle_stops_the_listener_thread() {
-        let path = ScratchDir::new("listener-drop").join("s");
+        let path = ScratchDir::new("listener-drop").socket_root().join("s");
         let socket_path = shepr_platform::ipc::SocketPath::new(path.clone()).expect("socket path");
         let handle = serve(&path, crate::limits::SOCKET_FILE_CHECK_INTERVAL);
         let alive = Arc::clone(&handle.running);
@@ -196,7 +196,7 @@ mod tests {
     /// and a later login makes it again.
     #[test]
     fn a_removed_runtime_directory_gets_its_socket_back() {
-        let root = ScratchDir::new("socket-restore").join("run");
+        let root = ScratchDir::new("socket-restore").socket_root().join("run");
         let path = root.join("shepr").join("s");
         let handle = serve(&path, Duration::from_millis(10));
 

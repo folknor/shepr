@@ -25,7 +25,7 @@ use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
 use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use xkbcommon::xkb::{self, Keycode, Keysym, State};
+use crate::linux::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
     Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
@@ -1291,6 +1291,7 @@ pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bo
 /// Loading default include paths can fail on systems without those files.
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn new_xkb_context() -> anyhow::Result<xkb::Context> {
+    ensure!(xkbcommon_dl::xkbcommon_option().is_some(), "missing libxkbcommon");
     validate_xkb_context(xkb::Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES))
 }
 
@@ -1304,25 +1305,13 @@ fn validate_xkb_context(context: xkb::Context) -> anyhow::Result<xkb::Context> {
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::State> {
+pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::Compose> {
     let mut locales = Vec::default();
     if let Some(locale) = env::var_os("LC_CTYPE") {
         locales.push(locale);
     }
     locales.push(OsString::from("C"));
-    let mut state: Option<xkb::compose::State> = None;
-    for locale in locales {
-        if let Ok(table) =
-            xkb::compose::Table::new_from_locale(cx, &locale, xkb::compose::COMPILE_NO_FLAGS)
-        {
-            state = Some(xkb::compose::State::new(
-                &table,
-                xkb::compose::STATE_NO_FLAGS,
-            ));
-            break;
-        }
-    }
-    state
+    locales.iter().find_map(|locale| xkb::Compose::new(cx, locale))
 }
 
 #[cfg(feature = "wayland")]

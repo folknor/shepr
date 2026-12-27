@@ -221,7 +221,7 @@ mod tests {
     fn pong_presence(stopping: bool, starting: bool) -> ServerPresence {
         use std::io::Write;
         let scratch = shepr_test_support::ScratchDir::new("presence-pong");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         let listener = shepr_platform::ipc::bind_private_local_listener(&socket).expect("bind");
         let server = std::thread::spawn(move || {
             loop {
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn a_dead_socket_is_gone() {
         let scratch = shepr_test_support::ScratchDir::new("presence-dead");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         assert_eq!(
             read_server_presence_at(&socket, Duration::from_millis(30)).expect("absent"),
             ServerPresence::Gone
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn a_silent_listener_is_unresponsive() {
         let scratch = shepr_test_support::ScratchDir::new("presence-silent");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         let _listener = shepr_platform::ipc::bind_private_local_listener(&socket).expect("bind");
         assert_eq!(
             read_server_presence_at(&socket, Duration::from_millis(30)).expect("presence"),
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn a_listener_that_vanishes_before_answering_is_gone() {
         let scratch = shepr_test_support::ScratchDir::new("presence-vanished");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         let listener = shepr_platform::ipc::bind_private_local_listener(&socket).expect("bind");
         let path = socket.clone();
         let server = std::thread::spawn(move || {
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn stalled_server_reports_no_status_instead_of_an_error() {
         let scratch = shepr_test_support::ScratchDir::new("status");
-        let path = scratch.join("stalled.sock");
+        let path = scratch.socket_root().join("stalled.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn server_that_closes_without_a_status_line_reports_no_status() {
         let scratch = shepr_test_support::ScratchDir::new("status-empty-response");
-        let path = scratch.join("empty.sock");
+        let path = scratch.socket_root().join("empty.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let server = std::thread::spawn(move || {

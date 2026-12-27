@@ -302,7 +302,7 @@ fn startup_sweeps_only_owned_paths_with_a_proven_dead_process() {
         "a live owner's config directory is retained"
     );
 
-    let socket_path = runtime.join("api.sock");
+    let socket_path = runtime.socket_root().join("api.sock");
     let listener = ipc::bind_private_local_listener(&socket_path).expect("bind listener");
     assert!(
         !present(&runtime.join(staging_kind.directory_name(1))),

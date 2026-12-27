@@ -602,7 +602,7 @@ mod tests {
 
     /// A fresh path in its own scratch directory.
     fn unique_test_path(name: &str) -> PathBuf {
-        ScratchDir::new(name).join("s")
+        ScratchDir::new(name).socket_root().join("s")
     }
 
     fn read_line(stream: &mut LocalStream) -> String {

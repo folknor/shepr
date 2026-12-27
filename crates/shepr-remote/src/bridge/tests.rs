@@ -19,7 +19,7 @@ impl BridgeUpload {
 #[test]
 fn upload_cancellation_preserves_pending_endpoint_download() {
     let scratch = shepr_test_support::ScratchDir::new("cancel");
-    let path = scratch.join("s.sock");
+    let path = scratch.socket_root().join("s.sock");
     let listener = shepr_platform::ipc::bind_local_listener(&path).expect("test precondition");
     let mut endpoint = shepr_platform::ipc::connect_local_stream(&path).expect("test precondition");
     let mut bridge = listener.accept().expect("test precondition").0;
@@ -326,7 +326,7 @@ fn socket_pair_bridge_relays_the_one_connection_and_returns_ssh_diagnostics() {
     // The managed config lives under its own root, so the entry count of
     // `scratch` below sees only the two stand-in directories.
     let ssh_root = shepr_test_support::ScratchDir::new("bridge-pair-ssh");
-    let ssh_paths = shepr_paths::AppPaths::rooted_at(&ssh_root, Some(&ssh_root), None)
+    let ssh_paths = shepr_paths::AppPaths::rooted_at(ssh_root.socket_root(), Some(&ssh_root), None)
         .expect("scratch roots fit a socket");
     let ssh_options = crate::ssh::managed_ssh_options_for_test(
         &SshTarget::parse("example").expect("target"),

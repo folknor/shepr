@@ -30,7 +30,8 @@ bytes = "1"
 clap = { version = "4.5", default-features = false, features = ["std", "help", "usage", "error-context"] }
 # A wire cell's symbol (`shepr_protocol::CellData`): graphemes up to 24 bytes
 # stay inline, so building, decoding and cloning a frame or patch cell does not
-# allocate. Ratatui already links it for its own cells.
+# allocate. Ratatui may link an older copy for its own cells. Do not go back
+# to share it: before 0.10 heap strings could hit undefined behaviour.
 compact_str = { version = "0.10.0", features = ["serde"] }
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events"] }
 ctrlc = { version = "3", features = ["termination"] }
@@ -201,8 +202,9 @@ toml = { workspace = true }
 
 # GPUI 0.3.0 with herdr-app Linux L1 and L5 and offscreen window readback
 # (Window, Linux X11 and Wayland, wgpu), on-demand AccessKit inspection,
-# disabled controls, bounds and painted labels. Update this patch list with
-# the vendor source so the build identity includes the change.
+# disabled controls, bounds and painted labels. Match fonts in Rust, omit
+# Wayland log shims and load XCB and XKB at runtime. Update this patch list
+# with the vendor source so the build identity includes the change.
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }

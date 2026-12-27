@@ -297,6 +297,8 @@ def start(args):
             shutil.copy(path, home / "tools")
         if clip := scenario.get("wav"):
             shutil.copyfile(source.parent / clip, home / "input.wav")
+            fixture = ROOT / "crates/shepr-voice/src/pulse/sources-pipewire.bin"
+            shutil.copyfile(fixture, home / "sources.bin")
         if models := scenario.get("models"):
             destination = home / "config/rost/models"
             destination.mkdir(parents=True)

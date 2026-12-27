@@ -1,73 +1,117 @@
-use std::ffi::CString;
-use std::io::ErrorKind;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use alsa::pcm::{Access, Format, HwParams, PCM};
-use alsa::{Direction, ValueOr};
 use anyhow::{Context, Result, ensure};
-use roest::audio::from_pcm16;
 
+use super::pulse::{Connection, Recording, Target};
 use super::{Control, Progress, Session, limits};
 
-fn open(device: &str) -> Result<PCM> {
-    let pcm = PCM::open(&CString::new(device)?, Direction::Capture, true)?;
-    let params = HwParams::any(&pcm)?;
-    params.set_access(Access::RWInterleaved)?;
-    params.set_format(Format::s16())?;
-    params.set_channels(1)?;
-    params.set_rate(16_000, ValueOr::Nearest)?;
-    params.set_period_time_near(limits::PERIOD_US, ValueOr::Nearest)?;
-    params.set_buffer_time_near(limits::BUFFER_US, ValueOr::Nearest)?;
-    pcm.hw_params(&params)?;
-    drop(params);
-    Ok(pcm)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneStep {
+    Connect,
+    List,
+    Open,
+    Read,
+    Stalled,
+    Invalid,
 }
 
-// Keep reads nonblocking so even a silent or disconnected device cannot
-// strand key release. Any overrun invalidates the whole utterance.
+impl std::error::Error for MicrophoneStep {}
+
+impl std::fmt::Display for MicrophoneStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "connect to sound server",
+            Self::List => "list microphones",
+            Self::Open => "open microphone",
+            Self::Read => "read microphone",
+            Self::Stalled => "microphone stalled",
+            Self::Invalid => "invalid microphone samples",
+        })
+    }
+}
+
+/// Enumerate microphone names and labels without opening a stream.
+pub fn capture_devices() -> Result<Vec<(String, String)>> {
+    Ok(Connection::open()?
+        .devices()?
+        .into_iter()
+        .map(|device| (device.name.as_str().to_owned(), device.description))
+        .collect())
+}
+
+pub(crate) fn open(device: &str, control: &Control) -> Result<(Recording, bool)> {
+    let mut connection = Connection::open_with(|socket| control.setup.register(socket))
+        .context(MicrophoneStep::Connect)?;
+    // Resolve a remembered source on this connection. A missing choice
+    // falls back only before creation, never in the middle of a press.
+    let source = if device == "default" {
+        Target::Default
+    } else {
+        connection
+            .devices()
+            .context(MicrophoneStep::List)?
+            .into_iter()
+            .find(|d| d.name.as_str() == device)
+            .map_or(Target::Default, |d| Target::Named(d.name))
+    };
+    let fallback = device != "default" && matches!(source, Target::Default);
+    let (recording, _) = connection.record(&source).context(MicrophoneStep::Open)?;
+    Ok((recording, fallback))
+}
+
 pub(super) fn capture(
     device: &str,
     control: &Control,
     session: &mut Session,
     publish: &mut impl FnMut(Progress),
 ) -> Result<()> {
-    let pcm = open(device)?;
-    let input = pcm.io_i16()?;
+    let opened = open(device, control);
+    control.setup.finish();
     if !control.active() {
         return Ok(());
     }
-    pcm.start()?;
-    publish(Progress::Recording);
-    let mut buffer = [0_i16; limits::BLOCK];
-    let mut last = Instant::now();
-    while control.active() {
-        let count = match input.readi(&mut buffer) {
-            Ok(count) => count,
-            Err(error)
-                if std::io::Error::from_raw_os_error(error.errno()).kind()
-                    == ErrorKind::WouldBlock =>
-            {
-                0
-            }
-            Err(error)
-                if std::io::Error::from_raw_os_error(error.errno()).kind()
-                    == ErrorKind::BrokenPipe =>
-            {
-                return Err(error).context("microphone overrun, audio lost");
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if count == 0 {
-            ensure!(last.elapsed() < limits::STALL, "microphone stalled");
-            pcm.wait(Some(limits::POLL_MS))?;
-            continue;
-        }
-        last = Instant::now();
-        let samples = buffer.map(from_pcm16);
-        publish(Progress::Level(level(&samples[..count])));
+    let (mut recording, fallback) = opened?;
+    publish(Progress::Recording { fallback });
+    receive(&mut recording, control, limits::STALL, |samples| {
+        publish(Progress::Level(level(samples)));
         session
-            .push(&samples[..count], publish)
-            .context("process microphone input")?;
+            .push(samples, publish)
+            .context("process microphone input")
+    })
+}
+
+// Poll after setup so release never looks like a server disconnect. Packet
+// boundaries are independent of both samples and the 20 ms waveform cadence.
+fn receive(
+    recording: &mut Recording,
+    control: &Control,
+    stall: Duration,
+    mut push: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    let mut audio = Vec::new();
+    let mut deadline = Instant::now() + stall;
+    while control.active() {
+        let until = deadline.min(Instant::now() + Duration::from_millis(limits::POLL_MS.into()));
+        recording
+            .append(until, &mut audio)
+            .context(MicrophoneStep::Read)?;
+        ensure!(Instant::now() < deadline, MicrophoneStep::Stalled);
+        ensure!(audio.iter().all(|s| s.is_finite()), MicrophoneStep::Invalid);
+        let (blocks, tail) = audio.as_chunks::<{ limits::BLOCK }>();
+        for block in blocks {
+            push(block)?;
+        }
+        let consumed = audio.len() - tail.len();
+        if consumed > 0 {
+            audio.drain(..consumed);
+            deadline = Instant::now() + stall;
+        }
+    }
+    if !control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        recording.check_tail().context(MicrophoneStep::Read)?;
+        if !audio.is_empty() {
+            push(&audio)?;
+        }
     }
     Ok(())
 }
@@ -77,39 +121,10 @@ fn level(samples: &[f32]) -> f32 {
     (sum / f32::from(u16::try_from(samples.len()).unwrap_or(u16::MAX).max(1))).sqrt()
 }
 
-/// Retain the exact ALSA operation even when capture adds context.
-pub fn microphone_error(error: &anyhow::Error) -> Option<(&'static str, ErrorKind)> {
-    let alsa = error.downcast_ref::<alsa::Error>()?;
-    Some((
-        alsa.func(),
-        std::io::Error::from_raw_os_error(alsa.errno()).kind(),
-    ))
-}
-
-/// Enumerate configured capture PCMs without opening any of them.
-/// PipeWire sources are named separately by the desktop.
-pub fn capture_devices() -> Result<Vec<String>> {
-    let mut names = alsa::device_name::HintIter::new(None, c"pcm")?
-        .filter(|hint| hint.direction != Some(Direction::Playback))
-        .filter_map(|hint| hint.name)
-        .filter(|name| card_input(name))
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    Ok(names)
-}
-
-// Only card-backed PCMs with format conversion. Direct hw, channel
-// layouts and generic plugin hints need not accept mono 16 kHz.
-fn card_input(name: &str) -> bool {
-    name.strip_prefix("plughw:CARD=")
-        .or_else(|| name.strip_prefix("sysdefault:CARD="))
-        .is_some_and(|card| !card.is_empty() && !card.starts_with(','))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pulse::fake;
 
     #[test]
     fn level_tracks_signal_even_on_short_reads() {
@@ -118,33 +133,48 @@ mod tests {
     }
 
     #[test]
-    fn picker_keeps_only_converting_card_inputs() {
-        for name in ["plughw:CARD=AC44,DEV=0", "sysdefault:CARD=AC44"] {
-            assert!(card_input(name));
-        }
-        for name in [
-            "hw:CARD=AC44",
-            "dsnoop:CARD=AC44",
-            "front:CARD=AC44",
-            "plughw:CARD=",
-            "upmix",
-            "jack",
-            "oss",
-            "samplerate",
-            "null",
-            "default",
-        ] {
-            assert!(!card_input(name), "{name}");
-        }
+    fn stalled_microphone_is_a_capture_error() -> Result<()> {
+        let (mut stream, mut server) = fake::recording()?;
+        server.send_audio(&[0.5])?;
+        let error = receive(
+            &mut stream,
+            &Control::default(),
+            Duration::from_millis(50),
+            |_| Ok(()),
+        )
+        .expect_err("no complete block");
+        assert_eq!(
+            error.downcast_ref::<MicrophoneStep>(),
+            Some(&MicrophoneStep::Stalled)
+        );
+        Ok(())
     }
 
     #[test]
-    fn missing_input_keeps_the_failing_call() {
-        let error = anyhow::Error::new(alsa::Error::new("snd_pcm_hw_params", 2)).context("capture");
-        assert_eq!(
-            microphone_error(&error),
-            Some(("snd_pcm_hw_params", ErrorKind::NotFound))
-        );
-        assert!(format!("{error:#}").contains("snd_pcm_hw_params"));
+    fn release_on_silent_socket_preserves_short_tail_and_level_pace() -> Result<()> {
+        let (mut stream, mut server) = fake::recording()?;
+        server.send_audio(&[0.5; 1])?;
+        server.send_audio(&[0.5; limits::BLOCK * 2])?;
+        let control = Control::default();
+        let mut lengths = Vec::new();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = &control;
+            scope.spawn(move || {
+                if rx.recv().is_ok() {
+                    std::thread::sleep(Duration::from_millis(30));
+                    stop.finish();
+                }
+            });
+            receive(&mut stream, &control, limits::STALL, |block| {
+                lengths.push(block.len());
+                if lengths.len() == 2 {
+                    tx.send(())?;
+                }
+                Ok(())
+            })
+        })?;
+        assert_eq!(lengths, [limits::BLOCK, limits::BLOCK, 1]);
+        Ok(())
     }
 }

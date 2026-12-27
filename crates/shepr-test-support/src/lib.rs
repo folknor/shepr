@@ -36,13 +36,13 @@
 //!
 //! This crate is where tests touch the process environment directly: the
 //! guard's snapshot, writes and restore, [`IsolatedEnv::get`] for a test
-//! asserting what a variable holds, and the one read of [`SCRATCH_DIR_ENV`].
+//! asserting what a variable holds.
 //! Each such site carries an `#[expect]`.
 //!
 //! # Where scratch trees live
 //!
-//! Every tree is a direct child of [`scratch_base`]: `target/t` in the
-//! workspace, or [`SCRATCH_DIR_ENV`] when set. Its name is a fixed-width
+//! Every tree is a direct child of [`scratch_base`] in the workspace's
+//! target/t directory. Its name is a fixed-width
 //! digest of three things: the test executable's identity (its file stem
 //! without cargo's build hash, with the test's name when the process was
 //! started for one exact test), this process's slot, and the caller's label
@@ -52,10 +52,11 @@
 //! that re-executes its own binary) get disjoint trees, and a crashed process
 //! releases its slot with no liveness guessing.
 //!
-//! A tree is cleared when it is handed out and left in place afterwards. A
-//! rerun takes slot 0 again, derives the same names, and clears the same
-//! directories, so the build tree holds one generation of each test's scratch
-//! per slot however the previous run ended: passed, failed, or killed.
+//! A tree is cleared on claim and left for inspection on exit, even on failure.
+//! Before tests, `brokkr check` clears the whole base, including obsolete trees
+//! and slots. Direct runs, `brokkr test` and tmploop only clear claimed trees.
+//! A process using scratch holds a shared lock on the base until exit, so
+//! the pre-test script cannot remove live trees or their slot locks.
 //!
 //! Two designs were rejected, so they are not proposed again.
 //!
@@ -74,15 +75,9 @@
 //!
 //! # The socket budget
 //!
-//! Tests bind Unix sockets in their scratch trees, and a socket path must fit
-//! the kernel's socket address (`shepr_core::socket_path`). Every scratch root
-//! has the same length, the base plus one separator plus [`DIGEST_WIDTH`]
-//! characters, so the room left below it is a property of the checkout, not
-//! of the test. Each [`ScratchDir`] proves that a name of
-//! [`SOCKET_LEAF_BUDGET`] bytes still fits below its root and refuses,
-//! naming [`SCRATCH_DIR_ENV`] as the remedy, when a checkout is too deep for
-//! it. That is one refusal for the whole suite rather than scattered socket
-//! tests failing on a precondition none of them is about.
+//! Keep file and state paths physical. Use [`socket_route`] for socket paths
+//! and runtime roots, including fixtures that validate the socket length.
+//! The short spelling works for exec children until the test process exits.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -91,6 +86,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::ops::Deref;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -103,25 +99,10 @@ mod hook_capture;
 
 pub use hook_capture::{HookCapture, INHERITED_AGENT_VARIABLES, capture_hook};
 
-/// The environment variable naming where scratch trees are sited instead of
-/// the workspace's `target/t`.
-///
-/// It exists because the default base sits under the checkout, whose depth
-/// the suite does not choose: a checkout too deep for [`SOCKET_LEAF_BUDGET`],
-/// or a `target` relocated onto a filesystem that cannot hold what a test
-/// needs, is answered by pointing this at a shorter or better path rather than
-/// by moving the checkout. It must be absolute. No shepr process reads it, so
-/// it is not in [`EnvVar`]'s process-input table; [`IsolatedEnv`] leaves it in
-/// place so a test binary a test re-executes resolves the same base.
-pub const SCRATCH_DIR_ENV: &str = "SHEPR_TEST_SCRATCH_DIR";
-
 /// The longest socket name, in bytes, every scratch root leaves room for
 /// directly below it.
 ///
-/// Sized to the deepest socket tests bind straight into a scratch root: the
-/// remote bridge's hashed fallback name,
-/// `shepr-r-<target prefix>-<hash>.<token>.sock`, with an eight-character
-/// target prefix and two sixteen-digit hex fields.
+/// Reserve 55 bytes for a socket leaf regardless of checkout depth.
 ///
 /// Deliberately not budgeted: the shared OpenSSH control socket, whose
 /// staging name leaves room only for a runtime directory as short as a real
@@ -172,74 +153,53 @@ fn environment_snapshot() -> Vec<(OsString, OsString)> {
     std::env::vars_os().collect()
 }
 
-/// The raw [`SCRATCH_DIR_ENV`] value, empty read as unset.
-///
-/// Read once per process, when [`scratch_base`] is first resolved. That is
-/// before any [`IsolatedEnv`] changes the environment: the guard creates its
-/// own scratch directory, and so resolves the base, before it clears anything.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test harness variable no shepr process interprets, outside the environment reader's registry"
-)]
-fn scratch_dir_override() -> Option<OsString> {
-    std::env::var_os(SCRATCH_DIR_ENV).filter(|value| !value.is_empty())
+struct Base {
+    path: PathBuf,
+    directory: File,
 }
 
-/// Where the scratch base was asked to be, before it is created and resolved.
-fn scratch_base_request() -> PathBuf {
-    if let Some(value) = scratch_dir_override() {
-        let path = PathBuf::from(value);
-        assert!(
-            path.is_absolute(),
-            "{SCRATCH_DIR_ENV} is {}, which is a relative path; set it to an absolute path or \
-             unset it",
-            path.display()
-        );
-        return path;
-    }
-    // This crate is `crates/shepr-test-support`, so `../..` is the workspace
-    // root. Resolved before `target/t` is appended, so a `target` symlinked
-    // elsewhere is followed rather than named.
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap_or_else(|error| panic!("resolving the workspace root: {error}"))
-        .join("target/t")
+fn base() -> &'static Base {
+    static BASE: OnceLock<Base> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("resolve workspace root");
+        let mut path = workspace;
+        for component in ["target", "t"] {
+            path.push(component);
+            std::fs::create_dir_all(&path).expect("create test scratch");
+            assert!(
+                path.symlink_metadata().expect("inspect scratch").is_dir(),
+                "expected a real directory at {}",
+                path.display()
+            );
+        }
+        let directory = File::open(&path).expect("open test scratch");
+        // scripts/test_tree.py takes the exclusive lock before clearing .slots.
+        directory.lock_shared().expect("lock test scratch");
+        Base { path, directory }
+    })
 }
 
-/// The one canonical directory every scratch tree is created under, resolved
-/// once per process.
-///
-/// Canonical, because production resolves what it is given: code under test
-/// that canonicalizes a path and compares it with the one it was handed would
-/// otherwise see two spellings of one directory.
-///
-/// # Panics
-///
-/// When the base cannot be created or resolved, naming [`SCRATCH_DIR_ENV`] as
-/// the remedy.
+/// The canonical directory every scratch tree is created under.
 #[must_use]
 pub fn scratch_base() -> &'static Path {
-    static BASE: OnceLock<PathBuf> = OnceLock::new();
-    BASE.get_or_init(|| {
-        let requested = scratch_base_request();
-        std::fs::create_dir_all(&requested).unwrap_or_else(|error| {
-            panic!(
-                "creating the scratch base {}: {error}. This is a suite-wide precondition, not a \
-                 failure of whichever test resolved it first: set {SCRATCH_DIR_ENV} to a writable \
-                 absolute path.",
-                requested.display()
-            )
-        });
-        requested.canonicalize().unwrap_or_else(|error| {
-            panic!(
-                "resolving the scratch base {}: {error}. This is a suite-wide precondition, not a \
-                 failure of whichever test resolved it first: set {SCRATCH_DIR_ENV} to a writable \
-                 absolute path.",
-                requested.display()
-            )
-        })
-    })
+    &base().path
+}
+
+/// Spell a scratch socket or runtime root through the test process's open
+/// directory. Children need no inherited descriptor. Finish their socket
+/// operations before the test process exits. Other paths pass through.
+#[must_use]
+pub fn socket_route(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    let Ok(relative) = path.strip_prefix(scratch_base()) else {
+        return path.to_owned();
+    };
+    let pid = std::process::id();
+    let fd = base().directory.as_raw_fd();
+    Path::new(&format!("/proc/{pid}/fd/{fd}")).join(relative)
 }
 
 /// Removes DAC override and search from the calling thread's effective Linux
@@ -501,10 +461,8 @@ fn prove_socket_budget(root: &Path) {
     let deepest = root.join("x".repeat(SOCKET_LEAF_BUDGET));
     assert!(
         fits_unix_socket_path(&deepest),
-        "the scratch root {} leaves less than {SOCKET_LEAF_BUDGET} bytes for a socket name below \
-         it, so socket tests could not bind. This is a suite-wide precondition, not a failure of \
-         this test: set {SCRATCH_DIR_ENV} to a shorter absolute path.",
-        root.display()
+        "socket route too long: {}",
+        deepest.display()
     );
 }
 
@@ -579,6 +537,7 @@ fn restore_owner_access(dir: &Path) {
 #[derive(Debug)]
 pub struct ScratchDir {
     path: PathBuf,
+    socket_root: PathBuf,
 }
 
 impl ScratchDir {
@@ -592,9 +551,16 @@ impl ScratchDir {
         let name = per_call_name(label);
         let path = scratch_base().join(root_name(&name));
         claim_scratch_path(&path, &name);
-        prove_socket_budget(&path);
+        let socket_root = socket_route(&path);
+        prove_socket_budget(&socket_root);
         recreate_private_dir(&path);
-        Self { path }
+        Self { path, socket_root }
+    }
+
+    /// This same tree spelled through [`socket_route`] for Unix sockets.
+    #[must_use]
+    pub fn socket_root(&self) -> &Path {
+        &self.socket_root
     }
 
     #[must_use]
@@ -700,9 +666,7 @@ impl IsolatedEnv {
             self.remove(key);
         }
         // `is_registered_name` already covers every ChildEnv name, the
-        // SHEPR_* ones shepr writes for hooks included. The scratch override
-        // is not registered and stays, so a re-executed test binary sites its
-        // trees where this one does.
+        // SHEPR_* ones shepr writes for hooks included.
         for name in shepr_core::env::SHEPR_ASSET_INTERNAL_NAMES {
             self.remove(name);
         }
@@ -719,13 +683,19 @@ impl IsolatedEnv {
     }
 
     fn runtime_dir(&self) -> PathBuf {
-        self.scratch.join("runtime")
+        self.scratch.socket_root().join("runtime")
     }
 
     /// This test's scratch directory. `HOME` is its `home` subdirectory.
     #[must_use]
     pub fn path(&self) -> &Path {
         self.scratch.path()
+    }
+
+    /// The short spelling of [`Self::path`] for socket overrides.
+    #[must_use]
+    pub fn socket_root(&self) -> &Path {
+        self.scratch.socket_root()
     }
 
     /// The scratch directory `HOME` points at.
@@ -829,14 +799,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scratch_users_exclude_the_pre_test_clear() {
+        let cleaner = File::open(scratch_base()).expect("open scratch independently");
+        assert!(matches!(cleaner.try_lock(), Err(TryLockError::WouldBlock)));
+    }
+
     /// The budget is proven by binding, not only by measuring: a socket with a
     /// budget-long name binds directly below a scratch root.
     #[test]
     fn a_budget_long_socket_name_binds_below_a_scratch_root() {
         let root = ScratchDir::new("socket-budget");
-        let socket = root.join("x".repeat(SOCKET_LEAF_BUDGET));
+        let socket = root.socket_root().join("x".repeat(SOCKET_LEAF_BUDGET));
         let listener = std::os::unix::net::UnixListener::bind(&socket)
             .expect("a budget-long socket name binds below a scratch root");
+        assert_eq!(
+            socket.canonicalize().expect("physical socket"),
+            root.join("x".repeat(SOCKET_LEAF_BUDGET))
+        );
         drop(listener);
     }
 
@@ -1016,7 +996,11 @@ mod tests {
     #[test]
     fn isolated_env_creates_a_private_runtime_directory() {
         let env = IsolatedEnv::new();
-        let runtime_dir = env.path().join("runtime");
+        let runtime_dir = socket_route(env.path()).join("runtime");
+        assert_eq!(
+            runtime_dir.canonicalize().expect("physical runtime"),
+            env.path().join("runtime")
+        );
         let metadata = std::fs::metadata(&runtime_dir).expect("runtime directory exists");
 
         assert!(metadata.is_dir());
@@ -1028,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn isolated_env_clears_shepr_names_but_keeps_scratch_override() {
+    fn isolated_env_clears_shepr_names_but_keeps_unrelated_variables() {
         let env = IsolatedEnv::new();
         // What a developer's shell could hand the test process.
         for var in EnvVar::ALL {
@@ -1050,10 +1034,15 @@ mod tests {
         env.set("GIT_CONFIG_VALUE_0", "true");
         env.set("GIT_CONFIG_KEY_1", "core.filemode");
         env.set("GIT_CONFIG_VALUE_1", "false");
-        env.set(SCRATCH_DIR_ENV, "/kept");
+
+        env.set("UNRELATED_TEST_VARIABLE", "/kept");
 
         env.isolate();
 
+        assert_eq!(
+            env.get("UNRELATED_TEST_VARIABLE"),
+            Some(OsString::from("/kept"))
+        );
         for key in FOREIGN_XDG_BASE_DIR_VARS {
             assert_eq!(env.get(key), None, "{key} leaked into an isolated test");
         }
@@ -1063,7 +1052,7 @@ mod tests {
                 EnvVar::XdgRuntimeDir => {
                     assert_eq!(
                         env.get(var),
-                        Some(env.path().join("runtime").into_os_string())
+                        Some(socket_route(env.path()).join("runtime").into_os_string())
                     );
                 }
                 EnvVar::GitCeilingDirectories => {
@@ -1096,6 +1085,5 @@ mod tests {
         ] {
             assert_eq!(env.get(key), None, "{key} leaked into an isolated test");
         }
-        assert_eq!(env.get(SCRATCH_DIR_ENV), Some(OsString::from("/kept")));
     }
 }

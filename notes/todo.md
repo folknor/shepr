@@ -222,6 +222,65 @@ draws and what each becomes.
 - **Toggle on the Overview:** a split mode there means auto-tiling everything,
   the layout being escaped, so probably accordion only.
 
+## Refuse a server for its messages, not for its build
+
+Speculative. The owner considered it and chose not to start it, so nothing here
+is decided. It rests on two read-only surveys, whose claims were not checked.
+
+Client and server must be the same build, and the build id hashes everything
+under `src/` and `crates/` (`build.rs`). A change to a button in the window
+therefore locks it out of a running server, and restarting that server ends the
+agents in its panes. Most commits do not touch the messages at all.
+
+What it might look like:
+
+- **A protocol id worked out by the build** from whole crates that define or
+  interpret messages: `shepr-protocol`, `shepr-core`, `shepr-term`,
+  `shepr-agent` and probably `shepr-surface`, plus the cargo profile and
+  perhaps the lockfile entries of serde and compact_str. A number raised by hand
+  when only the meaning changes would sit in the hashed source, so there is one
+  id to compare. It would take the build id's place in the preamble, whose size
+  and order stay, so older builds still refuse cleanly.
+- **An id of its own for the JSON API and drive.** Master's messages change
+  often and should not cut a client off from its panes.
+- **The full build id only informs.** Status and the window say that a server
+  runs an older build and offer a restart. A client and the sibling server it
+  starts would still have to match exactly.
+- **Different formats still refuse each other.** The codec is positional, so one
+  added field shifts everything after it.
+- **Literal tests for what then runs between builds:** ping, the conditional
+  stop, and the commands, tokens and exit codes used over SSH.
+
+The preamble is not the only place that compares builds. Master, drive, launch,
+the restart offer, SSH discovery and status each do it too, and each would need
+a decision.
+
+The remaining risk is a wrong accept: the server behaves differently while the
+message code is unchanged, and nobody raises the number. No test catches that.
+
+Prior art: brokkr's results server (`crates/bench-store/src/wire.rs`) keeps one
+fingerprint per protocol version and fails its test when the messages change
+without a new one. That only helps when the check runs, and the last entry can
+be overwritten in place, so for shepr such a golden would be a review aid beside
+the id, not the guard. dellingr's opcode table is a good model for a readable
+one. broadarrow separates protocol from build identity, but removed most of its
+support for mixed versions again.
+
+It might also shorten builds. The build id is compiled into `shepr-protocol`, so
+every edit recompiles that crate and all above it. The full id would have to
+move to the executables. `[cargo_env]` in `brokkr.toml` can compute an id before
+each build, if watching the directories is not enough.
+
+Open:
+
+- Is it worth it, when a restart still ends the agents and this only makes
+  restarts rarer? A small process that holds the PTYs while the server is
+  replaced, or a server that re-executes itself in place, would address the loss
+  itself. The holder only helps if its own protocol is tiny and hardly ever
+  changes. Neither has been looked into.
+- Should a refused client be able to say how many agents a restart would end?
+  `server.summary` would then have to work between builds.
+
 ## Faster startup with unreachable machines
 
 Preflight blocks the TUI until every check of a round finishes, up to

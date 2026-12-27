@@ -22,7 +22,8 @@ fn preserves_discovery(error: &io::Error) -> bool {
 /// directories are created in the profile runtime directory under it.
 fn test_app_paths() -> shepr_paths::AppPaths {
     let root = shepr_test_support::ScratchDir::new("remote-ssh");
-    shepr_paths::AppPaths::rooted_at(&root, Some(&root), None).expect("scratch roots fit a socket")
+    shepr_paths::AppPaths::rooted_at(root.socket_root(), Some(&root), None)
+        .expect("scratch roots fit a socket")
 }
 
 /// The control socket's directory. These tests render config text and

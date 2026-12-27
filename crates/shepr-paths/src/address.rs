@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn the_runtime_socket_through_a_symlink_is_not_an_override() {
         let scratch = shepr_test_support::ScratchDir::new("address-symlink");
-        let runtime = scratch.join("runtime");
+        let runtime = scratch.socket_root().join("runtime");
         std::fs::create_dir_all(&runtime).expect("test precondition");
         let alias = scratch.join("alias");
         std::os::unix::fs::symlink(&runtime, &alias).expect("test precondition");
@@ -175,7 +175,7 @@ mod tests {
         let address = ServerAddress::resolve_paths(&runtime, Some(&through_alias));
         assert!(address.is_runtime_address());
 
-        let elsewhere = scratch.join("elsewhere.sock");
+        let elsewhere = scratch.socket_root().join("elsewhere.sock");
         assert!(!ServerAddress::resolve_paths(&runtime, Some(&elsewhere)).is_runtime_address());
     }
 }

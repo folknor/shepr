@@ -42,8 +42,12 @@ impl AgentReportHarness {
         agent: shepr_agent::Agent,
         at: HookClockSample,
     ) -> Result<Self, String> {
-        let paths = shepr_paths::AppPaths::rooted_at(root, Some(root), Some(root))
-            .map_err(|error| error.to_string())?;
+        let paths = shepr_paths::AppPaths::rooted_at(
+            &shepr_test_support::socket_route(root),
+            Some(root),
+            Some(root),
+        )
+        .map_err(|error| error.to_string())?;
         // This harness does not spawn a shell. The config fixture gives
         // validation a fixed stand-in instead of resolving the test runner's
         // inherited shell and PATH.

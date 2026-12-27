@@ -1,15 +1,14 @@
-import fcntl
 import http.server
 import json
 import os
 import shutil
 import socket
 import subprocess
-import termios
 import threading
 import time
-import wave
 from pathlib import Path
+
+from pulse import microphone
 
 
 def api(method, **params):
@@ -93,49 +92,6 @@ def quotas(accounts):
         server = http.server.HTTPServer(("127.0.0.1", 0), Usage)
         os.environ["SHEPR_DEV_USAGE_PORT"] = str(server.server_port)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-
-
-def microphone(scene):
-    if "wav" in scene:
-        with wave.open("input.wav") as wav:
-            if (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) != (1, 16000, 2):
-                raise ValueError("need mono 16 kHz PCM16 WAV")
-            samples = wav.readframes(wav.getnframes())
-        os.mkfifo("audio")
-        write(
-            ".asoundrc",
-            'pcm.!default { type file slave.pcm "null" infile "/work/audio" file "/dev/null" format "raw" }',
-        )
-
-        def play():
-            while True:
-                with open("audio", "wb", buffering=0) as out:
-                    start = time.monotonic()
-                    i = 0
-                    try:
-                        while True:
-                            out.write(samples[i : i + 640] or bytes(640))
-                            i += 640
-                            time.sleep(max(0, start + i / 32000 - time.monotonic()))
-                    except BrokenPipeError:
-                        pass
-
-        threading.Thread(target=play, daemon=True).start()
-    elif scene.get("mic") == "failure":
-        write(
-            ".asoundrc",
-            'pcm.!default { type file slave.pcm "null" infile "/work/missing" file "/dev/null" }',
-        )
-    elif scene.get("mic") == "busy":
-        # ALSA's file PCM opens infile at hw_params. An exclusive private
-        # PTY makes that open fail with the kernel's real EBUSY.
-        _master, slave = os.openpty()
-        fcntl.ioctl(slave, termios.TIOCEXCL)
-        write(
-            ".asoundrc",
-            f'pcm.!default {{ type file slave.pcm "null" infile "{os.ttyname(slave)}" file "/dev/null" }}',
-        )
-        # Both FDs stay open until the instance exits.
 
 
 def restore_fixture():

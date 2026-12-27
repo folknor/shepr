@@ -485,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn an_assembled_reader_waits_for_connection_acceptance() {
         let scratch = shepr_test_support::ScratchDir::new("reader-activation");
-        let path = scratch.join("s.sock");
+        let path = scratch.socket_root().join("s.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test listener");
         let client = shepr_platform::ipc::connect_local_stream(&path).expect("test client");
@@ -524,7 +524,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_an_unactivated_connection_ends_its_reader() {
         let scratch = shepr_test_support::ScratchDir::new("reader-abandoned");
-        let path = scratch.join("s.sock");
+        let path = scratch.socket_root().join("s.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test listener");
         let stream = shepr_platform::ipc::connect_local_stream(&path).expect("test client");

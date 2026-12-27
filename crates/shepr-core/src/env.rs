@@ -164,8 +164,12 @@ env_vocabulary! {
         /// `XDG_RUNTIME_DIR`: the runtime tree's parent; unset, `shepr-paths`
         /// falls back to the user's private logind directory.
         XdgRuntimeDir => "XDG_RUNTIME_DIR", PaneEnvPolicy::Allowed,
-        /// PipeWire socket directory override, for window capture diagnostics.
-        PipewireRuntimeDir => "PIPEWIRE_RUNTIME_DIR", PaneEnvPolicy::Allowed,
+        /// Local PulseAudio server addresses for window dictation.
+        PulseServer => "PULSE_SERVER", PaneEnvPolicy::Allowed,
+        /// Directory containing the native socket.
+        PulseRuntimePath => "PULSE_RUNTIME_PATH", PaneEnvPolicy::Allowed,
+        /// Explicit authentication cookie file.
+        PulseCookie => "PULSE_COOKIE", PaneEnvPolicy::Allowed,
         /// `SHELL`: the inherited shell used when `terminal.default_shell` is
         /// unset. An unusable or unrecognized value, or one with surrounding
         /// whitespace, fails the launch; unset or empty means `/bin/sh`.
@@ -468,7 +472,8 @@ impl EnvVar {
             | Self::AntigravityCliConfigDir
             | Self::GrokHome
             | Self::OpencodeConfigDir
-            | Self::PipewireRuntimeDir => EnvKind::Path,
+            | Self::PulseRuntimePath
+            | Self::PulseCookie => EnvKind::Path,
             Self::Home | Self::XdgConfigHome | Self::XdgStateHome | Self::XdgRuntimeDir => {
                 EnvKind::AbsolutePath
             }
@@ -484,6 +489,7 @@ impl EnvVar {
             Self::SheprStartupCwd | Self::SheprAskpass => EnvKind::Handoff,
             Self::ClaudeOauthToken
             | Self::AnthropicApiKey
+            | Self::PulseServer
             | Self::Shell
             | Self::AgyUnifiedLogin
             | Self::Path
@@ -947,7 +953,9 @@ mod tests {
             (EnvVar::XdgConfigHome, "XDG_CONFIG_HOME", AbsolutePath),
             (EnvVar::XdgStateHome, "XDG_STATE_HOME", AbsolutePath),
             (EnvVar::XdgRuntimeDir, "XDG_RUNTIME_DIR", AbsolutePath),
-            (EnvVar::PipewireRuntimeDir, "PIPEWIRE_RUNTIME_DIR", Path),
+            (EnvVar::PulseServer, "PULSE_SERVER", Raw),
+            (EnvVar::PulseRuntimePath, "PULSE_RUNTIME_PATH", Path),
+            (EnvVar::PulseCookie, "PULSE_COOKIE", Path),
             (EnvVar::Shell, "SHELL", Raw),
             (EnvVar::Path, "PATH", Raw),
             (EnvVar::SshConnection, "SSH_CONNECTION", Presence),

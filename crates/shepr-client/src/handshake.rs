@@ -223,7 +223,9 @@ mod tests {
     }
 
     fn socket_pair(name: &str) -> (LocalStream, LocalStream) {
-        let path = shepr_test_support::ScratchDir::new(name).join("s.sock");
+        let path = shepr_test_support::ScratchDir::new(name)
+            .socket_root()
+            .join("s.sock");
         let listener =
             shepr_platform::ipc::bind_private_local_listener(&path).expect("test precondition");
         let client = shepr_platform::ipc::connect_local_stream(&path).expect("test precondition");

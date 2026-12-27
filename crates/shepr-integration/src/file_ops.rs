@@ -116,7 +116,7 @@ mod tests {
         let dangling = dir.join("dangling");
         let directory = dir.join("directory");
         let fifo = dir.join("fifo");
-        let socket = dir.join("socket");
+        let socket = dir.socket_root().join("socket");
         fs::write(&regular, "preferences").expect("write config");
         symlink(&regular, &link).expect("link config");
         symlink(&missing, &dangling).expect("link absent config");

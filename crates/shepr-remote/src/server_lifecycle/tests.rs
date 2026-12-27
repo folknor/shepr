@@ -157,8 +157,8 @@ fn a_vanished_status_executable_uses_the_candidate_missing_evidence() {
         ],
     );
     env.set("PATH", scratch.path());
-    let paths =
-        shepr_paths::AppPaths::rooted_at(&scratch, Some(&scratch), None).expect("scratch roots");
+    let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+        .expect("scratch roots");
     let ssh = RemoteSsh::for_test(
         crate::machine::SshTarget::parse("build.example").expect("target"),
         &paths,

@@ -51,7 +51,7 @@ wayland = [
     "wayland-protocols-plasma",
     "wayland-protocols-wlr",
     "filedescriptor",
-    "xkbcommon/wayland",
+    "dep:xkbcommon-dl",
     "open",
     "gpui/wayland",
     "uuid/v5",
@@ -62,7 +62,7 @@ x11 = [
     "ashpd",
     "as-raw-xcb-connection",
     "x11rb",
-    "xkbcommon/x11",
+    "xkbcommon-dl/x11",
     "xim",
     "open",
     "scap?/x11",
@@ -72,6 +72,12 @@ x11 = [
 name = "gpui_platform_linux"
 path = "src/gpui_platform_linux.rs"
 doctest = false
+
+[dependencies.xkeysym]
+version = "0.2"
+
+[dependencies.libloading]
+version = "0.8"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.accesskit]
 version = "0.24.0"
@@ -124,7 +130,6 @@ package = "gpui"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.gpui_renderer_wgpu]
 version = "=0.3.0"
-features = ["font-kit"]
 optional = true
 package = "gpui_renderer_wgpu"
 
@@ -197,7 +202,6 @@ version = "0.3.15"
 features = [
     "client_system",
     "dlopen",
-    "log",
 ]
 optional = true
 
@@ -231,7 +235,7 @@ optional = true
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.x11rb]
 version = "0.13.1"
 features = [
-    "allow-unsafe-code",
+    "dl-libxcb",
     "xkb",
     "randr",
     "xinput",
@@ -251,8 +255,8 @@ features = [
 optional = true
 package = "zed-xim"
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.xkbcommon]
-version = "0.8"
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.xkbcommon-dl]
+version = "0.4.2"
 optional = true
 default-features = false
 

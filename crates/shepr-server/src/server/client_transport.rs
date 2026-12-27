@@ -616,7 +616,9 @@ mod tests {
     }
 
     fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, TestSocketPath) {
-        let path = crate::test_support::ScratchDir::new(name).join("s.sock");
+        let path = crate::test_support::ScratchDir::new(name)
+            .socket_root()
+            .join("s.sock");
         let listener = shepr_platform::ipc::bind_local_listener(&path).expect("test precondition");
         let client = shepr_platform::ipc::connect_local_stream(&path).expect("test precondition");
         let server = listener.accept().expect("test precondition").0;
@@ -906,7 +908,7 @@ mod tests {
         use crate::test_support::AppPathsFixture as _;
         use std::io::Read;
         let scratch = shepr_test_support::ScratchDir::new("foreign-gate");
-        let paths = shepr_paths::AppPaths::test_at(&scratch);
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
         let (tx, _rx) = mpsc::channel(crate::limits::API_REQUEST_CHANNEL_CAPACITY);
         let stop = Arc::new(shepr_api::ServerStopSignal::default());
         let api = shepr_api::start_server(

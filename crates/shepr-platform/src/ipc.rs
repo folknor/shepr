@@ -679,6 +679,27 @@ pub fn connect_local_stream_within(path: &Path, timeout: Duration) -> io::Result
     Ok(UnixStream::from(socket))
 }
 
+/// Fail immediately on a full backlog. PulseAudio may accept after the
+/// first write, so attach credentials even before it asks for them.
+pub fn connect_pulse(path: &Path) -> io::Result<LocalStream> {
+    let stream = connect_local_stream_within(path, Duration::ZERO)?;
+    let yes: libc::c_int = 1;
+    // SAFETY: the stream owns the descriptor and the option takes a live int.
+    if unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&raw const yes).cast(),
+            libc::socklen_t::try_from(size_of_val(&yes)).map_err(io::Error::other)?,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stream)
+}
+
 /// Connects to a server socket and checks its owner before returning the
 /// stream, so no request or attach byte is ever written to a socket served by
 /// another effective uid.
@@ -1188,7 +1209,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = shepr_test_support::ScratchDir::new("hb");
-        let path = dir.join("server.sock");
+        let path = dir.socket_root().join("server.sock");
 
         let BoundSocketParts {
             listener,
@@ -1305,7 +1326,7 @@ mod tests {
     #[test]
     fn socket_is_live_maps_absent_and_stale_to_false_and_unreachable_to_an_error() {
         let scratch = shepr_test_support::ScratchDir::new("socket-liveness");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         assert!(!socket_is_live(&socket).expect("absent"));
         assert!(!socket_is_live_within(&socket, Duration::from_millis(10)).expect("absent within"));
         let listener = UnixListener::bind(&socket).expect("bind");
@@ -1345,7 +1366,7 @@ mod tests {
     #[test]
     fn probe_classifies_absent_stale_and_live_sockets() {
         let dir = shepr_test_support::ScratchDir::new("probe-liveness");
-        let path = dir.join("server.sock");
+        let path = dir.socket_root().join("server.sock");
         assert!(matches!(probe(&path), Liveness::Absent));
 
         {
@@ -1354,7 +1375,7 @@ mod tests {
         }
         assert!(matches!(probe(&path), Liveness::Stale));
 
-        let live_path = dir.join("live.sock");
+        let live_path = dir.socket_root().join("live.sock");
         let _listener =
             std::os::unix::net::UnixListener::bind(&live_path).expect("bind live socket");
         assert!(matches!(probe(&live_path), Liveness::Live));
@@ -1365,7 +1386,7 @@ mod tests {
     #[test]
     fn a_regular_file_at_the_socket_path_is_unreachable_and_survives_a_bind() {
         let dir = shepr_test_support::ScratchDir::new("probe-regular-file");
-        let path = dir.join("server.sock");
+        let path = dir.socket_root().join("server.sock");
         fs::write(&path, b"not a socket").expect("write regular file");
 
         assert!(matches!(probe(&path), Liveness::Unreachable(_)));
@@ -1386,7 +1407,7 @@ mod tests {
     fn bind_private_socket_reclaims_stale_refuses_live_and_holds_its_lock() {
         let dir = shepr_test_support::ScratchDir::new("bind-private-socket");
 
-        let stale = dir.join("stale.sock");
+        let stale = dir.socket_root().join("stale.sock");
         {
             let _listener = std::os::unix::net::UnixListener::bind(&stale).expect("bind stale");
         }
@@ -1399,7 +1420,7 @@ mod tests {
         drop(listener);
         drop(lock);
 
-        let live = dir.join("live.sock");
+        let live = dir.socket_root().join("live.sock");
         let _foreign = std::os::unix::net::UnixListener::bind(&live).expect("bind live");
         let refused = bind_test_socket(&live)
             .err()
@@ -1410,7 +1431,7 @@ mod tests {
     #[test]
     fn held_socket_reservation_binds_without_releasing_its_lock() {
         let scratch = shepr_test_support::ScratchDir::new("socket-reservation-handoff");
-        let path = scratch.join("client.sock");
+        let path = scratch.socket_root().join("client.sock");
         let reservation = reserve_test_socket(&path).expect("reserve socket");
         assert!(!path.try_exists().expect("unpublished socket"));
         let before = fs::symlink_metadata(startup_lock_path_for_test(&path)).expect("lock inode");
@@ -1437,7 +1458,7 @@ mod tests {
     #[test]
     fn reserved_socket_bind_refuses_a_listener_that_ignores_the_lock() {
         let scratch = shepr_test_support::ScratchDir::new("socket-reservation-race");
-        let path = scratch.join("client.sock");
+        let path = scratch.socket_root().join("client.sock");
         let reservation = reserve_test_socket(&path).expect("reserve socket");
         let _racer = std::os::unix::net::UnixListener::bind(&path).expect("uncooperative listener");
         let identity = socket_file_identity(&path).expect("racer identity");
@@ -1466,7 +1487,9 @@ mod tests {
 
     /// A socket path in a fresh scratch directory.
     fn test_socket_path(name: &str) -> std::path::PathBuf {
-        shepr_test_support::ScratchDir::new(name).join("s.sock")
+        shepr_test_support::ScratchDir::new(name)
+            .socket_root()
+            .join("s.sock")
     }
 
     #[test]
@@ -1618,7 +1641,7 @@ mod tests {
     #[test]
     fn nonblocking_listener_keeps_accepted_streams_blocking_and_leaves_path_on_drop() {
         let scratch = shepr_test_support::ScratchDir::new("listener-lifetime");
-        let path = scratch.join("s.sock");
+        let path = scratch.socket_root().join("s.sock");
         let listener = bind_private_local_listener(&path).expect("bind private listener");
         listener
             .set_nonblocking(true)

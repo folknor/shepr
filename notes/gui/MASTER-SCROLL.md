@@ -125,9 +125,7 @@ That fixture displayed a single turn and Latest, so use the earlier
 synthetic trial for the dense rail. The session commit then landed.
 Merged its session rows with absolute timestamps, kept held and
 continued events hidden and moved the turn index update into the
-owner branch of Thread::push. For a nested checkout set
-`SHEPR_TEST_SCRATCH_DIR` to a short private directory under target.
-The default socket names are too long there.
+owner branch of Thread::push.
 
 ## Left
 

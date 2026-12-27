@@ -25,7 +25,14 @@ mod tests {
                 .starts_with(env.path())
         );
         assert!(paths.state_dir().starts_with(env.path()));
-        assert!(paths.runtime_dir().starts_with(env.path()));
+        assert!(paths.runtime_dir().starts_with(env.socket_root()));
+        assert_eq!(
+            paths
+                .xdg_runtime_dir()
+                .canonicalize()
+                .expect("physical runtime"),
+            env.path().join("runtime")
+        );
         env.set(PROBE, "set");
         drop(env);
 

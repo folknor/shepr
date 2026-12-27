@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn stalled_observer_write_times_out_when_the_injected_clock_passes_its_timeout() {
         let dir = shepr_test_support::ScratchDir::new("client-stream-stall");
-        let path = dir.join("s.sock");
+        let path = dir.socket_root().join("s.sock");
         let listener = crate::ipc::bind_local_listener(&path).expect("test precondition");
         let mut observer = crate::ipc::connect_local_stream(&path).expect("test precondition");
         let writer = listener.accept().expect("test precondition").0;

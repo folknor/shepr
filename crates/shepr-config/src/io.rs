@@ -425,7 +425,7 @@ mod tests {
     fn each_program_reads_only_its_file_and_never_the_retired_file() {
         let env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("role-config-load");
-        let paths = AppPaths::rooted_at(scratch.path(), Some(scratch.path()), Some(scratch.path()))
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         std::fs::create_dir_all(config_dir(&paths)).expect("create config directory");
         std::fs::write(config_dir(&paths).join("config.toml"), "broken = [")

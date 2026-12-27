@@ -207,14 +207,15 @@ fn assert_group_dies(group: u32) {
 #[test]
 fn probing_a_missing_socket_finds_no_server() {
     let dir = ScratchDir::new("probe-missing");
-    let probed = probe_server_at(&dir.join("s.sock")).expect("an absent socket is not an error");
+    let probed = probe_server_at(&dir.socket_root().join("s.sock"))
+        .expect("an absent socket is not an error");
     assert!(matches!(probed, Probed::NoServer));
 }
 
 #[test]
 fn probing_a_stale_socket_finds_no_server() {
     let dir = ScratchDir::new("probe-stale");
-    let path = dir.join("s.sock");
+    let path = dir.socket_root().join("s.sock");
     drop(UnixListener::bind(&path).expect("test precondition"));
     let probed = probe_server_at(&path).expect("a stale socket is not an error");
     assert!(matches!(probed, Probed::NoServer));
@@ -231,7 +232,7 @@ fn probing_an_inaccessible_socket_is_an_error_not_absence() {
     permissions.set_mode(0o000);
     std::fs::set_permissions(&parent, permissions).expect("restrict directory permissions");
 
-    let path = parent.join("s.sock");
+    let path = shepr_test_support::socket_route(&parent).join("s.sock");
     let probe = std::thread::spawn(move || {
         drop_dac_capabilities_on_this_thread();
         probe_server_at(&path)
@@ -253,7 +254,7 @@ fn probing_an_inaccessible_socket_is_an_error_not_absence() {
 #[test]
 fn a_regular_file_at_the_socket_path_is_an_error_not_absence() {
     let dir = ScratchDir::new("probe-regular-file");
-    let path = dir.join("s.sock");
+    let path = dir.socket_root().join("s.sock");
     std::fs::write(&path, b"not a socket").expect("test precondition");
     let error = match probe_server_at(&path) {
         Ok(_) => panic!("a non-socket must not read as absence"),
@@ -265,7 +266,7 @@ fn a_regular_file_at_the_socket_path_is_an_error_not_absence() {
 #[test]
 fn a_listener_without_a_status_answer_is_unresponsive() {
     let dir = ScratchDir::new("probe-unresponsive");
-    let path = dir.join("s.sock");
+    let path = dir.socket_root().join("s.sock");
     let _listener = UnixListener::bind(&path).expect("test precondition");
     let probed = probe_server_at(&path).expect("a live socket probes");
     assert!(matches!(probed, Probed::Unresponsive));
@@ -274,7 +275,7 @@ fn a_listener_without_a_status_answer_is_unresponsive() {
 #[test]
 fn a_socket_answering_starting_is_a_startup_transition() {
     let dir = ScratchDir::new("probe-starting");
-    let socket = dir.join("server.sock");
+    let socket = dir.socket_root().join("server.sock");
     let server = serve_pong_once(
         UnixListener::bind(&socket).expect("bind"),
         shepr_protocol::BUILD_ID,
@@ -372,7 +373,7 @@ fn repeated_socket_transitions_share_one_wait_deadline() {
 #[test]
 fn a_live_server_is_probed_for_its_status() {
     let dir = ScratchDir::new("probe-running");
-    let socket = dir.join("server.sock");
+    let socket = dir.socket_root().join("server.sock");
     let server = serve_status_once(
         UnixListener::bind(&socket).expect("test precondition"),
         shepr_protocol::BUILD_ID,
@@ -391,7 +392,7 @@ fn a_server_that_answers_it_is_stopping_is_not_running() {
     // Its socket stays up through its final save, but it accepts no TUI
     // connection, so it is not a server to attach to.
     let dir = ScratchDir::new("probe-stopping");
-    let socket = dir.join("server.sock");
+    let socket = dir.socket_root().join("server.sock");
     let server = serve_pong_once(
         UnixListener::bind(&socket).expect("test precondition"),
         shepr_protocol::BUILD_ID,
@@ -1016,7 +1017,7 @@ fn assert_nothing_was_launched(paths: &shepr_paths::AppPaths) {
 #[test]
 fn a_socket_override_never_starts_a_server() {
     let env = IsolatedEnv::new();
-    let socket = env.path().join("named.sock");
+    let socket = env.socket_root().join("named.sock");
     env.set(EnvVar::SheprSocketPath, &socket);
     let paths = shepr_paths::AppPaths::resolve().expect("isolated paths resolve");
 
@@ -1032,7 +1033,7 @@ fn a_socket_override_never_starts_a_server() {
 #[test]
 fn a_starting_server_at_a_socket_override_is_waited_on_not_refused() {
     let env = IsolatedEnv::new();
-    let socket = env.path().join("starting.sock");
+    let socket = env.socket_root().join("starting.sock");
     env.set(EnvVar::SheprSocketPath, &socket);
     let paths = shepr_paths::AppPaths::resolve().expect("isolated paths resolve");
     let (release, server) = serve_starting_until_released(&socket);
@@ -1104,7 +1105,7 @@ fn a_running_server_of_another_build_is_refused_before_attaching() {
 #[test]
 fn a_mismatched_server_at_a_socket_override_is_not_promised_a_restart() {
     let env = IsolatedEnv::new();
-    let socket = env.path().join("custom.sock");
+    let socket = env.socket_root().join("custom.sock");
     env.set(EnvVar::SheprSocketPath, &socket);
     let paths = shepr_paths::AppPaths::resolve().expect("isolated paths resolve");
     let server = serve_status_once(
@@ -1186,7 +1187,7 @@ fn server_daemon_runs_in_its_home_not_the_launch_directory() {
     let home_dir = scratch.join("home");
     let launch_dir = scratch.join("launch");
     let paths =
-        shepr_paths::AppPaths::rooted_at(scratch.path(), Some(&home_dir), Some(&launch_dir))
+        shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&home_dir), Some(&launch_dir))
             .expect("test paths");
     let command = build_server_daemon_command(
         Path::new("/nonexistent/shepr-test"),
@@ -1268,7 +1269,7 @@ fn every_launch_failure_reaches_a_remote_client_with_its_operator_action() {
 #[test]
 fn an_undecodable_older_status_keeps_stop_guidance() {
     let scratch = ScratchDir::new("launch-old-pong");
-    let paths = shepr_paths::AppPaths::test_at(scratch.path());
+    let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
     std::fs::create_dir_all(paths.runtime_dir()).expect("runtime directory");
     let socket = paths.server_address().socket().to_path_buf();
     let listener = shepr_platform::ipc::bind_private_local_listener(&socket).expect("bind");

@@ -943,7 +943,7 @@ mod tests {
     #[test]
     fn a_failed_liveness_probe_preserves_both_errors() {
         let scratch = ScratchDir::new("stop-probe-error");
-        let socket = scratch.join("loop.sock");
+        let socket = scratch.socket_root().join("loop.sock");
         std::os::unix::fs::symlink(&socket, &socket).expect("symlink loop");
         let error = stop_socket_io_error(
             &socket,
@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn stop_request_empty_response_is_accepted() {
         let scratch = ScratchDir::new("stop-empty");
-        let socket_path = scratch.join("s.sock");
+        let socket_path = scratch.socket_root().join("s.sock");
         let listener =
             shepr_platform::ipc::bind_local_listener(&socket_path).expect("bind test stop socket");
         let handle = std::thread::spawn(move || {
@@ -1032,7 +1032,7 @@ mod tests {
     #[test]
     fn a_busy_stop_refusal_is_retried_until_the_server_accepts_it() {
         let scratch = ScratchDir::new("stop-busy-retry");
-        let socket_path = scratch.join("server.sock");
+        let socket_path = scratch.socket_root().join("server.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).expect("bind socket");
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
@@ -1075,7 +1075,7 @@ mod tests {
     #[test]
     fn an_unreported_final_save_answer_is_seen_and_shutdown_is_waited_for() {
         let scratch = ScratchDir::new("stop-save-unreported");
-        let socket_path = scratch.join("server.sock");
+        let socket_path = scratch.socket_root().join("server.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).expect("bind socket");
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept stop request");
@@ -1116,7 +1116,7 @@ mod tests {
     #[test]
     fn a_busy_status_answer_does_not_mean_the_named_boot_is_gone() {
         let scratch = ScratchDir::new("stop-status-busy");
-        let socket_path = scratch.join("server.sock");
+        let socket_path = scratch.socket_root().join("server.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).expect("bind socket");
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept ping");
@@ -1255,7 +1255,7 @@ mod tests {
     #[test]
     fn a_live_listener_missing_the_boot_probe_deadline_is_not_gone() {
         let scratch = ScratchDir::new("stop-silent-boot-probe");
-        let socket = scratch.join("server.sock");
+        let socket = scratch.socket_root().join("server.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket)
             .expect("bind a live but silent listener");
         let boot = "1-1".parse().expect("boot identity");
@@ -1299,7 +1299,7 @@ mod tests {
     #[test]
     fn a_conditional_stop_reports_a_new_boot_after_acceptance() {
         let scratch = ScratchDir::new("stop-replaced");
-        let socket_path = scratch.join("api.sock");
+        let socket_path = scratch.socket_root().join("api.sock");
         let listener =
             std::os::unix::net::UnixListener::bind(&socket_path).expect("test precondition");
         listener.set_nonblocking(true).expect("test precondition");
@@ -1393,7 +1393,7 @@ mod tests {
     #[test]
     fn a_stop_rejects_a_success_response_with_the_wrong_result() {
         let scratch = ScratchDir::new("stop-wrong-result");
-        let socket_path = scratch.join("api.sock");
+        let socket_path = scratch.socket_root().join("api.sock");
         let reply = operator_stop_reply(concat!(
             r#""result":{"type":"pong","version":"0.1.0","#,
             r#""build_id":"0123456789abcdef","boot_id":"17-23"}"#,
@@ -1514,7 +1514,7 @@ mod tests {
     #[test]
     fn a_conditional_stop_waits_for_the_socket_to_disappear() {
         let scratch = ScratchDir::new("stop-socket");
-        let path = scratch.join("server.sock");
+        let path = scratch.socket_root().join("server.sock");
         // Answers the stop, then keeps listening without answering a ping.
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
         let (held_tx, held_rx) = std::sync::mpsc::channel();
@@ -1565,7 +1565,7 @@ mod tests {
     #[test]
     fn a_stop_answered_with_a_final_save_error_fails_even_when_the_server_goes() {
         let scratch = ScratchDir::new("stop-final-save-failed");
-        let path = scratch.join("server.sock");
+        let path = scratch.socket_root().join("server.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
         // Answers the stop with the failed save, then goes away.
         let answer = std::thread::spawn(move || {
@@ -1610,7 +1610,7 @@ mod tests {
     #[test]
     fn a_failed_final_save_is_not_a_changed_occupant_when_a_new_boot_follows() {
         let scratch = ScratchDir::new("stop-final-save-failed-replaced");
-        let socket_path = scratch.join("api.sock");
+        let socket_path = scratch.socket_root().join("api.sock");
         let listener =
             std::os::unix::net::UnixListener::bind(&socket_path).expect("test precondition");
         listener.set_nonblocking(true).expect("test precondition");
@@ -1676,7 +1676,7 @@ mod tests {
     #[test]
     fn a_conditional_stop_uses_the_lease_deadline_for_the_socket() {
         let scratch = ScratchDir::new("stop-lease-socket");
-        let path = scratch.join("server.sock");
+        let path = scratch.socket_root().join("server.sock");
         let lease_path = shepr_paths::data_dir_lease_path(scratch.path());
         let held_lease = shepr_platform::ipc::acquire_flock_lock(
             &lease_path,

@@ -90,7 +90,4 @@ remain as above. No end to end test of every login error, mock deploy,
 external token command or release binary. The local preview scenario was
 tested directly. The preview wrapper's remote modes were not exercised.
 
-For checks in nested checkouts, set `SHEPR_TEST_SCRATCH_DIR` to an absolute
-short directory from mktemp -d "$PWD/target/dw.XXXX" at the original root.
-The default under the private clone exhausted the Unix socket path budget
-in shepr-test-support before any affected test could run.
+Nested checkouts now use their own target/t for test scratch.

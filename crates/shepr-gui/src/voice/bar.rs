@@ -12,18 +12,18 @@ impl Desktop {
                 inputs = inputs.child("No other microphones found.");
             }
             for (index, device) in choices.iter().enumerate() {
-                let selected = v.device.pcm == device.pcm;
+                let selected = v.device.source == device.source;
                 let choice = device.clone();
                 let duplicate = choices
                     .iter()
-                    .any(|other| other.label == device.label && other.pcm != device.pcm);
+                    .any(|other| other.label == device.label && other.source != device.source);
                 inputs = inputs.child(
                     div()
                         .id(("input", index))
                         .role(gpui::Role::ListBoxOption)
                         .aria_selected(selected)
                         .aria_label(if duplicate {
-                            format!("{} {}", device.label, device.pcm)
+                            format!("{} {}", device.label, device.source)
                         } else {
                             device.label.clone()
                         })
@@ -39,7 +39,7 @@ impl Desktop {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0xaec2d5))
-                                    .child(device.pcm.clone()),
+                                    .child(device.source.clone()),
                             )
                         })
                         .on_click(cx.listener(move |d, _, _, cx| {
@@ -206,7 +206,7 @@ impl Desktop {
         let Some(result) = v.saved.last() else {
             return bar;
         };
-        let small = width < px(410.);
+        let small = width < px(410.) || matches!(result.issue, super::Issue::Microphone(_));
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -238,7 +238,7 @@ impl Desktop {
                     }),
             );
         }
-        if result.issue == super::Issue::Microphone {
+        if matches!(result.issue, super::Issue::Microphone(_)) {
             buttons = buttons.child(
                 button("choose-mic", "Choose microphone")
                     .child("Choose microphone")
@@ -260,15 +260,15 @@ impl Desktop {
                     cx.notify();
                 })),
         );
-        let body = match &result.problem {
-            Some(_) if result.issue == super::Issue::Microphone => {
-                format!("Microphone unavailable. {}", result.text)
+        let body = match (&result.problem, result.issue) {
+            (Some(_), super::Issue::Microphone(message)) => {
+                format!("{message} {}", result.text)
             }
-            Some(_) if result.issue == super::Issue::Models => {
+            (Some(_), super::Issue::Models) => {
                 "Dictation models unavailable. Copy the error for setup instructions.".into()
             }
-            Some(error) => format!("{error}  {}", result.text),
-            None => format!("Text saved for recovery: {}", result.text),
+            (Some(error), _) => format!("{error}  {}", result.text),
+            (None, _) => format!("Text saved for recovery: {}", result.text),
         };
         let message = div()
             .id("voice-text")

@@ -663,7 +663,7 @@ mod tests {
         use shepr_api::client::{ApiClient, ApiClientError};
 
         let scratch = crate::test_support::ScratchDir::new("cli-probe-error");
-        let paths = shepr_paths::AppPaths::test_at(scratch.path());
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
         std::fs::create_dir_all(paths.runtime_dir()).expect("runtime directory");
         let client = ApiClient::local(&paths);
         let socket = client.socket_path();
@@ -684,7 +684,7 @@ mod tests {
         use shepr_api::client::{ApiClient, ApiClientError};
 
         let scratch = crate::test_support::ScratchDir::new("cli-socket-error");
-        let paths = shepr_paths::AppPaths::test_at(scratch.path());
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
         let client = ApiClient::local(&paths);
         let socket = client.socket_path().display().to_string();
 
@@ -706,7 +706,7 @@ mod tests {
         use shepr_api::client::{ApiClient, ApiClientError};
 
         let scratch = crate::test_support::ScratchDir::new("cli-socket-classifier");
-        let paths = shepr_paths::AppPaths::test_at(scratch.path());
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
         std::fs::create_dir_all(paths.runtime_dir()).expect("create test runtime directory");
         let client = ApiClient::local(&paths);
         let _listener = shepr_platform::ipc::bind_local_listener(&client.socket_path())

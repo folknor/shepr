@@ -462,7 +462,7 @@ mod tests {
         pub(crate) fn new(config: &ServerConfig) -> TestApp {
             use crate::test_support::{AppPathsFixture as _, ValidatedServerConfigFixture as _};
             let scratch = crate::test_support::ScratchDir::new("app");
-            let paths = shepr_paths::AppPaths::test_at(&scratch);
+            let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
             let config = shepr_config::ValidatedServerConfig::test_from_config_with_paths(
                 config.clone(),
                 paths.clone(),

@@ -1841,13 +1841,15 @@ mod tests {
     /// reported, what is backed up) are tested with it in shepr-mux.
     #[tokio::test]
     async fn the_app_opens_on_the_restored_session_and_saves_through_its_persister() {
-        use crate::test_support::{AppPathsFixture as _, ValidatedServerConfigFixture as _};
+        use crate::test_support::{IsolatedEnv, ValidatedServerConfigFixture as _};
         use shepr_mux::persist::schema::{
             DirectionSnapshot, LayoutSnapshot, PaneSnapshot, SessionSnapshot, WorkspaceSnapshot,
         };
 
-        let scratch = crate::test_support::ScratchDir::new("dropped-workspace-backup");
-        let paths = shepr_paths::AppPaths::test_at(&scratch);
+        // The notice names the physical backup directory. Keep state under
+        // HOME and use the short runtime route only for the server socket.
+        let env = IsolatedEnv::new();
+        let paths = shepr_paths::AppPaths::resolve_with_config().expect("isolated paths");
         let config = shepr_config::ValidatedServerConfig::test_from_config_with_paths(
             shepr_config::ServerConfig::default(),
             paths.clone(),
@@ -1860,7 +1862,7 @@ mod tests {
         // fails in its chdir.
         let number = |value: usize| shepr_protocol::PanePublicNumber::new(value).expect("number");
         let pane = |public_number: usize| PaneSnapshot {
-            cwd: shepr_core::absolute_path::AbsolutePath::new(scratch.join("missing-cwd"))
+            cwd: shepr_core::absolute_path::AbsolutePath::new(env.path().join("missing-cwd"))
                 .expect("a scratch path is absolute"),
             public_number: number(public_number),
             label: None,

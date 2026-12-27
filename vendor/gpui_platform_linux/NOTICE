@@ -10,3 +10,7 @@ The seat selection in wayland/client.rs follows herdr-app patch L5
 a single set of input and clipboard devices.
 
 Wayland and X11 window.rs forward offscreen readback to the active renderer.
+
+Load XCB and the XKB keyboard libraries at runtime with x11rb,
+xkbcommon-dl and libloading. Use the renderer's Rust font matcher.
+Disable wayland-backend log forwarding to omit both C shims.

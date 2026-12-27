@@ -174,9 +174,7 @@ only the scope hunk in AGENTS.md. The server code has no JSON API path.
 The server decides at delivery after local final decoding. There is no
 atomic guarantee against a child changing state after queue admission.
 
-The first private suite exceeded the Unix socket path budget. Use
-SHEPR_TEST_SCRATCH_DIR pointing at a short absolute project path such
-as target/wk-t. Rebased the private sources onto 8553dd1a and retained
+Rebased the private sources onto 8553dd1a and retained
 the restored pane choice guard before starting the microphone.
 
 The final window driver run on Xvfb showed both custom openers in

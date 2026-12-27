@@ -420,7 +420,7 @@ mod tests {
     fn a_helper_panic_latched_at_start_ends_the_launch_as_a_panic() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("launch-helper-panic");
-        let paths = shepr_paths::AppPaths::test_at(&scratch);
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
         let fatal = Arc::new(fatal_panic::FatalPanic::default());
         let should_quit = Arc::new(AtomicBool::new(false));
         let (mut terminal_guard, output_writer) = TerminalGuard::detached();
@@ -544,7 +544,7 @@ mod tests {
     fn helpers_that_start_cleanly_leave_a_loop_to_run() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("launch-helper-start");
-        let paths = shepr_paths::AppPaths::test_at(&scratch);
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
         let fatal = Arc::new(fatal_panic::FatalPanic::default());
         let (mut terminal_guard, output_writer) = TerminalGuard::detached();
 
@@ -565,6 +565,7 @@ mod tests {
     fn impossible_connector_paths_fail_in_the_preterminal_phase() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("launch-admission");
+        let scratch = scratch.socket_root();
         // Size the root so `root/runtime/shepr.sock` is exactly the longest
         // path Linux accepts: the server socket fits, but OpenSSH
         // control socket staging needs more space.

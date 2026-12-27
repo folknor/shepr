@@ -316,8 +316,10 @@ and panes receive no interim text.
 
 Click the language or use Ctrl+Shift+G between recordings to switch from Norsk to English or
 back. Mic or Ctrl+Shift+I lists inputs. Choose a named source if default
-fails. System default and named PipeWire sources come first. ALSA card
-inputs can be busy while the desktop holds the card. Reopen to refresh.
+fails. The picker shows System default first, then microphones from
+pipewire-pulse or PulseAudio, excluding output monitors. Reopen to
+refresh. If a remembered input is missing, that press uses the system
+default. If the microphone stops, check the draft and start a new press.
 The window remembers the microphone and language. Escape cancels
 even while finishing. Losing focus during capture ends it without sending.
 

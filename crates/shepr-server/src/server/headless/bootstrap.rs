@@ -434,7 +434,7 @@ mod startup_tests {
         use std::io::Write;
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("bootstrap-gate");
-        let paths = shepr_paths::AppPaths::test_at(&scratch);
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
         let config = shepr_config::ValidatedServerConfig::test_from_config_with_paths(
             shepr_config::ServerConfig::default(),
             paths.clone(),

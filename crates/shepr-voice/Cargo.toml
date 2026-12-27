@@ -5,13 +5,15 @@ edition = "2024"
 publish = false
 
 [dependencies]
-alsa = "0.12"
 anyhow = { workspace = true }
 roest = { version = "=0.1.0", default-features = false, features = ["live"] }
 sha2.workspace = true
+shepr-core = { path = "../shepr-core" }
+shepr-platform = { path = "../shepr-platform" }
 
 [dev-dependencies]
 roest = { version = "=0.1.0", default-features = false, features = ["wav"] }
+shepr-test-support = { path = "../shepr-test-support" }
 
 [lints]
 workspace = true

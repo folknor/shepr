@@ -543,7 +543,7 @@ mod tests {
         on_unclassified_overflow: impl FnMut() + Send + 'static,
     ) -> (shepr_test_support::ScratchDir, super::super::ServerHandle) {
         let scratch = shepr_test_support::ScratchDir::new("merged-listener");
-        let path = scratch.join("server.sock");
+        let path = scratch.socket_root().join("server.sock");
         let socket_path = shepr_platform::ipc::SocketPath::new(path.clone()).expect("socket path");
         let (socket, listener) = SocketOwner::bind(
             &socket_path,
