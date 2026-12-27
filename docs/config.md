@@ -94,14 +94,15 @@ Listening defaults to off. Each launch uses the last saved choice, even
 after a failed start. If the microphone or models are unavailable the
 indicator explains why. Turn off and back on to retry. One window per client state directory
 can listen at a time. Select a word or add a phrase, then turn on Listen
-for a wake word. With no word selected only phrases are active. Click the
+all the time. With no word selected only phrases are active. Click the
 microphone indicator to stop immediately and discard the current recording.
 This also saves Off for the next launch. Hold to talk still works on
 the same stream. Wake words and phrases work in the background without
 raising the window. Settings pauses them. Close dialogs before dictating
 to a pane. A machine dialog need not prevent a message to Master.
 
-Type part of a word in the picker to filter it. Lowering the threshold
+Type part of a word in the picker to filter it. Choosing a wake word
+reveals Sensitivity and Send speech to. Lowering the threshold
 below 0.50 can catch quieter calls and cause more false starts. Raising
 it can miss calls. A file's own probability cutoff takes precedence.
 Allow about two seconds for warmup. Say the word, pause briefly, then
@@ -117,7 +118,7 @@ the local host and panes use their own working directory. The window
 waits up to 400 ms for corrections before normal delivery. Ties keep the
 spoken wording. Ctrl+Z in a corrected Master draft restores that wording.
 
-No phrase is preset. Adding stopp first selects While something can be
+No phrase is preset. The Add stopp button selects While something can be
 stopped and Interrupt what is working. This interrupts Master in Master
 view or the focused agent in workspace view. A refusal never switches
 targets. Only Claude Code and Codex with a visible Escape interrupt hint

@@ -30,6 +30,7 @@ enum Item {
     SaveWords,
     Destination,
     Threshold(i8),
+    Stopp,
     Save,
     Remove(usize),
     Try,
@@ -111,10 +112,36 @@ impl Panel {
 }
 fn readable(name: &str) -> String {
     if name.is_empty() {
-        "None (phrases only)".into()
-    } else {
-        name.trim_end_matches(".onnx").replace('_', " ")
+        return "None (phrases only)".into();
     }
+    let stem = name.trim_end_matches(".onnx");
+    let base = stem
+        .rsplit_once("_v")
+        .filter(|(_, v)| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .map_or(stem, |(base, _)| base);
+    base.split('_')
+        .filter_map(|w| {
+            let mut chars = w.chars();
+            Some(format!(
+                "{}{}",
+                chars.next()?.to_uppercase(),
+                chars.as_str()
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn model(name: &str, size: Option<u64>) -> String {
+    let title = match name {
+        "nb-whisper-small-q5_0.bin" => "Small",
+        "nb-whisper-medium-q5_0.bin" => "Medium",
+        "nb-whisper-large-q5_0.bin" => "Large",
+        other => other,
+    };
+    size.map_or_else(
+        || title.to_owned(),
+        |n| format!("{title}  ({} MB)", n.div_ceil(1_000_000)),
+    )
 }
 impl Item {
     fn chosen(&self, c: &listener::Choices, page: Page) -> Option<bool> {
@@ -128,7 +155,24 @@ impl Item {
         }
     }
 }
+#[derive(Clone)]
 struct Button(String, String, Item);
+// A stepper and each phrase have multiple keyboard stops in one scroll row.
+fn line(buttons: &[Button], index: usize) -> usize {
+    buttons
+        .iter()
+        .take(index + 1)
+        .filter(|b| {
+            !matches!(
+                b.2,
+                Item::Threshold(5)
+                    | Item::Go(Page::When(_) | Page::Action(_) | Page::Trial(_))
+                    | Item::Remove(_)
+            )
+        })
+        .count()
+        .saturating_sub(1)
+}
 impl Dictation {
     fn buttons(&self) -> Vec<Button> {
         let p = &self.panel;
@@ -138,75 +182,47 @@ impl Dictation {
         match p.page {
             Page::Main | Page::Action(_) | Page::When(_) => {
                 add(
+                    "Choose input",
+                    self.device.label.clone(),
+                    Item::Go(Page::Devices),
+                );
+                add("Change language", self.language().into(), Item::Language);
+                add(
                     "Speech model",
-                    format!("Speech model   /   {}", c.model),
+                    model(
+                        &c.model,
+                        p.models.iter().find(|m| m.0 == c.model).map(|m| m.1),
+                    ),
                     Item::Go(Page::Models),
                 );
                 add(
-                    "Listen for a wake word",
-                    format!(
-                        "Listen for a wake word   /   {}",
-                        if self.listener.enabled {
-                            "On - turn off"
-                        } else {
-                            "Off"
-                        }
-                    ),
-                    Item::Listen,
-                );
-                add(
-                    "Wake word",
-                    format!("Wake word   /   {}", readable(&c.word)),
-                    Item::Go(Page::Words),
-                );
-                if self.listener.override_value.is_none() {
-                    add(
-                        "Lower threshold",
-                        format!(
-                            "Threshold   {:.2}    -   More sensitive",
-                            f32::from(c.cutoff) / 100.
-                        ),
-                        Item::Threshold(-5),
-                    );
-                    add(
-                        "Raise threshold",
-                        "+   Higher threshold, fewer false starts".into(),
-                        Item::Threshold(5),
-                    );
-                }
-                add(
-                    "Wake destination",
-                    format!(
-                        "After wake   /   {}",
-                        if c.pane { "Focused pane" } else { "Master" }
-                    ),
-                    Item::Destination,
-                );
-                add(
-                    "Choose input",
-                    format!("Microphone   /   {}", self.device.label),
-                    Item::Go(Page::Devices),
-                );
-                add(
-                    "Change language",
-                    format!("Language   /   {}", self.language()),
-                    Item::Language,
-                );
-                add(
                     "Names",
-                    format!(
-                        "Names   /   {}",
-                        if self.names.enabled {
-                            "Correct names"
-                        } else {
-                            "Off"
-                        }
-                    ),
+                    if self.names.enabled { "On" } else { "Off" }.into(),
                     Item::Go(Page::Names),
                 );
                 add(
+                    "Listen all the time",
+                    if self.listener.enabled { "On" } else { "Off" }.into(),
+                    Item::Listen,
+                );
+                add("Wake word", readable(&c.word), Item::Go(Page::Words));
+                if !c.word.is_empty() {
+                    if self.listener.override_value.is_none() {
+                        add("Lower threshold", "-".into(), Item::Threshold(-5));
+                        add("Raise threshold", "+".into(), Item::Threshold(5));
+                    }
+                    add(
+                        "Wake destination",
+                        if c.pane { "Focused pane" } else { "Master" }.into(),
+                        Item::Destination,
+                    );
+                }
+                if c.rows.is_empty() {
+                    add("Add stopp", "+ Add stopp".into(), Item::Stopp);
+                }
+                add(
                     "Add phrase",
-                    "Phrases   /   + Add phrase".into(),
+                    "+ Add phrase".into(),
                     Item::Go(Page::Edit(c.rows.len())),
                 );
                 for (i, (_, text, scope, action)) in c.rows.iter().enumerate() {
@@ -217,47 +233,52 @@ impl Dictation {
                     );
                     add(
                         &format!("When {text}"),
-                        format!("When   /   {}", WHEN[*scope]),
+                        if p.page == Page::When(i) {
+                            "Choose".into()
+                        } else {
+                            ["Always", "When busy", "Dictating"][*scope].into()
+                        },
                         Item::Go(Page::When(i)),
                     );
+                    if let Some((_, label)) = actions().find(|a| a.0 == action) {
+                        add(
+                            &format!("Action {text}"),
+                            if p.page == Page::Action(i) {
+                                "Choose".into()
+                            } else {
+                                label.into()
+                            },
+                            Item::Go(Page::Action(i)),
+                        );
+                    }
+                    add(
+                        &format!("Try {text}"),
+                        "Try".into(),
+                        Item::Go(Page::Trial(i)),
+                    );
+                    add(&format!("Remove {text}"), "Remove".into(), Item::Remove(i));
                     if p.page == Page::When(i) {
                         for (j, name) in WHEN.iter().enumerate() {
                             add(name, (*name).into(), Item::When(j));
                         }
-                    }
-                    if let Some((_, label)) = actions().find(|a| a.0 == action) {
-                        add(
-                            &format!("Action {text}"),
-                            format!("Action   /   {label}"),
-                            Item::Go(Page::Action(i)),
-                        );
                     }
                     if p.page == Page::Action(i) {
                         for (key, label) in actions() {
                             add(label, label.into(), Item::Action(key.into()));
                         }
                     }
-                    add(
-                        &format!("Try {text}"),
-                        "Try it".into(),
-                        Item::Go(Page::Trial(i)),
-                    );
-                    add(&format!("Remove {text}"), "Remove".into(), Item::Remove(i));
                 }
             }
             Page::Names => {
                 add(
                     "Correct names",
-                    format!(
-                        "Correct names   /   {}",
-                        if self.names.enabled { "On" } else { "Off" }
-                    ),
+                    if self.names.enabled { "On" } else { "Off" }.into(),
                     Item::Correct,
                 );
                 for kind in names::KINDS {
                     add(
                         &format!("{kind:?} triggers"),
-                        format!("{kind:?}   /   {}", self.names.triggers(kind)),
+                        self.names.triggers(kind),
                         Item::Go(Page::Triggers(kind)),
                     );
                 }
@@ -275,32 +296,34 @@ impl Dictation {
             }
             Page::Models => {
                 for (name, size) in &p.models {
-                    add(
-                        name,
-                        format!(
-                            "{}{}   /   {} MB",
-                            if name == &c.model { "Selected   " } else { "" },
-                            name,
-                            size.div_ceil(1_000_000)
-                        ),
-                        Item::Model(name.clone()),
-                    );
+                    add(name, model(name, Some(*size)), Item::Model(name.clone()));
                 }
             }
             Page::Words => {
                 let q = p.query.to_lowercase();
+                let mut seen = std::collections::BTreeSet::new();
                 for word in std::iter::once("").chain(p.words.iter().map(String::as_str)) {
                     let label = readable(word);
-                    if label.to_lowercase().contains(&q) || word.to_lowercase().contains(&q) {
-                        add(
-                            &label,
-                            format!(
-                                "{}{}",
-                                if word == c.word { "Selected   " } else { "" },
-                                label
-                            ),
-                            Item::Word(word.into()),
-                        );
+                    let name = if word.is_empty() {
+                        label.clone()
+                    } else {
+                        word.trim_end_matches(".onnx").replace('_', " ")
+                    };
+                    let shown = if seen.insert(label.clone()) {
+                        label
+                    } else {
+                        let version = word
+                            .trim_end_matches(".onnx")
+                            .rsplit('_')
+                            .next()
+                            .unwrap_or_default();
+                        format!("{label} ({version})")
+                    };
+                    if name.to_lowercase().contains(&q)
+                        || shown.to_lowercase().contains(&q)
+                        || word.to_lowercase().contains(&q)
+                    {
+                        add(&name, shown, Item::Word(word.into()));
                     }
                 }
             }
@@ -388,7 +411,11 @@ impl Desktop {
                 return;
             }
         }
-        p.scroll.scroll_to_item(p.index);
+        if p.index + 1 == rows.len() {
+            p.scroll.scroll_to_bottom();
+        } else {
+            p.scroll.scroll_to_item(line(&rows, p.index));
+        }
         cx.notify();
     }
     fn speech_item(&mut self, item: Item, cx: &mut Context<'_, Self>) {
@@ -425,9 +452,9 @@ impl Desktop {
                             .position(|b| b.2.chosen(&c, page) == Some(true))
                             .unwrap_or(header)
                     };
-                    p.scroll.scroll_to_top_of_item(header);
+                    p.scroll.scroll_to_top_of_item(line(&rows, header));
                     if p.index > header + 4 {
-                        p.scroll.scroll_to_item(p.index);
+                        p.scroll.scroll_to_item(line(&rows, p.index));
                     }
                     return;
                 }
@@ -561,6 +588,12 @@ impl Desktop {
                     c.rows[i].3 = action;
                 }
             }
+            Item::Stopp => {
+                p.go(Page::Edit(0));
+                p.query = "stopp".into();
+                self.speech_item(Item::Save, cx);
+                return;
+            }
             Item::Save => {
                 if let Page::Edit(i) = p.page {
                     let text = p.query.trim().to_owned();
@@ -643,7 +676,7 @@ impl Desktop {
                     p.trial = None;
                     p.heard = match reply {
                         Ok(Outcome::Text(text)) => format!(
-                            "{} / Heard {}",
+                            "{}. Heard {}",
                             if phrase.matches(&text) {
                                 "Match"
                             } else {
@@ -661,28 +694,158 @@ impl Desktop {
         .detach();
     }
 
+    fn speech_button(
+        &self,
+        i: usize,
+        Button(name, label, item): Button,
+        title: Option<String>,
+        cx: &Context<'_, Self>,
+    ) -> gpui::Stateful<Div> {
+        let s = &self.settings;
+        let p = &self.voice.panel;
+        let selected = item.chosen(&self.voice.choices, p.page);
+        let list = matches!(
+            item,
+            Item::Go(Page::Words | Page::Models | Page::Devices | Page::Names)
+        );
+        let value = if matches!(item, Item::Listen | Item::Correct) {
+            let on = label == "On";
+            div().flex().items_center().gap_2().child(label).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .w(s.ui(30.))
+                    .h(s.ui(17.))
+                    .px(gpui::px(2.))
+                    .when(on, Div::justify_end)
+                    .bg(rgb(if on { 0x378b79 } else { 0x51647b }))
+                    .child(div().size(s.ui(12.)).rounded_full().bg(rgb(0xe2ebf6))),
+            )
+        } else if matches!(item, Item::Go(Page::Action(_) | Page::When(_))) {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(div().min_w_0().child(label))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(0x93b6d9))
+                        .child("\u{2304}"),
+                )
+        } else if list {
+            s.choice(label)
+        } else {
+            div().min_w_0().child(if label.is_empty() {
+                "None".into()
+            } else {
+                label
+            })
+        };
+        let field = s
+            .field(i == p.index)
+            .when(selected == Some(true), |r| r.text_color(rgb(0x92e4cd)))
+            .when(matches!(item, Item::Remove(_)), |r| {
+                r.text_color(rgb(0xffbcab))
+            })
+            .child(value)
+            .when_some(
+                match &item {
+                    Item::Model(file) => Some(file.clone()),
+                    _ => None,
+                },
+                |r, file| r.child(s.hint().child(file)),
+            )
+            .when(selected == Some(true), |r| {
+                r.child(s.hint().child("Selected"))
+            });
+        let row = if let Some(title) = title {
+            s.setting(title).child(field.max_w(gpui::relative(0.62)))
+        } else {
+            field
+        };
+        row.cursor_pointer()
+            .id(name.clone())
+            .role(if selected.is_some() {
+                gpui::Role::ListBoxOption
+            } else {
+                gpui::Role::Button
+            })
+            .when_some(selected, gpui::StatefulInteractiveElement::aria_selected)
+            .aria_label(name)
+            .on_click(cx.listener(move |d, _, _, cx| d.speech_item(item.clone(), cx)))
+    }
+    fn phrase_row(
+        &self,
+        cells: Vec<(usize, Button)>,
+        first: bool,
+        narrow: bool,
+        cx: &Context<'_, Self>,
+    ) -> Div {
+        let s = &self.settings;
+        let mut row = div()
+            .flex()
+            .gap_1()
+            .py_1()
+            .border_t_1()
+            .border_color(rgb(0x304257))
+            .text_size(s.ui(12.))
+            .line_height(s.ui(17.))
+            .when(narrow, Div::flex_col);
+        let mut tools = div()
+            .flex()
+            .items_start()
+            .gap_1()
+            .flex_none()
+            .when(first && !narrow, |d| d.pt(s.ui(17.) + gpui::px(4.)));
+        for (column, (i, button)) in cells.into_iter().enumerate() {
+            let field = self.speech_button(i, button, None, cx);
+            if let Some(&title) = ["Phrase", "When", "Action"].get(column) {
+                if narrow {
+                    row = row.child(
+                        s.setting(title)
+                            .child(div().max_w(gpui::relative(0.7)).child(field)),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .when(column == 2, |d| d.flex_grow(1.6))
+                            .when(first, |d| d.child(s.hint().pb_1().child(title)))
+                            .child(field),
+                    );
+                }
+            } else {
+                tools = tools.child(field);
+            }
+        }
+        row.child(tools.justify_end())
+    }
+
     pub(crate) fn speech_controls(&self, cx: &Context<'_, Self>) -> Div {
         let v = &self.voice;
         let p = &v.panel;
         let s = &self.settings;
         let mut page = div().flex_1().min_h_0().flex().flex_col().gap_2();
         let title = match p.page {
-            Page::Main | Page::When(_) | Page::Action(_) => "Dictation",
+            Page::Main | Page::When(_) | Page::Action(_) => "",
             Page::Models => "Speech model",
             Page::Words => "Filter wake words",
             Page::Edit(_) => "Spoken phrase",
-
             Page::Trial(_) => "Private trial",
             Page::Devices => "Microphone",
-            Page::Names => "Names / Trigger words",
-            Page::Triggers(_) => "Trigger words (separate with commas)",
+            Page::Names => "Name correction",
+            Page::Triggers(_) => "Trigger words",
         };
-        page = page.child(
-            div()
-                .font_family(s.title())
-                .text_size(s.heading(16.))
-                .child(title),
-        );
+        if !title.is_empty() {
+            page = page.child(s.group(title));
+        }
+        if p.page == Page::Words && !p.missing.is_empty() {
+            page = page.child(s.hint().text_color(rgb(0xffbc83)).child(p.missing.clone()));
+        }
         if v.listener.loading() {
             page = page.child("Loading...");
         }
@@ -711,6 +874,9 @@ impl Desktop {
                     .child(format!("{}|", p.query)),
             );
         }
+        if matches!(p.page, Page::Triggers(_)) {
+            page = page.child(s.hint().child("Separate words with commas."));
+        }
         if let Page::Trial(i) = p.page {
             page = page.child(v.choices.rows[i].1.clone()).child(
                 div()
@@ -722,6 +888,7 @@ impl Desktop {
         }
         let mut list = div()
             .id("voice-options")
+            .pb_3()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -730,58 +897,104 @@ impl Desktop {
         if buttons.is_empty() {
             list = list.child("No matches");
         }
-        for (i, Button(name, label, item)) in buttons.into_iter().enumerate() {
-            let selected = item.chosen(&v.choices, p.page);
-            let dropdown = matches!(item, Item::When(_) | Item::Action(_));
-            let mut row = div().mb_1().when(dropdown, |r| {
-                r.ml_3().pl_2().border_l_2().border_color(rgb(0x80b8ff))
-            });
-            let hint = match &item {
-                Item::Go(Page::Words) => p.missing.clone(),
-                Item::Go(Page::Edit(_)) if v.choices.rows.is_empty() => {
-                    "Try stopp to interrupt what is working. No phrases yet.".into()
+        let narrow = self.live.viewport.width < s.ui(427.);
+        let mut iter = buttons.into_iter().enumerate();
+        while let Some((i, button)) = iter.next() {
+            let mut block = div();
+            let mut hint = None;
+            let mut problem = false;
+            let label = match &button.2 {
+                Item::Go(Page::Devices) => {
+                    block = block.child(s.group("Dictation"));
+                    "Microphone".to_string()
                 }
-                Item::Destination => v.listener.override_value.map_or_else(String::new, |n| {
-                    format!("Threshold {n:?} set by the word file.")
-                }),
+                Item::Language => "Language".into(),
+                Item::Go(Page::Models) => {
+                    hint = Some(v.choices.model.clone());
+                    "Speech model".into()
+                }
+                Item::Go(Page::Names) => "Names".into(),
+                Item::Correct => "Correct names".into(),
+                Item::Go(Page::Triggers(k)) => format!("{k:?} triggers"),
                 Item::Listen => {
-                    "Remembered at launch. One window listens, even in the background.".into()
+                    block = block.child(s.group("Listening"));
+                    hint = Some("One window listens in the background.".into());
+                    "Listen all the time".into()
                 }
-                Item::When(0) => "Background speech can trigger Always.".into(),
+                Item::Go(Page::Words) => {
+                    if !p.missing.is_empty() && !v.choices.word.is_empty() {
+                        hint = Some(p.missing.clone());
+                        problem = true;
+                    }
+                    "Wake word".into()
+                }
+                Item::Destination => "Send speech to".into(),
+                Item::When(0) => {
+                    hint = Some("Background speech can trigger this action.".into());
+                    String::new()
+                }
                 _ => String::new(),
             };
-            if !hint.is_empty() {
-                row = row.child(
+            let row = match &button.2 {
+                Item::Threshold(-5) => {
+                    let Some((j, plus)) = iter.next() else { break };
+                    hint = Some("Higher values give fewer false starts.".into());
+                    s.setting("Sensitivity").child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.speech_button(i, button, None, cx))
+                            .child(format!("{:.2}", f32::from(v.choices.cutoff) / 100.))
+                            .child(self.speech_button(j, plus, None, cx)),
+                    )
+                }
+                Item::Stopp => {
+                    block = block.child(s.group("Phrases"));
+                    s.setting("Interrupt with stopp")
+                        .child(self.speech_button(i, button, None, cx))
+                }
+                Item::Go(Page::Edit(index)) if *index == v.choices.rows.len() => {
+                    if !v.choices.rows.is_empty() {
+                        block = block.child(s.group("Phrases"));
+                    }
                     div()
-                        .text_size(s.ui(12.))
-                        .text_color(rgb(0xaec2d5))
-                        .child(hint),
+                        .flex()
+                        .justify_end()
+                        .py_1()
+                        .child(self.speech_button(i, button, None, cx))
+                }
+                Item::Go(Page::Edit(index)) => {
+                    let mut cells = vec![(i, button.clone())];
+                    cells.extend(iter.by_ref().take(4));
+                    self.phrase_row(cells, *index == 0, narrow, cx)
+                }
+                Item::Go(Page::Words)
+                    if v.listener.override_value.is_some() && !v.choices.word.is_empty() =>
+                {
+                    let value = v.listener.override_value.unwrap_or_default();
+                    div()
+                        .child(self.speech_button(i, button, Some(label), cx))
+                        .child(
+                            s.setting("Sensitivity")
+                                .child(s.hint().child(format!("{value:?} from wake file"))),
+                        )
+                }
+                _ if !label.is_empty() => {
+                    div().child(self.speech_button(i, button, Some(label), cx))
+                }
+                _ => div().py_1().child(self.speech_button(i, button, None, cx)),
+            };
+            block = block.child(row);
+            if let Some(text) = hint {
+                block = block.child(
+                    s.hint()
+                        .pb_1()
+                        .when(problem, |r| r.text_color(rgb(0xffbc83)))
+                        .child(text),
                 );
             }
-            if matches!(item, Item::Go(Page::Edit(_))) {
-                row = row.mt_2().border_t_1().border_color(rgb(0x425264)).pt_2();
-            }
-            list = list.child(
-                row.child(
-                    div()
-                        .id(name.clone())
-                        .role(if selected.is_some() {
-                            gpui::Role::ListBoxOption
-                        } else {
-                            gpui::Role::Button
-                        })
-                        .when_some(selected, gpui::StatefulInteractiveElement::aria_selected)
-                        .aria_label(name)
-                        .bg(rgb(if i == p.index { 0x30547b } else { 0x27394d }))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgb(0x394961)))
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .child(label)
-                        .on_click(cx.listener(move |d, _, _, cx| d.speech_item(item.clone(), cx))),
-                ),
-            );
+            list = list.child(block);
         }
         page.child(list)
     }
@@ -856,5 +1069,22 @@ impl Desktop {
             )
             .with_priority(8),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_names_keep_case_and_hide_model_versions() {
+        assert_eq!(readable("hey_jarvis_v0.1.onnx"), "Hey Jarvis");
+        assert_eq!(readable("Hey_McQueen.onnx"), "Hey McQueen");
+        assert_eq!(readable("Hey_CJ.onnx"), "Hey CJ");
+        assert_eq!(
+            model("nb-whisper-medium-q5_0.bin", Some(2_500_000)),
+            "Medium  (3 MB)"
+        );
+        assert_eq!(model("other.bin", None), "other.bin");
     }
 }

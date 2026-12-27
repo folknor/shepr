@@ -96,9 +96,11 @@ def exercise():
             tree("key:Return", "key:Escape")
             # No model or microphone is required to edit and validate rules.
             rows = tree("key:ctrl+shift+e", "until:Body font", "key:d")
-            assert "Listen for a wake word" in rows and "Stop listening" not in rows
+            assert "Listen all the time" in rows and "Stop listening" not in rows
+            assert "Add stopp" in rows and "Wake destination" not in rows
+            assert "Raise threshold" not in rows and "Lower threshold" not in rows
             gui = window.BASE / ("w-" + name) / "state/shepr-dev-client/gui"
-            rows = tree("key:Up", "key:Up", "key:Return")
+            rows = tree("key:Down", "key:Down", "key:Down", "key:Return")
             assert "Correct names" in rows
             tree("key:Return", "text:Off", "click:File triggers", "type: testword", "key:Return")
             enabled, words = json.loads((gui / "names.json").read_text())
@@ -106,7 +108,7 @@ def exercise():
             tree("click:Restore default triggers", "click:Correct names", "key:Escape")
             enabled, words = json.loads((gui / "names.json").read_text())
             assert enabled and ["testword", "File"] not in words and ["fil", "File"] in words
-            rows = tree("key:Up", "key:Return", "type:stopp", "key:Return")
+            rows = tree("key:Up", "key:Up", "key:Return")
             assert json.loads((gui / "speech.json").read_text())[4] == [[1, "stopp", 1, "interrupt"]]
             assert "Remove stopp" in rows and "Try stopp" in rows
             rows = tree("key:Up", "key:Up", "key:Up", "key:Return")
@@ -268,7 +270,7 @@ def audio():
             "key:ctrl+shift+e", "until:Body font", "key:d", "click:Speech model",
             "click:bad.bin", "text:Cannot load bad.bin", "still", "shot:rejected",
             "click:Wake word", "type:jarvis", "key:Return", "click:Wake destination",
-            "click:Listen for a wake word", "text:Listening / Turn off",
+            "click:Listen all the time", "text:Listening / Turn off",
             "key:Escape", "key:Escape", "text:Wake word /", "shot:wake",
             "text:ikke nok", "still", "shot:paste", "click:Stop listening",
             "key:ctrl+shift+e", "key:d", "key:Up", "key:Return", "type:stopp",

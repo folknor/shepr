@@ -112,6 +112,7 @@ pub(crate) struct Settings {
     find_current: bool,
     scroll: gpui::UniformListScrollHandle,
     active: Role,
+    page_scroll: gpui::ScrollHandle,
 }
 
 impl Settings {
@@ -137,6 +138,7 @@ impl Settings {
             find_current: false,
             scroll: gpui::UniformListScrollHandle::new(),
             active: Body,
+            page_scroll: Default::default(),
         }
     }
     pub(crate) fn terminal(&self) -> &Face {

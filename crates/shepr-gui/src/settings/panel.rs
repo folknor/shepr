@@ -5,6 +5,66 @@ use gpui::{Div, Keystroke, Window, div, prelude::*, rgb};
 use crate::limits::{FONT_PROBES, FONT_QUERY};
 
 impl Settings {
+    pub(crate) fn group(&self, title: &'static str) -> Div {
+        div()
+            .mt_3()
+            .pb_1()
+            .font_family(self.title())
+            .text_size(self.heading(16.))
+            .line_height(self.heading(23.))
+            .text_color(rgb(0xe2ebf6))
+            .child(title)
+    }
+    pub(crate) fn hint(&self) -> Div {
+        div()
+            .text_size(self.ui(12.))
+            .line_height(self.ui(17.))
+            .text_color(rgb(0x97acc3))
+    }
+    pub(crate) fn setting(&self, label: impl Into<SharedString>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .min_h(self.ui(39.))
+            .py_1()
+            .border_t_1()
+            .border_color(rgb(0x253446))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(rgb(0xb7c8db))
+                    .child(label.into()),
+            )
+    }
+    pub(crate) fn field(&self, focused: bool) -> Div {
+        div()
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .border_1()
+            .border_color(rgb(if focused { 0x73b4ef } else { 0x33485f }))
+            .bg(rgb(if focused { 0x213a55 } else { 0x203044 }))
+            .hover(|d| d.bg(rgb(0x304864)))
+    }
+    pub(crate) fn choice(&self, label: String) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(div().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(0x93b6d9))
+                    .child("\u{2304}"),
+            )
+    }
+
     fn search(&mut self, cx: &App) {
         self.find_current = self.query.is_empty();
         self.scroll = gpui::UniformListScrollHandle::new();
@@ -183,6 +243,8 @@ impl Desktop {
                     let reverse = k.key == "up" || k.modifiers.shift;
                     s.active =
                         [Title, Body, Terminal][(role as usize + if reverse { 2 } else { 1 }) % 3];
+                    s.page_scroll
+                        .scroll_to_item(s.problems.len() + s.active as usize + 1);
                 }
                 "left" | "-" => self.step_size(role, -1, cx),
                 "right" | "+" | "=" => self.step_size(role, 1, cx),
@@ -201,92 +263,115 @@ impl Desktop {
         cx: &Context<'_, Self>,
         action: impl Fn(&mut Self, &mut Context<'_, Self>) + 'static,
     ) -> impl IntoElement {
-        div()
+        let list = matches!(
+            name.as_str(),
+            "Title font" | "Body font" | "Terminal font" | "Microphone"
+        );
+        let subtle = name.starts_with("Reset");
+        self.settings
+            .field(false)
+            .when(subtle, |d| {
+                d.bg(rgb(0x152130))
+                    .border_color(rgb(0x152130))
+                    .text_color(rgb(0x9cb5ce))
+                    .text_size(self.settings.ui(12.))
+            })
             .id(name.clone())
             .role(gpui::Role::Button)
             .aria_label(name)
             .cursor_pointer()
-            .rounded_md()
-            .bg(rgb(0x27394d))
-            .px_2()
-            .py_1()
-            .hover(|s| s.bg(rgb(0x395574)))
-            .child(label)
+            .child(if list {
+                self.settings.choice(label)
+            } else {
+                div().truncate().child(label)
+            })
             .on_click(cx.listener(move |d, _, _, cx| action(d, cx)))
     }
 
-    fn font_rows(&self, cx: &Context<'_, Self>) -> Div {
+    fn font_rows(
+        &self,
+        mut rows: gpui::Stateful<Div>,
+        cx: &Context<'_, Self>,
+    ) -> gpui::Stateful<Div> {
         let s = &self.settings;
-        let mut rows = div().flex().flex_col().gap_2();
+        rows = rows.child(s.group("Fonts"));
         for role in [Title, Body, Terminal] {
             let name = role.name();
             let face = &s.faces[role as usize];
-            let row = div()
+
+            let size = div()
                 .flex()
-                .flex_col()
+                .items_center()
+                .justify_end()
                 .gap_1()
+                .flex_none()
+                .child(self.control(
+                    format!("Decrease {name} size"),
+                    "-".into(),
+                    cx,
+                    move |d, cx| d.step_size(role, -1, cx),
+                ))
+                .child(
+                    div()
+                        .id(format!("{name}-size"))
+                        .role(gpui::Role::Label)
+                        .aria_label(format!("{name} size"))
+                        .aria_value(format!("{} px", face.size))
+                        .text_center()
+                        .w(s.ui(50.))
+                        .child(format!("{} px", face.size)),
+                )
+                .child(self.control(
+                    format!("Increase {name} size"),
+                    "+".into(),
+                    cx,
+                    move |d, cx| d.step_size(role, 1, cx),
+                ))
+                .child(self.control(
+                    format!("Reset {name} size"),
+                    "Reset".into(),
+                    cx,
+                    move |d, cx| d.set_font(role, Change::Size(role.default_size()), cx),
+                ));
+            let family = div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(self.control(
+                    format!("{name} font"),
+                    face.requested.clone(),
+                    cx,
+                    move |d, cx| d.pick(role, cx),
+                )))
+                .child(self.control(
+                    format!("Reset {name} font"),
+                    "Reset".into(),
+                    cx,
+                    move |d, cx| d.set_font(role, Change::Family(FAMILY.into()), cx),
+                ));
+            let row = div()
                 .rounded_md()
-                .p_2()
-                .when(s.active == role, |d| d.bg(rgb(0x1c3046)))
+                .px_1()
+                .when(s.active == role, |r| r.bg(rgb(0x1c3046)))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_none().text_color(rgb(0x9ecbff)).child(name))
-                        .child(div().flex_1().min_w_0().truncate().child(self.control(
-                            format!("{name} font"),
-                            face.requested.clone(),
-                            cx,
-                            move |d, cx| d.pick(role, cx),
-                        )))
-                        .child(self.control(
-                            format!("Reset {name} font"),
-                            "Reset".into(),
-                            cx,
-                            move |d, cx| d.set_font(role, Change::Family(FAMILY.into()), cx),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .id(format!("{name}-size"))
-                                .role(gpui::Role::Label)
-                                .aria_label(format!("{name} size"))
-                                .aria_value(format!("{} px", face.size))
-                                .child(format!("{} px", face.size)),
-                        )
-                        .child(self.control(
-                            format!("Decrease {name} size"),
-                            "-".into(),
-                            cx,
-                            move |d, cx| d.step_size(role, -1, cx),
-                        ))
-                        .child(self.control(
-                            format!("Increase {name} size"),
-                            "+".into(),
-                            cx,
-                            move |d, cx| d.step_size(role, 1, cx),
-                        ))
-                        .child(self.control(
-                            format!("Reset {name} size"),
-                            "Reset".into(),
-                            cx,
-                            move |d, cx| d.set_font(role, Change::Size(role.default_size()), cx),
-                        )),
-                )
-                .when(face.family.as_ref() != face.requested, |d| {
-                    d.child(
+                    s.setting(name).child(
                         div()
+                            .min_w_0()
+                            .w(s.ui(290.))
+                            .max_w(gpui::relative(0.73))
+                            .child(family),
+                    ),
+                )
+                .when(face.family.as_ref() != face.requested, |r| {
+                    r.child(
+                        s.hint()
                             .text_color(rgb(0xffbf83))
                             .child(format!("Unavailable. Using {FAMILY}.")),
                     )
-                });
+                })
+                .child(s.setting("Size").border_color(rgb(0x1e2e40)).child(size));
             rows = rows.child(row);
         }
         let style = self.layout.style;
@@ -295,43 +380,39 @@ impl Desktop {
             (style.explicit_small, "small", style.small),
         ] {
             if active {
-                rows = rows.child(format!("Lua overrides chrome {key} ({n} px)."));
+                rows = rows.child(
+                    s.hint()
+                        .child(format!("Lua overrides chrome {key} ({n} px).")),
+                );
             }
         }
         rows.child(
-            div()
-                .text_size(s.ui(12.))
-                .text_color(rgb(0xaec2d5))
-                .child("Up / Down select   Left / Right resize")
-                .child(div().child("Enter fonts   0 reset size")),
+            s.hint()
+                .mt_1()
+                .child("Arrows select and resize. Enter picks a font."),
         )
+        .child(s.group("Dictation"))
         .child(
-            div()
-                .border_t_1()
-                .border_color(rgb(0x354458))
-                .pt_2()
-                .font_family(s.title())
-                .text_size(s.heading(16.))
-                .child("Dictation"),
+            s.setting("Input device")
+                .child(div().max_w(gpui::relative(0.6)).child(self.control(
+                    "Microphone".into(),
+                    self.voice.microphone().into(),
+                    cx,
+                    Self::microphones,
+                ))),
         )
-        .child(self.control(
-            "Speech and phrases".into(),
-            "Speech and phrases   (D)".into(),
-            cx,
-            Self::speech_panel,
-        ))
-        .child(self.control(
-            "Microphone".into(),
-            format!("Mic   {}", self.voice.microphone()),
-            cx,
-            Self::microphones,
-        ))
-        .child(self.control(
+        .child(s.setting("Language").child(self.control(
             "Dictation language".into(),
-            format!("Language   {}", self.voice.language()),
+            self.voice.language().into(),
             cx,
             Self::switch_language,
-        ))
+        )))
+        .child(s.setting("Voice settings").child(self.control(
+            "Speech and phrases".into(),
+            "Speech and phrases   D  >".into(),
+            cx,
+            Self::speech_panel,
+        )))
     }
 
     fn samples(&self, role: Role, cx: &Context<'_, Self>) -> Div {
@@ -433,12 +514,13 @@ impl Desktop {
             "Done"
         };
         let mut card = div()
-            .w(px(420.).max(s.ui(360.)))
+            .w(px(508.).max(s.ui(440.)))
             .max_w_full()
             .h_full()
             .flex()
             .flex_col()
             .p_3()
+            .pb(px(12.) + self.indicator_height())
             .gap_2()
             .bg(rgb(0x152130))
             .border_l_1()
@@ -469,13 +551,14 @@ impl Desktop {
         } else {
             let mut content = div()
                 .id("settings-page")
+                .track_scroll(&s.page_scroll)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll();
             for problem in &s.problems {
                 content = content.child(div().text_color(rgb(0xffbf83)).child(problem.clone()));
             }
-            card = card.child(content.child(self.font_rows(cx)));
+            card = card.child(self.font_rows(content, cx));
         }
         let overlay = div()
             .absolute()
