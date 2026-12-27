@@ -122,6 +122,9 @@ export default class Preview {
         const tile = await snap('tiled');
         if (tile.width * 2 !== max.width || tile.height !== max.height)
             throw Error('tile failed');
+        key(29, 1); key(42, 1); tap(37); key(42, 0); key(29, 0); // Meters
+        await wait(3500);
+        await snap('meters');
         file('done').create(0, null).close(null);
         await click(tile.x + tile.width - 18, tile.y + 14);
     }
