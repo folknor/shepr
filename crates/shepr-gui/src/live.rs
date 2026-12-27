@@ -383,6 +383,12 @@ pub(super) struct Live {
     reset: bool,
 }
 
+impl Live {
+    pub(super) fn is_default(&self) -> bool {
+        self.active == "default"
+    }
+}
+
 pub(super) fn initial() -> (Layout, Live, Source) {
     let viewport = opening_size();
     let source = Files::local().and_then(|files| files.read());

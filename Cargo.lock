@@ -5207,6 +5207,7 @@ dependencies = [
  "shepr-test-support",
  "shepr-voice",
  "tokio",
+ "unicode-segmentation",
 ]
 
 [[package]]

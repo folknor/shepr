@@ -29,6 +29,7 @@ shepr-term = { path = "../shepr-term" }
 shepr-termio = { path = "../shepr-termio" }
 shepr-voice = { path = "../shepr-voice" }
 tokio = { workspace = true, features = ["net"] }
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 shepr-test-support = { path = "../shepr-test-support" }

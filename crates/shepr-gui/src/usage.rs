@@ -279,7 +279,9 @@ pub(super) fn usage(
 ) -> impl IntoElement {
     div()
         .id("usage")
-        .size_full()
+        .w_full()
+        .max_h_full()
+        .min_h_0()
         .track_scroll(scroll)
         .overflow_y_scroll()
         .when(style.strip, |d| {

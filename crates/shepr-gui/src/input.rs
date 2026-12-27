@@ -92,6 +92,25 @@ impl Desktop {
             .map_or_else(String::new, |keys| keys.window_label(action))
     }
 
+    pub(crate) fn speech_hint(&self) -> Option<String> {
+        for (action, verb) in [("speech", "Hold"), ("toggle_speech", "Tap")] {
+            let label = self.shortcut_label(action);
+            if let Some(key) = label.split(" / ").find(|key| !key.is_empty()) {
+                let mut initial = true;
+                let key: String = key
+                    .chars()
+                    .map(|c| {
+                        let ch = if initial { c.to_ascii_uppercase() } else { c };
+                        initial = matches!(c, '+' | ' ');
+                        ch
+                    })
+                    .collect();
+                return Some(format!("{verb} {key} to speak"));
+            }
+        }
+        None
+    }
+
     fn send_input(&self, event: WindowInput) {
         if self.pane_input()
             && let Some(surface) = self.painted.borrow().as_ref()
@@ -179,6 +198,9 @@ impl Desktop {
                     self.send_input(WindowInput::Key(key.clone()));
                     self.send_input(WindowInput::Key(key));
                 }
+                if self.master.open {
+                    self.consumed_keys.insert(k.key.clone(), false);
+                }
                 self.prefix = !self.prefix;
             }
             cx.stop_propagation();
@@ -191,7 +213,9 @@ impl Desktop {
         {
             if kind != Kind::Release {
                 self.prefix = false;
-                self.master.navigate_transcript(name, cx);
+                if commands::master_command(name) {
+                    self.master.navigate_transcript(name, cx);
+                }
             }
             cx.stop_propagation();
             return;
@@ -202,7 +226,9 @@ impl Desktop {
         {
             if kind == Kind::Press {
                 self.prefix = false;
-                self.local_command(name, window, cx);
+                if !self.master.open || commands::master_command(name) {
+                    self.local_command(name, window, cx);
+                }
             }
             cx.stop_propagation();
             return;
@@ -210,23 +236,49 @@ impl Desktop {
         if self.prefix {
             if kind == Kind::Press {
                 self.prefix = false;
+                if self.master.open {
+                    self.consumed_keys.insert(k.key.clone(), false);
+                }
                 if let Some(keys) = &self.display.nav.bindings
                     && let Some(k) = key(k, kind)
                     && let Some(action) =
                         shepr_termio::input::resolve_prefix_binding(&keys.keybinds, &k)
-                    && let Some(dest) = self.display.destination()
+                    && (!self.master.open || commands::master_navigation(action))
+                    && let Some(dest) = self.display.destination().cloned()
                 {
-                    let _result = self.actions.send(Action::Dispatch(WindowAction::Binding(
-                        dest.clone(),
-                        action,
-                    )));
+                    if self.master.open {
+                        self.show_master(false, cx);
+                    }
+                    let _result = self
+                        .actions
+                        .send(Action::Dispatch(WindowAction::Binding(dest, action)));
                 }
             }
             cx.stop_propagation();
             return;
         }
         if self.master.open {
-            if k.key == "escape" && kind == Kind::Press {
+            // Window and transcript commands have already run. Reserve
+            // shell shortcuts without dispatching to a hidden destination.
+            if let Some(keys) = &self.display.nav.bindings
+                && let Some(action) = key(k, Kind::Press).and_then(|key| {
+                    shepr_termio::input::resolve_direct_binding(&keys.keybinds, &key)
+                })
+                && !(action == shepr_termio::input::KeybindAction::Zoom
+                    && k.key == "z"
+                    && m == (Mods::CONTROL | Mods::SHIFT))
+            {
+                if kind == Kind::Press {
+                    self.consumed_keys.insert(k.key.clone(), false);
+                }
+            } else if !self.marked.is_empty() && kind != Kind::Release {
+                if let Some(text) = &k.key_char {
+                    self.commit(text, cx);
+                } else if k.key == "escape" {
+                    self.marked.clear();
+                    cx.notify();
+                }
+            } else if k.key == "escape" && kind == Kind::Press {
                 self.show_master(false, cx);
             } else if kind != Kind::Release
                 && !(matches!(k.key.as_str(), "c" | "v")
@@ -430,7 +482,11 @@ impl EntityInputHandler for Desktop {
     }
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(text) = item.text() {
-            if self.usage_detail.is_some() || self.master.open || self.menus.open() {
+            if self.master.open && self.usage_detail.is_none() && !self.menus.open() {
+                self.marked.clear();
+                self.master.paste(&text);
+                cx.notify();
+            } else if self.usage_detail.is_some() || self.menus.open() {
                 self.commit(&text, cx);
             } else {
                 self.send_input(WindowInput::Paste(text));

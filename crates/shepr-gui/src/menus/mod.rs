@@ -20,6 +20,18 @@ enum Run {
     Navigation,
 }
 
+impl Run {
+    fn allowed_in_master(&self) -> bool {
+        use crate::input::commands::{master_command, master_navigation};
+        match self {
+            Self::Local(name) | Self::Transcript(name) => master_command(name),
+            Self::Shell(command) => master_navigation(command.binding()),
+            Self::Index(action) => master_navigation(*action),
+            Self::Navigation => false,
+        }
+    }
+}
+
 struct Command {
     label: String,
     keys: String,
@@ -142,6 +154,9 @@ fn matches_query(label: &str, keys: &str, query: &str) -> bool {
 impl Desktop {
     fn disabled(&self, index: usize) -> Option<&'static str> {
         let command = self.menus.commands.get(index)?;
+        if self.master.open && !command.action.allowed_in_master() {
+            return Some("Return to the workspace first");
+        }
         let (spaces, panes, agents) = self.display.nav.command_counts();
         match &command.action {
             Run::Shell(shell) => {
@@ -665,6 +680,53 @@ mod tests {
         let width = |l: &Layout| crate::Plan::new(l, viewport, true, true).panes.size.width;
         assert_eq!(width(&compact_layout(&layout)), viewport.width);
         assert_eq!(width(&layout), px(350.));
+    }
+
+    #[test]
+    fn master_only_allows_reviewed_commands() {
+        let root = std::path::Path::new("/nonexistent/shepr-test-config");
+        let paths = shepr_paths::AppPaths::rooted_at(root, Some(root), None).expect("paths");
+        let config = shepr_config::ValidatedClientConfig::validate(
+            &shepr_config::ClientConfig::default(),
+            None,
+            paths,
+        )
+        .expect("defaults");
+        for command in Command::list(&config.window_keys) {
+            let expected = matches!(
+                command.label.as_str(),
+                "Commands and shortcuts"
+                    | "Toggle Master"
+                    | "Next connected machine"
+                    | "Next blocked agent"
+                    | "Copy selection"
+                    | "Paste clipboard"
+                    | "Save window picture"
+                    | "Account limits"
+                    | "Restore default layout"
+                    | "Speak here (hold or double tap)"
+                    | "Speak to Master (hold or double tap)"
+                    | "Toggle hands-free speech"
+                    | "Toggle hands-free Master speech"
+                    | "Switch dictation language"
+                    | "Choose microphone"
+                    | "Previous Master question"
+                    | "Next Master question"
+                    | "Start of Master transcript"
+                    | "Latest Master message"
+                    | "previous workspace"
+                    | "next workspace"
+            ) || command.label.starts_with("Switch to workspace ");
+            assert_eq!(
+                command.action.allowed_in_master(),
+                expected,
+                "{}",
+                command.label
+            );
+        }
+        assert!(!Run::Index(KeybindAction::FocusAgent(0)).allowed_in_master());
+        assert!(!Run::Local("future").allowed_in_master());
+        assert!(!Run::Transcript("future").allowed_in_master());
     }
 
     #[test]

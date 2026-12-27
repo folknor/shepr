@@ -81,6 +81,24 @@ impl Desktop {
         let add = target.clone();
         let gap = div()
             .id("tab-gap")
+            // Wrap the hint out of sight when it cannot fit beside a
+            // tab-sized grip. Both children remain part of the click target.
+            .flex()
+            .flex_wrap()
+            .overflow_hidden()
+            .when_some(self.speech_hint(), |gap, hint| {
+                gap.child(div().flex_grow(1.).min_w(px(38.)).h_full())
+                    .child(
+                        crate::sidebar::muted(self.layout.style)
+                            .flex_none()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .pr_2()
+                            .whitespace_nowrap()
+                            .child(hint),
+                    )
+            })
             .flex_1()
             .min_w_0()
             .h_full()

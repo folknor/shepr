@@ -59,6 +59,7 @@ impl Desktop {
         cx: &mut Context<'_, Self>,
     ) {
         if !window.is_window_active() {
+            self.consumed_keys.clear();
             self.voice.interrupted();
             return;
         }

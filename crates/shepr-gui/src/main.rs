@@ -35,6 +35,8 @@ enum TitleGesture {
 
 struct Desktop {
     prefix: bool,
+    // Consume repeats through key-up, including X11 synthetic presses.
+    consumed_keys: std::collections::HashMap<String, bool>,
     title_gesture: std::rc::Rc<std::cell::Cell<TitleGesture>>,
     opening: Option<sidebar::Opening>,
     usage_detail: Option<usize>,
@@ -98,6 +100,7 @@ impl Desktop {
             let active = window.is_window_active();
             if !active {
                 this.prefix = false;
+                this.consumed_keys.clear();
                 this.voice.interrupted();
                 this.marked.clear();
                 cx.notify();
@@ -149,6 +152,7 @@ impl Desktop {
                         {
                             this.secret.clear();
                             this.prefix = false;
+                            this.consumed_keys.clear();
                             this.voice.interrupted();
                             this.marked.clear();
                             this.painted.replace(None);
@@ -171,6 +175,7 @@ impl Desktop {
         .detach();
         Self {
             prefix: false,
+            consumed_keys: Default::default(),
             voice: voice::Dictation::new(),
             title_gesture: Default::default(),
             opening: None,
@@ -365,7 +370,16 @@ impl Desktop {
         }
         let feedback = self.dictation_feedback(plan.panes, &metrics, cx);
         let mut startup = true;
-        for (widget, bounds) in plan.widgets {
+        // In the default column let GPUI measure the wrapped limits and
+        // give the remaining height to the list. Custom Lua sizes stand.
+        let stacked = self.live.is_default() && !self.display.accounts.is_empty();
+        for (widget, mut bounds) in plan.widgets {
+            if stacked && widget == Widget::Usage {
+                continue;
+            }
+            if stacked && widget == Widget::Sidebar {
+                bounds.size.height = viewport.height - bounds.top();
+            }
             if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
                 continue;
             }
@@ -373,7 +387,21 @@ impl Desktop {
             let child = match widget {
                 Widget::Sidebar | Widget::Agents | Widget::Machines | Widget::Workspaces => {
                     let scroll = self.scrolls.entry(widget).or_default().clone();
-                    d.child(self.sidebar(cx, widget, &scroll))
+                    let list = self.sidebar(cx, widget, &scroll);
+                    if stacked && widget == Widget::Sidebar {
+                        d.flex()
+                            .flex_col()
+                            .child(div().flex_1().min_h(px(68.)).child(list))
+                            .child(usage::usage(
+                                self.shortcut_label("limits"),
+                                &self.display.accounts,
+                                style,
+                                self.scrolls.entry(Widget::Usage).or_default(),
+                                cx,
+                            ))
+                    } else {
+                        d.child(list)
+                    }
                 }
                 Widget::Tabs => d.child(self.tabs(bounds.size.width, cx)),
                 Widget::Usage => d.child(usage::usage(

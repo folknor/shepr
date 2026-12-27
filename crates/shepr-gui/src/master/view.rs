@@ -414,28 +414,32 @@ impl Desktop {
                 Event::Held { .. } | Event::Continued | Event::Report { .. } => return div(),
             };
             let mut message = block().group("message").child(body);
+            let mut footer = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(matches!(event, Event::Owner { .. }), Div::justify_end);
             if let Some(time) = t.time(i).and_then(local_time) {
                 let short = time.strftime("%H:%M").to_string();
                 let full = time.strftime("%Y-%m-%d %H:%M:%S %:z").to_string();
-                message = message.child(
-                    div()
-                        .flex()
-                        .when(matches!(event, Event::Owner { .. }), Div::justify_end)
-                        .child(
-                            muted(style)
-                                .id(("time", i))
-                                .text_size(px(11.))
-                                .line_height(px(15.))
-                                .when(latest.map(|n| t.end - t.events.len() + n) != Some(i), |d| {
-                                    d.opacity(0.).group_hover("message", |s| s.opacity(1.))
-                                })
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| crate::sidebar::Hint(full.clone())).into()
-                                })
-                                .child(short),
-                        ),
+                footer = footer.child(
+                    muted(style)
+                        .id(("time", i))
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .when(latest.map(|n| t.end - t.events.len() + n) != Some(i), |d| {
+                            d.opacity(0.).group_hover("message", |s| s.opacity(1.))
+                        })
+                        .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(full.clone())).into())
+                        .child(short),
                 );
             }
+            if matches!(event, Event::Answer { .. })
+                && let Some(answer) = t.answers.borrow().get(&i)
+            {
+                footer = footer.child(answer.copy_button(i, style, cx));
+            }
+            message = message.child(footer);
             return list.child(message);
         }
         if !t.stream.is_empty() {
@@ -568,100 +572,9 @@ impl Desktop {
             }
             root = root.child(bar);
         }
-        let entity = cx.entity();
-        let focus = self.focus.clone();
-        let empty = t.draft.is_empty() && self.marked.is_empty();
-        // Keep a final line for the caret even after a trailing newline.
-        let preview = self.voice.preview(&t.id).filter(|_| empty);
-        let text = if let Some(words) = preview {
-            words.to_owned()
-        } else if empty && self.reviewing() {
-            "Reply yes or no".to_owned()
-        } else if empty {
-            "Message the master...".to_owned()
-        } else {
-            format!(
-                "{}{}{} ",
-                &t.draft[..t.caret],
-                self.marked,
-                &t.draft[t.caret..]
-            )
-        };
-        let editor_value = text.clone();
-        let text = gpui::StyledText::new(text);
-        let layout = text.layout().clone();
-        let hit = layout.clone();
-        let caret = t.caret + self.marked.len();
-        // Interim words are a one-line placeholder, never editor input.
-        // The real caret and scroll position stay untouched.
-        let scroll = t.editor.clone();
-        let showing_preview = preview.is_some();
-
-        let editor = div()
-            .id(if showing_preview { "preview" } else { "draft" })
-            .role(gpui::Role::TextInput)
-            .aria_label("Message")
-            .aria_value(editor_value)
-            .when_else(
-                showing_preview,
-                |d| {
-                    d.overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_start()
-                },
-                |d| d.track_scroll(&scroll).overflow_y_scroll(),
-            )
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                    if this.marked.is_empty() {
-                        let index = hit
-                            .index_for_position(e.position)
-                            .unwrap_or_else(std::convert::identity);
-                        let m = &mut this.master;
-                        let chat = &mut m.chat;
-                        chat.caret = super::repair_caret(&chat.draft, index.min(chat.draft.len()));
-                        cx.notify();
-                    }
-                }),
-            )
-            .cursor(gpui::CursorStyle::IBeam)
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .max_h(px(if self.reviewing() { 44. } else { 132. }))
-            .when(empty, |d| d.text_color(rgb(style.muted)))
-            .child(text)
-            .child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        let mut input = bounds;
-                        if !showing_preview && let Some(pos) = layout.position_for_index(caret) {
-                            input =
-                                gpui::Bounds::new(pos, gpui::size(px(2.), layout.line_height()));
-                            window.paint_quad(gpui::fill(input, rgb(0x89d7ff)));
-                            let view = scroll.bounds();
-                            let dy = (view.top() - input.top()).max(px(0.))
-                                - (input.bottom() - view.bottom()).max(px(0.));
-                            let offset = scroll.offset();
-                            let y = (offset.y + dy).clamp(-scroll.max_offset().y, px(0.));
-                            if y != offset.y && view.size.height >= input.size.height {
-                                scroll.set_offset(gpui::point(offset.x, y));
-                                window.on_next_frame(|w, _| w.refresh());
-                            }
-                        }
-                        window.handle_input(
-                            &focus,
-                            gpui::ElementInputHandler::new(input, entity),
-                            cx,
-                        );
-                    },
-                )
-                .absolute()
-                .size_full(),
-            );
-        let ready = m.runtime.held.is_none()
+        let editor = self.draft_box(style, cx);
+        let ready = self.marked.is_empty()
+            && m.runtime.held.is_none()
             && m.error.is_empty()
             && (!self.reviewing() || t.review_page >= t.review_last.get())
             && t.submitted.is_none()
@@ -683,7 +596,7 @@ impl Desktop {
                     })),
             );
         }
-        let mut footer = div().mt_1();
+        let mut footer = div().flex_1().min_w_0();
         let runtime = !m.runtime.directory.is_empty();
         if runtime {
             let report = &m.runtime.report;
@@ -792,12 +705,17 @@ impl Desktop {
                                 })
                                 .child("Send")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.master.send();
+                                    if this.marked.is_empty() { this.master.send(); }
                                     cx.notify();
                                 })),
                         ),
                 )
-                .child(footer),
+                .child(
+                    line().mt_1().items_start().child(footer)
+                        .when_some(self.speech_hint(), |d, hint| {
+                            d.child(muted(style).flex_none().max_w_full().child(hint))
+                        }),
+                ),
         )
     }
 }

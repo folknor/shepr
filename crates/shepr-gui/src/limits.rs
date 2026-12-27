@@ -12,6 +12,9 @@ pub(crate) const LAYOUT_ACK: Duration = Duration::from_secs(2);
 pub(crate) const LAYOUT_RETRY: Duration = Duration::from_millis(50);
 pub(crate) const MASTER_STREAM: Duration = Duration::from_millis(100);
 pub(crate) const MASTER_IDLE: Duration = Duration::from_secs(2);
+pub(crate) const TYPING_PAUSE: Duration = Duration::from_secs(1);
+pub(crate) const DRAFT_HISTORY_STEPS: usize = 100;
+pub(crate) const DRAFT_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const COMMAND_QUERY: usize = 48;
 pub(crate) const MIC_SCAN: Duration = Duration::from_secs(4);
 pub(crate) const MIC_NODE_BYTES: usize = 2 * 1024 * 1024;
@@ -31,6 +34,7 @@ pub(crate) const MASTER_ROW_HEIGHT: f32 = 80.;
 pub(crate) const MASTER_CACHE_PAGES: usize = 12;
 pub(crate) const MASTER_PREVIEW_CHARS: usize = 180;
 pub(crate) const MASTER_BAR_VISIBLE: Duration = Duration::from_millis(750);
+pub(crate) const MASTER_COPY_NOTICE: Duration = Duration::from_millis(1400);
 
 pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
 pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);

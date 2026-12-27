@@ -10,6 +10,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 type Key = (usize, usize);
 type Position = (Key, usize);
 pub(super) type Runs = Vec<(Range<usize>, HighlightStyle)>;
+pub(super) type Strikes = Vec<(Range<usize>, &'static str)>;
 pub(super) type Links = Vec<(Range<usize>, String)>;
 
 #[derive(Default)]
@@ -19,9 +20,15 @@ pub(super) struct Selection {
     pub text: String,
 }
 
+// Reserve inline space in the shaped string only. The button sticks
+// to its label and has no bytes in the logical selection.
+const SLOT: &str = "\u{a0}\u{a0}";
+
 struct Target {
     key: Key,
     layout: TextLayout,
+    strikes: Strikes,
+    slots: Vec<usize>,
     visible: Option<Rc<std::cell::Cell<bool>>>,
     text: String,
     separator: &'static str,
@@ -46,7 +53,7 @@ impl Document {
         event: usize,
         text: String,
         runs: Runs,
-        links: Links,
+        (mut links, strikes): (Links, Strikes),
         separator: &'static str,
         selection: &Selection,
     ) -> Div {
@@ -57,11 +64,31 @@ impl Document {
             .map_or(0, |t| t.key.1 + 1);
         let key = (event, part);
         let range = selection.range(key, &text);
-        let styled =
-            StyledText::new(text.clone()).with_highlights(highlights(text.len(), runs, range));
+        let mut runs = highlights(text.len(), runs, range);
+        let mut display = String::new();
+        let mut slots = Vec::new();
+        let mut pos = 0;
+        for (r, _) in &mut runs {
+            let shift = links.partition_point(|(link, _)| link.end <= r.start) * SLOT.len();
+            r.start += shift;
+            r.end += shift;
+        }
+        for (r, _) in &mut links {
+            let shift = slots.len() * SLOT.len();
+            display.push_str(&text[pos..r.end]);
+            pos = r.end;
+            slots.push(display.len());
+            display.push_str(SLOT);
+            r.start += shift;
+            r.end += shift;
+        }
+        display.push_str(&text[pos..]);
+        let styled = StyledText::new(display).with_highlights(runs);
         let target = Target {
             key,
             layout: styled.layout().clone(),
+            strikes,
+            slots,
             visible: None,
             text,
             separator,
@@ -71,14 +98,20 @@ impl Document {
             self.targets.push(target);
             return body.child(styled);
         }
-        let nodes = self.accessible.then(|| {
-            let labels = links
-                .iter()
-                .map(|(r, _)| (r.clone(), target.text[r.clone()].to_owned()))
-                .collect();
-            link_nodes(key, styled.layout().clone(), labels)
-        });
+        let labels = links
+            .iter()
+            .enumerate()
+            .map(|(i, (r, url))| {
+                let shift = i * SLOT.len();
+                let label = self
+                    .accessible
+                    .then(|| target.text[r.start - shift..r.end - shift].to_owned());
+                (r.clone(), label, url.clone())
+            })
+            .collect();
+        let nodes = link_nodes(key, styled.layout().clone(), labels);
         self.targets.push(target);
+        links.retain(|(_, url)| super::markdown::web(url));
         let ranges = links.iter().map(|(r, _)| r.clone()).collect();
         let destinations: Vec<_> = links.iter().map(|(_, url)| url.clone()).collect();
         body.relative()
@@ -94,11 +127,22 @@ impl Document {
                         Some(cx.new(|_| crate::sidebar::Hint(url.clone())).into())
                     }),
             )
-            .children(nodes)
+            .child(nodes)
     }
 
     pub(super) fn plain(&mut self, event: usize, text: String, selection: &Selection) -> Div {
-        self.text(event, text, vec![], vec![], "\n", selection)
+        self.text(event, text, vec![], Default::default(), "\n", selection)
+    }
+
+    pub(super) fn code(&mut self, event: usize, code: &str, selection: &Selection) -> Div {
+        // The newline before the closing fence terminates the final line.
+        // Shape only visible lines, but keep the terminator for copying.
+        let visible = code.strip_suffix('\n').unwrap_or(code);
+        let body = self.plain(event, visible.to_owned(), selection);
+        if let Some(target) = self.targets.last_mut() {
+            target.text.push_str(&code[visible.len()..]);
+        }
+        body
     }
 
     pub(super) fn fixed_lines(
@@ -185,6 +229,7 @@ impl Document {
         root.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                this.master.chat.deselect();
                 let s = &mut this.master.chat.selection;
                 let down = down.borrow();
                 *s = Selection::default();
@@ -196,7 +241,7 @@ impl Document {
                             .layout
                             .index_for_position(e.position)
                             .unwrap_or_else(|i| i);
-                        unit(&t.text, i, e.click_count >= 3)
+                        unit(&t.text, t.logical(i), e.click_count >= 3)
                     } else {
                         let i = t.caret(e.position);
                         i..i
@@ -227,20 +272,61 @@ impl Document {
 fn link_nodes(
     (event, part): Key,
     layout: TextLayout,
-    labels: Vec<(Range<usize>, String)>,
+    labels: Vec<(Range<usize>, Option<String>, String)>,
 ) -> impl IntoElement {
     gpui::canvas(
         move |_, window, cx| {
             let mut nodes = Vec::new();
             // InteractiveText owns clicks and selection. Give each link
             // its own hit location on the first line of its label.
-            for (range, label) in labels {
+            for (range, label, url) in labels {
                 let Some(start) = layout.position_for_index(range.start) else {
                     continue;
                 };
                 let Some(end) = layout.position_for_index(range.end) else {
                     continue;
                 };
+                let mut button = div()
+                    .id(format!("copy-link-{event}-{part}-{}", range.start))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Copy link {url}"))
+                    .cursor_pointer()
+                    .w(gpui::px(16.))
+                    .h(layout.line_height())
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .opacity(0.7)
+                    .hover(|d| d.opacity(1.))
+                    .child(
+                        div()
+                            .size(gpui::px(9.))
+                            .border_1()
+                            .border_color(rgb(0xa6bfd9))
+                            .child(
+                                div()
+                                    .ml(gpui::px(2.))
+                                    .mt(gpui::px(2.))
+                                    .size(gpui::px(9.))
+                                    .border_1()
+                                    .border_color(rgb(0xa6bfd9))
+                                    .bg(rgb(0x111820)),
+                            ),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    })
+                    .into_any_element();
+                button.prepaint_as_root(
+                    end,
+                    layout.bounds().size.map(gpui::AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                nodes.push(button);
+                let Some(label) = label else { continue };
                 let right = if start.y == end.y {
                     end.x
                 } else {
@@ -277,6 +363,14 @@ fn link_nodes(
 }
 
 impl Target {
+    fn logical(&self, index: usize) -> usize {
+        let count = self.slots.partition_point(|&start| start < index);
+        if count == 0 {
+            return index;
+        }
+        index.max(self.slots[count - 1] + SLOT.len()) - count * SLOT.len()
+    }
+
     fn caret(&self, p: Point<Pixels>) -> usize {
         let mut origin = self.layout.bounds().origin;
         if p.y < origin.y {
@@ -290,7 +384,7 @@ impl Target {
                 let i = line
                     .closest_index_for_position(p - origin, height)
                     .unwrap_or_else(|i| i);
-                return (offset + i).min(self.text.len());
+                return self.logical(offset + i).min(self.text.len());
             }
             offset += line.len() + 1;
             origin.y = end;
@@ -326,7 +420,19 @@ impl Selection {
                         "\n\n"
                     });
                 }
-                self.text.push_str(&t.text[r]);
+                // Preserve the delimiters formerly visible in the reply
+                // when copying a whole strike, including mixed styles.
+                let mut start = r.start;
+                for (span, marker) in &t.strikes {
+                    if start <= span.start && span.end <= r.end {
+                        self.text.push_str(&t.text[start..span.start]);
+                        self.text.push_str(marker);
+                        self.text.push_str(&t.text[span.clone()]);
+                        self.text.push_str(marker);
+                        start = span.end;
+                    }
+                }
+                self.text.push_str(&t.text[start..r.end]);
                 prev = Some(t.key.0);
             }
         }
@@ -404,6 +510,32 @@ mod tests {
         assert_eq!(&text[unit(text, 6, false)], "blå");
         assert_eq!(&text[unit(text, 6, true)], "blå himmel");
     }
+    #[test]
+    fn markdown_keeps_strike_markers_and_code_terminator_for_copy() {
+        let mut doc = Document::default();
+        let mut s = Selection::default();
+        let answer = super::super::markdown::parse("~~blå~~ and ~~green~~\n\n```\nlast\n\n```");
+        drop(super::super::markdown::answer(&answer, 0, &mut doc, 0, &s));
+        assert_eq!(doc.targets[0].text, "blå and green");
+        s.set(((0, 0), 0), ((0, 1), 6), &doc.targets);
+        assert_eq!(s.text, "~~blå~~ and ~~green~~\nlast\n\n");
+        s.set(((0, 0), 1), ((0, 0), 4), &doc.targets);
+        assert_eq!(s.text, "lå");
+    }
+
+    #[test]
+    fn link_buttons_do_not_enter_selections() {
+        let mut doc = Document::default();
+        let mut s = Selection::default();
+        let answer = super::super::markdown::parse("[blå](file:///a) and https://example.org end");
+        drop(super::super::markdown::answer(&answer, 0, &mut doc, 0, &s));
+        let target = &doc.targets[0];
+        assert_eq!(target.slots.len(), 2);
+        let end = target.logical(target.text.len() + SLOT.len() * 2);
+        s.set(((0, 0), 0), ((0, 0), end), &doc.targets);
+        assert_eq!(s.text, "blå and https://example.org end");
+    }
+
     #[test]
     fn reverse_drag_uses_event_keys_and_written_separators() {
         let mut s = Selection::default();

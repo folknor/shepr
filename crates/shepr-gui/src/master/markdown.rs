@@ -2,13 +2,15 @@
 //! frame and table copy order independent of column widths.
 use super::selection::{Document, Links, Runs, Selection};
 use gpui::{ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, div, prelude::*, px, rgb};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 #[derive(Default)]
 struct Text {
     body: String,
     runs: Runs,
     links: Links,
+    strikes: super::selection::Strikes,
 }
 impl Text {
     fn append(&mut self, s: &str, style: HighlightStyle) {
@@ -41,7 +43,14 @@ impl Text {
                 });
             }
         }
-        doc.text(event, self.body.clone(), runs, self.links.clone(), sep, s)
+        doc.text(
+            event,
+            self.body.clone(),
+            runs,
+            (self.links.clone(), self.strikes.clone()),
+            sep,
+            s,
+        )
     }
 }
 #[derive(Default)]
@@ -49,15 +58,91 @@ struct Block {
     text: Text,
     depth: usize,
     quotes: usize,
-    heading: bool,
+    heading: Option<HeadingLevel>,
     code: bool,
     rule: bool,
     table: Vec<Vec<Text>>,
 }
 #[derive(Default)]
-pub(super) struct Answer(Vec<Block>);
+pub(super) struct Answer(Vec<Block>, Rc<Cell<Option<Instant>>>);
+
+impl Text {
+    fn plain(&self, out: &mut String) {
+        let mut pos = 0;
+        for (range, target) in &self.links {
+            out.push_str(&self.body[pos..range.end]);
+            if self.body[range.clone()] != *target {
+                out.push_str(" (");
+                out.push_str(target);
+                out.push(')');
+            }
+            pos = range.end;
+        }
+        out.push_str(&self.body[pos..]);
+    }
+}
 
 impl Answer {
+    fn plain(&self) -> String {
+        let mut out = String::new();
+        for block in &self.0 {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            for _ in 0..block.depth {
+                out.push_str("  ");
+            }
+            block.text.plain(&mut out);
+            for (i, row) in block.table.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                for (j, cell) in row.iter().enumerate() {
+                    if j > 0 {
+                        out.push('\t');
+                    }
+                    cell.plain(&mut out);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn copy_button(
+        &self,
+        i: usize,
+        style: shepr_layout::Style,
+        cx: &gpui::Context<'_, crate::Desktop>,
+    ) -> impl IntoElement + use<> {
+        let copied = Rc::clone(&self.1);
+        let active = copied.get().is_some_and(|until| Instant::now() < until);
+        crate::sidebar::muted(style)
+            .id(("copy-reply", i))
+            .role(gpui::Role::Button)
+            .aria_label("Copy reply")
+            .cursor_pointer()
+            .hover(move |d| d.text_color(rgb(style.text)))
+            .text_size(px(11.))
+            .line_height(px(15.))
+            .child(if active { "Copied" } else { "Copy" })
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let answers = this.master.chat.answers.borrow();
+                let Some(answer) = answers.get(&i).filter(|a| Rc::ptr_eq(&a.1, &copied)) else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(answer.plain()));
+                let delay = crate::limits::MASTER_COPY_NOTICE;
+                copied.set(Some(Instant::now() + delay));
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _result = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }))
+    }
+
     pub(super) fn preview(&self) -> String {
         self.0
             .iter()
@@ -71,17 +156,51 @@ impl Answer {
     }
 }
 
-fn web(s: &str) -> bool {
+pub(super) fn web(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://"))
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
+fn target(s: &str) -> String {
+    let path = s
+        .strip_prefix("file://")
+        .or_else(|| s.strip_prefix("file:"))
+        .unwrap_or(s);
+    if !web(s)
+        && let Some((file, line)) = path.rsplit_once("#L")
+        && !line.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{file}:{line}");
+    }
+    path.to_owned()
+}
+
+fn bare(word: &str) -> bool {
+    let path = word
+        .rsplit_once(':')
+        .filter(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(word, |(path, _)| path);
+    web(word)
+        || word.starts_with("file:")
+        || (path.len() > 1
+            && (path.starts_with('/')
+                || path.starts_with("~/")
+                || path.starts_with("./")
+                || path.starts_with("../")
+                || (path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.contains('.'))
+                    && (path.contains('/') || path != word))))
+}
+
 fn prose(text: &mut Text, s: &str, style: HighlightStyle) {
     for part in s.split_inclusive(char::is_whitespace) {
         let word = part.trim_end_matches(|c: char| c.is_whitespace() || ".,!?;:)".contains(c));
-        if web(word) {
+        if bare(word) {
             let start = text.body.len();
             text.append(word, style);
-            text.links.push((start..text.body.len(), word.into()));
+            text.links.push((start..text.body.len(), target(word)));
             text.append(&part[word.len()..], style);
         } else {
             text.append(part, style);
@@ -105,8 +224,10 @@ pub(super) fn parse(text: &str) -> Answer {
         };
         a.0.push(std::mem::replace(b, next));
     };
-    let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    for e in Parser::new_ext(text, options) {
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+    let mut strike = None;
+    for (e, source) in Parser::new_ext(text, options).into_offset_iter() {
         match e {
             Event::Start(Tag::List(n)) => {
                 flush(&mut block, &mut answer);
@@ -143,7 +264,7 @@ pub(super) fn parse(text: &str) -> Answer {
                 flush(&mut block, &mut answer);
                 block.quotes = block.quotes.saturating_sub(1);
             }
-            Event::Start(Tag::Heading { .. }) => block.heading = true,
+            Event::Start(Tag::Heading { level, .. }) => block.heading = Some(level),
             Event::Start(Tag::CodeBlock(_)) => {
                 flush(&mut block, &mut answer);
                 block.code = true;
@@ -154,6 +275,27 @@ pub(super) fn parse(text: &str) -> Answer {
                     row.push(std::mem::take(&mut block.text));
                 }
             }
+            Event::Start(Tag::Strikethrough) => {
+                let marker = if text[source].starts_with("~~") {
+                    "~~"
+                } else {
+                    "~"
+                };
+                strike = Some((block.text.body.len(), marker));
+                style.strikethrough = Some(gpui::StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+            }
+            Event::End(TagEnd::Strikethrough) => {
+                if let Some((start, marker)) = strike.take() {
+                    block
+                        .text
+                        .strikes
+                        .push((start..block.text.body.len(), marker));
+                }
+                style.strikethrough = None;
+            }
             Event::Start(Tag::Strong) => style.font_weight = Some(FontWeight::BOLD),
             Event::End(TagEnd::Strong) => style.font_weight = None,
             Event::Start(Tag::Emphasis) => style.font_style = Some(FontStyle::Italic),
@@ -163,9 +305,13 @@ pub(super) fn parse(text: &str) -> Answer {
             }
             Event::End(TagEnd::Link) => {
                 if let Some((start, url)) = link.take()
-                    && web(&url)
+                    && !url.is_empty()
+                    && start < block.text.body.len()
                 {
-                    block.text.links.push((start..block.text.body.len(), url));
+                    block
+                        .text
+                        .links
+                        .push((start..block.text.body.len(), target(&url)));
                 }
             }
             Event::Code(s) => block.text.append(
@@ -310,7 +456,7 @@ pub(super) fn answer(
                         .child(content),
                 )
             } else {
-                b.text.render(doc, event, s, accent, "\n")
+                doc.code(event, &code, s)
             };
             row = row
                 .group("code")
@@ -345,8 +491,15 @@ pub(super) fn answer(
                 );
         } else {
             row = row
-                .when(b.heading, |d| {
-                    d.font_weight(FontWeight::BOLD).text_size(px(18.))
+                .when_some(b.heading, |d, level| {
+                    let size = match level {
+                        HeadingLevel::H1 => 24.,
+                        HeadingLevel::H2 => 21.,
+                        _ => 18.,
+                    };
+                    d.font_weight(FontWeight::BOLD)
+                        .text_size(px(size))
+                        .line_height(px(size + 4.))
                 })
                 .child(b.text.render(doc, event, s, accent, "\n"));
         }
@@ -390,11 +543,33 @@ mod tests {
         assert_eq!(a.0[5].table[1][1].body, "2");
     }
     #[test]
+    fn clipboard_text_uses_all_blocks_and_normalizes_targets() {
+        let reply = parse(
+            "# Report\n- **one**\n  - two\n\n| A | B |\n|---|---|\n| C | D |\n\n```rs\n  let a = 1;\n```\n\n[site](https://example.org) https://example.org/b /home/demo/lib.rs [file](file:///home/demo/main.rs:42) src/code.rs:25",
+        );
+        assert_eq!(
+            reply.plain(),
+            "Report\n- one\n  - two\nA\tB\nC\tD\n  let a = 1;\nsite (https://example.org) https://example.org/b /home/demo/lib.rs file (/home/demo/main.rs:42) src/code.rs:25"
+        );
+        let links = &reply.0.last().expect("paragraph").text.links;
+        assert_eq!(
+            links.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            [
+                "https://example.org",
+                "https://example.org/b",
+                "/home/demo/lib.rs",
+                "/home/demo/main.rs:42",
+                "src/code.rs:25"
+            ]
+        );
+    }
+
+    #[test]
     fn preserve_code_and_only_activate_web_links() {
         let a = parse(
             "```sh\n  echo test  \n\n```\n\n[good](https://example.org) https://example.org. [local](file:///foo)",
         );
         assert_eq!(a.0[0].text.body, "  echo test  \n\n");
-        assert_eq!(a.0[1].text.links.len(), 2);
+        assert_eq!(a.0[1].text.links.len(), 3);
     }
 }

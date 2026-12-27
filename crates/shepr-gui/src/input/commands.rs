@@ -26,6 +26,39 @@ pub(crate) const LOCAL: &[(&str, &str)] = &[
     ("microphone", "Choose microphone"),
 ];
 
+pub(crate) fn master_command(name: &str) -> bool {
+    matches!(
+        name,
+        "commands"
+            | "master"
+            | "next_machine"
+            | "attention"
+            | "copy"
+            | "paste"
+            | "picture"
+            | "limits"
+            | "reset_layout"
+            | "speech"
+            | "speech_master"
+            | "toggle_speech"
+            | "toggle_speech_master"
+            | "language"
+            | "microphone"
+            | "master_previous"
+            | "master_next"
+            | "master_start"
+            | "master_end"
+    )
+}
+
+pub(crate) fn master_navigation(action: shepr_termio::input::KeybindAction) -> bool {
+    use shepr_termio::input::KeybindAction as A;
+    matches!(
+        action,
+        A::PreviousWorkspace | A::NextWorkspace | A::SwitchWorkspace(_)
+    )
+}
+
 impl Desktop {
     pub(crate) fn local_command(
         &mut self,

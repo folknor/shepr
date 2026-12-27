@@ -33,6 +33,10 @@ impl WindowCommand {
         shortcut(config, config.keybinds.new_workspace.label())
     }
 
+    pub fn binding(&self) -> KeybindAction {
+        self.binding
+    }
+
     pub fn disabled_reason(
         &self,
         destination: &WindowDestination,

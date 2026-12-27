@@ -1,4 +1,5 @@
 //! Window draft and scroll position. The server owns every committed event.
+mod editor;
 mod effort;
 mod markdown;
 mod navigation;
@@ -15,7 +16,7 @@ use shepr_api::{
         master::{Command, Conversation, Event, Page, Runtime, State},
     },
 };
-use shepr_termio::text_editor::{next_caret, previous_caret, repair_caret};
+use shepr_termio::text_editor::repair_caret;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
@@ -36,6 +37,7 @@ struct Chat {
     review_last: std::cell::Cell<usize>,
     painted_approval: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     caret: usize,
+    input: editor::Editor,
     pending: bool,
     nav: navigation::Navigation,
     editor: ScrollHandle,
@@ -75,6 +77,7 @@ impl Chat {
             }
             self.draft.insert_str(0, &text);
             self.caret = repair_caret(&self.draft, self.caret + text.len());
+            self.reset_editor();
         }
     }
     fn page(&mut self, end: usize, page: Page) -> bool {
@@ -110,34 +113,6 @@ impl Chat {
         }
         self.stream = page.draft;
         true
-    }
-    fn edit(&mut self, key: &str) -> bool {
-        match key {
-            "left" => self.caret = previous_caret(&self.draft, self.caret),
-            "right" => self.caret = next_caret(&self.draft, self.caret),
-            "home" => self.caret = 0,
-            "end" => self.caret = self.draft.len(),
-            "backspace" | "delete" => {
-                let range = if key == "backspace" {
-                    previous_caret(&self.draft, self.caret)..self.caret
-                } else {
-                    self.caret..next_caret(&self.draft, self.caret)
-                };
-                let start = range.start;
-                self.draft.drain(range);
-                self.caret = repair_caret(&self.draft, start);
-            }
-            _ => return false,
-        }
-        true
-    }
-    fn insert(&mut self, text: &str) {
-        if self.draft.is_empty() {
-            self.decision_revision =
-                (self.latest() && self.state() == State::Blocked).then_some(self.end);
-        }
-        self.draft.insert_str(self.caret, text);
-        self.caret = repair_caret(&self.draft, self.caret + text.len());
     }
 }
 pub(crate) struct Master {
@@ -311,7 +286,7 @@ impl Master {
             if t.id != c.id {
                 self.navigation += 1;
                 t.clear_page();
-                t.decision_revision = None;
+                t.reset_editor();
                 t.id = c.id.clone();
                 t.pending = false;
                 if t.submitted.is_some() {
@@ -456,7 +431,11 @@ impl Master {
         {
             return self.choose_session(self.chat.end, new);
         }
+        let empty = self.chat.draft.is_empty();
         self.insert(id, text);
+        if empty && !send {
+            self.chat.decision_revision = None;
+        }
         send && self.send_at(revision)
     }
 
@@ -469,6 +448,9 @@ impl Master {
         self.chat.summary.as_ref().map(|c| c.id.clone())
     }
     pub(super) fn commit(&mut self, text: &str) {
+        self.chat.type_text(text);
+    }
+    pub(super) fn paste(&mut self, text: &str) {
         self.chat.insert(text);
     }
     fn decide(&mut self, id: &str, revision: usize, approve: bool) -> bool {
@@ -522,6 +504,7 @@ impl Master {
             chat.draft.clear();
             chat.warning.clear();
             chat.caret = 0;
+            chat.reset_editor();
             return true;
         }
         if self.runtime.held.is_some() {
@@ -549,6 +532,7 @@ impl Master {
         chat.pending = true;
         chat.warning.clear();
         chat.caret = 0;
+        chat.reset_editor();
         chat.nav.latest();
         chat.submitted = Some((revision, std::mem::take(&mut chat.draft)));
         true
@@ -574,18 +558,34 @@ impl Master {
             }
             "enter" | "return" if m.shift => chat.insert("\n"),
             "enter" | "return" if !repeat => self.send(),
-            "c" if m.control && !m.alt && !chat.selection.text.is_empty() => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(chat.selection.text.clone()));
+            "c" | "x" if m.control && !m.alt && !m.shift => {
+                let range = chat.range();
+                if !range.is_empty() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        chat.draft[range].to_owned(),
+                    ));
+                    if k.key == "x" {
+                        chat.edit("delete", false, false);
+                    }
+                } else if k.key == "c" && !chat.selection.text.is_empty() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        chat.selection.text.clone(),
+                    ));
+                }
             }
-            "v" if m.control => {
+            "v" if m.control && !m.alt => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     chat.insert(&text);
                 }
             }
-            key if chat.edit(key) => {}
+            "z" | "y" if m.control && !m.alt && !m.platform => {
+                chat.replay(m.shift || k.key == "y");
+                chat.primary(cx);
+            }
+            key if !m.alt && !m.platform && chat.edit(key, m.control, m.shift) => chat.primary(cx),
             _ if !m.control && !m.alt && !m.platform => {
                 if let Some(text) = &k.key_char {
-                    chat.insert(text);
+                    chat.type_text(text);
                 }
             }
             _ => {}
@@ -854,7 +854,9 @@ mod tests {
         assert!(!m.decide("first", 5, true));
         assert!(!m.decide("second", 4, true));
         m.chat = chat("second");
+        m.chat.painted_approval.set(Some(5));
         m.insert("second", "Nei.");
+        m.chat.painted_approval.set(None);
         m.send();
         assert!(rx.try_recv().is_err());
         m.chat.painted_approval.set(Some(5));
@@ -875,22 +877,23 @@ mod tests {
     fn edits_preserve_clusters_across_lines_and_joins() {
         let mut chat = Chat::default();
         chat.insert("e\u{301}\n\u{1f469}\u{1f4bb}");
-        chat.edit("left");
+        chat.edit("left", false, false);
         chat.insert("\u{200d}");
         assert_eq!(chat.caret, chat.draft.len());
-        chat.edit("backspace");
+        chat.edit("backspace", false, false);
         assert_eq!(chat.draft, "e\u{301}\n");
-        chat.edit("home");
-        chat.edit("right");
+        chat.edit("left", false, false);
+        chat.edit("home", false, false);
+        chat.edit("right", false, false);
         assert_eq!(chat.caret, "e\u{301}".len());
-        chat.edit("home");
-        chat.edit("delete");
+        chat.edit("home", false, false);
+        chat.edit("delete", false, false);
         assert_eq!(chat.draft, "\n");
         chat.insert("a");
-        chat.edit("end");
+        chat.edit("right", false, false);
         chat.insert("\u{301}");
-        chat.edit("left");
-        chat.edit("backspace");
+        chat.edit("left", false, false);
+        chat.edit("backspace", false, false);
         assert_eq!(chat.caret, "a\u{301}".len());
     }
 }

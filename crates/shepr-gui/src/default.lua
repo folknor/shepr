@@ -11,7 +11,7 @@ return {
         { px = rail, column = {
             { widget = "master", px = 40 },
             "sidebar",
-            { widget = "usage", px = height < 420 and 100 or 154 },
+            "usage",
         } },
         main,
     },

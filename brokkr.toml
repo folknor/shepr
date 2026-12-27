@@ -1184,7 +1184,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-gui-layer"
 from = "shepr-gui"
-allow = ["async-io", "gpui", "gpui_platform", "jiff", "png", "pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "shepr-voice", "tokio"]
+allow = ["async-io", "gpui", "gpui_platform", "jiff", "png", "pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "shepr-voice", "tokio", "unicode-segmentation"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument

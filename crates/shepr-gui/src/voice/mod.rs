@@ -121,8 +121,6 @@ pub(super) struct Dictation {
     notice: Option<(&'static str, gpui::Task<()>)>,
     // Only problems and drafts for review survive the recording.
     saved: Vec<ResultText>,
-    // Suppress repeats and the matching key-up even if modifiers lift first.
-    pressed: std::collections::HashMap<String, bool>,
 }
 
 impl Dictation {
@@ -142,7 +140,6 @@ impl Dictation {
             scroll: Default::default(),
             notice: None,
             saved: vec![],
-            pressed: Default::default(),
         }
     }
 
@@ -182,7 +179,6 @@ impl Dictation {
 
     pub(super) fn interrupted(&mut self) {
         self.gesture = Default::default();
-        self.pressed.clear();
         self.cancel();
     }
 
@@ -316,17 +312,17 @@ impl Desktop {
                 return true;
             }
         }
-        if let Some(released) = self.voice.pressed.get_mut(&k.key) {
+        if let Some(released) = self.consumed_keys.get_mut(&k.key) {
             // X11 can split the synthetic release/press pair for auto-repeat
             // across event batches. A repeat before paint rescinds release.
             *released = kind == Kind::Release;
             if *released {
                 let key = k.key.clone();
                 cx.on_next_frame(window, move |d, _, cx| {
-                    if d.voice.pressed.get(&key) != Some(&true) {
+                    if d.consumed_keys.get(&key) != Some(&true) {
                         return;
                     }
-                    d.voice.pressed.remove(&key);
+                    d.consumed_keys.remove(&key);
                     if d.voice
                         .recording
                         .as_ref()
@@ -356,7 +352,7 @@ impl Desktop {
             return true;
         }
         self.prefix = false;
-        self.voice.pressed.insert(k.key.clone(), false);
+        self.consumed_keys.insert(k.key.clone(), false);
         match action {
             Shortcut::Microphone => self.microphones(cx),
             Shortcut::Dismiss => self.voice.dismiss(),
