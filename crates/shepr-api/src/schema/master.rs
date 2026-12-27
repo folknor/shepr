@@ -142,9 +142,31 @@ pub struct AgentLink {
     pub submission: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployOperation {
+    Status,
+    Logs,
+    Preview,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "drive", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    Deployment {
+        operation: DeployOperation,
+        project: String,
+        target: String,
+    },
+    /// Constructed by the server from a successful survey. Never a model input.
+    Publish {
+        project: String,
+        target: String,
+        sha: String,
+        tree: String,
+        steps: String,
+        binding: u64,
+    },
     Layout {
         tool: LayoutTool,
     },
@@ -278,6 +300,36 @@ impl Action {
             )
         };
         match self {
+            Action::Deployment {
+                operation,
+                project,
+                target,
+            } => {
+                let verb = match operation {
+                    DeployOperation::Status => "Read deployment status",
+                    DeployOperation::Logs => "Read recent service logs",
+                    DeployOperation::Preview => {
+                        "Survey the deploy plan without changing the server"
+                    }
+                };
+                (
+                    format!("{verb} for {project} on {target} from this workstation."),
+                    None,
+                )
+            }
+            Action::Publish {
+                project,
+                target,
+                sha,
+                tree,
+                steps,
+                ..
+            } => (
+                format!(
+                    "Deploy {project} to {target} once from this workstation?\nPublished commit {sha}.\nLocal tree {tree}."
+                ),
+                Some(steps),
+            ),
             Action::Layout { tool } => {
                 let mut description = match tool {
                     LayoutTool::Inspect => "Read the local layout source, guide, backup revision and window status. No changes.".into(),

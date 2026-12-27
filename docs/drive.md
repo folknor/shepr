@@ -39,15 +39,35 @@ An idle offer queues one user message by thread ID. It may run later,
 even on resume. Queue success alone leaves acceptance unknown. Never
 resend on that basis. Manual and restored Codex sessions have no offer.
 
-A start opens a new workspace. The project is
-one directory name under the target account's `$HOME/Programs`. Normal
-symlinks work. There is no checkout or sync. Prompts take up to 4096
+A start opens a new workspace. Give one project name. Drive resolves it
+on the target with `$HOME/Programs/PROJECT` as fallback. Normal symlinks
+work. There is no checkout or sync. Prompts take up to 4096
 UTF-8 bytes and may contain tabs and newlines. Use `--` before a prompt
 beginning with a dash. Public CLI arguments can appear in process listings.
 Master pipes a private JSON argument vector to the sibling CLI on stdin.
 The remote receiver accepts only local operations. The
 target interactive Claude process still carries its tagged first prompt
 in its arguments for the lifetime of that process.
+
+## Project names
+
+Each machine's list includes a `catalog`. Its `entries` map gives the path,
+sources, directory presence and configured deploy destination and kind.
+A null path means conflicting or unsupported paths. A null presence
+means unknown. Only existing, unambiguous directories appear in `projects`.
+Use exact names. Different symlinks to the same directory agree. Other
+disagreements block starting and checking that name until resolved.
+Missing or unreadable sources appear in `catalog.unknown`. Other sources
+still work.
+
+Drive reads the target host's short hostname and its own files. It uses
+hrafnar's host project paths (absolute, ~, $HOME or ${HOME}, no arbitrary
+environment expansion), cowbell's top-level repos with host root, only
+and skip rules, and deploy's project tables and default host. Deploy
+always uses `~/Programs/PROJECT`. Dotted destinations have private identifiers
+so network addresses stay out of history. Configured destinations can exist
+without a local directory. Neither checkout proves the installed tool is
+current. Listing does no fetch, survey or sync.
 
 ## Checking a remote checkout
 
@@ -142,7 +162,7 @@ can also sound like another real project.
 The model decides what you meant and tidies the transcription. It should
 preserve your wording and limits, adding no tasks. It asks for approval
 for irreversible or public effects such as deleting untracked data,
-force pushing, publishing or deploying. Discussing those operations or
+force pushing or publishing. Deploys through Master always need approval. Discussing those operations or
 removing tracked code can run directly. This judgment depends on the
 model and can be wrong.
 
@@ -166,6 +186,43 @@ Set `master_approve_all = true` under `[session]` in `server.toml` and
 restart to approve every master tool request, including discovery and
 layout tools. A send includes waiting for its receipt. Direct drive
 commands are unchanged. See `shepr man layout`.
+
+## Deploying with Master
+
+Ask "What can I deploy from here?", "Show fern's deploy status",
+"Show the latest fern service logs" or "Deploy fern to green".
+Say the exact project and destination together for a deploy. Check the
+destination in the local catalog. Ask again with both names if Master
+cannot tell. A private destination uses its displayed identifier.
+
+Only the local server runs deploy, using its own login, tool checkout and
+project files. A remote listing describes that machine's files. It does
+not make that machine a deploy runner. The installed deploy must agree
+with its checkout and pass its own startup checks. Status, service logs
+and preview contact the configured server. Service logs are unavailable
+for static projects. Release and web operations are outside Master.
+
+Master requests a read-only survey, then always asks before a real deploy.
+With `master_approve_all` it also asks before the survey and read requests.
+The approval covers one run, including another check of the published
+commit, local tree and survey. A changed plan needs a new decision.
+Conflicts, a missing checkout or an unrecognized tool can stop the request
+before approval. Correct the problem and give a fresh order.
+
+The card names the published branch tip and the local project HEAD.
+Behind counts use the cached upstream. Deploy builds from the remote
+branch, with config and directory handling as reported by its survey.
+**Deploy fetches and plans again during execution.** The tool has no
+commit or plan pin. A push or server change after the last check can
+change the result. Do not approve if you require an immutable revision.
+
+The local server continues when the window closes. Review the result
+in that conversation. Progress and journal tails retain recognized state
+and event words only. Raw output can include private values. Success
+requires deploy to exit successfully. An interruption or lost connection
+may leave server work running. A shepr server restart expires pending
+approvals and leaves unfinished attempts unknown. Check status, including
+any recovery warning, before acting. Master never retries automatically.
 
 ## Dictation in the window
 
@@ -216,7 +273,7 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
 
 - List returns a machines array, or one machine for a named target. Each
   row has an outcome of ok or failed. Successful rows include projects,
-  the visible directory names under `$HOME/Programs` (empty if unavailable). Keep good rows even on a partial failure.
+  the available names in that machine's catalog. Keep good rows even on a partial failure.
 - A successful read includes the server `boot_id`, checked before and after
   the request.
 - Status reports include the workspace identity `directory` and `origin`,

@@ -666,7 +666,7 @@ says why.
 |---|---|---|---|
 | `resume_agents_on_restore` | boolean | `true` | When the server restarts and restores its layout, resume supported agent panes into their own conversations. |
 | `agent_resume_spacing_ms` | integer (milliseconds) | 100 | Time between automatic agent resumes on restore. Fresh shells start together; `0` resumes agents without spacing. |
-| `master_approve_all` | boolean | false | Ask before every master tool request, including observations and layout changes. A send includes its receipt check. See `shepr man drive`. |
+| `master_approve_all` | boolean | false | Ask before every master tool request, including observations, layout changes and deploy surveys. A real deploy always asks. A send includes its receipt check. See `shepr man drive`. |
 | `master_model` | string | unset | Claude Code model alias or ID for Master, e.g. `"opus"`. Use printable ASCII without spaces or a leading dash. |
 | `master_effort` | string | unset | Master effort, one of `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` or `"ultracode"`. |
 

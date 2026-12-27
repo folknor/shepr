@@ -172,6 +172,38 @@ pub(super) fn check(
         Event::Running { action } => (action, strict),
         _ => return event,
     };
+    if matches!(action, Action::Publish { .. }) {
+        return fault("Only a reviewed server plan can deploy.");
+    }
+    if let Action::Deployment {
+        project,
+        target,
+        operation,
+    } = &action
+    {
+        let Some(index) = context
+            .iter()
+            .rposition(|event| matches!(event, Event::Owner { .. }))
+        else {
+            return fault("Missing deployment order.");
+        };
+        let Event::Owner { text } = &context[index] else {
+            return fault("Missing order.");
+        };
+        let preview = *operation == shepr_api::schema::master::DeployOperation::Preview;
+        let names = |name: &str| {
+            text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                .any(|s| s.eq_ignore_ascii_case(name))
+        };
+        if preview && (!names(project) || !names(target)
+            || context[index+1..].iter().any(|event|matches!(event,Event::Running{action} if !matches!(action,Action::List{..})))) {
+            return answer("Please give a separate deploy order naming the exact project and target.".into());
+        }
+        if project.is_empty() || target.is_empty() {
+            return answer("Which project and deploy target do you mean?".into());
+        }
+        return invoke(action, strict);
+    }
     if let Action::Layout { tool } = &action {
         return match layout_order(tool, context) {
             Ok(()) => invoke(action, strict),

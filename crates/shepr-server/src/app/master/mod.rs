@@ -1,5 +1,6 @@
 //! Lazy local conversation worker. The server loop never waits for disk,
 //! model output or a drive command (which may itself call this server).
+mod deploy;
 mod history;
 mod policy;
 mod process;
@@ -316,6 +317,24 @@ impl Service {
     }
 
     fn complete(&mut self, id: &str, mut event: Event, orders: Vec<Action>) -> io::Result<()> {
+        // A preview or a changed plan returns directly from the server.
+        // Only its card may pass to Decide. Model JSON can never mint one.
+        if matches!(
+            event,
+            Event::Approval {
+                action: Action::Publish { .. }
+            }
+        ) && matches!(
+            self.history.last(id),
+            Some(Event::Running {
+                action: Action::Deployment {
+                    operation: shepr_api::schema::master::DeployOperation::Preview,
+                    ..
+                } | Action::Publish { .. }
+            })
+        ) {
+            return self.advance(id, event);
+        }
         // Preflight resumes its exact proposal. Advance the batch only
         // after the send and its receipt wait have both finished.
         let turn = self.turns.entry(id.into()).or_default();
@@ -474,7 +493,7 @@ impl Service {
         self.jobs.push(Box::pin(async move {
             let call = async {
                 if let Some(Event::Running { action }) = context.last() {
-                    process::execute(&location, action.clone(),&routes).await.map(|event| (event,vec![]))
+                    process::execute(&location, action.clone(), &routes, &draft).await.map(|event| (event,vec![]))
                 } else {
                     if !context.iter().any(|event| matches!(event, Event::Owner { .. })) {
                         return Ok((Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() },vec![]));
@@ -491,7 +510,10 @@ impl Service {
                     process::claude(child, input.to_string(), draft, report, &location.limits).await
                 }
             };
-            let (event, orders) = match tokio::time::timeout(MASTER_CALL, call).await {
+            let result=if matches!(context.last(),Some(Event::Running{action:Action::Publish{..}})){
+                Ok(call.await)
+            }else{tokio::time::timeout(MASTER_CALL,call).await};
+            let (event, orders) = match result {
                 Ok(Ok(event)) => event,
                 Ok(Err(error)) => (Event::Fault {
                     message: format!(

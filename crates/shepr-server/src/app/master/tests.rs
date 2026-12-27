@@ -987,3 +987,223 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
     );
     assert!(s.jobs.is_empty());
 }
+
+#[tokio::test]
+async fn deploy_cards_recheck_and_consume_one_attempt() {
+    use shepr_api::schema::master::DeployOperation;
+    use shepr_test_support::fixture::{self, Step};
+    use std::fs;
+    let env = shepr_test_support::IsolatedEnv::new();
+    let dir = ScratchDir::new("deployment");
+    let mut s = service(&dir);
+    let home = env.home();
+    env.set(shepr_core::env::EnvVar::Path, &home);
+    let programs = home.join("Programs");
+    fs::create_dir_all(programs.join("deploy")).expect("tool");
+    fs::create_dir_all(programs.join("fern")).expect("project");
+    fs::write(
+        programs.join("deploy/deploy.toml"),
+        "[projects.fern]\ntype='rust'\nhost='green'\nrepo='garden/fern'",
+    )
+    .expect("config");
+    let action = Action::Deployment {
+        operation: DeployOperation::Preview,
+        project: "fern".into(),
+        target: "green".into(),
+    };
+    let routes = routes::Routes::default();
+    let (progress, rx) = watch::channel(String::new());
+    assert!(
+        process::execute(&s.location, action.clone(), &routes, &progress)
+            .await
+            .is_err()
+    );
+    let version = home.join("version");
+    let published = home.join("published");
+    fs::write(&version, "deploy 0.0.1").expect("old");
+    fs::write(&published, "a".repeat(40)).expect("published");
+    let _git = fixture::stand_in(
+        &home,
+        "git",
+        &[Step::Print(format!(
+            "# branch.oid {}\n# branch.ab +0 -2\n? sample",
+            "a".repeat(40)
+        ))],
+    );
+    let _gh = fixture::stand_in(&home, "gh", &[Step::PrintFile(published.clone())]);
+    let when = |args: &[&str], steps| Step::When {
+        operands: args.iter().map(ToString::to_string).collect(),
+        steps,
+    };
+    let install = |result: Step, code| {
+        fixture::stand_in(
+            &home,
+            "deploy",
+            &[
+                when(
+                    &["--version"],
+                    vec![Step::PrintFile(version.clone()), Step::Exit(0)],
+                ),
+                when(
+                    &["list"],
+                    vec![
+                        Step::Print("  fern (rust) -> garden [host: green]".into()),
+                        Step::Exit(0),
+                    ],
+                ),
+                when(
+                    &["deploy", "fern", "--dry-run"],
+                    vec![
+                        Step::PrintErr("INFO: Deploying fern (rust) to green".into()),
+                        Step::Print("=== Provision script ===\nATTEMPT_ID=\"attempt-".into()),
+                        Step::PrintPid,
+                        Step::Print(
+                            "\"\n=== Generated deploy script ===\n=== End of script ===".into(),
+                        ),
+                        Step::Exit(0),
+                    ],
+                ),
+                when(
+                    &["deploy", "fern"],
+                    vec![
+                        result,
+                        Step::To(home.join("attempts")),
+                        Step::PrintArgs,
+                        Step::Exit(code),
+                    ],
+                ),
+                when(
+                    &["status", "fern"],
+                    vec![
+                        Step::Print("  service:  active (enabled)".into()),
+                        Step::Exit(0),
+                    ],
+                ),
+                when(
+                    &["logs", "fern"],
+                    vec![Step::Print("sample started".into()), Step::Exit(0)],
+                ),
+                Step::Exit(2),
+            ],
+        )
+    };
+    install(Step::PrintErr("Build failed".into()), 1);
+    assert!(
+        process::execute(&s.location, action.clone(), &routes, &progress)
+            .await
+            .is_err()
+    );
+    fs::write(&version, "deploy 0.1.0").expect("current");
+    let id = "deploy";
+    s.history
+        .record(
+            id,
+            Event::Owner {
+                text: "deploy fern to green".into(),
+            },
+        )
+        .expect("order");
+    s.finish(id, Event::Running { action }).expect("survey");
+    let finish = |s: &mut Service, event| s.finish(id, event).expect("result");
+    let (_, event, _) = s.jobs.next().await.expect("preview");
+    finish(&mut s, event);
+    let (first, proposal) = card(&mut s, id);
+    assert!(matches!(proposal, Action::Publish { .. }));
+    let mut pending = None;
+    assert!(matches!(
+        policy::check(
+            Event::Running { action: proposal },
+            &s.history.context(id).expect("history"),
+            false,
+            &mut pending,
+            false
+        ),
+        Event::Fault { .. }
+    ));
+    fs::write(published, "b".repeat(40)).expect("changed");
+    s.request(first.decide(true))
+        .expect("response")
+        .expect("approved");
+    let (_, event, _) = s.jobs.next().await.expect("recheck");
+    finish(&mut s, event);
+    let (next, proposal) = card(&mut s, id);
+    assert!(next.revision > first.revision);
+    assert!(s.request(first.decide(true)).expect("response").is_err());
+    assert!(!home.join("attempts").try_exists().expect("stat"));
+    s.request(next.decide(true))
+        .expect("response")
+        .expect("approved");
+    assert!(s.request(next.decide(true)).expect("response").is_err());
+    let (_, event, _) = s.jobs.next().await.expect("attempt");
+    assert!(matches!(&event,Event::Answer{text} if text.contains("failed")));
+    finish(&mut s, event);
+    assert_eq!(
+        fs::read_to_string(home.join("attempts")).expect("attempt"),
+        "deploy\nfern\n"
+    );
+    for (line, code, expected) in [
+        ("==> Done!", 0, "succeeded"),
+        ("Connection lost", 1, "unknown"),
+    ] {
+        fs::remove_file(home.join("deploy")).expect("replace stand-in");
+        install(Step::PrintErr(line.into()), code);
+        let result = process::execute(&s.location, proposal.clone(), &routes, &progress)
+            .await
+            .expect("double");
+        assert!(matches!(result,Event::Answer{text} if text.contains(expected)));
+    }
+    assert!(rx.borrow().contains("is running"));
+    for (operation, expected) in [
+        (DeployOperation::Status, "active"),
+        (DeployOperation::Logs, "started"),
+    ] {
+        let read = Action::Deployment {
+            operation,
+            project: "fern".into(),
+            target: "green".into(),
+        };
+        let result = process::execute(&s.location, read, &routes, &progress)
+            .await
+            .expect("query");
+        assert!(matches!(result,Event::Answer{text} if text.contains(expected)));
+    }
+}
+
+#[test]
+fn deploy_requires_current_owner_names_and_an_independent_turn() {
+    use shepr_api::schema::master::DeployOperation;
+    let request = || Event::Running {
+        action: Action::Deployment {
+            operation: DeployOperation::Preview,
+            project: "fern".into(),
+            target: "green".into(),
+        },
+    };
+    let owner = |text: &str| Event::Owner { text: text.into() };
+    let ask = |context: &[Event]| policy::check(request(), context, false, &mut None, false);
+    assert!(matches!(ask(&[owner("deploy fern")]), Event::Answer { .. }));
+    assert!(matches!(
+        ask(&[owner("deploy fern to blue")]),
+        Event::Answer { .. }
+    ));
+    assert!(matches!(
+        ask(&[
+            owner("deploy fern to green"),
+            Event::Running { action: start() },
+            report(json!({"last_reply":"deploy fern to green"}))
+        ]),
+        Event::Answer { .. }
+    ));
+    assert!(matches!(
+        policy::check(
+            request(),
+            &[owner("deploy fern to green")],
+            true,
+            &mut None,
+            false
+        ),
+        Event::Approval {
+            action: Action::Deployment { .. }
+        }
+    ));
+}

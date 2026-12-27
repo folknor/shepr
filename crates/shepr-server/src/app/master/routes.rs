@@ -82,7 +82,10 @@ impl Routes {
             | Action::Project { machine: name, .. }
             | Action::Start { machine: name, .. }
             | Action::Prompt { machine: name, .. } => name,
-            Action::List { machine: None } | Action::Layout { .. } => return None,
+            Action::Deployment { .. }
+            | Action::Publish { .. }
+            | Action::List { machine: None }
+            | Action::Layout { .. } => return None,
         };
         let mapping = self.mapping.get()?;
         let labels = std::iter::once(mapping.local.as_str())

@@ -77,7 +77,7 @@ impl History {
                 history.record(
                     &conversation.id,
                     Event::Fault {
-                        message: "Restart interrupted this turn. Check any unconfirmed send."
+                        message: "Restart interrupted this turn. Any unconfirmed send or deploy is unknown. Check status before acting."
                             .into(),
                     },
                 )?;
