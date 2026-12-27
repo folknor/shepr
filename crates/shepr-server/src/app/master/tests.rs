@@ -1014,9 +1014,15 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     let routes = routes::Routes::default();
     let (progress, rx) = watch::channel(String::new());
     assert!(
-        process::execute(&s.location, action.clone(), &routes, &progress)
-            .await
-            .is_err()
+        process::execute(
+            &s.location,
+            action.clone(),
+            &routes,
+            &progress,
+            &dir.join("probe")
+        )
+        .await
+        .is_err()
     );
     let version = home.join("version");
     let published = home.join("published");
@@ -1089,9 +1095,15 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     };
     install(Step::PrintErr("Build failed".into()), 1);
     assert!(
-        process::execute(&s.location, action.clone(), &routes, &progress)
-            .await
-            .is_err()
+        process::execute(
+            &s.location,
+            action.clone(),
+            &routes,
+            &progress,
+            &dir.join("probe")
+        )
+        .await
+        .is_err()
     );
     fs::write(&version, "deploy 0.1.0").expect("current");
     let id = "deploy";
@@ -1147,9 +1159,15 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     ] {
         fs::remove_file(home.join("deploy")).expect("replace stand-in");
         install(Step::PrintErr(line.into()), code);
-        let result = process::execute(&s.location, proposal.clone(), &routes, &progress)
-            .await
-            .expect("double");
+        let result = process::execute(
+            &s.location,
+            proposal.clone(),
+            &routes,
+            &progress,
+            &dir.join(expected),
+        )
+        .await
+        .expect("double");
         assert!(matches!(result,Event::Answer{text} if text.contains(expected)));
     }
     assert!(rx.borrow().contains("is running"));
@@ -1162,7 +1180,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
             project: "fern".into(),
             target: "green".into(),
         };
-        let result = process::execute(&s.location, read, &routes, &progress)
+        let result = process::execute(&s.location, read, &routes, &progress, &dir.join("probe"))
             .await
             .expect("query");
         assert!(matches!(result,Event::Answer{text} if text.contains(expected)));
@@ -1206,4 +1224,91 @@ fn deploy_requires_current_owner_names_and_an_independent_turn() {
             action: Action::Deployment { .. }
         }
     ));
+}
+
+#[tokio::test]
+async fn deploy_survives_worker_stop_and_recovery_never_launches() {
+    use shepr_test_support::fixture::{self, Step};
+    use std::{fs, time::Duration};
+    let env = shepr_test_support::IsolatedEnv::new();
+    let home = env.home();
+    env.set(shepr_core::env::EnvVar::Path, &home);
+    let dir = ScratchDir::new("deploy-recovery");
+    let _tool = fixture::stand_in(
+        &home,
+        "deploy",
+        &[
+            Step::Print("garden report\n".into()),
+            Step::Sleep(Duration::from_millis(500)),
+            Step::PrintErr("watering complete\n".into()),
+            Step::Exit(0),
+        ],
+    );
+    let mut original = service(&dir);
+    let attempt = || Event::Running {
+        action: Action::Publish {
+            project: "fern".into(),
+            target: "green".into(),
+            sha: "a".repeat(40),
+            tree: "clean".into(),
+            steps: "activate".into(),
+            binding: 1,
+        },
+    };
+    original.history.record("one", attempt()).expect("approved");
+    let record = shepr_paths::deploy_record(&original.location.directory, "one", 1);
+    let (tx, mut rx) = watch::channel(String::new());
+    tokio::select! {
+        result=deploy::publish(&original.location,"fern","green",&tx,&record)=>panic!("early exit {:?}",result.err()),
+        changed=rx.changed()=>changed.expect("supervisor started"),
+    }
+    drop(original);
+    let mut next = service(&dir);
+    next.resume_deploys();
+    tokio::select! {
+        _=next.jobs.next()=>panic!("lost live attempt"),
+        _=tokio::time::sleep(Duration::from_millis(20))=>{}
+    }
+    assert!(next.draft("one").contains("running"));
+    drop(next);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while shepr_paths::deploy_running(&record.with_extension("running")).expect("lease") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("independent completion");
+    let mut last = service(&dir);
+    last.resume_deploys();
+    let (id, event, _) = last.jobs.next().await.expect("finished");
+    assert!(matches!(&event,Event::Answer{text} if text.contains("succeeded")));
+    last.finish(&id, event).expect("record");
+    assert!(
+        shepr_paths::deploy_tail(&record, 1024)
+            .expect("private")
+            .contains("watering complete")
+    );
+    assert!(
+        !fs::read_to_string(last.location.directory.join("events.jsonl"))
+            .expect("history")
+            .contains("watering")
+    );
+    assert!(
+        deploy::publish(&last.location, "fern", "green", &tx, &record)
+            .await
+            .is_err()
+    );
+    last.history.record("two", attempt()).expect("interrupted");
+    let stale = shepr_paths::deploy_record(&last.location.directory, "two", 1);
+    fs::write(
+        stale.with_extension("running"),
+        std::process::id().to_string(),
+    )
+    .expect("reused pid");
+    drop(last);
+    let mut restored = service(&dir);
+    restored.resume_deploys();
+    let (_, event, _) = restored.jobs.next().await.expect("unknown");
+    assert!(matches!(event,Event::Answer{text} if text.contains("unknown")));
+    assert!(restored.jobs.is_empty());
 }

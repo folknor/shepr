@@ -399,13 +399,14 @@ pub(super) async fn execute(
     action: Action,
     routes: &super::routes::Routes,
     progress: &watch::Sender<String>,
+    record: &std::path::Path,
 ) -> io::Result<Event> {
     match action {
         Action::Deployment {
             operation,
             project,
             target,
-        } => super::deploy::inspect(location, operation, &project, &target).await,
+        } => super::deploy::inspect(location, operation, &project, &target, record).await,
         Action::Publish {
             ref project,
             ref target,
@@ -419,13 +420,14 @@ pub(super) async fn execute(
                     shepr_api::schema::master::DeployOperation::Preview,
                     project,
                     target,
+                    record,
                 ),
             )
             .await
             .map_err(|_| io::Error::other("Deploy check timed out before launch"))??;
             match checked {
                 Event::Approval { action: reviewed } if reviewed == action => {
-                    super::deploy::publish(location, project, target, progress).await
+                    super::deploy::publish(location, project, target, progress, record).await
                 }
                 changed => Ok(changed),
             }

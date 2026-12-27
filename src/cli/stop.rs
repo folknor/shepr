@@ -46,9 +46,26 @@ pub(super) fn run_stop_command(
         }
         return stop_everywhere(paths);
     }
+    deploy_notice(paths)?;
     shepr_launch::stop::stop_active_server(paths, command.expected_boot.as_ref())
         .map_err(super::CliError::ServerStop)?;
     Ok(0)
+}
+
+fn deploy_notice(paths: &shepr_paths::AppPaths) -> super::CliResult<()> {
+    if let Ok(files) = std::fs::read_dir(paths.data_dir().join("master"))
+        && files.flatten().any(|f| {
+            f.path().extension().is_some_and(|ext| ext == "running")
+                && shepr_paths::deploy_running(&f.path()).unwrap_or(false)
+        })
+    {
+        writeln!(
+            std::io::stderr().lock(),
+            "A running deploy will continue after shepr stops. Reopen Master to check its result."
+        )
+        .map_err(super::CliError::Io)?;
+    }
+    Ok(())
 }
 
 /// How one host came out of `stop --all`.
@@ -117,6 +134,7 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
         label_width,
     ));
 
+    deploy_notice(paths)?;
     let local = local_stop(paths);
     remote_written?;
     let local_row = [(local_label, local.label())];

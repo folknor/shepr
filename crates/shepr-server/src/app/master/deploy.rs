@@ -368,6 +368,7 @@ pub(super) async fn inspect(
     operation: DeployOperation,
     project: &str,
     target: &str,
+    record: &Path,
 ) -> io::Result<Event> {
     let home = read_path(EnvVar::Home)
         .ok()
@@ -417,6 +418,12 @@ pub(super) async fn inspect(
             "logs"
         };
         let output = run(loc, "deploy", &[command, project], &home).await?;
+        if operation == DeployOperation::Logs {
+            use std::io::Write;
+            let mut private = shepr_platform::create_private_file(&record.with_extension("out"))?;
+            private.write_all(output.out.as_bytes())?;
+            private.write_all(output.err.as_bytes())?;
+        }
         let state = if output.code == Some(0) {
             "succeeded"
         } else {
@@ -447,34 +454,81 @@ pub(super) async fn inspect(
     Ok(Event::Approval { action })
 }
 
+// Keep the supervisor independent of shepr binaries and the daemon's
+// lifetime. Its stdin owns the attempt lock, never passed to deploy.
+// Publish a complete exit record only after the child has exited.
+const SUPERVISOR: &str = r#"
+import os, subprocess, sys
+code = subprocess.call(["deploy", "deploy", sys.argv[1]], stdin=subprocess.DEVNULL)
+os.fsync(1)
+os.umask(0o077)
+with open(sys.argv[2], "x") as f:
+    print(code, file=f)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(sys.argv[2], sys.argv[3])
+"#;
+
 pub(super) async fn publish(
     loc: &Location,
     project: &str,
     target: &str,
     progress: &tokio::sync::watch::Sender<String>,
+    record: &Path,
 ) -> io::Result<Event> {
     let home = read_path(EnvVar::Home)
         .ok()
         .flatten()
         .ok_or_else(|| problem("Missing home"))?;
-    let mut command = child(loc, "deploy");
+    let lease = shepr_platform::create_private_file(&record.with_extension("running"))?;
+    lease
+        .try_lock()
+        .map_err(|_| problem("Cannot lock deploy record"))?;
+    let output = shepr_platform::create_private_file(&record.with_extension("out"))?;
+    let mut command = child(loc, "/usr/bin/python3");
     command
+        .kill_on_drop(false)
         .current_dir(home)
-        .args(["deploy", project])
-        .stderr(Stdio::piped());
-    let task = command
+        .args(["-I", "-c", SUPERVISOR, project])
+        .arg(record.with_extension("pending"))
+        .arg(record.with_extension("exit"))
+        .stdin(lease)
+        .stderr(output.try_clone()?)
+        .stdout(output);
+    shepr_platform::detach_server_daemon_command(command.as_std_mut());
+    let mut task = command
         .spawn()
-        .map_err(|_| problem("Could not start deploy"))?;
+        .map_err(|_| problem("Could not start deploy supervisor"))?;
+    drop(command);
     progress.send_replace(format!("Deploy of {project} to {target} is running."));
-    let Ok(result) = collect(task).await else {
-        return Ok(Event::Fault {
-            message: format!(
-                "Deploy of {project} to {target} unknown. Check status before acting."
-            ),
-        });
+    let _wait = task.wait().await;
+    Ok(observe(record, project, target, progress).await)
+}
+
+pub(super) async fn observe(
+    record: &Path,
+    project: &str,
+    target: &str,
+    progress: &tokio::sync::watch::Sender<String>,
+) -> Event {
+    let lock = record.with_extension("running");
+    if shepr_paths::deploy_running(&lock).unwrap_or(false) {
+        progress.send_replace(format!("Deploy of {project} to {target} is running."));
+        while shepr_paths::deploy_running(&lock).unwrap_or(false) {
+            tokio::time::sleep(crate::limits::DEPLOY_POLL).await;
+        }
+    }
+    let code = std::fs::read_to_string(record.with_extension("exit"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+    let out = shepr_paths::deploy_tail(record, MASTER_OUTPUT).unwrap_or_default();
+    let result = Output {
+        code,
+        out,
+        err: String::new(),
     };
     let state = outcome(&result);
-    Ok(Event::Answer {
+    Event::Answer {
         text: format!(
             "Deploy of {project} to {target} {state}. Filtered tail\n{}{}",
             tail(&result),
@@ -484,7 +538,7 @@ pub(super) async fn publish(
                 ""
             }
         ),
-    })
+    }
 }
 
 #[cfg(test)]

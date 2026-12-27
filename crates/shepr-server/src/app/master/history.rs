@@ -73,7 +73,14 @@ impl History {
                             .into(),
                     },
                 )?;
-            } else if conversation.state == State::Working {
+            } else if conversation.state == State::Working
+                && !matches!(
+                    history.last(&conversation.id),
+                    Some(Event::Running {
+                        action: shepr_api::schema::master::Action::Publish { .. }
+                    })
+                )
+            {
                 history.record(
                     &conversation.id,
                     Event::Fault {

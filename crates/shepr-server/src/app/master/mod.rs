@@ -150,6 +150,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
         history,
         jobs: FuturesUnordered::new(),
     };
+    service.resume_deploys();
     loop {
         let had_ready = service.ready.is_some();
         tokio::select! {
@@ -178,6 +179,27 @@ fn invalid(reason: &str) -> ApiResult {
 }
 
 impl Service {
+    fn resume_deploys(&mut self) {
+        for chat in self.history.list() {
+            let Some(Event::Running {
+                action: Action::Publish {
+                    project, target, ..
+                },
+            }) = self.history.last(&chat.id).cloned()
+            else {
+                continue;
+            };
+            let path =
+                shepr_paths::deploy_record(&self.location.directory, &chat.id, chat.revision);
+            let (tx, rx) = watch::channel(String::new());
+            self.turns.entry(chat.id.clone()).or_default().draft = Some(rx);
+            self.jobs.push(Box::pin(async move {
+                let event = deploy::observe(&path, &project, &target, &tx).await;
+                (chat.id, event, vec![])
+            }));
+        }
+    }
+
     fn draft(&self, id: &str) -> String {
         self.turns
             .get(id)
@@ -489,11 +511,13 @@ impl Service {
             Some((self.ready.take(), report))
         };
         let routes = Arc::clone(&turn.routes);
+        let record =
+            shepr_paths::deploy_record(&location.directory, id, self.history.summary(id).revision);
         let id = id.to_owned();
         self.jobs.push(Box::pin(async move {
             let call = async {
                 if let Some(Event::Running { action }) = context.last() {
-                    process::execute(&location, action.clone(), &routes, &draft).await.map(|event| (event,vec![]))
+                    process::execute(&location, action.clone(), &routes, &draft, &record).await.map(|event| (event,vec![]))
                 } else {
                     if !context.iter().any(|event| matches!(event, Event::Owner { .. })) {
                         return Ok((Event::Fault { message: "Recent output exceeded the model context. Review it and give a new order.".into() },vec![]));

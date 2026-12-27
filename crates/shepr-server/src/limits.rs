@@ -231,6 +231,7 @@ pub(crate) const MASTER_STEPS: usize = 12;
 pub(crate) const MASTER_CONTEXT: usize = 256 * 1024;
 /// Pipe read size and maximum number of public progress lines.
 pub(crate) const DEPLOY_CHUNK: usize = 8192;
+pub(crate) const DEPLOY_POLL: Duration = Duration::from_millis(500);
 pub(crate) const DEPLOY_LINES: usize = 20;
 pub(crate) const MASTER_OUTPUT: usize = 128 * 1024;
 pub(crate) const MASTER_STREAM_LINE: u64 = 2 * 1024 * 1024;
