@@ -714,6 +714,23 @@ impl PaneTerminal {
         }
     }
 
+    pub(crate) fn observe_text(
+        &self,
+        since: Option<ContentRevision>,
+    ) -> Option<(ContentRevision, String)> {
+        let mut core = self.core.lock().ok()?;
+        let revision = core.content_revision;
+        if since == Some(revision) || core.sync_state().holds_surface() {
+            return None;
+        }
+        // Bound both the lock hold and the reply on very wide terminals.
+        let rows = crate::limits::OBSERVER_ROWS
+            .min(crate::limits::OBSERVER_CELLS / usize::from(core.terminal.cols()).max(1));
+        terminal_recent_text(&mut core, rows)
+            .ok()
+            .map(|text| (revision, text))
+    }
+
     pub(crate) fn detection_text(&self) -> String {
         self.core
             .lock()

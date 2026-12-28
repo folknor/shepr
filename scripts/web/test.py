@@ -1,0 +1,132 @@
+"""Local browser checks. Pass --bin DIR to reuse matching debug programs."""
+
+import argparse
+import concurrent.futures
+import re
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+tool = Path(__file__).resolve().parents[1] / "web.py"
+base = tool.parents[1] / "target/dev-web"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--bin")
+engine = parser.add_mutually_exclusive_group()
+engine.add_argument("--browser", choices=("chromium", "firefox", "webkit"))
+engine.add_argument("--firefox-dir")
+parser.add_argument("--audio", action="store_true", help="also run local speech tests")
+args = parser.parse_args()
+build = ["--bin", args.bin] if args.bin else []
+if args.browser:
+    build += ["--browser", args.browser]
+if args.firefox_dir:
+    build += ["--firefox-dir", args.firefox_dir]
+
+
+def call(*command):
+    return subprocess.check_output([tool, *command], text=True).strip()
+
+
+def run(*steps):
+    result = call("run", *build, *steps)
+    picture = Path(result.splitlines()[-1])
+    assert picture.name == "final.png" and picture.stat().st_size, result
+    print(picture, flush=True)
+    return result
+
+
+def isolation():
+    base.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=base) as directory, socket.socket() as host:
+        host.bind(("127.0.0.1", 0))
+        host.listen()
+        path = Path(directory) / "private.toml"
+        path.write_text(f'probe_port={host.getsockname()[1]}\ncanary="{directory}"\n')
+        run("--scenario", path, "isolation", "check-deploy", "turns:0", "tree")
+
+
+def controls():
+    name = call("start", *build, "--scenario", "many")
+    try:
+        assert name in call("list").splitlines()
+        tree = call("do", name, "tap:Fleet", "text:w9:p1", "tree")
+        assert "w1:p1" in tree, tree
+        assert "claude" in call("logs", name)
+        call("do", name, "tap:Workspace 7 Terminal w7:p1", "tap:Take over")
+        paste = ("tap:textbox=Pane draft", "type:echo geometry-$COLUMNS-$LINES", "tap:Paste", "tap:Enter")
+        first = call("do", name, *paste, "still", "tree")
+        size = re.search(r"geometry-\d+-\d+", first)
+        assert size, first
+        call("do", name, "tap:Release", "size:844,390", "still", "shot:wide", "tap:Take over")
+        second = call("do", name, *paste, "still", "tree")
+        assert second.count(size.group()) == 2, second
+        call("do", name, "tap:Release", "tap:Back")
+        bad = subprocess.run([tool, "do", name, "unknown"], capture_output=True, text=True)
+        assert bad.returncode and "unknown step" in bad.stderr, bad
+        assert (base / name / "failure.png").is_file()
+        call("do", name, "tap:Master", "still")
+        assert (base / name / "wide.png").is_file()
+    finally:
+        call("stop", name)
+    assert not (base / ("w-" + name)).exists()
+
+
+def idle():
+    name = call("start", *build, "--idle", "1")
+    for _ in range(40):
+        if not (base / ("w-" + name)).exists():
+            return
+        time.sleep(0.1)
+    raise AssertionError("private browser outlived idle expiry")
+
+
+def follow():
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        path = Path(directory) / "follow.toml"
+        path.write_text(
+            '[[turns]]\n'
+            'action = {drive="start", machine="speilegg", project="fern", '
+            'text="Review the tests", show=true}\n'
+        )
+        tree = run("--scenario", path, "fill:Start the agent and open its pane",
+                   "tap:Send", "tap:Approve", "text:Claude Code", "until:Take over",
+                   "tree", "shot:agent", "reload", "text:Start the agent and open its pane", "still", "tree")
+        assert tree.count('button "Take over"') == 1, tree
+
+
+def speech():
+    run("--scenario", "audio", "tap:Record", "until:Stop", "wait:5", "text:Norges posisjon", "shot:preview",
+        "tap:Stop", "text:Norges posisjon", "text:Ready.", "turns:1")
+    tree = run("--scenario", "audio", "fill:Original draft", "tap:Record", "until:Stop",
+               "wait:1", "tap:Cancel", "wait:1", "turns:0", "tree")
+    assert "Original draft" in tree and "Review transcript" not in tree, tree
+    tree = run("--scenario", "audio", "fill:Keep this", "tap:Fleet", "tap:work Terminal w1:p1",
+               "tap:Take over", "tap:Record", "until:Stop", "text:Norges posisjon",
+               "tap:Master", "text:Pane transcript", "turns:0", "tree")
+    assert "Keep this" in tree and "Norges posisjon" in tree and "Add to draft" not in tree, tree
+    run("--scenario", "audio", "tap:Record", "until:Stop", "offline", "wait:1",
+        "online", "wait:3", "turns:0")
+    run("--scenario", "audio", "tap:Record", "until:Stop", "wait:5",
+        "drop:final", "tap:Stop", "dropped", "wait:3", "turns:0")
+
+
+if __name__ == "__main__":
+    isolation()
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(test) for test in [idle, controls]]
+        for future in futures:
+            future.result()
+    run("--scenario", "approval", "until:Approve", "tap:Deny", "text:Denied", "turns:1")
+    tree = run("--scenario", "approval", "deny-elsewhere", "text:Denied", "turns:1", "tree")
+    assert 'button "Approve"' not in tree and 'button "Deny"' not in tree, tree
+    run("tap:Record", "text:Microphone unavailable", "turns:0")
+    run("--scenario", "long", "until:heading=Review of fern", "until:heading=Results",
+        "until:columnheader=Outcome", "until:cell=Waiting", "turns:1")
+    tree = run("fill:Hello", "drop:accepted", "tap:Send", "dropped", "text:Ready.",
+               "text:Delivery unknown", "until:Checked", "turns:1", "tree")
+    assert 'button "Send" [disabled]' in tree and 'button "Record" [disabled]' in tree, tree
+    follow()
+    if args.audio:
+        speech()

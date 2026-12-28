@@ -1009,3 +1009,119 @@ fn client_shell_mouse_capture_combines_local_preference_with_endpoint_demand() {
         }
     ));
 }
+
+#[tokio::test]
+async fn observer_preserves_desktop_geometry_and_pins_the_runtime() {
+    use shepr_protocol::ClientPaneInputEvent as Input;
+    use shepr_protocol::command::{EndpointReply, Observation, ObserverAction, ObserverRequest};
+    let mut server = test_headless_server();
+    let mut input = install_focused_test_runtime(&mut server, b"screen");
+    let pane_id = focused_test_pane(&server);
+    let pane = server.app.state().ws(0).tree().focused();
+    let _desktop = connect_test_shell(&mut server, 4, 120, 40);
+    settle_pane_resizes(&mut server);
+    let geometry = server
+        .app
+        .pane_runtime(pane)
+        .expect("desktop")
+        .current_size();
+    let foreground = server.clients.foreground_client_id();
+    let (outbox, control, _surface) = test_client_writer();
+    let client_id = ClientId::test_new(5);
+    server.test_handle_server_event(ServerEvent::ShellConnected {
+        client_id,
+        geometry: shepr_core::geometry::HostGeometry::new(
+            shepr_core::geometry::GridSize::clamped(35, 12),
+            shepr_core::geometry::HostCell::Unknown,
+        ),
+        mouse_capture: false,
+        surface_active: false,
+        outbox,
+    });
+    let boot_id = client_shell_snapshot(&control).boot_id;
+    let request = |server: &mut HeadlessServer, runtime, action| {
+        handle_server_event(
+            server,
+            ServerEvent::ShellEndpointRequest {
+                client_id,
+                boot_id: boot_id.clone(),
+                request_id: shepr_protocol::RequestId::allocate(),
+                command: Box::new(EndpointCommand::Observe(ObserverRequest {
+                    id: 1,
+                    pane_id,
+                    runtime,
+                    action,
+                })),
+            },
+        );
+        let ServerMessage::ClientShellEndpointResponse {
+            result: Ok(EndpointReply::Observed(reply)),
+            ..
+        } = read_server_message(control.recv_timeout(Duration::from_secs(1)).expect("reply"))
+        else {
+            panic!("observer reply")
+        };
+        reply.result
+    };
+    let Ok(Observation::Text {
+        runtime,
+        revision,
+        text,
+    }) = request(&mut server, None, ObserverAction::Read(None))
+    else {
+        panic!("missing pane snapshot")
+    };
+    assert!(text.contains("screen"));
+    assert!(matches!(
+        request(
+            &mut server,
+            Some(runtime),
+            ObserverAction::Read(Some(revision))
+        ),
+        Ok(Observation::Unchanged)
+    ));
+    assert!(
+        request(
+            &mut server,
+            None,
+            ObserverAction::Follow {
+                origin: Some("stale".into()),
+                agent: None
+            }
+        )
+        .is_err()
+    );
+    let paste = || ObserverAction::Input(Input::Paste("typed".into()));
+    assert!(request(&mut server, None, paste()).is_err());
+    assert!(request(&mut server, Some(runtime.wrapping_add(1)), paste()).is_err());
+    assert!(input.try_recv().is_err());
+    assert!(matches!(
+        request(&mut server, Some(runtime), paste()),
+        Ok(Observation::Queued)
+    ));
+    assert_eq!(
+        input.try_recv().expect("ordinary paste"),
+        Bytes::from_static(b"typed")
+    );
+    let speech = ObserverAction::Input(Input::Dictation("spoken".into()));
+    assert!(matches!(
+        request(&mut server, Some(runtime), speech),
+        Ok(Observation::Queued)
+    ));
+    assert_eq!(
+        input.try_recv().expect("no Enter for a shell"),
+        Bytes::from_static(b"spoken")
+    );
+    settle_pane_resizes(&mut server);
+    assert_eq!(
+        server
+            .app
+            .pane_runtime(pane)
+            .expect("desktop")
+            .current_size(),
+        geometry
+    );
+    assert_eq!(server.clients.foreground_client_id(), foreground);
+    assert!(!client_is_viewed(&server, client_id));
+    shutdown_test_runtimes(&mut server);
+}

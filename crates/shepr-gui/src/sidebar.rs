@@ -121,18 +121,31 @@ impl Navigation {
             })
     }
 
+    pub(crate) fn master_target(&self) -> Option<(WindowTarget, bool)> {
+        let machine = self.machines.iter().find(|m| {
+            m.label
+                .eq_ignore_ascii_case(shepr_api::schema::master::HOST)
+        })?;
+        Some((
+            machine.target.clone()?,
+            machine.id == ClientEndpointId::Local,
+        ))
+    }
+
     pub(crate) fn name_route(
         &self,
         pane: Option<&shepr_client::WindowDestination>,
     ) -> Option<(WindowTarget, shepr_protocol::names::Context)> {
         use shepr_protocol::names::Context;
+        let Some(d) = pane else {
+            return Some((self.master_target()?.0, Context::Host));
+        };
         self.machines.iter().find_map(|m| {
             let t = m.target.as_ref()?;
-            match pane {
-                None if m.id == ClientEndpointId::Local => Some((t.clone(), Context::Host)),
-                Some(d) if d.reached(t, m.focused) => Some((t.clone(), Context::Pane(m.focused?))),
-                _ => None,
+            if !d.reached(t, m.focused) {
+                return None;
             }
+            Some((t.clone(), Context::Pane(m.focused?)))
         })
     }
 

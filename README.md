@@ -1,13 +1,14 @@
 # shepr
 
-Linux terminal multiplexer for coding agents. The TUI and the native window
-(development preview) share a server and its running panes.
+Linux terminal multiplexer for coding agents. The TUI, native window and
+mobile web client share running panes. See `shepr man web` for the phone
+client on speilegg and its private service declaration.
 
 ## First window
 
 Select a machine to see its workspaces as tabs. Double-click to rename,
 drag to reorder or use Commands to find actions. Click Master or press
-Ctrl+Shift+M for the local server's Claude Code chat. Ask it to start
+Ctrl+Shift+M for the shared Claude Code chat on speilegg. Ask it to start
 Claude or Codex in a project under `~/Programs`, review the receipt and
 choose Open pane. Attach the TUI to take over the same session. Closing
 the window leaves the server running. Dev restores shells without agents.
@@ -15,7 +16,7 @@ the window leaves the server running. Dev restores shells without agents.
 Master can send orders automatically. For review before each tool set
 `master_approve_all = true` under `[session]` in server.toml before launch.
 Read `shepr man drive` for approvals, follow-ups and remote checkout checks.
-For a live Lua edit ask Master to move the sidebar. Ctrl+Shift+L restores
+On speilegg, ask Master to move the sidebar for a live Lua edit. Ctrl+Shift+L restores
 the default. See `shepr man layout`.
 
 ## Install
@@ -26,8 +27,8 @@ in the application menu or run `shepr-gui`. Run `shepr` for the TUI and
 Keep any old server until it is safe to end its panes. If an install fails
 partway, rerun it before using the new binaries.
 
-Keep `shepr`, `shepr-server`, `shepr-layout` and `shepr-gui` together
-(default `~/.cargo/bin`). Clients launch the adjacent server. The server
+Keep `shepr`, `shepr-server`, `shepr-layout`, `shepr-gui` and `shepr-web` together
+(default `~/.cargo/bin`). The TUI and GUI launch the adjacent server. The server
 uses the adjacent CLI for drive and the GUI uses the adjacent layout worker.
 Use `shepr-gui layout check` to exercise the worker without opening a window.
 
@@ -54,13 +55,13 @@ checks binary stamps, not desktop files.
 Keep native builds on their build host. In particular, bygg can emit
 AVX-512 instructions that fault on plantasjen. For a build intended for
 another x86-64 Linux host, use `RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr install`
-on the build host and transfer all four together with their notices.
+on the build host and transfer all five together with their notices.
 Check the destination's system libraries and libc version too. The build
 ID checks the protocol and profile, not CPU or system library compatibility.
 
 ## Hosts without a display
 
-Build all four on the fleet for one consistent install and stamp check,
+Build all five on the fleet for one consistent install and stamp check,
 even over SSH. Neither installation nor the server or TUI needs a running
 desktop, GPU, sound device or speech models. A dedicated minimal server
 only needs the CLI and daemon at runtime. There is no separate headless
@@ -85,7 +86,7 @@ accounted for 56 seconds and 51 MiB. These are single portable x86-64 runs
 with cached sources, summing the four `brokkr build` times in install order.
 Queueing and installation are extra.
 
-Speech models are separate. On the desktop only, run
+Speech models are separate. On each host doing transcription, run
 `python3 reference/voice/install.py` with Python 3.11 or later if you
 want dictation. Choose Mic or Ctrl+Shift+I in the window. Hold
 Ctrl+Shift+Space for the current pane or chat, Ctrl+Alt+Space for Master.

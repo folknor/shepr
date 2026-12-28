@@ -21,6 +21,7 @@ use shepr_client::WindowTarget;
 use shepr_protocol::{ClientShellAgent, command::InterruptReply, names};
 use tokio::sync::oneshot;
 pub(super) enum Action {
+    Master(WindowTarget, String, oneshot::Sender<String>),
     Names(WindowTarget, names::Query, oneshot::Sender<names::Answer>),
     Interrupt(
         WindowTarget,
@@ -177,6 +178,9 @@ async fn drive(
     updates: &watch::Sender<Display>,
     config: &shepr_config::ValidatedClientConfig,
 ) -> Result<(), shepr_client::LoopExit> {
+    let mut master_id = 0_u64;
+    let mut master =
+        std::collections::HashMap::<u64, (WindowTarget, oneshot::Sender<String>)>::new();
     let mut queries = std::collections::HashMap::<u64, oneshot::Sender<names::Answer>>::new();
     let mut interrupts = std::collections::HashMap::<u64, oneshot::Sender<InterruptReply>>::new();
     let mut pending = None;
@@ -193,6 +197,14 @@ async fn drive(
                 if let Some(action) = result {session.dispatch(action, Instant::now())?;}
             }
             action = actions.recv() => match action {
+                Some(Action::Master(target, body, tx)) => {
+                    master.retain(|_, (_, tx)| !tx.is_closed());
+                    master_id += 1;
+                    let query = shepr_protocol::command::MasterMessage { id: master_id, body };
+                    if !tx.is_closed() && session.master(&target, query) {
+                        master.insert(master_id, (target, tx));
+                    }
+                }
                 Some(Action::Names(target, query, tx)) => {
                     queries.retain(|_, tx| !tx.is_closed());
                     let id = query.id;
@@ -253,6 +265,11 @@ async fn drive(
             },
             update = session.next_update() => {
                 let Some(update) = update? else { return Ok(()); };
+                for answer in update.master {
+                    if let Some((_, tx)) = master.remove(&answer.id) {
+                        drop(tx.send(answer.body));
+                    }
+                }
                 for answer in update.names {
                     if let Some(tx) = queries.remove(&answer.id) {
                         drop(tx.send(answer));
@@ -281,6 +298,10 @@ async fn drive(
                     let key = (session.view().presented.clone(), inputs);
                     if fleet.as_ref() != Some(&key) {
                         display.nav = Arc::new(crate::sidebar::Navigation::read(session));
+                        // Unblock pending reads immediately on disconnect.
+                        // A lost mutation response remains unknown.
+                        master.retain(|_, (target, _)| display.nav.machines.iter()
+                            .any(|m| m.target.as_ref() == Some(target)));
                         display.accounts = Arc::new(session.usage());
                         fleet = Some(key);
                         changed = true;

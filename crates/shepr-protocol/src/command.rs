@@ -406,9 +406,90 @@ pub struct InterruptReply {
     pub sent: bool,
     pub reason: Option<String>,
 }
+/// A client watching one pane without claiming a workspace surface.
+/// The first read pins the process generation. All subsequent operations
+/// stop at a replacement, even when the public pane number survives.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObserverRequest {
+    pub id: u64,
+    pub pane_id: PublicPaneId,
+    pub runtime: Option<u64>,
+    pub action: ObserverAction,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObserverAction {
+    Read(Option<crate::ContentRevision>),
+    Follow {
+        origin: Option<String>,
+        agent: Option<shepr_agent::Agent>,
+    },
+    Input(crate::ClientPaneInputEvent),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObserverReply {
+    pub id: u64,
+    pub result: Result<Observation, String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Observation {
+    Unchanged,
+    Text {
+        runtime: u64,
+        revision: crate::ContentRevision,
+        text: String,
+    },
+    Queued,
+}
+
+impl std::fmt::Debug for ObserverRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObserverRequest")
+            .field("id", &self.id)
+            .field("pane", &self.pane_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ObserverReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObserverReply")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The Master schema lives above the positional codec. Only the body of
+/// a Master command or response crosses this envelope, never an arbitrary
+/// API request. Do not expose conversation text in diagnostic logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MasterMessage {
+    pub id: u64,
+    pub body: String,
+}
+impl std::fmt::Debug for MasterMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterMessage")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 define_endpoint_commands! {
     loop_commands {
         Interrupt(InterruptParams) => "pane.interrupt" {
+            changes_focus: false,
+            changes_topology: false,
+            claims_shell_geometry: false,
+        };
+        Observe(ObserverRequest) => "pane.observe" {
+            changes_focus: false,
+            changes_topology: false,
+            claims_shell_geometry: false,
+        };
+        Master(MasterMessage) => "master" {
             changes_focus: false,
             changes_topology: false,
             claims_shell_geometry: false,
@@ -564,6 +645,8 @@ define_endpoint_commands! {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndpointReply {
     Interrupt(InterruptReply),
+    Observed(ObserverReply),
+    Master(MasterMessage),
     Names(Box<crate::names::Answer>),
     Done,
     PaneInfo {
@@ -667,6 +750,8 @@ impl CommandKind {
     pub fn accepts_reply(self, reply: &EndpointReply) -> bool {
         match self {
             Self::Interrupt => matches!(reply, EndpointReply::Interrupt(_)),
+            Self::Observe => matches!(reply, EndpointReply::Observed(_)),
+            Self::Master => matches!(reply, EndpointReply::Master(_)),
             Self::Names => matches!(reply, EndpointReply::Names(_)),
             Self::ClientShellSurfaceSet => {
                 matches!(reply, EndpointReply::ClientShellSurfaceSet { .. })

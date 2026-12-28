@@ -1,0 +1,252 @@
+//! Mobile client. Only the authenticated, same-origin socket carries private data.
+mod audio;
+mod deploy;
+mod fleet;
+mod limits;
+mod master;
+
+use anyhow::{Context, Result, bail};
+use axum::extract::ws::{Message, WebSocket};
+use axum::{
+    Router,
+    extract::{State, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use deploy::Declaration;
+use serde_json::{Value, json};
+use shepr_config::ValidatedClientConfig;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [command] = args.as_slice() else {
+        bail!("usage: shepr-web serve | deploy | --version")
+    };
+    match command.as_str() {
+        "--version" => {
+            use std::io::Write as _;
+            writeln!(
+                std::io::stdout(),
+                "shepr-web {}",
+                shepr_protocol::build_version()
+            )?;
+            return Ok(());
+        }
+        "serve" | "deploy" => {}
+        _ => bail!("usage: shepr-web serve | deploy | --version"),
+    }
+    let path = shepr_core::pathutil::home_dir()?.join(".config/shepr-web/deploy.toml");
+    let Some(d) = Declaration::read(&path).with_context(|| path.display().to_string())? else {
+        if command == "deploy" {
+            return Ok(());
+        }
+        bail!("missing {}", path.display());
+    };
+    if command == "deploy" {
+        return d.deploy().await;
+    }
+    let paths = shepr_paths::AppPaths::resolve_with_config()?;
+    let config = shepr_config::load_client_validated(&paths).map_err(|e| {
+        anyhow::anyhow!(
+            "{}",
+            e.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    })?;
+    let listener = tokio::net::TcpListener::bind(d.listen).await?;
+    let state = Arc::new(App {
+        d,
+        models: Arc::default(),
+        config: Arc::new(config),
+    });
+    let app = Router::new()
+        .route("/health", get(|| async { shepr_protocol::BUILD_ID }))
+        .route("/ws", get(upgrade))
+        .fallback(get(asset))
+        .with_state(state);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+struct App {
+    d: Declaration,
+    models: Arc<audio::Models>,
+    config: Arc<ValidatedClientConfig>,
+}
+
+async fn asset(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    if !app.d.accepts(&headers, false) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (mime, body) = match uri.path() {
+        "/" => ("text/html", include_str!("assets/index.html")),
+        "/app.webmanifest" => (
+            "application/manifest+json",
+            include_str!("assets/app.webmanifest"),
+        ),
+        "/icon.svg" => ("image/svg+xml", include_str!("assets/icon.svg")),
+        "/style.css" => ("text/css", include_str!("assets/style.css")),
+        "/fleet.js" => ("text/javascript", include_str!("assets/fleet.js")),
+        "/fleet.css" => ("text/css", include_str!("assets/fleet.css")),
+        "/audio.js" => ("text/javascript", include_str!("assets/audio.js")),
+        "/pcm.js" => ("text/javascript", include_str!("assets/pcm.js")),
+        "/chat.js" => ("text/javascript", include_str!("assets/chat.js")),
+        "/app.js" => ("text/javascript", include_str!("assets/app.js")),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+async fn upgrade(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !app.d.accepts(&headers, true) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    ws.max_message_size(limits::MESSAGE)
+        .max_frame_size(limits::MESSAGE)
+        .on_upgrade(move |socket| connection(socket, app))
+}
+
+async fn connection(mut socket: WebSocket, app: Arc<App>) {
+    use tokio::time::{Instant, sleep_until, timeout};
+    let (tx, mut output) = mpsc::channel::<Value>(limits::OUTBOX);
+    let (commands, mut inputs) = mpsc::channel::<Value>(1);
+    let api = shepr_api::client::ApiClient::local(app.config.paths());
+    let replies = tx.clone();
+    let (readings, accounts) = tokio::sync::watch::channel(Vec::new());
+    tokio::spawn(async move {
+        let api = Arc::new(api);
+        while let Some(input) = inputs.recv().await {
+            if replies.is_closed() {
+                break;
+            }
+            let instance = Arc::clone(&api);
+            let snapshot = if matches!(input["op"].as_str(), Some("say" | "session"))
+                && accounts.has_changed().is_ok()
+            {
+                accounts.borrow().clone()
+            } else {
+                Vec::new()
+            };
+            let Ok(result) =
+                tokio::task::spawn_blocking(move || master::handle(&instance, input, snapshot))
+                    .await
+            else {
+                break;
+            };
+            if replies.send(result).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (actions, requests) = mpsc::channel(limits::OUTBOX);
+    tokio::spawn(fleet::run(
+        requests,
+        tx.clone(),
+        Arc::clone(&app.config),
+        readings,
+    ));
+    let mut browser = Browser {
+        commands,
+        actions,
+        tx,
+        recording: None,
+        models: Arc::clone(&app.models),
+    };
+    let mut deadline = Instant::now() + limits::IDLE;
+    loop {
+        tokio::select! {
+            _ = sleep_until(deadline) => break,
+            Some(value) = output.recv() => {
+                let frame = Message::Text(value.to_string().into());
+                if !matches!(timeout(limits::WRITE, socket.send(frame)).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                let Some(Ok(frame)) = incoming else { break };
+                if browser.receive(frame).is_err() { break; }
+                deadline = Instant::now() + limits::IDLE;
+            }
+        }
+    }
+}
+
+struct Browser {
+    commands: mpsc::Sender<Value>,
+    actions: mpsc::Sender<Value>,
+    tx: mpsc::Sender<Value>,
+    recording: Option<audio::Recording>,
+    models: Arc<audio::Models>,
+}
+
+impl Browser {
+    // Nothing waits on a full queue. An interrupted audio stream must
+    // never produce a final transcript or block an unrelated client.
+    fn receive(&mut self, frame: Message) -> Result<()> {
+        let raw = match frame {
+            Message::Text(raw) => raw,
+            Message::Binary(data) => {
+                return self.recording.as_mut().context("no recording")?.push(&data);
+            }
+            Message::Ping(_) | Message::Pong(_) => return Ok(()),
+            Message::Close(_) => bail!("closed"),
+        };
+        let mut msg: Value = serde_json::from_str(&raw)?;
+        match msg["type"].as_str() {
+            Some("master") => {
+                msg.as_object_mut()
+                    .context("expected command")?
+                    .remove("type");
+                self.commands.try_send(msg)?;
+            }
+            Some("fleet") => {
+                if let Err(error) = self.actions.try_send(msg) {
+                    let view = error.into_inner()["view"].as_u64();
+                    self.tx.try_send(json!({"type":"fleet","op":"error","view":view,"error":"Fleet unavailable."}))?;
+                }
+            }
+            Some("record" | "stop" | "cancel") => {
+                let id = u32::try_from(msg["id"].as_u64().context("missing recording id")?)?;
+                if msg["type"] == "record" {
+                    self.recording = Some(audio::Recording::start(
+                        id,
+                        msg["language"] == "en",
+                        Arc::clone(&self.models),
+                        self.tx.clone(),
+                    ));
+                } else if msg["type"] == "stop" {
+                    let count = msg["count"].as_u64().context("missing packet count")?;
+                    self.recording
+                        .as_mut()
+                        .context("no recording")?
+                        .stop(id, count)?;
+                } else if self.recording.as_ref().is_some_and(|r| r.matches(id)) {
+                    self.recording = None;
+                }
+            }
+            Some("ping") => self.tx.try_send(json!({"type":"pong"}))?,
+            _ => bail!("unknown message"),
+        }
+        Ok(())
+    }
+}

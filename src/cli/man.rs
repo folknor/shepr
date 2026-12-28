@@ -35,11 +35,19 @@ pub(crate) enum Topic {
     Drive,
     /// Lua window layout contract (docs/layout.md).
     Layout,
+    /// Mobile browser client and service declaration.
+    Web,
 }
 
 impl Topic {
     /// Every topic, in listing order.
-    const ALL: &'static [Self] = &[Self::Clipboard, Self::Config, Self::Drive, Self::Layout];
+    const ALL: &'static [Self] = &[
+        Self::Clipboard,
+        Self::Config,
+        Self::Drive,
+        Self::Layout,
+        Self::Web,
+    ];
 
     /// The name typed on the command line and shown in the listing. The value
     /// parser is built from these names, so the listing and the parser cannot
@@ -50,6 +58,7 @@ impl Topic {
             Self::Config => "config",
             Self::Drive => "drive",
             Self::Layout => "layout",
+            Self::Web => "web",
         }
     }
 
@@ -61,6 +70,7 @@ impl Topic {
             }
             Self::Drive => "list agents, start Claude Code or Codex and check prompt receipts",
             Self::Layout => "Lua window layouts, widgets, sizing and limits",
+            Self::Web => "mobile browser client, dictation and service declaration",
             Self::Config => {
                 "client.toml and server.toml: where they live, who reads them, every setting"
             }
@@ -76,6 +86,7 @@ impl Topic {
             Self::Config => include_str!("../../docs/config.md"),
             Self::Drive => include_str!("../../docs/drive.md"),
             Self::Layout => include_str!("../../docs/layout.md"),
+            Self::Web => include_str!("../../docs/web.md"),
         }
     }
 
@@ -155,6 +166,7 @@ mod tests {
                 Self::Config => "docs/config.md",
                 Self::Drive => "docs/drive.md",
                 Self::Layout => "docs/layout.md",
+                Self::Web => "docs/web.md",
             }
         }
     }

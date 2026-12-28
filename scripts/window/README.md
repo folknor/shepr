@@ -36,7 +36,7 @@ cache hit skips brokkr. On a miss, `brokkr run window-build` builds all
 four debug programs under one lock. The small `window-artifacts` program
 in shepr-test-support prints the four raw snapshot paths and exits.
 Brokkr keeps those files until `brokkr clean`. After the lock is released,
-the script checks all four `--version` IDs and hard-links a matching set.
+the script checks all four `--version` IDs and hard-links a matching set, copying across filesystems.
 Mixed IDs trigger another whole build. An edit can also invalidate a
 brokkr launch probe before it returns paths, so a failed command gets
 another pass if the inputs changed. The limit is four passes in total.
@@ -50,7 +50,8 @@ shepr-layout and shepr-gui executables. This skips brokkr and copies with
 reflinks where available. All four programs need --version and the GUI needs tree support even at startup.
 
 Each window lives inside its own Bubblewrap PID, network, mount and host
-name namespaces. It sees a private home, runtime, mock PATH, explicit
+name namespaces. Its private hostname is speilegg for Master tests.
+It sees a private home, runtime, mock PATH, explicit
 system tools and system libraries and assets. Only loopback exists.
 Xvfb allocates its display with displayfd. Its conventional lock directory
 points into the instance. No host session bus, keyring, agent sockets,
@@ -125,7 +126,7 @@ and Ctrl+Delete on Unknown. Only the stand-ins are available here.
   mock Claude login command. agy takes left as a fraction, reset seconds,
   body or error. Observations age on the real clock.
 - `projects` creates directories under the private Programs folder.
-  The sample catalogs use fern on studio. deploy, cowbell and gh each take
+  The sample catalogs use fern on speilegg. deploy, cowbell and gh each take
   stdout and exit. Unconfigured commands fail. client and server are
   literal TOML config strings.
 - `wav` selects a recorded mono 16 kHz PCM16 WAV relative to the scenario.

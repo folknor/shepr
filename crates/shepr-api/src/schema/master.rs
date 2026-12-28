@@ -1,6 +1,6 @@
 //! # Master conversation
 //!
-//! A client uses the local server's JSON socket and the same build. Use
+//! The web client uses the owner server's JSON socket and the same build. Use
 //! `shepr_api::schema::Method::Master` with a command from `schema::master`.
 //! Use nonsensitive request ids. The socket grants the same trust as drive.
 //! Anyone with access can read the conversation, issue orders and approve sends.
@@ -27,7 +27,9 @@
 //!   Keep these visible independently of the model's prose. Apply the receipt
 //!   rules in `docs/drive.md`. A link alone cannot prove launch or acceptance.
 //!
-//! One lazy worker per server owns the private `master` directory under its
+//! Only the server on speilegg opens a worker. Native windows use their
+//! existing fleet connection to submit the same commands to that worker.
+//! It owns the private `master` directory under the server's
 //! profile data directory. It appends and syncs events to `conversation.jsonl` and
 //! holds an offset index. The log contains plaintext and has no automatic
 //! expiry. The server stops the worker before releasing the data lease.
@@ -49,6 +51,10 @@
 
 use serde::{Deserialize, Serialize};
 use shepr_protocol::PublicPaneId;
+
+/// Both the fleet label and the kernel short hostname of the one owner.
+/// Machine selection never changes this route.
+pub const HOST: &str = "speilegg";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -488,7 +494,7 @@ impl Action {
                     }
                 };
                 (
-                    format!("{verb} for {project} on {target} from this workstation."),
+                    format!("{verb} for {project} on {target} from {HOST}."),
                     None,
                 )
             }
@@ -501,18 +507,30 @@ impl Action {
                 ..
             } => (
                 format!(
-                    "Deploy {project} to {target} once from this workstation?\nPublished commit {sha}.\nLocal tree {tree}."
+                    "Deploy {project} to {target} once from {HOST}?\nPublished commit {sha}.\nLocal tree {tree}."
                 ),
                 Some(steps),
             ),
             Action::Layout { tool } => {
                 let mut description = match tool {
-                    LayoutTool::Inspect => "Read the local layout source, guide, backup revision and window status. No changes.".into(),
-                    LayoutTool::Status => "Read the layout status of local windows. No changes.".into(),
-                    LayoutTool::Check { revision, .. } => format!("Test these edits to local layout {revision} without saving them."),
-                    LayoutTool::Apply { revision, .. } => format!("Save these edits to local layout {revision} and reload the windows."),
-                    LayoutTool::Undo { revision, previous } => format!("Replace local layout {revision} with saved layout {previous} and reload the windows."),
-                    LayoutTool::Reset { revision } => format!("Remove local layout {revision} and restore the built-in layout in all local windows."),
+                    LayoutTool::Inspect => format!(
+                        "Read the layout source, guide, backup revision and window status on {HOST}. No changes."
+                    ),
+                    LayoutTool::Status => {
+                        format!("Read the layout status of windows on {HOST}. No changes.")
+                    }
+                    LayoutTool::Check { revision, .. } => format!(
+                        "Test these edits to layout {revision} on {HOST} without saving them."
+                    ),
+                    LayoutTool::Apply { revision, .. } => format!(
+                        "Save these edits to layout {revision} on {HOST} and reload its windows."
+                    ),
+                    LayoutTool::Undo { revision, previous } => format!(
+                        "Replace layout {revision} on {HOST} with saved layout {previous} and reload its windows."
+                    ),
+                    LayoutTool::Reset { revision } => format!(
+                        "Remove layout {revision} on {HOST} and restore the built-in layout in all its windows."
+                    ),
                 };
                 if let LayoutTool::Check { edits, .. } | LayoutTool::Apply { edits, .. } = tool {
                     for (i, edit) in edits.iter().enumerate() {

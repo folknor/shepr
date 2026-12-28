@@ -1,0 +1,324 @@
+import {render} from './chat.js';
+import {fleet} from './fleet.js';
+import {microphone} from './audio.js';
+
+const $ = id => document.getElementById(id);
+const history = $('history'), events = $('events'), draft = $('draft');
+let socket, timer, reading, pending, summary, first = 0, end = 0, online = false;
+let follow, last, navigation = 0, expired, held, correction, sequence = 0;
+let reviewed = false;
+const voice = microphone(send, warn, controls);
+const panes = fleet($('fleet'), send, voice.record, voice.cancel, text => voice.review(text, false));
+const bound = () => ({id:summary.id, revision:summary.revision});
+const visible = () => !$('master').hidden && !document.hidden;
+const latest = () => history.scrollHeight - history.scrollTop - history.clientHeight < 48;
+const locked = () => !$('uncertain').hidden || !online || pending || correction || end !== summary?.revision;
+function warn(message) {
+  $('warning').textContent = message;
+  $('warning').hidden = !message;
+}
+function send(message) {
+  if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 128 * 1024) return false;
+  socket.send(message instanceof ArrayBuffer ? message : JSON.stringify(message));
+  return true;
+}
+function master(op, data) { return send({type:'master', op, ...data}); }
+function schedule(delay = 0) {
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (reading || pending || document.hidden) return;
+    reading = master('poll', {id:summary?.id ?? '', after:end});
+    if (!reading) socket?.close();
+  }, delay);
+}
+function controls() {
+  const idle = summary?.state === 'idle', working = summary?.state === 'working';
+  const busy = locked() || voice.busy();
+  $('session').hidden = working || summary?.state === 'blocked';
+  $('session').disabled = !!busy || !idle;
+  $('interrupt').hidden = !working;
+  $('interrupt').disabled = !!busy;
+  $('choice').hidden = !idle || !expired;
+  $('continue').disabled = !!busy;
+  $('send').disabled = !!busy || !idle || held || !draft.value.trim();
+  if (!voice.busy()) $('record').disabled = !!locked() || held || working;
+  $('older').hidden = !first;
+  $('older').disabled = !!pending || !online;
+  for (const button of events.querySelectorAll('button[data-revision]')) {
+    button.disabled = !!busy || !reviewed || button.dataset.revision !== String(end) || summary.state !== 'blocked';
+  }
+}
+function act(op, data = {}) {
+  if (locked() || !visible() || voice.busy()) return false;
+  if (!master(op, {...bound(),...data})) {
+    warn('Disconnected. Nothing sent.');
+    return false;
+  }
+  warn('');
+  pending = {op, ...data, navigation};
+  clearTimeout(timer);
+  controls();
+  return true;
+}
+function node(tag, text) {
+  const n = document.createElement(tag);
+  n.textContent = text;
+  return n;
+}
+function entry(event, time, revision) {
+  const {kind, action, output} = event;
+  const card = document.createElement('article');
+  card.className = kind;
+  const titles = {owner:'You', answer:'Master', approval:'Approval required', held:'Waiting for session choice',
+    running:'Attempt', report:'Result', new_session:'New session', continued:'Session continued', denied:'Denied',
+    advisory:'Notice', fault:'Error', recovered:'Recovered', compacted:'Conversation compacted'};
+  const when = time ? new Date(time*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
+  card.append(node('small', [titles[kind] || kind, when].filter(Boolean).join('  /  ')));
+  if (action || output != null) {
+    const title = action ? event.description
+      : [output.machine, output.pane_id, output.outcome || output.error || 'View report'].filter(Boolean).join(' / ');
+    const detail = node('pre', action ? event.task : JSON.stringify(output, null, 2));
+    if (kind === 'approval') {
+      card.append(node('b',title));
+      if (event.task != null) card.append(detail);
+      if (revision === summary.revision && summary.state === 'blocked') {
+        for (const approve of [false,true]) {
+          const b = node('button', approve ? 'Approve' : 'Deny');
+          b.dataset.revision = revision;
+          b.disabled = true;
+          b.onclick = () => {
+            if (reviewed && revision === summary.revision && summary.state === 'blocked') act('decide',{approve});
+          };
+          card.append(b);
+        }
+      }
+    } else {
+      const details = document.createElement('details');
+      details.append(node('summary', title),detail);
+      if (output?.submission) card.append(node('div', 'Submission ' + output.submission));
+      card.append(action && event.task == null ? node('b',title) : details);
+    }
+  } else if (event.document) card.append(render(event.document, true));
+  else card.append(event.text ?? event.message ?? '');
+  return card;
+}
+function position() {
+  $('latest').hidden = latest();
+  if (visible() && latest() && summary?.state === 'blocked' && end === summary.revision) reviewed = true;
+  controls();
+}
+history.onscroll = position;
+$('latest').onclick = () => { history.scrollTop = history.scrollHeight; };
+function followRequest(event,index) {
+  if (follow == null || !visible() || index < follow) return;
+  if (event.kind === 'owner' && index !== follow) follow = null;
+  const a = last?.kind === 'running' && last.action;
+  if (event.kind !== 'report' || !(a?.drive === 'show' || (a?.drive === 'start' && a.show))) return;
+  follow = null;
+  const link = event.started || event.output;
+  if (!link || link.machine !== a.machine || event.output?.error || event.output?.outcome === 'failed') return;
+  if (a.drive === 'start' ? !event.started?.submission : link.pane_id !== a.pane_id) return;
+  const ticket = navigation;
+  const current = () => ticket === navigation && visible() && latest();
+  panes.open(link.machine, link.pane_id, link, current).then(ok => {
+    if (ok && current()) select(true);
+    else if (current()) warn('Could not verify the live agent pane.');
+  });
+}
+function update(msg) {
+  const tail = latest() || msg.reset;
+  if (msg.reset) {
+    navigation++;
+    events.replaceChildren();
+    first = end = msg.start;
+    last = follow = null;
+  }
+  if (msg.start !== end) return schedule();
+  if (msg.reset || summary?.revision !== msg.conversation.revision) {
+    reviewed = false;
+    events.querySelectorAll('button[data-revision]').forEach(b => b.remove());
+  }
+  summary = msg.conversation;
+  held = msg.held;
+  expired = msg.expired;
+  if ($('status').dataset.state === 'offline') warn('');
+  online = true;
+  for (const [i,event] of msg.events.entries()) {
+    if (event.kind === 'owner' && end !== follow) navigation++;
+    if (tail) followRequest(event,end);
+    else follow = null;
+    events.append(entry(event, msg.times?.[i], ++end));
+    last = event;
+  }
+  if (end === summary.revision && summary.state === 'idle' && !held) follow = null;
+  $('welcome').hidden = end > 0;
+  $('stream').hidden = !msg.draft;
+  if (msg.draft) $('stream').replaceChildren(render(msg.draft));
+  $('status').textContent = 'speilegg / ' + ({idle:'Idle',working:'Working',blocked:'Blocked'})[summary.state];
+  $('status').dataset.state = summary.state;
+  document.title = summary.state === 'blocked' ? 'Approval required | shepr' : 'shepr';
+  if (tail && visible()) {
+    history.scrollTop = history.scrollHeight;
+    const approval = events.lastElementChild;
+    if (!reviewed && last?.kind === 'approval' && approval.offsetHeight > history.clientHeight) {
+      approval.scrollIntoView({block:'start'});
+    }
+  }
+  voice.check();
+  position();
+  schedule(end < summary.revision ? 0 : summary.state === 'working' ? 450 : 1500);
+}
+function receive(msg) {
+  if (msg.type === 'fleet') {
+    if (msg.op === 'names' && correction?.id === msg.id) correction.deliver(msg.text);
+    else panes.receive(msg);
+    return;
+  }
+  if (msg.type === 'pong') return;
+  if (['ready','preview','final','voice_error'].includes(msg.type)) return voice.receive(msg);
+  if (msg.type === 'poll' || msg.type === 'retry') {
+    reading = false;
+    if (msg.type === 'poll') update(msg);
+    else schedule();
+    return;
+  }
+  if (msg.type === 'earlier') {
+    reading = false;
+    if (msg.page.conversation.id === summary?.id && msg.before === first) {
+      const height = history.scrollHeight;
+      first -= msg.page.events.length;
+      events.prepend(...msg.page.events.map((event,i) => entry(event,msg.page.times[i],first+i+1)));
+      controls();
+      history.scrollTop += history.scrollHeight - height;
+    }
+  } else if (msg.type === 'offline') {
+    unavailable(msg.error);
+  } else {
+    if (msg.type === 'accepted' && pending?.op === 'say') {
+      if (pending.navigation === navigation) follow = msg.follow;
+      if (draft.value === pending.text) draft.value = '';
+    }
+    if (msg.type === 'error') {
+      if (msg.unknown) $('uncertain').hidden = false;
+      else warn(msg.error);
+    }
+    pending = null;
+    online = false;
+  }
+  controls();
+  schedule(msg.type === 'offline' ? 2000 : 0);
+}
+function abort(reason) {
+  navigation++;
+  follow = null;
+  voice.cancel(reason);
+  if (correction) {
+    voice.review(correction.text);
+    correction = null;
+  }
+}
+function unavailable(reason) {
+  online = reading = false;
+  if (!$('master').hidden) abort(reason);
+  $('status').textContent = 'speilegg / Offline';
+  $('status').dataset.state = 'offline';
+  if (pending) $('uncertain').hidden = false;
+  warn(reason);
+  pending = null;
+  controls();
+}
+function connect() {
+  const ws = socket = new WebSocket(new URL('/ws',location.href).href.replace(/^http/,'ws'));
+  ws.onopen = () => schedule();
+  ws.onmessage = e => { if (ws === socket) receive(JSON.parse(e.data)); };
+  ws.onclose = () => {
+    if (ws !== socket) return;
+    socket = null;
+    if ($('master').hidden) voice.cancel('Disconnected. Nothing sent.');
+    unavailable('Disconnected from speilegg. Reconnecting...');
+    panes.offline();
+    setTimeout(() => { if (!socket && !document.hidden) connect(); },1500);
+  };
+}
+function select(showFleet) {
+  abort('View changed. Nothing sent.');
+  $('chat').setAttribute('aria-pressed',String(!showFleet));
+  $('machines').setAttribute('aria-pressed',String(showFleet));
+  $('master').hidden = showFleet;
+  $('fleet').hidden = !showFleet;
+  if (showFleet) panes.show();
+  else { panes.hide(); position(); }
+}
+$('checked').onclick = () => { $('uncertain').hidden = true; controls(); };
+$('chat').onclick = () => select(false);
+$('machines').onclick = () => select(true);
+// Keep a touch that spans a status update bound to the displayed turn.
+function onTurn(id, action) {
+  const button = $(id);
+  let started;
+  button.onpointerdown = () => { started = target(); };
+  button.onpointercancel = () => { started = null; };
+  button.onclick = event => {
+    if (event.detail && started && started !== target()) warn('Master changed. Review the current turn.');
+    else action();
+    started = null;
+  };
+}
+onTurn('session', () => act('session',{new:true}));
+onTurn('continue', () => act('session',{new:false}));
+onTurn('interrupt', () => act('interrupt'));
+onTurn('send', () => act('say',{text:draft.value}));
+$('older').onclick = () => {
+  if (reading || pending) return;
+  clearTimeout(timer);
+  reading = master('earlier',{id:summary.id,before:first});
+};
+draft.oninput = () => { navigation++; follow = null; voice.check(); controls(); };
+$('discard').onclick = () => { $('heard').value = ''; $('review').hidden = true; };
+$('keep').onclick = () => {
+  draft.value = [draft.value,$('heard').value].filter(Boolean).join(' ');
+  $('discard').click();
+  select(false);
+  controls();
+};
+function target() {
+  return JSON.stringify([summary?.id,summary?.revision,summary?.state,draft.value,visible(),navigation]);
+}
+$('record').onclick = () => {
+  const token = target();
+  const decision = reviewed && latest() && last?.kind === 'approval' && last.action.drive !== 'publish';
+  voice.record($('record'), target, text => {
+    const id = ++sequence;
+    function deliver(words) {
+      if (correction?.id !== id) return;
+      correction = null;
+      controls();
+      if (token !== target() || locked()) return voice.review(words);
+      if (draft.value) {
+        draft.value += ' ' + words;
+        return controls();
+      }
+      if (summary.state === 'blocked') {
+        const answer = words.trim().toLowerCase().replace(/[.!,]+$/,'');
+        if (!decision || !latest() || !['yes','ja','no','nei'].includes(answer)
+          || !act('decide',{approve:['yes','ja'].includes(answer)})) voice.review(words);
+      } else {
+        draft.value = words;
+        act('say',{text:words});
+      }
+    }
+    correction = {id,text,deliver};
+    controls();
+    send({type:'fleet',op:'names',id,text});
+    setTimeout(() => deliver(text),1000);
+  });
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) abort('Recording interrupted. Nothing sent.');
+  else if (!socket) connect();
+  else schedule();
+});
+window.addEventListener('pagehide', () => { abort('Page closed.'); socket?.close(); });
+setInterval(() => { if (!document.hidden) send({type:'ping'}); },12000);
+controls();
+connect();

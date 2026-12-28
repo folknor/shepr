@@ -22,8 +22,15 @@ use crate::limits::{MASTER_CALL, MASTER_STEPS};
 use history::History;
 use shepr_api::schema::master::{ProcessReport, Runtime};
 
-type Request = (Command, std::sync::mpsc::Sender<ApiResult>);
+type Request = (Command, Box<dyn FnOnce(ApiResult) + Send>);
 type Job = BoxFuture<'static, (Event, Vec<Action>)>;
+
+pub(super) fn owns_master(host: Option<&shepr_platform::HostNames>) -> bool {
+    host.is_some_and(|h| {
+        h.short()
+            .eq_ignore_ascii_case(shepr_api::schema::master::HOST)
+    })
+}
 
 struct Location {
     limits: super::usage::ReplyLimits,
@@ -55,8 +62,15 @@ impl super::App {
     pub(crate) fn master_request(
         &mut self,
         command: Command,
-        reply: &std::sync::mpsc::Sender<ApiResult>,
+        reply: impl FnOnce(ApiResult) + Send + 'static,
     ) {
+        let Some(session) = &self.master_session else {
+            reply(Err(ApiError::new(
+                ApiErrorCode::ServerUnavailable,
+                format!("Master runs only on {}", shepr_api::schema::master::HOST),
+            )));
+            return;
+        };
         if self.master.is_none() {
             let location = Location {
                 limits: self
@@ -64,10 +78,10 @@ impl super::App {
                     .as_ref()
                     .map_or_else(super::usage::ReplyLimits::default, |u| u.limits.clone()),
                 drive: |_| Ok(shepr_platform::launch_executable()?.with_file_name("shepr")),
-                ttl: self.master_session.master_session_ttl_minutes,
-                strict: self.master_session.master_approve_all,
-                model: self.master_session.master_model.clone(),
-                effort: self.master_session.master_effort.clone(),
+                ttl: session.master_session_ttl_minutes,
+                strict: session.master_approve_all,
+                model: session.master_model.clone(),
+                effort: session.master_effort.clone(),
                 directory: self.paths.data_dir().join("master"),
                 socket: self.paths.server_address().socket().into(),
             };
@@ -97,12 +111,13 @@ impl super::App {
                 });
             }
         }
-        if self
-            .master
-            .as_ref()
-            .is_none_or(|w| w.requests.try_send((command, reply.clone())).is_err())
-        {
-            drop(reply.send(Err(unavailable())));
+        if let Some(worker) = &self.master {
+            if let Err(e) = worker.requests.try_send((command, Box::new(reply))) {
+                let (_, reply) = e.into_inner();
+                reply(Err(unavailable()));
+            }
+        } else {
+            reply(Err(unavailable()));
         }
     }
 
@@ -141,7 +156,7 @@ struct Service {
 async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     let Ok(history) = History::open(&location.directory) else {
         while let Some((_, reply)) = requests.recv().await {
-            drop(reply.send(Err(unavailable())));
+            reply(Err(unavailable()));
         }
         return;
     };
@@ -162,9 +177,9 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
             request = requests.recv() => {
                 let Some((command, reply)) = request else { break };
                 match service.dispatch(command).await {
-                    Ok(result) => { drop(reply.send(result)); }
+                    Ok(result) => { reply(result); }
                     Err(_) => {
-                        drop(reply.send(Err(unavailable())));
+                        reply(Err(unavailable()));
                         break;
                     }
                 }

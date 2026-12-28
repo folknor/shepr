@@ -96,7 +96,7 @@ pub(crate) enum DefaultWorkspace {
 pub(crate) struct App {
     state: AppState,
     master: Option<master::Worker>,
-    master_session: shepr_config::ValidatedSessionConfig,
+    master_session: Option<shepr_config::ValidatedSessionConfig>,
     /// Resolve once, so launching a pane never stats the install directory.
     claude_launcher: Option<String>,
     drive: drive::Sessions,
@@ -150,6 +150,8 @@ impl App {
         // short form).
         let hostname = shepr_platform::host_names().map(Arc::new);
 
+        let master_session =
+            master::owns_master(hostname.as_deref()).then(|| config.session().clone());
         let paths = paths.clone();
         let save_finished = std::sync::Arc::new(tokio::sync::Notify::new());
         // The launch settings go from the validated config straight to the
@@ -214,7 +216,7 @@ impl App {
             claude_launcher: shepr_platform::launch_executable()
                 .ok()
                 .and_then(|path| path.into_os_string().into_string().ok()),
-            master_session: config.session().clone(),
+            master_session,
             paths,
             restore_notice,
             usage: None,

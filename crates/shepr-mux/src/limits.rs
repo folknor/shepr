@@ -221,3 +221,7 @@ pub(crate) const MAX_SESSION_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum symlink hops when finding a writable session path; bounds cycles
 /// while allowing an ordinary chain of user-managed links.
 pub(crate) const MAX_SESSION_PATH_SYMLINK_HOPS: usize = 16;
+
+/// Cap both plain-text scrollback and per-refresh work for a phone viewer.
+pub(crate) const OBSERVER_ROWS: usize = 256;
+pub(crate) const OBSERVER_CELLS: usize = 64 * 1024;

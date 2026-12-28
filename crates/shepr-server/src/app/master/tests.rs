@@ -1875,3 +1875,48 @@ fn bz_changes_always_require_review_and_cannot_repeat() {
         assert!(serde_json::from_value::<Action>(json!({"drive":"bz","tool":tool})).is_err());
     }
 }
+
+#[test]
+fn master_has_one_owner_and_no_hostname_fallback() {
+    for (name, owns) in [
+        ("speilegg", true),
+        ("SPEILEGG.home", true),
+        ("speilegg-backup", false),
+        ("plantasjen", false),
+        ("", false),
+    ] {
+        let hostname = shepr_platform::HostNames::from_node_name(name);
+        assert_eq!(owns_master(hostname.as_ref()), owns, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn non_owner_refuses_status_and_orders_without_opening_history() {
+    let mut app = super::super::tests::test_app();
+    app.master_session = None;
+    for command in [
+        Command::Status,
+        Command::Say {
+            id: "owner-only".into(),
+            revision: 0,
+            accounts: vec![],
+            text: "order".into(),
+        },
+    ] {
+        let (tx, rx) = oneshot::channel();
+        app.master_request(command, move |result| {
+            drop(tx.send(result));
+        });
+        let error = rx.await.expect("answer").expect_err("wrong owner");
+        assert_eq!(error.code, ApiErrorCode::ServerUnavailable);
+        assert!(error.into_message().contains("speilegg"));
+        assert!(app.master.is_none());
+        assert!(
+            !app.paths
+                .data_dir()
+                .join("master")
+                .try_exists()
+                .expect("stat")
+        );
+    }
+}

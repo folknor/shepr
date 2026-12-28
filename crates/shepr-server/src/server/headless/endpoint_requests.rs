@@ -52,6 +52,25 @@ impl HeadlessServer {
                 );
                 return;
             }
+            Err(EndpointLoopCommand::Observe(q)) => {
+                let reply = shepr_protocol::command::ObserverReply {
+                    id: q.id,
+                    result: self.observe_pane(q),
+                };
+                self.queue_endpoint_reply(
+                    client_id,
+                    &crate::server::client_commands::response_message(
+                        boot_id,
+                        request_id,
+                        Ok(EndpointReply::Observed(reply)),
+                    ),
+                );
+                return;
+            }
+            Err(EndpointLoopCommand::Master(q)) => {
+                self.master_query(client_id, boot_id, request_id, &q);
+                return;
+            }
             Err(EndpointLoopCommand::Names(q)) => {
                 self.name_query(client_id, boot_id, request_id, q);
                 return;
@@ -97,6 +116,91 @@ impl HeadlessServer {
             client_id,
             &crate::server::client_commands::response_message(boot_id, request_id, result),
         );
+    }
+
+    fn observe_pane(
+        &mut self,
+        q: shepr_protocol::command::ObserverRequest,
+    ) -> Result<shepr_protocol::command::Observation, String> {
+        use shepr_protocol::{
+            ClientPaneInputEvent as Input,
+            command::{Observation, ObserverAction},
+        };
+        let pane = self
+            .app
+            .state()
+            .resolve_pane(&q.pane_id)
+            .ok_or("Pane closed")?;
+        if pane.terminal().agent_resume().is_pending() {
+            return Err("Awaiting resume on desktop".into());
+        }
+        let id = pane.id();
+        let runtime = self.app.pane_runtime(id).ok_or("Pane offline")?;
+        let generation = runtime.generation().get();
+        if q.runtime.is_some_and(|observed| observed != generation) {
+            return Err("Pane changed. Open it again.".into());
+        }
+        let read = |since| {
+            Ok(match runtime.read().observe_text(since) {
+                Some((revision, text)) => Observation::Text {
+                    runtime: generation,
+                    revision,
+                    text,
+                },
+                None => Observation::Unchanged,
+            })
+        };
+        let event = match q.action {
+            ObserverAction::Follow { origin, agent } => {
+                use shepr_api::schema::{DriveLaunch, ResponseResult};
+                // Use the exact live launch evidence checked by drive read.
+                // Authorize the first frame and pin this runtime in one turn.
+                let Ok(ResponseResult::Drive(status)) = self.app.drive_read(&q.pane_id.to_string())
+                else {
+                    return Err("Agent unavailable".into());
+                };
+                if status.launch == DriveLaunch::Failed
+                    || status.origin != origin
+                    || agent.is_some() && agent != status.agent
+                    || agent.is_none() && origin.as_deref().is_none_or(str::is_empty)
+                {
+                    return Err("Agent changed".into());
+                }
+                return read(None);
+            }
+            ObserverAction::Read(since) => return read(since),
+            ObserverAction::Input(event) if q.runtime.is_some() => event,
+            ObserverAction::Input(_) => return Err("Read pane before input".into()),
+        };
+        let result = match &event {
+            Input::Dictation(text) if text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
+                let owner = pane.terminal().ownership();
+                crate::server::pane_input::dictate(
+                    runtime,
+                    text,
+                    owner.effective_agent(),
+                    owner.state(),
+                )
+            }
+            Input::Paste(text) if text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
+                apply_client_pane_input_events(runtime, std::slice::from_ref(&event))
+            }
+            Input::Key {
+                kind: shepr_protocol::ClientKeyKind::Press,
+                generated_text: None,
+                ..
+            } => apply_client_pane_input_events(runtime, std::slice::from_ref(&event)),
+            _ => return Err("Invalid or oversized pane input".into()),
+        };
+        if match &result {
+            Ok(change) => change.is_changed(),
+            Err(failures) => failures.surface_change().is_changed(),
+        } {
+            self.invalidate_pane_viewers(id);
+        }
+        result
+            .map(|_| Observation::Queued)
+            .map_err(|e| e.to_string())
     }
 
     fn interrupt_agent(

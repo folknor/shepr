@@ -77,6 +77,11 @@ impl RuntimeEvent {
 pub struct RuntimeGeneration(u64);
 
 impl RuntimeGeneration {
+    /// Only meaningful within a single server boot.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
     pub fn alloc() -> Self {
         // A pane can replace its runtime while producers of the old runtime
         // still hold senders. Keep this identity process-global: a counter

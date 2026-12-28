@@ -462,6 +462,14 @@ pub struct WindowTarget {
 }
 
 impl WindowTarget {
+    pub fn connection_generation(&self) -> shepr_protocol::ConnectionGeneration {
+        self.generation
+    }
+
+    pub fn server_boot(&self) -> &BootId {
+        &self.boot
+    }
+
     pub fn boot_id(&self) -> &str {
         self.boot.as_str()
     }

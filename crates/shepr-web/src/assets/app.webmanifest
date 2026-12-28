@@ -1,0 +1,9 @@
+{
+  "name": "shepr",
+  "short_name": "shepr",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#101518",
+  "theme_color": "#101518",
+  "icons": [{"src": "/icon.svg", "type": "image/svg+xml", "sizes": "any"}]
+}

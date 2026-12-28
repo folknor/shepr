@@ -355,7 +355,7 @@ message = "library code does not write to stderr; log through tracing or return 
 name = "library-crates-do-not-write-stdout"
 pattern = '(?:^|[^.\w])(?:(?:std::)?io::)?stdout\s*\(\s*\)'
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "crates/shepr-test-support/**", "crates/shepr-palette-preview/**"]
+exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "crates/shepr-test-support/**", "crates/shepr-palette-preview/**", "crates/shepr-web/src/main.rs"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'
 region = "code"
 allow_marker = "stdout-handoff-ok"
@@ -408,6 +408,7 @@ exclude = [
     "crates/shepr-gui/src/layout.rs",
     "crates/shepr-integration/src/lib.rs",
     "src/cli/man.rs",
+    "crates/shepr-web/src/main.rs",
 ]
 region = "code"
 message = "a test reads its fixture from disk through CARGO_MANIFEST_DIR; include_str! is for content shepr ships"
@@ -874,6 +875,7 @@ packages = [
     "shepr-agent",
     "shepr-api",
     "shepr-config",
+    "shepr-chat",
     "shepr-client",
     "shepr-core",
     "shepr-daemon",
@@ -899,6 +901,7 @@ packages = [
     "shepr-usage",
     "shepr-voice",
     "shepr-vt",
+    "shepr-web",
 ]
 # The fixture program tests spawn instead of host programs
 # (`shepr_test_support::fixture`). Testing shepr-test-support builds it too;
@@ -918,7 +921,7 @@ build_packages = ["shepr-test-support", "shepr-daemon"]
 # The daemon package provides shepr-server.
 [bin]
 default = "shepr"
-install = ["shepr", "shepr-daemon", "shepr-layout", "shepr-gui"]
+install = ["shepr", "shepr-daemon", "shepr-layout", "shepr-gui", "shepr-web"]
 install_feature_check = "always"
 
 # Keep this order in sync with BINS in scripts/window.py. Only the path
@@ -927,6 +930,11 @@ install_feature_check = "always"
 bin = "window-artifacts"
 profile = "dev"
 with = ["shepr", "shepr-layout", "shepr-server", "shepr-gui"]
+
+[program.web-build]
+bin = "window-artifacts"
+profile = "dev"
+with = ["shepr", "shepr-layout", "shepr-server", "shepr-web"]
 
 [[install]]
 name = "shepr-desktop"
@@ -1197,7 +1205,7 @@ from = "shepr-layout"
 allow = ["anyhow", "dellingr", "serde", "serde_json", "shepr-platform"]
 kinds = ["normal", "build"]
 
-# Microphone and local speech models belong only to desktop dictation.
+# Microphone and local speech models belong to desktop and web dictation.
 [[dependency_rule]]
 name = "shepr-voice-layer"
 from = "shepr-voice"
@@ -1209,7 +1217,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-gui-layer"
 from = "shepr-gui"
-allow = ["async-io", "gpui", "gpui_platform", "jiff", "png", "pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "shepr-voice", "tokio", "unicode-segmentation"]
+allow = ["async-io", "gpui", "gpui_platform", "jiff", "png", "serde_json", "shepr-api", "shepr-chat", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-launch", "shepr-layout", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "shepr-voice", "tokio", "unicode-segmentation"]
 kinds = ["normal"]
 
 # The server executable links the server and not the client. Its argument
@@ -1284,3 +1292,17 @@ exclude = ["**/tests.rs", "**/tests/**", "**/*_tests.rs", "**/test_support.rs"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'
 region = "code"
 message = "use capture_job in production to defer cwd reads to the persistence worker"
+
+# Master chat has one Markdown parser and copy format above the protocol.
+[[dependency_rule]]
+name = "shepr-chat-layer"
+from = "shepr-chat"
+allow = ["pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-protocol"]
+kinds = ["normal"]
+
+# The mobile client links no server or native window.
+[[dependency_rule]]
+name = "shepr-web-layer"
+from = "shepr-web"
+allow = ["anyhow", "axum", "serde", "serde_json", "shepr-api", "shepr-chat", "shepr-client", "shepr-config", "shepr-core", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-voice", "tokio", "toml"]
+kinds = ["normal"]

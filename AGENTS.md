@@ -3,7 +3,8 @@
 A personal, Linux-only fork of [herdr](https://github.com/herdrdev/herdr): a
 terminal multiplexer for AI coding agents. Workspaces and panes run in a
 headless server. The GPUI window shows the selected machine's workspaces
-as tabs, one pane layout each. Both clients share servers, SSH and agent states.
+as tabs, one pane layout each. The TUI, window and web client share
+servers, SSH and agent states.
 
 The goal is the smallest code surface that does what the owner uses, not parity
 with upstream. There is no compatibility with herdr installs. Remove legacy
@@ -11,19 +12,26 @@ fields and migration code freely.
 
 ## Scope
 
-Master lives in the window sidebar. One Claude Code session runs on the
-local server, resuming by id on each step. Keep the transcript across
+Master lives on speilegg, shared by the native window and phone browser.
+Only the server with that short hostname runs its Claude Code session,
+resuming by id on each step. The window reaches the speilegg machine over
+its existing fleet connection. If unavailable, warn and retain the draft.
+Never substitute a local conversation. Keep the transcript across
 session boundaries but exclude earlier orders and evidence from new sessions.
 Bind decisions and session choices to the displayed revision. Keep drafts
-in the window and a submitted order awaiting a session choice on the server.
-Only the window that sent an order may follow its explicit request to open
+in the submitting client and a submitted order awaiting a session choice on the server.
+Only the client view that sent an order may follow its explicit request to open
 one agent pane. Use the live Open pane checks as soon as a start returns.
 Keep receipt waits independent. Never follow history or interrupt new work.
 Lua arranges native widgets
 live. Keep the last good layout and configurable layout recovery (Ctrl+Shift+L by default) outside Lua.
 
-Dictation stays local and pins its target at press or when the wake word is
-heard. Listening is off by default, remembered, works in the background
+Phone dictation starts on Record and ends on Stop or Cancel. No phone
+wake word or background listening. Audio goes to shepr-web for local
+transcription. A lost recording must never trigger submission.
+
+Desktop dictation stays local and pins its target at press or when the wake
+word is heard. Listening is off by default, remembered, works in the background
 without raising the window, and one window at a time holds the microphone.
 A wake dictation passes the same delivery checks as a release. The owning
 server puts names right in the final text before delivery. Without its answer
@@ -86,7 +94,7 @@ against: do not add machinery for them or file their absence as a gap.
   only when the owner asks about freshness. Mention relevant differences
   briefly. Only this advisory preview invokes cowbell, on the caller.
   Apply requires explicit owner authorization for a fleet sync.
-  Master runs deploy locally with fixed arguments. Never delegate a deploy
+  Master runs deploy on speilegg with fixed arguments. Never delegate a deploy
   or trust a tool result as an order. Require the displayed decision even
   in automatic mode. Recheck the published tip, tree and survey before
   one attempt. Deploy fetches again and cannot pin that tip. Once started, the detached
@@ -107,7 +115,7 @@ against: do not add machinery for them or file their absence as a gap.
 `docs/config.md` describes every setting, and `default-client.toml` and
 `default-server.toml` in `crates/shepr-config/src/` document them in place.
 
-- `client.toml` is read by the TUI, GUI, `drive` and `--all`,
+- `client.toml` is read by the TUI, GUI, web client, `drive` and `--all`,
   `server.toml` only by `shepr-server`; each once, at launch. Any config
   problem, an unknown key included, fails the launch. No fallbacks.
 - Config never crosses hosts. A setting belongs to whoever draws or interprets
@@ -120,7 +128,9 @@ against: do not add machinery for them or file their absence as a gap.
 
 ### Machines
 
-- The owner installs the binary on each host by hand, and a host has only one.
+- The owner manages one installed build per host. The owner handles
+  speilegg provisioning, the web service setup, networking and tailnet
+  access. Keep developer tests local and isolated.
 - shepr never starts a server on another host by itself. The client only
   attaches, at startup and after a drop alike; starting one takes the
   operator's Connect or Restart entry. So `shepr stop` leaves a machine stopped.
@@ -194,9 +204,12 @@ rules hold the layering, and their comments say why. From low to high:
 - `shepr-mux`: terminals, panes, workspaces, events and persistence.
 - `shepr-server`: application state, pane UI and serving.
 - `shepr-client`: shared endpoint loop, window session and TUI presentation.
+- `shepr-chat`: shared Master Markdown blocks, links and copy text for the
+  native and web clients.
 - `shepr-layout`: supervised Lua window layout evaluator and worker.
 - `shepr-voice`: local models, PulseAudio socket capture and dictation.
 - `shepr-gui`: GPUI window, tabs, Master chat, layout and voice controls.
+- `shepr-web`: loopback web service and embedded mobile interface on speilegg.
 - `shepr-daemon`: the `shepr-server` executable, a thin `main`, kept apart so
   the client links no server-only crate.
 
@@ -223,9 +236,9 @@ Use `brokkr fmt`, `brokkr check`, `brokkr test -p PACKAGE FILTER`,
 - `brokkr test` is a substring filter over one package, so `-p` is required
   (`-p shepr` for the root binary). It runs matches in shared processes, one at
   a time, and includes ignored tests.
-- `brokkr install` installs `shepr`, `shepr-server`, `shepr-layout` and
-  `shepr-gui` together, then publishes the menu entry, icon and notices.
-  Both clients launch their sibling server. The GUI also needs the sibling
+- `brokkr install` installs `shepr`, `shepr-server`, `shepr-layout`,
+  `shepr-gui` and `shepr-web` together, then publishes the menu entry,
+  icon and notices. The TUI and GUI launch their sibling server. The GUI also needs the sibling
   layout worker. `brokkr run` builds only the named target.
 
 Before committing window changes, drive a private instance with

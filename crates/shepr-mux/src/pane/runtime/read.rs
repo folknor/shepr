@@ -158,6 +158,15 @@ impl PaneRead<'_> {
         self.terminal.synchronized_output_state()
     }
 
+    /// The live screen with recent scrollback, independent of a desktop
+    /// viewer's scroll offset. Skip unchanged and held output.
+    pub fn observe_text(
+        &self,
+        since: Option<ContentRevision>,
+    ) -> Option<(ContentRevision, String)> {
+        self.terminal.observe_text(since)
+    }
+
     /// Live text returned by the server's detect capture API.
     pub fn detection_text(&self) -> String {
         self.terminal.detection_text()

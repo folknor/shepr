@@ -1,0 +1,339 @@
+// The server binds a view to one connection and one runtime. A new socket,
+// selecting another pane, and hiding the page all release takeover.
+export function fleet(root, send, record, cancel, review) {
+  let machines = [], visible = false, blocked = false, serial = 0;
+  let view = null, active = false, correction = null, pending = new Map();
+  const drafts = new Map();
+  const post = (op, fields = {}) => send({ type: 'fleet', op, view: view?.id, ...fields });
+  const el = (tag, text = '', cls = '') => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = cls;
+    return node;
+  };
+  function button(text, fn, cls) {
+    const node = el('button', text, cls);
+    node.type = 'button';
+    node.onclick = fn;
+    return node;
+  }
+
+  const browser = el('div', '', 'fleet-browser');
+  const filter = button('Blocked', () => {
+    blocked = !blocked;
+    renderList();
+  }, 'fleet-filter');
+  const totals = el('span');
+  const filters = el('div', '', 'fleet-filters');
+  filters.append(totals, filter);
+  const list = el('div');
+  const warning = el('p', '', 'fleet-warning');
+  warning.role = 'status';
+  browser.append(filters, warning, list);
+
+  function renderList() {
+    const panes = machines.flatMap(m => m.panes);
+    const count = panes.filter(p => p.state === 'blocked').length;
+    totals.textContent = machines.length ? panes.length + (panes.length === 1 ? ' pane' : ' panes') : 'Connecting...';
+    filter.textContent = 'Blocked (' + count + ')';
+    filter.setAttribute('aria-pressed', String(blocked));
+    list.replaceChildren();
+    if (blocked && !count) list.append(el('p', 'No blocked agents.'));
+    for (const m of machines) {
+      const rows = m.panes.filter(p => !blocked || p.state === 'blocked');
+      if (!rows.length && blocked) continue;
+      const group = el('section', '', 'fleet-host');
+      const title = el('h2', m.label);
+      title.append(el('span', m.boot ? String(rows.length) : m.status));
+      group.append(title);
+      if (m.boot && !rows.length) group.append(el('p', 'No panes'));
+      for (const p of rows) {
+        const row = button('', () => inspect(m, p.id), 'fleet-row');
+        const info = el('span');
+        const name = p.workspace || p.id.split(':')[0];
+        info.append(el('b', p.label && p.label !== name ? name + ' / ' + p.label : name),
+          el('small', (p.agent || 'Terminal') + '   ' + p.id));
+        row.append(info);
+        if (p.state) row.append(el('span', p.state, 'fleet-badge ' + p.state));
+        row.append(el('span', '', 'fleet-chevron'));
+        group.append(row);
+      }
+      list.append(group);
+    }
+  }
+
+  const pane = el('div', '', 'fleet-pane');
+  const bar = el('div', '', 'fleet-bar');
+  const caption = el('div');
+  const take = button('Take over', () => {
+    if (active) release();
+    else post('take', {on: true});
+  });
+  bar.append(button('Back', close), caption, take);
+  const screen = el('pre', '', 'fleet-screen');
+  screen.setAttribute('aria-label', 'Terminal');
+  screen.tabIndex = 0;
+  const notice = el('div', '', 'fleet-warning');
+  notice.role = 'status';
+  const controls = el('div', '', 'fleet-controls');
+  const keys = el('div', '', 'fleet-keys');
+  const editor = el('textarea');
+  editor.rows = 2;
+  editor.autocapitalize = 'off';
+  editor.spellcheck = false;
+  editor.placeholder = 'Text to paste';
+  editor.setAttribute('aria-label', 'Pane draft');
+  const paste = button('Paste', () => input('paste', {text: editor.value}), 'fleet-paste');
+  const microphone = button('Record', () => record(microphone, target, dictate), 'fleet-record');
+  const ctrl = button('Ctrl', () => {
+    const next = ctrl.getAttribute('aria-pressed') !== 'true';
+    ctrl.setAttribute('aria-pressed', String(next));
+    if (next) editor.focus();
+  });
+  const ctrlPressed = () => ctrl.getAttribute('aria-pressed') === 'true';
+  function key(name, mods = {}) {
+    input('key', {key:name, ...mods, ctrl:mods.ctrl || ctrlPressed()});
+    ctrl.setAttribute('aria-pressed', 'false');
+  }
+  keys.append(ctrl);
+  for (const [label, name] of [['Esc','Escape'], ['Tab','Tab'], ['\u2190','ArrowLeft'],
+    ['\u2191','ArrowUp'], ['\u2193','ArrowDown'], ['\u2192','ArrowRight'], ['Del','Backspace'], ['Enter','Enter']]) {
+    const b = button(label, () => key(name));
+    if (name.startsWith('Arrow') || name === 'Backspace') b.setAttribute('aria-label', name);
+    keys.append(b);
+  }
+  editor.addEventListener('beforeinput', event => {
+    if (ctrlPressed() && event.data?.length === 1 && event.cancelable) {
+      event.preventDefault();
+      key(event.data);
+    }
+  });
+  screen.onkeydown = event => {
+    if (!active || event.metaKey || event.isComposing ||
+        ['Control','Alt','Shift'].includes(event.key)) return;
+    event.preventDefault();
+    key(event.key, {shift:event.shiftKey, ctrl:event.ctrlKey, alt:event.altKey});
+  };
+  editor.oninput = () => {
+    paste.disabled = !editor.value || [...pending.values()].some(x => x.kind === 'paste');
+    if (view) {
+      if (editor.value) drafts.set(view.draft, editor.value);
+      else drafts.delete(view.draft);
+    }
+  };
+  const compose = el('div', '', 'fleet-compose');
+  compose.append(editor, paste, microphone);
+  controls.append(keys, compose);
+  pane.append(bar, screen, notice, controls);
+  root.replaceChildren(browser, pane);
+  pane.hidden = controls.hidden = true;
+
+  function target() {
+    return active && view ? 'pane-' + view.id + '-' + view.take + '-' + editor.value : '';
+  }
+  function input(kind, fields) {
+    const id = ++serial;
+    if (!active || !view || !post('input', {id, kind, ...fields})) {
+      if (kind === 'dictation') review(fields.text);
+      notice.textContent = 'Pane unavailable. Input not sent.';
+      return;
+    }
+    pending.set(id, {kind, text:fields.text});
+    if (kind === 'paste') paste.disabled = true;
+    setTimeout(() => {
+      if (!pending.has(id)) return;
+      release();
+      take.disabled = true;
+      notice.textContent = 'Input delivery unknown. Check the pane before repeating.';
+      view.failed = true;
+    }, 10000);
+  }
+  function dictate(text) {
+    if (!active || !text) return;
+
+    const id = ++serial, pinned = target();
+    function deliver(words) {
+      if (correction?.id !== id) return;
+      correction = null;
+      microphone.disabled = false;
+      if (pinned !== target() || document.hidden) return review(words);
+      if (editor.value) {
+        editor.value += ' ' + words;
+        editor.oninput();
+      } else input('dictation', {text:words});
+    }
+    correction = {id, deliver, text};
+    microphone.disabled = true;
+    post('names', {id, text});
+    setTimeout(() => deliver(text), 1000);
+  }
+  function release() {
+    if (view && active) {
+      post('take', {on:false});
+      cancel('Pane released. Nothing sent.');
+    }
+    if (correction) review(correction.text);
+    correction = null;
+    microphone.disabled = false;
+    active = false;
+    ctrl.setAttribute('aria-pressed','false');
+    controls.hidden = true;
+    take.textContent = 'Take over';
+  }
+  function close() {
+    release();
+    if (view) post('close');
+    if (pending.size) warning.textContent = 'Pane input delivery unknown. Check before repeating.';
+    pending.clear();
+    view = null;
+    pane.hidden = true;
+    browser.hidden = false;
+    deferredText = null;
+    screen.textContent = '';
+  }
+  // Only a live owner submission can initiate this handoff. The endpoint
+  // checks the report evidence against drive state before returning the
+  // first frame. A start may precede the first snapshot containing it.
+  async function open(machine, pane_id, evidence, current) {
+    // Let the transcript finish appending this batch and restore its scroll
+    // position before testing whether the owner is still at the latest turn.
+    await Promise.resolve();
+    const original = machines.find(m => m.label === machine);
+    if (!original?.boot || !evidence || !current || visible) return false;
+    const link = evidence.boot_id
+      ? {boot_id:evidence.boot_id, agent:evidence.agent, origin:evidence.origin}
+      : {submission:evidence.submission};
+    const deadline = performance.now() + 5000;
+    const initial = serial;
+    let opening;
+    while (performance.now() < deadline && !document.hidden && !visible && current()) {
+      const m = machines.find(m => m.label === machine);
+      if (original.boot !== m?.boot || original.connection !== m.connection) break;
+      if (!opening) {
+        if (serial !== initial) break;
+        if (m.panes.some(p => p.id === pane_id)) {
+          if (!inspect(m, pane_id, link)) break;
+          opening = view;
+        }
+      }
+      if (opening) {
+        if (view !== opening || opening.failed) break;
+        if (!take.disabled) {
+          opening.verified = true;
+          return true;
+        }
+      }
+      await new Promise(done => setTimeout(done, 50));
+    }
+    if (opening && view === opening) close();
+    return false;
+  }
+  function inspect(m, pane_id, link) {
+    close();
+    const machine = m.label;
+    if (!m?.boot || !m.panes.some(p => p.id === pane_id)) {
+      warning.textContent = 'Pane unavailable. Check the fleet.';
+      return false;
+    }
+    view = {id:++serial, take:0, verified:!link, draft:JSON.stringify([machine, m.boot, pane_id])};
+    caption.replaceChildren(el('b',machine), el('small',pane_id));
+    editor.value = drafts.get(view.draft) || '';
+    editor.oninput();
+    atEnd = true;
+    screen.textContent = 'Loading pane...';
+    take.disabled = true;
+    notice.textContent = '';
+    pane.hidden = false;
+    browser.hidden = true;
+    if (!post('open', {machine, boot:m.boot, connection:m.connection, pane:pane_id, link})) {
+      close();
+      warning.textContent = 'Fleet disconnected.';
+      return false;
+    }
+    return true;
+  }
+  let deferredText = null, atEnd = true, height = 0;
+  screen.addEventListener('scroll', () => {
+    if (height !== screen.clientHeight) return;
+    atEnd = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 24;
+  });
+  // Keep the prompt in sight during orientation changes and keyboard
+  // animation, without pulling somebody reading older lines to the end.
+  new ResizeObserver(() => {
+    height = screen.clientHeight;
+    if (atEnd) screen.scrollTop = screen.scrollHeight;
+  }).observe(screen);
+  function displayText(text) {
+    if (window.getSelection()?.containsNode(screen, true)) {
+      deferredText = text;
+      return;
+    }
+    deferredText = null;
+    if (screen.textContent !== text) {
+      screen.textContent = text;
+      if (atEnd || take.disabled) screen.scrollTop = screen.scrollHeight;
+    }
+  }
+  document.addEventListener('selectionchange', () => {
+    if (view && deferredText !== null) displayText(deferredText);
+  });
+  function receive(msg) {
+    if (msg.op === 'list') {
+      machines = msg.machines;
+      if (visible) renderList();
+      return;
+    }
+    if (msg.op === 'error' && !msg.view) {
+      warning.textContent = msg.error;
+      return;
+    }
+    if (!view || msg.view !== view.id || view.failed) return;
+    switch (msg.op) {
+      case 'error':
+        view.failed = true;
+        release();
+        take.disabled = true;
+        notice.textContent = msg.error + (pending.size ? ' Input delivery unknown.' : '');
+        break;
+      case 'take':
+        if (!msg.on || !visible || document.hidden) {
+          release();
+          return;
+        }
+        view.take++;
+        active = true;
+        controls.hidden = false;
+        take.textContent = 'Release';
+        screen.scrollTop = screen.scrollHeight;
+        break;
+      case 'text': {
+        displayText(msg.text);
+        take.disabled = false;
+        break;
+      }
+      case 'pane-names':
+        if (correction?.id === msg.id) correction.deliver(msg.text);
+        break;
+      case 'input': {
+        const sent = pending.get(msg.id);
+        if (!sent) break;
+        pending.delete(msg.id);
+        if (msg.error) {
+          notice.textContent = msg.error;
+          if (sent.kind === 'dictation' && !editor.value) editor.value = sent.text;
+        } else if (sent.kind === 'paste' && editor.value === sent.text) editor.value = '';
+        editor.oninput();
+        break;
+      }
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && view) close();
+  });
+  return {
+    receive, open,
+    show() { if (view && !view.verified) close(); visible = true; renderList(); },
+    hide() { visible = false; close(); },
+    offline() { serial++; close(); machines = []; renderList(); }
+  };
+}

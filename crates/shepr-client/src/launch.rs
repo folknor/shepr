@@ -41,7 +41,9 @@ impl Launched {
             paths,
             config.machines(),
             connectors,
-            settings.mouse_capture_active(),
+            crate::attach::Presentation::Surface {
+                mouse_capture: settings.mouse_capture_active(),
+            },
             || {
                 // Get the terminal geometry before handshake (before raw mode).
                 let initial_host_geometry = initial_terminal_geometry()?;
@@ -397,13 +399,21 @@ mod tests {
             ),
             pixel_extent: None,
         };
-        let (prepared, ()) = Prepared::connect(paths, config.machines(), connectors, false, || {
-            Ok((
-                (),
-                initial_host_geometry.geometry,
-                shell_config.initial_surface_size(80, 24),
-            ))
-        })
+        let (prepared, ()) = Prepared::connect(
+            paths,
+            config.machines(),
+            connectors,
+            crate::attach::Presentation::Surface {
+                mouse_capture: false,
+            },
+            || {
+                Ok((
+                    (),
+                    initial_host_geometry.geometry,
+                    shell_config.initial_surface_size(80, 24),
+                ))
+            },
+        )
         .expect("prepare with absent local socket");
         Launched {
             prepared,

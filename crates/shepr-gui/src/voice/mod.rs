@@ -247,7 +247,7 @@ impl Dictation {
     }
     pub(super) fn dialog_changed(&mut self, master_idle: bool) {
         self.inactive();
-        // A machine login is unrelated to a message for the local Master.
+        // A login dialog does not change the pinned Master destination.
         // Preserve that recording, but never answer a covered proposal.
         for r in self
             .recording

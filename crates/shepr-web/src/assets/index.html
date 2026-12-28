@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101518">
+<title>shepr</title>
+<link rel="manifest" href="/app.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/fleet.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <strong><svg viewBox="0 0 30 30" aria-hidden="true"><path d="m4 8 11-6 11 6-11 6zM4 14l11 6 11-6M4 20l11 6 11-6"/></svg>shepr</strong>
+  <nav><button id="chat" aria-pressed="true">Master</button><button id="machines" aria-pressed="false">Fleet</button></nav>
+</header>
+<aside id="warning" role="alert" hidden></aside>
+<aside id="uncertain" role="alert" hidden>Delivery unknown. Check the transcript before sending again.<button id="checked">Checked</button></aside>
+<main id="master">
+  <div class="toolbar"><span id="status" role="status">Connecting to speilegg...</span>
+    <button id="session" disabled>New session</button>
+    <button id="interrupt" hidden>Interrupt</button>
+  </div>
+  <div id="history">
+    <button id="older" hidden>Earlier messages</button>
+    <div id="welcome" hidden><h1>What needs doing?</h1><p>Give Master a project, a machine and a task.</p></div>
+    <div id="events"></div><div id="stream" hidden></div>
+  </div>
+  <button id="latest" hidden>Latest</button>
+  <div id="choice" hidden><span>Session expired</span><button id="continue">Continue</button></div>
+  <div id="compose">
+    <textarea id="draft" rows="2" aria-label="Message" placeholder="Message Master" maxlength="16384"></textarea>
+    <div class="controls">
+      <button id="record" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>Record</button>
+      <button id="language" aria-label="Dictation language">NO</button>
+      <button id="send" disabled>Send <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+    </div>
+  </div>
+</main>
+<section id="fleet" hidden></section>
+<section id="voice" hidden><div><b id="phase"></b><button id="cancel">Cancel</button></div><p id="preview"></p></section>
+<section id="review" hidden><b id="reviewTitle"></b><textarea id="heard" aria-label="Transcript" readonly></textarea><button id="keep">Add to draft</button><button id="discard">Discard</button></section>
+</body>
+</html>

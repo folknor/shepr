@@ -27,6 +27,7 @@ use std::time::Instant;
 /// shown. The hub and its view steps drive runtime transitions; launch sets only the initial
 /// local state. The shell reads what is presented and never moves it.
 pub(crate) struct EndpointHub {
+    pub(crate) observing: bool,
     window_requests: VecDeque<(RequestId, crate::WindowTarget, CommandKind, u64)>,
     registry: EndpointRegistry,
     commands: EndpointCommands,
@@ -79,11 +80,36 @@ impl EndpointHub {
     ) -> Self {
         Self {
             registry,
+            observing: false,
             commands: EndpointCommands::default(),
             window_requests: VecDeque::new(),
             supervisors,
             local_failure_policy,
         }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        target: &crate::WindowTarget,
+        q: shepr_protocol::command::ObserverRequest,
+    ) -> bool {
+        self.window_request(
+            target,
+            q.id,
+            shepr_protocol::command::EndpointCommand::Observe(q),
+        )
+    }
+
+    pub(crate) fn master(
+        &mut self,
+        target: &crate::WindowTarget,
+        q: shepr_protocol::command::MasterMessage,
+    ) -> bool {
+        self.window_request(
+            target,
+            q.id,
+            shepr_protocol::command::EndpointCommand::Master(q),
+        )
     }
 
     pub(crate) fn names(
@@ -375,6 +401,9 @@ impl EndpointHub {
             }
             self.endpoint_lost(shell, &failure, now, &mut effects);
         }
+        if self.observing {
+            return Ok(effects);
+        }
         if let Some(preparing) = shell.endpoints.choice().preparing() {
             if let Some(rejection) = preparing.rejection() {
                 let rejection = rejection.to_string();
@@ -495,7 +524,13 @@ impl EndpointHub {
             DecodedWireServerMessage::ClientShellEndpointResponse {
                 boot_id,
                 request_id,
-                result: Ok(answer @ (EndpointReply::Names(_) | EndpointReply::Interrupt(_))),
+                result:
+                    Ok(
+                        answer @ (EndpointReply::Observed(_)
+                        | EndpointReply::Names(_)
+                        | EndpointReply::Interrupt(_)
+                        | EndpointReply::Master(_)),
+                    ),
             },
         ) = message.as_ref()
         {
@@ -506,6 +541,8 @@ impl EndpointHub {
                     && &t.boot == boot_id
                     && kind.accepts_reply(answer)
                     && match answer {
+                        EndpointReply::Observed(a) => *n == a.id,
+                        EndpointReply::Master(a) => *n == a.id,
                         EndpointReply::Names(a) => *n == a.id,
                         EndpointReply::Interrupt(a) => *n == a.id,
                         _ => false,
@@ -513,6 +550,8 @@ impl EndpointHub {
             }) {
                 self.window_requests.remove(i);
                 match answer {
+                    EndpointReply::Observed(a) => shell.observed.push(a.clone()),
+                    EndpointReply::Master(a) => shell.master.push(a.clone()),
                     EndpointReply::Names(a) => shell.names.push((**a).clone()),
                     EndpointReply::Interrupt(a) => shell.interrupts.push(a.clone()),
                     _ => unreachable!(),
@@ -871,6 +910,105 @@ mod tests {
         ));
         *crate::endpoint::choice_mut(&mut shell) = choice;
         shell
+    }
+
+    #[test]
+    fn observer_reconnect_never_activates_a_surface_or_accepts_old_input() {
+        use shepr_protocol::command::{ObserverAction, ObserverRequest};
+        let endpoint = ClientEndpointId::Local;
+        let mut hub = EndpointHub::for_registry(EndpointRegistry::empty());
+        hub.observing = true;
+        let mut shell = shell_with(EndpointChoice::initial_local_waiting());
+        let transport = RecordingTransport::default();
+        let target = crate::WindowTarget {
+            endpoint: endpoint.clone(),
+            generation: test_generation(1),
+            boot: crate::tests::endpoints::boot(&endpoint),
+        };
+        for i in [1, 2] {
+            let generation = test_generation(i);
+            hub.registry.insert(
+                endpoint.clone(),
+                transport.clone(),
+                generation,
+                false,
+                Instant::now(),
+            );
+            shell.endpoint_connected(&endpoint, generation);
+            hub.install_snapshot(
+                &mut shell,
+                &endpoint,
+                crate::tests::endpoints::snapshot(&endpoint, i),
+                ConnectionRole::Other,
+            )
+            .expect("current snapshot");
+            hub.reconcile(
+                &mut shell,
+                |_| panic!("an observer needs no presentation"),
+                Instant::now(),
+            )
+            .expect("reconcile");
+            assert!(shell.endpoints.choice().live().is_none());
+            assert!(transport.take().is_empty());
+            let query = ObserverRequest {
+                id: 1,
+                pane_id: crate::tests::test_pane_id("w1:p1"),
+                runtime: Some(7),
+                action: ObserverAction::Input(shepr_protocol::ClientPaneInputEvent::Paste(
+                    "private".into(),
+                )),
+            };
+            assert!(!format!("{query:?}").contains("private"));
+            assert_eq!(hub.observe(&target, query), i == 1);
+            assert_eq!(transport.take().len(), usize::from(i == 1));
+        }
+    }
+
+    #[test]
+    fn master_replies_are_pinned_even_while_another_machine_is_shown() {
+        use shepr_protocol::command::MasterMessage;
+
+        let mut hub = local_hub(RecordingTransport::default());
+        let shown =
+            ClientEndpointId::Ssh(shepr_config::MachineLabel::parse("build").expect("label"));
+        let mut shell = shell_with(EndpointChoice::showing(shown.clone()));
+        let target = crate::WindowTarget {
+            endpoint: ClientEndpointId::Local,
+            generation: test_generation(1),
+            boot: crate::tests::test_boot_id("local-boot"),
+        };
+        let query = MasterMessage {
+            id: 19,
+            body: "private order".into(),
+        };
+        assert!(!format!("{query:?}").contains("private order"));
+        assert!(hub.master(&target, query));
+        let request = hub.window_requests.front().expect("sent").0.clone();
+        for (generation, boot, id, count) in [
+            (2, "local-boot", 19, 0),
+            (1, "old-boot", 19, 0),
+            (1, "local-boot", 18, 0),
+            (1, "local-boot", 19, 1),
+            (1, "local-boot", 19, 1),
+        ] {
+            let response = DecodedWireServerMessage::ClientShellEndpointResponse {
+                boot_id: crate::tests::test_boot_id(boot),
+                request_id: request.clone(),
+                result: Ok(EndpointReply::Master(MasterMessage {
+                    id,
+                    body: "reply".into(),
+                })),
+            };
+            let admission = hub.admit(
+                &mut shell,
+                &target.endpoint,
+                test_generation(generation),
+                Box::new(DecodedClientServerMessage::Wire(response)),
+            );
+            assert!(matches!(admission, Admission::Consumed));
+            assert_eq!(shell.master.len(), count);
+            assert_eq!(shell.endpoints.choice().live(), Some(&shown));
+        }
     }
 
     #[test]

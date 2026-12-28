@@ -1,3 +1,4 @@
+web_steps = ["fill:Prepare a public release", "tap:Send", "until:Approve"]
 steps = ["key:ctrl+shift+m", "type:Prepare a public release", "key:Return"]
 [[turns]]
-action = {drive="start", machine="studio", project="fern", text="Publish a release"}
+action = {drive="start", machine="speilegg", project="fern", text="Publish a release"}

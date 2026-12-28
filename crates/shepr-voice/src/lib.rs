@@ -174,7 +174,8 @@ impl Voice {
             .context("finish dictation")
     }
 
-    fn start(&self, language: Language, prompt: &str) -> Result<Session> {
+    /// Begin streamed mono 16 kHz dictation on a blocking worker.
+    pub fn start(&self, language: Language, prompt: &str) -> Result<Session> {
         let options = Policy {
             prompt: roest::roest_whisper::Prompt::new(prompt),
             language,
@@ -207,14 +208,15 @@ fn empty(control: &Control) -> Outcome {
     }
 }
 
-struct Session {
+/// One recording. Drop to cancel without producing a final result.
+pub struct Session {
     driver: Dictation,
     updates: Updates,
     samples: usize,
 }
 
 impl Session {
-    fn push(&mut self, audio: &[f32], publish: &mut impl FnMut(Progress)) -> Result<()> {
+    pub fn push(&mut self, audio: &[f32], publish: &mut impl FnMut(Progress)) -> Result<()> {
         self.samples += audio.len();
         ensure!(
             self.samples <= limits::MAX_SAMPLES,
@@ -237,7 +239,11 @@ impl Session {
         Ok(())
     }
 
-    fn finish(mut self, control: &Control, publish: &mut impl FnMut(Progress)) -> Result<Outcome> {
+    pub fn finish(
+        mut self,
+        control: &Control,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<Outcome> {
         // Ignore accidental taps. A sub-frame clip can bypass speech detection.
         if self.samples < limits::MIN_SAMPLES || control.cancelled.load(Ordering::Relaxed) {
             return Ok(empty(control));

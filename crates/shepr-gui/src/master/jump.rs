@@ -380,6 +380,29 @@ mod tests {
     }
 
     #[test]
+    fn a_report_between_status_and_recent_waits_for_a_consistent_page() {
+        for interrupted in [false, true] {
+            let mut sender = issued();
+            let mut events = existing();
+            let report = events.pop().expect("report");
+            let mut read = page(events.clone());
+            read.sent = true;
+            read.order = Some(0);
+            read.page.as_mut().expect("page").1.conversation.revision += 1;
+            assert!(sender.update(Some("chat"), read).read_again);
+            assert!(sender.chat.submitted.is_none());
+            assert!(sender.chat.nav.turns.is_empty());
+            if interrupted {
+                sender.owner_input();
+            }
+            events.push(report);
+            assert!(!sender.update(None, page(events)).read_again);
+            assert_eq!(sender.chat.requested().is_some(), !interrupted);
+            assert!(sender.chat.requested().is_none());
+        }
+    }
+
+    #[test]
     fn typing_speech_reload_and_later_orders_cannot_steal_focus() {
         for stop in 0..6 {
             let mut m = issued();

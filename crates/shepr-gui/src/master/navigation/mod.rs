@@ -3,7 +3,7 @@
 mod rail;
 
 use super::selection::Document;
-use super::{ApiClient, Chat, Command, Desktop, Event, Page, ResponseResult, request};
+use super::{Chat, Command, Desktop, Event, Page, ResponseResult, Route};
 use gpui::{
     Context, FollowMode, ListAlignment, ListState, MouseButton, div, list, prelude::*, px, rgb,
 };
@@ -136,10 +136,13 @@ impl Chat {
         let id = self.id.clone();
         let end = self.end;
         cx.spawn(async move |this, cx| {
+            let Ok(route) = this.read_with(cx, Route::current) else {
+                return;
+            };
             let key = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { fetch(&key, row, end) })
+                .spawn(async move { fetch(route, &key, row, end).await })
                 .await;
             let _result = this.update(cx, |d, cx| {
                 let t = &mut d.master.chat;
@@ -171,22 +174,22 @@ impl Chat {
     }
 }
 
-fn fetch(id: &str, row: usize, end: usize) -> Result<(usize, Page), String> {
-    let paths = shepr_paths::AppPaths::resolve().map_err(|e| e.to_string())?;
-    let api = ApiClient::local(&paths);
-    let server = api.ping().map_err(|e| e.to_string())?;
-    if !server.build_id.is_this_build() || server.starting || server.stopping {
-        return Err("Need a matching local server".into());
-    }
+async fn fetch(
+    route: Option<Route>,
+    id: &str,
+    row: usize,
+    end: usize,
+) -> Result<(usize, Page), String> {
+    let route = route.ok_or("Master unavailable")?;
     // Recent may trim the start for its byte budget or an action group.
     for before in [(row + 16).min(end), row + 1] {
-        if let ResponseResult::MasterPage(page) = request(
-            &api,
-            Command::Recent {
+        if let ResponseResult::MasterPage(page) = route
+            .request(Command::Recent {
                 id: id.to_owned(),
                 before,
-            },
-        )? && page.conversation.id == id
+            })
+            .await?
+            && page.conversation.id == id
             && let Some(start) = before.checked_sub(page.events.len())
             && start <= row
         {

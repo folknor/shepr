@@ -313,7 +313,7 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
 pub(super) fn project(
     snapshot: &UsageSnapshot,
     now: SystemTime,
-    replies: &ReplyLimits,
+    replies: Option<&ReplyLimits>,
 ) -> Vec<Reading> {
     let minute = epoch(now).unwrap_or_default() / 60;
     // A previous login's cached sample no longer describes this host.
@@ -327,6 +327,9 @@ pub(super) fn project(
                 && a.identity_problem == Some(shepr_usage::IdentityProblem::ExternalToken)
                 && let shepr_usage::AccountKey::Unresolved { generation, .. } = a.key
             {
+                let Some(replies) = replies else {
+                    return unavailable(reading.provider, Health::NoReplySource, minute);
+                };
                 reading.windows =
                     replies.windows(generation.local_digest(), epoch(now).unwrap_or_default());
                 reading.observed_at = reading.windows.iter().filter_map(|w| w.reply_at).max();
@@ -398,7 +401,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        let read = |seconds| project(&snapshot, at(seconds), &replies).remove(0);
+        assert_eq!(
+            project(&snapshot, at(30), None)[0].health,
+            Health::NoReplySource
+        );
+        let read = |seconds| project(&snapshot, at(seconds), Some(&replies)).remove(0);
         let weekly = json!({"status":"allowed_warning","rateLimitType":"seven_day",
             "utilization":0.92, "resetsAt":5001,
             "unifiedWindows":{"seven_day":{"utilization":0.92,"resetsAt":5001,"status":"allowed_warning"}}});
@@ -477,7 +484,7 @@ mod tests {
             ..UsageSnapshot::default()
         };
         assert_eq!(
-            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default()),
+            project(&snapshot, UNIX_EPOCH, None),
             [
                 unavailable(Provider::Claude, Health::MissingProfileScope, 0),
                 unavailable(Provider::Codex, Health::Missing, 0),
@@ -485,7 +492,7 @@ mod tests {
         );
         snapshot.sources[1].availability = Availability::HelperFailed;
         assert_eq!(
-            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
+            project(&snapshot, UNIX_EPOCH, None)[0].health,
             Health::ClaudeHelperFailed
         );
         snapshot.sources[1].availability = Availability::Usable { expires_at: None };
@@ -495,7 +502,7 @@ mod tests {
             streak: 1,
         });
         assert_eq!(
-            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
+            project(&snapshot, UNIX_EPOCH, None)[0].health,
             Health::Http(503)
         );
     }

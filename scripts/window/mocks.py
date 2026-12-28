@@ -94,7 +94,7 @@ def quotas(accounts):
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
-def restore_fixture():
+def restore_fixture(commands=()):
     def workspace(number, name, **owner):
         pane = dict(cwd="/work/Programs/fern", public_number=1, label=None, **owner)
         return dict(
@@ -103,10 +103,18 @@ def restore_fixture():
         )
 
     session = dict(source="shepr:codex", session_ref=dict(kind="id", value="fixture-session"))
+    if commands:
+        # The browser can inspect a populated fleet before taking over a pane.
+        with Path(".bashrc").open("a") as shell:
+            shell.write('case "$SHEPR_PANE_ID" in\n')
+            for index, command in enumerate(commands, start=1):
+                if command:
+                    shell.write(f"w{index}:p1) {command} ;;\n")
+            shell.write("esac\n")
     write("state/shepr-dev/session.json", dict(
         version=3, active=0,
         host_theme=dict(foreground=None, background=None, palette=[None] * 256),
-        workspaces=[
+        workspaces=[workspace(i, f"Workspace {i}") for i in range(1, len(commands) + 1)] or [
             workspace(1, "Saved", agent_session=session),
             workspace(2, "Unknown", agent="claude"),
             workspace(3, "Terminal"),
@@ -117,15 +125,15 @@ def restore_fixture():
 def setup(scene):
     for program in PROGRAMS:
         (HOME / "mock" / program).symlink_to("/tools/program.py")
-    write(".bashrc", "PS1='studio $ '\n: > /work/ready\n")
+    write(".bashrc", "PS1='speilegg $ '\n: > /work/ready\n")
     write("config/shepr/client.toml", scene.get("client", ""))
     write("config/shepr/server.toml", scene.get("server", ""))
     write(
         "Programs/cowbell/cowbell.toml",
-        "root='/work/Programs'\nuser='demo'\nhosts=['studio']\nrepos=['fern']\n",
+        "root='/work/Programs'\nuser='demo'\nhosts=['speilegg']\nrepos=['fern']\n",
     )
-    write("Programs/deploy/deploy.toml", "[projects.fern]\ntype='rust'\nhost='studio'\n")
-    write("config/hrafnar/config.toml", "[_hosts.studio]\n")
+    write("Programs/deploy/deploy.toml", "[projects.fern]\ntype='rust'\nhost='speilegg'\n")
+    write("config/hrafnar/config.toml", "[_hosts.speilegg]\n")
     for name in scene.get("projects", ["fern"]):
         (HOME / "Programs" / name).mkdir(parents=True, exist_ok=True)
     if scene.get("external"):
@@ -136,7 +144,8 @@ def setup(scene):
     if scene.get("restore"):
         restore_fixture()
     quotas(scene.get("accounts", []))
-    microphone(scene)
+    if "browser" not in scene:
+        microphone(scene)
 
 
 def isolation(scene):

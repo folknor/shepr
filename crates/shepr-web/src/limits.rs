@@ -1,0 +1,17 @@
+use std::time::Duration;
+
+pub(crate) const DEPLOY: Duration = Duration::from_secs(30);
+pub(crate) const PROBE: Duration = Duration::from_secs(2);
+pub(crate) const RETRY: Duration = Duration::from_millis(250);
+pub(crate) const REPLY: u64 = 4096;
+pub(crate) const MESSAGE: usize = 128 * 1024;
+pub(crate) const OUTBOX: usize = 32;
+pub(crate) const WRITE: Duration = Duration::from_secs(10);
+pub(crate) const IDLE: Duration = Duration::from_secs(45);
+pub(crate) const AUDIO: usize = 64;
+pub(crate) const CHUNK: usize = 8192;
+
+/// At most one outstanding read. Leave command slots for reads and name
+/// corrections even during a sustained stream of keypresses.
+pub(crate) const PANE_REFRESH: Duration = Duration::from_millis(250);
+pub(crate) const PANE_INPUTS: usize = 20;

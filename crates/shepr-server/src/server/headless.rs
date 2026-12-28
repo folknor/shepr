@@ -41,6 +41,7 @@ use shepr_mux::events::AppEvent;
 use shepr_protocol::{FrameData, ServerMessage};
 
 mod api_dispatcher;
+mod master;
 mod names;
 pub(crate) use names::named_profile;
 type Completion = Box<dyn FnOnce(&mut HeadlessServer) + Send>;
@@ -1496,7 +1497,9 @@ impl HeadlessServer {
 
     fn dispatch_api_request(&mut self, msg: shepr_api::ApiRequestMessage) -> bool {
         if let shepr_api::schema::AppMethod::Master(command) = msg.request.method {
-            self.app.master_request(command, &msg.respond_to);
+            self.app.master_request(command, move |reply| {
+                drop(msg.respond_to.send(reply));
+            });
             return false;
         }
         if matches!(&msg.request.method,shepr_api::schema::AppMethod::DriveStart(p) if p.profile.is_some())

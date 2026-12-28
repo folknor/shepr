@@ -1,0 +1,12 @@
+[Unit]
+Description=shepr mobile client
+ConditionPathExists=%h/.config/shepr-web/deploy.toml
+
+[Service]
+ExecStart=%h/.cargo/bin/shepr-web serve
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

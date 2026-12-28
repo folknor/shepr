@@ -230,8 +230,11 @@ impl App {
                 usage.latest = snapshot;
             }
             if active {
-                let mut readings =
-                    readings::project(&usage.latest, self.clock.wall_now, &usage.limits);
+                let mut readings = readings::project(
+                    &usage.latest,
+                    self.clock.wall_now,
+                    self.master_session.as_ref().map(|_| &usage.limits),
+                );
                 // A reply has no scheduled refresh. Withdraw it at reset
                 // even when the next regular projection would be later.
                 for window in readings.iter().flat_map(|r| &r.windows) {

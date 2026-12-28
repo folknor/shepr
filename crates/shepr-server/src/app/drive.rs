@@ -256,7 +256,7 @@ impl App {
         ))
     }
 
-    pub(super) fn drive_read(&self, raw: &str) -> ApiResult {
+    pub(crate) fn drive_read(&self, raw: &str) -> ApiResult {
         let (pane_id, pane) = self.json_pane_with_id(raw)?;
         let terminal = self
             .state

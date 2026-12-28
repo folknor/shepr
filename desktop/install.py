@@ -27,7 +27,7 @@ def main():
     data = Path(os.getenv("XDG_DATA_HOME") or home / ".local/share")
     root = os.getenv("CARGO_INSTALL_ROOT") or os.getenv("CARGO_HOME") or home / ".cargo"
     binaries = Path(root).absolute() / "bin"
-    for name in ("shepr", "shepr-server", "shepr-layout", "shepr-gui"):
+    for name in ("shepr", "shepr-server", "shepr-layout", "shepr-gui", "shepr-web"):
         path = binaries / name
         if not path.is_file() or not os.access(path, os.X_OK):
             raise SystemExit(f"missing executable {path}, check CARGO_INSTALL_ROOT")

@@ -81,7 +81,8 @@ capture private content, including drafts and open dialogs.
 
 ## Asking the master
 
-Try "move the sidebar to the right", "hide the workspace list" or
+Master reads and edits the layout on speilegg. It cannot change a
+different machine's local layout. On speilegg, try "move the sidebar to the right", "hide the workspace list" or
 "undo the layout change". Use your own words in English or Norwegian.
 The master reads the installed source (the embedded layout when there
 is no override), this guide, window reports and backup revision. That
@@ -183,7 +184,7 @@ Each list scrolls independently. Empty usage and groups with no visible
 children collapse along with their gaps. Startup notices default to an
 overlay. While in chat the terminal disconnect overlay is hidden. Keep
 `machines` or `sidebar` and `status` visible to follow connections.
-Master reports its own local connection errors. Return to panes to see
+Master reports connection errors for speilegg. Return to panes to see
 terminal messages. Login, restart and layout recovery work without widgets.
 If panes would get less than 160 by 84, the grid takes the full content area.
 
@@ -216,7 +217,8 @@ machines. Changing logins or disconnecting can change the names.
 A highlighted ! marks a login problem such as an expired login or a
 failed token command, even if another host has a reading. A quiet
 "Sign in" means no login file. "After Master reply" means this Claude
-login relies on limits from replies. The age beside each percentage tells
+login on speilegg relies on limits from replies. Other hosts using a
+reply-only login show no limits. The age beside each percentage tells
 you when Master last saw that window. It disappears at reset. Open
 "No limits" for the reason.
 SSH login and restart prompts are separate.

@@ -16,6 +16,8 @@ use std::time::Instant;
 #[derive(Default)]
 pub struct WindowUpdate {
     pub interrupts: Vec<shepr_protocol::command::InterruptReply>,
+    pub observed: Vec<shepr_protocol::command::ObserverReply>,
+    pub master: Vec<shepr_protocol::command::MasterMessage>,
     pub names: Vec<shepr_protocol::names::Answer>,
     pub redraw: bool,
     pub clipboard: Option<Vec<u8>>,
@@ -62,11 +64,15 @@ impl Host for ClientState<Window> {
             .pending
             .interrupts
             .append(&mut self.shell.interrupts);
+        self.host.pending.observed.append(&mut self.shell.observed);
+        self.host.pending.master.append(&mut self.shell.master);
         self.host.pending.names.append(&mut self.shell.names);
         self.host.pending.redraw |= self.take_presentation_dirty() != PresentationDirty::Clean;
     }
     fn update_pending(&self) -> bool {
         !self.host.pending.interrupts.is_empty()
+            || !self.host.pending.observed.is_empty()
+            || !self.host.pending.master.is_empty()
             || !self.host.pending.names.is_empty()
             || self.host.pending.redraw
             || self.host.pending.clipboard.is_some()
@@ -87,11 +93,41 @@ impl WindowSession {
         grid: HostGeometry,
         connectors: Vec<shepr_remote::MachineSshConnector>,
     ) -> Result<Self, ClientRunError> {
+        Self::connect(
+            config,
+            grid,
+            connectors,
+            crate::attach::Presentation::Surface {
+                mouse_capture: config.ui().mouse_capture,
+            },
+        )
+    }
+
+    /// Subscribe to fleet snapshots without ever acquiring a surface,
+    /// projecting a geometry, or focusing a pane on any endpoint.
+    pub fn observer(config: &ValidatedClientConfig) -> Result<Self, ClientRunError> {
+        use shepr_core::geometry::{GridSize, HostCell};
+        let connectors = crate::admitted_connectors(config)?;
+        Self::connect(
+            config,
+            HostGeometry::new(GridSize::clamped(80, 24), HostCell::Unknown),
+            connectors,
+            crate::attach::Presentation::Observer,
+        )
+    }
+
+    fn connect(
+        config: &ValidatedClientConfig,
+        grid: HostGeometry,
+        connectors: Vec<shepr_remote::MachineSshConnector>,
+        presentation: crate::attach::Presentation,
+    ) -> Result<Self, ClientRunError> {
+        let observing = matches!(presentation, crate::attach::Presentation::Observer);
         let machines = config.machines();
         let grid = crate::terminal_geometry::bounded_cell_geometry(grid);
         let mouse_capture = config.ui().mouse_capture;
         let (mut prepared, ()) =
-            Prepared::connect(config.paths(), machines, connectors, mouse_capture, || {
+            Prepared::connect(config.paths(), machines, connectors, presentation, || {
                 Ok(((), grid, size(grid)))
             })?;
         let mut shell_config = ClientShellConfig::from_validated_config(config);
@@ -108,7 +144,8 @@ impl WindowSession {
                 pending: WindowUpdate::default(),
             },
         );
-        let (hub, events) = prepared.activate(&mut state);
+        let (mut hub, events) = prepared.activate(&mut state);
+        hub.observing = observing;
         Ok(Self(ClientLoop::new(
             state,
             hub,
@@ -184,6 +221,29 @@ impl WindowSession {
         state.present();
         Ok(true)
     }
+    /// Request a text snapshot or deliver one input to the inspected pane.
+    pub fn observe(
+        &mut self,
+        target: &crate::WindowTarget,
+        q: shepr_protocol::command::ObserverRequest,
+    ) -> bool {
+        self.0.hub.observing
+            && self.endpoints().any(|e| e.target.as_ref() == Some(target))
+            && self.0.hub.observe(target, q)
+    }
+
+    /// A pinned background request. Results arrive on WindowUpdate.master.
+    pub fn master(
+        &mut self,
+        target: &crate::WindowTarget,
+        q: shepr_protocol::command::MasterMessage,
+    ) -> bool {
+        if !self.endpoints().any(|e| e.target.as_ref() == Some(target)) {
+            return false;
+        }
+        self.0.hub.master(target, q)
+    }
+
     /// Works on a connected background machine without moving the view.
     pub fn names(&mut self, target: &crate::WindowTarget, q: shepr_protocol::names::Query) -> bool {
         if !self.endpoints().any(|e| e.target.as_ref() == Some(target)) {

@@ -606,7 +606,6 @@ pub(super) fn recent_text_from_rows(rows: &[String], lines: usize) -> String {
     }
 }
 
-#[cfg(test)]
 fn terminal_text_rows(
     terminal: &shepr_vt::Terminal,
     start: usize,
@@ -624,7 +623,6 @@ fn terminal_text_rows(
     Ok(recent_text_from_rows(&rows, lines))
 }
 
-#[cfg(test)]
 pub(super) fn terminal_recent_text(
     core: &mut PaneTerminalCore,
     lines: usize,

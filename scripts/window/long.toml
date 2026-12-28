@@ -1,3 +1,4 @@
+web_steps = ["fill:Summarize the review", "tap:Send", "text:Ready"]
 steps = ["key:ctrl+shift+m", "type:Summarize the review", "key:Return"]
 [[turns]]
 tokens = 150000

@@ -1,0 +1,415 @@
+//! A browser has one observer. It subscribes to snapshots everywhere but
+//! requests text only while looking at a pane. Even during takeover it never
+//! presents a desktop surface, changes focus or sends a resize.
+use serde_json::{Value, json};
+use shepr_client::{WindowSession, WindowTarget};
+use shepr_protocol::{
+    ClientKeyCode as Key, ClientKeyKind, ClientPaneInputEvent as Input, ContentRevision,
+    MAX_INPUT_PAYLOAD, PublicPaneId, WireModifiers,
+    command::{Observation, ObserverAction, ObserverRequest},
+    names,
+};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+struct View {
+    id: u64,
+    target: WindowTarget,
+    pane: PublicPaneId,
+    runtime: Option<u64>,
+    evidence: Option<ObserverAction>,
+    revision: Option<ContentRevision>,
+    control: bool,
+    read: Option<u64>,
+    pending: Vec<(u64, u64)>,
+}
+
+fn list(session: &WindowSession) -> Value {
+    let machines = session.endpoints().map(|e| {
+        let mut panes = Vec::new();
+        if let (Some(_), Some(s)) = (&e.target,e.snapshot) {
+            let agents = s.agents.iter().map(|a|(a.pane_id,a)).collect::<std::collections::HashMap<_,_>>();
+            let labels = s.workspaces.iter().map(|w|(w.workspace_id,&w.label)).collect::<std::collections::HashMap<_,_>>();
+            for p in &s.panes {
+                let a = agents.get(&p.pane_id);
+                panes.push(json!({
+                    "id": p.pane_id.to_string(), "label": p.display_label(),
+                    "workspace": labels.get(p.pane_id.workspace_id()),
+                    "agent": a.map(|a| a.agent.label()),
+                    "state": a.map(|a| a.agent_status.label())
+                }));
+            }
+        }
+        let status = e.machine.map_or_else(||format!("{:?}", e.status), |m|m.label().to_owned());
+        json!({"label":e.label, "boot":e.target.as_ref().map(WindowTarget::boot_id),"connection":e.target.as_ref().map(|t|t.connection_generation().to_string()), "status":status,"panes":panes})
+    }).collect::<Vec<_>>();
+    json!({"type":"fleet","op":"list","machines":machines})
+}
+
+fn open(session: &WindowSession, msg: &Value) -> Option<View> {
+    let endpoint = session.endpoints().find(|e| msg["machine"] == e.label)?;
+    let target = endpoint.target?;
+    let pane = msg["pane"].as_str()?.parse().ok()?;
+    if msg["boot"] != target.boot_id()
+        || msg["connection"] != target.connection_generation().to_string()
+        || !endpoint.snapshot?.panes.iter().any(|p| p.pane_id == pane)
+    {
+        return None;
+    }
+    let evidence = if msg["link"].is_null() {
+        None
+    } else {
+        Some(link(&msg["link"], target.boot_id())?)
+    };
+    Some(View {
+        id: msg["view"].as_u64()?,
+        target,
+        pane,
+        evidence,
+        runtime: None,
+        revision: None,
+        control: false,
+        read: None,
+        pending: Vec::new(),
+    })
+}
+
+fn link(evidence: &Value, boot: &str) -> Option<ObserverAction> {
+    if let Some(expected) = evidence.get("boot_id") {
+        if expected != boot {
+            return None;
+        }
+        Some(ObserverAction::Follow {
+            origin: serde_json::from_value(evidence["origin"].clone()).ok()?,
+            agent: Some(serde_json::from_value(evidence["agent"].clone()).ok()?),
+        })
+    } else {
+        let origin = evidence["submission"].as_str()?.to_owned();
+        (!origin.is_empty()).then_some(ObserverAction::Follow {
+            origin: Some(origin),
+            agent: None,
+        })
+    }
+}
+
+impl View {
+    fn live(&self, session: &WindowSession) -> bool {
+        session.endpoints().any(|e| {
+            e.target.as_ref() == Some(&self.target)
+                && e.snapshot
+                    .is_some_and(|s| s.panes.iter().any(|p| p.pane_id == self.pane))
+        })
+    }
+
+    fn send(&self, session: &mut WindowSession, id: u64, action: ObserverAction) -> bool {
+        session.observe(
+            &self.target,
+            ObserverRequest {
+                id,
+                pane_id: self.pane,
+                runtime: self.runtime,
+                action,
+            },
+        )
+    }
+
+    fn reply(&mut self, id: u64, result: Result<Observation, String>) -> Option<Value> {
+        let view = self.id;
+        if self.read == Some(id) {
+            self.read = None;
+            match result {
+                Ok(Observation::Text {
+                    runtime,
+                    revision,
+                    text,
+                }) => {
+                    self.evidence = None;
+                    self.runtime = Some(runtime);
+                    self.revision = Some(revision);
+                    Some(json!({"type":"fleet","op":"text","view":view,"text":text}))
+                }
+                Ok(_) => None,
+                Err(message) => Some(error(view, &message)),
+            }
+        } else {
+            let i = self.pending.iter().position(|(n, _)| *n == id)?;
+            let (_, input) = self.pending.swap_remove(i);
+            Some(json!({"type":"fleet","op":"input","view":view,"id":input,"error":result.err()}))
+        }
+    }
+}
+
+fn error(view: u64, message: &str) -> Value {
+    json!({"type":"fleet","op":"error","view":view,"error":message})
+}
+
+fn input(msg: &Value) -> Option<Input> {
+    match msg["kind"].as_str()? {
+        "paste" | "dictation" => {
+            let text = msg["text"].as_str()?;
+            if text.is_empty() || text.len() > MAX_INPUT_PAYLOAD {
+                return None;
+            }
+            if msg["kind"] == "paste" {
+                Some(Input::Paste(text.to_owned()))
+            } else {
+                Some(Input::Dictation(text.to_owned()))
+            }
+        }
+        "key" => {
+            let code = match msg["key"].as_str()? {
+                "Enter" => Key::Enter,
+                "Escape" => Key::Esc,
+                "Backspace" => Key::Backspace,
+                "Tab" => Key::Tab,
+                "ArrowLeft" => Key::Left,
+                "ArrowRight" => Key::Right,
+                "ArrowUp" => Key::Up,
+                "ArrowDown" => Key::Down,
+                "Delete" => Key::Delete,
+                "Home" => Key::Home,
+                "End" => Key::End,
+                "PageUp" => Key::PageUp,
+                "PageDown" => Key::PageDown,
+                key => {
+                    let mut chars = key.chars();
+                    let c = chars.next()?;
+                    if chars.next().is_some() || c.is_control() {
+                        return None;
+                    }
+                    Key::Char(c)
+                }
+            };
+            let mut modifiers = WireModifiers::NONE;
+            for (field, flag) in [
+                ("ctrl", WireModifiers::CONTROL),
+                ("alt", WireModifiers::ALT),
+                ("shift", WireModifiers::SHIFT),
+            ] {
+                if msg[field] == true {
+                    modifiers |= flag;
+                }
+            }
+            Some(Input::Key {
+                code,
+                modifiers,
+                kind: ClientKeyKind::Press,
+                shifted_codepoint: None,
+                generated_text: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn names(
+    session: &mut WindowSession,
+    view: Option<&View>,
+    msg: &Value,
+    sequence: u64,
+) -> Option<()> {
+    let (target, context) = if msg["view"].is_null() {
+        (
+            session
+                .endpoints()
+                .find(|e| {
+                    e.label
+                        .eq_ignore_ascii_case(shepr_api::schema::master::HOST)
+                })?
+                .target?,
+            names::Context::Host,
+        )
+    } else {
+        let v = view.filter(|v| v.control && msg["view"] == v.id && v.live(session))?;
+        (v.target.clone(), names::Context::Pane(v.pane))
+    };
+    let query = names::Query {
+        id: sequence,
+        context,
+        operation: names::Operation::Match {
+            text: msg["text"].as_str()?.to_owned(),
+            triggers: names::triggers(),
+        },
+    };
+    session.names(&target, query).then_some(())
+}
+
+#[derive(Default)]
+struct Browser {
+    view: Option<View>,
+    sequence: u64,
+    lookup: Option<(u64, u64, Option<u64>)>,
+}
+
+impl Browser {
+    fn command(&mut self, session: &mut WindowSession, msg: &Value) -> Option<Value> {
+        let op = msg["op"].as_str()?;
+        let id = msg["view"].as_u64().unwrap_or_default();
+        match op {
+            "names" => {
+                names(session, self.view.as_ref(), msg, self.sequence)?;
+                self.lookup = Some((self.sequence, msg["id"].as_u64()?, msg["view"].as_u64()));
+                return None;
+            }
+            "open" => {
+                self.view = open(session, msg);
+                return self
+                    .view
+                    .is_none()
+                    .then(|| error(id, "Pane unavailable. Refresh the fleet."));
+            }
+            "close" => {
+                self.view = None;
+                return None;
+            }
+            _ => {}
+        }
+        let v = self
+            .view
+            .as_mut()
+            .filter(|v| v.id == id && v.live(session) && v.runtime.is_some())?;
+        if op == "take" {
+            v.control = msg["on"] == true;
+            return Some(json!({"type":"fleet","op":"take","view":id,"on":v.control}));
+        }
+        if op != "input" {
+            return None;
+        }
+        let input_id = msg["id"].as_u64()?;
+        if v.control
+            && v.pending.len() < crate::limits::PANE_INPUTS
+            && let Some(event) = input(msg)
+            && v.send(session, self.sequence, ObserverAction::Input(event))
+        {
+            v.pending.push((self.sequence, input_id));
+            return None;
+        }
+        Some(
+            json!({"type":"fleet","op":"input","view":id,"id":input_id,"error":"Input not queued"}),
+        )
+    }
+
+    fn poll(&mut self, session: &mut WindowSession) -> Option<Value> {
+        let v = self.view.as_mut()?;
+        if !v.live(session)
+            || (v.read.is_none()
+                && !v.send(
+                    session,
+                    self.sequence,
+                    v.evidence
+                        .clone()
+                        .unwrap_or(ObserverAction::Read(v.revision)),
+                ))
+        {
+            let id = v.id;
+            self.view = None;
+            return Some(error(id, "Pane disconnected. Open it again."));
+        }
+        v.read.get_or_insert(self.sequence);
+        None
+    }
+}
+
+pub(crate) async fn run(
+    mut rx: mpsc::Receiver<Value>,
+    tx: mpsc::Sender<Value>,
+    config: Arc<shepr_config::ValidatedClientConfig>,
+    accounts: tokio::sync::watch::Sender<Vec<shepr_api::schema::master::Account>>,
+) {
+    let mut session = match WindowSession::observer(&config) {
+        Ok(session) => session,
+        Err(e) => {
+            let _sent = tx.send(error(0, &e.to_string())).await;
+            return;
+        }
+    };
+    let mut browser = Browser::default();
+    let mut tick = tokio::time::interval(crate::limits::PANE_REFRESH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = Value::Null;
+    loop {
+        browser.sequence = browser.sequence.wrapping_add(1);
+        let mut messages = Vec::new();
+        tokio::select! {
+            ()=tx.closed()=>break,
+            command=rx.recv()=>{
+                let Some(msg)=command else {break};
+                if rx.is_closed() || tx.is_closed() {break;}
+                messages.extend(browser.command(&mut session,&msg));
+            }
+            _=tick.tick(), if browser.view.is_some()=>{
+                messages.extend(browser.poll(&mut session));
+            }
+            update=session.next_update()=>{
+                let Ok(Some(update))=update else {break};
+                if update.redraw {
+                    let current = shepr_chat::usage::master_accounts(&session.usage());
+                    accounts.send_if_modified(|old| {
+                        if *old == current { return false; }
+                        *old = current;
+                        true
+                    });
+                    let next=list(&session);
+                    if next!=previous{
+                        previous=next.clone();
+                        messages.push(next);
+                    }
+                }
+                for answer in update.names{
+                    if let Some((n,id,view))=browser.lookup && answer.id==n && let names::ResultData::Match{text,..}=answer.result {
+                        browser.lookup=None;
+                        let op=if view.is_some(){"pane-names"}else{"names"};
+                        messages.push(json!({"type":"fleet","op":op,"id":id,"view":view,"text":text}));
+                    }
+                }
+                for answer in update.observed {
+                    if let Some(v)=&mut browser.view && let Some(message)=v.reply(answer.id,answer.result){
+                        if message["op"]=="error" {browser.view=None;}
+                        messages.push(message);
+                    }
+                }
+            }
+        }
+        for message in messages {
+            if tx.send(message).await.is_err() {
+                return;
+            }
+        }
+    }
+    session.detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn following_requires_the_original_start_or_existing_agent() {
+        assert!(link(&json!({"submission":""}), "new").is_none());
+        assert!(link(&json!({"submission":"start"}), "new").is_some());
+        let previous = json!({"agent":"claude","boot_id":"old","origin":null});
+        assert!(link(&previous, "new").is_none());
+        assert!(link(&previous, "old").is_some());
+    }
+
+    #[test]
+    fn paste_and_dictation_have_distinct_wire_events() {
+        assert_eq!(
+            input(&json!({"kind":"paste","text":"hello"})),
+            Some(Input::Paste("hello".into()))
+        );
+        assert_eq!(
+            input(&json!({"kind":"dictation","text":"hello"})),
+            Some(Input::Dictation("hello".into()))
+        );
+        assert_eq!(input(&json!({"kind":"key","key":"\u{1b}"})), None);
+        assert!(matches!(
+            input(&json!({"kind":"key","key":"c","ctrl":true})),
+            Some(Input::Key {
+                code: Key::Char('c'),
+                modifiers: WireModifiers::CONTROL,
+                ..
+            })
+        ));
+    }
+}

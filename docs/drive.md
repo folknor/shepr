@@ -140,6 +140,19 @@ syncing.
 
 ## Master orders
 
+Master lives on speilegg. Every window shares that server's conversation
+and Claude Code login, regardless of which machine you are viewing.
+Drafts stay in the window that owns them. History from other hosts stays
+on those hosts and is never loaded as a fallback.
+
+The server checks its short hostname before opening Master. Use the
+machine label `speilegg` in client.toml. A window elsewhere needs fleet
+access to that machine and a connected server of the same build. If
+`fleet_clients` filters it out, or the connection fails, Master shows
+a warning. Your other panes still work. Use the machine's Connect or
+Log in entry when needed. Master uses speilegg's own fleet access for
+drive requests, including any restrictions on outbound connections.
+
 Name Codex in a start order to use it. Otherwise the master starts Claude.
 Master can use a profile only when you name it in the current order.
 Spoken letters and numbers count when the target has one matching profile.
@@ -168,7 +181,7 @@ A refused message returns ahead of any new typing. On an uncertain
 response the window keeps a separate copy. Check history before using
 Restore a copy to draft. Never resend an uncertain order. Closing the
 window loses drafts and recovery copies.
-History lives in `master/conversation.jsonl`. The older multi-chat file
+History lives on speilegg in `master/conversation.jsonl`. The older multi-chat file
 `master/events.jsonl` stays untouched and is no longer loaded. Finish any
 old deploy before switching builds.
 
@@ -221,8 +234,8 @@ Approved and denied actions stay in the transcript.
 Answer a pending decision with Approve or Deny, or send just "yes" or
 "ja", "no" or "nei". A spoken answer can also decide on
 release. A decision applies once to that exact proposal and
-conversation revision. Denying ends the turn. History stays on the
-local server in plaintext, including prompts, replies and tool reports.
+conversation revision. Denying ends the turn. History stays on
+speilegg in plaintext, including prompts, replies and tool reports.
 
 For example, say "fire up an agent in shepr on bygg, tell it review the
 tests". The conversation records the machine, project and exact task before
@@ -275,7 +288,7 @@ commands are unchanged. See `shepr man layout`.
 ## Using bz with Master
 
 Ask "Which shepr issues are blocked?", "Search all projects for resize"
-or "Show me shepr#12". The local server runs `bz` from its PATH using
+or "Show me shepr#12". The server on speilegg runs `bz` from its PATH using
 its own bz configuration. No agent pane is needed. Master can list
 projects, list open, ready, blocked or closed issues, search across open
 and closed issues and read individual issues. Open includes blocked.
@@ -284,7 +297,7 @@ Use owner/name when a project name is ambiguous.
 Master can also file an issue, comment, close or reopen. Each change
 needs approval, one change per order. Check the project, issue and text
 on the card. Changes record no commit. If the result is uncertain, check
-the tracker before asking again. Reports go to Claude and stay in local
+the tracker before asking again. Reports go to Claude and stay in Master
 history. Set `master_approve_all` to review reads too.
 
 ## Deploying with Master
@@ -292,10 +305,10 @@ history. Set `master_approve_all` to review reads too.
 Ask "What can I deploy from here?", "Show fern's deploy status",
 "Show the latest fern service logs" or "Deploy fern to green".
 Say the exact project and destination together for a deploy. Check the
-destination in the local catalog. Ask again with both names if Master
+destination in the catalog on speilegg. Ask again with both names if Master
 cannot tell. A private destination uses its displayed identifier.
 
-Only the local server runs deploy, using its own login, tool checkout and
+Only speilegg runs deploy for Master, using its own login, tool checkout and
 project files. A remote listing describes that machine's files. It does
 not make that machine a deploy runner. The installed deploy must agree
 with its checkout and pass its own startup checks. Status, service logs
@@ -330,8 +343,9 @@ even if work continues remotely. Check status and recovery warnings
 before giving any further order.
 
 Chat and model input contain only filtered progress and journal summaries.
-After a service log query or a deploy, click Show private output to read
-the last 32 KiB of the local output in the window. Hide private output
+After a service log query or a deploy, a native window running on speilegg
+can read the last 32 KiB with Show private output. This control is only
+available on that host. Hide private output
 closes it. This is a snapshot. Ask for logs again for newer entries.
 The files can contain secrets. They are separate from chat history and
 remain in the profile's `master` data directory without automatic expiry.

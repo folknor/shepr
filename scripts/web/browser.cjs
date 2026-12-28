@@ -1,0 +1,163 @@
+// Playwright runs inside the same private network namespace as shepr-web.
+// stdout is a line protocol to the Python controller. Send logs to stderr.
+const fs = require("node:fs");
+const readline = require("node:readline");
+const playwright = require("/playwright");
+const { scenario, report } = JSON.parse(fs.readFileSync("scenario"));
+const { device, landscape, size, engine, firefox } = scenario.browser;
+const timeout = 12000;
+let page;
+
+// Real capture and resampling in the client. Only the source is synthetic.
+// Each press starts the clip from the beginning, followed by silence.
+function simulate(wav) {
+    if (location.protocol !== "http:") return;
+    const sockets = new Set();
+    const RealSocket = window.WebSocket;
+    window.WebSocket = class extends RealSocket {
+        constructor(...args) {
+            super(...args);
+            sockets.add(this);
+            // Drop one response after the server has acted. Deliver only the
+            // close event so the client must reconcile on its next socket.
+            this.addEventListener("message", event => {
+                if (window.dropReply && typeof event.data === "string" &&
+                    JSON.parse(event.data).type === window.dropReply) {
+                    event.stopImmediatePropagation();
+                    window.dropReply = null;
+                    this.close();
+                }
+            });
+            this.addEventListener("close", () => sockets.delete(this));
+        }
+    };
+    window.disconnectTestSockets = () => sockets.forEach(socket => socket.close());
+    navigator.mediaDevices.getUserMedia = async () => {
+        if (!wav) throw new DOMException("Test microphone denied", "NotAllowedError");
+        const context = new AudioContext();
+        const destination = context.createMediaStreamDestination();
+        const track = destination.stream.getAudioTracks()[0];
+        const stop = track.stop.bind(track);
+        track.stop = () => {
+            stop();
+            context.close();
+        };
+        const bytes = Uint8Array.from(atob(wav), char => char.charCodeAt(0));
+        const source = context.createBufferSource();
+        source.buffer = await context.decodeAudioData(bytes.buffer);
+        source.connect(destination);
+        await context.resume();
+        source.start(context.currentTime + 0.35);
+        return destination.stream;
+    };
+}
+
+async function open() {
+    // No audio hardware or session bus is mounted. Firefox needs a
+    // clock for its AudioContexts even with an injected MediaStream.
+    const launch = engine === "firefox" ? { firefoxUserPrefs: { "media.cubeb.force_mock_context": true } } : {};
+    if (firefox) Object.assign(launch, { channel: "moz-firefox", executablePath: "/firefox/firefox" });
+    const browser = await playwright[engine].launch(launch);
+    const preset = playwright.devices[device === "iphone" ? "iPhone 13" : "Pixel 7"];
+    const viewport = { ...(size || preset.viewport) };
+    if (landscape && viewport.width < viewport.height) {
+        [viewport.width, viewport.height] = [viewport.height, viewport.width];
+    }
+    // Keep Firefox's real engine identity instead of the device preset's
+    // Chrome or Safari user agent. BiDi does not implement touchscreen.tap.
+    const options = engine === "firefox" ? { hasTouch: !firefox } : preset;
+    page = await browser.newPage({ ...options, viewport, screen: viewport });
+    page.setDefaultTimeout(timeout);
+    page.on("console", message => console.error(message.type(), message.text()));
+    page.on("pageerror", error => console.error(error));
+    page.on("requestfailed", request => console.error(request.url(), request.failure()));
+    page.on("response", response => {
+        if (response.status() >= 400) console.error(response.status(), response.url());
+    });
+    page.on("websocket", socket => socket.on("socketerror", error => console.error(error)));
+    await page.addInitScript(simulate, scenario.wav ? fs.readFileSync("input.wav", "base64") : null);
+    await page.goto(process.argv[2]);
+    await control("Master").waitFor();
+    if (!await page.evaluate(() => !!window.disconnectTestSockets))
+        throw new Error("browser simulation did not load");
+}
+
+const capture = () => page.screenshot({ animations: "disabled", caret: "hide", scale: "css" });
+
+async function still() {
+    const end = Date.now() + timeout;
+    let last = await capture();
+    do {
+        await page.waitForTimeout(150);
+        const current = await capture();
+        if (last.equals(current)) return;
+        last = current;
+    } while (Date.now() < end);
+    throw new Error("page did not settle");
+}
+
+function control(arg) {
+    const [role, name] = arg.includes("=") ? arg.split(/=(.*)/) : ["button", arg];
+    return page.getByRole(role, { name, exact: true });
+}
+
+async function step(spec) {
+    const [op, arg] = spec.split(/:([\s\S]*)/);
+    switch (op) {
+        case "open": return open();
+        case "tap":
+            if (/^\d+,\d+$/.test(arg)) {
+                const [x, y] = arg.split(",").map(Number);
+                return firefox ? page.mouse.click(x, y) : page.touchscreen.tap(x, y);
+            }
+            return firefox ? control(arg).click() : control(arg).tap();
+        case "fill": return control("textbox=Message").fill(arg);
+        case "type": return page.keyboard.insertText(arg);
+        case "key": return page.keyboard.press(arg);
+        case "until": return control(arg).waitFor();
+        case "text":
+            await page.waitForFunction(text => document.body.innerText.includes(text), arg);
+            return;
+        case "scroll":
+            await page.mouse.move(page.viewportSize().width / 2, page.viewportSize().height / 2);
+            return page.mouse.wheel(0, Number(arg));
+        case "size": {
+            const [width, height] = arg.split(",").map(Number);
+            return page.setViewportSize({ width, height });
+        }
+        case "wait": return page.waitForTimeout(Number(arg) * 1000);
+        case "tree": return page.locator("body").ariaSnapshot();
+        case "still": return still();
+        case "drop":
+            return page.evaluate(type => { window.dropReply = type; }, arg);
+        case "dropped":
+            await page.waitForFunction(() => window.dropReply === null);
+            return;
+        case "offline":
+            await page.context().setOffline(true);
+            return page.evaluate(() => window.disconnectTestSockets());
+        case "online": return page.context().setOffline(false);
+        case "reload": await page.reload(); return;
+        case "shot": {
+            const label = arg || "web";
+            if (!/^[\w.-]+$/.test(label)) throw new Error("invalid picture name");
+            let file = label + ".png";
+            if (fs.existsSync("report/" + file)) file = label + Date.now() + ".png";
+            fs.writeFileSync("report/" + file, await capture());
+            return report + "/" + file;
+        }
+        default: throw new Error("unknown step " + op);
+    }
+}
+
+async function main() {
+    const lines = readline.createInterface({ input: process.stdin });
+    for await (const line of lines) {
+        try {
+            console.log(JSON.stringify({ output: await step(JSON.parse(line)) }));
+        } catch (error) {
+            console.log(JSON.stringify({ error: String(error) }));
+        }
+    }
+}
+main().catch(error => { console.error(error); process.exit(1); });

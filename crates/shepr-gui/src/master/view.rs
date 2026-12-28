@@ -83,6 +83,7 @@ impl Desktop {
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(self.accent())),
             )
+            .child(muted(style).child(super::HOST))
             .child(muted(style).child(if self.master.error.is_empty() {
                 status(state).label()
             } else {
@@ -175,6 +176,11 @@ impl Desktop {
                 d.child(doc.plain(event, text.to_owned(), &t.selection))
             });
         if !approval
+            && self
+                .display
+                .nav
+                .master_target()
+                .is_some_and(|(_, local)| local)
             && matches!(next, Some(Event::Answer { .. }))
             && matches!(
                 action,

@@ -12,10 +12,10 @@ use crate::{Desktop, limits};
 use gpui::{Context, Keystroke, ScrollHandle};
 use jump::Follow;
 use shepr_api::{
-    client::{ApiClient, ApiClientError},
+    client::{ApiClientError, parse_response_value},
     schema::{
-        Method, Request, ResponseResult,
-        master::{Command, Conversation, Event, Page, Runtime, State},
+        ResponseResult,
+        master::{Command, Conversation, Event, HOST, Page, Runtime, State},
     },
 };
 use shepr_termio::text_editor::repair_caret;
@@ -130,13 +130,47 @@ pub(crate) struct Master {
     tx: mpsc::UnboundedSender<Command>,
 }
 
-fn request(api: &ApiClient, command: Command) -> Result<ResponseResult, String> {
-    api.request(&Request {
-        id: "master".into(),
-        method: Method::Master(command),
-    })
-    .map(|r| r.result)
-    .map_err(|e| e.to_string())
+/// A poll and every follow-on read stay on the same server boot and
+/// connection. The window worker rejects a stale target before dispatch.
+struct Route {
+    actions: crate::session::Sender,
+    target: shepr_client::WindowTarget,
+    local: bool,
+    executor: gpui::BackgroundExecutor,
+}
+
+impl Route {
+    fn current(d: &Desktop, cx: &gpui::App) -> Option<Self> {
+        let (target, local) = d.display.nav.master_target()?;
+        Some(Self {
+            actions: d.actions.clone(),
+            target,
+            local,
+            executor: cx.background_executor().clone(),
+        })
+    }
+
+    async fn send(&self, command: &Command) -> Result<ResponseResult, ApiClientError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.actions
+            .send(crate::Action::Master(
+                self.target.clone(),
+                serde_json::to_string(command)?,
+                tx,
+            ))
+            .map_err(|_| ApiClientError::EmptyResponse)?;
+        let text = tokio::select! {
+            r = rx => r.map_err(|_| ApiClientError::EmptyResponse)?,
+            () = self.executor.timer(limits::MASTER_REPLY) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+        };
+        parse_response_value(serde_json::from_str(&text)?).map(|r| r.result)
+    }
+
+    async fn request(&self, command: Command) -> Result<ResponseResult, String> {
+        self.send(&command).await.map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Default)]
@@ -153,6 +187,11 @@ struct Poll {
     error: String,
 }
 
+struct Refresh {
+    changed: bool,
+    read_again: bool,
+}
+
 type Selection = (String, usize);
 
 fn cursor(selected: Option<Selection>, c: &Conversation) -> Option<(String, usize, bool)> {
@@ -165,18 +204,15 @@ fn cursor(selected: Option<Selection>, c: &Conversation) -> Option<(String, usiz
     Some((c.id.clone(), until, end == until))
 }
 
-fn poll(
+async fn poll(
+    route: Option<Route>,
     selected: Option<Selection>,
     command: Option<Command>,
     out: &mut Poll,
 ) -> Result<(), String> {
-    let paths = shepr_paths::AppPaths::resolve().map_err(|e| e.to_string())?;
-    let api = ApiClient::local(&paths);
-    let server = api.ping().map_err(|e| e.to_string())?;
-    if !server.build_id.is_this_build() || server.starting || server.stopping {
-        return Err("Need a matching local server".into());
-    }
-    out.boot = Some(server.boot_id.clone());
+    let route = route.ok_or_else(|| format!("Connect to {HOST} to use Master."))?;
+    let boot = route.target.server_boot();
+    out.boot = Some(boot.clone());
     if let Some(command) = command
         && command != Command::Status
     {
@@ -184,13 +220,10 @@ fn poll(
             Command::Say { revision, .. } => Some(*revision),
             _ => None,
         };
-        match api.request(&Request {
-            id: "master".into(),
-            method: Method::Master(command),
-        }) {
+        match route.send(&command).await {
             Ok(reply) => {
                 out.sent = true;
-                if let (Some(index), ResponseResult::MasterPage(page)) = (order, reply.result) {
+                if let (Some(index), ResponseResult::MasterPage(page)) = (order, reply) {
                     out.order = match page.events.first() {
                         Some(Event::Owner { .. }) => Some(index),
                         // Held, then Continued or NewSession, then Owner.
@@ -208,20 +241,25 @@ fn poll(
     let ResponseResult::MasterStatus {
         conversation,
         runtime,
-    } = request(&api, Command::Status)?
+    } = route.request(Command::Status).await?
     else {
         return Err("Missing master status".into());
     };
     if out.runtime != runtime {
         out.effort = if let Some(level) = &runtime.report.effort {
             Some((level.clone(), "Reported by Claude Code".into()))
-        } else {
+        } else if route.local {
             effort::fallback(
-                server.boot_id.process_id(),
+                boot.process_id(),
                 &runtime.directory,
                 &runtime.report,
                 runtime.requested_effort.as_deref(),
             )
+        } else {
+            runtime
+                .requested_effort
+                .clone()
+                .map(|level| (level, "Requested on the Master host".into()))
         };
     }
     out.runtime = runtime;
@@ -234,14 +272,13 @@ fn poll(
     if let Some((id, before, draft_only)) = next {
         while after < before {
             let until = (after + 8192).min(before);
-            let ResponseResult::MasterTurns { rows } = request(
-                &api,
-                Command::Turns {
+            let ResponseResult::MasterTurns { rows } = route
+                .request(Command::Turns {
                     id: id.clone(),
                     after,
                     before: until,
-                },
-            )?
+                })
+                .await?
             else {
                 return Err("Missing Master turn index".into());
             };
@@ -253,7 +290,7 @@ fn poll(
         } else {
             Command::Recent { id, before }
         };
-        if let ResponseResult::MasterPage(page) = request(&api, cmd)?
+        if let ResponseResult::MasterPage(page) = route.request(cmd).await?
             && page.conversation.revision >= before
             && (!draft_only || page.events.is_empty())
         {
@@ -281,7 +318,7 @@ impl Master {
         let _result = self.tx.send(Command::Status);
     }
 
-    fn update(&mut self, sent: Option<&str>, out: Poll) -> bool {
+    fn update(&mut self, sent: Option<&str>, out: Poll) -> Refresh {
         if !out.error.is_empty() || self.boot != out.boot {
             self.interrupt_jump();
         }
@@ -330,30 +367,42 @@ impl Master {
             t.summary = Some(c);
             changed = true;
         }
+        let mut read_again = false;
         if !self.open && t.follow.is_none() {
             t.clear_page();
         } else if let Some((end, page)) = out.page
             && page.conversation.id == t.id
         {
-            if end > t.end && end == page.conversation.revision {
-                t.nav.turns.extend(out.turns);
+            if end != page.conversation.revision {
+                // A fast action can advance the conversation between Status
+                // and Recent. Keep the submission acknowledgement but wait
+                // for a consistent page before considering a pane jump.
+                read_again = true;
+            } else {
+                if end > t.end {
+                    t.nav.turns.extend(out.turns);
+                }
+                changed |= t.page(end, page);
             }
-            changed |= t.page(end, page);
         }
-        changed
+        Refresh {
+            changed,
+            read_again,
+        }
     }
     pub(super) fn new(cx: &mut Context<'_, Desktop>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
         cx.spawn(async move |this, cx| {
             let mut mutation = None;
             loop {
-                let Ok((ready, selected, runtime)) = this.read_with(cx, |d, _| {
+                let Ok((ready, selected, runtime, route)) = this.read_with(cx, |d, cx| {
                     let m = &d.master;
                     (
                         m.open || !d.display.nav.machines.is_empty(),
                         (m.open || m.chat.follow.is_some())
                             .then(|| (m.chat.id.clone(), m.chat.end)),
                         m.runtime.clone(),
+                        Route::current(d, cx),
                     )
                 }) else {
                     break;
@@ -387,8 +436,8 @@ impl Master {
                                 runtime,
                                 ..Poll::default()
                             };
-                            if let Err(e) = poll(selected, command, &mut out) {
-                                out.error = e;
+                            if let Err(e) = poll(route, selected, command, &mut out).await {
+                                out.error = format!("Master on {HOST}: {e}");
                             }
                             out
                         })
@@ -406,8 +455,12 @@ impl Master {
                             cx.notify();
                         }
                         let m = &mut d.master;
-                        if m.update(sent.as_deref(), result) {
+                        let refresh = m.update(sent.as_deref(), result);
+                        if refresh.changed {
                             cx.notify();
+                        }
+                        if refresh.read_again {
+                            return true;
                         }
                         d.follow_order(cx);
                         let m = &d.master;
@@ -436,7 +489,7 @@ impl Master {
             runtime: Runtime::default(),
             effort: None,
             show_folder: false,
-            error: "Connecting to the local server...".into(),
+            error: format!("Connecting to Master on {HOST}..."),
         }
     }
 
@@ -720,6 +773,26 @@ mod tests {
             error: String::new(),
             tx,
         }
+    }
+
+    #[tokio::test]
+    async fn missing_master_route_refuses_send_and_preserves_draft() {
+        let mut m = master();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.tx = tx;
+        m.commit("keep");
+        m.send();
+        let mut out = Poll::default();
+        let order = rx.try_recv().expect("one order");
+        out.error = poll(None, None, Some(order), &mut out)
+            .await
+            .expect_err("no owner");
+        assert!(out.error.contains(HOST));
+        assert!(!out.sent && !out.uncertain && out.boot.is_none());
+        m.update(Some("chat"), out);
+        assert_eq!(m.chat.draft, "keep");
+        m.send();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

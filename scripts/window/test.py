@@ -89,7 +89,7 @@ def key_names():
         )
         terminal = next(row["value"] for row in map(json.loads, output.splitlines())
                         if row["role"] == "Terminal")
-        assert "echo abc" in terminal and terminal.count("studio $") >= 2, terminal
+        assert "echo abc" in terminal and terminal.count("speilegg $") >= 2, terminal
     finally:
         call("stop", name)
 
@@ -162,7 +162,7 @@ def spoken_jump():
             scene.write_text(f'wav="{wav}"\nmodels="{models}"\nmic="{mode}"\n')
             output = call(
                 "run", "--scenario", scene, *sys.argv[1:], "size:1200,760", "wait:0.5",
-                "text:studio $", "tree", "keydown:Alt_L", "until:Choose microphone",
+                "text:speilegg $", "tree", "keydown:Alt_L", "until:Choose microphone",
                 "keyup:Alt_L", "still", "tree",
             )
             rows = [json.loads(row) for row in output.splitlines() if row.startswith("{")]
@@ -173,7 +173,7 @@ def spoken_jump():
             print("Microphone", mode, output.splitlines()[-1], flush=True)
         scene.write_text(
             f'wav="{wav}"\nmodels="{models}"\n[[turns]]\ndelay=4\n'
-            'action={routine={drive="start",machine="studio",project="fern",text="Review",show=true}}\n'
+            'action={routine={drive="start",machine="speilegg",project="fern",text="Review",show=true}}\n'
         )
         output = call(
             "run", "--scenario", scene, *sys.argv[1:], "size:1200,760", "wait:0.5",
@@ -188,10 +188,10 @@ def spoken_jump():
 def master_jump():
     with tempfile.TemporaryDirectory(dir=base) as directory:
         scene = Path(directory) / "jump.toml"
-        start = 'drive="start",machine="studio",project="fern",text="Review"'
+        start = 'drive="start",machine="speilegg",project="fern",text="Review"'
         show = "{" + start + ",show=true}"
         terminal = 'text:Try "explain this code"'
-        link = "until:Open pane on studio"
+        link = "until:Open pane on speilegg"
 
         def run(order, action, *steps, setup="", delay=0):
             scene.write_text(f"{setup}\n[[turns]]\ndelay={delay}\naction={{{action}}}\n")
@@ -210,9 +210,9 @@ def master_jump():
         assert any(r["name"] == "Message" and r["value"] == "keep" for r in rows)
         for decision in [("click:Approve",), ("type:yes", "key:Return")]:
             run(order, start + ",show=true", "until:Approve", *decision, terminal)
-        run("Show my agent", 'drive="show",machine="studio",pane_id="w1:p1"', terminal,
+        run("Show my agent", 'drive="show",machine="speilegg",pane_id="w1:p1"', terminal,
             setup='panes=["claude idle",""]')
-        run("Show the missing pane", 'drive="show",machine="studio",pane_id="w9:p1"',
+        run("Show the missing pane", 'drive="show",machine="speilegg",pane_id="w9:p1"',
             "text:may have closed", "until:Message")
         rows = run("Start two and show the second", "orders=[{" + start + "}," + show + "]",
                    "state:w3:p1,idle", terminal, setup="receipt_delay=0.2")

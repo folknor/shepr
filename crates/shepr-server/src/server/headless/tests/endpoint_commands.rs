@@ -499,3 +499,63 @@ async fn interrupt_refuses_a_changed_focus_or_a_pane_waiting_for_resume() {
     }
     shutdown_test_runtimes(&mut server);
 }
+
+#[tokio::test]
+async fn background_master_request_rejects_other_methods_without_selecting_a_pane() {
+    use shepr_protocol::command::{EndpointReply, MasterMessage};
+    let mut server = test_headless_server();
+    server
+        .app
+        .test_state_mut()
+        .test_set_workspaces(vec![shepr_mux::workspace::Workspace::test_new("endpoint")]);
+    let (writer, control, _render) = test_client_writer();
+    let client = ClientId::test_new(1);
+    server.test_handle_server_event(ServerEvent::ShellConnected {
+        client_id: client,
+        geometry: shepr_core::geometry::HostGeometry::new(
+            shepr_core::geometry::GridSize::clamped(80, 24),
+            shepr_core::geometry::HostCell::Unknown,
+        ),
+        mouse_capture: false,
+        surface_active: false,
+        outbox: writer,
+    });
+    let _snapshot = client_shell_snapshot(&control);
+    let id = shepr_protocol::RequestId::allocate();
+    server.test_handle_server_event(ServerEvent::ShellEndpointRequest {
+        client_id: client,
+        boot_id: server.client_shell_boot_id.clone(),
+        request_id: id.clone(),
+        command: Box::new(EndpointCommand::Master(MasterMessage {
+            id: 7,
+            body: r#"{"method":"ping","id":"other"}"#.into(),
+        })),
+    });
+    let done = tokio::time::timeout(Duration::from_secs(5), server.completions.1.recv())
+        .await
+        .expect("completion deadline")
+        .expect("completion");
+    done(&mut server);
+    server.release_endpoint_replies(ReleaseMode::WithinBudget);
+    let ServerMessage::ClientShellEndpointResponse {
+        request_id,
+        result: Ok(EndpointReply::Master(answer)),
+        ..
+    } = read_server_message(
+        control
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Master reply"),
+    )
+    else {
+        panic!("expected a Master reply");
+    };
+    assert_eq!(request_id, id);
+    assert_eq!(answer.id, 7);
+    let error: shepr_api::schema::ErrorResponse =
+        serde_json::from_str(&answer.body).expect("method rejected");
+    assert_eq!(
+        error.error.code,
+        shepr_api::error::ApiErrorCode::InvalidRequest
+    );
+    assert!(!server.clients[&client].shell_state().is_surface_active());
+}

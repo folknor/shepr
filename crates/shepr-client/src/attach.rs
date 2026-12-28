@@ -14,6 +14,12 @@ use crate::{endpoint, shell};
 use shepr_protocol::ClientMessage;
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Presentation {
+    Surface { mouse_capture: bool },
+    Observer,
+}
+
 pub(crate) struct Prepared {
     launch_now: std::time::Instant,
     initial: LocalAtLaunch,
@@ -33,7 +39,7 @@ impl Prepared {
         paths: &shepr_paths::AppPaths,
         machines: &[shepr_config::MachineConfig],
         connectors: Vec<shepr_remote::MachineSshConnector>,
-        mouse_capture: bool,
+        presentation: Presentation,
         geometry: impl FnOnce() -> std::io::Result<(
             T,
             shepr_core::geometry::HostGeometry,
@@ -58,7 +64,10 @@ impl Prepared {
             )));
         }
         let machines = machines.to_vec();
-        let local_failure_policy = endpoint::LocalFailurePolicy::for_machines(&machines);
+        let local_failure_policy = match presentation {
+            Presentation::Surface { .. } => endpoint::LocalFailurePolicy::for_machines(&machines),
+            Presentation::Observer => endpoint::LocalFailurePolicy::Reconnect,
+        };
         // A machine whose connector cannot be built fails the launch here, before the Local
         // handshake and before the terminal is taken.
         // client-clock-sample-ok: supervisor creation time, before terminal ownership.
@@ -71,55 +80,64 @@ impl Prepared {
         let (host, initial_geometry, shell_surface_size) = geometry()?;
         // Healthy Local attaches directly; only an actual failure enters background recovery.
         let local_generation = endpoint::EndpointSupervisors::initial_local_generation();
-        let initial_attach = attach_local_endpoint(
-            &socket_path,
-            shepr_protocol::endpoint::EndpointClientHello {
-                geometry: view_geometry(initial_geometry, shell_surface_size),
-                mouse_capture,
-                // Local is the first shown endpoint; it can render as soon as the handshake completes.
-                surface_active: true,
-            },
-            &mismatch_guidance,
-        )
-        .and_then(|accepted| {
-            EndpointConnectionIo::start(
-                accepted,
-                &event_tx,
-                endpoint::ClientEndpointId::Local,
-                local_generation,
+        // A fleet observer starts every endpoint through the background
+        // supervisor. Its hello never activates a surface, even briefly.
+        let initial = if let Presentation::Surface { mouse_capture } = presentation {
+            let initial_attach = attach_local_endpoint(
+                &socket_path,
+                shepr_protocol::endpoint::EndpointClientHello {
+                    geometry: view_geometry(initial_geometry, shell_surface_size),
+                    mouse_capture,
+                    // Local is the first shown endpoint; it can render as soon as the handshake completes.
+                    surface_active: true,
+                },
+                &mismatch_guidance,
             )
-            .map_err(LocalAttachFailure::Setup)
-        });
-        let reconnect_local = local_failure_policy.reconnects_local();
-        let initial = match initial_attach {
-            Ok(endpoint) => LocalAtLaunch::Attached {
-                endpoint,
-                generation: local_generation,
-            },
-            Err(failure) if reconnect_local => {
-                match &failure {
-                    LocalAttachFailure::Connection(error) => {
-                        shepr_platform::structured_log!(WARN, event = client.local_probe, outcome = Unavailable, %error, "the local server is unavailable; keeping configured machines available");
-                    }
-                    LocalAttachFailure::Handshake(error) => {
-                        shepr_platform::structured_log!(WARN, event = client.local_handshake, outcome = Error, %error, "the local server handshake failed; keeping configured machines available");
-                    }
-                    LocalAttachFailure::Setup(error) => {
-                        shepr_platform::structured_log!(WARN, event = client.local_transport, outcome = Error, %error, "the local server transport setup failed; keeping configured machines available");
-                    }
-                }
-                // The Local endpoint's first status comes from this real
-                // attach, not from the launch's `LaunchError`: the binary
-                // prints a launch failure taken with machines configured as a
-                // notice before the terminal is taken, and the attach here
-                // yields its own typed `LocalAttachFailure`, so the status is
-                // not seeded from `LaunchError`.
-                LocalAtLaunch::Failed {
-                    failure: failure.initial_failure(),
+            .and_then(|accepted| {
+                EndpointConnectionIo::start(
+                    accepted,
+                    &event_tx,
+                    endpoint::ClientEndpointId::Local,
+                    local_generation,
+                )
+                .map_err(LocalAttachFailure::Setup)
+            });
+            let reconnect_local = local_failure_policy.reconnects_local();
+            match initial_attach {
+                Ok(endpoint) => LocalAtLaunch::Attached {
+                    endpoint,
                     generation: local_generation,
+                },
+                Err(failure) if reconnect_local => {
+                    match &failure {
+                        LocalAttachFailure::Connection(error) => {
+                            shepr_platform::structured_log!(WARN, event = client.local_probe, outcome = Unavailable, %error, "the local server is unavailable; keeping configured machines available");
+                        }
+                        LocalAttachFailure::Handshake(error) => {
+                            shepr_platform::structured_log!(WARN, event = client.local_handshake, outcome = Error, %error, "the local server handshake failed; keeping configured machines available");
+                        }
+                        LocalAttachFailure::Setup(error) => {
+                            shepr_platform::structured_log!(WARN, event = client.local_transport, outcome = Error, %error, "the local server transport setup failed; keeping configured machines available");
+                        }
+                    }
+                    // The Local endpoint's first status comes from this real
+                    // attach, not from the launch's `LaunchError`: the binary
+                    // prints a launch failure taken with machines configured as a
+                    // notice before the terminal is taken, and the attach here
+                    // yields its own typed `LocalAttachFailure`, so the status is
+                    // not seeded from `LaunchError`.
+                    LocalAtLaunch::Failed {
+                        failure: failure.initial_failure(),
+                        generation: local_generation,
+                    }
                 }
+                Err(failure) => return Err(failure.into_launch_error()),
             }
-            Err(failure) => return Err(failure.into_launch_error()),
+        } else {
+            LocalAtLaunch::Failed {
+                failure: None,
+                generation: local_generation,
+            }
         };
 
         Ok((
@@ -264,9 +282,8 @@ impl Prepared {
     }
 }
 
-// The local socket is always attempted before the event loop; there is no launch state where
-// Local was deliberately omitted. A socket that refused the connection leaves no failure to
-// report (the supervisor simply retries it), while a failed handshake or setup carries one.
+// A refused or deferred local attach leaves no failure to report. The
+// supervisor tries it at once. A failed handshake or setup carries one.
 enum LocalAtLaunch {
     Attached {
         endpoint: EndpointConnectionIo,

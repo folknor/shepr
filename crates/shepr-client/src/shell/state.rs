@@ -202,6 +202,8 @@ type ClientInputLeases =
 
 pub(crate) struct ClientShellState {
     pub(crate) interrupts: Vec<shepr_protocol::command::InterruptReply>,
+    pub(crate) observed: Vec<shepr_protocol::command::ObserverReply>,
+    pub(crate) master: Vec<shepr_protocol::command::MasterMessage>,
     pub(crate) names: Vec<shepr_protocol::names::Answer>,
     /// The client loop's time for the event being handled, set on each event,
     /// so shell code that stamps deadlines never reads the clock itself.
@@ -292,6 +294,8 @@ impl ClientShellState {
             config,
             presentation: Presentation::default(),
             ledger: Ledger::default(),
+            observed: Vec::new(),
+            master: Vec::new(),
             names: Vec::new(),
             interrupts: Vec::new(),
             scroll_lanes: ScrollLanes::default(),

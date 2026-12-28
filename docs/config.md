@@ -4,7 +4,7 @@ shepr reads two TOML files.
 
 | File | Read by | Holds |
 |---|---|---|
-| `client.toml` | the TUI, GUI and fleet commands | keys, the sidebar, mouse and copy behaviour, prompts, the machines shown, machine hues and TUI styling |
+| `client.toml` | the TUI, GUI, web client and fleet commands | keys, the sidebar, mouse and copy behaviour, prompts, the machines shown, machine hues and TUI styling |
 | `server.toml` | `shepr-server` | the pane shell and working directory, session restore, scrollbars and split divider drawing, scrollback |
 
 Every setting is optional. An empty or missing file means that program's
@@ -26,7 +26,7 @@ Each file is read and validated once, when its program starts. There is no
 reload and no option to point at another file.
 
 - To apply a change to `client.toml`, quit the TUI (`detach`, `prefix+q` by
-  default) and run `shepr` again. Restart an open GUI separately.
+  default) and run `shepr` again. Restart an open GUI or web service separately.
 - To apply a change to `server.toml`, the server has to restart. `shepr stop`
   stops the local server, ending every pane process in it; the next `shepr`
   starts a new server, which restores the saved layout with fresh shells and
@@ -142,7 +142,7 @@ checks as releasing a dictation key apply. Escape cancels.
 In Names, Correct names starts on. Edit the trigger words for files,
 folders, projects, programs, machines and profiles, or restore the defaults.
 The owning server supplies vocabulary and checks final words. Master uses
-the local host and panes use their own working directory. The window
+speilegg and panes use their own working directory. The window
 waits up to 400 ms for corrections before normal delivery. Ties keep the
 spoken wording. Ctrl+Z in a corrected Master draft restores that wording.
 
@@ -738,7 +738,7 @@ shepr draws with the terminal's own default and ANSI colours.
 
 ## Claude login
 
-Master uses the local server's Claude Code. Drive starts and restored
+Master uses Claude Code on speilegg. Drive starts and restored
 Claude panes use the server on the target host. Each looks for `claude`
 on the absolute entries of PATH, then in `~/.local/bin`. A command you type
 yourself in a shell still uses that shell's setup.
@@ -772,8 +772,7 @@ off on a temporary rate limit. Verified accounts appear once across hosts.
 
 With an inherited OAuth token or the hrafnar helper, this login does not
 report limits by itself. The meter skips the profile and usage requests.
-Figures appear after the next Claude reply to Master on that host that
-includes them. Ordinary pane replies do not feed the meter. No extra
+Only speilegg can get figures from a Claude reply to Master. Ordinary pane replies do not feed the meter. No extra
 prompt is sent. "token command failed" means the helper failed.
 
 Each reported window shows how long ago shepr saw it. A later reply may
@@ -831,12 +830,13 @@ says why.
 | `master_model` | string | unset | Claude Code model alias or ID for Master, e.g. `"opus"`. Use printable ASCII without spaces or a leading dash. |
 | `master_effort` | string | unset | Master effort, one of `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` or `"ultracode"`. |
 
-Restart the local server to change these options. Each omitted value leaves
+Restart the server on speilegg to change these Master options. Each omitted value leaves
 Claude Code's own settings in effect. Only Master receives these flags.
 Support depends on the installed Claude Code and model. Master chat shows
 the reported model and known effort. Hover over the line for the source.
-When Claude omits effort, the window checks the server environment,
-Master launch flag and Claude Code user settings. A policy override or
+When Claude omits effort, a window running on speilegg checks the
+server environment, Master launch flag and Claude Code user settings.
+A remote window shows the requested launch level if set. A policy override or
 model fallback may change the effective level. Click the model line to see the fixed working folder, `master`
 under the server data directory.
 
@@ -903,3 +903,8 @@ hrafnar global file (same location and short host as Claude login),
 `~/Programs/cowbell/cowbell.toml` and `~/Programs/deploy/deploy.toml`.
 These optional catalogs are independent of shepr configuration validation.
 The Claude login helper still has its own validation. See `shepr man drive`.
+
+## Web service
+
+The web client reads client.toml for its fleet. See `shepr man web` for
+the separate host-local declaration, model paths and recording controls.

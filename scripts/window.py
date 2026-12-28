@@ -17,6 +17,7 @@ Scenarios: empty, everything, many, long, trouble, approval, audio or a TOML pat
 """
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -37,6 +38,8 @@ ROOT = HERE.parent
 BASE = ROOT / "target/dev-window"
 TOOLS = HERE / "window"
 BINS = ("shepr", "shepr-layout", "shepr-server", "shepr-gui")
+BUILD = "window-build"
+WEB = None
 
 
 def fingerprint(env):
@@ -85,7 +88,7 @@ def reconcile(env, key):
     # so probing and linking them never holds up another project.
     for attempt in range(4):
         try:
-            output = subprocess.check_output(["brokkr", "run", "window-build"], cwd=ROOT, env=env)
+            output = subprocess.check_output(["brokkr", "run", BUILD], cwd=ROOT, env=env)
         except subprocess.CalledProcessError:
             # An edit can invalidate brokkr's launch probe before we get any IDs.
             current = fingerprint(env)
@@ -96,7 +99,7 @@ def reconcile(env, key):
             continue
         paths = [Path(os.fsdecode(p)) for p in output.removesuffix(b"\0").split(b"\0")]
         if tuple(path.name for path in paths) != BINS:
-            raise ValueError(f"unexpected window-build artifacts: {paths}")
+            raise ValueError(f"unexpected {BUILD} artifacts: {paths}")
         ids = {path.name: identity(path) for path in paths}
         if len(set(ids.values())) == 1:
             return ids[BINS[0]], dict(zip(BINS, paths, strict=True))
@@ -129,7 +132,13 @@ def build_set(env):
         directory = sets / stamp
         with tempfile.TemporaryDirectory(dir=sets) as temp:
             for name, path in paths.items():
-                os.link(path, Path(temp) / name)
+                # A shared target symlink can put the cache on another disk.
+                try:
+                    os.link(path, Path(temp) / name)
+                except OSError as error:
+                    if error.errno != errno.EXDEV:
+                        raise
+                    shutil.copy2(path, Path(temp) / name)
             if not directory.exists():
                 os.rename(temp, directory)
             else:
@@ -146,7 +155,7 @@ def binaries(folder, dest):
     if not folder:
         folder = build_set(os.environ)
     for name in BINS:
-        if folder.resolve().is_relative_to(BASE / "sets"):
+        if folder.resolve().is_relative_to((BASE / "sets").resolve()):
             os.link(folder / name, dest / name)
         else:
             subprocess.run(["cp", "--reflink=auto", folder / name, dest / name], check=True)
@@ -163,7 +172,7 @@ def sandbox(home):
         "--die-with-parent",
         "--new-session",
         "--hostname",
-        "studio",
+        "speilegg",
         "--proc",
         "/proc",
         "--dev",
@@ -215,10 +224,7 @@ def sandbox(home):
         "bash",
         "sh",
         "env",
-        "Xvfb",
-        "xkbcomp",
-        "xauth",
-        "xdotool",
+        *([] if WEB else ["Xvfb", "xkbcomp", "xauth", "xdotool"]),
         "nano",
         "touch",
         "tail",
@@ -232,6 +238,8 @@ def sandbox(home):
     ]:
         path = "/usr/bin/" + name
         cmd += ["--ro-bind", Path(path).resolve(), path]
+    if WEB:
+        return cmd + WEB.browser_mounts(home) + ["/usr/bin/python3", "-IB", "/tools/web_worker.py"]
     return cmd + ["/usr/bin/python3", "-IB", "/tools/worker.py"]
 
 
@@ -253,6 +261,10 @@ def supervise(home, lease):
         }
         subprocess.run(sandbox(home), env=env, check=True)
     finally:
+        if WEB:
+            for path in [home / "calls", *home.glob("state/**/*.log")]:
+                if path.is_file():
+                    shutil.copyfile(path, BASE / home.name[2:] / path.name)
         shutil.rmtree(home)
 
 
@@ -285,6 +297,8 @@ def start(args):
     if not source.exists():
         source = Path(args.scenario)
     scenario = tomllib.loads(source.read_text())
+    if WEB:
+        WEB.configure(scenario, args, source.parent)
     home = Path(tempfile.mkdtemp(prefix="w-", dir=BASE))
     name = home.name[2:]
     report = BASE / name
@@ -297,10 +311,14 @@ def start(args):
         binaries(args.bin, home / "bin")
         for path in [HERE / "preview_gui.py", *TOOLS.glob("*.py")]:
             shutil.copy(path, home / "tools")
+        if WEB:
+            for script in ("web_worker.py", "browser.cjs"):
+                shutil.copy(HERE / "web" / script, home / "tools")
         if clip := scenario.get("wav"):
             shutil.copyfile(source.parent / clip, home / "input.wav")
-            fixture = ROOT / "crates/shepr-voice/src/pulse/sources-pipewire.bin"
-            shutil.copyfile(fixture, home / "sources.bin")
+            if not WEB:
+                fixture = ROOT / "crates/shepr-voice/src/pulse/sources-pipewire.bin"
+                shutil.copyfile(fixture, home / "sources.bin")
         if models := scenario.get("models"):
             destination = home / "config/rost/models"
             destination.mkdir(parents=True)
@@ -315,7 +333,7 @@ def start(args):
         (home / "report").mkdir()
         with (report / "log").open("wb") as log:
             proc = subprocess.Popen(
-                [sys.executable, __file__, "_supervise", home, str(lease.fileno())],
+                [sys.executable, WEB.__file__ if WEB else __file__, "_supervise", home, str(lease.fileno())],
                 pass_fds=(lease.fileno(),),
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
@@ -338,6 +356,11 @@ def start(args):
             return
     finally:
         if args.action == "run" or sys.exc_info()[0]:
+            if WEB:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
             if proc.poll() is None:
                 proc.terminate()
             proc.wait()
@@ -346,10 +369,8 @@ def start(args):
 
 def main():
     os.umask(0o077)
-    BASE.mkdir(parents=True, exist_ok=True)
-    clean()
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=WEB.__doc__ if WEB else __doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("run", "start", "list", "do", "shot", "tree", "logs", "stop"):
@@ -357,6 +378,8 @@ def main():
         if action in ("run", "start"):
             if action == "start":
                 p.add_argument("--hold", action="store_true", help="keep a container exec session alive")
+            if WEB:
+                WEB.add_options(p)
             p.add_argument("--scenario", default="empty")
             p.add_argument("--bin", type=Path, help="four matching debug siblings")
             p.add_argument("--idle", type=int, default=600, help="unused seconds before shutdown")
@@ -365,6 +388,8 @@ def main():
         if action in ("run", "do"):
             p.add_argument("steps", nargs="*")
     args = parser.parse_args()
+    BASE.mkdir(parents=True, exist_ok=True)
+    clean()
     if args.action in ("start", "run"):
         if args.idle <= 0:
             parser.error("--idle must be positive")
@@ -380,7 +405,11 @@ def main():
         if home.is_dir():
             request(home, ["logs"])
         print((BASE / args.name / "log").read_text(errors="replace"))
-        for path in [home / "calls", *home.glob("state/**/*.log")]:
+        paths = [home / "calls", *home.glob("state/**/*.log")]
+        if WEB and not home.exists():
+            report = BASE / args.name
+            paths = [report / "calls", *report.glob("*.log")]
+        for path in paths:
             if path.is_file():
                 print(path.name, path.read_text(errors="replace")[-8000:])
         return
@@ -393,7 +422,14 @@ def main():
         raise RuntimeError("shutdown timed out")
 
 
-if __name__ == "__main__":
+def entry(web=None):
+    global WEB, BASE, BINS, BUILD
+    if web:
+        WEB = web
+        BASE = ROOT / "target/dev-web"
+        BINS = ("shepr", "shepr-layout", "shepr-server", "shepr-web")
+        BUILD = "web-build"
+
     if sys.argv[1:2] == ["_supervise"]:
         home = Path(sys.argv[2])
         lease = int(sys.argv[3])
@@ -410,3 +446,7 @@ if __name__ == "__main__":
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
             clean()
             sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    entry()
