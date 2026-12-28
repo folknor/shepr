@@ -1147,13 +1147,12 @@ from = "shepr-remote"
 allow = ["serde", "serde_json", "sha2", "shepr-api", "shepr-config", "shepr-core", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "tracing"]
 kinds = ["normal"]
 
-# The client reaches the server only through the client protocol, so it never
-# takes the JSON API directly; launch is its home for the endpoint failure
-# vocabulary and the server guidance.
+# Master uses the API schema inside the client protocol. All commands stay
+# on the connected endpoint, including those for a host outside the view.
 [[dependency_rule]]
 name = "shepr-client-layer"
 from = "shepr-client"
-allow = ["base64", "crossterm", "ctrlc", "ratatui", "serde", "serde_json", "shepr-config", "shepr-core", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "tokio", "toml", "tracing", "unicode-segmentation", "unicode-width"]
+allow = ["base64", "crossterm", "ctrlc", "ratatui", "serde", "serde_json", "shepr-api", "shepr-chat", "shepr-config", "shepr-core", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "tokio", "toml", "tracing", "unicode-segmentation", "unicode-width"]
 kinds = ["normal"]
 
 # Git status as one subsystem: discovery, the command runner with its
@@ -1297,7 +1296,7 @@ message = "use capture_job in production to defer cwd reads to the persistence w
 [[dependency_rule]]
 name = "shepr-chat-layer"
 from = "shepr-chat"
-allow = ["pulldown-cmark", "serde_json", "shepr-api", "shepr-client", "shepr-protocol"]
+allow = ["pulldown-cmark", "serde_json"]
 kinds = ["normal"]
 
 # The mobile client links no server or native window.

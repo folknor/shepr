@@ -103,7 +103,7 @@ impl WindowCommand {
 
     pub fn list(config: &shepr_config::LiveKeybindConfig) -> Vec<WindowCommand> {
         let keys = &config.keybinds;
-        let commands;
+        let mut commands;
         shepr_config::keybinding_rows! {
             $ window_commands;
             actions(field = $field, variant = $variant, label = $label)
@@ -115,6 +115,8 @@ impl WindowCommand {
                 },)*];
             }
         }
+        // The native window has its own Master command, even without a pane.
+        commands.retain(|c| c.binding != KeybindAction::Master);
         commands
     }
     pub fn run(&self, destination: WindowDestination) -> WindowAction {

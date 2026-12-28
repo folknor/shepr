@@ -2,6 +2,12 @@
 
 use std::time::Duration;
 
+// Terminal Master uses the existing fleet connection only while visible.
+pub(crate) const MASTER_IDLE: Duration = Duration::from_secs(2);
+pub(crate) const MASTER_STREAM: Duration = Duration::from_millis(200);
+pub(crate) const MASTER_REPLY: Duration = Duration::from_secs(20);
+pub(crate) const MASTER_DRAFT_ROWS: u16 = 6;
+
 // Pointer gestures: clicks, drags and selection edge scrolling.
 
 /// Repeated clicks on the same spot within the gesture interval are a double click.

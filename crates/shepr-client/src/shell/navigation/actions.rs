@@ -32,6 +32,11 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
     ) {
         match binding {
+            shepr_termio::input::KeybindAction::Master => {
+                if !self.config.native_window {
+                    self.open_master(outcome);
+                }
+            }
             shepr_termio::input::KeybindAction::Detach => {
                 outcome.detach = true;
             }

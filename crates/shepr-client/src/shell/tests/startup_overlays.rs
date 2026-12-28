@@ -92,7 +92,7 @@ fn unavailable_global_menu_renders_and_activates_without_snapshot() {
     state.compose(106, 30).expect("placeholder frame");
     state.toggle_global_menu();
     let frame = state.compose(106, 30).expect("menu frame");
-    assert_eq!(state.drawn().global_menu_rows().len(), 2);
+    assert_eq!(state.drawn().global_menu_rows().len(), 3);
     assert!(
         frame_rows(&frame)
             .iter()

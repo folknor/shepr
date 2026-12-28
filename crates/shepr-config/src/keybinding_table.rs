@@ -214,6 +214,7 @@ macro_rules! keybinding_table {
         $consumer! {
             actions {
                 (help, Help, "prefix+?", Global, "keybinds", "Open keybinding help."),
+                (master, Master, "prefix+m", Global, "Master", "Open the shared Master conversation."),
                 (detach, Detach, "prefix+q", Global, "detach", "Detach this client from its server."),
                 (workspace_picker, WorkspacePicker, "prefix+w", Workspaces, "workspace navigation", "Open the workspace navigation surface."),
                 (goto, OpenNavigator, "prefix+g", Workspaces, "session navigator", "Open the session navigator."),

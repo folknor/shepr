@@ -1,6 +1,5 @@
-//! A one-line text editor driven by host keys: grapheme-safe cursor motion,
-//! emacs-style kill and yank, and the visible window of its text at a width.
-//! It holds no presentation; the client draws `viewport` where it wants.
+//! Prompt editing with grapheme-safe motion and emacs-style kill and yank.
+//! Single-line prompts use `viewport`. Chat wraps its own multiline draft.
 
 use crossterm::event::KeyEventKind;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -27,6 +26,7 @@ impl EditOutcome {
 pub struct TextEditor {
     text: String,
     cursor: usize,
+    multiline: bool,
     replace_on_type: bool,
     killed: String,
 }
@@ -77,6 +77,23 @@ pub fn next_caret(text: &str, caret: usize) -> usize {
 }
 
 impl TextEditor {
+    pub fn multiline() -> Self {
+        Self {
+            multiline: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn caret(&self) -> usize {
+        self.cursor
+    }
+
+    /// Move to a byte offset computed by the client's wrapped layout.
+    pub fn set_caret(&mut self, offset: usize) {
+        self.cursor = repair_caret(&self.text, offset);
+        self.replace_on_type = false;
+    }
+
     pub fn new(text: &str, replace_on_type: bool) -> Self {
         let mut editor = Self::default();
         editor.insert(text);
@@ -100,6 +117,7 @@ impl TextEditor {
 
     pub fn insert(&mut self, text: &str) -> bool {
         let mut normalized = String::new();
+        let newline = if self.multiline { '\n' } else { ' ' };
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
@@ -107,9 +125,10 @@ impl TextEditor {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    normalized.push(' ');
+                    normalized.push(newline);
                 }
-                '\n' | '\t' => normalized.push(' '),
+                '\n' => normalized.push(newline),
+                '\t' => normalized.push(' '),
                 ch if !ch.is_control() => normalized.push(ch),
                 _ => {}
             }

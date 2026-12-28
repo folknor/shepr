@@ -13,6 +13,8 @@ when it runs over SSH (see below).
   is released, and the highlight is cleared. With `copy_on_select = false` the
   selection stays until `ctrl+c` copies and clears it.
 - **Copy mode.** `prefix+[` selects and copies with the keyboard.
+- **Master.** F7 copies the last completed reply on the current page as
+  plain text. Ctrl+C interrupts the displayed Master turn.
 - **Programs in panes.** A program that stores text with OSC 52 to the
   clipboard (`c`) or primary-selection (`p` or `s`) target has its text
   forwarded through the server to the TUI, which copies it the same way. The
@@ -66,7 +68,7 @@ and ignore the primary one. shepr cannot observe either.
   clipboard. Successful pane dictation pastes without changing either
   selection or pressing Enter. Master dictation can send immediately
   (see `shepr man drive`).
-- **Into shepr's own prompts.** In copy-mode search and in overlay prompts,
+- **Into shepr's own prompts.** In Master, copy-mode search and overlay prompts,
   `ctrl+v` reads through the same clipboard route selected when shepr starts.
   A local helper route reads with `wl-paste`, `xclip` or `xsel`. An SSH or VS
   Code remote route writes with OSC 52, which has no portable read operation in

@@ -27,7 +27,7 @@
 //!   Keep these visible independently of the model's prose. Apply the receipt
 //!   rules in `docs/drive.md`. A link alone cannot prove launch or acceptance.
 //!
-//! Only the server on speilegg opens a worker. Native windows use their
+//! Only the server on speilegg opens a worker. The TUI and native window use their
 //! existing fleet connection to submit the same commands to that worker.
 //! It owns the private `master` directory under the server's
 //! profile data directory. It appends and syncs events to `conversation.jsonl` and

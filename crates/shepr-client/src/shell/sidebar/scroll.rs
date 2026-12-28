@@ -40,6 +40,7 @@ impl WorkspaceReveal {
 }
 
 /// What one composition consumed of the stored scroll state.
+#[derive(Default)]
 pub(in crate::shell) struct SidebarScrollResolution {
     pub(in crate::shell) workspaces: Option<usize>,
     pub(in crate::shell) agents: Option<usize>,

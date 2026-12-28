@@ -24,6 +24,10 @@ fn global_menu_items() -> Vec<(&'static str, GlobalMenuAction)> {
             GlobalMenuAction::Binding(shepr_termio::input::KeybindAction::Help),
         ),
         (
+            "Master",
+            GlobalMenuAction::Binding(shepr_termio::input::KeybindAction::Master),
+        ),
+        (
             "detach",
             GlobalMenuAction::Binding(shepr_termio::input::KeybindAction::Detach),
         ),

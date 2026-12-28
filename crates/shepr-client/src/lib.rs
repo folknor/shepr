@@ -20,6 +20,7 @@ mod launch;
 mod limits;
 mod logging;
 mod loop_config;
+mod master_pane;
 mod preflight;
 mod shell;
 mod shell_runtime;
@@ -37,6 +38,7 @@ pub use startup::{ensure_local, run_client, run_client_with_connectors};
 pub use client_loop::{WindowSession, WindowUpdate};
 pub use endpoint::{ClientEndpointId, ClientEndpointStatus};
 pub use errors::LoopExit;
+pub use master_pane::MasterPane;
 pub use shell::{
     AgentView, EndpointView, LocationTarget, MachineAction, MachineState, WindowAction,
     WindowCommand, WindowDestination, WindowFrame, WindowInput, WindowReceipt, WindowTarget,

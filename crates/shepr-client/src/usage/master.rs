@@ -1,6 +1,6 @@
-//! Both Master clients use the same account labels and expiry policy.
+//! All Master clients use the same account labels and expiry policy.
 //! Keep raw identity and login details out of orders.
-use shepr_client::usage::{Account, remaining_minutes, scope_label};
+use super::{Account, remaining_minutes, scope_label};
 use shepr_protocol::usage::{Health, Window};
 
 fn duration(seconds: u64) -> String {

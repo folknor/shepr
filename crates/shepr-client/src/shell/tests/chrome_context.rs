@@ -467,6 +467,7 @@ fn global_menu_opens_from_sidebar_and_routes_client_actions() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("keybinds"));
+    assert!(text.contains("Master"));
     assert!(text.contains("detach"));
 
     let keybinds = state.drawn().global_menu_rows()[0].0;
@@ -479,9 +480,17 @@ fn global_menu_opens_from_sidebar_and_routes_client_actions() {
     assert!(help.actions.is_empty());
     assert!(matches!(state.overlay, Some(Overlay::Help(_))));
 
-    // The launcher's toggle reopens the menu over Help; Down highlights detach.
+    // Master opens independently of the selected pane.
     state.toggle_global_menu();
-    state.handle_input_bytes(b"\x1b[B");
+    let master = state.handle_input_bytes(b"\x1b[B\r");
+    assert!(state.master_open());
+    assert!(master.requests.is_empty());
+    assert!(!master.detach);
+    state.handle_input_bytes(b"\x1b");
+    assert!(!state.master_open());
+
+    state.toggle_global_menu();
+    state.handle_input_bytes(b"\x1b[B\x1b[B");
     let detach = state.handle_input_bytes(b"\r");
     assert!(detach.detach);
     assert!(state.overlay.is_none());

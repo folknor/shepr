@@ -1,6 +1,5 @@
 //! Shared Master Markdown. Keep byte ranges in the logical UTF-8 text,
 //! independent of browser markup, native glyphs and clipboard controls.
-pub mod usage;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde_json::{Value, json};

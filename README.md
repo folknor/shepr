@@ -1,8 +1,8 @@
 # shepr
 
 Linux terminal multiplexer for coding agents. The TUI, native window and
-mobile web client share running panes. See `shepr man web` for the phone
-client on speilegg and its private service declaration.
+mobile web client share running panes and one Master chat on speilegg.
+See `shepr man web` for the phone client and its private service declaration.
 
 ## First window
 
@@ -12,6 +12,11 @@ Ctrl+Shift+M for the shared Claude Code chat on speilegg. Ask it to start
 Claude or Codex in a project under `~/Programs`, review the receipt and
 choose Open pane. Attach the TUI to take over the same session. Closing
 the window leaves the server running. Dev restores shells without agents.
+
+In the TUI, press Ctrl+A then m or choose Master from the sidebar menu.
+Enter sends, Alt+Enter inserts a line break and Esc returns to the panes
+with your draft intact. F2 approves and F3 denies a displayed proposal.
+See `shepr man drive` for the other chat keys.
 
 Master can send orders automatically. For review before each tool set
 `master_approve_all = true` under `[session]` in server.toml before launch.

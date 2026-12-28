@@ -271,10 +271,11 @@ fn push_host_theme_update(
 
 impl ClientShellState {
     pub(crate) fn host_keyboard_report_all_requested(&self) -> bool {
-        matches!(
-            self.mode.kind(),
-            ClientShellMode::Prefix | ClientShellMode::Navigate
-        )
+        self.master_open()
+            || matches!(
+                self.mode.kind(),
+                ClientShellMode::Prefix | ClientShellMode::Navigate
+            )
     }
 
     pub(crate) fn handle_host_input(
@@ -345,7 +346,7 @@ impl ClientShellState {
         accounting: &mut PaneInputBatchAccounting,
     ) {
         self.dismiss_endpoint_error_for_input(&event, outcome);
-        if self.handle_machine_badge_event(&event, outcome) {
+        if !self.master_open() && self.handle_machine_badge_event(&event, outcome) {
             return;
         }
         if let Some(update) = host_theme_update(&event) {
@@ -357,7 +358,11 @@ impl ClientShellState {
                 self.route_committed_text(text, ClientPaneInputEvent::Paste, outcome, accounting);
             }
             RawInputEvent::Mouse(mouse) => {
-                self.handle_mouse_with_accounting(mouse, now, outcome, accounting);
+                if self.master_open() {
+                    self.master_mouse(mouse, outcome);
+                } else {
+                    self.handle_mouse_with_accounting(mouse, now, outcome, accounting);
+                }
             }
             RawInputEvent::OuterFocusGained => {
                 outcome.query_host_appearance = true;
@@ -524,7 +529,7 @@ impl ClientShellState {
         }
     }
 
-    fn release_input_leases(
+    pub(in crate::shell) fn release_input_leases(
         &mut self,
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
@@ -559,6 +564,9 @@ impl ClientShellState {
     }
 
     pub(in crate::shell) fn modal_paste_target_active(&self) -> bool {
+        if self.master_open() {
+            return true;
+        }
         if self.copy_mode_owns_input()
             && self
                 .copy
@@ -585,7 +593,9 @@ impl ClientShellState {
             return false;
         }
         if let Some(text) = read_clipboard_text() {
-            let inserted = self.insert_copy_search_text(&text) || self.insert_overlay_text(&text);
+            let inserted = self.master_paste(&text)
+                || self.insert_copy_search_text(&text)
+                || self.insert_overlay_text(&text);
             outcome.repaint |= inserted;
         }
         true
@@ -599,6 +609,10 @@ impl ClientShellState {
         if !self.config.native_window
             && self.handle_modal_paste_shortcut_with(key, outcome, read_clipboard_text_bounded)
         {
+            return None;
+        }
+        if self.master_open() {
+            self.master_key(key, outcome);
             return None;
         }
         if self.overlay.is_some() {
@@ -782,6 +796,7 @@ impl ClientShellState {
 
     fn input_context(&self) -> ClientInputContext {
         ClientInputContext {
+            master: self.master_open(),
             mode: self.mode.kind(),
             overlay: self.overlay.as_ref().map(Overlay::kind),
             retained_selection: self
@@ -820,6 +835,10 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
     ) {
+        if self.master_paste(&text) {
+            outcome.repaint = true;
+            return;
+        }
         if self.prepare_committed_text(&text, outcome) {
             return;
         }

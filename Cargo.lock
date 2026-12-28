@@ -4847,9 +4847,6 @@ version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
  "serde_json",
- "shepr-api",
- "shepr-client",
- "shepr-protocol",
 ]
 
 [[package]]
@@ -4861,6 +4858,8 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "shepr-api",
+ "shepr-chat",
  "shepr-config",
  "shepr-core",
  "shepr-launch",

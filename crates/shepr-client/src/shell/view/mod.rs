@@ -485,6 +485,7 @@ pub(crate) struct ComposedFrame {
 /// What a composition decided (the view, scroll positions and drawing effects), held
 /// until the frame it belongs to reaches the host.
 pub(crate) struct FrameCommit {
+    master: Option<Box<super::master::Painted>>,
     notice_revision: u64,
     resolved: ResolvedFrame,
     effects: LastComposition,
@@ -498,6 +499,28 @@ impl ClientShellState {
     /// on screen). `None` when the presented surface is held unpaired (the last frame
     /// stays on screen) or the canvas refuses (likewise).
     pub(crate) fn compose_frame(&self, cols: u16, rows: u16) -> Option<ComposedFrame> {
+        if self.master_open() {
+            // Master has no pane layer. It can render even while the
+            // selected machine is missing a matching surface.
+            let (frame, painted) = self.draw_master(cols, rows)?;
+            return Some(ComposedFrame {
+                frame,
+                commit: FrameCommit {
+                    master: Some(Box::new(painted)),
+                    notice_revision: self.notices.revision,
+                    resolved: ResolvedFrame {
+                        view: ShellView::empty_at((cols, rows)),
+                        sidebar: Default::default(),
+                        carry_selected_reveal: false,
+                        overlay_scroll: None,
+                    },
+                    effects: LastComposition {
+                        pane_cells_occluded: true,
+                        pane_cursor_overridden: true,
+                    },
+                },
+            });
+        }
         if !self
             .presentation
             .can_draw(self.endpoints.active.snapshot().is_some())
@@ -509,6 +532,7 @@ impl ClientShellState {
         Some(ComposedFrame {
             frame: drawn.frame,
             commit: FrameCommit {
+                master: None,
                 notice_revision: self.notices.revision,
                 resolved,
                 effects: drawn.effects,
@@ -520,10 +544,16 @@ impl ClientShellState {
     /// composition writes shell state.
     pub(crate) fn commit_frame(&mut self, commit: FrameCommit) {
         let FrameCommit {
+            master,
             resolved,
             effects,
             notice_revision,
         } = commit;
+        if let Some(painted) = master {
+            self.commit_master(*painted);
+            self.presentation.commit(resolved.view, effects, self.now);
+            return;
+        }
         self.sidebar_scroll.commit(&resolved.sidebar);
         if resolved.carry_selected_reveal {
             self.sidebar_scroll.reveal_selected_workspace();

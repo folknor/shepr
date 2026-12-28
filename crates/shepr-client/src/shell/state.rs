@@ -192,6 +192,7 @@ pub(crate) struct ClientPresentationLogContext {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) struct ClientInputContext {
+    pub(in crate::shell) master: bool,
     pub(in crate::shell) mode: ClientShellMode,
     pub(in crate::shell) overlay: Option<OverlayKind>,
     pub(in crate::shell) retained_selection: bool,
@@ -204,6 +205,7 @@ pub(crate) struct ClientShellState {
     pub(crate) interrupts: Vec<shepr_protocol::command::InterruptReply>,
     pub(crate) observed: Vec<shepr_protocol::command::ObserverReply>,
     pub(crate) master: Vec<shepr_protocol::command::MasterMessage>,
+    pub(in crate::shell) chat: Option<Box<super::master::Chat>>,
     pub(crate) names: Vec<shepr_protocol::names::Answer>,
     /// The client loop's time for the event being handled, set on each event,
     /// so shell code that stamps deadlines never reads the clock itself.
@@ -296,6 +298,7 @@ impl ClientShellState {
             ledger: Ledger::default(),
             observed: Vec::new(),
             master: Vec::new(),
+            chat: None,
             names: Vec::new(),
             interrupts: Vec::new(),
             scroll_lanes: ScrollLanes::default(),

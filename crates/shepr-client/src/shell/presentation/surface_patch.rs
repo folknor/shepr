@@ -132,7 +132,7 @@ impl ClientShellState {
         if let Err(reason) = self.presentation.surfaces.validate(patch, generation) {
             return ClientPaneSurfacePatchOutcome::Rejected(reason);
         }
-        if !self.presentation.surfaces.is_paired() {
+        if self.master_open() || !self.presentation.surfaces.is_paired() {
             return match self.presentation.surfaces.apply_validated(patch) {
                 Ok(()) => ClientPaneSurfacePatchOutcome::Applied(PatchPresentation::Held),
                 Err(reason) => ClientPaneSurfacePatchOutcome::Rejected(reason),

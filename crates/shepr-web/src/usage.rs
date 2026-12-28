@@ -1,8 +1,7 @@
 //! Display only the merged account names and readings. The identity used
 //! for merging stays on the host, even when several logins share a label.
 use serde_json::{Value, json};
-use shepr_chat::usage::limit;
-use shepr_client::usage::{Account, reply_age};
+use shepr_client::usage::{Account, limit, reply_age};
 use shepr_protocol::usage::Health;
 
 pub(super) fn snapshot(accounts: &[Account]) -> Value {

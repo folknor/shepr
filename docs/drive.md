@@ -140,13 +140,13 @@ syncing.
 
 ## Master orders
 
-Master lives on speilegg. Every window shares that server's conversation
-and Claude Code login, regardless of which machine you are viewing.
-Drafts stay in the window that owns them. History from other hosts stays
-on those hosts and is never loaded as a fallback.
+Master lives on speilegg. The TUI, native window and web client share
+that server's conversation and Claude Code login, regardless of which
+machine you are viewing. Each client keeps its own draft. History from
+other hosts stays on those hosts and is never loaded as a fallback.
 
 The server checks its short hostname before opening Master. Use the
-machine label `speilegg` in client.toml. A window elsewhere needs fleet
+machine label `speilegg` in client.toml. A TUI or window elsewhere needs fleet
 access to that machine and a connected server of the same build. If
 `fleet_clients` filters it out, or the connection fails, Master shows
 a warning. Your other panes still work. Use the machine's Connect or
@@ -158,6 +158,43 @@ Master can use a profile only when you name it in the current order.
 Spoken letters and numbers count when the target has one matching profile.
 For example, write L 4 can name write-l4. Master checks the displayed
 settings against the target again before starting.
+
+### Master in the TUI
+
+Press Ctrl+A then m or choose Master from the sidebar menu. Change
+`master` under `[keys]` in `client.toml` to choose another shortcut.
+The chat fills the terminal. It accepts keyboard input and paste only.
+Your draft survives closing the chat and losing the connection. Detaching
+the TUI discards it.
+
+| Key | Action |
+|---|---|
+| Enter | Send a nonempty draft while idle. Enter never answers an approval. |
+| Alt+Enter | Insert a line break. Shift+Enter or Ctrl+J also works if the terminal distinguishes it from Enter. |
+| Up, Down | Move through the lines of the draft. |
+| Ctrl+V | Paste from the local clipboard. Over SSH use the terminal's paste shortcut. |
+| PgUp, PgDn or mouse wheel | Scroll the transcript and page through older events. |
+| Ctrl+Home, Ctrl+End | Go to the top of this page or return to the latest activity. |
+| F2, F3 | Approve or deny the displayed proposal after reviewing it. |
+| F4, F5 | Continue an expired session or start a new one. Either choice sends a held order once. |
+| F6 | Expand or collapse tool reports on this page. |
+| F7 | Copy the last completed reply on this page as plain text. |
+| Ctrl+C | Interrupt the displayed Master turn. |
+| Esc | Return to the panes. |
+
+Return to the latest activity before sending or interrupting. For a long
+proposal, use PgDn to review the target and the complete task. F2 and F3
+become available at the end. Ctrl+End restarts the review. If delivery
+is unknown, the TUI restores the message ahead of any new typing. Check
+the transcript before pressing F8 to unlock the controls. F8 sends nothing.
+
+Ask Master to open an agent pane or to start an agent and take you there.
+Only the client that sent the order can follow it. The TUI checks the
+live agent before switching. Typing, scrolling, leaving chat or reconnecting
+cancels the jump. A decision in another client can still release the order.
+
+### Master in the native window
+
 In the GUI, click Master or press Ctrl+Shift+M. Master has one conversation
 and a draft in each window. Use Enter to send, Shift+Enter for a line
 break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
@@ -181,6 +218,9 @@ A refused message returns ahead of any new typing. On an uncertain
 response the window keeps a separate copy. Check history before using
 Restore a copy to draft. Never resend an uncertain order. Closing the
 window loses drafts and recovery copies.
+
+### Sessions, usage and approvals
+
 History lives on speilegg in `master/conversation.jsonl`. The older multi-chat file
 `master/events.jsonl` stays untouched and is no longer loaded. Finish any
 old deploy before switching builds.
@@ -193,14 +233,14 @@ in chat. If Claude explicitly refuses a resume, Master announces it and
 starts fresh with short recent excerpts and the current order and reports.
 An ambiguous failure stops the turn.
 
-The model line shows the latest input tokens including cache reads and
+The window's model line shows the latest input tokens including cache reads and
 writes as a fraction of the reported model window. Hover for counts and
 distance to automatic compaction as a percentage of its own threshold.
 The threshold can be smaller than the window. Missing readings stay
 unknown. A model change can change both numbers.
 
-After 55 minutes since the last reply, choose Continue (Ctrl+1) or
-New session (Ctrl+2) above the editor. With Master open and an empty
+After 55 minutes since the last reply, choose Continue or New session.
+In the window, press Ctrl+1 or Ctrl+2. With Master open and an empty
 draft you can also say "continue" or "new session" ("fortsett" or
 "ny økt"). A message submitted first waits on the server for the
 choice. Check what is waiting before choosing. The choice sends that
@@ -215,8 +255,8 @@ full input shown, plus newer output. Commands also offers New session
 while idle. The timestamped line marks where Claude starts without the
 earlier conversation. You can still read it above the line.
 
-Ask Master how much usage is left. An order carries the issuing window's
-sidebar readings, including connected machines, account names, login
+Ask Master how much usage is left. An order carries the issuing client's
+usage readings, including connected machines, account names, login
 states, window percentages, ages and reset countdowns. The figures go
 to the model with your order when changed. Missing or outdated readings
 are uncertain. A disconnected machine can have no figures. Reading the
@@ -225,14 +265,14 @@ query. The model can suggest another agent or machine. A candidate
 account at 10% or less triggers a warning before a start. Your choice
 still stands. The readings can change while an order waits for approval.
 
-Review the proposed action on the card. A batch asks separately for
-each send that needs approval. Long tasks and layout edits use numbered
+Review the proposed action. A batch asks separately for each send that
+needs approval. In the window, long tasks and layout edits use numbered
 pages. Use Next and Back or Page Down and Page Up. Decisions become
 available on the last page. If the window is too small, enlarge it.
 Approved and denied actions stay in the transcript.
 
-Answer a pending decision with Approve or Deny, or send just "yes" or
-"ja", "no" or "nei". A spoken answer can also decide on
+In the window, answer a pending decision with Approve or Deny, or send
+just "yes" or "ja", "no" or "nei". A spoken answer can also decide on
 release. A decision applies once to that exact proposal and
 conversation revision. Denying ends the turn. History stays on
 speilegg in plaintext, including prompts, replies and tool reports.

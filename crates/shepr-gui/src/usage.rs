@@ -5,9 +5,8 @@ use crate::{
     sidebar::{line, muted, title},
 };
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
-use shepr_chat::usage::limit;
-pub(super) use shepr_chat::usage::master_accounts;
-use shepr_client::usage::{Account, reply_age};
+pub(super) use shepr_client::usage::master_accounts;
+use shepr_client::usage::{Account, limit, reply_age};
 use shepr_layout::Style;
 use shepr_protocol::usage::Health;
 

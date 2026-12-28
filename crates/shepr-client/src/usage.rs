@@ -1,5 +1,7 @@
-//! Both clients consume the same online account set. Rebuild from the
+//! All clients consume the same online account set. Rebuild from the
 //! current snapshots so a disconnect or login change removes membership.
+mod master;
+pub use master::{limit, master_accounts};
 use shepr_protocol::usage::{Health, Provider, Reading, Scope, Window};
 
 /// One client's merged view. The entire newest sample wins, including

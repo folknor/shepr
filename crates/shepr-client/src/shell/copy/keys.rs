@@ -134,6 +134,7 @@ impl ClientShellState {
     /// intercepts it, and the stored session still belongs to the focused pane.
     pub(in crate::shell) fn copy_mode_owns_input(&self) -> bool {
         self.mode.is(ClientShellMode::Copy)
+            && !self.master_open()
             && self.overlay.is_none()
             && self
                 .copy

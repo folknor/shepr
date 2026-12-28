@@ -13,8 +13,8 @@ local test instance.
 
 | Area | Implemented | Verified locally | Still to verify |
 | --- | --- | --- | --- |
-| Master | Only speilegg owns the conversation. GPUI uses its fleet connection and web uses the local socket on speilegg. Both retain drafts when disconnected. | Server ownership, routing and stale replies in Rust tests. GPUI pictures of a working Master and a desktop without speilegg, including an unsent draft after Enter. | One live thread across physical hosts, SSH loss and recovery with a matching server. |
-| Chat | Streaming replies, older messages, decisions, attempts and results, held orders, session choices and interrupt. Shared `shepr-chat` Markdown, links, copy text and account limits. | Inspected the same list, table, code and emphasis in GPUI, Chromium, Firefox and WebKitGTK. Checked approvals, a decision by another client and a lost submission reply with one mock call. | Live session expiry, long histories and interruptions with real agents. |
+| Master | Only speilegg owns the conversation. GPUI and the TUI use their fleet connections and web uses the local socket on speilegg. All retain drafts when disconnected. | Server ownership, routing and stale replies in Rust tests. GPUI and TUI checks of a working Master and a desktop without speilegg, including an unsent draft after Enter. | One live thread across physical hosts, SSH loss and recovery with a matching server. |
+| Chat | Streaming replies, older messages, decisions, attempts and results, held orders, session choices and interrupt. Shared Markdown, links and copy text in `shepr-chat`, shared account limits in `shepr-client`. | Inspected the same list, table, code and emphasis in GPUI, the TUI, Chromium, Firefox and WebKitGTK. Checked approvals, a decision by another client and a lost submission reply with one mock call. | Live session expiry, long histories and interruptions with real agents. |
 | Speech | Numbered PCM, local Silero and Whisper, Norwegian and English, preview, name correction, review and cancellation. | A recorded Norwegian clip through the browser audio worklet and real local models produced a preview, one order and a reply. Checked denied access, Cancel and lost connections. | Android microphone, English audio, name correction with live vocabulary, spoken approvals, lock and resume, and inference latency on speilegg. |
 | Fleet | Blocked filter, read-only pane view, explicit takeover, paste, extra keys, pane dictation and following an explicit open request. | Tested passive geometry and stale runtime checks. Browser tests exercised rotation, shell input, release and opening an agent without following again on reload. | Live remote panes, Android text selection and keyboard resize alongside a working desktop. |
 | Usage | Shared account readings, reporting hosts, remaining percentages, reset times and login status. No extra provider requests when opening the tab. | Checked mock five-hour and weekly windows, low limits, expired logins, narrow screens and clearing readings on disconnect. | Compare live accounts and limits in Firefox on Android with the desktop window. |
@@ -25,7 +25,7 @@ local test instance.
 - **No history migration or fallback.** Old per-host transcripts stay on
   those hosts. Master tools, including layout edits, run on speilegg.
   Only a native window on speilegg can open private deploy output.
-- The terminal shows selectable plain text, up to 256 recent rows within
+- The browser's pane view shows selectable plain text, up to 256 recent rows within
   65536 cells. Full terminal colours, cursor and unbounded scrollback are
   outside this implementation.
 - The app ships a manifest and marks pending approvals in the tab title.
@@ -36,7 +36,7 @@ local test instance.
 
 ### Local checks and how to repeat them
 
-`brokkr check` passed. The suite ran 4,367 tests successfully and ignored
+`brokkr check` passed. The suite ran 4,382 tests successfully and ignored
 18. Clippy and release checks for all five binaries passed. No install
 or deployment was run against a live service.
 
@@ -64,6 +64,18 @@ fixtures. It covered opening a running agent, starting one, a missing
 pane, and typing during a spoken order. A regression test covers a
 report arriving between the Master status and transcript reads. The
 window waits for a consistent page before following the order once.
+
+Two private TUI processes shared one local test server and mock Claude.
+Checked multiline editing and paste, separate drafts, streamed replies,
+scrolling, tool reports, approval and denial from the second terminal,
+interrupt and returning to the panes. Only the sender followed a request
+to open a new or existing agent. Typing cancelled the jump. A separate
+desktop simulation kept an offline draft with a custom shortcut.
+In a shared GPUI and TUI run, the terminal picked up the window's message.
+The window approved a start requested in the terminal and stayed in chat
+while the terminal opened the new pane. Rust tests cover the remote route,
+stale revisions, lost replies, session choices, long proposals and pane
+checks across page boundaries. Run `brokkr test -p shepr-client master`.
 
 ## First milestone and acceptance criteria
 
@@ -213,7 +225,10 @@ stale endpoint, and updates speilegg without interrupting a running pane.
 ## Shared Master
 
 Only speilegg runs Master. The phone uses its local API through shepr-web.
-The native window routes to speilegg over the existing fleet connection.
+The native window and TUI route to speilegg over their existing fleet
+connections. Open Master in the TUI with Ctrl+A then m or the sidebar
+menu. The TUI accepts typing and paste only. Speech stays in the native
+window and browser.
 When unavailable, show a warning and retain the draft. Never start or
 resume a substitute Master. Previous histories on other hosts stay there.
 The speilegg account owns Claude, drive, deploy, layout and other tools.

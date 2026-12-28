@@ -36,6 +36,7 @@
 
 # Prefix-mode actions
 # help = "prefix+?"
+# master = "prefix+m"
 # detach = "prefix+q"
 # workspace_picker = "prefix+w"
 # goto = "prefix+g"

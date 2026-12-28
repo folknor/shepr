@@ -211,6 +211,7 @@ mod tests {
                 vec![
                     ("ctrl+a", "prefix mode"),
                     ("prefix+?", "keybinds"),
+                    ("prefix+m", "Master"),
                     ("prefix+q", "detach"),
                 ],
             ),

@@ -490,6 +490,7 @@ Validation refuses:
 | Setting | Default | Action |
 |---|---|---|
 | `help` | `prefix+?` | open keybinding help |
+| `master` | `prefix+m` | open Master on speilegg |
 | `detach` | `prefix+q` | detach this client from its server |
 | `workspace_picker` | `prefix+w` | enter navigate mode |
 | `goto` | `prefix+g` | open the session navigator |
@@ -543,8 +544,9 @@ keys and must not include `prefix+`.
 Navigate keys may reuse keys that actions use, but not each other's keys or
 the prefix.
 
-Keys inside copy mode, resize mode and prompts are fixed and not
-configurable.
+Keys inside copy mode, resize mode, Master and prompts are fixed.
+See `shepr man drive` for the Master controls. Esc closes Master.
+A direct shortcut for `master` also closes it.
 
 ### Example
 
@@ -825,7 +827,7 @@ says why.
 
 The Master host is fixed at build time to `speilegg`. Both the server's
 short hostname and its machine label must match. On other hosts, the
-window uses the `speilegg` entry in `client.toml` to reach it. See
+TUI and native window use the `speilegg` entry in `client.toml` to reach it. See
 `shepr man drive` for connection requirements.
 
 | Setting | Type | Default | What it does |
@@ -837,7 +839,7 @@ window uses the `speilegg` entry in `client.toml` to reach it. See
 
 Restart the server on speilegg to change these Master options. Each omitted value leaves
 Claude Code's own settings in effect. Only Master receives these flags.
-Support depends on the installed Claude Code and model. Master chat shows
+Support depends on the installed Claude Code and model. The native window shows
 the reported model and known effort. Hover over the line for the source.
 When Claude omits effort, a window running on speilegg checks the
 server environment, Master launch flag and Claude Code user settings.

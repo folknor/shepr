@@ -1,6 +1,7 @@
 mod config;
 mod copy;
 mod input;
+mod master;
 mod navigation;
 mod notices;
 mod overlays;

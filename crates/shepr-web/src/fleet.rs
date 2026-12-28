@@ -350,7 +350,7 @@ pub(crate) async fn run(
                 if update.redraw {
                     let current = session.usage();
                     if previous_usage.as_ref() != Some(&current) {
-                        accounts.send_replace(shepr_chat::usage::master_accounts(&current));
+                        accounts.send_replace(shepr_client::usage::master_accounts(&current));
                         messages.push(crate::usage::snapshot(&current));
                         previous_usage = Some(current);
                     }

@@ -103,6 +103,7 @@ where
     fn next_timer_deadline(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
         earliest_client_timer_deadline([
             self.state.shell.next_timer_deadline(),
+            self.state.shell.master_deadline(),
             self.hub.next_deadline(&self.state.shell, now),
             self.state.retry_deadline(),
         ])
@@ -224,6 +225,7 @@ where
             ClientLoopEvent::Timer => self.handle_timer(now),
         }?;
         if action == ClientLoopAction::NextEvent {
+            self.service_master(now)?;
             self.state.after_event()?;
             self.state.present();
         }
@@ -245,7 +247,26 @@ where
         };
         let effects = self.hub.reconcile(&mut self.state.shell, baseline, now)?;
         self.apply_hub_effects(effects)?;
+        self.service_master(now)?;
         self.state.present();
+        Ok(())
+    }
+
+    fn service_master(&mut self, now: std::time::Instant) -> Result<(), LoopExit> {
+        if self
+            .state
+            .shell
+            .service_master(now, |target, message| self.hub.master(target, message))
+        {
+            self.state.mark_chrome_dirty();
+        }
+        if let Some(outcome) = self
+            .state
+            .shell
+            .follow_master(now, |target, query| self.hub.observe(target, query))
+        {
+            finish_client_shell_input(&mut self.state, outcome, &mut self.hub, now)?;
+        }
         Ok(())
     }
 
