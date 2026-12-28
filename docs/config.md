@@ -310,6 +310,18 @@ every launch; changes made by hand then last only until you quit. The agent
 panel's order (grouped by workspace, or as a priority queue) is toggled by
 clicking the sort label in the panel header; the client always remembers it.
 
+**Account limits.** The foot of the expanded sidebar lists each verified
+account once: the percentage left, and at the right the time until it
+resets. With several windows a tag such as `5h` or `week` tells them apart.
+Red means 10 percent or less. A question mark means the percentage or the
+reset time is unknown. A verified account without current figures shows a
+short reason. A figure from a Claude reply also shows its age and can repeat
+an account, since a token does not say whose it is. A red row names a login
+to fix, such as `Claude bygg: sign in`. A machine with no login file, no agy
+or a token that cannot report limits is left out here. The native window and
+web client list those with the reason. In a short sidebar a count such as
+`+2` stands for what did not fit.
+
 ## Sidebar layouts: [ui.sidebar.agents] and [ui.sidebar.spaces]
 
 The expanded sidebar has two lists: workspaces ("spaces") and agents. You
@@ -780,7 +792,7 @@ prompt is sent. "token command failed" means the helper failed.
 Each reported window shows how long ago shepr saw it. A later reply may
 update just one window. Others keep their own ages until reset. An absent
 window is unknown. Restarting the server clears reply figures. A token
-has no verified account identity, so each host shows its own entry and
+has no verified account identity, so each host has its own entry and
 a different token cannot inherit the previous token's figures.
 
 ## [terminal]

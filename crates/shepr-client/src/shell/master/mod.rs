@@ -2,6 +2,7 @@
 //! owns the transcript, decisions, held order and active turn.
 mod follow;
 mod input;
+mod pointer;
 mod transcript;
 mod view;
 
@@ -19,6 +20,7 @@ use shepr_protocol::command::MasterMessage;
 use shepr_termio::text_editor::TextEditor;
 use std::time::Instant;
 
+pub(super) use pointer::{Connection, Press};
 use transcript::Transcript;
 pub(super) use view::Painted;
 

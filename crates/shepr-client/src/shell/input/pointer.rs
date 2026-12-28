@@ -94,6 +94,11 @@ pub(in crate::shell) struct Pointer {
     pub(in crate::shell) primary: Option<String>,
     pub(in crate::shell) chrome_drag: Option<ClientChromeDrag>,
     pub(super) workspace_press: Option<ClientWorkspacePress>,
+    /// A press on the sidebar beside an open Master, which acts on its release.
+    pub(in crate::shell) master_press: Option<crate::shell::master::Press>,
+    /// A left button gesture that began on Master or its button. Its motion and release
+    /// belong to Master even when a key closes the chat in between.
+    pub(in crate::shell) master_gesture: bool,
     pub(in crate::shell) pane_mouse_gesture: Option<ClientPaneMouseGesture>,
     pub(super) last_sidebar_divider_click: Option<Instant>,
     pub(in crate::shell) host_mouse_pixels: Option<shepr_termio::input::mouse::HostPixels>,
@@ -119,6 +124,7 @@ impl Pointer {
             });
         }
         self.workspace_press = None;
+        self.master_press = None;
         self.pane_mouse_gesture = None;
         self.host_mouse_pixels = None;
     }

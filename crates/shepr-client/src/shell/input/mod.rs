@@ -346,7 +346,9 @@ impl ClientShellState {
         accounting: &mut PaneInputBatchAccounting,
     ) {
         self.dismiss_endpoint_error_for_input(&event, outcome);
-        if !self.master_open() && self.handle_machine_badge_event(&event, outcome) {
+        let for_master = self.master_open()
+            || matches!(&event, RawInputEvent::Mouse(mouse) if self.master_owns_gesture(mouse.kind));
+        if !for_master && self.handle_machine_badge_event(&event, outcome) {
             return;
         }
         if let Some(update) = host_theme_update(&event) {
@@ -358,7 +360,7 @@ impl ClientShellState {
                 self.route_committed_text(text, ClientPaneInputEvent::Paste, outcome, accounting);
             }
             RawInputEvent::Mouse(mouse) => {
-                if self.master_open() {
+                if for_master {
                     self.master_mouse(mouse, outcome);
                 } else {
                     self.handle_mouse_with_accounting(mouse, now, outcome, accounting);
@@ -375,6 +377,8 @@ impl ClientShellState {
                 // so the drag stays recorded; a sidebar drag's owed resize and
                 // persistence are done now in case it never does.
                 self.settle_sidebar_drag_in_place(outcome);
+                self.pointer.master_press = None;
+                self.pointer.master_gesture = false;
                 self.release_input_leases(outcome, accounting);
                 self.report_focus(false, outcome);
             }

@@ -23,6 +23,7 @@ pub(in crate::shell) fn draw_collapsed(
     let palette = inputs.palette;
     let single_endpoint = inputs.single_endpoint();
     crate::shell::presentation::text::render_sidebar_background(buffer, view.area, palette);
+    draw_master_button(buffer, view.master, "M", None, inputs);
     let workspace_area = view.workspaces.body;
     for slot in &view.workspaces.slots {
         match slot {
@@ -181,10 +182,12 @@ pub(in crate::shell) fn draw_expanded(
     let single_endpoint = inputs.single_endpoint();
     let workspace_area = view.workspace_area;
     crate::shell::presentation::text::render_sidebar_background(buffer, view.area, palette);
+    let shortcut = config.keybinds.keybinds.master.label();
+    draw_master_button(buffer, view.master, " Master", shortcut.as_deref(), inputs);
     put_text(
         buffer,
         workspace_area.x,
-        workspace_area.y,
+        workspace_area.y + view.master.height,
         workspace_area.width,
         if single_endpoint {
             " workspaces"
@@ -317,6 +320,34 @@ pub(in crate::shell) fn draw_expanded(
     let panel = view.agents.as_ref()?;
     crate::shell::sidebar::endpoint_agents::draw_agent_panel(buffer, panel, inputs);
     panel.usage.draw(buffer, inputs)
+}
+
+/// Draws the Master button, highlighted while the chat is open, with its shortcut at the
+/// right when both fit.
+fn draw_master_button(
+    buffer: &mut Buffer,
+    rect: Rect,
+    label: &str,
+    shortcut: Option<&str>,
+    inputs: &SidebarInputs<'_>,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let palette = inputs.palette;
+    if inputs.master_open {
+        buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+    }
+    let style = Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD);
+    put_text(buffer, rect.x, rect.y, rect.width, label, style);
+    if let Some(shortcut) = shortcut
+        && display_width(label) + display_width(shortcut) < rect.width
+    {
+        let style = Style::default().fg(palette.overlay0);
+        put_right_text(buffer, rect, rect.y, shortcut, style);
+    }
 }
 
 /// Draws the expanded sidebar's row for the machine at `endpoint` in `inputs.endpoints`.

@@ -1,9 +1,10 @@
 use super::*;
 use crate::shell::{
     ClientShellAction,
+    navigation::location::Location,
     tests::{frame_rows, machine_named, press, snapshot, state_with_machines, state_with_remote},
 };
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use shepr_api::{
     error::{ApiError, encode_result},
     schema::master::Action,
@@ -104,6 +105,187 @@ fn approval() -> Event {
     }
 }
 
+fn mouse(
+    state: &mut ClientShellState,
+    kind: MouseEventKind,
+    (column, row): (u16, u16),
+) -> crate::shell::ClientShellInput {
+    let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })]);
+    assert!(outcome.requests.is_empty(), "Master leaked a mouse event");
+    outcome
+}
+
+const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+/// The remote machine's workspace row, with its location.
+fn remote_workspace(state: &ClientShellState) -> ((u16, u16), Location) {
+    let hit = state
+        .drawn()
+        .workspaces()
+        .find(|hit| !hit.location.endpoint.is_local())
+        .expect("remote workspace beside Master");
+    ((hit.rect.x + 1, hit.rect.y), hit.location.clone())
+}
+
+#[test]
+fn the_master_button_stays_above_the_machines_and_toggles_the_chat() {
+    for collapsed in [false, true] {
+        let (mut state, _) = state_with_machines(&[machine_named("Speilegg", "test.invalid")]);
+        state.chrome.set_collapsed(collapsed);
+        let before = draw(&mut state);
+        let button = state.drawn().master_button();
+        assert_eq!((button.y, button.height), (0, 1), "{before}");
+        assert!(state.drawn().machines().all(|hit| hit.rect.y > 0));
+
+        mouse(&mut state, DOWN, (button.x, 0));
+        assert!(state.master_open());
+        mouse(&mut state, UP, (button.x, 0));
+        assert!(state.master_open(), "the opening click ends here");
+        draw(&mut state);
+        assert_eq!(state.drawn().master_button(), button);
+        assert!(state.drawn().machines().next().is_some());
+        assert!(state.pane_hits().is_empty());
+
+        state.handle_input_bytes(b"keep");
+        mouse(&mut state, DOWN, (button.x, 0));
+        assert!(state.master_open());
+        assert!(mouse(&mut state, UP, (button.x, 0)).actions.is_empty());
+        assert!(!state.master_open());
+        assert_eq!(draw(&mut state), before);
+        state.handle_input_bytes(b"\x01m");
+        assert!(draw(&mut state).contains("keep"));
+    }
+}
+
+#[test]
+fn a_sidebar_row_beside_master_navigates_on_a_completed_click_only() {
+    let mut state = idle();
+    let (row, location) = remote_workspace(&state);
+
+    // Dragging off the row cancels, even when the pointer returns to it.
+    mouse(&mut state, DOWN, row);
+    mouse(&mut state, DRAG, (row.0, 0));
+    mouse(&mut state, DRAG, row);
+    assert!(mouse(&mut state, UP, row).actions.is_empty());
+    assert!(state.master_open());
+
+    // So does losing the terminal's focus.
+    mouse(&mut state, DOWN, row);
+    state.handle_raw_events(vec![RawInputEvent::OuterFocusLost]);
+    assert!(mouse(&mut state, UP, row).actions.is_empty());
+    assert!(state.master_open());
+
+    assert!(mouse(&mut state, DOWN, row).actions.is_empty());
+    assert!(state.master_open());
+    let done = mouse(&mut state, UP, row);
+    assert!(!state.master_open());
+    assert!(
+        matches!(done.actions.as_slice(), [ClientShellAction::ActivateEndpoint(to)]
+        if *to == location)
+    );
+}
+
+#[test]
+fn a_reconnect_between_press_and_release_cancels_the_click() {
+    let mut state = idle();
+    let (row, location) = remote_workspace(&state);
+    mouse(&mut state, DOWN, row);
+    let same = state
+        .endpoints
+        .iter()
+        .find(|e| e.endpoint_id == location.endpoint)
+        .and_then(|e| e.snapshot())
+        .expect("remote snapshot")
+        .clone();
+    state.connect_endpoint_with_snapshot(&location.endpoint, 2, Box::new(same));
+    assert!(mouse(&mut state, UP, row).actions.is_empty());
+    assert!(state.master_open());
+
+    // The row on screen still shows the old connection, so a whole click on it is stale too.
+    mouse(&mut state, DOWN, row);
+    assert!(mouse(&mut state, UP, row).actions.is_empty());
+    assert!(state.master_open());
+    draw(&mut state);
+    mouse(&mut state, DOWN, row);
+    assert_eq!(mouse(&mut state, UP, row).actions.len(), 1);
+}
+
+#[test]
+fn a_click_that_a_key_interrupts_never_reaches_the_pane_behind_master() {
+    let mut state = shell();
+    let generation = state.endpoints.active.generation().expect("local");
+    let mut reporting = crate::shell::tests::surface();
+    reporting.surface_revision = reporting.surface_revision.checked_next().expect("revision");
+    reporting.panes[0].mouse_reporting = true;
+    state.receive_pane_surface_from(reporting, generation);
+    draw(&mut state);
+    let (row, _) = remote_workspace(&state);
+    mouse(&mut state, DOWN, row);
+    key(&mut state, KeyCode::Esc);
+    draw(&mut state);
+    let pane = state.pane_hits()[0].content_rect;
+    // The helper asserts that neither event sends the pane anything.
+    assert!(mouse(&mut state, DRAG, (pane.x, pane.y)).actions.is_empty());
+    assert!(mouse(&mut state, UP, (pane.x, pane.y)).actions.is_empty());
+    // The next press is the pane's own.
+    let press = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: DOWN,
+        column: pane.x,
+        row: pane.y,
+        modifiers: KeyModifiers::NONE,
+    })]);
+    assert!(!press.requests.is_empty());
+}
+
+#[test]
+fn the_rest_of_the_sidebar_is_inert_and_a_narrow_terminal_gives_master_the_screen() {
+    let mut state = idle();
+    let (row, _) = remote_workspace(&state);
+    let divider = state.drawn().sidebar_divider();
+    let menu = state.drawn().global_launcher();
+    let width = state.chrome.width();
+    assert!(!mouse(&mut state, MouseEventKind::ScrollUp, row).repaint);
+    for point in [(divider.x, divider.y + 4), (menu.x, menu.y)] {
+        mouse(&mut state, DOWN, point);
+        mouse(&mut state, DRAG, (point.0 + 3, point.1));
+        assert!(!mouse(&mut state, UP, (point.0 + 3, point.1)).resize);
+    }
+    assert!(state.master_open() && state.overlay.is_none());
+    assert_eq!(state.chrome.width(), width);
+
+    let beside = width + crate::limits::MASTER_MIN_COLS;
+    state.compose(beside, 24).expect("just wide enough");
+    assert_eq!(state.drawn().sidebar_area().width, width);
+    let frame = state.compose(beside - 1, 24).expect("too narrow");
+    assert!(state.drawn().sidebar_area().is_empty());
+    assert!(state.drawn().master_button().is_empty());
+    assert!(frame_rows(&frame)[0].starts_with("  Master"));
+    assert!(state.drawn().workspaces().next().is_none());
+}
+
+#[test]
+fn closing_master_replaces_its_frame_while_the_panes_cannot_be_drawn() {
+    let mut state = idle();
+    let mut newer = state.endpoints.active.snapshot().expect("local").clone();
+    newer.revision = shepr_test_fixtures::counter_at::<shepr_protocol::ProjectionRevision>(2);
+    state.set_snapshot(Box::new(newer));
+    assert!(!state.presentation.can_draw(true));
+    assert!(draw(&mut state).contains("What needs doing?"));
+    key(&mut state, KeyCode::Esc);
+    let frame = draw(&mut state);
+    assert!(!frame.contains("What needs doing?") && !frame.contains("LIVE"));
+    assert!(frame.contains("machines"));
+    // From here on the ordinary rule holds: the last frame stays until the pair exists.
+    assert!(state.compose(96, 24).is_none());
+}
+
 #[test]
 fn offline_master_keeps_draft_and_never_uses_the_selected_machine() {
     let (mut state, _) = state_with_remote();
@@ -132,7 +314,9 @@ fn one_submission_preserves_multiline_paste_and_edits_made_while_waiting() {
     let frame = state.compose(80, 24).expect("multiline");
     let rows = frame_rows(&frame);
     assert!(rows[21].contains("blåbær") && rows[22].contains("and tea"));
-    assert_eq!(frame.cursor().map(|c| (c.x, c.y)), Some((9, 22)));
+    let left = state.drawn().sidebar_area().width;
+    assert!(left > 0);
+    assert_eq!(frame.cursor().map(|c| (c.x, c.y)), Some((left + 9, 22)));
     key(&mut state, KeyCode::Enter);
     assert!(
         matches!(step(&mut state), Some(Command::Say { id, revision: 0, text, .. })

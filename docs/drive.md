@@ -161,9 +161,13 @@ settings against the target again before starting.
 
 ### Master in the TUI
 
-Press Ctrl+A then m or choose Master from the sidebar menu. Change
-`master` under `[keys]` in `client.toml` to choose another shortcut.
-The chat fills the terminal. It accepts keyboard input and paste only.
+Click Master at the top of the sidebar (M when it is collapsed) or press
+Ctrl+A then m. Change `master` under `[keys]` in `client.toml` to choose
+another shortcut. The chat opens beside the sidebar. Click Master again
+or press Esc to close it. Clicking a connected machine, a workspace or an
+agent closes the chat and goes there. The rest of the sidebar waits until
+the chat is closed. A terminal too narrow or too short for both gives the
+chat the whole screen. With `mouse_capture = false` use the shortcut.
 Your draft survives closing the chat and losing the connection. Detaching
 the TUI discards it.
 

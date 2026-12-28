@@ -7,6 +7,10 @@ pub(crate) const MASTER_IDLE: Duration = Duration::from_secs(2);
 pub(crate) const MASTER_STREAM: Duration = Duration::from_millis(200);
 pub(crate) const MASTER_REPLY: Duration = Duration::from_secs(20);
 pub(crate) const MASTER_DRAFT_ROWS: u16 = 6;
+/// The smallest area the chat is drawn in. Master covers the sidebar when less would be
+/// left beside it.
+pub(crate) const MASTER_MIN_COLS: u16 = 24;
+pub(crate) const MASTER_MIN_ROWS: u16 = 6;
 
 // Pointer gestures: clicks, drags and selection edge scrolling.
 
@@ -284,9 +288,10 @@ pub(crate) const RESTART_ATTEMPT_BUDGET: Duration = shepr_remote::SSH_RESTART_AT
 
 // Sidebar geometry.
 
-/// Rows the workspace section header occupies above the workspace entries: the title and a
-/// blank row. A workspace drop marker may sit on the blank row, above the first workspace.
-pub(crate) const WORKSPACE_HEADER_ROWS: u16 = 2;
+/// Rows the workspace section header occupies above the workspace entries: the Master button,
+/// the title and a blank row. A workspace drop marker may sit on the blank row, above the
+/// first workspace.
+pub(crate) const WORKSPACE_HEADER_ROWS: u16 = 3;
 /// Rows the workspace section footer (the new-workspace and launcher row) occupies below the
 /// workspace entries. The expanded sidebar keeps the row out of the entry list whether or not
 /// the footer is drawn.
@@ -297,6 +302,10 @@ pub(crate) const GLOBAL_LAUNCHER_HIT_WIDTH: u16 = 6;
 /// Rows the expanded sidebar's agent section header occupies above the agent entries: the
 /// section divider, the title and sort toggle, and a blank row.
 pub(crate) const AGENT_PANEL_HEADER_ROWS: u16 = 3;
+/// Agent rows the account limits leave free: one agent in the default two-row layout.
+pub(crate) const USAGE_MIN_AGENT_ROWS: u16 = 2;
+/// A limit with this percentage left or less is drawn as running out.
+pub(crate) const USAGE_LOW_PERCENT: u8 = 10;
 /// Minimum height retained by each section of the expanded sidebar. The sections split only
 /// when the sidebar is tall enough for both minimums.
 pub(crate) const MIN_EXPANDED_SIDEBAR_SECTION_ROWS: u16 = 3;

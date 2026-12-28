@@ -54,6 +54,10 @@ pub(in crate::shell) struct ShellView {
     pub(in crate::shell) overlay: Option<OverlayView>,
     /// `ui.mouse_capture`: when false, the sidebar chrome hits are inert.
     chrome_armed: bool,
+    /// The frame shows Master in place of the panes.
+    master: bool,
+    /// The connections whose rows the sidebar beside Master shows.
+    connections: Vec<crate::shell::master::Connection>,
 }
 
 struct Placeholder {
@@ -111,6 +115,28 @@ impl ShellView {
             mode_bar_area: Rect::ZERO,
             overlay: None,
             chrome_armed: false,
+            master: false,
+            connections: Vec::new(),
+        }
+    }
+
+    pub(in crate::shell) fn connections(&self) -> &[crate::shell::master::Connection] {
+        &self.connections
+    }
+
+    pub(in crate::shell) fn sidebar_area(&self) -> Rect {
+        match &self.sidebar {
+            SidebarView::Hidden => Rect::default(),
+            SidebarView::Collapsed(view) => view.area,
+            SidebarView::Expanded(view) => view.area,
+        }
+    }
+
+    pub(in crate::shell) fn master_button(&self) -> Rect {
+        match &self.sidebar {
+            SidebarView::Expanded(view) if self.chrome_armed => view.master,
+            SidebarView::Collapsed(view) if self.chrome_armed => view.master,
+            _ => Rect::default(),
         }
     }
 
@@ -502,14 +528,21 @@ impl ClientShellState {
         if self.master_open() {
             // Master has no pane layer. It can render even while the
             // selected machine is missing a matching surface.
-            let (frame, painted) = self.draw_master(cols, rows)?;
+            let (frame, painted, sidebar) = self.draw_master(cols, rows)?;
             return Some(ComposedFrame {
                 frame,
                 commit: FrameCommit {
                     master: Some(Box::new(painted)),
                     notice_revision: self.notices.revision,
                     resolved: ResolvedFrame {
-                        view: ShellView::empty_at((cols, rows)),
+                        // Master and the sidebar beside it: no panes, splits or overlay.
+                        view: ShellView {
+                            sidebar,
+                            chrome_armed: self.config.mouse_capture,
+                            master: true,
+                            connections: self.drawn_connections(),
+                            ..ShellView::empty_at((cols, rows))
+                        },
                         sidebar: Default::default(),
                         carry_selected_reveal: false,
                         overlay_scroll: None,
@@ -521,9 +554,12 @@ impl ClientShellState {
                 },
             });
         }
-        if !self
-            .presentation
-            .can_draw(self.endpoints.active.snapshot().is_some())
+        // A closed Master must not stay on screen while keys go to a pane behind it, so its
+        // frame is replaced even before the panes can be drawn again.
+        if !self.presentation.shown().master
+            && !self
+                .presentation
+                .can_draw(self.endpoints.active.snapshot().is_some())
         {
             return None;
         }
@@ -709,6 +745,7 @@ impl ShellView {
         let mut view = Self::empty_at((80, 24));
         view.sidebar = SidebarView::Expanded(crate::shell::sidebar::layout::ExpandedSidebarView {
             area,
+            master: Rect::default(),
             divider: Rect::default(),
             section_divider: Rect::default(),
             workspace_area: area,
@@ -788,7 +825,7 @@ mod tests {
 
         let frame = state.compose(80, 12).expect("placeholder frame");
 
-        assert!(frame_row_text(&frame, 0).contains("workspaces"));
+        assert!(frame_row_text(&frame, 1).contains("workspaces"));
         assert!(state.drawn().notification_toast().y >= 1);
     }
 
@@ -919,7 +956,7 @@ mod tests {
                 "surface {with_surface}"
             );
             // The sidebar, its heading included, is drawn exactly as without the card.
-            assert!(frame_row_text(&frame, 0).contains("workspaces"));
+            assert!(frame_row_text(&frame, 1).contains("workspaces"));
             assert_eq!(
                 region_text(&frame, sidebar),
                 region_text(&before, sidebar),

@@ -18,7 +18,7 @@ use crate::shell::presentation::LastComposition;
 use crate::shell::presentation::status::panel_contrast_fg;
 use crate::shell::presentation::text::{display_width, put_text};
 use crate::shell::sidebar::endpoint_sidebar;
-use crate::shell::sidebar::layout::SidebarView;
+use crate::shell::sidebar::layout::{SidebarInputs, SidebarView};
 use crate::shell::state::{ClientShellMode, ClientShellState};
 use crate::shell::view::resolve::{
     client_copy_surface_coherent, overlay_context, sidebar_inputs, surface_overflows_area,
@@ -44,6 +44,22 @@ pub(in crate::shell) fn chrome_palette(state: &ClientShellState) -> ChromePalett
     }
 }
 
+/// Draws the sidebar and returns the link it shows, if any.
+pub(super) fn draw_sidebar(
+    buffer: &mut Buffer,
+    view: &SidebarView,
+    inputs: &SidebarInputs<'_>,
+) -> Option<(Rect, &'static str)> {
+    match view {
+        SidebarView::Hidden => None,
+        SidebarView::Collapsed(sidebar) => {
+            endpoint_sidebar::draw_collapsed(buffer, sidebar, inputs);
+            None
+        }
+        SidebarView::Expanded(sidebar) => endpoint_sidebar::draw_expanded(buffer, sidebar, inputs),
+    }
+}
+
 /// Draws `view`. `None` only when the canvas refuses the drawn buffer, which keeps the last
 /// frame on screen.
 pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<DrawnFrame> {
@@ -59,16 +75,7 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
         );
     }
     let inputs = sidebar_inputs(state, view.selected.as_ref());
-    let link = match &view.sidebar {
-        SidebarView::Hidden => None,
-        SidebarView::Collapsed(sidebar) => {
-            endpoint_sidebar::draw_collapsed(&mut buffer, sidebar, &inputs);
-            None
-        }
-        SidebarView::Expanded(sidebar) => {
-            endpoint_sidebar::draw_expanded(&mut buffer, sidebar, &inputs)
-        }
-    };
+    let link = draw_sidebar(&mut buffer, &view.sidebar, &inputs);
     if let Some(placeholder) = &view.placeholder {
         put_text(
             &mut buffer,

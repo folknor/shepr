@@ -1,7 +1,6 @@
 use super::*;
-use crate::limits::MOUSE_WHEEL_SCROLL_LINES;
 use crate::shell::{ClientShellAction, ClientShellInput};
-use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use shepr_term::key::TerminalKey;
 
 impl ClientShellState {
@@ -27,23 +26,6 @@ impl ClientShellState {
         chat.follow = None;
         chat.draft.insert(text);
         true
-    }
-
-    pub(in crate::shell) fn master_mouse(
-        &mut self,
-        mouse: MouseEvent,
-        outcome: &mut ClientShellInput,
-    ) {
-        let Some(chat) = self.chat.as_mut() else {
-            return;
-        };
-        let up = match mouse.kind {
-            MouseEventKind::ScrollUp => true,
-            MouseEventKind::ScrollDown => false,
-            _ => return,
-        };
-        chat.scroll(up, usize::from(MOUSE_WHEEL_SCROLL_LINES));
-        outcome.repaint = true;
     }
 
     pub(in crate::shell) fn master_key(
@@ -150,7 +132,7 @@ impl Chat {
         }
     }
 
-    fn scroll(&mut self, up: bool, step: usize) {
+    pub(super) fn scroll(&mut self, up: bool, step: usize) {
         self.follow = None;
         if self.writing()
             || self.next.is_some()

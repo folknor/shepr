@@ -42,6 +42,8 @@ pub(in crate::shell) enum SidebarView {
 
 pub(in crate::shell) struct ExpandedSidebarView {
     pub(in crate::shell) area: Rect,
+    /// The Master button, the header's first row. Empty when the footer needs that row.
+    pub(in crate::shell) master: Rect,
     pub(in crate::shell) divider: Rect,
     pub(in crate::shell) section_divider: Rect,
     pub(in crate::shell) workspace_area: Rect,
@@ -95,6 +97,8 @@ pub(in crate::shell) struct AgentSlot {
 
 pub(in crate::shell) struct CollapsedSidebarView {
     pub(in crate::shell) area: Rect,
+    /// The Master button, above the lists. Empty when the expand button needs the row.
+    pub(in crate::shell) master: Rect,
     /// The strip's right edge column. Dragging it out past the minimum width
     /// expands the sidebar (`ChromeLayout::drag_edge_to`).
     pub(in crate::shell) divider: Rect,
@@ -139,6 +143,7 @@ pub(in crate::shell) struct SidebarInputs<'a> {
     pub(in crate::shell) drop_indicator_row: Option<u16>,
     /// The per-host colours derived from the host terminal's colours, if any.
     pub(in crate::shell) host_pills: Option<&'a shepr_term::host_tint::HostPillPalette>,
+    pub(in crate::shell) master_open: bool,
 }
 
 impl SidebarInputs<'_> {
@@ -356,8 +361,15 @@ fn resolve_collapsed(
     implied_selected_reveal: bool,
 ) -> (CollapsedSidebarView, SidebarScrollResolution) {
     let palette = inputs.palette;
+    let master_rows = u16::from(area.height > 1);
+    let master = Rect::new(area.x, area.y, area.width.saturating_sub(1), master_rows);
     let (workspace_area, divider_y, detail_area) =
-        crate::shell::sidebar::collapsed_sidebar_sections(area);
+        crate::shell::sidebar::collapsed_sidebar_sections(Rect::new(
+            area.x,
+            area.y + master_rows,
+            area.width,
+            area.height - master_rows,
+        ));
     let rows = flattened_rows(inputs, EntryRows::Hidden);
     let heights = vec![1u16; rows.len()];
     let gaps = vec![0u16; rows.len()];
@@ -478,6 +490,7 @@ fn resolve_collapsed(
     (
         CollapsedSidebarView {
             area,
+            master,
             divider,
             workspaces: ListView {
                 body: workspace_area,
@@ -700,6 +713,12 @@ fn resolve_expanded(
     (
         ExpandedSidebarView {
             area,
+            master: Rect::new(
+                workspace_area.x,
+                workspace_area.y,
+                workspace_area.width,
+                u16::from(workspace_area.height > WORKSPACE_FOOTER_ROWS),
+            ),
             divider,
             section_divider,
             workspace_area,
@@ -881,6 +900,7 @@ mod tests {
             dragged_workspace: None,
             drop_indicator_row: None,
             host_pills: state.host_pills.as_ref(),
+            master_open: false,
         }
     }
 

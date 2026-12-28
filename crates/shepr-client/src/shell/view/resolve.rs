@@ -2,7 +2,7 @@
 //! against that layout, from the shell by shared reference. Nothing here writes shell state;
 //! `commit_frame` stores what the resolution decided.
 
-use ratatui::layout::Rect;
+use ratatui::{buffer::Buffer, layout::Rect};
 use shepr_protocol::PaneSurfaceFrame;
 
 use crate::endpoint::ClientEndpointStatus;
@@ -12,7 +12,7 @@ use crate::shell::input::pointer::ClientChromeDrag;
 use crate::shell::navigation::location::PinnedLocation;
 use crate::shell::notices::cards;
 use crate::shell::overlays::OverlayContext;
-use crate::shell::sidebar::layout::{SidebarForm, SidebarInputs, resolve_sidebar};
+use crate::shell::sidebar::layout::{SidebarForm, SidebarInputs, SidebarView, resolve_sidebar};
 use crate::shell::state::{ClientShellMode, ClientShellState};
 use crate::shell::view::{
     LifecycleBanner, NoticeCard, PaneHit, PaneSplitHit, Placeholder, ResolvedFrame, ShellView,
@@ -48,6 +48,38 @@ pub(super) fn sidebar_inputs<'a>(
         dragged_workspace,
         drop_indicator_row,
         host_pills: state.host_pills.as_ref(),
+        master_open: state.master_open(),
+    }
+}
+
+fn sidebar_form(state: &ClientShellState, area: Rect) -> SidebarForm {
+    if area.width == 0 {
+        SidebarForm::Hidden
+    } else if state.chrome.collapsed() {
+        SidebarForm::Collapsed
+    } else {
+        SidebarForm::Expanded
+    }
+}
+
+impl ClientShellState {
+    /// Resolves and draws the sidebar beside an open Master. Its scroll requests stay
+    /// pending for the ordinary frame that follows.
+    pub(in crate::shell) fn draw_sidebar_beside_master(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> (SidebarView, Option<(Rect, &'static str)>) {
+        let inputs = sidebar_inputs(self, None);
+        let (view, _) = resolve_sidebar(
+            area,
+            sidebar_form(self, area),
+            &inputs,
+            &self.sidebar_scroll,
+            false,
+        );
+        let link = super::draw::draw_sidebar(buffer, &view, &inputs);
+        (view, link)
     }
 }
 
@@ -91,18 +123,14 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
         .filter(|_| valid_navigation_target)
         .or_else(|| pending_workspace_highlight.map(|pending| &pending.target))
         .cloned();
-    let has_surface = state.endpoints.active.snapshot().is_some() && state.pane_surface().is_some();
+    // Leaving Master draws a frame even while the presented surface is held unpaired. Such a
+    // surface is not drawn, so that frame shows the placeholder.
+    let has_surface = state.endpoints.active.snapshot().is_some()
+        && state.presentation.surfaces.paired().is_some();
     let layout = state.layout(cols, rows);
-    let form = if layout.sidebar.width == 0 {
-        SidebarForm::Hidden
-    } else if state.chrome.collapsed() {
-        SidebarForm::Collapsed
-    } else {
-        SidebarForm::Expanded
-    };
     let (sidebar, resolution) = resolve_sidebar(
         layout.sidebar,
-        form,
+        sidebar_form(state, layout.sidebar),
         &sidebar_inputs(state, selected.as_ref()),
         &state.sidebar_scroll,
         implied_selected_reveal,
@@ -264,6 +292,8 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
             mode_bar_area,
             overlay,
             chrome_armed: state.config.mouse_capture,
+            master: false,
+            connections: Vec::new(),
         },
         sidebar: resolution,
         carry_selected_reveal,

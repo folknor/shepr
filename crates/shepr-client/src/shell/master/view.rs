@@ -1,8 +1,9 @@
 use super::*;
-use crate::limits::MASTER_DRAFT_ROWS;
+use crate::limits::{MASTER_DRAFT_ROWS, MASTER_MIN_COLS, MASTER_MIN_ROWS};
 use crate::shell::{
     palette::Palette,
     presentation::text::{display_width, put_right_text, put_spans, put_text},
+    sidebar::layout::SidebarView,
 };
 use ratatui::{
     buffer::Buffer,
@@ -42,17 +43,50 @@ impl Painted {
 }
 
 impl ClientShellState {
+    /// Draws the chat beside the sidebar, or over the whole screen when too little would be
+    /// left. It needs no pane surface, so it opens while the selected machine has none.
     pub(in crate::shell) fn draw_master(
         &self,
         cols: u16,
         rows: u16,
-    ) -> Option<(FrameData, Painted)> {
+    ) -> Option<(FrameData, Painted, SidebarView)> {
         let chat = self.chat.as_ref()?;
-        let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
-        let (painted, cursor) = chat.draw(&mut buffer, &self.palette);
+        let screen = Rect::new(0, 0, cols, rows);
+        let layout = self.layout(cols, rows);
+        let beside = layout.sidebar.width > 0
+            && layout.pane_surface.width >= MASTER_MIN_COLS
+            && rows >= MASTER_MIN_ROWS;
+        let area = if beside { layout.pane_surface } else { screen };
+
+        // The chat counts reviewed rows and wraps its draft in its own coordinates.
+        let mut local = Buffer::empty(Rect::new(0, 0, area.width, area.height));
+        let (painted, cursor) = chat.draw(&mut local, &self.palette);
+        let mut buffer = Buffer::empty(screen);
+        let (sidebar, link) = if beside {
+            self.draw_sidebar_beside_master(&mut buffer, layout.sidebar)
+        } else {
+            (SidebarView::Hidden, None)
+        };
+        for y in 0..area.height {
+            for x in 0..area.width {
+                if let (Some(from), Some(to)) = (
+                    local.cell((x, y)),
+                    buffer.cell_mut((area.x + x, area.y + y)),
+                ) {
+                    *to = from.clone();
+                }
+            }
+        }
         let mut canvas = Canvas::from_buffer(&buffer).ok()?;
-        canvas.set_cursor(cursor);
-        Some((canvas.into_frame(), painted))
+        if let Some((rect, url)) = link {
+            canvas.link(rect, url);
+        }
+        canvas.set_cursor(cursor.map(|cursor| CursorState {
+            x: cursor.x + area.x,
+            y: cursor.y + area.y,
+            ..cursor
+        }));
+        Some((canvas.into_frame(), painted, sidebar))
     }
 
     pub(in crate::shell) fn commit_master(&mut self, mut painted: Painted) {
@@ -167,7 +201,7 @@ impl Chat {
         let muted = base.fg(p.subtext0);
         let strong = base.add_modifier(Modifier::BOLD);
         b.set_style(area, base);
-        if cols < 24 || rows < 6 {
+        if cols < MASTER_MIN_COLS || rows < MASTER_MIN_ROWS {
             put_text(b, 0, 0, cols, "Esc: panes. Enlarge for Master.", muted);
             return (Painted::default(), None);
         }

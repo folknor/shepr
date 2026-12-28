@@ -1378,6 +1378,14 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                if crate::shell::input::hit_test::contains(
+                    self.presentation.shown().master_button(),
+                    point,
+                ) {
+                    self.record_binding(&shepr_termio::input::KeybindAction::Master, outcome);
+                    self.pointer.master_gesture = true;
+                    return;
+                }
                 if self.handle_endpoint_machine_click(point, outcome) {
                     return;
                 }

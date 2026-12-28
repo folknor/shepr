@@ -13,7 +13,7 @@ Claude or Codex in a project under `~/Programs`, review the receipt and
 choose Open pane. Attach the TUI to take over the same session. Closing
 the window leaves the server running. Dev restores shells without agents.
 
-In the TUI, press Ctrl+A then m or choose Master from the sidebar menu.
+In the TUI, click Master at the top of the sidebar or press Ctrl+A then m.
 Enter sends, Alt+Enter inserts a line break and Esc returns to the panes
 with your draft intact. F2 approves and F3 denies a displayed proposal.
 See `shepr man drive` for the other chat keys.
