@@ -35,7 +35,8 @@ pub(super) fn needs_decision(context: &[Event]) -> bool {
         .take_while(|e| !matches!(e, Event::Owner { .. }))
         .any(|e| match e {
             Event::Report { output, .. } => {
-                output["last_reply"].is_string()
+                output.get("bz").is_some()
+                    || output["last_reply"].is_string()
                     || output.get("cowbell").is_some()
                     || output.get("source").is_some()
                     || output.get("status").is_some()
@@ -267,6 +268,15 @@ pub(super) fn check(
     }
     if !context.iter().any(|e| matches!(e, Event::Owner { .. })) {
         return fault("Order outside recent history. Give a new order.");
+    }
+    if let Action::Bz { tool } = &action {
+        if tool.writes() {
+            if current.clone().any(|event| matches!(event, Event::Running { action: Action::Bz { tool } } if tool.writes())) {
+                return answer("Please give a separate order for another bz change.".into());
+            }
+            ask = true;
+        }
+        return invoke(action, ask);
     }
     let preflight = match &mut action {
         Action::Start {

@@ -253,7 +253,7 @@ model and can be wrong.
 
 The server runs a plan within the turn your message began. Discovery
 lists leave automatic sending available. After the model sees agent
-replies, project reports or layout source, new starts and follow-ups
+replies, bz reports, project reports or layout source, new starts and follow-ups
 require approval. The server can finish the exact plan already proposed,
 including its own directory and offer checks. Further sends beyond that
 plan ask again. A follow-up needs a live offer and asks unless the server
@@ -271,6 +271,21 @@ Set `master_approve_all = true` under `[session]` in `server.toml` and
 restart to approve every master tool request, including discovery and
 layout tools. A send includes waiting for its receipt. Direct drive
 commands are unchanged. See `shepr man layout`.
+
+## Using bz with Master
+
+Ask "Which shepr issues are blocked?", "Search all projects for resize"
+or "Show me shepr#12". The local server runs `bz` from its PATH using
+its own bz configuration. No agent pane is needed. Master can list
+projects, list open, ready, blocked or closed issues, search across open
+and closed issues and read individual issues. Open includes blocked.
+Use owner/name when a project name is ambiguous.
+
+Master can also file an issue, comment, close or reopen. Each change
+needs approval, one change per order. Check the project, issue and text
+on the card. Changes record no commit. If the result is uncertain, check
+the tracker before asking again. Reports go to Claude and stay in local
+history. Set `master_approve_all` to review reads too.
 
 ## Deploying with Master
 

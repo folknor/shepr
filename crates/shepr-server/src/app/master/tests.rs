@@ -1789,3 +1789,89 @@ async fn interrupt_leaves_the_detached_deploy_lease_alone() {
     restored.resume_deploy();
     assert!(restored.job.is_none());
 }
+
+#[tokio::test]
+async fn bz_reads_are_local_and_issue_text_requires_review_before_sending() {
+    use shepr_test_support::fixture::{self, Step};
+    let env = shepr_test_support::IsolatedEnv::new();
+    let home = env.home();
+    env.set(shepr_core::env::EnvVar::Path, &home);
+    let _bz = fixture::stand_in(&home, "bz", &[Step::PrintArgs]);
+    let dir = ScratchDir::new("master-bz");
+    let svc = service(&dir);
+    let owner = Event::Owner {
+        text: "Search all bz projects".into(),
+    };
+    let action: Action =
+        serde_json::from_value(json!({"drive":"bz","tool":{"op":"search","text":"--help"}}))
+            .expect("search");
+    let check = |strict| {
+        policy::check(
+            Event::Running {
+                action: action.clone(),
+            },
+            std::slice::from_ref(&owner),
+            strict,
+            &mut None,
+            false,
+        )
+    };
+    assert!(matches!(check(true), Event::Approval { .. }));
+    let Event::Running { action } = check(false) else {
+        panic!("expected automatic lookup")
+    };
+    let report = process::execute(
+        &svc.location,
+        action,
+        &svc.turn.routes,
+        &watch::channel(String::new()).0,
+        dir.path(),
+    )
+    .await
+    .expect("bz");
+    let Event::Report {
+        output,
+        started: None,
+    } = &report
+    else {
+        panic!("expected tracker report")
+    };
+    assert_eq!(output["bz"], "search\n-A\n--closed\n--\n--help\n");
+    assert_eq!(output["outcome"], "ok");
+    assert!(policy::needs_decision(&[owner, report]));
+}
+
+#[test]
+fn bz_changes_always_require_review_and_cannot_repeat() {
+    let owner = Event::Owner {
+        text: "Update bz".into(),
+    };
+    for tool in [
+        json!({"op":"new","project":"folk/shepr","title":"Tabs","body":"Steps"}),
+        json!({"op":"comment","project":"shepr","issue":12,"text":"Details"}),
+        json!({"op":"close","project":"shepr","issue":12}),
+        json!({"op":"reopen","project":"shepr","issue":12}),
+    ] {
+        let action: Action =
+            serde_json::from_value(json!({"drive":"bz","tool":tool})).expect("typed change");
+        let attempt = Event::Running {
+            action: action.clone(),
+        };
+        let check =
+            |context: &[Event]| policy::check(attempt.clone(), context, false, &mut None, false);
+        assert!(
+            matches!(check(std::slice::from_ref(&owner)), Event::Approval { action: reviewed } if reviewed == action)
+        );
+        assert!(matches!(
+            check(&[owner.clone(), attempt.clone()]),
+            Event::Answer { .. }
+        ));
+    }
+    for tool in [
+        json!({"op":"deploy"}),
+        json!({"op":"projects","args":["serve"]}),
+        json!({"op":"close","issue":12}),
+    ] {
+        assert!(serde_json::from_value::<Action>(json!({"drive":"bz","tool":tool})).is_err());
+    }
+}

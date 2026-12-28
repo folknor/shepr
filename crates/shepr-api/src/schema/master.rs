@@ -193,6 +193,9 @@ pub enum DeployOperation {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "drive", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    Bz {
+        tool: BzTool,
+    },
     Deployment {
         operation: DeployOperation,
         project: String,
@@ -269,6 +272,101 @@ macro_rules! opaque {
     )+};
 }
 pub(super) use opaque;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BzTool {
+    Projects {},
+    List {
+        project: Option<String>,
+        #[serde(default)]
+        state: IssueState,
+    },
+    Search {
+        project: Option<String>,
+        text: String,
+    },
+    Show {
+        project: String,
+        issue: u64,
+    },
+    New {
+        project: String,
+        title: String,
+        body: String,
+    },
+    Comment {
+        project: String,
+        issue: u64,
+        text: String,
+    },
+    Close {
+        project: String,
+        issue: u64,
+    },
+    Reopen {
+        project: String,
+        issue: u64,
+    },
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueState {
+    #[default]
+    Open,
+    Ready,
+    Blocked,
+    Closed,
+}
+
+impl BzTool {
+    pub fn writes(&self) -> bool {
+        matches!(
+            self,
+            Self::New { .. } | Self::Comment { .. } | Self::Close { .. } | Self::Reopen { .. }
+        )
+    }
+
+    fn description(&self) -> (String, Option<&str>) {
+        let scope =
+            |project: &Option<String>| project.clone().unwrap_or_else(|| "all projects".into());
+        match self {
+            Self::Projects {} => ("List bz projects".into(), None),
+            Self::List { project, state } => {
+                let state = match state {
+                    IssueState::Open => "open",
+                    IssueState::Ready => "ready",
+                    IssueState::Blocked => "blocked",
+                    IssueState::Closed => "closed",
+                };
+                (
+                    format!("List {state} bz issues in {}", scope(project)),
+                    None,
+                )
+            }
+            Self::Search { project, text } => {
+                (format!("Search bz in {}", scope(project)), Some(text))
+            }
+            Self::Show { project, issue } => (format!("Read bz {project}#{issue}"), None),
+            Self::New {
+                project,
+                title,
+                body,
+            } => (
+                format!("File bz issue in {project} titled {title}"),
+                Some(body),
+            ),
+            Self::Comment {
+                project,
+                issue,
+                text,
+            } => (format!("Comment on bz {project}#{issue}"), Some(text)),
+            Self::Close { project, issue } => (format!("Close bz {project}#{issue}"), None),
+            Self::Reopen { project, issue } => (format!("Reopen bz {project}#{issue}"), None),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -376,6 +474,7 @@ impl Action {
             )
         };
         match self {
+            Action::Bz { tool } => tool.description(),
             Action::Deployment {
                 operation,
                 project,

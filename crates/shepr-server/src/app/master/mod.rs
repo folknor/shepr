@@ -1,5 +1,6 @@
 //! Lazy local conversation worker. The server loop never waits for disk,
 //! model output or a drive command (which may itself call this server).
+mod bz;
 mod deploy;
 mod history;
 mod policy;

@@ -84,7 +84,8 @@ impl Routes {
             | Action::Project { machine: name, .. }
             | Action::Start { machine: name, .. }
             | Action::Prompt { machine: name, .. } => name,
-            Action::Deployment { .. }
+            Action::Bz { .. }
+            | Action::Deployment { .. }
             | Action::Publish { .. }
             | Action::List { machine: None, .. }
             | Action::Layout { .. } => return None,
