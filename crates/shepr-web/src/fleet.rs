@@ -320,6 +320,7 @@ pub(crate) async fn run(
         Ok(session) => session,
         Err(e) => {
             let _sent = tx.send(error(0, &e.to_string())).await;
+            let _sent = tx.send(crate::usage::snapshot(&[])).await;
             return;
         }
     };
@@ -327,6 +328,7 @@ pub(crate) async fn run(
     let mut tick = tokio::time::interval(crate::limits::PANE_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous = Value::Null;
+    let mut previous_usage = None;
     loop {
         browser.sequence = browser.sequence.wrapping_add(1);
         let mut messages = Vec::new();
@@ -341,14 +343,17 @@ pub(crate) async fn run(
                 messages.extend(browser.poll(&mut session));
             }
             update=session.next_update()=>{
-                let Ok(Some(update))=update else {break};
+                let Ok(Some(update))=update else {
+                    let _sent = tx.send(crate::usage::snapshot(&[])).await;
+                    break;
+                };
                 if update.redraw {
-                    let current = shepr_chat::usage::master_accounts(&session.usage());
-                    accounts.send_if_modified(|old| {
-                        if *old == current { return false; }
-                        *old = current;
-                        true
-                    });
+                    let current = session.usage();
+                    if previous_usage.as_ref() != Some(&current) {
+                        accounts.send_replace(shepr_chat::usage::master_accounts(&current));
+                        messages.push(crate::usage::snapshot(&current));
+                        previous_usage = Some(current);
+                    }
                     let next=list(&session);
                     if next!=previous{
                         previous=next.clone();

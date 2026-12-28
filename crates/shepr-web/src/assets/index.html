@@ -14,7 +14,11 @@
 <body>
 <header>
   <strong><svg viewBox="0 0 30 30" aria-hidden="true"><path d="m4 8 11-6 11 6-11 6zM4 14l11 6 11-6M4 20l11 6 11-6"/></svg>shepr</strong>
-  <nav><button id="chat" aria-pressed="true">Master</button><button id="machines" aria-pressed="false">Fleet</button></nav>
+  <nav>
+    <button aria-controls="master" aria-pressed="true">Master</button>
+    <button aria-controls="fleet" aria-pressed="false">Fleet</button>
+    <button aria-controls="usage" aria-pressed="false">Usage</button>
+  </nav>
 </header>
 <aside id="warning" role="alert" hidden></aside>
 <aside id="uncertain" role="alert" hidden>Delivery unknown. Check the transcript before sending again.<button id="checked">Checked</button></aside>
@@ -40,6 +44,10 @@
   </div>
 </main>
 <section id="fleet" hidden></section>
+<section id="usage" aria-labelledby="usage-title" hidden>
+  <h1 id="usage-title">Limits left</h1>
+  <div id="accounts">Waiting for readings...</div>
+</section>
 <section id="voice" hidden><div><b id="phase"></b><button id="cancel">Cancel</button></div><p id="preview"></p></section>
 <section id="review" hidden><b id="reviewTitle"></b><textarea id="heard" aria-label="Transcript" readonly></textarea><button id="keep">Add to draft</button><button id="discard">Discard</button></section>
 </body>

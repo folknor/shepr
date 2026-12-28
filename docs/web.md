@@ -60,6 +60,18 @@ Reopen the pane after a disconnect. Check the pane before repeating
 any input. If a recording was interrupted, you can select and copy
 the retained pane transcript. It stays separate from your Master draft.
 
+## Usage
+
+Tap Usage to see subscription limits across connected machines. Each
+verified account appears once with its reporting hosts. Each bar shows
+the percentage left for that window. Amber means 10% or less remains.
+The reporting machine supplies the reset countdown. A question mark
+means the percentage is unknown, including after a reset.
+
+Usage shares the desktop readings and shows login problems by host.
+Opening the tab makes no extra provider request. Switching tabs keeps
+your draft, ends pane takeover and interrupts active dictation.
+
 ## Service declaration
 
 The owner provisions speilegg, networking and access. Installing the

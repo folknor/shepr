@@ -17,6 +17,7 @@ local test instance.
 | Chat | Streaming replies, older messages, decisions, attempts and results, held orders, session choices and interrupt. Shared `shepr-chat` Markdown, links, copy text and account limits. | Inspected the same list, table, code and emphasis in GPUI, Chromium, Firefox and WebKitGTK. Checked approvals, a decision by another client and a lost submission reply with one mock call. | Live session expiry, long histories and interruptions with real agents. |
 | Speech | Numbered PCM, local Silero and Whisper, Norwegian and English, preview, name correction, review and cancellation. | A recorded Norwegian clip through the browser audio worklet and real local models produced a preview, one order and a reply. Checked denied access, Cancel and lost connections. | Android microphone, English audio, name correction with live vocabulary, spoken approvals, lock and resume, and inference latency on speilegg. |
 | Fleet | Blocked filter, read-only pane view, explicit takeover, paste, extra keys, pane dictation and following an explicit open request. | Tested passive geometry and stale runtime checks. Browser tests exercised rotation, shell input, release and opening an agent without following again on reload. | Live remote panes, Android text selection and keyboard resize alongside a working desktop. |
+| Usage | Shared account readings, reporting hosts, remaining percentages, reset times and login status. No extra provider requests when opening the tab. | Checked mock five-hour and weekly windows, low limits, expired logins, narrow screens and clearing readings on disconnect. | Compare live accounts and limits in Firefox on Android with the desktop window. |
 | Deployment | Embedded assets, fifth install binary, user unit template, declaration, owner and origin checks, bounded restart and build probe. | Declaration and stale build tests. Isolated hook with a fake service manager and real local health endpoint. | Owner rollout, actual user unit, boot without login, proxy identity, access rules and live matching builds. |
 
 ### Limits and work left
@@ -35,7 +36,7 @@ local test instance.
 
 ### Local checks and how to repeat them
 
-`brokkr check` passed. The suite ran 4,366 tests successfully and ignored
+`brokkr check` passed. The suite ran 4,367 tests successfully and ignored
 18. Clippy and release checks for all five binaries passed. No install
 or deployment was run against a live service.
 

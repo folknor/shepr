@@ -4,6 +4,7 @@ mod deploy;
 mod fleet;
 mod limits;
 mod master;
+mod usage;
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};

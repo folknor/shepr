@@ -13,6 +13,7 @@ setup or X server is needed. Run only trusted scenarios and binaries.
 
 ```sh
 scripts/web.py run --device android --firefox-dir ~/.local/bin/firefox --scenario long
+scripts/web.py run --scenario everything tap:Usage 'text:37%' shot:usage
 python3 scripts/web/test.py --firefox-dir ~/.local/bin/firefox --audio
 scripts/web.py run --scenario approval --device iphone
 scripts/web.py run --scenario many --device android tap:Fleet tree

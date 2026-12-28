@@ -62,7 +62,8 @@ def controls():
         call("do", name, "tap:Release", "size:844,390", "still", "shot:wide", "tap:Take over")
         second = call("do", name, *paste, "still", "tree")
         assert second.count(size.group()) == 2, second
-        call("do", name, "tap:Release", "tap:Back")
+        call("do", name, "tap:Usage", "until:heading=Limits left", "tap:Fleet", "text:w9:p1")
+        call("do", name, "tap:Workspace 7 Terminal w7:p1", "until:Take over", "tap:Back")
         bad = subprocess.run([tool, "do", name, "unknown"], capture_output=True, text=True)
         assert bad.returncode and "unknown step" in bad.stderr, bad
         assert (base / name / "failure.png").is_file()
@@ -80,6 +81,18 @@ def idle():
             return
         time.sleep(0.1)
     raise AssertionError("private browser outlived idle expiry")
+
+
+def usage():
+    tree = run("--scenario", "everything", "fill:Keep my draft", "tap:Usage",
+               "until:heading=Limits left", "text:37%", "text:78%",
+               "until:progressbar=agy Gemini 5h remaining", "tree", "shot:usage",
+               "offline", "text:Waiting for readings", "tree",
+               "online", "text:37%", "tap:Master", "tree", "turns:0")
+    assert 'button "Usage" [pressed]' in tree and "Keep my draft" in tree, tree
+    assert "Resets in" in tree and "speilegg" in tree, tree
+    for label in ["Claude 5h", "Codex 5h", "agy Gemini 5h"]:
+        assert tree.count(f'progressbar "{label} remaining"') == 1, tree
 
 
 def follow():
@@ -118,6 +131,7 @@ if __name__ == "__main__":
         futures = [pool.submit(test) for test in [idle, controls]]
         for future in futures:
             future.result()
+    usage()
     run("--scenario", "approval", "until:Approve", "tap:Deny", "text:Denied", "turns:1")
     tree = run("--scenario", "approval", "deny-elsewhere", "text:Denied", "turns:1", "tree")
     assert 'button "Approve"' not in tree and 'button "Deny"' not in tree, tree

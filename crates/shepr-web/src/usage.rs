@@ -1,0 +1,77 @@
+//! Display only the merged account names and readings. The identity used
+//! for merging stays on the host, even when several logins share a label.
+use serde_json::{Value, json};
+use shepr_chat::usage::limit;
+use shepr_client::usage::{Account, reply_age};
+use shepr_protocol::usage::Health;
+
+pub(super) fn snapshot(accounts: &[Account]) -> Value {
+    let rows: Vec<_> = accounts.iter().map(account).collect();
+    json!({"type":"usage", "accounts":rows})
+}
+
+fn account(a: &Account) -> Value {
+    let hosts: Vec<_> = a
+        .hosts
+        .iter()
+        .map(|(name, health)| json!({"name":name, "message":health.message()}))
+        .collect();
+    let r = &a.reading;
+    let mut windows = Vec::new();
+    let mut reason = None;
+    if r.health == Health::Current {
+        reason = r.missing_percent_reason();
+        for w in &r.windows {
+            let (label, left, reset) = limit(w, r.minute);
+            windows.push(json!({
+                "label":label, "left":left, "reset":reset, "age":reply_age(w, r.minute)
+            }));
+        }
+    }
+    json!({"label":a.label, "hosts":hosts, "windows":windows, "reason":reason})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shepr_protocol::usage::{Provider, Reading, Scope, Window};
+
+    #[test]
+    fn only_current_unexpired_limits_reach_the_browser() {
+        let mut a = Account {
+            label: "Claude".into(),
+            hosts: vec![
+                ("first".into(), Health::Current),
+                ("second".into(), Health::Expired),
+            ],
+            reading: Reading {
+                provider: Provider::Claude,
+                identity: Some([42; 32]),
+                health: Health::Current,
+                minute: 20,
+                observed_at: None,
+                windows: vec![Window {
+                    scope: Scope::Main,
+                    seconds: Some(18000),
+                    remaining_percent: Some(0),
+                    reset_at: Some(1500),
+                    reply_at: Some(1080),
+                }],
+            },
+        };
+        let row = account(&a);
+        assert_eq!(
+            row["windows"][0],
+            json!({"label":"5h","left":0,"reset":"5m","age":"2m ago"})
+        );
+        assert_eq!(row["hosts"][1]["message"], Health::Expired.message());
+        assert!(row.get("identity").is_none());
+        a.reading.minute = 25;
+        let due = account(&a);
+        assert!(due["windows"][0]["left"].is_null());
+        assert_eq!(due["windows"][0]["reset"], "due");
+        a.reading.health = Health::Stale;
+        assert_eq!(account(&a)["windows"], json!([]));
+        assert_eq!(snapshot(&[])["accounts"], json!([]));
+    }
+}

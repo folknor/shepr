@@ -121,7 +121,7 @@ function followRequest(event,index) {
   const ticket = navigation;
   const current = () => ticket === navigation && visible() && latest();
   panes.open(link.machine, link.pane_id, link, current).then(ok => {
-    if (ok && current()) select(true);
+    if (ok && current()) select('fleet');
     else if (current()) warn('Could not verify the live agent pane.');
   });
 }
@@ -168,7 +168,46 @@ function update(msg) {
   position();
   schedule(end < summary.revision ? 0 : summary.state === 'working' ? 450 : 1500);
 }
+function showUsage(accounts) {
+  const list = $('accounts');
+  if (!accounts.length) {
+    list.textContent = 'No accounts reported by connected machines.';
+    return;
+  }
+  list.replaceChildren(...accounts.map(account => {
+    const card = document.createElement('section');
+    const heading = document.createElement('div');
+    heading.append(node('h2', account.label));
+    for (const host of account.hosts) {
+      const line = node('div', host.name);
+      if (host.message) line.append(node('span', host.message));
+      heading.append(line);
+    }
+    card.append(heading);
+    if (account.reason) card.append(node('p', account.reason));
+    for (const {label, left, reset, age} of account.windows) {
+      const row = document.createElement('div');
+      row.className = 'budget';
+      const title = node('b', label);
+      if (age) title.append(node('small', 'Seen ' + age));
+      row.append(title, node('span', reset === '?' ? 'Reset unknown' :
+        reset === 'due' ? 'Reset due' : 'Resets in ' + reset));
+      row.append(node('strong', left == null ? '?' : left + '%'));
+      if (left != null) {
+        if (left <= 10) row.classList.add('low');
+        const bar = document.createElement('progress');
+        bar.max = 100;
+        bar.value = left;
+        bar.setAttribute('aria-label', account.label + ' ' + label + ' remaining');
+        row.append(bar);
+      }
+      card.append(row);
+    }
+    return card;
+  }));
+}
 function receive(msg) {
+  if (msg.type === 'usage') return showUsage(msg.accounts);
   if (msg.type === 'fleet') {
     if (msg.op === 'names' && correction?.id === msg.id) correction.deliver(msg.text);
     else panes.receive(msg);
@@ -237,21 +276,25 @@ function connect() {
     if ($('master').hidden) voice.cancel('Disconnected. Nothing sent.');
     unavailable('Disconnected from speilegg. Reconnecting...');
     panes.offline();
+    $('accounts').textContent = 'Waiting for readings...';
     setTimeout(() => { if (!socket && !document.hidden) connect(); },1500);
   };
 }
-function select(showFleet) {
+const tabs = document.querySelectorAll('nav button');
+function select(view) {
+  if (!$(view).hidden) return;
   abort('View changed. Nothing sent.');
-  $('chat').setAttribute('aria-pressed',String(!showFleet));
-  $('machines').setAttribute('aria-pressed',String(showFleet));
-  $('master').hidden = showFleet;
-  $('fleet').hidden = !showFleet;
-  if (showFleet) panes.show();
-  else { panes.hide(); position(); }
+  for (const tab of tabs) {
+    const id = tab.getAttribute('aria-controls');
+    tab.setAttribute('aria-pressed', String(id === view));
+    $(id).hidden = id !== view;
+  }
+  if (view === 'fleet') panes.show();
+  else panes.hide();
+  if (view === 'master') position();
 }
 $('checked').onclick = () => { $('uncertain').hidden = true; controls(); };
-$('chat').onclick = () => select(false);
-$('machines').onclick = () => select(true);
+for (const tab of tabs) tab.onclick = () => select(tab.getAttribute('aria-controls'));
 // Keep a touch that spans a status update bound to the displayed turn.
 function onTurn(id, action) {
   const button = $(id);
@@ -278,7 +321,7 @@ $('discard').onclick = () => { $('heard').value = ''; $('review').hidden = true;
 $('keep').onclick = () => {
   draft.value = [draft.value,$('heard').value].filter(Boolean).join(' ');
   $('discard').click();
-  select(false);
+  select('master');
   controls();
 };
 function target() {
