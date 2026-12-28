@@ -823,6 +823,11 @@ says why.
 
 ## [session]
 
+The Master host is fixed at build time to `speilegg`. Both the server's
+short hostname and its machine label must match. On other hosts, the
+window uses the `speilegg` entry in `client.toml` to reach it. See
+`shepr man drive` for connection requirements.
+
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `master_session_ttl_minutes` | integer | 55 | After this many minutes since the last Claude reply, ask whether to continue or start fresh when idle. Zero disables the question. |

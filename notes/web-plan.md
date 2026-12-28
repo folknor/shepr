@@ -50,7 +50,9 @@ python3 scripts/web/test.py --audio
 ```
 
 Both browser suites passed with audio. Desktop Firefox 162.0.2 used a
-phone-sized viewport and clicks through Playwright BiDi. Chromium used
+phone-sized viewport and clicks through Playwright BiDi. The top bar
+contains just Master, Fleet and Usage. Checked the three buttons at
+320 and 412 pixels wide and in landscape in Firefox. Chromium used
 touch events. Switching from a recording pane to Master kept the pane
 transcript separate from the draft. The WebKitGTK check was a separate
 chat smoke test. Playwright WebKit and a physical Android phone have not
