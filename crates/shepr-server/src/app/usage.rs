@@ -20,7 +20,7 @@
 
 mod readings;
 pub(super) use readings::ReplyLimits;
-use shepr_protocol::usage::Reading;
+use shepr_protocol::usage::{CodexReset, Reading};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, mpsc};
@@ -44,6 +44,8 @@ pub(crate) struct UsageTracking {
     pub(super) limits: ReplyLimits,
     worker: UsageWorker,
     agy: Option<shepr_usage::agy::Worker>,
+    resets: Option<shepr_usage::codex_resets::Tracker>,
+    codex_reset: Option<CodexReset>,
     latest: Arc<UsageSnapshot>,
     readings: Vec<Reading>,
     server_sources: Vec<DiscoveredSource>,
@@ -179,6 +181,13 @@ impl App {
         self.usage = Some(UsageTracking {
             limits: ReplyLimits::default(),
             agy,
+            // One anonymous check on the fleet's Master host, even with
+            // multiple clients, machines or Codex subscriptions.
+            resets: self
+                .master_session
+                .as_ref()
+                .map(|_| shepr_usage::codex_resets::Tracker::new(fixture_port)),
+            codex_reset: None,
             worker,
             readings: Vec::new(),
             latest: Arc::new(UsageSnapshot::default()),
@@ -229,7 +238,21 @@ impl App {
                 log_snapshot(&snapshot);
                 usage.latest = snapshot;
             }
+            let schedule = usage.resets.as_mut().and_then(|tracker| {
+                let schedule = tracker.poll(now, active);
+                if tracker.pending() {
+                    usage.next_snapshot_read = now + USAGE_DISCOVERY_POLL;
+                }
+                schedule
+            });
             if active {
+                let reset = schedule.map(|s| {
+                    let (reset, next) = readings::codex_reset(s, self.clock.wall_now);
+                    if let Some(delay) = next {
+                        usage.next_snapshot_read = usage.next_snapshot_read.min(now + delay);
+                    }
+                    reset
+                });
                 let mut readings = readings::project(
                     &usage.latest,
                     self.clock.wall_now,
@@ -249,8 +272,9 @@ impl App {
                     }
                 }
                 readings.push(readings::agy(usage.agy.as_mut(), self.clock.wall_now));
-                if usage.readings != readings {
+                if usage.readings != readings || usage.codex_reset != reset {
                     usage.readings = readings;
+                    usage.codex_reset = reset;
                     self.state.mark_shell_projection_dirty();
                     return true;
                 }
@@ -263,6 +287,10 @@ impl App {
         self.usage
             .as_ref()
             .map_or(&readings::WORKER_FAILED, |usage| usage.readings.as_slice())
+    }
+
+    pub(crate) fn codex_reset(&self) -> Option<CodexReset> {
+        self.usage.as_ref()?.codex_reset
     }
 
     /// When the loop must next run usage tracking, if it is on.

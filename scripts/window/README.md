@@ -125,6 +125,11 @@ and Ctrl+Delete on Unknown. Only the stand-ins are available here.
   Release servers ignore it. Set external to failed or enabled for the
   mock Claude login command. agy takes left as a fraction, reset seconds,
   body or error. Observations age on the real clock.
+- `codex_reset = {kind="regular", seconds=5400}` schedules a public Codex
+  reset in 90 minutes. Use `banked` for a credit or omit `seconds` for an
+  announcement without a time. The default includes only a past reset
+  and a forecast. The anonymous status endpoint uses the same private
+  loopback server as the account fixtures.
 - `projects` creates directories under the private Programs folder.
   The sample catalogs use fern on speilegg. deploy, cowbell and gh each take
   stdout and exit. Unconfigured commands fail. client and server are

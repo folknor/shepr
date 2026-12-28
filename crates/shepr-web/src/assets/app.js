@@ -168,7 +168,10 @@ function update(msg) {
   position();
   schedule(end < summary.revision ? 0 : summary.state === 'working' ? 450 : 1500);
 }
-function showUsage(accounts) {
+function showUsage(accounts, reset) {
+  $('codex-reset').hidden = !reset;
+  $('reset-title').textContent = reset?.title ?? '';
+  $('reset-eta').textContent = reset?.when ?? '';
   const list = $('accounts');
   if (!accounts.length) {
     list.textContent = 'No accounts reported by connected machines.';
@@ -207,7 +210,7 @@ function showUsage(accounts) {
   }));
 }
 function receive(msg) {
-  if (msg.type === 'usage') return showUsage(msg.accounts);
+  if (msg.type === 'usage') return showUsage(msg.accounts, msg.codexReset);
   if (msg.type === 'fleet') {
     if (msg.op === 'names' && correction?.id === msg.id) correction.deliver(msg.text);
     else panes.receive(msg);
@@ -276,6 +279,7 @@ function connect() {
     if ($('master').hidden) voice.cancel('Disconnected. Nothing sent.');
     unavailable('Disconnected from speilegg. Reconnecting...');
     panes.offline();
+    $('codex-reset').hidden = true;
     $('accounts').textContent = 'Waiting for readings...';
     setTimeout(() => { if (!socket && !document.hidden) connect(); },1500);
   };

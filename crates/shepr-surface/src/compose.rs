@@ -1,8 +1,8 @@
 //! The client's frame composition. A [`Canvas`] is the composition target: a
 //! frame whose cell vector matches its width and height and whose hyperlink
 //! indices name entries of its link table, kept so by every operation, since
-//! none of its fields can be written from outside. It takes three kinds of
-//! change: restyling cells in place (`patch_*`), replacing a region with what a
+//! none of its fields can be written from outside. It supports linking
+//! and restyling cells in place, replacing a region with what a
 //! ratatui renderer drew into a scratch buffer (`overwrite`), and pasting a
 //! server pane surface into a region (`compose_pane`). Pane cells never pass
 //! through ratatui, so underline shapes, hyperlinks and wide-glyph tails stay
@@ -187,6 +187,25 @@ impl Canvas {
     /// The finished frame.
     pub fn into_frame(self) -> FrameData {
         self.frame
+    }
+
+    /// Attach one link to a label drawn in the chrome. An opaque overlay
+    /// that later covers the label clears the link along with its text.
+    pub fn link(&mut self, rect: Rect, uri: &str) {
+        let rect = rect.intersection(Rect::new(0, 0, self.width(), self.height()));
+        if rect.is_empty() {
+            return;
+        }
+        let Some(index) = self.frame.push_hyperlink(uri.to_owned()) else {
+            return;
+        };
+        let width = usize::from(self.width());
+        for y in rect.top()..rect.bottom() {
+            let start = usize::from(y) * width + usize::from(rect.x);
+            for cell in &mut self.frame.cells_mut()[start..start + usize::from(rect.width)] {
+                cell.hyperlink = Some(index);
+            }
+        }
     }
 
     /// Restyles every cell. Symbol and hyperlink are preserved.
@@ -690,14 +709,10 @@ mod tests {
 
     #[test]
     fn overwrite_clears_hyperlinks_unconditionally_even_for_the_same_symbol() {
-        let mut source = frame("abc");
-        source
-            .set_hyperlinks(vec!["https://a.example".into()])
-            .expect("no cell links yet");
-        for cell in source.cells_mut() {
-            cell.hyperlink = Some(0);
-        }
-        let mut canvas = canvas(source);
+        let mut canvas = canvas(frame("abc"));
+        canvas.link(Rect::new(4, 1, 5, 2), "https://outside.example");
+        canvas.link(Rect::new(0, 0, 5, 2), "https://a.example");
+        assert_eq!(canvas.hyperlinks(), ["https://a.example"]);
         let mut scratch = blank_scratch(3, 1);
         // The replacement paints the very symbol already there.
         scratch.set_string(1, 0, "b", Style::default());

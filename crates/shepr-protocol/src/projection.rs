@@ -9,6 +9,7 @@ pub use shepr_agent::StateChangeSeq;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientShellSnapshot {
     pub usage: Vec<usage::Reading>,
+    pub codex_reset: Option<usage::CodexReset>,
     /// Changes whenever the endpoint process restarts.
     pub boot_id: BootId,
     /// Monotonic replacement revision within one endpoint boot.

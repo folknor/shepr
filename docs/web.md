@@ -68,6 +68,12 @@ the percentage left for that window. Amber means 10% or less remains.
 The reporting machine supplies the reset countdown. A question mark
 means the percentage is unknown, including after a reset.
 
+An upcoming reset announced on [Codex Resets](https://codex-resets.com)
+appears above the accounts with a countdown when a time is available.
+Speilegg checks the feed for all clients. The notice disappears when
+the feed clears the announcement. Forecasts and completed resets stay
+hidden. The notice never changes an account's reported limits.
+
 Usage shares the desktop readings and shows login problems by host.
 Opening the tab makes no extra provider request. Switching tabs keeps
 your draft, ends pane takeover and interrupts active dictation.

@@ -336,6 +336,7 @@ mod tests {
     fn snapshot(revision: u64) -> ClientShellSnapshot {
         ClientShellSnapshot {
             usage: Vec::new(),
+            codex_reset: None,
             boot_id: lease().boot_id,
             revision: shepr_test_fixtures::counter_at(revision),
             restore_notice: None,

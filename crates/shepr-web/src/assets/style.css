@@ -26,6 +26,11 @@ nav [aria-pressed=true] { background:#303d42; color:var(--ink) }
 #usage { flex:1; min-height:0; overflow:auto; padding:0 16px 28px; color:var(--muted);
   font-size:14px; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
 #usage h1 { font-size:20px; color:var(--ink); margin:18px 0 14px }
+#codex-reset { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between;
+  gap:2px 12px; padding:12px 16px; margin-bottom:14px; border:1px solid #365565;
+  background:#192932; border-radius:16px; font-size:16px; color:var(--ink) }
+#reset-eta { color:#9ad9ff }
+#codex-reset a { flex-basis:100%; width:fit-content; color:var(--muted); font-size:13px; text-underline-offset:3px }
 #accounts section { margin-bottom:14px; border:1px solid var(--line); border-radius:16px; overflow:hidden }
 #accounts section > div:first-child { background:var(--panel); padding:12px 16px; font-size:13px }
 #accounts h2 { color:var(--ink); font-size:16px; margin:0 0 2px }

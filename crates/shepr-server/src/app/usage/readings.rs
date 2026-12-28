@@ -1,11 +1,38 @@
 //! Only allowlisted dimensions leave the worker's host. In particular,
 //! provider labels, raw ids, generations and credential paths stay private.
-use shepr_protocol::usage::{Health, Provider, Reading, Scope, Window};
+use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
 use shepr_usage::{
     AccountView, Availability, CodexGroupId, EndpointHealth, FailureClass, Measurement,
     ReadFailure, SourceView, UsageSnapshot,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Project a pending announcement and the delay to its next displayed
+/// minute. Crossing zero never changes the account or clears the notice.
+pub(super) fn codex_reset(
+    schedule: shepr_usage::codex_resets::Schedule,
+    now: SystemTime,
+) -> (CodexReset, Option<Duration>) {
+    let left = schedule
+        .at
+        .map(|at| at.duration_since(now).unwrap_or_default());
+    let minutes = left.map(|d| {
+        d.as_secs()
+            .saturating_add(u64::from(d.subsec_nanos() > 0))
+            .div_ceil(60)
+    });
+    let next = left.zip(minutes).and_then(|(d, m)| {
+        let following = m.checked_sub(1)?;
+        Some(d - Duration::from_secs(following * 60))
+    });
+    (
+        CodexReset {
+            banked: schedule.banked,
+            minutes,
+        },
+        next,
+    )
+}
 
 fn epoch(time: SystemTime) -> Option<u64> {
     Some(time.duration_since(UNIX_EPOCH).ok()?.as_secs())
@@ -373,7 +400,38 @@ pub(super) fn project(
 mod tests {
     use super::*;
     use shepr_usage::{AccountKey, CodexGroup, CodexMeasurement, CodexWindow};
-    use std::time::Duration;
+
+    #[test]
+    fn codex_reset_counts_down_on_each_minute_boundary_and_stops_at_zero() {
+        let at = UNIX_EPOCH + Duration::from_secs(9000);
+        let schedule = shepr_usage::codex_resets::Schedule {
+            banked: true,
+            at: Some(at),
+        };
+        for (before, minutes, delay) in [
+            (5400, 90, Some(60)),
+            (61, 2, Some(1)),
+            (60, 1, Some(60)),
+            (1, 1, Some(1)),
+            (0, 0, None),
+        ] {
+            let (reset, next) = codex_reset(schedule, at - Duration::from_secs(before));
+            assert!(reset.banked);
+            assert_eq!(reset.minutes, Some(minutes));
+            assert_eq!(next, delay.map(Duration::from_secs));
+        }
+        let fraction = Duration::from_nanos(1);
+        let (reset, next) = codex_reset(schedule, at - fraction);
+        assert_eq!((reset.minutes, next), (Some(1), Some(fraction)));
+        let (reset, next) = codex_reset(schedule, at + Duration::from_secs(60));
+        assert_eq!((reset.minutes, next), (Some(0), None));
+        let unknown = shepr_usage::codex_resets::Schedule {
+            at: None,
+            ..schedule
+        };
+        let (reset, next) = codex_reset(unknown, at);
+        assert_eq!((reset.minutes, next), (None, None));
+    }
 
     #[test]
     fn reply_windows_match_only_the_launch_generation_and_expire_independently() {

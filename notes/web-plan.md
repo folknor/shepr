@@ -18,6 +18,7 @@ local test instance.
 | Speech | Numbered PCM, local Silero and Whisper, Norwegian and English, preview, name correction, review and cancellation. | A recorded Norwegian clip through the browser audio worklet and real local models produced a preview, one order and a reply. Checked denied access, Cancel and lost connections. | Android microphone, English audio, name correction with live vocabulary, spoken approvals, lock and resume, and inference latency on speilegg. |
 | Fleet | Blocked filter, read-only pane view, explicit takeover, paste, extra keys, pane dictation and following an explicit open request. | Tested passive geometry and stale runtime checks. Browser tests exercised rotation, shell input, release and opening an agent without following again on reload. | Live remote panes, Android text selection and keyboard resize alongside a working desktop. |
 | Usage | Shared account readings, reporting hosts, remaining percentages, reset times and login status. No extra provider requests when opening the tab. | Checked mock five-hour and weekly windows, low limits, expired logins, narrow screens and clearing readings on disconnect. | Compare live accounts and limits in Firefox on Android with the desktop window. |
+| Codex resets | Speilegg shares one public status check across clients. Usage shows only pending announcements and their countdown, separate from account limits. | Checked simulated announcements in Firefox, Chromium, GPUI and the TUI. The live status request succeeded with no pending announcement. | A real pending announcement and its removal on the live service. |
 | Deployment | Embedded assets, fifth install binary, user unit template, declaration, owner and origin checks, bounded restart and build probe. | Declaration and stale build tests. Isolated hook with a fake service manager and real local health endpoint. | Owner rollout, actual user unit, boot without login, proxy identity, access rules and live matching builds. |
 
 ### Limits and work left
@@ -36,7 +37,7 @@ local test instance.
 
 ### Local checks and how to repeat them
 
-`brokkr check` passed. The suite ran 4,382 tests successfully and ignored
+`brokkr check` passed. The suite ran 4,389 tests successfully and ignored
 18. Clippy and release checks for all five binaries passed. No install
 or deployment was run against a live service.
 
@@ -57,6 +58,15 @@ touch events. Switching from a recording pane to Master kept the pane
 transcript separate from the draft. The WebKitGTK check was a separate
 chat smoke test. Playwright WebKit and a physical Android phone have not
 been tested. The owner's phone checks at the end are still open.
+
+The reset fixture showed a 90-minute countdown in the browser and both
+native clients. A timed Firefox run at 320 pixels showed "Still pending"
+at the projected time, then cleared the notice on the next feed update
+with 78% still left on the account. Also checked a missing time and a
+banked credit, including the GPUI strip layout. Two TUI clients shared
+one status request. A desktop without speilegg made none. For the feed
+and timer tests, run `brokkr test -p shepr-usage codex_resets` and
+`brokkr test -p shepr-server codex_reset`.
 
 The native window suite passed with private Xvfb, a local libxdo
 adapter for the missing xdotool executable and the sibling rost audio

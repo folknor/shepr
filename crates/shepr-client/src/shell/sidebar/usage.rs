@@ -1,12 +1,34 @@
 use super::layout::SidebarInputs;
 use crate::shell::presentation::text::{display_width, put_text, truncate_end};
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
-use shepr_protocol::usage::{Health, Reading, Scope, Window};
+use shepr_protocol::usage::{CodexReset, Health, Reading, Scope, Window};
 
-use crate::usage::{Account, merge, remaining_minutes, reply_age, scope_label};
+use crate::usage::{
+    Account, CODEX_RESETS_URL, countdown, merge, remaining_minutes, reply_age, scope_label,
+};
+
 pub(super) struct Panel {
     area: Rect,
     accounts: Vec<Account>,
+    reset: Option<String>,
+}
+
+const SOURCE: &str = "codex-resets.com";
+
+fn reset_label(reset: CodexReset, width: u16) -> String {
+    let kind = if reset.banked { "Banked" } else { "Reset" };
+    match reset.minutes {
+        None => format!("{kind} time pending"),
+        Some(0) => format!("{kind} pending"),
+        Some(minutes) => {
+            let time = countdown(minutes);
+            if reset.banked && display_width("Banked reset in ") + display_width(&time) <= width {
+                format!("Banked reset in {time}")
+            } else {
+                format!("{kind} in {time}")
+            }
+        }
+    }
 }
 
 pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
@@ -50,15 +72,30 @@ pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
     let available = area
         .height
         .saturating_sub(crate::limits::AGENT_PANEL_HEADER_ROWS + 1);
-    let height = available.min(
+    let mut height = available.min(
         accounts
             .iter()
             .fold(0u16, |sum, a| sum.saturating_add(rows_for(&a.reading))),
     );
+    // Preserve the space for real account readings, even in a short terminal.
+    let reset = if available - height >= 2 && area.width > display_width(SOURCE) {
+        inputs
+            .endpoints
+            .iter()
+            .filter(|e| e.state.usable())
+            .find_map(|e| e.snapshot()?.codex_reset)
+            .map(|r| reset_label(r, area.width - 1))
+    } else {
+        None
+    };
+    if reset.is_some() {
+        height += 2;
+    }
     area.height -= height;
     Panel {
         area: Rect::new(area.x, area.bottom(), area.width, height),
         accounts,
+        reset,
     }
 }
 
@@ -129,7 +166,11 @@ fn summary(reading: &Reading) -> String {
 }
 
 impl Panel {
-    pub(super) fn draw(&self, buffer: &mut Buffer, inputs: &SidebarInputs<'_>) {
+    pub(super) fn draw(
+        &self,
+        buffer: &mut Buffer,
+        inputs: &SidebarInputs<'_>,
+    ) -> Option<(Rect, &'static str)> {
         let area = self.area;
         let width = area.width.saturating_sub(1);
         let mut y = area.y;
@@ -180,6 +221,13 @@ impl Panel {
             }
             y += rows;
         }
+        let reset = self.reset.as_ref()?;
+        line(y, SOURCE, inputs.palette.overlay0);
+        line(y + 1, reset, inputs.palette.accent);
+        Some((
+            Rect::new(area.x + 1, y, display_width(SOURCE), 1),
+            CODEX_RESETS_URL,
+        ))
     }
 }
 
@@ -245,6 +293,44 @@ mod tests {
             .expect("shared");
         assert_eq!(row.reading, newest);
         assert_eq!(row.hosts.len(), 2);
+    }
+
+    #[test]
+    fn codex_reset_has_one_source_link_and_leaves_account_limits_alone() {
+        let (mut state, remote) = state_with_remote();
+        let reset = CodexReset {
+            banked: false,
+            minutes: Some(90),
+        };
+        state.edit_endpoint_snapshot(&remote, |s| {
+            s.usage = vec![sample(3, 500)];
+            s.codex_reset = Some(reset);
+        });
+        let frame = state.compose(120, 40).expect("frame");
+        let rows = frame_rows(&frame).join("\n");
+        assert!(rows.contains("left 7d 81% 2h"), "{rows}");
+        assert_eq!(rows.matches(SOURCE).count(), 1);
+        assert!(rows.contains("Reset in 1h 30m"), "{rows}");
+        assert_eq!(frame.hyperlinks(), [CODEX_RESETS_URL]);
+        assert_eq!(
+            frame
+                .cells()
+                .iter()
+                .filter(|c| c.hyperlink == Some(0))
+                .count(),
+            SOURCE.len()
+        );
+
+        state.edit_endpoint_snapshot(&remote, |s| s.codex_reset = None);
+        let frame = state.compose(120, 40).expect("cleared");
+        assert!(frame.hyperlinks().is_empty());
+        let rows = frame_rows(&frame).join("\n");
+        assert!(!rows.contains(SOURCE));
+        assert!(rows.contains("left 7d 81% 2h"));
+        state.edit_endpoint_snapshot(&remote, |s| s.codex_reset = Some(reset));
+        state.mark_endpoint_disconnected(&remote);
+        let frame = state.compose(120, 40).expect("disconnected");
+        assert!(!frame_rows(&frame).join("\n").contains(SOURCE));
     }
 
     #[test]

@@ -23,9 +23,7 @@ pub fn limit(window: &Window, minute: u64) -> (String, Option<u8>, String) {
     let reset = match remaining_minutes(window, minute) {
         None => "?".into(),
         Some(0) => return (label, None, "due".into()),
-        Some(m) if m >= 1440 => format!("{}d {}h", m / 1440, m / 60 % 24),
-        Some(m) if m >= 60 => format!("{}h {}m", m / 60, m % 60),
-        Some(m) => format!("{m}m"),
+        Some(m) => super::countdown(m),
     };
     (label, window.remaining_percent, reset)
 }

@@ -7,6 +7,9 @@ use std::time::Duration;
 /// well above anything a person needs to watch a five-hour window.
 pub(crate) const USAGE_POLL_CADENCE: Duration = Duration::from_secs(5 * 60);
 
+/// Minimum interval for the fleet's shared Codex Resets status request.
+pub(crate) const CODEX_RESETS_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Largest share of the cadence added as jitter to a successful poll's next
 /// due time. Jitter only ever delays, never brings a poll forward.
 pub(crate) const USAGE_POLL_JITTER_PERCENT: u32 = 20;

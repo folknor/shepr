@@ -320,7 +320,7 @@ pub(crate) async fn run(
         Ok(session) => session,
         Err(e) => {
             let _sent = tx.send(error(0, &e.to_string())).await;
-            let _sent = tx.send(crate::usage::snapshot(&[])).await;
+            let _sent = tx.send(crate::usage::snapshot(&[], None)).await;
             return;
         }
     };
@@ -344,14 +344,14 @@ pub(crate) async fn run(
             }
             update=session.next_update()=>{
                 let Ok(Some(update))=update else {
-                    let _sent = tx.send(crate::usage::snapshot(&[])).await;
+                    let _sent = tx.send(crate::usage::snapshot(&[], None)).await;
                     break;
                 };
                 if update.redraw {
-                    let current = session.usage();
+                    let current = (session.usage(), session.codex_reset());
                     if previous_usage.as_ref() != Some(&current) {
-                        accounts.send_replace(shepr_client::usage::master_accounts(&current));
-                        messages.push(crate::usage::snapshot(&current));
+                        accounts.send_replace(shepr_client::usage::master_accounts(&current.0));
+                        messages.push(crate::usage::snapshot(&current.0, current.1));
                         previous_usage = Some(current);
                     }
                     let next=list(&session);

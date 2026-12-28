@@ -1,6 +1,16 @@
 //! Subscription readings. No provider text, paths or credential identifiers.
 use serde::{Deserialize, Serialize};
 
+/// An announced, still pending reset for Codex. This is fleet-wide,
+/// independent of a particular subscription's reported limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexReset {
+    pub banked: bool,
+    /// Whole minutes remaining, rounded up by the reporting host. None
+    /// means no time was given. Zero means the projected time has passed.
+    pub minutes: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Provider {
     Claude,

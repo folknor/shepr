@@ -71,6 +71,7 @@ pub(crate) fn boot(id: &ClientEndpointId) -> shepr_protocol::BootId {
 pub(crate) fn snapshot(id: &ClientEndpointId, revision: u64) -> Box<ClientShellSnapshot> {
     Box::new(ClientShellSnapshot {
         usage: Vec::new(),
+        codex_reset: None,
         boot_id: boot(id),
         revision: counter_at(revision),
         restore_notice: None,

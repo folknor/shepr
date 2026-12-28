@@ -46,8 +46,9 @@ pub(crate) enum Refusal {
 }
 
 /// A Retry-After hint, already validated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum RetryAfter {
+    #[default]
     None,
     /// A positive delay, clamped to [`RETRY_AFTER_MAX`].
     Delay(Duration),
@@ -62,7 +63,7 @@ fn valid_header_value(value: &[u8]) -> bool {
             .all(|&byte| byte == b' ' || byte.is_ascii_graphic())
 }
 
-fn retry_after(value: Option<&str>, now: SystemTime) -> RetryAfter {
+pub(super) fn retry_after(value: Option<&str>, now: SystemTime) -> RetryAfter {
     let Some(value) = value else {
         return RetryAfter::None;
     };
@@ -112,6 +113,23 @@ fn build(request: &Request, user_agent: &str, url: &str) -> Option<straumr_http:
     Some(get)
 }
 
+/// Apply the same transport bounds to provider requests and public data.
+/// Callers construct their own requests so public endpoints get no login.
+pub(super) fn send(
+    get: straumr_http::Request,
+    scheme_policy: SchemePolicy,
+) -> Result<straumr_http::BlockingResponse, straumr_http::Error> {
+    let config = Config {
+        scheme_policy,
+        total_timeout: REQUEST_BUDGET,
+        wire_limit: WireBytes(MAX_RESPONSE_BODY_BYTES),
+        body_limit: MAX_RESPONSE_BODY_BYTES,
+        decode: false,
+        ..Config::default()
+    };
+    BlockingClient::try_new(config)?.send(get)
+}
+
 pub(crate) fn fetch(
     request: &Request,
     user_agent: &str,
@@ -135,15 +153,7 @@ pub(crate) fn fetch(
     let Some(get) = build(request, user_agent, url) else {
         return Outcome::Refused(Refusal::InvalidHeaderValue);
     };
-    let config = Config {
-        scheme_policy,
-        total_timeout: REQUEST_BUDGET,
-        wire_limit: WireBytes(MAX_RESPONSE_BODY_BYTES),
-        body_limit: MAX_RESPONSE_BODY_BYTES,
-        decode: false,
-        ..Config::default()
-    };
-    let response = match BlockingClient::try_new(config).and_then(|client| client.send(get)) {
+    let response = match send(get, scheme_policy) {
         Ok(response) => response,
         Err(error) => return Outcome::Failed(failure(&error)),
     };

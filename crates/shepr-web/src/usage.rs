@@ -1,12 +1,16 @@
-//! Display only the merged account names and readings. The identity used
+//! Display the merged account names, readings and any announced reset. The identity used
 //! for merging stays on the host, even when several logins share a label.
 use serde_json::{Value, json};
-use shepr_client::usage::{Account, limit, reply_age};
-use shepr_protocol::usage::Health;
+use shepr_client::usage::{Account, limit, reply_age, reset_notice};
+use shepr_protocol::usage::{CodexReset, Health};
 
-pub(super) fn snapshot(accounts: &[Account]) -> Value {
+pub(super) fn snapshot(accounts: &[Account], reset: Option<CodexReset>) -> Value {
     let rows: Vec<_> = accounts.iter().map(account).collect();
-    json!({"type":"usage", "accounts":rows})
+    let notice = reset.map(|reset| {
+        let (title, when) = reset_notice(reset);
+        json!({"title":title, "when":when})
+    });
+    json!({"type":"usage", "accounts":rows, "codexReset":notice})
 }
 
 fn account(a: &Account) -> Value {
@@ -34,6 +38,22 @@ fn account(a: &Account) -> Value {
 mod tests {
     use super::*;
     use shepr_protocol::usage::{Provider, Reading, Scope, Window};
+
+    #[test]
+    fn codex_reset_can_appear_and_clear_without_an_account_change() {
+        let notice = CodexReset {
+            banked: true,
+            minutes: Some(30),
+        };
+        let shown = snapshot(&[], Some(notice));
+        assert_eq!(
+            shown["codexReset"],
+            json!({"title":"Codex banked reset","when":"in 30m"})
+        );
+        let cleared = snapshot(&[], None);
+        assert_eq!(cleared["codexReset"], Value::Null);
+        assert_eq!(cleared["accounts"], shown["accounts"]);
+    }
 
     #[test]
     fn only_current_unexpired_limits_reach_the_browser() {
@@ -71,6 +91,6 @@ mod tests {
         assert_eq!(due["windows"][0]["reset"], "due");
         a.reading.health = Health::Stale;
         assert_eq!(account(&a)["windows"], json!([]));
-        assert_eq!(snapshot(&[])["accounts"], json!([]));
+        assert_eq!(snapshot(&[], None)["accounts"], json!([]));
     }
 }

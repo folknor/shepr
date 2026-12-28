@@ -486,6 +486,7 @@ impl Desktop {
                             rail.child(usage::usage(
                                 self.shortcut_label("limits"),
                                 &self.display.accounts,
+                                self.display.codex_reset,
                                 style,
                                 self.scrolls.entry(Widget::Usage).or_default(),
                                 cx,
@@ -501,6 +502,7 @@ impl Desktop {
                 Widget::Usage => d.child(usage::usage(
                     self.shortcut_label("limits"),
                     &self.display.accounts,
+                    self.display.codex_reset,
                     style,
                     self.scrolls.entry(widget).or_default(),
                     cx,

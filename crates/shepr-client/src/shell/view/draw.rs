@@ -59,15 +59,16 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
         );
     }
     let inputs = sidebar_inputs(state, view.selected.as_ref());
-    match &view.sidebar {
-        SidebarView::Hidden => {}
+    let link = match &view.sidebar {
+        SidebarView::Hidden => None,
         SidebarView::Collapsed(sidebar) => {
             endpoint_sidebar::draw_collapsed(&mut buffer, sidebar, &inputs);
+            None
         }
         SidebarView::Expanded(sidebar) => {
-            endpoint_sidebar::draw_expanded(&mut buffer, sidebar, &inputs);
+            endpoint_sidebar::draw_expanded(&mut buffer, sidebar, &inputs)
         }
-    }
+    };
     if let Some(placeholder) = &view.placeholder {
         put_text(
             &mut buffer,
@@ -84,6 +85,9 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
     // `buffer` came from `Buffer::empty` and was only drawn into, so its cells match its
     // area; a refusal keeps the last frame on screen like an unpaired surface does.
     let mut frame = Canvas::from_buffer(&buffer).ok()?;
+    if let Some((rect, url)) = link {
+        frame.link(rect, url);
+    }
     if let Some(surface) = state
         .presentation
         .surfaces

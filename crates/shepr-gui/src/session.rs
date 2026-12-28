@@ -49,6 +49,7 @@ pub(super) struct Surface {
 pub(super) struct Display {
     pub nav: Arc<crate::sidebar::Navigation>,
     pub accounts: Arc<Vec<shepr_client::usage::Account>>,
+    pub codex_reset: Option<shepr_protocol::usage::CodexReset>,
     pub split_cursor: Option<shepr_protocol::PaneSurfaceSplitDirection>,
     pub surface: Option<Arc<Surface>>,
     parked: Option<Arc<Surface>>,
@@ -303,6 +304,7 @@ async fn drive(
                         master.retain(|_, (target, _)| display.nav.machines.iter()
                             .any(|m| m.target.as_ref() == Some(target)));
                         display.accounts = Arc::new(session.usage());
+                        display.codex_reset = session.codex_reset();
                         fleet = Some(key);
                         changed = true;
                     }

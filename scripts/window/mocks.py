@@ -32,7 +32,7 @@ def write(path, value):
     path.write_text(value if isinstance(value, str) else json.dumps(value))
 
 
-def quotas(accounts):
+def quotas(accounts, scheduled):
     sources = []
     for index, account in enumerate(accounts):
         provider = account["provider"]
@@ -63,8 +63,31 @@ def quotas(accounts):
         )
     write("state/shepr-dev/usage-sources.json", {"version": 1, "sources": sources})
 
+    announcement = None
+    if scheduled is not None:
+        when = None
+        if "seconds" in scheduled:
+            at = time.time() + scheduled["seconds"]
+            when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+        announcement = dict(status="scheduled", reset_type=scheduled.get("kind", "regular"), scheduled_for=when)
+
     class Usage(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/https://codex-resets.com/api/v1/status":
+                for name in ("Authorization", "ChatGPT-Account-Id", "Cookie"):
+                    assert name not in self.headers, name
+                if self.headers.get("If-None-Match") == '"schedule"':
+                    self.send_response(304)
+                    self.end_headers()
+                    return
+                data = dict(scheduled_reset=announcement, latest_reset={"id": "old"},
+                            active_watch={"level": "strong", "reset_chance_percent": 99})
+                self.send_response(200)
+                self.send_header("ETag", '"schedule"')
+                self.send_header("Cache-Control", "public, max-age=14400, s-maxage=60")
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(meta={"api_version": "v1"}, data=data)).encode())
+                return
             token = self.headers["Authorization"].split()[-1]
             account = accounts[int(token.removeprefix("fixture-"))]
             reset = int(time.time()) + account.get("reset", 3600)
@@ -88,10 +111,9 @@ def quotas(accounts):
             self.end_headers()
             self.wfile.write(json.dumps(account.get("body", data)).encode())
 
-    if accounts:
-        server = http.server.HTTPServer(("127.0.0.1", 0), Usage)
-        os.environ["SHEPR_DEV_USAGE_PORT"] = str(server.server_port)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    server = http.server.HTTPServer(("127.0.0.1", 0), Usage)
+    os.environ["SHEPR_DEV_USAGE_PORT"] = str(server.server_port)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
 def restore_fixture(commands=()):
@@ -143,7 +165,7 @@ def setup(scene):
         write(".gemini/antigravity-cli/antigravity-oauth-token", "fixture")
     if scene.get("restore"):
         restore_fixture()
-    quotas(scene.get("accounts", []))
+    quotas(scene.get("accounts", []), scene.get("codex_reset"))
     if "browser" not in scene:
         microphone(scene)
 

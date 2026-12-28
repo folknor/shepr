@@ -907,6 +907,7 @@ impl HeadlessServer {
 
         shepr_protocol::ClientShellSnapshot {
             usage: app.usage_readings().to_vec(),
+            codex_reset: app.codex_reset(),
             boot_id: boot_id.clone(),
             revision,
             restore_notice: app.restore_notice().cloned(),

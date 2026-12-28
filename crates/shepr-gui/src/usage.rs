@@ -6,9 +6,9 @@ use crate::{
 };
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 pub(super) use shepr_client::usage::master_accounts;
-use shepr_client::usage::{Account, limit, reply_age};
+use shepr_client::usage::{Account, CODEX_RESETS_URL, limit, reply_age, reset_notice};
 use shepr_layout::Style;
-use shepr_protocol::usage::Health;
+use shepr_protocol::usage::{CodexReset, Health, Provider};
 
 fn urgent(h: Health) -> bool {
     matches!(
@@ -65,13 +65,39 @@ fn explanation(health: Health) -> String {
     format!("{}. {advice}", health.message())
 }
 
-fn details(a: &Account, style: Style) -> Div {
+fn reset_banner(reset: CodexReset, style: Style, id: &'static str) -> impl IntoElement {
+    let (title, when) = reset_notice(reset);
+    div()
+        .id(id)
+        .flex_none()
+        .py(px(4.))
+        .role(gpui::Role::Link)
+        .aria_label(format!("{title} {when} from Codex Resets"))
+        .cursor_pointer()
+        .hover(move |d| d.bg(rgb(style.hover)))
+        .child(
+            line()
+                .flex_wrap()
+                .justify_between()
+                .gap_y_0()
+                .child(div().font_weight(FontWeight::BOLD).child(title))
+                .child(div().text_color(rgb(style.working)).child(when)),
+        )
+        .child(muted(style).underline().child("codex-resets.com"))
+        .on_click(|_, _, cx| cx.open_url(CODEX_RESETS_URL))
+}
+
+fn details(a: &Account, style: Style, reset: Option<CodexReset>) -> Div {
     let sample = &a.reading;
     let mut body = div()
         .py_2()
         .border_t_1()
         .border_color(rgb(0x34404e))
-        .child(div().font_weight(FontWeight::BOLD).child(a.label.clone()));
+        .child(div().font_weight(FontWeight::BOLD).child(a.label.clone()))
+        .when_some(
+            reset.filter(|_| sample.provider == Provider::Codex),
+            |d, reset| d.child(reset_banner(reset, style, "codex-reset-detail")),
+        );
     for (host, health) in &a.hosts {
         body = body.child(
             div()
@@ -213,6 +239,7 @@ pub(super) fn relocate(index: usize, old: &[Account], new: &[Account]) -> Option
 pub(super) fn usage(
     shortcut: String,
     accounts: &std::sync::Arc<Vec<Account>>,
+    reset: Option<CodexReset>,
     style: Style,
     scroll: &gpui::ScrollHandle,
     cx: &gpui::Context<'_, Desktop>,
@@ -243,6 +270,9 @@ pub(super) fn usage(
                     .child("LIMITS LEFT")
                     .child(shortcut),
             )
+        })
+        .when_some(reset, |d, reset| {
+            d.child(reset_banner(reset, style, "codex-reset"))
         })
         .children(accounts.iter().enumerate().map(|(i, a)| {
             let shown = std::sync::Arc::clone(accounts);
@@ -323,7 +353,7 @@ impl Desktop {
                     .id(("usage-detail", index))
                     .track_scroll(&self.usage_scroll)
                     .overflow_y_scroll()
-                    .child(details(account, style)),
+                    .child(details(account, style, self.display.codex_reset)),
             )
             .child(muted(style).flex_none().child("Up / Down   Switch account"));
         root.child(

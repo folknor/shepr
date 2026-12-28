@@ -9,7 +9,7 @@
 //! panes, workspaces or clients. The server hands it discovered sources and
 //! whether anyone is attached, and reads back [`UsageSnapshot`]s.
 //!
-//! The endpoints are undocumented. Every shape is read leniently and every
+//! The account endpoints are undocumented. Every shape is read leniently and every
 //! missing value stays unknown: a missing percent is never zero, a missing
 //! flag is never false, and a window absent from a newer response is
 //! withdrawn rather than carried over.
@@ -19,6 +19,8 @@
 pub mod agy;
 mod claude_api;
 mod codex_api;
+/// Public, scheduled Codex resets, independent of account credentials.
+pub mod codex_resets;
 mod credentials;
 mod limits;
 mod model;

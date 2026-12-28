@@ -206,6 +206,19 @@ reports and login advice. **Ctrl+Shift+Y** opens details even if the
 layout hides usage, unless bound in client.toml. Up and Down switch
 accounts, Page Up and Page Down scroll details and Escape closes them.
 
+An announced Codex reset appears once above the accounts and in Codex
+details. The expanded terminal sidebar shows it below the accounts when
+two rows are free. A banked reset grants a credit. The countdown uses
+speilegg's clock and leaves each account's own limits and timers alone.
+"Time pending" means the announcement gave no time. "Still pending"
+means the projected time passed while the announcement remains active.
+
+While clients are attached, speilegg checks the public status from
+[Codex Resets](https://codex-resets.com) for the whole fleet. It sends
+no account details or login credentials. The notice clears when the
+announcement clears, the check fails or speilegg disconnects. Forecasts
+and completed resets stay hidden.
+
 A single account shows just the provider, such as Codex. With several,
 the name includes a connected machine, such as Claude bygg. For a shared
 account the clients prefer the machine with the fewest accounts of that

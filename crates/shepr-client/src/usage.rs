@@ -2,7 +2,33 @@
 //! current snapshots so a disconnect or login change removes membership.
 mod master;
 pub use master::{limit, master_accounts};
-use shepr_protocol::usage::{Health, Provider, Reading, Scope, Window};
+use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
+
+pub const CODEX_RESETS_URL: &str = "https://codex-resets.com";
+
+pub(crate) fn countdown(minutes: u64) -> String {
+    match minutes {
+        m if m >= 1440 => format!("{}d {}h", m / 1440, m / 60 % 24),
+        m if m >= 60 => format!("{}h {}m", m / 60, m % 60),
+        m => format!("{m}m"),
+    }
+}
+
+/// The provider's rolling limits and this public announcement have
+/// independent clocks. A banked reset grants a credit.
+pub fn reset_notice(reset: CodexReset) -> (&'static str, String) {
+    let title = if reset.banked {
+        "Codex banked reset"
+    } else {
+        "Codex reset"
+    };
+    let when = match reset.minutes {
+        None => "Time pending".into(),
+        Some(0) => "Still pending".into(),
+        Some(m) => format!("in {}", countdown(m)),
+    };
+    (title, when)
+}
 
 /// One client's merged view. The entire newest sample wins, including
 /// withdrawals. Keep failures on individual machines visible.
@@ -15,6 +41,13 @@ pub struct Account {
 }
 
 impl crate::WindowSession {
+    pub fn codex_reset(&self) -> Option<CodexReset> {
+        self.endpoints().find_map(|e| {
+            e.target?;
+            e.snapshot?.codex_reset
+        })
+    }
+
     /// Current subscription limits across all connected machines.
     pub fn usage(&self) -> Vec<Account> {
         merge(self.endpoints().filter_map(|e| {
@@ -162,6 +195,24 @@ pub fn scope_label(scope: Scope) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reset_never_claims_a_refill_when_the_countdown_ends() {
+        for (minutes, expected) in [
+            (Some(1620), "in 1d 3h"),
+            (Some(90), "in 1h 30m"),
+            (Some(1), "in 1m"),
+            (Some(0), "Still pending"),
+            (None, "Time pending"),
+        ] {
+            let (title, when) = reset_notice(CodexReset {
+                banked: false,
+                minutes,
+            });
+            assert_eq!(title, "Codex reset");
+            assert_eq!(when, expected);
+        }
+    }
 
     fn claude(id: Option<u8>) -> Reading {
         Reading {

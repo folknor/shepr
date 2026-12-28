@@ -91,8 +91,16 @@ def usage():
                "online", "text:37%", "tap:Master", "tree", "turns:0")
     assert 'button "Usage" [pressed]' in tree and "Keep my draft" in tree, tree
     assert "Resets in" in tree and "speilegg" in tree, tree
+    assert "codex-resets.com" not in tree, tree
     for label in ["Claude 5h", "Codex 5h", "agy Gemini 5h"]:
         assert tree.count(f'progressbar "{label} remaining"') == 1, tree
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        path = Path(directory) / "reset.toml"
+        path.write_text('accounts=[{provider="codex",used=22}]\ncodex_reset={seconds=5400}\n')
+        tree = run("--scenario", path, "--size", "320x640", "tap:Usage",
+                   "text:Codex reset", "text:in 1h 30m", "text:78%", "tree",
+                   "offline", "text:Waiting for readings", "tree")
+        assert tree.count('link "codex-resets.com"') == 1, tree
 
 
 def follow():

@@ -35,6 +35,7 @@ use shepr_termio::text_editor::TextEditor;
 pub(in crate::shell) fn snapshot() -> ClientShellSnapshot {
     ClientShellSnapshot {
         usage: Vec::new(),
+        codex_reset: None,
         boot_id: crate::tests::test_boot_id("boot-1"),
         restore_notice: None,
         session_save_status: shepr_protocol::SessionSaveStatus::Ready,

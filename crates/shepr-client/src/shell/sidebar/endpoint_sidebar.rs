@@ -175,7 +175,7 @@ pub(in crate::shell) fn draw_expanded(
     buffer: &mut Buffer,
     view: &ExpandedSidebarView,
     inputs: &SidebarInputs<'_>,
-) {
+) -> Option<(Rect, &'static str)> {
     let config = inputs.config;
     let palette = inputs.palette;
     let single_endpoint = inputs.single_endpoint();
@@ -314,10 +314,9 @@ pub(in crate::shell) fn draw_expanded(
             Style::default().fg(palette.overlay0),
         );
     }
-    if let Some(panel) = &view.agents {
-        panel.usage.draw(buffer, inputs);
-        crate::shell::sidebar::endpoint_agents::draw_agent_panel(buffer, panel, inputs);
-    }
+    let panel = view.agents.as_ref()?;
+    crate::shell::sidebar::endpoint_agents::draw_agent_panel(buffer, panel, inputs);
+    panel.usage.draw(buffer, inputs)
 }
 
 /// Draws the expanded sidebar's row for the machine at `endpoint` in `inputs.endpoints`.
