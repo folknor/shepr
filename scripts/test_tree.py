@@ -22,8 +22,9 @@ def clear(directory):
 
 def main():
     target = ROOT / "target"
-    base = target / "t"
-    for directory in (target, base):
+    # A linked target can serve several checkouts. Match shepr-test-support.
+    base = ROOT / ".local/test-scratch" if target.is_symlink() else target / "t"
+    for directory in (base.parent, base):
         try:
             mode = directory.lstat().st_mode
         except FileNotFoundError:

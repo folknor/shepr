@@ -9,7 +9,7 @@
 //!   that spawns a host program; each is marked at its site, and
 //!   `brokkr.toml`'s host-program textlints hold the rest.
 //! - Scratch files live in a [`ScratchDir`]: a private directory under the
-//!   project's build tree, cleared when it is handed out. Never the host's
+//!   project's scratch root, cleared when it is handed out. Never the host's
 //!   temp directory (`clippy.toml` bans `std::env::temp_dir` with no escape),
 //!   never a fixed or shared path, and never anything under the real `$HOME`.
 //! - A test that changes the process environment, or reads a variable (or the
@@ -42,7 +42,8 @@
 //! # Where scratch trees live
 //!
 //! Every tree is a direct child of [`scratch_base`] in the workspace's
-//! target/t directory. Its name is a fixed-width
+//! target/t directory, or .local/test-scratch when target is a symlink.
+//! Its name is a fixed-width
 //! digest of three things: the test executable's identity (its file stem
 //! without cargo's build hash, with the test's name when the process was
 //! started for one exact test), this process's slot, and the caller's label
@@ -165,8 +166,14 @@ fn base() -> &'static Base {
             .join("../..")
             .canonicalize()
             .expect("resolve workspace root");
+        // A linked target can serve several checkouts. Match scripts/test_tree.py.
+        let components = if workspace.join("target").is_symlink() {
+            [".local", "test-scratch"]
+        } else {
+            ["target", "t"]
+        };
         let mut path = workspace;
-        for component in ["target", "t"] {
+        for component in components {
             path.push(component);
             std::fs::create_dir_all(&path).expect("create test scratch");
             assert!(

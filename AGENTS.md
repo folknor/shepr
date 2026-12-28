@@ -328,7 +328,8 @@ and release never talk to each other's server.
   Use `ScratchDir::socket_root` or `shepr_test_support::socket_route` for
   sockets and runtime roots. Finish child socket use before the test process
   exits. Keep other paths physical.
-- Each checkout uses its own target/t. A full `brokkr check` clears it before
+- Each checkout uses its own target/t, or .local/test-scratch when target
+  is a symlink. A full `brokkr check` clears it before
   tests and leaves the results for inspection, including on failure. A live
   scratch user blocks the clear. Direct tests, `brokkr test` and the tmploop
   profile only clear individual trees as they claim them.

@@ -761,6 +761,7 @@ command = "python3 scripts/test_tree.py"
 expect = "test scratch cleared"
 match = "last-line"
 stage = "pre-test"
+writes = true
 
 [[script_check]]
 name = "cited-paths"
@@ -854,6 +855,7 @@ stage = "background"
 [[script_check]]
 name = "agent-asset-tests"
 command = "python3 scripts/check_agent_asset_tests.py"
+writes = true
 expect = "agent asset tests ok"
 match = "last-line"
 stage = "pre-test"
