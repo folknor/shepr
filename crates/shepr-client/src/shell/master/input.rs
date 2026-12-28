@@ -8,12 +8,17 @@ impl ClientShellState {
         self.release_input_leases(outcome, &mut Default::default());
         self.pointer.reset_for_projection();
         self.mouse_selection.clear();
-        let chat = self.chat.get_or_insert_with(|| {
-            Box::new(Chat {
-                draft: TextEditor::multiline(),
-                ..Default::default()
+        let chat = self.chat.get_or_insert_with(Chat::closed);
+        // The chat asks for itself. A late answer to the button has another serial.
+        if matches!(
+            chat.pending,
+            Some(Pending {
+                request: Request::Glance,
+                ..
             })
-        });
+        ) {
+            chat.pending = None;
+        }
         chat.open = true;
         chat.refresh(self.now);
         outcome.repaint = true;
@@ -125,6 +130,8 @@ impl Chat {
         self.open = false;
         self.follow = None;
         self.poll = None;
+        // Leaving drops a question in flight, so the button asks at once.
+        self.asked = false;
         self.painted = Painted::default();
         if !self.writing() {
             self.pending = None;

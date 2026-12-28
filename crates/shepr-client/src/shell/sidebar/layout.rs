@@ -144,6 +144,7 @@ pub(in crate::shell) struct SidebarInputs<'a> {
     /// The per-host colours derived from the host terminal's colours, if any.
     pub(in crate::shell) host_pills: Option<&'a shepr_term::host_tint::HostPillPalette>,
     pub(in crate::shell) master_open: bool,
+    pub(in crate::shell) master: crate::shell::master::MasterStatus,
 }
 
 impl SidebarInputs<'_> {
@@ -901,6 +902,7 @@ mod tests {
             drop_indicator_row: None,
             host_pills: state.host_pills.as_ref(),
             master_open: false,
+            master: crate::shell::master::MasterStatus::Unconfigured,
         }
     }
 

@@ -49,6 +49,7 @@ pub(super) fn sidebar_inputs<'a>(
         drop_indicator_row,
         host_pills: state.host_pills.as_ref(),
         master_open: state.master_open(),
+        master: state.master_status(),
     }
 }
 

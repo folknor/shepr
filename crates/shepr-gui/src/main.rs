@@ -242,7 +242,7 @@ impl Render for Desktop {
         let plan = Plan::for_view(
             compact.as_ref().unwrap_or(&self.layout),
             frame.size,
-            !self.display.accounts.is_empty(),
+            usage::shown(&self.display.accounts, self.display.codex_reset),
             !self.dismissed_startup && !self.display.startup.is_empty(),
             self.master.open,
         );
@@ -444,7 +444,8 @@ impl Desktop {
         let mut startup = true;
         // In the default column let GPUI measure the wrapped limits and
         // give the remaining height to the list. Custom Lua sizes stand.
-        let stacked = self.live.is_default() && !self.display.accounts.is_empty();
+        let stacked = self.live.is_default()
+            && usage::shown(&self.display.accounts, self.display.codex_reset);
         for (widget, mut bounds) in plan.widgets {
             if stacked && widget == Widget::Usage {
                 continue;

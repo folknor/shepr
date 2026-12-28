@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-// Terminal Master uses the existing fleet connection only while visible.
+// Terminal Master uses the existing fleet connection. A closed chat only asks for the state
+// its button shows.
+pub(crate) const MASTER_GLANCE: Duration = Duration::from_secs(10);
 pub(crate) const MASTER_IDLE: Duration = Duration::from_secs(2);
 pub(crate) const MASTER_STREAM: Duration = Duration::from_millis(200);
 pub(crate) const MASTER_REPLY: Duration = Duration::from_secs(20);

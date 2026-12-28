@@ -318,8 +318,8 @@ reset time is unknown. A verified account without current figures shows a
 short reason. A figure from a Claude reply also shows its age and can repeat
 an account, since a token does not say whose it is. A red row names a login
 to fix, such as `Claude bygg: sign in`. A machine with no login file, no agy
-or a token that cannot report limits is left out here. The native window and
-web client list those with the reason. In a short sidebar a count such as
+or a token that cannot report limits is left out here. The native window's
+details and the web client give the reason. In a short sidebar a count such as
 `+2` stands for what did not fit.
 
 ## Sidebar layouts: [ui.sidebar.agents] and [ui.sidebar.spaces]

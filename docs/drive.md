@@ -163,7 +163,9 @@ settings against the target again before starting.
 
 Click Master at the top of the sidebar (M when it is collapsed) or press
 Ctrl+A then m. Change `master` under `[keys]` in `client.toml` to choose
-another shortcut. The chat opens beside the sidebar. Click Master again
+another shortcut. The button shows whether Master is idle, working or
+waiting for an approval. While the chat is closed the TUI asks every ten
+seconds, so a short turn can pass unseen. The chat opens beside the sidebar. Click Master again
 or press Esc to close it. Clicking a connected machine, a workspace or an
 agent closes the chat and goes there. The rest of the sidebar waits until
 the chat is closed. A terminal too narrow or too short for both gives the

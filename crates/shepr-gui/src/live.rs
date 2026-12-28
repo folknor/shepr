@@ -481,7 +481,7 @@ impl Desktop {
             let plan = layout::Plan::new(
                 &self.layout,
                 self.live.viewport,
-                !self.display.accounts.is_empty(),
+                crate::usage::shown(&self.display.accounts, self.display.codex_reset),
                 !self.dismissed_startup && !self.display.startup.is_empty(),
             );
             if !plan.widgets.iter().any(|(widget, bounds)| {

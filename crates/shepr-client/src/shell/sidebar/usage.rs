@@ -3,7 +3,7 @@
 //! owner takes one row naming the provider and the machine.
 
 use super::layout::SidebarInputs;
-use crate::limits::{USAGE_LOW_PERCENT, USAGE_MIN_AGENT_ROWS};
+use crate::limits::USAGE_MIN_AGENT_ROWS;
 use crate::shell::palette::Palette;
 use crate::shell::presentation::text::{display_width, put_right_text, put_text, truncate_end};
 use ratatui::{
@@ -11,11 +11,9 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
 };
-use shepr_protocol::usage::{CodexReset, Health, Scope, Window};
+use shepr_protocol::usage::CodexReset;
 
-use crate::usage::{
-    Account, CODEX_RESETS_URL, countdown, limit, merge, remaining_minutes, reply_age,
-};
+use crate::usage::{Account, CODEX_RESETS_URL, Figure, Standing, countdown, login_problem, merge};
 
 pub(super) struct Panel {
     area: Rect,
@@ -86,21 +84,6 @@ fn reset_label(reset: CodexReset, width: u16) -> String {
     }
 }
 
-/// What the owner has to do about a login that stopped working. `None` for a health that
-/// is not a broken login. The token helper runs only once the saved login is missing or
-/// expired, so signing in is the remedy for its failure too.
-fn remedy(health: Health) -> Option<&'static str> {
-    Some(match health {
-        Health::Expired | Health::Rejected | Health::LoggedOut | Health::ClaudeHelperFailed => {
-            "sign in"
-        }
-        Health::Denied => "denied",
-        Health::Unreadable => "unreadable",
-        Health::InvalidFile => "bad login",
-        _ => return None,
-    })
-}
-
 /// Replaces the provider in `text` by its first letters when the whole does not fit, so the
 /// machine that tells two accounts apart stays readable.
 fn fit(account: &Account, text: String, width: u16) -> String {
@@ -111,90 +94,26 @@ fn fit(account: &Account, text: String, width: u16) -> String {
     }
 }
 
-fn window_tag(window: &Window) -> String {
-    let scope = match window.scope {
-        Scope::Main => "",
-        Scope::Gemini => "Gem",
-        Scope::ThirdParty => "3p",
-        Scope::Opus => "Opus",
-        Scope::Sonnet => "Sonnet",
-        Scope::Other => "other",
+fn line(figure: Figure) -> Line {
+    let tone = match figure.left {
+        None => Tone::Muted,
+        Some(_) if figure.low() => Tone::Bad,
+        Some(_) => Tone::Good,
     };
-    let period = match window.seconds {
-        Some(604_800) => "week".to_owned(),
-        Some(s) if s >= 3600 => format!("{}h", s / 3600),
-        _ => String::new(),
-    };
-    format!("{scope} {period}").trim().to_owned()
-}
-
-fn figure(window: &Window, minute: u64, tagged: bool) -> Line {
-    let (_, left, _) = limit(window, minute);
-    let right = match remaining_minutes(window, minute) {
-        None => "?".to_owned(),
-        Some(0) => "due".to_owned(),
-        Some(m) if m < 60 => format!("{m}m"),
-        Some(m) => format!("{}h", m / 60),
-    };
-    let mut middle = if tagged {
-        window_tag(window)
-    } else {
-        String::new()
-    };
-    if let Some(age) = reply_age(window, minute) {
-        if !middle.is_empty() {
-            middle.push(' ');
-        }
-        middle.push_str(&age);
-    }
+    let age = figure.age.unwrap_or_default();
     Line {
-        left: left.map_or_else(|| "?".into(), |p| format!("{p}%")),
-        tone: match left {
-            None => Tone::Muted,
-            Some(p) if p <= USAGE_LOW_PERCENT => Tone::Bad,
-            Some(_) => Tone::Good,
-        },
-        middle,
-        right,
+        left: figure.left.map_or_else(|| "?".into(), |p| format!("{p}%")),
+        tone,
+        middle: format!("{} {age}", figure.tag).trim().to_owned(),
+        right: figure.reset,
     }
 }
 
 fn entry(account: &Account, width: u16) -> Option<Entry> {
-    let reading = &account.reading;
-    let verified = reading.identity.is_some();
-    let reason = match reading.health {
-        // Windows outlive a failure, so only a current reading may show its figures.
-        Health::Current if !reading.windows.is_empty() => None,
-        Health::Current if verified => Some("no limits reported".to_owned()),
-        Health::Pending if verified => Some("checking".to_owned()),
-        // The warning row says it, unless another machine still reports the account.
-        health if remedy(health).is_some() => {
-            if !verified || !account.hosts.iter().any(|(_, h)| *h == Health::Current) {
-                return None;
-            }
-            Some("updating".to_owned())
-        }
-        Health::Current
-        | Health::Pending
-        | Health::Missing
-        | Health::InstallAgy
-        | Health::NoReplySource
-        | Health::AwaitingReply
-        | Health::ApiKey
-        | Health::MissingProfileScope => return None,
-        health if verified => Some(health.message()),
-        _ => return None,
-    };
-    let rows = match reason {
-        Some(reason) => vec![Line::text(reason, Tone::Muted)],
-        None => reading
-            .windows
-            .iter()
-            .map(|w| {
-                let tagged = reading.windows.len() > 1 || w.scope != Scope::Main;
-                figure(w, reading.minute, tagged)
-            })
-            .collect(),
+    let rows = match account.standing() {
+        Standing::Figures(figures) => figures.into_iter().map(line).collect(),
+        Standing::Reason(reason) => vec![Line::text(reason, Tone::Muted)],
+        Standing::Nothing => return None,
     };
     Some(Entry {
         name: fit(account, account.label.clone(), width),
@@ -206,7 +125,7 @@ fn warnings(accounts: &[Account], width: u16) -> Vec<String> {
     let mut out = Vec::new();
     for account in accounts {
         for (host, health) in &account.hosts {
-            if let Some(remedy) = remedy(*health) {
+            if let Some(remedy) = login_problem(*health) {
                 let text = format!("{} {host}: {remedy}", account.provider());
                 let text = fit(account, text, width);
                 if !out.contains(&text) {
@@ -384,7 +303,7 @@ mod tests {
     use super::*;
     use crate::endpoint::ClientEndpointId;
     use crate::shell::tests::{frame_rows, state_with_remote};
-    use shepr_protocol::usage::{Provider, Reading};
+    use shepr_protocol::usage::{Health, Provider, Reading, Scope, Window};
 
     fn sample(id: u8, at: u64) -> Reading {
         Reading {
@@ -537,10 +456,14 @@ mod tests {
             remaining_percent: Some(9),
             ..r.windows[0].clone()
         });
-        let rows = planned(&[("a", std::slice::from_ref(&r))], 24, 9);
+        let hosts = [("a", std::slice::from_ref(&r))];
+        let rows = planned(&hosts, 24, 9);
         assert_eq!(rows, ["Claude||", "81%|week 9m ago|2h", "9%|5h now|2h"]);
-        assert_eq!(figure(&r.windows[1], 10, true).tone, Tone::Bad);
-        assert_eq!(figure(&r.windows[0], 10, true).tone, Tone::Good);
+        let tones: Vec<_> = plan(&merge(hosts.into_iter()), 24, 9)
+            .iter()
+            .map(|l| l.tone)
+            .collect();
+        assert_eq!(tones, [Tone::Name, Tone::Good, Tone::Bad]);
     }
 
     #[test]

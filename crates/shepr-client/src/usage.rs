@@ -1,8 +1,10 @@
 //! All clients consume the same online account set. Rebuild from the
 //! current snapshots so a disconnect or login change removes membership.
 mod master;
+mod summary;
 pub use master::{limit, master_accounts};
 use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
+pub use summary::{Figure, Standing, login_problem};
 
 pub const CODEX_RESETS_URL: &str = "https://codex-resets.com";
 

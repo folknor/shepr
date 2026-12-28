@@ -482,7 +482,64 @@ fn lost_send_disables_resubmission_and_a_late_reply_cannot_clear_the_draft() {
 }
 
 #[test]
-fn a_known_rejection_restores_the_draft_and_leaving_master_stops_polls() {
+fn a_closed_chat_asks_for_its_state_only_and_never_touches_the_page() {
+    let (mut state, _) = state_with_machines(&[machine_named("Speilegg", "test.invalid")]);
+    let button = |state: &mut ClientShellState| draw(state).lines().next().unwrap_or("").to_owned();
+    assert!(button(&mut state).contains("checking"));
+    // Asked before the chat was ever opened, then at the interval.
+    assert_eq!(step(&mut state), Some(Command::Status));
+    assert!(reply(&mut state, status(3, State::Working)).is_none());
+    assert!(button(&mut state).contains("working"));
+    assert_eq!(state.master_deadline(), Some(state.now + MASTER_GLANCE));
+    state.now += MASTER_GLANCE;
+    assert_eq!(step(&mut state), Some(Command::Status));
+    let late = pending_id(&state);
+    let chat = state.chat.as_ref().expect("chat");
+    assert!(chat.summary.is_none() && !chat.ready && !state.master_open());
+
+    // Opening asks for itself, and the button's late answer changes nothing.
+    state.handle_input_bytes(b"\x01m");
+    state.master.push(MasterMessage {
+        id: late,
+        body: encode_result("master".into(), Ok(status(9, State::Blocked))),
+    });
+    assert_eq!(step(&mut state), Some(Command::Status));
+    assert!(state.chat.as_ref().expect("chat").summary.is_none());
+
+    // An unanswered question leaves no state behind and waits before the next.
+    key(&mut state, KeyCode::Esc);
+    assert_eq!(step(&mut state), Some(Command::Status));
+    state.now += MASTER_REPLY;
+    assert!(step(&mut state).is_none());
+    assert!(button(&mut state).contains("checking"));
+    assert_eq!(state.master_deadline(), Some(state.now + MASTER_GLANCE));
+}
+
+#[test]
+fn an_approval_answered_as_the_chat_closes_leaves_the_button_at_once() {
+    let mut state = shell();
+    reply(&mut state, status(1, State::Blocked));
+    reply(&mut state, page(1, State::Blocked, vec![approval()], ""));
+    assert!(draw(&mut state).contains("approval"));
+    key(&mut state, KeyCode::F(2));
+    assert!(matches!(step(&mut state), Some(Command::Decide { .. })));
+    key(&mut state, KeyCode::Esc);
+    let button = |state: &mut ClientShellState| draw(state).lines().next().unwrap_or("").to_owned();
+    assert!(button(&mut state).contains("checking"));
+    // The decision stays in flight. Only its receipt is followed by a new question.
+    assert!(step(&mut state).is_none());
+    assert_eq!(
+        reply(&mut state, page(2, State::Working, vec![], "")),
+        Some(Command::Status)
+    );
+    assert!(button(&mut state).contains("working"));
+    let target = state.chat.as_ref().and_then(|c| c.target.clone());
+    state.mark_endpoint_disconnected(&target.expect("target").endpoint);
+    assert!(button(&mut state).contains("offline"));
+}
+
+#[test]
+fn a_known_rejection_restores_the_draft_and_leaving_master_only_glances() {
     let mut state = idle();
     state.handle_input_bytes(b"check\r");
     step(&mut state);
@@ -509,9 +566,8 @@ fn a_known_rejection_restores_the_draft_and_leaving_master_stops_polls() {
     assert!(frame.contains("stale conversation") && frame.contains("check"));
     assert!(!frame.contains("Delivery unknown"));
     key(&mut state, KeyCode::Esc);
-    assert!(state.master_deadline().is_none());
-    state.now += MASTER_REPLY;
-    assert!(step(&mut state).is_none());
+    assert_eq!(step(&mut state), Some(Command::Status));
+    assert!(reply(&mut state, status(0, State::Idle)).is_none());
     assert!(draw(&mut state).contains("LIVE"));
 }
 

@@ -6,21 +6,14 @@ use crate::{
 };
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 pub(super) use shepr_client::usage::master_accounts;
-use shepr_client::usage::{Account, CODEX_RESETS_URL, limit, reply_age, reset_notice};
+use shepr_client::usage::{
+    Account, CODEX_RESETS_URL, Standing, limit, login_problem, reply_age, reset_notice,
+};
 use shepr_layout::Style;
 use shepr_protocol::usage::{CodexReset, Health, Provider};
 
 fn urgent(h: Health) -> bool {
-    matches!(
-        h,
-        Health::Expired
-            | Health::Rejected
-            | Health::Denied
-            | Health::LoggedOut
-            | Health::ClaudeHelperFailed
-            | Health::Unreadable
-            | Health::InvalidFile
-    )
+    login_problem(h).is_some()
 }
 
 fn notice(a: &Account) -> Option<(&'static str, bool)> {
@@ -194,33 +187,31 @@ fn summary(a: &Account, style: Style) -> Div {
                     )
                 }),
         );
-    if a.reading.health == Health::Current && !a.reading.windows.is_empty() {
-        let mut budgets = div().flex().flex_wrap().gap_x(px(10.));
-        for w in &a.reading.windows {
-            let (name, left, _) = limit(w, a.reading.minute);
-            let color = match left {
-                Some(0..=10) => style.blocked,
+    if let Standing::Figures(figures) = a.standing() {
+        for figure in figures {
+            let color = match figure.left {
+                Some(_) if figure.low() => style.blocked,
                 Some(_) => style.idle,
                 None => style.muted,
             };
-            budgets = budgets.child(
-                muted(style)
-                    .flex_none()
-                    .child(format!("{name} "))
-                    .child(
-                        div()
-                            .text_color(rgb(color))
-                            .child(left.map_or_else(|| "?".into(), |v| format!("{v}%"))),
-                    )
-                    .when_some(reply_age(w, a.reading.minute), |d, age| {
-                        d.child(format!(" {age}"))
-                    })
-                    .flex(),
+            let left = figure.left.map_or_else(|| "?".into(), |v| format!("{v}%"));
+            let age = figure.age.unwrap_or_default();
+            let middle = format!("{} {age}", figure.tag).trim().to_owned();
+            body = body.child(
+                line()
+                    .child(muted(style).flex_none().text_color(rgb(color)).child(left))
+                    .child(muted(style).flex_1().min_w_0().truncate().child(middle))
+                    .child(muted(style).flex_none().child(figure.reset)),
             );
         }
-        body = body.child(budgets);
     }
     body
+}
+
+/// Whether the sidebar has anything to say. The details card opens on the full list even
+/// when it has not.
+pub(super) fn shown(accounts: &[Account], reset: Option<CodexReset>) -> bool {
+    reset.is_some() || accounts.iter().any(Account::listed)
 }
 
 // Verified accounts survive label, host and sample changes. Without an
@@ -274,23 +265,30 @@ pub(super) fn usage(
         .when_some(reset, |d, reset| {
             d.child(reset_banner(reset, style, "codex-reset"))
         })
-        .children(accounts.iter().enumerate().map(|(i, a)| {
-            let shown = std::sync::Arc::clone(accounts);
-            summary(a, style)
-                .when(style.strip, |d| {
-                    d.flex_none().w(px(f32::from(style.font) * 17.))
-                })
-                .id(("account", i))
-                .role(gpui::Role::Button)
-                .aria_label(a.label.clone())
-                .cursor_pointer()
-                .hover(move |d| d.bg(rgb(style.hover)))
-                .on_click(cx.listener(move |d, _, _, cx| {
-                    if let Some(index) = relocate(i, &shown, &d.display.accounts) {
-                        d.open_usage(index, cx);
-                    }
-                }))
-        }))
+        // Number before filtering: the card and its keys go through every account.
+        .children(
+            accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.listed())
+                .map(|(i, a)| {
+                    let shown = std::sync::Arc::clone(accounts);
+                    summary(a, style)
+                        .when(style.strip, |d| {
+                            d.flex_none().w(px(f32::from(style.font) * 17.))
+                        })
+                        .id(("account", i))
+                        .role(gpui::Role::Button)
+                        .aria_label(a.label.clone())
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(rgb(style.hover)))
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            if let Some(index) = relocate(i, &shown, &d.display.accounts) {
+                                d.open_usage(index, cx);
+                            }
+                        }))
+                }),
+        )
 }
 
 impl Desktop {

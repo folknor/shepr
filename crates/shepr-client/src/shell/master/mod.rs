@@ -7,7 +7,7 @@ mod transcript;
 mod view;
 
 use super::{ClientShellState, WindowTarget};
-use crate::limits::{MASTER_IDLE, MASTER_REPLY, MASTER_STREAM};
+use crate::limits::{MASTER_GLANCE, MASTER_IDLE, MASTER_REPLY, MASTER_STREAM};
 use shepr_api::{
     client::{ApiClientError, parse_response_value},
     error::ApiErrorCode,
@@ -21,6 +21,7 @@ use shepr_termio::text_editor::TextEditor;
 use std::time::Instant;
 
 pub(super) use pointer::{Connection, Press};
+pub(super) use shepr_api::schema::master::State as MasterState;
 use transcript::Transcript;
 pub(super) use view::Painted;
 
@@ -47,6 +48,23 @@ pub(super) struct Chat {
     unknown: bool,
     unreachable: bool,
     warning: String,
+    /// The state the button shows. Kept apart from `summary`, which must match the page a
+    /// decision is made on.
+    seen: Option<State>,
+    /// The closed chat asked since the last event that could have changed the state, so
+    /// its next question waits for the interval.
+    asked: bool,
+}
+
+/// What the Master button says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum MasterStatus {
+    /// Its host is not among the machines.
+    Unconfigured,
+    Offline,
+    /// Connected, without an answer to trust.
+    Unknown,
+    Seen(State),
 }
 
 struct Pending {
@@ -57,6 +75,8 @@ struct Pending {
 
 #[derive(Clone, Copy)]
 enum Request {
+    /// A closed chat's question. Its answer reaches the button only.
+    Glance,
     Status,
     Recent(usize),
     Stream(usize),
@@ -69,6 +89,8 @@ impl ClientShellState {
         self.chat.as_ref().is_some_and(|c| c.open)
     }
 
+    /// When Master next needs attention. A shell that has not looked for it yet does so
+    /// before the client loop first waits.
     pub(crate) fn master_deadline(&self) -> Option<Instant> {
         let chat = self.chat.as_deref()?;
         chat.pending
@@ -80,26 +102,51 @@ impl ClientShellState {
             .min()
     }
 
-    /// The hub has already matched the endpoint, generation, boot and
-    /// request. A new connection must earn a new displayed revision.
+    pub(in crate::shell) fn master_status(&self) -> MasterStatus {
+        let Some(endpoint) = self
+            .window_endpoints()
+            .find(|e| e.label.eq_ignore_ascii_case(HOST))
+        else {
+            return MasterStatus::Unconfigured;
+        };
+        if endpoint.target.is_none() {
+            return MasterStatus::Offline;
+        }
+        self.chat
+            .as_ref()
+            // A new connection has not been asked yet.
+            .filter(|chat| chat.target == endpoint.target)
+            .and_then(|chat| chat.seen)
+            .map_or(MasterStatus::Unknown, MasterStatus::Seen)
+    }
+
+    /// Exchanges messages with Master. Returns whether the frame has to be drawn again, for
+    /// the open chat or for the button.
     pub(crate) fn service_master(
         &mut self,
         now: Instant,
         send: impl FnOnce(&WindowTarget, MasterMessage) -> bool,
     ) -> bool {
-        let Some(chat) = self.chat.as_ref() else {
-            return false;
-        };
-        if !chat.open && chat.pending.is_none() && chat.next.is_none() && self.master.is_empty() {
-            return false;
-        }
+        let before = self.master_status();
+        let chat = self.pump_master(now, send);
+        chat || self.master_status() != before
+    }
+
+    /// The hub has already matched the endpoint, generation, boot and
+    /// request. A new connection must earn a new displayed revision.
+    fn pump_master(
+        &mut self,
+        now: Instant,
+        send: impl FnOnce(&WindowTarget, MasterMessage) -> bool,
+    ) -> bool {
         let target = self
             .window_endpoints()
             .find(|e| e.label.eq_ignore_ascii_case(HOST))
             .and_then(|e| e.target);
-        let Some(chat) = self.chat.as_mut() else {
+        if self.chat.is_none() && (self.config.native_window || target.is_none()) {
             return false;
-        };
+        }
+        let chat = self.chat.get_or_insert_with(Chat::closed);
         let mut changed = false;
         if target != chat.target {
             chat.reroute(target, now);
@@ -118,6 +165,14 @@ impl ClientShellState {
             chat.failed(pending.request, None, now);
             changed = true;
         }
+        if !chat.open && chat.poll.is_none() && chat.pending.is_none() && chat.target.is_some() {
+            let wait = if chat.asked {
+                MASTER_GLANCE
+            } else {
+                std::time::Duration::ZERO
+            };
+            chat.poll = Some(now + wait);
+        }
         if chat.pending.is_none()
             && let Some(target) = chat.target.as_ref()
             && let Some(command) = chat
@@ -129,11 +184,16 @@ impl ClientShellState {
             chat.serial += 1;
             let id = chat.serial;
             let request = match &command {
+                Command::Status if !chat.open => Request::Glance,
                 Command::Status => Request::Status,
                 Command::Recent { before, .. } => Request::Recent(*before),
                 Command::Read { after, .. } => Request::Stream(*after),
                 Command::Turns { after, .. } => Request::Turns(*after),
-                _ => Request::Change,
+                _ => {
+                    // The answer may be a different state from the one last seen.
+                    chat.seen = None;
+                    Request::Change
+                }
             };
             if let Ok(body) = serde_json::to_string(&command)
                 && send(target, MasterMessage { id, body })
@@ -153,6 +213,13 @@ impl ClientShellState {
 }
 
 impl Chat {
+    fn closed() -> Box<Self> {
+        Box::new(Self {
+            draft: TextEditor::multiline(),
+            ..Self::default()
+        })
+    }
+
     fn writing(&self) -> bool {
         matches!(
             self.pending,
@@ -191,6 +258,8 @@ impl Chat {
         self.summary = None;
         self.runtime = Runtime::default();
         self.log = Transcript::default();
+        self.seen = None;
+        self.asked = false;
         self.refresh(now);
     }
 
@@ -208,6 +277,11 @@ impl Chat {
     }
 
     fn failed(&mut self, request: Request, reason: Option<String>, now: Instant) {
+        self.seen = None;
+        self.asked = !matches!(request, Request::Change);
+        if matches!(request, Request::Glance) {
+            return;
+        }
         self.follow = None;
         if matches!(request, Request::Change) {
             self.unknown |= reason.is_none();
@@ -238,6 +312,11 @@ impl Chat {
             }
         };
         match (request, result) {
+            (Request::Glance, ResponseResult::MasterStatus { conversation, .. }) => {
+                self.seen = Some(conversation.state);
+                self.asked = true;
+                false
+            }
             (
                 Request::Status,
                 ResponseResult::MasterStatus {
@@ -245,6 +324,7 @@ impl Chat {
                     runtime,
                 },
             ) => {
+                self.seen = Some(conversation.state);
                 let end = conversation.revision;
                 let changed = self.summary.as_ref() != Some(&conversation) || self.log.end != end;
                 let working = conversation.state == State::Working;
@@ -318,6 +398,8 @@ impl Chat {
                     self.submitted = None;
                 }
                 self.warning.clear();
+                self.seen = Some(page.conversation.state);
+                self.asked = false;
                 self.refresh(now);
                 true
             }

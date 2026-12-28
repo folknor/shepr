@@ -12,8 +12,10 @@ use crate::shell::sidebar::layout::{
     endpoint_signal,
 };
 
+use crate::shell::master::{MasterState, MasterStatus};
 use crate::shell::palette::Palette;
 use ratatui::layout::Rect;
+use shepr_protocol::AgentStatus;
 
 pub(in crate::shell) fn draw_collapsed(
     buffer: &mut Buffer,
@@ -23,7 +25,7 @@ pub(in crate::shell) fn draw_collapsed(
     let palette = inputs.palette;
     let single_endpoint = inputs.single_endpoint();
     crate::shell::presentation::text::render_sidebar_background(buffer, view.area, palette);
-    draw_master_button(buffer, view.master, "M", None, inputs);
+    draw_master_button(buffer, view.master, true, inputs);
     let workspace_area = view.workspaces.body;
     for slot in &view.workspaces.slots {
         match slot {
@@ -182,8 +184,7 @@ pub(in crate::shell) fn draw_expanded(
     let single_endpoint = inputs.single_endpoint();
     let workspace_area = view.workspace_area;
     crate::shell::presentation::text::render_sidebar_background(buffer, view.area, palette);
-    let shortcut = config.keybinds.keybinds.master.label();
-    draw_master_button(buffer, view.master, " Master", shortcut.as_deref(), inputs);
+    draw_master_button(buffer, view.master, false, inputs);
     put_text(
         buffer,
         workspace_area.x,
@@ -322,13 +323,12 @@ pub(in crate::shell) fn draw_expanded(
     panel.usage.draw(buffer, inputs)
 }
 
-/// Draws the Master button, highlighted while the chat is open, with its shortcut at the
-/// right when both fit.
+/// Draws the Master button, highlighted while the chat is open: its state, or its shortcut
+/// while no machine is configured to run it. The collapsed strip has room for the glyph only.
 fn draw_master_button(
     buffer: &mut Buffer,
     rect: Rect,
-    label: &str,
-    shortcut: Option<&str>,
+    collapsed: bool,
     inputs: &SidebarInputs<'_>,
 ) {
     if rect.is_empty() {
@@ -341,12 +341,63 @@ fn draw_master_button(
     let style = Style::default()
         .fg(palette.accent)
         .add_modifier(Modifier::BOLD);
-    put_text(buffer, rect.x, rect.y, rect.width, label, style);
-    if let Some(shortcut) = shortcut
-        && display_width(label) + display_width(shortcut) < rect.width
+    let (glyph, state) = match inputs.master {
+        MasterStatus::Unconfigured => (None, inputs.config.keybinds.keybinds.master.label()),
+        MasterStatus::Offline => (
+            Some(status_glyph(AgentStatus::Idle, palette, true)),
+            Some("offline".into()),
+        ),
+        MasterStatus::Unknown => (
+            Some(status_glyph(AgentStatus::Idle, palette, true)),
+            Some("checking".into()),
+        ),
+        MasterStatus::Seen(state) => {
+            let (status, text) = match state {
+                MasterState::Idle => (AgentStatus::Idle, "idle"),
+                MasterState::Working => (AgentStatus::Working, "working"),
+                MasterState::Blocked => (AgentStatus::Blocked, "approval"),
+            };
+            (
+                Some(status_glyph(status, palette, false)),
+                Some(text.into()),
+            )
+        }
+    };
+    if collapsed {
+        put_text(buffer, rect.x, rect.y, rect.width, "M", style);
+        if let Some(glyph) = glyph {
+            put_right_text(buffer, rect, rect.y, glyph.text, glyph.style);
+        }
+        return;
+    }
+    let label = if let Some(glyph) = glyph {
+        let x = rect.x.saturating_add(1);
+        put_text(
+            buffer,
+            x,
+            rect.y,
+            rect.width.saturating_sub(1),
+            glyph.text,
+            glyph.style,
+        );
+        "   Master"
+    } else {
+        " Master"
+    };
+    let start = display_width(label) - 6;
+    put_text(
+        buffer,
+        rect.x.saturating_add(start),
+        rect.y,
+        rect.width.saturating_sub(start),
+        "Master",
+        style,
+    );
+    if let Some(state) = state
+        && display_width(label) + display_width(&state) < rect.width
     {
         let style = Style::default().fg(palette.overlay0);
-        put_right_text(buffer, rect, rect.y, shortcut, style);
+        put_right_text(buffer, rect, rect.y, &state, style);
     }
 }
 

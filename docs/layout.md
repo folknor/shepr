@@ -200,11 +200,15 @@ or agent. Master is instructed to ask when a name fits several targets.
 
 ## Account limits
 
-The `usage` widget shows percentages left by window. A question mark
-means no current percentage. Click an account for reset times, host
-reports and login advice. **Ctrl+Shift+Y** opens details even if the
-layout hides usage, unless bound in client.toml. Up and Down switch
-accounts, Page Up and Page Down scroll details and Escape closes them.
+The `usage` widget shows a row per limit: the percentage left and at the
+right the time until it resets. With several limits a tag such as `5h` or
+`week` tells them apart. A question mark means unknown. Machines with
+nothing to report, such as those without a login file or agy or with a
+token that cannot report limits, stay out of the widget. Click an account
+for host reports and login advice. **Ctrl+Shift+Y** opens details even if
+the layout hides usage, unless bound in client.toml. Up and Down switch
+between all accounts, those left out of the widget included. Page Up and
+Page Down scroll details and Escape closes them.
 
 An announced Codex reset appears once above the accounts and in Codex
 details. The expanded terminal sidebar shows it below the accounts when
@@ -228,12 +232,11 @@ These tags are display hints. Only verified identities merge across
 machines. Changing logins or disconnecting can change the names.
 
 A highlighted ! marks a login problem such as an expired login or a
-failed token command, even if another host has a reading. A quiet
-"Sign in" means no login file. "After Master reply" means this Claude
-login on speilegg relies on limits from replies. Other hosts using a
-reply-only login show no limits. The age beside each percentage tells
-you when Master last saw that window. It disappears at reset. Open
-"No limits" for the reason.
+failed token command, even if another host has a reading. A Claude login
+on speilegg that relies on limits from replies appears once Master has
+seen a figure. Its age tells you when Master last saw that window. It
+disappears at reset. Other hosts using a reply-only login have no limits.
+Open "No limits" for the reason.
 SSH login and restart prompts are separate.
 
 ## Presentation
