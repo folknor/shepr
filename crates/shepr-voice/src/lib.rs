@@ -39,6 +39,7 @@ pub struct Control {
     setup: pulse::Interrupt,
     released: AtomicBool,
     cancelled: AtomicBool,
+    unchecked: AtomicBool,
 }
 
 impl Control {
@@ -56,6 +57,13 @@ impl Control {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.setup.stop();
+    }
+
+    /// A phrase check of this recording was lost, so nobody knows whether the
+    /// owner said to cancel it. Settled before its outcome is published. Keep
+    /// the words for review and never deliver them on their own.
+    pub fn unchecked(&self) -> bool {
+        self.unchecked.load(Ordering::Relaxed)
     }
 
     fn active(&self) -> bool {

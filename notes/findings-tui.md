@@ -18,16 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TUI-006 - Visiting Master can lose a keyboard selection
-
-Select text in keyboard Copy, use the prefix and m, then Esc and immediately y
-on a quiet pane. Opening Master (shell/master/input.rs open_master) clears
-mouse_selection but keeps the CopySession, and leaving Master does not restore
-the projected range. exit_copy_mode in shell/copy/keys.rs copies from the
-visible mouse_selection, so without a snapshot or cursor move in between, y
-exits without copying or copies a current search match. Keep the keyboard range
-authoritative in CopySession and restore the projection on return.
-
 ## TUI-056 - A reopened rename editor can take input meant for the previous one
 
 Native window input in shepr-client/src/shell/window.rs checks the subject of
@@ -35,79 +25,6 @@ the displayed panel, and confirmations and the navigator also carry an identity
 per opening. The rename editor does not. Closing it and reopening it for the
 same target reuses the subject, so input queued for the earlier editor can
 still reach the new one. Found by reading, not observed.
-
-## TUI-002 - Restore input can reach a shell while its card is still on screen
-
-**Defect hunt, tui-shell.**
-
-*Restore input can reach a shell while the restore card is still on screen*
-
-High confidence in the failure path. I did not induce a host write failure.
-
-shell/restore_choice.rs explicitly promises that input for a painted card
-cannot reach a shell another viewer just started. route_restore_choices
-looks up pane_surface(), backed by PaneSurfaces::presented(), and bypasses
-all filtering when no pane in that surface has restore_buttons.
-
-Have another client choose New shell while this client displays the card.
-Let the new snapshot and full surface pair, then have the host refuse the
-new frame. shell/transitions.rs has already installed the new pair.
-terminal_output.rs::present_frame skips commit_frame and schedules a retry,
-so the old card can still be visible. Before a successful repaint, Enter,
-Ctrl+Delete or pasted text for the same focused pane passes through
-shell_runtime.rs as normal input. The server now has a runtime to receive it.
-The reverse mismatch can also interpret Enter as a choice on an unseen card.
-
-Keep restore state, focus and button geometry with the committed pane hits.
-Suppress input when the displayed choice and current runtime state disagree.
-Test with the refused writer used by terminal_output.rs and a replacement
-surface for the same pane ID.
-
-**Hygiene hunt, tui-shell.**
-
-* shell/restore_choice.rs says it routes against the painted card. It reads
-  ClientShellState::pane_surface in shell/state.rs, which reads PaneSurfaces::
-  presented in shell/presentation/surfaces.rs. shell/transitions.rs pair_surfaces
-  advances this on receipt, before terminal_output.rs present_frame can fail or
-  a window frame receipt can be delayed. After another viewer resumes the pane,
-  the old card can still be visible while route_restore_choices takes the early
-  return for no buttons and leaves Enter or paste as ordinary pane input.
-  Confidence high in the split, medium in eventual delivery to the new shell.
-  Carry restore state and relative button rectangles in committed PaneHit data,
-  suppress ordinary input across a disagreement, and test a refused replacement
-  frame and delayed window paint. The current restore_choice test composes the
-  card before driving it and never replaces it.
-
-**Design hunt, tui-shell.**
-
-*Restore input needs a committed target*
-
-High confidence in the mismatch, medium in user impact.
-
-shell/restore_choice.rs route_restore_choices says it binds to the painted card. It runs from shell_runtime.rs finish_client_shell_input after input became wire events and consults ClientShellState::pane_surface in shell/state.rs. That returns PaneSurfaces::presented, which advances on pairing before terminal_output.rs present_frame knows whether the write succeeded. PaneHit::from_wire drops restore_buttons. A card still visible after a refused replacement frame can have its Enter routed as ordinary input if another viewer has already restored the runtime. A card press can also leave a pane mouse gesture behind because the generic mouse router ran first. The native focused_restore_card guard in shell/window.rs helps for a focused card only.
-
-Carry a painted PaneInputTarget with either a live pane or a restore choice and named primary/close rectangles. Today shepr-server/src/server/pane_surface.rs, shepr-protocol/src/surface.rs PaneSurfacePane and route_restore_choices agree by position on [SurfaceRect; 2]. Resolve the choice before acquiring a pane lease or constructing a wire batch. If painted and live ownership differ, consume the old card input. Keep the server's own check. Verify with a failed card-to-runtime write, a delayed native click on an unfocused card and a mouse release after restore. The existing test in restore_choice.rs uses one unchanged card.
-
-## TUI-007 - The configured cwd token gets no columns
-
-**Defect hunt, tui-shell.**
-
-*The configured cwd token always gets zero columns*
-
-High confidence. crates/shepr-config/src/default-client.toml even gives a
-layout using cwd. shell/sidebar/agent_sidebar.rs selects the foreground
-directory or pane directory and shortens it against the host home.
-token_definitions.rs resolves Cwd with the actual text. In
-sidebar_tokens.rs::resolved_token_spans both width tables put Cwd in
-the zero-width catch-all. The budget starts at zero and the growth loop
-only grows positive budgets. The rendering branch calls truncate_end
-with zero and gets an empty string. Even a wide sidebar with only
-rows = [["cwd"]] cannot display a normal path. Mixed rows can retain
-a separator for the missing text.
-
-Derive the flexible width from the same text accessor used for rules,
-or exhaustively classify every variant. Test the final spans with a real
-path. The agent token list in docs/config.md also omits cwd.
 
 ## TUI-008 - Fixed keys shadow accepted bindings
 

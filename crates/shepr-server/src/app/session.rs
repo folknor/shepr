@@ -614,7 +614,6 @@ impl App {
         shepr_mux::persist::capture_job(
             self.state.workspaces(),
             &self.terminal_runtimes,
-            self.paths.fallback_cwd(),
             self.state.host_terminal_theme(),
         )
     }
@@ -1801,6 +1800,41 @@ mod tests {
             server.app.take_host_shutdown_checkpoint_result(),
             Some(HostCheckpointOutcome::Saved)
         );
+    }
+
+    #[test]
+    fn detector_only_agent_changes_supersede_the_exit_layout() {
+        use crate::app::events::StateEvent;
+        use shepr_agent::{Agent, AgentState};
+
+        let mut agent = None;
+        for next in [Some(Agent::Pi), Some(Agent::Codex), None] {
+            let (mut app, exiting, staying) = two_pane_app("agent-change");
+            let report = |agent, state| StateEvent::StateChanged {
+                pane_id: staying,
+                agent,
+                detection: shepr_detect::Detection::new(state, false),
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            };
+            app.state
+                .handle_state_event(report(agent, AgentState::Working));
+            app.state.test_clear_session_dirty();
+            let mut server = crate::server::headless::tests::test_headless_server();
+            server.install_test_app(app);
+            server.handle_test_runtime_exit_and_replay(interrupted_exit(&server.app, exiting));
+            let app = &mut server.app;
+            assert!(app.preserves_pane_exit_checkpoint());
+            app.state
+                .handle_state_event(report(agent, AgentState::Idle));
+            assert!(app.preserves_pane_exit_checkpoint());
+            app.state.handle_state_event(report(next, AgentState::Idle));
+            assert!(app.state.session_dirty());
+            assert!(!app.preserves_pane_exit_checkpoint());
+            app.sync_session_save_schedule();
+            assert!(app.session_saver.exit.preserved().is_none());
+            agent = next;
+        }
     }
 
     #[test]

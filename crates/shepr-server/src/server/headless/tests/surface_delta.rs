@@ -701,6 +701,26 @@ async fn scrolling_preserves_concurrent_shared_projection_changes() {
 }
 
 #[tokio::test]
+async fn cjk_reveal_skips_a_cursor_outside_the_viewer() {
+    let mut pair = Pair::new();
+    let settings = pair.server.app.test_state_mut().settings_mut();
+    settings.reveal_hidden_cursor_for_cjk_ime = true;
+    settings.cjk_ime_agents = crate::app::state::AgentFilter::from_config(&[]);
+    pair.damage(b"\x1b[?25l\rIME");
+    let target = crate::ui::SurfaceTarget {
+        index: 0,
+        id: pair.server.app.state().ws(0).id(),
+    };
+    let full = crate::server::pane_surface::render_pane_surface(
+        &pair.server.app,
+        Some(target),
+        Rect::new(0, 0, 2, 23),
+    )
+    .expect("narrow surface");
+    assert!(full.frame.cursor().is_none());
+}
+
+#[tokio::test]
 async fn cjk_cursor_reveal_keeps_retained_rendering_and_matches_full_surfaces() {
     for allow_shell in [true, false] {
         let mut pair = Pair::new();

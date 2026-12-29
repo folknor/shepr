@@ -28,6 +28,50 @@ fn settle_test_client(server: &mut HeadlessServer, client_id: u64) {
 }
 
 #[tokio::test]
+async fn desktop_input_cannot_prefix_a_deferred_resume() {
+    let mut server = test_headless_server();
+    let mut input_rx = install_focused_test_runtime(&mut server, b"");
+    let pane_id = focused_test_pane(&server);
+    let (control_rx, _render) = connect_matching_test_shell(&mut server, 7);
+    let root = server.app.state().ws(0).tree().root();
+    let terminal = server.app.test_state_mut().terminal_mut(root);
+    terminal.plan_agent_resume(crate::test_support::test_codex_plan(
+        "pending",
+        vec!["codex".into()],
+    ));
+    terminal.begin_agent_resume_launch(Bytes::from_static(b"codex resume\r"));
+
+    for event in [
+        // The release of the key that chose Resume is refused in silence.
+        shepr_protocol::ClientPaneInputEvent::Key {
+            code: shepr_protocol::ClientKeyCode::Enter,
+            modifiers: shepr_protocol::WireModifiers::NONE,
+            kind: shepr_protocol::ClientKeyKind::Release,
+            shifted_codepoint: None,
+            generated_text: None,
+        },
+        shepr_protocol::ClientPaneInputEvent::TextCommit("prefix".to_owned()),
+    ] {
+        server.test_handle_server_event(ServerEvent::ShellPaneInput {
+            client_id: ClientId::test_new(7),
+            pane_id,
+            events: vec![event],
+        });
+    }
+    assert!(input_rx.try_recv().is_err());
+    let notices = control_rx
+        .try_iter()
+        .filter_map(|message| match read_server_message(message) {
+            ServerMessage::ClientShellError { kind } => Some(kind.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("1 event") && notices[0].contains("being resumed"));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
 async fn client_shell_input_targets_runtime_without_server_shell_classification() {
     let mut server = test_headless_server();
     let mut input_rx = install_focused_test_runtime(&mut server, b"\x1b[?1000h\x1b[?1006h");

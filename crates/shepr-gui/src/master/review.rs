@@ -57,6 +57,7 @@ impl Chat {
     }
 
     pub(super) fn turn_page(&mut self, forward: bool) {
+        self.painted_review.set(None);
         self.painted_approval.set(None);
         self.review_page.set(if forward {
             (self.review_page.get() + 1).min(self.review_last.get())
@@ -77,6 +78,7 @@ impl Desktop {
     ) -> Div {
         // Send reflects the completed paint. Refresh once when clipping,
         // paging or an overlay changes the result of the mask check.
+        t.painted_review.set(None);
         let previous = t.painted_approval.take();
         let reserve = self.settings.ui(292.).max(px(260.));
         if size.width < px(300.) || size.height < reserve + self.settings.ui(28.) {
@@ -169,7 +171,8 @@ impl Desktop {
                 }
             }
         }
-        let ready = uncovered && page == last && !t.pending && self.master.error.is_empty();
+        let visible = uncovered && !t.pending && self.master.error.is_empty();
+        let ready = visible && page == last;
         if ready {
             for (name, approve) in [("Approve", true), ("Deny", false)] {
                 let id = t.id.clone();
@@ -184,6 +187,7 @@ impl Desktop {
                 );
             }
         }
+        let reviewed = std::rc::Rc::clone(&t.painted_review);
         let painted = std::rc::Rc::clone(&t.painted_approval);
         div().flex_none().flex().justify_center().py_2().child(
             div()
@@ -211,10 +215,13 @@ impl Desktop {
                         gpui::canvas(
                             |_, _, _| (),
                             move |bounds, (), window, _| {
-                                if ready
+                                if visible
                                     && window.content_mask().bounds.intersect(&bounds) == bounds
                                 {
-                                    painted.set(Some(revision));
+                                    reviewed.set(Some(revision));
+                                    if ready {
+                                        painted.set(Some(revision));
+                                    }
                                 }
                                 if previous != painted.get() {
                                     window.on_next_frame(|window, _| window.refresh());

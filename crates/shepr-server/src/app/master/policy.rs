@@ -164,6 +164,8 @@ fn machine_row<'a>(output: &'a serde_json::Value, machine: &str) -> &'a serde_js
 }
 
 // Opening a pane does not make an otherwise identical send a new task.
+// Changing launch options cannot establish that the earlier task was lost.
+// Offers and observed pane metadata belong to preflight, not task identity.
 fn same_attempt(a: &Action, b: &Action) -> bool {
     match (a, b) {
         (
@@ -182,8 +184,47 @@ fn same_attempt(a: &Action, b: &Action) -> bool {
                 ..
             },
         ) => (agent, machine, project, text) == (x, y, z, t),
+        (
+            Action::Prompt {
+                machine,
+                pane_id,
+                text,
+                ..
+            },
+            Action::Prompt {
+                machine: other,
+                pane_id: pane,
+                text: task,
+                ..
+            },
+        ) => (machine, pane_id, text) == (other, pane, task),
         _ => a == b,
     }
+}
+
+pub(super) fn repeated(action: &Action, context: &[Event]) -> bool {
+    matches!(
+        action,
+        Action::Start { .. } | Action::Prompt { .. } | Action::Project { .. }
+    ) && context
+        .iter()
+        .rev()
+        .take_while(|event| !matches!(event, Event::Owner { .. }))
+        .any(|event| matches!(event, Event::Running { action: prior } if same_attempt(prior, action)))
+}
+
+pub(super) fn duplicate() -> Event {
+    answer("I already tried that in this turn. I won't repeat it.".into())
+}
+
+/// One repeated send refuses its whole batch. Accepted: the other sends wait
+/// for a fresh order. Orders in a batch run in sequence and can build on each
+/// other, and an unconfirmed send already stops the batch it was in.
+pub(super) fn duplicate_batch() -> Event {
+    answer(
+        "I already tried part of that in this turn, so I sent none of it. Order the rest again."
+            .into(),
+    )
 }
 
 // The first model response must request navigation before any tools
@@ -254,16 +295,10 @@ pub(super) fn check(
         .iter()
         .rev()
         .take_while(|e| !matches!(e, Event::Owner { .. }));
-    if !(batch && matches!(action, Action::Start { .. }))
-        && matches!(
-            action,
-            Action::Start { .. } | Action::Prompt { .. } | Action::Project { .. }
-        )
-        && current
-            .clone()
-            .any(|prior| matches!(prior, Event::Running { action: earlier } if same_attempt(earlier,&action)))
+    if !(batch && matches!(action, Action::Start { .. } | Action::Prompt { .. }))
+        && repeated(&action, context)
     {
-        return answer("I already tried that in this turn. I won't repeat it.".into());
+        return duplicate();
     }
     if !context.iter().any(|e| matches!(e, Event::Owner { .. })) {
         return fault("Order outside recent history. Give a new order.");

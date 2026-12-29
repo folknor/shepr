@@ -8,14 +8,25 @@ use shepr_protocol::{
 impl ClientShellState {
     /// Bind clicks to the card that was painted. No input for that card
     /// may reach a shell another viewer has just started.
+    ///
+    /// This filter is the one gate for keys, text, paste and clicks, because
+    /// every request passes it on the way out. It runs after input became wire
+    /// events, so a held key can still leave a lease behind, and its release
+    /// may reach the shell that replaced the card. Accepted: a lone release
+    /// types nothing in a fresh shell. A click takes no lease at all (the
+    /// pointer code ends it on press), since a button release could report.
     pub(crate) fn route_restore_choices(&mut self, outcome: &mut ClientShellInput) {
         if outcome.requests.is_empty()
-            || !self.pane_surface().is_some_and(|surface| {
-                surface
-                    .panes
-                    .iter()
-                    .any(|pane| pane.restore_buttons.is_some())
-            })
+            || !(self
+                .pane_hits()
+                .iter()
+                .any(|hit| hit.restore_buttons.is_some())
+                || self.pane_surface().is_some_and(|surface| {
+                    surface
+                        .panes
+                        .iter()
+                        .any(|pane| pane.restore_buttons.is_some())
+                }))
         {
             return;
         }
@@ -24,11 +35,28 @@ impl ClientShellState {
                 pane_id,
                 events,
             }) = &request
-                && let Some(pane) = self
-                    .pane_surface()
-                    .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == *pane_id))
-                && let Some(buttons) = pane.restore_buttons
             {
+                let painted = self.pane_hits().iter().find(|hit| hit.pane_id == *pane_id);
+                let current = self
+                    .pane_surface()
+                    .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == *pane_id));
+                if painted.is_none_or(|hit| hit.restore_buttons.is_none())
+                    && current.is_none_or(|pane| pane.restore_buttons.is_none())
+                {
+                    outcome.requests.push(request);
+                    continue;
+                }
+                let Some(pane) = painted else {
+                    continue;
+                };
+                let Some(buttons) = pane.restore_buttons else {
+                    continue;
+                };
+                if !current.is_some_and(|live| {
+                    live.restore_buttons == Some(buttons) && live.focused == pane.focused
+                }) {
+                    continue;
+                }
                 let target = PaneTarget { pane_id: *pane_id };
                 for event in events {
                     let command = match event {
@@ -114,6 +142,38 @@ mod tests {
         );
         state.compose(106, 20).expect("compose");
         state
+    }
+
+    #[test]
+    fn uncommitted_replacements_cannot_redirect_input() {
+        let mut state = card();
+        for waiting in [false, true] {
+            let mut frame = surface();
+            frame.surface_revision = state
+                .pane_surface()
+                .expect("paired")
+                .surface_revision
+                .checked_next()
+                .expect("revision");
+            if waiting {
+                frame.panes[0].restore_buttons = Some([SurfaceRect::new(0, 1, 1, 1); 2]);
+            }
+            state.receive_pane_surface_from(
+                frame,
+                state
+                    .endpoints
+                    .active
+                    .generation()
+                    .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST),
+            );
+            let pending = state.compose_frame(106, 20).expect("pending frame");
+            for bytes in [b"\r".as_slice(), b"\x1b[3;5~", b"\x1b[200~paste\x1b[201~"] {
+                let mut input = state.handle_input_bytes(bytes);
+                state.route_restore_choices(&mut input);
+                assert!(input.requests.is_empty() && input.actions.is_empty());
+            }
+            state.commit_frame(pending.commit);
+        }
     }
 
     #[test]

@@ -18,10 +18,23 @@ pub(super) enum Panes {
 }
 
 use shepr_client::WindowTarget;
-use shepr_protocol::{ClientShellAgent, command::InterruptReply, names};
+use shepr_protocol::{
+    ClientShellAgent,
+    command::{CommandKind, InterruptReply},
+    names,
+};
 use tokio::sync::oneshot;
+
+/// The answer to one Master request. A channel that closes without one means
+/// the request was dispatched and its delivery is unknown.
+pub(super) enum MasterReply {
+    Answer(String),
+    /// Never dispatched, so the server cannot have acted on it.
+    NotSent,
+}
+
 pub(super) enum Action {
-    Master(WindowTarget, String, oneshot::Sender<String>),
+    Master(WindowTarget, String, oneshot::Sender<MasterReply>),
     Names(WindowTarget, names::Query, oneshot::Sender<names::Answer>),
     Interrupt(
         WindowTarget,
@@ -173,6 +186,19 @@ fn connect(
     Ok(result?)
 }
 
+fn keep_waiter<T>(
+    session: &mut WindowSession,
+    kind: CommandKind,
+    id: u64,
+    tx: &oneshot::Sender<T>,
+) -> bool {
+    if tx.is_closed() {
+        session.forget_reply(kind, id);
+        return false;
+    }
+    true
+}
+
 async fn drive(
     session: &mut WindowSession,
     mut actions: mpsc::UnboundedReceiver<Action>,
@@ -181,7 +207,7 @@ async fn drive(
 ) -> Result<(), shepr_client::LoopExit> {
     let mut master_id = 0_u64;
     let mut master =
-        std::collections::HashMap::<u64, (WindowTarget, oneshot::Sender<String>)>::new();
+        std::collections::HashMap::<u64, (WindowTarget, oneshot::Sender<MasterReply>)>::new();
     let mut queries = std::collections::HashMap::<u64, oneshot::Sender<names::Answer>>::new();
     let mut interrupts = std::collections::HashMap::<u64, oneshot::Sender<InterruptReply>>::new();
     let mut pending = None;
@@ -199,22 +225,24 @@ async fn drive(
             }
             action = actions.recv() => match action {
                 Some(Action::Master(target, body, tx)) => {
-                    master.retain(|_, (_, tx)| !tx.is_closed());
+                    master.retain(|id, (_, tx)| keep_waiter(session, CommandKind::Master, *id, tx));
                     master_id += 1;
                     let query = shepr_protocol::command::MasterMessage { id: master_id, body };
                     if !tx.is_closed() && session.master(&target, query) {
                         master.insert(master_id, (target, tx));
+                    } else {
+                        drop(tx.send(MasterReply::NotSent));
                     }
                 }
                 Some(Action::Names(target, query, tx)) => {
-                    queries.retain(|_, tx| !tx.is_closed());
+                    queries.retain(|id, tx| keep_waiter(session, CommandKind::Names, *id, tx));
                     let id = query.id;
                     if !tx.is_closed() && session.names(&target, query) {
                         queries.insert(id, tx);
                     }
                 }
                 Some(Action::Interrupt(target, agent, id, tx)) => {
-                    interrupts.retain(|_, tx| !tx.is_closed());
+                    interrupts.retain(|id, tx| keep_waiter(session, CommandKind::Interrupt, *id, tx));
                     if !tx.is_closed() && session.interrupt(&target, &agent, id) {
                         interrupts.insert(id, tx);
                     } else {
@@ -266,9 +294,18 @@ async fn drive(
             },
             update = session.next_update() => {
                 let Some(update) = update? else { return Ok(()); };
+                // Closing a waiter leaves delivery unknown, including for mutations.
+                for (kind, id) in update.lost_replies {
+                    match kind {
+                        CommandKind::Master => drop(master.remove(&id)),
+                        CommandKind::Names => drop(queries.remove(&id)),
+                        CommandKind::Interrupt => drop(interrupts.remove(&id)),
+                        _ => {}
+                    }
+                }
                 for answer in update.master {
                     if let Some((_, tx)) = master.remove(&answer.id) {
-                        drop(tx.send(answer.body));
+                        drop(tx.send(MasterReply::Answer(answer.body)));
                     }
                 }
                 for answer in update.names {

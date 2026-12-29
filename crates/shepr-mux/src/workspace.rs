@@ -39,7 +39,17 @@ pub fn terminal_cwd(
     terminal: Option<&crate::terminal::TerminalState>,
     purpose: CwdPurpose,
 ) -> Option<AbsolutePath> {
-    let stored = terminal.map(|terminal| terminal.cwd().clone());
+    observed_cwd(runtime, purpose).or_else(|| terminal.map(|terminal| terminal.cwd().clone()))
+}
+
+pub(crate) fn save_cwd(
+    runtime: Option<&PaneRuntime>,
+    terminal: &crate::terminal::TerminalState,
+) -> AbsolutePath {
+    observed_cwd(runtime, CwdPurpose::Save).unwrap_or_else(|| terminal.cwd().clone())
+}
+
+fn observed_cwd(runtime: Option<&PaneRuntime>, purpose: CwdPurpose) -> Option<AbsolutePath> {
     let observed = match purpose {
         CwdPurpose::Identity => runtime.and_then(crate::pane::PaneRuntime::cwd),
         CwdPurpose::FollowForNewPane => runtime.and_then(crate::pane::PaneRuntime::follow_cwd),
@@ -48,9 +58,7 @@ pub fn terminal_cwd(
     // The runtime classifies `/proc` cwd links at the observation boundary.
     // OSC 7 and saved paths are user paths and may legitimately end with the
     // same text the kernel appends to an unlinked link target.
-    observed
-        .and_then(|path| AbsolutePath::new(path).ok())
-        .or(stored)
+    observed.and_then(|path| AbsolutePath::new(path).ok())
 }
 
 mod aggregate;
@@ -775,10 +783,7 @@ mod tests {
         }
 
         let stored = terminal_at(path);
-        assert_eq!(
-            terminal_cwd(None, Some(&stored), CwdPurpose::Save),
-            Some(stored.cwd().clone())
-        );
+        assert_eq!(save_cwd(None, &stored), stored.cwd().clone());
     }
 
     #[test]

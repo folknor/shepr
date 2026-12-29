@@ -16,7 +16,7 @@
 //!    logging is up, and hold it in a
 //!    guard that cancels an unpublished daemon on launch failure.
 //! 4. Poll until the child answers a status request with this build's
-//!    identity, noticing a child that dies on the way. A starting or stopping answer
+//!    identity, noticing a child that dies on the way. Any answer from the child
 //!    already protects its final save from launch cancellation.
 
 use std::io;
@@ -863,7 +863,7 @@ struct LaunchOutcome {
 /// Starts the daemon through `spawn` (handed the boot log as its stderr) and
 /// polls `probe` until the daemon answers with this build's identity.
 ///
-/// A starting or stopping answer from this daemon retires cancellation:
+/// Any answer from this daemon retires cancellation:
 /// it can already have accepted a stop that waits on an unbounded save. A
 /// daemon that first listens after the last probe, or that never answers one in
 /// time, can still be killed while it saves after such a stop. That race is
@@ -1009,6 +1009,7 @@ fn launch_with_outcome(
                     .process_id()
                     .is_some_and(|pid| boot_id_process_id(&status.boot_id) == Some(pid))
                 {
+                    daemon.mark_published();
                     return Err(sibling_build_mismatch(files, &status));
                 }
                 // A directly launched server can bind after our second probe

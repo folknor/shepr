@@ -297,7 +297,8 @@ impl ClientShellState {
     /// Shows a notice an endpoint's server sent.
     pub(crate) fn receive_server_notice(&mut self, kind: &shepr_protocol::NoticeKind) -> bool {
         let (code, title) = match kind {
-            shepr_protocol::NoticeKind::PaneInputDropped { .. } => (
+            shepr_protocol::NoticeKind::PaneInputDropped { .. }
+            | shepr_protocol::NoticeKind::PaneResuming { .. } => (
                 NoticeCode::PaneInputDropped,
                 "Pane input dropped".to_owned(),
             ),

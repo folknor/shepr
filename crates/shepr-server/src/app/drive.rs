@@ -30,6 +30,7 @@ struct Session {
     id: Option<String>,
     launch: DriveLaunch,
     seq: u64,
+    conflicting_notify: bool,
     offer: Option<(String, oneshot::Sender<String>)>,
     submission: Option<Submission>,
     reply: Option<String>,
@@ -79,6 +80,7 @@ impl Session {
             launch: DriveLaunch::Existing,
             origin: None,
             seq: 0,
+            conflicting_notify: false,
             offer: None,
             submission: None,
             reply: None,
@@ -86,12 +88,16 @@ impl Session {
     }
 
     fn codex_turn(&mut self, report: DriveObservation) -> Result<(), ApiError> {
-        if self.agent != Agent::Codex
-            || report.seq <= self.seq
-            || self.id.as_ref().is_some_and(|id| id != &report.session)
-            || !valid_thread(&report.session)
-        {
+        if self.agent != Agent::Codex || report.seq <= self.seq || !valid_thread(&report.session) {
             return Err(invalid("unexpected Codex turn"));
+        }
+        // Auxiliary turns can notify too. Retire the old queue capability
+        // without rebinding or discarding exact historical receipts.
+        self.conflicting_notify = self.id.as_ref().is_some_and(|id| id != &report.session);
+        if self.conflicting_notify {
+            self.seq = report.seq;
+            self.offer = None;
+            return Err(invalid("different Codex thread"));
         }
         let submission = self
             .submission
@@ -115,6 +121,27 @@ impl Session {
         self.offer = Some((report.offer, tx));
         tokio::spawn(queue_codex(report.session, rx));
         Ok(())
+    }
+
+    /// Whether the thread shown in the pane may still be the one this session
+    /// can reach. Only Codex needs the question: its queue takes a thread id
+    /// and accepts it whichever thread the pane shows.
+    ///
+    /// `session_hooks` is true where the server installs them, in a release
+    /// build. Their SessionStart names the thread before its first turn ends
+    /// and again on a switch, so silence there means the hook did not run and
+    /// nothing vouches for the pane.
+    ///
+    /// Accepted for dev builds, which install no hooks: a switched thread is
+    /// noticed only when it completes a turn and notifies. Until then an offer
+    /// can still queue to the original thread. Demanding the hook would end
+    /// Codex follow-ups in dev altogether.
+    fn shows_bound_thread(&self, live: Option<&str>, session_hooks: bool) -> bool {
+        self.agent != Agent::Codex
+            || match live {
+                Some(id) => self.id.as_deref() == Some(id),
+                None => !session_hooks && !self.conflicting_notify,
+            }
     }
 
     fn offer(&self) -> Option<&String> {
@@ -244,6 +271,10 @@ impl App {
         self.drive_read(&public.to_string())
     }
 
+    /// The session the pane's agent last reported. Not only hook authority:
+    /// that also claims a state, which Claude's hook never does and Codex's
+    /// does only once a turn starts. A switch or an exit replaces or clears
+    /// the reported session.
     fn drive_identity(&self, pane: PaneId) -> Option<(Agent, String)> {
         let session = self
             .state
@@ -265,9 +296,25 @@ impl App {
         let owner = terminal.ownership();
         let agent = owner.effective_agent();
         let current = self.drive_identity(pane);
-        let session = self.drive.0.get(&pane).filter(|s| match &current {
-            Some((agent, id)) => *agent == s.agent && s.id.as_ref().is_none_or(|known| known == id),
-            None => s.launch != DriveLaunch::Existing,
+        let session = self.drive.0.get(&pane).filter(|s| {
+            if agent.is_some_and(|detected| detected != s.agent) {
+                return false;
+            }
+            match &current {
+                Some((active, id)) => {
+                    *active == s.agent && s.id.as_ref().is_none_or(|known| known == id)
+                }
+                None => s.launch != DriveLaunch::Existing && !s.conflicting_notify,
+            }
+        });
+        // A launch can be opened before its first receipt, so its origin shows
+        // while the thread is unbound. A hook id alone cannot bind that
+        // pending launch or authorize a queue.
+        let bound = session.filter(|s| {
+            s.shows_bound_thread(
+                current.as_ref().map(|(_, id)| id.as_str()),
+                BuildProfile::current() == BuildProfile::Release,
+            )
         });
         let submission = session.and_then(|s| s.submission.as_ref());
         Ok(ResponseResult::Drive(DriveStatus {
@@ -289,7 +336,7 @@ impl App {
                 session.map_or(DriveLaunch::Existing, |s| s.launch)
             },
             state: agent.map(|_| super::api_helpers::pane_agent_status(owner.state())),
-            offer: session
+            offer: bound
                 .filter(|s| {
                     agent == Some(s.agent) && owner.state() == shepr_agent::AgentState::Idle
                 })
@@ -682,16 +729,56 @@ mod tests {
         session.codex_turn(turn.clone()).expect("bind");
         assert_eq!(session.offer(), Some(&turn.offer));
         assert!(session.codex_turn(turn.clone()).is_err());
-        session.offer = None;
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+        let pane = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        let public = app.state.pane(pane).expect("pane").public_id().to_string();
+        session.launch = DriveLaunch::Started;
+        session.origin = Some(session.submission.as_ref().expect("launch").id.clone());
+        app.drive.0.insert(pane, session);
+        app.state
+            .terminal_mut(pane)
+            .set_detected_state(Some(Agent::Codex), shepr_agent::AgentState::Idle);
+        let ResponseResult::Drive(status) = app.drive_read(&public).expect("read") else {
+            panic!("expected drive status")
+        };
+        assert_eq!(status.acceptance, Acceptance::Accepted);
+        assert_eq!(
+            status.offer.is_some(),
+            BuildProfile::current() == BuildProfile::Dev
+        );
+        let mut session = app.drive.0.remove(&pane).expect("launch");
+        let mut other = turn.clone();
+        other.session = "01a2b2f9-731d-7382-af7c-6d9f0c9193c6".into();
+        other.seq = 2;
+        assert!(session.codex_turn(other).is_err());
+        assert!(session.offer().is_none());
+        assert!(session.conflicting_notify);
+        assert!(
+            session
+                .submission
+                .as_ref()
+                .expect("receipt")
+                .expected
+                .is_none()
+        );
+        app.drive.0.insert(pane, session);
+        let ResponseResult::Drive(status) = app.drive_read(&public).expect("switched") else {
+            panic!("expected drive status")
+        };
+        assert!(status.origin.is_none() && status.offer.is_none());
+        assert!(status.submission.is_none() && status.last_reply.is_none());
+        let mut session = app.drive.0.remove(&pane).expect("historical launch");
         let next = Submission::new("next").expect("next");
         let message = next.message();
         session.submission = Some(next);
-        turn.seq = 2;
+        turn.seq = 3;
         turn.offer = "two".into();
         turn.reply = Some("owner turn".into());
         session.codex_turn(turn.clone()).expect("unrelated reply");
         assert_eq!(session.reply.as_deref(), Some("owner turn"));
-        turn.seq = 3;
+        turn.seq = 4;
         turn.offer = "three".into();
         turn.receipt = Some(message);
         for other in ["name", "01a2b2f9-731d-7382-af7c-6d9f0c9193c6"] {
@@ -699,6 +786,7 @@ mod tests {
                 session
                     .codex_turn(DriveObservation {
                         session: other.into(),
+                        seq: 5,
                         ..turn.clone()
                     })
                     .is_err()
@@ -713,8 +801,93 @@ mod tests {
                 .expected
                 .is_some()
         );
+        turn.seq = 6;
         session.codex_turn(turn.clone()).expect("second");
         assert_eq!(session.offer(), Some(&turn.offer));
+    }
+
+    /// The reports are what the installed release hook sends for SessionStart
+    /// (the asset itself is replayed by the agent integration contract tests).
+    #[tokio::test]
+    async fn a_session_hook_carries_a_codex_offer_and_a_switch_withdraws_it() {
+        const FIRST: &str = "01a2b2f9-731d-7382-af7c-6d9f0c9193c5";
+        const SECOND: &str = "01a2b2f9-731d-7382-af7c-6d9f0c9193c6";
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+        let pane = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        let public = app.state.pane(pane).expect("pane").public_id().to_string();
+        app.state
+            .terminal_mut(pane)
+            .set_detected_state(Some(Agent::Codex), shepr_agent::AgentState::Idle);
+        let mut session = Session::new(Agent::Codex, Some(FIRST.into()));
+        session.launch = DriveLaunch::Started;
+        session.origin = Some("start".into());
+        let (tx, _rx) = oneshot::channel();
+        session.offer = Some(("offer".into(), tx));
+        // Release demands the report. Dev has no hook to send one.
+        assert!(!session.shows_bound_thread(None, true));
+        assert!(session.shows_bound_thread(None, false));
+        app.drive.0.insert(pane, session);
+
+        for (id, start, seq, reachable) in
+            [(FIRST, "startup", 1_u64, true), (SECOND, "clear", 2, false)]
+        {
+            let report = serde_json::from_value(serde_json::json!({
+                "pane_id": public, "source": "shepr:codex", "agent_session_id": id,
+                "session_start_source": start, "seq": seq,
+            }))
+            .expect("hook report");
+            app.handle_pane_report_agent_session(report)
+                .expect("reported");
+            assert_eq!(
+                app.drive_identity(pane),
+                Some((Agent::Codex, id.to_owned()))
+            );
+            for hooks in [true, false] {
+                assert_eq!(
+                    app.drive.0[&pane].shows_bound_thread(Some(id), hooks),
+                    reachable
+                );
+            }
+            let ResponseResult::Drive(status) = app.drive_read(&public).expect("read") else {
+                panic!("expected drive status")
+            };
+            assert_eq!(status.offer.is_some(), reachable);
+            assert_eq!(status.origin.is_some(), reachable);
+        }
+    }
+
+    /// Claude's hook reports a session and no state.
+    #[tokio::test]
+    async fn a_claude_started_by_hand_can_still_offer_a_follow_up() {
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+        let pane = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        let public = app.state.pane(pane).expect("pane").public_id().to_string();
+        app.state
+            .terminal_mut(pane)
+            .set_detected_state(Some(Agent::Claude), shepr_agent::AgentState::Idle);
+        let report = serde_json::from_value(serde_json::json!({
+            "pane_id": public, "source": "shepr:claude", "agent_session_id": "by-hand",
+            "session_start_source": "startup", "seq": 1,
+        }))
+        .expect("hook report");
+        app.handle_pane_report_agent_session(report)
+            .expect("reported");
+        assert_eq!(
+            app.drive_identity(pane),
+            Some((Agent::Claude, "by-hand".to_owned()))
+        );
+        let (tx, _rx) = oneshot::channel();
+        let mut session = Session::new(Agent::Claude, Some("by-hand".into()));
+        session.offer = Some(("offer".into(), tx));
+        app.drive.0.insert(pane, session);
+        let ResponseResult::Drive(status) = app.drive_read(&public).expect("read") else {
+            panic!("expected drive status")
+        };
+        assert_eq!(status.offer.as_deref(), Some("offer"));
     }
 
     #[test]

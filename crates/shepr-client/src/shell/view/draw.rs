@@ -705,6 +705,8 @@ mod tests {
                 shepr_term::AbsRow(0),
             )),
             pane_id: crate::tests::test_pane_id("w1:p1"),
+            focused: true,
+            restore_buttons: None,
             mouse_reporting: false,
             pixel_mouse: shepr_term::mouse::PanePixelMouse::OFF,
             pane_size: (6, 4),

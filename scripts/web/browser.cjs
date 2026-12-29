@@ -158,6 +158,114 @@ async function step(spec) {
                     setTimeout(() => source.connect(node), 150);
                 }
             }, arg);
+        case "hold-frame":
+            return page.evaluate(() => {
+                const dispatch = WebSocket.prototype.dispatchEvent;
+                const send = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(data) {
+                    const msg = JSON.parse(data);
+                    if (msg.op === "open") {
+                        WebSocket.prototype.send = send;
+                        window.frame = () => dispatch.call(this, new MessageEvent("message", {
+                            data: JSON.stringify({type:"fleet", op:"text", view:msg.view, text:"Delayed pane"})
+                        }));
+                        return;
+                    }
+                    send.call(this, data);
+                };
+            });
+        case "late-frame":
+            // Master stays Working while it waits for the stand-in's receipt,
+            // so wait only for the pane to be asked for.
+            await page.waitForFunction(() => window.frame);
+            await page.evaluate(() => {
+                const draft = document.getElementById("draft");
+                draft.value = "Next order";
+                draft.dispatchEvent(new Event("input"));
+                window.frame();
+            });
+            await page.waitForTimeout(250);
+            return control("textbox=Message").waitFor();
+        case "pane-transcripts":
+            return page.evaluate(async () => {
+                const {fleet} = await import("/fleet.js");
+                const root = document.createElement("div");
+                let request;
+                const client = fleet(root, msg => {
+                    request = msg;
+                    return true;
+                }, (button, target, deliver) => deliver("spoken words"), () => {}, () => {});
+                client.show();
+                client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
+                root.querySelector(".fleet-row").click();
+                const view = request.view;
+                client.receive({op:"take", view, on:true});
+                const editor = root.querySelector("textarea");
+                const dictate = () => {
+                    root.querySelector(".fleet-record").click();
+                    client.receive({...request, op:"pane-names"});
+                    if (request.kind !== "dictation") throw Error("Missing pane dictation");
+                };
+                dictate();
+                editor.value = "new words";
+                editor.oninput();
+                client.receive({...request, error:"Input not queued"});
+                if (editor.value !== "new words") throw Error("Draft overwritten");
+                editor.value = "";
+                editor.oninput();
+                dictate();
+                client.offline();
+                const cards = document.querySelectorAll("#pane-review section");
+                if (cards.length !== 2 || !cards[0].textContent.includes("Input not queued") ||
+                    !cards[1].textContent.includes("Delivery unknown") ||
+                    ![...cards].every(card => card.textContent.includes("spoken words")))
+                    throw Error("Lost pane transcript or delivery status");
+            });
+        case "paste-order":
+            return page.evaluate(async () => {
+                const {fleet} = await import("/fleet.js");
+                const root = document.createElement("div");
+                const sent = [];
+                const client = fleet(root, msg => {
+                    sent.push(msg);
+                    return true;
+                }, () => {}, () => {}, () => {});
+                client.show();
+                client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
+                root.querySelector(".fleet-row").click();
+                client.receive({op:"take", view:sent.at(-1).view, on:true});
+                const editor = root.querySelector("textarea");
+                editor.value = "words";
+                editor.oninput();
+                sent.length = 0;
+                root.querySelector(".fleet-paste").click();
+                const tap = name => [...root.querySelectorAll(".fleet-keys button")]
+                    .find(button => button.textContent === name).click();
+                for (const name of ["Enter", "Enter", "Tab"]) tap(name);
+                if (sent.length !== 1) throw Error("A key overtook its paste");
+                client.receive({...sent[0]});
+                const order = sent.map(msg => msg.key ?? msg.kind).join();
+                if (order !== "paste,Enter,Tab") throw Error("Wrong input order: " + order);
+                client.offline();
+            });
+        case "reject-paste":
+            return page.evaluate(() => {
+                const send = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(data) {
+                    const msg = JSON.parse(data);
+                    if (msg.op !== "input") return send.call(this, data);
+                    if (msg.kind === "key") window.earlyKey = true;
+                    if (msg.kind === "paste") window.rejectPaste = () => {
+                        this.dispatchEvent(new MessageEvent("message", {
+                            data: JSON.stringify({...msg, error:"Input not queued"})
+                        }));
+                        WebSocket.prototype.send = send;
+                        if (window.earlyKey) throw Error("Enter preceded paste acknowledgement");
+                    };
+                };
+            });
+        case "reject-now":
+            return page.evaluate(() => window.rejectPaste());
         case "read-race":
             await page.waitForFunction(() => !document.getElementById("send").disabled);
             await page.evaluate(mode => {

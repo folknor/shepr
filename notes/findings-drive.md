@@ -18,33 +18,18 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## DRV-061 - A receiver of another build is reported as unknown delivery
+## DRV-062 - An auxiliary Codex thread hides an accepted receipt in dev
 
-The drive receiver refuses an action from another build before running anything,
-but the caller reports the outcome as unknown instead of failed. Safe, but less
-precise than the evidence allows. Found by reading, not observed.
+In a dev build, which has no session hook, a notification from another Codex
+thread withdraws the bound thread's offer and also hides its accepted receipt,
+so a later wait can report unknown. Found by reading, not observed.
 
-## DRV-002 - A previous Codex thread can lend its offer to the pane's new conversation
+## DRV-011 - Program predictions cover a subset of how projects install
 
-**Defect hunt, drive-api.**
-
-*A previous Codex thread can lend its offer and receipt to the pane's new conversation*
-
-High impact, high confidence in the state transition. I did not exercise interactive thread switching in the installed Codex.
-
-The drive manual ties origin to the observed session and restricts offers to the original thread. In `crates/shepr-server/src/app/drive.rs`, consider a dev launch of Codex A. Exact notify evidence binds A and installs an offer. The owner switches to thread B in the same TUI. Dev has no session reporting hooks. A completion for B reaches `Session::codex_turn`, where the different id causes an early error. The saved offer, origin, accepted submission and reply for A all remain. With no persisted identity, `drive_read` accepts any non-Existing launch. Once the detector sees idle Codex, drive can show the old offer on B. `drive_prompt` consumes it and `queue_codex` sends to A. Its receiver stays open without any connection to the TUI. The queue may be picked up later. This is a misaddressed follow-up even though the queue command itself always uses the bound UUID.
-
-There is a related inconsistency before the first notify. With a known current Codex id and no bound session id, the read filter treats any current Codex thread as matching the launch. Also, if persistence has no identity and the detector positively identifies a different agent, read still prefers the launch agent while taking state from the detected agent. `server/headless/endpoint_requests.rs` relies on this read for Follow.
-
-Keep historical submission evidence distinct from authority to advertise a live offer. Require evidence connecting the displayed conversation to the bound thread for follow-ups. Auxiliary notify events also exist, so blindly switching to the latest notifying thread would be wrong. Preserve immediate opening of a pending launch separately. Test A, a thread switch without a runtime restart, then idle B, with and without hook identity.
-
-**Hygiene hunt, drive-api.**
-
-- server/app/drive.rs drive_identity asks current_session_identity_for_persistence. crates/shepr-detect/src/ownership/hooks.rs can return a persisted reference when current hook authority supplies none. drive_read also accepts no identity for any non-Existing launch and prefers the stored agent to the effective one, while state comes from the effective one. With a stored launch, no identity and another detected agent it can describe one agent with another's state. An idle same-kind detection alone can expose the old offer when identity disappears. This fallback matters in dev. I did not prove a real agent switch leaves that combination live. Model launch provenance, current observation and offer eligibility separately, with explicit invalidation on a known switch or runtime replacement. Test lost authority, another detected agent, same-agent thread switch, dev without hooks and restore. Keep exact submission evidence as the only acceptance path.
-
-**Design hunt, drive-api.**
-
-Use one typed view of the current binding in drive_observe, drive_read and drive_prompt. drive_identity takes current_session_identity_for_persistence from shepr-detect/src/ownership/hooks.rs, which can fall back to persisted identity, and flattens the reference into text. drive_read with no identity retains a launched session, prefers its agent, but takes state from whatever effective agent is present. It can thus describe one agent with another's state if those inputs diverge. The offer check does compare agents and requires real Idle. I did not establish that a mismatched pair arises during normal use. Distinguish live evidence, retained identity and launch-only knowledge explicitly. Keep the dev launch case working. Never use the presentation of Unknown as Idle to authorize a send.
+shepr-config/src/projects.rs predicts which programs a project installs by
+reading a partial manifest grammar. Custom install roots (`CARGO_HOME`) and the
+full build selection are not covered. Either the build tool publishes an install
+inventory, or shepr keeps a documented subset and says unknown outside it.
 
 ## DRV-003 - Claude offers are advertised before the feedback connection exists
 
@@ -86,48 +71,6 @@ The manual calls last_reply the most recent completion and offers current. Missi
 
 - **Codex ordering loses information.** codex_notify.py derives seq by shifting the turn UUID right 80 bits. Two distinct version 7 turns in the same millisecond yield equal seq. server/app/drive.rs Session::codex_turn rejects the second with <= even if the offer and receipt differ. valid_thread checks hexadecimal shape only while Python requires version 7 and normalizes via UUID. drive_observe also accepts only strictly increasing Claude wall-clock nanoseconds, with no hook clock reanchor. A backward step can suppress new offers. Use a shared validated identity grammar, separate deduplication from ordering, and require evidence of order when ambiguous. Test two distinct same-time turns, duplicates, reversal and a late earlier observation. Frequency unverified.
 
-## DRV-006 - Incomplete cowbell reports can produce a quiet result
-
-**Defect hunt, drive-api.**
-
-*Incomplete cowbell reports can produce quiet and exit 0*
-
-Medium impact, high confidence for malformed or incomplete input. I did not establish that a particular cowbell release emits it.
-
-`docs/drive.md` assigns incomplete checks to unknown. In `src/cli/drive/project.rs::assess`, actions and standings use a boolean predicate comparing indexed JSON values. Missing host or path silently compares unequal. Take a completed schema 2 dry report with exit 0, named selection containing only oak, empty notices and needs_you, and one oak upstream group with empty about and standings. Give its sole update action the target host but omit path. With the directory present, this is quiet. The action cannot actually be ruled unrelated. Missing selection.added also passes and silently removes sync_also_includes. The needs_you branch already treats missing subject fields more carefully.
-
-Validate the minimal fields needed to attribute every relevant row and identify additional scope before declaring quiet. Preserve the supported case of a well-formed unrelated fleet fault. Extend the fixture tests by deleting one required attribution field at a time.
-
-**Hygiene hunt, drive-api.**
-
-- src/cli/drive/project.rs dry_run checks schema 2, mode and exit but assess indexes loose Values. For example, a completed exit-0 report with a matching selection, empty notices and needs_you, and a group containing actions [ {} ] and empty standings can produce quiet. Missing host/path just compares false. Unknown note severity can look non-fault, malformed notices can be ignored and missing selection.added silently omits the extra scope. Unknown subject kinds already fail closed. Decode the consumed fields into typed schema-2 records and return unknown for incomplete evidence. Extend completed_preview_is_scoped_to_the_target with malformed rows and missing scope. Keep the documented distinction between clean silence and proof of membership.
-
-**Design hunt, drive-api.**
-
-*Make preview evidence explicit*
-
-High confidence in the internal behavior, medium in its impact on real cowbell versions. src/cli/drive/project.rs dry_run checks schema, mode and exit. assess then uses Value indexing for pieces of the report. A completed document with the requested selection, exit 0, empty notices and needs_you, and a group containing actions [{}] and empty standings can yield quiet for a present directory. The malformed action compares unequal to every host and path. Other malformed evidence returns None via ?. A malformed notice can also look irrelevant. These are divergent answers to what constitutes usable evidence within a single classifier.
-
-Deserialize the relevant schema-2 fields into typed subjects, cells, notices and groups. Reject incomplete evidence needed for classification, distinguish an absent target row in a valid report from an unreadable row, and keep any raw document separately for display. Use a PreviewOutcome enum for quiet, attention, missing, changes and unknown. Keep the dry run on the caller. I did not verify whether the external tool can actually emit malformed rows.
-
-## DRV-007 - Catalog construction can lose a conflict or publish half a source
-
-**Defect hunt, drive-api.**
-
-*Catalog construction can lose a conflict or publish partial declarations*
-
-Medium impact, high confidence. These are distinct from the intended behavior for absent optional sources.
-
-- In `crates/shepr-config/src/projects.rs::Catalog::hrafnar`, two host keys with the same short name cause an early return after copying global profiles and machines but before adding any projects. For example, desk and desk.example both register oak elsewhere and Programs contains oak. The ambiguity is visible only as an unknown source. The Programs entry stays startable even though the parsed matching host rows disagree with it. `docs/drive.md` says path disagreements block the name. Preserve conflicts for affected names while keeping unrelated sources usable.
-- `Catalog::cowbell` mutates machines and fleet as it validates the manifest. An invalid later host, or a host with both only and skip, leaves earlier checkouts and builds published. All local path additions happen after that loop, so even a valid local host's conflicting path can be lost. The report can advertise a checkout for the local host while resolving its project solely from Programs. Stage the source before publishing or explicitly track which declarations are complete.
-- `Catalog::load` flattens directory iteration errors and filters out all failed metadata probes under Programs. A directory entry with a symlink loop, for instance, silently disappears with no unknown indication. A registered path with the same failure gets null presence in the final pass. The manual promises unknown presence for failed checks and unknown sources for unreadable inputs. Distinguish failed probes from known non-directories.
-
-**Hygiene hunt, drive-api.**
-
-- Catalog::load flattens read_dir item failures and skips metadata errors and non-UTF-8 names in Programs. A stat failure thus removes one side of a possible path conflict, while a later stat error in the presence pass becomes None. Catalog::resolve synthesizes a fallback even when enumeration failed. Catalog::add treats a failed canonicalization of distinct spellings as conflict. src/cli/drive/project.rs directory turns a non-directory into failure while the listing calls it present=false. Carry per-source and per-entry observations including inaccessible and unsupported separately from absence and disagreement. Test dangling symlinks, failed enumeration, failed metadata and two aliases. Preserve independent usable sources and conservative conflict refusal.
-
-- Catalog::hrafnar installs profiles and machines before checking duplicate host matches. cowbell mutates machines and fleet as it goes, before validating all hosts, root and user mapping. An invalid later host leaves earlier distributions in a source marked unknown and can skip sort/dedup. Its only/skip membership rule appears twice for fleet and local entries. Build a validated contribution before merging, or explicitly represent partial coverage. Use one membership predicate. Test invalid final host, repeated hosts/repos, both filters and reordered manifests. The empty global profile map plus unknown marker also differs from the manual's nullable-map shorthand.
-
 ## DRV-008 - The first accepted stop can miss the final save error
 
 **Defect hunt, drive-api.**
@@ -159,42 +102,6 @@ Medium confidence on practical impact, high on mechanism. `crates/shepr-api/src/
 **Hygiene hunt, drive-api.**
 
 - API/client.rs request_value_on_stream_until sets a relative write timeout once, ignores InvalidInput from setting it and then write_request uses write_all twice and flush. API/server/api_service.rs write_text_line similarly uses per-write SO_SNDTIMEO. Repeated partial progress can outlive the advertised overall deadline, and the ignored option error leaves no write bound. The client read side already uses LocalStreamDeadlineReader. Use an absolute-deadline writer as in crates/shepr-platform/src/client_stream.rs, including refusal and newline. Test slow readers making partial progress and option failure. I did not measure actual socket capacity or provoke kernel errors.
-
-## DRV-010 - A failed deploy notice can prevent the requested stop
-
-**Defect hunt, drive-api.**
-
-- `src/cli/stop.rs` deliberately defers a remote stdout error until after the local stop. A running deploy makes `deploy_notice(paths)?` a second fallible output path before that stop. With stderr directed to a failing sink, the local stop is skipped, including after remote stops succeeded. High confidence. Preserve the warning error and still perform the requested stop.
-
-**Hygiene hunt, drive-api.**
-
-- src/cli/stop.rs deploy_notice knows the master subdirectory and running extension also used by server/app/master/deploy code and crates/shepr-paths/src/lib.rs deploy_record/deploy_running. It skips directory, entry and lock errors, conflating unknown with no active deploy. Conversely failure to write the advisory to stderr aborts the requested stop, including the local leg after stop_everywhere has already stopped remotes. Remote row stdout errors are deliberately deferred until after local_stop. Put running-record enumeration and tri-state evidence in the paths owner, distinguish a missing directory, and defer notice write errors the same way. Test an unreadable record and failing stderr with a fake stop. The scan also has no time bound before the actual stop budget starts.
-
-**Hygiene hunt, client-remote.**
-
-- **Deploy notice errors have opposite effects.** src/cli/stop.rs deploy_notice ignores read_dir
-  failure, flattens failed entries and uses unwrap_or(false) on P/lib.rs deploy_running lock
-  errors. Unknown becomes no warning. A failure writing the warning to stderr instead prevents
-  the requested stop via ?, even after remote stops in stop_everywhere. A successful remote
-  stop's stderr warning is discarded in R/server_lifecycle.rs. Return typed active, inactive or
-  unknown evidence alongside the stop, preserve a warning delivery error independently of
-  attempting the stop, and test unreadable locks, broken output and remote success. Do not
-  expose private deploy output. Move master directory and running suffix construction alongside
-  P/lib.rs deploy_record.
-
-**Design hunt, drive-api.**
-
-- **Stop command and output, high confidence.** src/cli/stop.rs Command allows all plus expected_boot even though src/cli/spec.rs excludes it and run_stop_command would ignore the guard on the fleet path. Use All or Local { expected_boot }. stop_everywhere defers remote stdout errors until after the local stop, yet deploy_notice(paths)? can still abort that stop on a failed stderr write after remotes have stopped. Single-host stop has the same warning dependency. Collect warning write errors independently of the requested stop and prioritize the actual stop result. I did not induce a broken stream.
-
-## DRV-011 - Program prediction accepts overlapping wildcards and guesses the build layout
-
-**Defect hunt, drive-api.**
-
-- `crates/shepr-config/src/projects.rs::expand` accepts overlapping prefix and suffix for a single star. Pattern `ab*bc` selects directory `abc`, which cannot match because the literals need four bytes. This can add a spurious package or invalidate a whole program prediction. Require enough bytes for both literals. High confidence.
-
-**Hygiene hunt, drive-api.**
-
-- programs and bins reconstruct Cargo and brokkr selection with a partial manifest grammar. They assume ~/.cargo/bin, whereas crates/shepr-remote/src/discovery.rs also knows CARGO_HOME. Copy targets only count in three hardcoded home bin paths, and are skipped if source observation is unknown. include disables prediction and install_enabled=false returns before copy steps. expand matches prefix and suffix without checking they do not overlap (ab*bc matches abc) and skips symlink directories on wildcard expansion. bins takes file_stem even for a dotted src/bin directory. These are predictions, and observe deliberately reports mode bits per docs, not actual ability to execute. Prefer a declarative installation inventory from the build owner, or pin a supported subset and yield unknown outside it. Test custom install root, wildcard overlap, symlink, dotted directory and copy-only projects. I did not verify the external build tool's exact semantics.
 
 ## DRV-012 - A single project preview does the work of the whole inventory
 

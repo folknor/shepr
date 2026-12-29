@@ -4,13 +4,16 @@ use shepr_launch::invocation::{FLAG_ALL, FLAG_EXPECT_BOOT, option_name_from_flag
 use shepr_launch::stop::ServerStopError;
 use shepr_remote::fleet::MachineStop;
 
-/// `shepr stop`: stops the server. With `expected_boot` (the hidden
-/// `--expect-boot`, which shepr passes over SSH) only the server of that boot
-/// is stopped. With `all`, every configured machine's server is stopped too.
+/// `shepr stop`: stops the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Command {
-    pub(crate) expected_boot: Option<shepr_protocol::BootId>,
-    pub(crate) all: bool,
+pub(crate) enum Command {
+    /// With `expected_boot` (the hidden `--expect-boot`, which shepr passes
+    /// over SSH) only the server of that boot is stopped.
+    Local {
+        expected_boot: Option<shepr_protocol::BootId>,
+    },
+    /// Every configured machine's server too.
+    All,
 }
 
 pub(super) fn parse(matches: &clap::ArgMatches) -> Option<Command> {
@@ -20,7 +23,11 @@ pub(super) fn parse(matches: &clap::ArgMatches) -> Option<Command> {
     )
     .ok()?;
     let all = super::matches::try_flag(matches, option_name_from_flag(FLAG_ALL)).ok()?;
-    Some(Command { expected_boot, all })
+    match (all, expected_boot) {
+        (true, None) => Some(Command::All),
+        (false, expected_boot) => Some(Command::Local { expected_boot }),
+        (true, Some(_)) => None,
+    }
 }
 
 /// Skips the per-command build check: the build-mismatch error tells the user
@@ -33,7 +40,7 @@ pub(super) fn run_stop_command(
     command: &Command,
     paths: &shepr_paths::AppPaths,
 ) -> super::CliResult<i32> {
-    if command.all {
+    let Command::Local { expected_boot } = command else {
         // The local leg would end this pane's shell, and this command with it,
         // before the local row and the exit status are written. The rule is the
         // one that refuses the TUI in a pane of a server of its own profile.
@@ -45,27 +52,52 @@ pub(super) fn run_stop_command(
             ));
         }
         return stop_everywhere(paths);
-    }
-    deploy_notice(paths)?;
-    shepr_launch::stop::stop_active_server(paths, command.expected_boot.as_ref())
-        .map_err(super::CliError::ServerStop)?;
+    };
+    let (result, notice) = with_notice(paths, std::io::stderr().lock(), || {
+        shepr_launch::stop::stop_active_server(paths, expected_boot.as_ref())
+    });
+    result.map_err(super::CliError::ServerStop)?;
+    notice?;
     Ok(0)
 }
 
-fn deploy_notice(paths: &shepr_paths::AppPaths) -> super::CliResult<()> {
-    if let Ok(files) = std::fs::read_dir(paths.data_dir().join("master"))
-        && files.flatten().any(|f| {
-            f.path().extension().is_some_and(|ext| ext == "running")
-                && shepr_paths::deploy_running(&f.path()).unwrap_or(false)
-        })
-    {
-        writeln!(
-            std::io::stderr().lock(),
-            "A running deploy will continue after shepr stops. Reopen Master to check its result."
-        )
-        .map_err(super::CliError::Io)?;
+fn running_deploy(master: &std::path::Path) -> std::io::Result<bool> {
+    let files = match std::fs::read_dir(master) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    let mut result = Ok(false);
+    for entry in files {
+        match entry {
+            Ok(file) if file.path().extension().is_some_and(|ext| ext == "running") => {
+                match shepr_paths::deploy_running(&file.path()) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(error) => result = Err(error),
+                }
+            }
+            Err(error) => result = Err(error),
+            Ok(_) => {}
+        }
     }
-    Ok(())
+    result
+}
+
+fn with_notice<T>(
+    paths: &shepr_paths::AppPaths,
+    mut output: impl Write,
+    stop: impl FnOnce() -> T,
+) -> (T, super::CliResult<()>) {
+    let notice = match running_deploy(&paths.data_dir().join("master")) {
+        Ok(false) => Ok(()),
+        Ok(true) => writeln!(
+            output,
+            "A running deploy will continue after shepr stops. Reopen Master to check its result."
+        ),
+        Err(_) => writeln!(output, "Could not determine whether a deploy is running."),
+    };
+    drop(output);
+    (stop(), notice.map_err(super::CliError::Io))
 }
 
 /// How one host came out of `stop --all`.
@@ -134,8 +166,7 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
         label_width,
     ));
 
-    deploy_notice(paths)?;
-    let local = local_stop(paths);
+    let (local, notice) = with_notice(paths, std::io::stderr().lock(), || local_stop(paths));
     remote_written?;
     let local_row = [(local_label, local.label())];
     write_rows(&super::fleet::render_rows_with_width(
@@ -147,7 +178,10 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
         .iter()
         .chain(std::iter::once(&local))
         .all(HostStop::completed_cleanly);
-    Ok(if clean { 0 } else { 1 })
+    if clean {
+        notice?;
+    }
+    Ok(i32::from(!clean))
 }
 
 fn write_rows(rows: &str) -> super::CliResult<()> {
@@ -186,6 +220,22 @@ fn local_stop_error(error: ServerStopError) -> HostStop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shepr_test_fixtures::*;
+
+    #[test]
+    fn uncertain_deploy_and_broken_warning_still_run_stop() {
+        let scratch = crate::test_support::ScratchDir::new("stop-notice");
+        let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
+        let master = paths.data_dir().join("master");
+        assert!(!running_deploy(&master).expect("missing directory"));
+        std::fs::create_dir_all(&master).expect("master");
+        std::os::unix::fs::symlink("missing", master.join("deploy-test.running")).expect("link");
+        assert!(running_deploy(&master).is_err());
+        let broken: &mut [u8] = &mut [];
+        let (result, warning) = with_notice(&paths, broken, || HostStop::Stopped);
+        assert!(matches!(result, HostStop::Stopped));
+        assert!(warning.is_err());
+    }
 
     #[test]
     fn stop_all_is_refused_in_a_pane_of_its_own_profile() {
@@ -199,10 +249,7 @@ mod tests {
             shepr_paths::BuildProfile::current().marker(),
         );
         let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths resolve");
-        let command = Command {
-            expected_boot: None,
-            all: true,
-        };
+        let command = Command::All;
         assert!(matches!(
             run_stop_command(&command, &paths),
             Err(super::super::CliError::Message(message)) if message.contains("stop --all")

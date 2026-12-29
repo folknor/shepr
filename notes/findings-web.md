@@ -18,6 +18,12 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## WEB-062 - A closed pane keeps its read against the request cap
+
+When the phone closes a pane with a read outstanding, the request keeps counting
+against the per-machine cap until it is answered or times out after 60 seconds.
+Found by reading, not observed.
+
 ## WEB-061 - Phone dictation safeguards lack browser coverage outside Master orders
 
 The phone decides a spoken approval from the uncorrected transcript, and a
@@ -26,121 +32,6 @@ loss for Master orders only. There is no scenario for a name correction that
 turns an answer into or out of a decision word (it needs a simulated recording
 and a name reply in scripts/web/browser.cjs), nor for capture loss during a pane
 dictation or an approval.
-
-## WEB-002 - A delayed pane jump can cancel new work
-
-**Defect hunt, web-chat.**
-
-*A delayed pane jump can cancel new work*
-
-High confidence. AGENTS.md says never to interrupt new work for a follow.
-
-assets/app.js followRequest captures navigation and checks visibility and
-latest(). assets/fleet.js open can wait five seconds for a snapshot and
-first verified frame. Suppose the start report arrives, Master finishes
-quickly, and the pane's first frame is slow. The owner taps Record for the
-next order while chat is idle. Starting that recording does not advance
-navigation. When the frame arrives, current() can still succeed. Calling
-select('fleet') runs abort, cancels the new recording or discards its pending
-name correction into review, and moves the owner away from chat.
-
-New session, Interrupt and a later Held event also leave an in-flight open
-alive. Clearing follow on idle cannot revoke the ticket already held by
-open. Even a later Owner on the server can be missed if the report is in an
-intermediate Read page and the next page has not arrived yet. The browser
-already knows end is below summary.revision in that case.
-
-Give the outstanding check a revocable identity through the actual switch.
-Revoke on new work, including microphone start for a new order, and on new
-session or order boundaries. Preserve the originating approval or held
-choice. Start verification immediately but require a caught-up transcript
-and unobstructed view before switching. The terminal's shell/master/follow.rs
-and the window's master/jump.rs already distinguish these cases.
-
-**Hygiene hunt, web-chat.**
-
-- app.js followRequest starts a probe while iterating a page. current() checks
-  navigation, visibility and scroll, but no turn identity, completeness of
-  the page, pending new order, active recording or outstanding correction.
-  act() and starting Record do not advance navigation. An old opening that
-  succeeds while another Send waits or a new recording starts can select Fleet
-  and abort the recording. A later Owner on the next page may already exist
-  (end below summary.revision). fleet.js only captures boot and connection
-  when open() starts, missing a reconnect between submission and report.
-  Compare shepr-gui master/jump.rs requested, check_jump_connection and
-  jump_obstructed, and shepr-client shell/master/follow.rs. Bind one ticket
-  at submission to targets and activity, invalidate on new work and check
-  the current turn before switching. Keep receipt waits independent. Test
-  delayed text, reconnect before report, multi-page catch-up, voice and a
-  new Send during verification.
-
-**Design hunt, web-chat.**
-
-*A page boundary and a new recording both expose the split*
-
-High confidence in the missing guards. app.js update processes each event immediately. It can call panes.open while end is below summary.revision. shepr-server/src/app/master/history.rs page stops at a byte budget. A later Owner already present on the server may therefore be on the next page. The microtask in fleet.js open only waits for the current batch. current checks navigation, visibility and scroll position, so a fast first frame can switch tabs before the next poll reveals the newer turn. A later Owner in the same batch does invalidate the ticket. GUI checks the latest turn index and TUI checks readiness and newer events, including on probe completion.
-
-Even with a complete page, a slow open can outlive the work it was intended to accompany. After the turn goes idle, Record does not advance navigation. A live frame arriving during a new recording can pass current and call select, which calls abort and cancels that recording. A pending new Say also does not itself invalidate the ticket until an event arrives. Scrolling away and back between checks is invisible. GUI jump_obstructed and owner_input guard against more of these cases.
-
-Give the submitting view a consumable follow ticket. Invalidate it on new work, including starting dictation, changing the draft, leaving the tail and submitting another order. Preserve the intended approval and held-choice path. Check the whole known tail or the turn index before committing navigation and recheck at frame arrival. A probe can start early. Use a delayed first frame, a split page with a later Owner, and a report split from its Running as distinct tests. scripts/web/test.py follow currently exercises success and reload.
-
-## WEB-005 - A rejected pane dictation can disappear
-
-**Defect hunt, web-chat.**
-
-*A rejected pane dictation can disappear*
-
-High confidence. This breaks the direction to keep uncertain text for review
-and the phone's separate pane transcript workflow.
-
-assets/audio.js clears the microphone and preview on final. assets/fleet.js
-input then keeps the final only in pending. Type something in the editor
-while the dictation is in flight and let the server return Input not queued.
-receive deletes the pending entry and restores sent.text only if the editor
-is empty. The new typing survives and the whole rejected transcript is gone.
-A timeout, view error or disconnect also fails to retain that final for
-copying. close clears pending, and a failed view ignores further replies.
-
-Retain failed or unconfirmed dictations in pane-only review with their
-delivery status. Never overwrite a new draft or offer an automatic resend.
-The existing review callback already keeps this text out of Master.
-
-**Hygiene hunt, web-chat.**
-
-- fleet.js pending survives release and some error paths. On input timeout it
-  sets view.failed without removing pending. receive then ignores all replies
-  for that view. An earlier definite error can be overwritten by later timer
-  callbacks. A final dictated text is restored only on explicit input error
-  with an empty editor. If the owner has typed, closes, loses the socket or
-  times out after submission, pending.clear or deletion loses those words.
-  Keep uncertain input separate for manual copying with its target, resolve
-  each timer exactly once and preserve the warning. Test the timeout, error,
-  close and typing permutations without replay.
-
-**Design hunt, web-chat.**
-
-- After input('dictation'), pending is the only holder of the final words. close warns and clears pending on navigation or disconnect. Timeouts set view.failed and subsequently ignore replies. An input error restores text only if the editor is empty. In that branch a new draft means the old transcript disappears. Paste starts with a saved draft, so it behaves differently. Preserve uncertain dictation separately for manual review without enabling replay or promoting pane words into Master.
-
-## WEB-006 - A failed Paste can still be followed by Enter
-
-**Defect hunt, web-chat.**
-
-*A failed Paste can still be followed by Enter*
-
-High confidence in the sequence. This concerns the phone's separate input
-controls, independent of the conditional Enter for dictation.
-
-assets/fleet.js disables only Paste while its acknowledgement is outstanding.
-Tap Paste then Enter, as scripts/web/test.py does. fleet.rs Browser::command
-can reject the paste at the pending input limit or on dispatch backpressure.
-If a slot opens before the key is processed, Enter goes to the old prompt.
-The same sequence is possible with the server's PTY queue. The user can
-submit unrelated existing text while the requested paste remains in the
-editor. The later success of the key says nothing about the paste.
-
-Gate a following submit key on successful queueing of the paste for that
-view and runtime. Drop the dependent key on failure or unknown delivery.
-Preserve the distinction between queueing and an agent receipt.
 
 ## WEB-007 - A large paste disconnects the whole page
 

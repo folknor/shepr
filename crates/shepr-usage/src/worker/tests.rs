@@ -609,6 +609,7 @@ fn a_read_that_finishes_late_does_not_revive_the_old_credential() {
     io.inner.respond(codex_api::USAGE_URL, vec![codex_usage(1)]);
     let timing = Timing {
         read_deadline: Duration::from_millis(60),
+        unreadable_grace: Duration::from_millis(300),
         poll_cadence: Duration::from_millis(50),
         ..fast_timing()
     };
@@ -635,7 +636,15 @@ fn a_read_that_finishes_late_does_not_revive_the_old_credential() {
         )
     });
     let requests = io.inner.requests().len();
-    std::thread::sleep(Duration::from_millis(400));
+    wait_for(&worker, "late completions keep the streak", |snapshot| {
+        matches!(
+            snapshot.sources[0].availability,
+            Availability::Unreadable {
+                persistent: true,
+                ..
+            }
+        )
+    });
     assert_eq!(
         io.inner.requests().len(),
         requests,
@@ -666,17 +675,7 @@ fn the_failed_read_grace_ends_even_while_the_next_read_hangs() {
             .iter()
             .any(|account| account.measurement.is_some())
     });
-    io.inner.write(&codex.locator, b"{\"tokens\": {\"acc");
-    wait_for(&worker, "the failing streak", |snapshot| {
-        matches!(
-            snapshot.sources[0].availability,
-            Availability::Unreadable {
-                reason: ReadFailure::NotJson,
-                ..
-            }
-        )
-    });
-    // The next read hangs past the grace.
+    // The first failure is a hang directly after success.
     io.delay_ms.store(60_000, Ordering::SeqCst);
     wait_for(
         &worker,
@@ -926,6 +925,30 @@ fn isolated_scheduler() -> Worker {
         1,
         None,
     )
+}
+
+#[test]
+fn exhausted_slots_age_without_a_first_binding() {
+    let mut worker = isolated_scheduler();
+    let now = worker.last_tick;
+    let wall = SystemTime::now();
+    let codex = source(Provider::Codex, "/home/u/.codex");
+    worker.discovered = vec![codex.clone()];
+    worker.apply_sources();
+    worker.active = true;
+    worker.readers = MAX_CREDENTIAL_READERS;
+    worker.start_reads(now);
+    worker.active_time += worker.timing.unreadable_grace;
+    worker.start_reads(now);
+    let source = &worker.sources[&codex.locator];
+    assert_eq!(
+        worker.availability(source, now, wall),
+        Availability::Unreadable {
+            reason: ReadFailure::ReadersExhausted,
+            persistent: true,
+        }
+    );
+    assert_eq!(worker.readers, MAX_CREDENTIAL_READERS);
 }
 
 #[test]

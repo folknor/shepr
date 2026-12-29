@@ -61,8 +61,16 @@ pub fn limit(reading: &Reading, index: usize) -> Limit {
 pub fn master_accounts(accounts: &[Account]) -> Vec<shepr_api::schema::master::Account> {
     accounts
         .iter()
-        .map(|a| {
-            let r = &a.reading;
+        // One row per host under the shared sidebar name. The display
+        // winner comes first, even when it has withdrawn every window.
+        .flat_map(|a| {
+            let selected = a.hosts.first().map(|(host, _)| (host, &a.reading));
+            selected
+                .into_iter()
+                .chain(a.other_samples.iter().map(|(host, r)| (host, r)))
+                .map(move |(host, r)| (a, host, r))
+        })
+        .map(|(a, host, r)| {
             let windows = r
                 .windows
                 .iter()
@@ -83,7 +91,7 @@ pub fn master_accounts(accounts: &[Account]) -> Vec<shepr_api::schema::master::A
             shepr_api::schema::master::Account {
                 name: a.label.clone(),
                 provider: r.provider,
-                hosts: a.hosts.clone(),
+                hosts: vec![(host.clone(), r.health)],
                 windows,
             }
         })

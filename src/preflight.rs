@@ -235,8 +235,8 @@ mod tests {
             outcome(
                 &machines[3],
                 MachineCheck::NeedsAuthentication(ssh_failure(
-                    SshFailureClass::Authentication,
-                    "Permission denied (publickey)",
+                    SshFailureClass::AuthenticationPending,
+                    "SSH command timed out",
                 )),
                 Some(Err(shepr_remote::AuthenticationError::Exited(
                     std::os::unix::process::ExitStatusExt::from_raw(255 << 8),
@@ -259,6 +259,7 @@ mod tests {
         let notices = result_notices(&outcomes, true);
         assert_eq!(notices.len(), 3, "{notices:?}");
         assert!(notices[0].contains("refused") && notices[0].contains("failed"));
+        assert!(notices[0].contains("will not retry it automatically"));
         assert!(notices[1].contains("hostkey") && notices[1].contains("known_hosts"));
         assert!(
             notices[2].contains("incompatible") && notices[2].contains("another build"),

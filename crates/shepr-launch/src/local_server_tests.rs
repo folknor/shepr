@@ -1036,7 +1036,7 @@ fn launch_against_other_build(
 }
 
 #[test]
-fn a_sibling_of_another_build_is_killed_and_reported() {
+fn a_running_sibling_of_another_build_survives_the_mismatch() {
     let dir = ScratchDir::new("launch-sibling-mismatch");
     let (result, group) = launch_against_other_build(
         &dir,
@@ -1049,7 +1049,7 @@ fn a_sibling_of_another_build_is_killed_and_reported() {
         .to_string();
     assert!(message.contains("different build"), "{message}");
     assert!(message.contains("install"), "{message}");
-    assert_group_dies(group.process_group());
+    assert!(!group_is_gone(group.process_group()));
 }
 
 #[test]

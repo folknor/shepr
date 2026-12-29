@@ -92,6 +92,11 @@ A release frees capture immediately. Accept up to three outstanding
 recordings including the active one. Keep their controls distinct and
 deliver accepted finals in order. A wake without qualifying speech ends
 with NoSpeech. Close that recording quietly. A failed dictation discards
-only its own result. One phrase check runs at a time and only the newest
-waiting check survives. Report skipped checks once per run and keep
-listening. Bind a late match to the recording that supplied its audio.
+only its own result. One phrase check runs at a time. Behind it waits the
+newest check of the room, and a short queue of checks for recordings. A
+final waits for the checks of its own recording. A check lost to overload
+or failure, or a match for work that has since changed, marks its recording
+as unchecked. Never deliver an unchecked recording. The owner may have said
+Cancel, so keep its words for review. Report skipped checks once per run
+and keep listening. Bind a late match to the recording that supplied its
+audio.

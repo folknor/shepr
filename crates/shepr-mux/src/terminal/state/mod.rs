@@ -286,6 +286,14 @@ impl TerminalState {
     pub fn agent_resume(&self) -> &AgentResumeState {
         &self.agent_resume
     }
+    /// Restore uses the session first. Without one this kind keeps the pane
+    /// waiting for a shell choice, including across repeated saves.
+    pub fn agent_for_persistence(&self) -> Option<shepr_agent::Agent> {
+        self.agent_resume
+            .waiting_agent()
+            .or_else(|| self.ownership().effective_agent())
+    }
+
     pub fn wait_for_shell(&mut self, agent: shepr_agent::Agent) {
         self.agent_resume = AgentResumeState::UnknownSession(agent);
     }

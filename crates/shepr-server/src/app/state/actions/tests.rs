@@ -619,6 +619,29 @@ fn devin_state_report_refreshes_session_without_overriding_screen_state() {
 }
 
 #[test]
+fn detector_kind_changes_dirty_the_session_even_without_a_session_ref() {
+    let mut state = app_with_workspaces(&["pane"]);
+    let pane_id = state.ws(0).tree().root();
+    for (agent, status, dirty) in [
+        (Some(Agent::Pi), AgentState::Working, true),
+        (Some(Agent::Pi), AgentState::Idle, false),
+        (Some(Agent::Codex), AgentState::Idle, true),
+        (Some(Agent::Codex), AgentState::Idle, false),
+        (None, AgentState::Idle, true),
+    ] {
+        state.test_clear_session_dirty();
+        state.handle_state_event(StateEvent::StateChanged {
+            pane_id,
+            agent,
+            detection: shepr_detect::Detection::new(status, false),
+            process_exited: false,
+            observed_at: Instant::now(),
+        });
+        assert_eq!(state.session_dirty(), dirty, "{agent:?} {status:?}");
+    }
+}
+
+#[test]
 fn session_ref_only_update_marks_session_dirty_without_visible_update() {
     let mut state = app_with_workspaces(&["pane"]);
     let pane_id = state.ws(0).tree().root();

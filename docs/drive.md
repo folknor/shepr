@@ -46,6 +46,12 @@ The origin identifies the original drive launch. The last_reply comes
 from Claude Stop or Codex turn completion and may predate the send.
 
 For Codex only the original drive-launched thread can offer a follow-up.
+A release server also needs its installed Codex session hook to name that
+thread as the one in the pane. Without the hook there is no offer, for
+example with Codex hooks disabled or not yet trusted. A development server
+installs no hooks and withdraws the offer once another thread completes a
+turn. Until then a follow-up can queue to the original thread after you
+switched away from it.
 This uses recent Codex (tested with 0.180.0) and /usr/bin/python3.
 Drive runs without the shared daemon and replaces notify for this
 invocation. Prompts and replies can appear in process arguments.
@@ -126,10 +132,10 @@ fault can give `cowbell.exit` 1 while drive reports quiet and exits 0.
 - `changes` means cowbell proposes work for this checkout, such as an
   update, push or build. `missing` means the directory was absent.
 - `attention` flags a standing or issue for this checkout, its upstream
-  or the target host.
-  `unknown` includes skipped targets, refusals, timeouts and incomplete
-  checks. A failed SSH or path check gives `failed`. These outcomes and
-  proposed changes exit 1.
+  or the target host, including a cowbell notice about that host.
+  `unknown` includes skipped targets, refusals, timeouts, incomplete
+  checks and notices or severities this build does not know. A failed SSH
+  or path check gives `failed`. These outcomes and proposed changes exit 1.
 
 Drive exposes no apply operation. A fleet sync is a separate operation
 on the caller. It requires an explicit owner instruction to sync this
@@ -269,7 +275,10 @@ earlier conversation. You can still read it above the line.
 Ask Master how much usage is left. An order carries the issuing client's
 usage readings, including connected machines, account names, login
 states, window percentages, ages and reset countdowns. The figures go
-to the model with your order when changed. Missing or outdated readings
+to the model with your order when changed. An account used on several
+machines comes as one row per machine under the same name, because each
+machine has its own login and reading. The rows describe one shared budget
+and never add up. Missing or outdated readings
 are uncertain. A disconnected machine can have no figures. Reading the
 snapshot requires no approval even in strict mode and makes no provider
 query. The model can suggest another agent or machine. A candidate
@@ -326,10 +335,13 @@ agents started by hand. A missing offer stops the attempt.
 
 Starts need a configured machine and a listed project. A failed machine
 in a list leaves the other machines available. The next send in a batch
-waits for the exact accepted receipt. Missing evidence stops the batch. Each turn allows up
+waits for the exact accepted receipt. Missing evidence stops the batch.
+A later batch in the same turn that repeats an earlier send is refused
+whole. Order the rest again. Each turn allows up
 to 12 actions including checks and receipt waits. A change to the pinned
-machine routes requires a fresh order. Pending approvals and unsent
-orders expire on server restart.
+machine routes requires a fresh order. Pending approvals and unexecuted batch
+entries expire on server restart. A submitted message awaiting Continue
+or New session survives restart.
 
 Set `master_approve_all = true` under `[session]` in `server.toml` and
 restart to approve every master tool request, including discovery and
@@ -374,7 +386,9 @@ Conflicts, a missing checkout or an unrecognized tool can stop the request
 before approval. Correct the problem and give a fresh order.
 
 The card names the published branch tip and the local project HEAD.
-Behind counts use the cached upstream. Deploy builds from the remote
+The local check compares HEAD, clean or dirty status (including untracked
+files) and the cached upstream behind count. Edits that leave those values
+unchanged pass the check. Deploy builds from the remote
 branch, with config and directory handling as reported by its survey.
 **Deploy fetches and plans again during execution.** The tool has no
 commit or plan pin. A push or server change after the last check can

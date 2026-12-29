@@ -199,7 +199,7 @@ impl CopySession {
 
 /// Makes the mouse selection show the session's own anchor and cursor projection, when
 /// the session selects.
-fn project_selection(session: &CopySession, selection: &mut MouseSelection) {
+pub(super) fn project_selection(session: &CopySession, selection: &mut MouseSelection) {
     if let Some(projected) = session.projected_selection() {
         selection.selection = Some(projected);
     }

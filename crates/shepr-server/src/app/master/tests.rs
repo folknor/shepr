@@ -21,7 +21,7 @@ pub(super) fn start() -> Action {
     }
 }
 
-fn service(dir: &ScratchDir) -> Service {
+pub(super) fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
     Service {
         readings: Default::default(),
@@ -399,6 +399,47 @@ fn discovery_can_correct_a_misheard_project_before_freezing_a_batch() {
 }
 
 #[test]
+fn a_new_batch_cannot_repeat_an_uncertain_start() {
+    let dir = ScratchDir::new("uncertain-start");
+    let mut s = service(&dir);
+    for event in [
+        Event::Owner {
+            text: "review".into(),
+        },
+        Event::Running { action: start() },
+        report(json!({"machine":"desk","outcome":"unknown"})),
+    ] {
+        s.history.record(event).expect("history");
+    }
+    let mut other = start();
+    if let Action::Start { text, .. } = &mut other {
+        *text = "another".into();
+    }
+    s.complete(Event::Running { action: other }, vec![start()])
+        .expect("proposal");
+    assert!(
+        matches!(s.history.last(), Some(Event::Answer { text }) if text.contains("already tried"))
+    );
+}
+
+#[test]
+fn prompt_identity_survives_preflight() {
+    let prompt = |offer: &str| Action::Prompt {
+        machine: "desk".into(),
+        pane_id: "w1:p1".parse().expect("pane"),
+        text: "review".into(),
+        directory: String::new(),
+        agent: None,
+        offer: offer.into(),
+    };
+    let prior = [Event::Running {
+        action: prompt("used"),
+    }];
+    assert!(policy::repeated(&prompt(""), &prior));
+    assert!(policy::repeated(&prompt("fresh"), &prior));
+}
+
+#[test]
 fn only_frozen_batch_runs_after_receipts() {
     let dir = ScratchDir::new("orders");
     let mut s = service(&dir);
@@ -753,7 +794,6 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
                 })
                 .expect("prior work");
         }
-        s.turn.orders = Some(vec![Event::Running { action: start() }]);
         let action = Action::Prompt {
             agent: None,
             machine: "desk".into(),
@@ -762,7 +802,7 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
             offer: String::new(),
             directory: String::new(),
         };
-        s.finish(Event::Running { action })
+        s.complete(Event::Running { action }, vec![start()])
             .expect("strict preflight");
         let (c, a) = card(&mut s);
         assert!(matches!(a, Action::Read { .. }));

@@ -32,7 +32,8 @@ struct Chat {
     selection: selection::Selection,
     summary: Option<Conversation>,
     end: usize,
-    submitted: Option<(usize, String)>,
+    submitted: Option<Submission>,
+    painted_review: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     answers: std::cell::RefCell<HashMap<usize, markdown::Answer>>,
     stream: String,
     draft: String,
@@ -51,7 +52,26 @@ struct Chat {
     warning: String,
 }
 
+struct Submission {
+    id: String,
+    revision: usize,
+    text: String,
+    decision: bool,
+}
+
 impl Chat {
+    fn submit_editor(&mut self, revision: usize, decision: bool) {
+        self.submitted = Some(Submission {
+            id: self.id.clone(),
+            revision,
+            text: std::mem::take(&mut self.draft),
+            decision,
+        });
+        self.warning.clear();
+        self.caret = 0;
+        self.reset_editor();
+    }
+
     fn state(&self) -> State {
         if self.pending {
             State::Working
@@ -65,6 +85,7 @@ impl Chat {
     fn invalidate_choices(&mut self) {
         // Retire both canvas handles so an old frame cannot restore consent
         // after reopening chat or replacing a conversation at the same revision.
+        self.painted_review = Default::default();
         self.painted_session = Default::default();
         self.painted_approval = Default::default();
     }
@@ -82,7 +103,9 @@ impl Chat {
         self.answers.get_mut().clear();
     }
     fn recover(&mut self) {
-        if let Some((_, text)) = self.submitted.take() {
+        if let Some(saved) = self.submitted.take() {
+            let revision = (saved.decision && saved.id == self.id).then_some(saved.revision);
+            let text = saved.text;
             if !self.draft.is_empty() {
                 self.draft.insert(0, '\n');
                 self.caret += 1;
@@ -90,6 +113,7 @@ impl Chat {
             self.draft.insert_str(0, &text);
             self.caret = repair_caret(&self.draft, self.caret + text.len());
             self.reset_editor();
+            self.decision_revision = revision;
         }
     }
     fn page(&mut self, end: usize, page: Page) -> bool {
@@ -97,11 +121,15 @@ impl Chat {
             return false;
         }
         let start = end - page.events.len();
-        if let Some((revision, text)) = &self.submitted
-            && revision
+        if let Some(saved) = &self.submitted
+            && !saved.decision
+            && saved.id == page.conversation.id
+            && saved.revision
                 .checked_sub(start)
                 .and_then(|i| page.events.get(i))
-                .is_some_and(|e| matches!(e,Event::Owner{text:t}|Event::Held{text:t} if t==text))
+                .is_some_and(|e| {
+                    matches!(e, Event::Owner { text } | Event::Held { text } if text == &saved.text)
+                })
         {
             self.submitted = None;
             self.warning.clear();
@@ -158,26 +186,63 @@ impl Route {
         })
     }
 
-    async fn send(&self, command: &Command) -> Result<ResponseResult, ApiClientError> {
+    async fn send(&self, command: &Command) -> Result<ResponseResult, SendError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = serde_json::to_string(command).map_err(|_| SendError::NotSent)?;
         self.actions
-            .send(crate::Action::Master(
-                self.target.clone(),
-                serde_json::to_string(command)?,
-                tx,
-            ))
-            .map_err(|_| ApiClientError::EmptyResponse)?;
-        let text = tokio::select! {
+            .send(crate::Action::Master(self.target.clone(), body, tx))
+            .map_err(|_| SendError::NotSent)?;
+        let reply = tokio::select! {
             r = rx => r.map_err(|_| ApiClientError::EmptyResponse)?,
             () = self.executor.timer(limits::MASTER_REPLY) => {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+                return Err(ApiClientError::from(timeout).into());
             }
         };
-        parse_response_value(serde_json::from_str(&text)?).map(|r| r.result)
+        let crate::session::MasterReply::Answer(text) = reply else {
+            return Err(SendError::NotSent);
+        };
+        let value = serde_json::from_str(&text).map_err(ApiClientError::from)?;
+        Ok(parse_response_value(value).map(|r| r.result)?)
     }
 
     async fn request(&self, command: Command) -> Result<ResponseResult, String> {
         self.send(&command).await.map_err(|e| e.to_string())
+    }
+}
+
+/// Why a Master request has no result.
+enum SendError {
+    /// It never left this window.
+    NotSent,
+    Failed(ApiClientError),
+}
+
+impl From<ApiClientError> for SendError {
+    fn from(error: ApiClientError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent => f.write_str("the connection is not ready. Nothing sent."),
+            Self::Failed(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl SendError {
+    /// Whether the server may have acted on the request all the same.
+    fn uncertain(&self) -> bool {
+        match self {
+            Self::NotSent => false,
+            Self::Failed(ApiClientError::ErrorResponse(response)) => {
+                response.error.code != shepr_api::error::ApiErrorCode::InvalidRequest
+            }
+            Self::Failed(_) => true,
+        }
     }
 }
 
@@ -241,7 +306,7 @@ async fn poll(
                 }
             }
             Err(e) => {
-                out.uncertain = !matches!(e,ApiClientError::ErrorResponse(ref r) if r.error.code==shepr_api::error::ApiErrorCode::InvalidRequest);
+                out.uncertain = e.uncertain();
                 return Err(e.to_string());
             }
         }
@@ -609,6 +674,7 @@ impl Master {
     fn decide(&mut self, id: &str, revision: usize, approve: bool) -> bool {
         let t = &mut self.chat;
         if !self.open
+            || t.submitted.is_some()
             || t.id != id
             || !t.latest()
             || t.end != revision
@@ -677,11 +743,7 @@ impl Master {
             if !self.decide(&id, revision, approve) {
                 return false;
             }
-            let chat = &mut self.chat;
-            chat.draft.clear();
-            chat.warning.clear();
-            chat.caret = 0;
-            chat.reset_editor();
+            self.chat.submit_editor(revision, true);
             return true;
         }
         let revision = speech.unwrap_or(chat.end);
@@ -701,11 +763,8 @@ impl Master {
         chat.navigation += 1;
         chat.follow = Some(Follow::Sending);
         chat.pending = true;
-        chat.warning.clear();
-        chat.caret = 0;
-        chat.reset_editor();
         chat.nav.latest();
-        chat.submitted = Some((revision, std::mem::take(&mut chat.draft)));
+        chat.submit_editor(revision, false);
         true
     }
 
@@ -839,6 +898,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_request_that_left_the_window_is_uncertain() {
+        assert!(!SendError::NotSent.uncertain());
+        // A lost reply closes the channel, and the server may have acted.
+        assert!(SendError::from(ApiClientError::EmptyResponse).uncertain());
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(SendError::from(ApiClientError::from(timeout)).uncertain());
+    }
+
+    #[test]
     fn offline_first_poll_keeps_typing_local_through_reconnect() {
         let mut m = master();
         m.chat = Chat::default();
@@ -885,6 +953,48 @@ mod tests {
         let pending = m.navigate();
         m.refresh();
         assert!(!m.current_navigation(pending));
+    }
+
+    #[test]
+    fn early_answer_waits_for_the_same_proposals_final_page() {
+        let mut m = master();
+        m.chat.summary.as_mut().expect("summary").state = State::Blocked;
+        m.chat.painted_review.set(Some(0));
+        m.commit("ja");
+        assert_eq!(
+            m.prepare(None),
+            Err("Review the final page before answering.")
+        );
+        m.chat.painted_approval.set(Some(0));
+        assert_eq!(m.prepare(None), Ok(Some(true)));
+    }
+
+    #[test]
+    fn recovered_answers_keep_their_words_and_original_proposal() {
+        for uncertain in [false, true] {
+            let mut m = master();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            m.tx = tx;
+            m.chat.summary.as_mut().expect("summary").state = State::Blocked;
+            m.chat.painted_approval.set(Some(0));
+            m.commit("Ja");
+            assert!(m.send_at(None));
+            m.commit("later");
+            m.update(
+                Some("chat"),
+                Poll {
+                    uncertain,
+                    error: "failure".into(),
+                    ..Poll::default()
+                },
+            );
+            if uncertain {
+                assert_eq!(m.chat.draft, "later");
+                m.chat.recover();
+            }
+            assert_eq!(m.chat.draft, "Ja\nlater");
+            assert_eq!(m.chat.decision_revision, Some(0));
+        }
     }
 
     #[test]

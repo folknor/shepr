@@ -159,6 +159,8 @@ outside dictation. There is no speaker identification. Background speech
 can trigger a command or start an ordinary dictation. Use the keys if
 that is a risk. Stop and send follows the normal release checks.
 A command can remain in the transcript. The engine does not cut it out.
+If the machine is too busy to check part of a dictation for phrases, the
+window keeps the words for review instead of sending them.
 Try it records a private sample between Start trial and Finish trial.
 It shows the recognized wording and match without running any action.
 Going back discards it. This checks wording, not automatic segmentation.
@@ -364,6 +366,7 @@ Agent tokens:
 | `machine` | the name of the machine the agent runs on; shown only when the client shows more than one server |
 | `workspace` | the name of the agent's workspace |
 | `pane` | the pane's name, if it has been given one |
+| `cwd` | the foreground directory or pane directory, relative to home when inside it (`~` for home itself) |
 | `agent` | the agent's name, such as `claude` or `codex` |
 | `terminal_title` | the title the program in the pane set |
 | `terminal_title_stripped` | the same title with spinner frames removed |

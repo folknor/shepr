@@ -408,6 +408,8 @@ pub(in crate::shell) struct PaneHit {
     pub(in crate::shell) scrollbar_rect: Option<Rect>,
     pub(in crate::shell) scroll: Option<shepr_term::ScrollMetrics>,
     pub(in crate::shell) pane_id: shepr_protocol::PublicPaneId,
+    pub(in crate::shell) focused: bool,
+    pub(in crate::shell) restore_buttons: Option<[shepr_protocol::SurfaceRect; 2]>,
     pub(in crate::shell) mouse_reporting: bool,
     pub(in crate::shell) pixel_mouse: shepr_term::mouse::PanePixelMouse,
     /// The pane's content size in cells as the server laid it out, width then
@@ -466,6 +468,8 @@ impl PaneHit {
                 .filter(|rect| !rect.is_empty()),
             scroll: pane.scroll,
             pane_id: pane.pane_id,
+            focused: pane.focused,
+            restore_buttons: pane.restore_buttons,
             mouse_reporting: pane.mouse_reporting,
             pixel_mouse: pane.pixel_mouse,
             pane_size: (pane.content_rect.width, pane.content_rect.height),

@@ -715,6 +715,12 @@ impl Desktop {
                 heard
             },
         );
+        // A spoken Cancel can be among the checks that were lost. Any problem
+        // here keeps the words for review, in the draft or for copying.
+        let reason = reason.or_else(|| {
+            (r.control.unchecked() && !text.is_empty())
+                .then(|| "A spoken command may have been missed".into())
+        });
         v.text = text;
         v.scroll = Default::default();
         if v.text.is_empty() {

@@ -95,7 +95,6 @@ fn capture_from_state_with_runtimes(
     capture(
         state.workspaces(),
         terminal_runtimes,
-        &shepr_core::absolute_path::AbsolutePath::root(),
         state.host_terminal_theme(),
     )
     .expect("fixture workspace trees capture consistently")

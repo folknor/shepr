@@ -421,9 +421,8 @@ pub fn ssh_prompt_notice(
 
 /// Preflight decisions retain their typed cause until this wording boundary.
 pub enum MachinePreflightNotice<'a> {
-    /// The foreground ssh failed; the disposition is the pre-prompt check's,
-    /// which decides whether the client retries the machine by itself.
-    AuthenticationFailed(&'a dyn std::fmt::Display, crate::FailureDisposition),
+    /// A failed foreground login parks the machine even after a batch timeout.
+    AuthenticationFailed(&'a dyn std::fmt::Display),
     NoTerminal,
     AuthenticationRefused(&'a crate::EndpointFailure),
     HostKey(&'a crate::EndpointFailure),
@@ -440,17 +439,8 @@ pub fn machine_preflight_notice(
     notice: MachinePreflightNotice<'_>,
 ) -> String {
     match notice {
-        MachinePreflightNotice::AuthenticationFailed(
-            error,
-            crate::FailureDisposition::Authentication,
-        ) => format!(
+        MachinePreflightNotice::AuthenticationFailed(error) => format!(
             "shepr: authentication for machine {label} failed: {error}. The client will not retry it automatically; after fixing SSH access, select its login entry to try again or restart shepr to authenticate again."
-        ),
-        // A check that only timed out (a possible interactive wait) is retried
-        // by the client, so the notice must not promise otherwise.
-        MachinePreflightNotice::AuthenticationFailed(error, disposition) => format!(
-            "shepr: authentication for machine {label} failed: {error}. {}",
-            failure_client_action(disposition)
         ),
         MachinePreflightNotice::NoTerminal => format!(
             "shepr: machine {label} needs authentication, but there is no terminal to prompt on; run `{}` from an interactive terminal.",
@@ -590,7 +580,7 @@ pub fn append_boot_log_notice(
 pub fn sibling_build_mismatch(server: &Path, status: &crate::status::RuntimeStatus) -> String {
     let server_name = crate::invocation::SERVER_BINARY_NAME;
     format!(
-        "{} is a different build than this {PROGRAM_NAME} and was stopped; install {PROGRAM_NAME} and {server_name} together (`brokkr install`).\n\nserver: v{} build {}\nclient: v{} build {}",
+        "{} is a different build than this {PROGRAM_NAME} and is running; install {PROGRAM_NAME} and {server_name} together (`brokkr install`).\n\nserver: v{} build {}\nclient: v{} build {}",
         server.display(),
         status.version,
         status.build_id,
@@ -849,27 +839,12 @@ mod tests {
         let error = "Permission denied (publickey).";
         let failed = machine_preflight_notice(
             &"build",
-            MachinePreflightNotice::AuthenticationFailed(
-                &error,
-                crate::FailureDisposition::Authentication,
-            ),
+            MachinePreflightNotice::AuthenticationFailed(&error),
         );
         assert!(
             failed.contains("will not retry it automatically"),
             "{failed}"
         );
-        let waited = machine_preflight_notice(
-            &"build",
-            MachinePreflightNotice::AuthenticationFailed(
-                &error,
-                crate::FailureDisposition::PossibleAuthentication,
-            ),
-        );
-        assert!(
-            waited.ends_with("The client keeps retrying it."),
-            "{waited}"
-        );
-
         let failure = crate::EndpointFailure::ssh(crate::SshFailureClass::Authentication, error);
         let refused = machine_preflight_notice(
             &"build",

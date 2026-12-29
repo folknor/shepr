@@ -36,7 +36,7 @@ pub(crate) struct EndpointConnection {
 impl EndpointConnection {
     fn sync_reader_activity(&mut self) {
         if let Some(read_activity) = &self.read_activity {
-            let observation = read_activity.observed();
+            let observation = read_activity.take_activity();
             self.health
                 .sync_reader_activity(observation.last_frame_at, observation.snapshot_seen);
         }
@@ -214,14 +214,14 @@ impl EndpointRegistry {
             match action {
                 HealthAction::None => {}
                 HealthAction::Ping => {
-                    let ping = ClientMessage::HealthPing;
-                    if self.send_to(&endpoint_id, &ping) == EndpointSendOutcome::Sent
-                        && let Some(connection) = self.connections.get_mut(&endpoint_id)
-                    {
-                        // Native transports queue the frame before this marker, so reader stamps
-                        // observed during the earlier sync remain pre-probe activity.
-                        // clock-io-ok: the reader thread stamps frames with the real clock.
-                        connection.health.ping_sent(Instant::now().max(now));
+                    if let Some(connection) = self.connections.get_mut(&endpoint_id) {
+                        // Drain pre-probe arrivals at admission. A pong can arrive inside send.
+                        connection.sync_reader_activity();
+                        if connection.health.action(now) != HealthAction::Ping {
+                            continue;
+                        }
+                        connection.health.ping_sent(now);
+                        self.send_to(&endpoint_id, &ClientMessage::HealthPing);
                     }
                 }
                 HealthAction::Expired => self.record_failure(
@@ -812,6 +812,66 @@ mod tests {
         activity.record(ping_at + Duration::from_millis(1), false);
         registry.tick_health(ping_at + crate::limits::HEARTBEAT_TIMEOUT);
         assert!(registry.connection(&ssh_id).is_some());
+        assert!(registry.take_failures().is_empty());
+    }
+
+    #[test]
+    fn a_consumed_snapshot_cannot_answer_a_later_probe() {
+        let now = Instant::now();
+        let activity = EndpointReadActivity::new(now);
+        activity.record(now, true);
+        let mut health = EndpointHealth::new(now);
+        let before = activity.take_activity();
+        health.sync_reader_activity(before.last_frame_at, before.snapshot_seen);
+        let ping = now + crate::limits::HEARTBEAT_INTERVAL;
+        health.ping_sent(ping);
+        let after = activity.take_activity();
+        health.sync_reader_activity(after.last_frame_at, after.snapshot_seen);
+        assert_eq!(
+            health.action(ping + crate::limits::HEARTBEAT_TIMEOUT),
+            HealthAction::Expired
+        );
+    }
+
+    #[test]
+    fn a_pong_inside_send_answers_even_at_the_same_clock_tick() {
+        struct InlinePong(Arc<EndpointReadActivity>, Instant);
+
+        impl EndpointTransport for InlinePong {
+            fn send(&mut self, message: &ClientMessage) -> io::Result<()> {
+                if matches!(message, ClientMessage::HealthPing) {
+                    self.0.record(self.1, false);
+                }
+                Ok(())
+            }
+
+            fn disconnect(&mut self) {}
+
+            fn flush(&mut self, _deadline: Instant) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn take_error(&mut self) -> Option<io::Error> {
+                None
+            }
+        }
+
+        let now = Instant::now();
+        let snapshot = now + Duration::from_millis(1);
+        let ping = snapshot + crate::limits::HEARTBEAT_INTERVAL;
+        let activity = Arc::new(EndpointReadActivity::new(now));
+        activity.record(snapshot, true);
+        let mut registry = EndpointRegistry::empty();
+        registry.insert_with_activity(
+            ClientEndpointId::Ssh(profile()),
+            InlinePong(Arc::clone(&activity), ping),
+            generation(2),
+            false,
+            Some(activity),
+            now,
+        );
+        registry.tick_health(ping);
+        registry.tick_health(ping + crate::limits::HEARTBEAT_TIMEOUT);
         assert!(registry.take_failures().is_empty());
     }
 

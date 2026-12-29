@@ -21,6 +21,14 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::Instant;
 
+struct WindowRequest {
+    request: RequestId,
+    target: crate::WindowTarget,
+    kind: CommandKind,
+    id: u64,
+    deadline: Instant,
+}
+
 /// The client's side of every endpoint: connections, command lanes, reconnect supervisors,
 /// and the move between presentations. Connections, supervisors and command lanes serve
 /// every endpoint, hidden ones included; the shell's endpoint choice decides only what is
@@ -28,7 +36,8 @@ use std::time::Instant;
 /// local state. The shell reads what is presented and never moves it.
 pub(crate) struct EndpointHub {
     pub(crate) observing: bool,
-    window_requests: VecDeque<(RequestId, crate::WindowTarget, CommandKind, u64)>,
+    window_requests: VecDeque<WindowRequest>,
+    pub(crate) lost_replies: Option<Vec<(CommandKind, u64)>>,
     registry: EndpointRegistry,
     commands: EndpointCommands,
     supervisors: EndpointSupervisors,
@@ -83,6 +92,7 @@ impl EndpointHub {
             observing: false,
             commands: EndpointCommands::default(),
             window_requests: VecDeque::new(),
+            lost_replies: None,
             supervisors,
             local_failure_policy,
         }
@@ -139,33 +149,68 @@ impl EndpointHub {
     fn window_request(
         &mut self,
         target: &crate::WindowTarget,
-        n: u64,
+        id: u64,
         command: shepr_protocol::command::EndpointCommand,
     ) -> bool {
-        if !self.registry.accepts(&target.endpoint, target.generation) {
+        let kind = command.kind();
+        // Counted per machine: one that stopped answering must not refuse
+        // work for the others.
+        let outstanding = self
+            .window_requests
+            .iter()
+            .filter(|r| r.target.endpoint == target.endpoint)
+            .count();
+        if !self.registry.accepts(&target.endpoint, target.generation)
+            || outstanding >= crate::limits::MAX_WINDOW_REQUESTS
+            || self
+                .window_requests
+                .iter()
+                .any(|r| r.kind == kind && r.id == id)
+        {
             return false;
         }
-        let id = RequestId::allocate();
-        let kind = command.kind();
+        let request_id = RequestId::allocate();
+        // Include queue time in the reply budget.
+        // clock-io-ok: bounds a real request from its send.
+        let deadline = Instant::now() + crate::limits::ENDPOINT_COMMAND_TIMEOUT;
+        self.window_requests.push_back(WindowRequest {
+            request: request_id.clone(),
+            target: target.clone(),
+            kind,
+            id,
+            deadline,
+        });
         let msg = ClientMessage::ClientShellEndpointRequest {
-            request_id: id.clone(),
+            request_id,
             boot_id: target.boot.clone(),
             command,
         };
         if self.registry.send_to(&target.endpoint, &msg) != super::EndpointSendOutcome::Sent {
+            self.window_requests.pop_back();
             return false;
         }
-        if self.window_requests.len() >= 32 {
-            self.window_requests.pop_front();
-        }
-        self.window_requests
-            .push_back((id, target.clone(), kind, n));
         true
+    }
+
+    pub(crate) fn forget_reply(&mut self, kind: CommandKind, id: u64) {
+        self.window_requests
+            .retain(|r| r.kind != kind || r.id != id);
+    }
+
+    fn lose_requests(&mut self, lost: impl Fn(&WindowRequest) -> bool) {
+        let replies = &mut self.lost_replies;
+        self.window_requests.retain(|r| {
+            let remove = lost(r);
+            if remove && let Some(replies) = replies {
+                replies.push((r.kind, r.id));
+            }
+            !remove
+        });
     }
 
     // Loop timing and connections
 
-    /// The earliest deadline the hub itself has: the move's, the command lanes', the
+    /// The earliest deadline among moves, command lanes, window requests,
     /// connections' health and the supervisors' next attempt.
     pub(crate) fn next_deadline(
         &mut self,
@@ -175,6 +220,7 @@ impl EndpointHub {
         [
             shell.endpoints.choice().deadline(),
             self.commands.next_deadline(),
+            self.window_requests.front().map(|r| r.deadline),
             self.registry.next_service_deadline(now),
             self.supervisors.next_retry_deadline(),
         ]
@@ -247,6 +293,9 @@ impl EndpointHub {
                     return Vec::new();
                 }
                 shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Connected, endpoint = %endpoint_id, %generation, "endpoint connected");
+                self.lose_requests(|r| {
+                    r.target.endpoint == endpoint_id && r.target.generation != generation
+                });
                 self.registry.insert_native(
                     endpoint_id.clone(),
                     connection.activate(),
@@ -344,6 +393,7 @@ impl EndpointHub {
         now: Instant,
     ) -> shell::ClientShellInput {
         let mut outcome = shell::ClientShellInput::default();
+        self.lose_requests(|r| r.deadline <= now);
         for expired in self.commands.expire(now) {
             if !self
                 .registry
@@ -524,40 +574,45 @@ impl EndpointHub {
             DecodedWireServerMessage::ClientShellEndpointResponse {
                 boot_id,
                 request_id,
-                result:
-                    Ok(
-                        answer @ (EndpointReply::Observed(_)
-                        | EndpointReply::Names(_)
-                        | EndpointReply::Interrupt(_)
-                        | EndpointReply::Master(_)),
-                    ),
+                result,
             },
         ) = message.as_ref()
         {
-            if let Some(i) = self.window_requests.iter().position(|(id, t, kind, n)| {
-                id == request_id
-                    && t.generation == generation
-                    && &t.endpoint == endpoint_id
-                    && &t.boot == boot_id
-                    && kind.accepts_reply(answer)
-                    && match answer {
-                        EndpointReply::Observed(a) => *n == a.id,
-                        EndpointReply::Master(a) => *n == a.id,
-                        EndpointReply::Names(a) => *n == a.id,
-                        EndpointReply::Interrupt(a) => *n == a.id,
-                        _ => false,
+            let reply_id = match result {
+                Ok(EndpointReply::Observed(a)) => Some(a.id),
+                Ok(EndpointReply::Master(a)) => Some(a.id),
+                Ok(EndpointReply::Names(a)) => Some(a.id),
+                Ok(EndpointReply::Interrupt(a)) => Some(a.id),
+                _ => None,
+            };
+            let position = self.window_requests.iter().position(|r| {
+                &r.request == request_id
+                    && r.target.generation == generation
+                    && &r.target.endpoint == endpoint_id
+                    && &r.target.boot == boot_id
+                    && match result {
+                        Ok(answer) => r.kind.accepts_reply(answer) && Some(r.id) == reply_id,
+                        Err(_) => true,
                     }
-            }) {
-                self.window_requests.remove(i);
-                match answer {
-                    EndpointReply::Observed(a) => shell.observed.push(a.clone()),
-                    EndpointReply::Master(a) => shell.master.push(a.clone()),
-                    EndpointReply::Names(a) => shell.names.push((**a).clone()),
-                    EndpointReply::Interrupt(a) => shell.interrupts.push(a.clone()),
-                    _ => unreachable!(),
+            });
+            if let Some(pending) = position.and_then(|i| self.window_requests.remove(i)) {
+                match result {
+                    Ok(EndpointReply::Observed(a)) => shell.observed.push(a.clone()),
+                    Ok(EndpointReply::Master(a)) => shell.master.push(a.clone()),
+                    Ok(EndpointReply::Names(a)) => shell.names.push((**a).clone()),
+                    Ok(EndpointReply::Interrupt(a)) => shell.interrupts.push(a.clone()),
+                    _ => {
+                        if let Some(replies) = &mut self.lost_replies {
+                            replies.push((pending.kind, pending.id));
+                        }
+                    }
                 }
+                return Admission::Consumed;
             }
-            return Admission::Consumed;
+            // Late or duplicate window answers never enter the presentation lane.
+            if reply_id.is_some() {
+                return Admission::Consumed;
+            }
         }
         let role = shell.endpoints.choice().role(endpoint_id);
         let move_response = match message.as_ref() {
@@ -671,6 +726,7 @@ impl EndpointHub {
         endpoint_id: &ClientEndpointId,
         status: EndpointFailureStatus,
     ) -> (Lost, shell::Repaint) {
+        self.lose_requests(|r| &r.target.endpoint == endpoint_id);
         let lost = crate::endpoint::choice_mut(shell).connection_lost(endpoint_id);
         let cancelled = self.commands.disconnect(endpoint_id);
         let repaint = cancel_commands(shell, cancelled);
@@ -965,6 +1021,100 @@ mod tests {
     }
 
     #[test]
+    fn full_window_table_preserves_the_oldest_request_and_reports_losses_once() {
+        use shepr_protocol::command::MasterMessage;
+
+        let transport = RecordingTransport::default();
+        let mut hub = local_hub(transport.clone());
+        hub.lost_replies = Some(Vec::new());
+        let mut shell = shell_with(EndpointChoice::showing(ClientEndpointId::Local));
+        let target = crate::WindowTarget {
+            endpoint: ClientEndpointId::Local,
+            generation: test_generation(1),
+            boot: crate::tests::test_boot_id("local-boot"),
+        };
+        let query = |id| MasterMessage {
+            id,
+            body: String::new(),
+        };
+        let capacity = crate::limits::MAX_WINDOW_REQUESTS;
+        assert!(hub.master(&target, query(0)));
+        for id in 0..capacity - 1 {
+            let query = shepr_protocol::names::Query {
+                id: id as u64,
+                context: shepr_protocol::names::Context::Host,
+                operation: shepr_protocol::names::Operation::Index {
+                    offset: 0,
+                    vocabulary_bytes: 128,
+                },
+            };
+            assert!(hub.names(&target, query));
+        }
+        assert!(!hub.master(&target, query(100)));
+        assert_eq!(transport.take().len(), capacity);
+        let first = hub.window_requests.front().expect("first");
+        assert_eq!(first.id, 0);
+        let response = DecodedWireServerMessage::ClientShellEndpointResponse {
+            boot_id: target.boot.clone(),
+            request_id: first.request.clone(),
+            result: Err(EndpointError::Busy("busy".into())),
+        };
+        let _ = hub.admit(
+            &mut shell,
+            &target.endpoint,
+            target.generation,
+            Box::new(DecodedClientServerMessage::Wire(response)),
+        );
+        assert_eq!(
+            hub.lost_replies.as_deref(),
+            Some(&[(CommandKind::Master, 0)][..])
+        );
+        assert!(hub.master(&target, query(100)));
+        let deadline = hub.window_requests.back().expect("last").deadline;
+        let _ = hub.settle_expired(&mut shell, deadline);
+        assert!(hub.window_requests.is_empty());
+        assert!(hub.master(&target, query(101)));
+        hub.forget_reply(CommandKind::Master, 101);
+        assert!(hub.window_requests.is_empty());
+        assert!(hub.master(&target, query(102)));
+        let _ = hub.requests_lost(
+            &mut shell,
+            &target.endpoint,
+            EndpointFailureStatus::Reconnecting,
+        );
+        assert!(hub.window_requests.is_empty());
+        assert_eq!(hub.lost_replies.expect("losses").len(), capacity + 2);
+    }
+
+    #[test]
+    fn a_silent_machine_leaves_room_for_the_others() {
+        let mut hub = local_hub(RecordingTransport::default());
+        let target = |endpoint| crate::WindowTarget {
+            endpoint,
+            generation: test_generation(1),
+            boot: crate::tests::test_boot_id("local-boot"),
+        };
+        let silent =
+            ClientEndpointId::Ssh(shepr_config::MachineLabel::parse("build").expect("label"));
+        for id in 0..crate::limits::MAX_WINDOW_REQUESTS as u64 {
+            hub.window_requests.push_back(WindowRequest {
+                request: RequestId::allocate(),
+                target: target(silent.clone()),
+                kind: CommandKind::Observe,
+                id,
+                deadline: Instant::now(),
+            });
+        }
+        assert!(hub.master(
+            &target(ClientEndpointId::Local),
+            shepr_protocol::command::MasterMessage {
+                id: 0,
+                body: String::new(),
+            },
+        ));
+    }
+
+    #[test]
     fn master_replies_are_pinned_even_while_another_machine_is_shown() {
         use shepr_protocol::command::MasterMessage;
 
@@ -983,7 +1133,7 @@ mod tests {
         };
         assert!(!format!("{query:?}").contains("private order"));
         assert!(hub.master(&target, query));
-        let request = hub.window_requests.front().expect("sent").0.clone();
+        let request = hub.window_requests.front().expect("sent").request.clone();
         for (generation, boot, id, count) in [
             (2, "local-boot", 19, 0),
             (1, "old-boot", 19, 0),

@@ -279,10 +279,18 @@ impl<'de> Deserialize<'de> for PaneSnapshot {
             agent,
             agent_session,
         } = SavedPaneSnapshot::deserialize(deserializer)?;
-        let (agent_session, unusable_agent_session) = match agent_session {
-            None => (None, None),
-            Some(Ok(session)) => (Some(session), None),
-            Some(Err(unusable)) => (None, Some(unusable)),
+        // A usable session owns its kind, even if an older file also
+        // supplied a conflicting kind. Only recover hints for a lost session.
+        let (agent, agent_session, unusable_agent_session) = match agent_session {
+            None => (agent, None, None),
+            Some(Ok(session)) => (None, Some(session), None),
+            Some(Err(unusable)) => {
+                let kind = agent.or_else(|| {
+                    let source = unusable.source.as_deref()?;
+                    shepr_agent::AgentSource::parse(source).map(shepr_agent::AgentSource::agent)
+                });
+                (kind, None, Some(unusable))
+            }
         };
         Ok(Self {
             cwd,
@@ -631,6 +639,20 @@ mod tests {
             .expect("test precondition")
             .pop();
         assert!(super::parse_session_file(&short_palette.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_damaged_session_recovers_its_kind_only_without_an_explicit_kind() {
+        for kind in [None, Some(shepr_agent::Agent::Pi)] {
+            let pane: super::PaneSnapshot = serde_json::from_value(serde_json::json!({
+                "cwd": "/", "public_number": 1, "label": null, "agent": kind,
+                "agent_session": {"source": "shepr:codex", "session_ref": 42},
+            }))
+            .expect("damage is local to the session");
+            assert_eq!(pane.agent, kind.or(Some(shepr_agent::Agent::Codex)));
+            assert!(pane.unusable_agent_session.is_some());
+            assert!(pane.agent_session.is_none());
+        }
     }
 
     #[test]

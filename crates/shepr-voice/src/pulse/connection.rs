@@ -151,6 +151,25 @@ impl Connection {
         }
     }
 
+    // At handover and release, inspect all complete frames already read,
+    // without waiting for another byte. Keep early audio in wire order.
+    pub(super) fn validate_buffered(&mut self, channel: wire::Channel) -> Result<()> {
+        let phase = Phase::Record(channel);
+        let mut audio = VecDeque::new();
+        while let Some(message) = self.pending.pop_front() {
+            if let Some(Event::Audio(bytes)) = phase.dispatch(message)? {
+                audio.push_back(Message::Audio { channel, bytes });
+            }
+        }
+        while let Some(message) = wire::read_frame(&self.buffer, &mut self.cursor)? {
+            if let Some(Event::Audio(bytes)) = phase.dispatch(message)? {
+                audio.push_back(Message::Audio { channel, bytes });
+            }
+        }
+        self.pending = audio;
+        Ok(())
+    }
+
     fn time_left(&self, deadline: Instant) -> Option<Duration> {
         deadline
             .checked_duration_since(Instant::now())
@@ -246,6 +265,33 @@ fn is_retry(error: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use crate::pulse::fake::{CHANNEL, connected, finish};
+
+    #[test]
+    fn release_sees_overflow_after_the_last_consumed_packet() -> Result<()> {
+        let (mut connection, server) = connected(Ok)?;
+        let _server = finish(server)?;
+        connection
+            .buffer
+            .extend(wire::audio_frame(CHANNEL, &[0; 4])?);
+        connection
+            .buffer
+            .extend(wire::audio_frame(CHANNEL, &[0; 4])?);
+        connection.buffer.extend(
+            Writer::new(Command::Overflow, Sequence(wire::UNSET))
+                .channel(CHANNEL)
+                .into_frame()?,
+        );
+        assert!(matches!(
+            connection.next(
+                Instant::now() + Duration::from_secs(1),
+                Phase::Record(CHANNEL)
+            )?,
+            Some(Event::Audio(_))
+        ));
+        let error = connection.validate_buffered(CHANNEL).expect_err("overflow");
+        assert!(error.to_string().contains("audio lost"));
+        Ok(())
+    }
 
     #[test]
     fn even_a_complete_frame_in_the_read_buffer_expires() -> Result<()> {

@@ -497,6 +497,10 @@ impl Desktop {
         if !t.warning.is_empty() {
             root = root.child(
                 div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0x192838))
                     .text_color(rgb(style.blocked))
                     .child(t.warning.clone()),
             );

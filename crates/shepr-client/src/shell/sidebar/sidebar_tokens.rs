@@ -146,16 +146,7 @@ pub(in crate::shell::sidebar) fn resolved_token_spans(
         .collect::<Vec<_>>();
     let flexible_widths = resolved
         .iter()
-        .map(|token| match &token.kind {
-            ResolvedTokenKind::StateText(text)
-            | ResolvedTokenKind::Machine(text)
-            | ResolvedTokenKind::Workspace(text)
-            | ResolvedTokenKind::Pane(text)
-            | ResolvedTokenKind::Agent(text)
-            | ResolvedTokenKind::TerminalTitle(text)
-            | ResolvedTokenKind::Branch(text) => rendered_text_width(text),
-            _ => 0,
-        })
+        .map(|token| token.kind.text_value().map_or(0, rendered_text_width))
         .collect::<Vec<_>>();
     let minimum_width = |active: &[bool]| {
         let indices = active
@@ -350,14 +341,31 @@ mod split_tests {
     }
 
     #[test]
+    fn cwd_uses_the_available_columns() {
+        let spans = single_token(super::ResolvedTokenKind::Cwd("~/src".to_owned()), 10);
+        assert_eq!(spans[0].content.as_ref(), "~/src");
+    }
+
+    #[test]
     fn agent_title_budget_and_truncation_keep_emoji_variation_sequences_whole() {
         let title = "\u{2764}\u{fe0f}agent";
+        let spans = single_token(super::ResolvedTokenKind::TerminalTitle(title.to_owned()), 3);
+
+        assert_eq!(super::rendered_text_width(title), 7);
+        assert_eq!(spans[0].content.as_ref(), "\u{2764}\u{fe0f}\u{2026}");
+        assert_eq!(super::rendered_text_width(spans[0].content.as_ref()), 3);
+    }
+
+    fn single_token(
+        kind: super::ResolvedTokenKind,
+        width: usize,
+    ) -> Vec<ratatui::text::Span<'static>> {
         let token = super::ResolvedToken {
-            kind: super::ResolvedTokenKind::TerminalTitle(title.to_owned()),
+            kind,
             style: shepr_config::SidebarTokenStyle::default(),
         };
         let palette = super::Palette::test_dark();
-        let spans = super::resolved_token_spans(
+        super::resolved_token_spans(
             &[token],
             crate::shell::presentation::status::StatusGlyph {
                 text: "●",
@@ -371,11 +379,7 @@ mod split_tests {
                 &palette,
             ),
             &palette,
-            3,
-        );
-
-        assert_eq!(super::rendered_text_width(title), 7);
-        assert_eq!(spans[0].content.as_ref(), "\u{2764}\u{fe0f}\u{2026}");
-        assert_eq!(super::rendered_text_width(spans[0].content.as_ref()), 3);
+            width,
+        )
     }
 }

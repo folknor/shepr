@@ -380,6 +380,7 @@ mod tests {
         let mut a = Account {
             label: "Claude".into(),
             hosts: vec![("one".into(), Health::Current)],
+            other_samples: vec![],
             reading: Reading {
                 provider: Provider::Claude,
                 identity: Some([1; 32]),
@@ -410,6 +411,7 @@ mod tests {
         let mut a = Account {
             label: "Claude".into(),
             hosts: vec![("one".into(), Health::AwaitingReply)],
+            other_samples: vec![],
             reading: Reading {
                 provider: Provider::Claude,
                 identity: None,

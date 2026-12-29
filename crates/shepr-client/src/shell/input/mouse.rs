@@ -1157,7 +1157,8 @@ impl ClientShellState {
                         })
                         .is_some_and(|pane| pane.right_click_passthrough)
                         && mouse.modifiers.is_empty();
-                    if hit.mouse_reporting && pane_owns_right_click {
+                    if hit.mouse_reporting && pane_owns_right_click && hit.restore_buttons.is_none()
+                    {
                         self.push_pane_mouse_event(
                             &hit,
                             mouse,
@@ -1516,7 +1517,20 @@ impl ClientShellState {
                     .find(|hit| crate::shell::input::hit_test::contains(hit.rect, point))
                     .cloned();
                 if let Some(hit) = pane_hit {
-                    if hit.mouse_reporting
+                    // A restore click ends on press. Never lease its release to a new shell.
+                    // It still focuses the pane, so Enter can answer a card clicked beside
+                    // its buttons.
+                    if hit.restore_buttons.is_some() {
+                        if crate::shell::input::hit_test::contains(hit.content_rect, point) {
+                            self.push_pane_mouse_event(
+                                &hit,
+                                mouse,
+                                mouse.modifiers,
+                                outcome,
+                                accounting,
+                            );
+                        }
+                    } else if hit.mouse_reporting
                         && crate::shell::input::hit_test::contains(hit.content_rect, point)
                     {
                         self.push_pane_mouse_event(
@@ -1605,6 +1619,10 @@ impl ClientShellState {
                         ),
                         outcome,
                     );
+                }
+                // Only a left click answers a restore card. Lease nothing to it.
+                if hit.restore_buttons.is_some() {
+                    return;
                 }
                 if hit.mouse_reporting {
                     self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome, accounting);

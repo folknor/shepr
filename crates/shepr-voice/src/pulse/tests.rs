@@ -144,11 +144,12 @@ fn an_event_while_the_stream_is_set_up_is_not_missed() -> Result<()> {
     let (connection, server) = connected(|mut fake| {
         fake.answer_record(&[MIC], Some(MIC.0), Some(Event::Moved))?;
         fake.expect(Command::CorkRecordStream, |w| w)?;
-        fake.send_bytes(&[0; 4])?;
         Ok(fake)
     })?;
-    let (mut connection, _) = connection.record(&Target::Default)?;
-    assert!(connection.next(Instant::now() + SERVER_LIMIT).is_err());
+    let error = connection
+        .record(&Target::Default)
+        .expect_err("move before ready");
+    assert!(error.to_string().contains("moved the recording"));
     finish(server)?;
     Ok(())
 }
@@ -465,4 +466,21 @@ fn overflow_and_incomplete_samples_cannot_end_a_clean_press() -> Result<()> {
         .expect_err("overflow");
     assert!(error.to_string().contains("audio lost"));
     Ok(())
+}
+
+#[test]
+fn setup_checks_overflow_behind_early_audio() -> Result<()> {
+    let (connection, server) = connected(|mut fake| {
+        fake.answer_record(&[MIC], Some(MIC.0), None)?;
+        let (seq, _) = fake.read_command(Command::CorkRecordStream)?;
+        fake.send_audio(&[0.25])?;
+        fake.send_audio(&[0.5])?;
+        fake.send(Writer::new(Command::Overflow, Sequence(UNSET)).channel(CHANNEL))?;
+        fake.send(Writer::new(Command::Reply, seq))
+    })?;
+    let error = connection
+        .record(&Target::Default)
+        .expect_err("early overflow");
+    assert!(error.to_string().contains("audio lost"));
+    finish(server)
 }

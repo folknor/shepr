@@ -88,11 +88,7 @@ impl Wait {
 /// Wait up to `wait` for `events` on `fd`. True when poll reported anything,
 /// including POLLHUP/POLLERR, which the next read or write then turns into EOF
 /// or an error.
-pub(super) fn poll_fd(
-    fd: RawFd,
-    events: libc::c_short,
-    wait: impl Into<Wait>,
-) -> std::io::Result<bool> {
+fn poll_fd(fd: RawFd, events: libc::c_short, wait: impl Into<Wait>) -> std::io::Result<bool> {
     let mut descriptor = libc::pollfd {
         fd,
         events,
@@ -109,6 +105,10 @@ pub(super) fn poll_fd(
 
 pub fn poll_fd_readable(fd: RawFd, wait: impl Into<Wait>) -> std::io::Result<bool> {
     poll_fd(fd, libc::POLLIN, wait)
+}
+
+pub fn poll_fd_writable(fd: RawFd, wait: impl Into<Wait>) -> std::io::Result<bool> {
+    poll_fd(fd, libc::POLLOUT, wait)
 }
 
 /// A reader that waits for fd readiness only until one overall deadline.

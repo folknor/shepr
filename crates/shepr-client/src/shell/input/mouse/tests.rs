@@ -240,6 +240,45 @@ fn a_pane_without_scroll_metrics_takes_no_selection() {
 }
 
 #[test]
+fn a_restore_card_press_focuses_its_pane_without_a_gesture() {
+    for button in [MouseButton::Left, MouseButton::Middle] {
+        let mut state =
+            ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
+        state.set_snapshot(Box::new(snapshot()));
+        let mut pane_surface = surface();
+        let mut card = pane_surface.panes[0].clone();
+        card.pane_id = test_pane_id("w1:p2");
+        card.focused = false;
+        card.mouse_reporting = true;
+        card.restore_buttons = Some([SurfaceRect::new(0, 1, 1, 1); 2]);
+        pane_surface.panes = vec![card];
+        state.receive_pane_surface_from(
+            pane_surface,
+            state
+                .endpoints
+                .active
+                .generation()
+                .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST),
+        );
+        state.compose(106, 20).expect("card frame");
+        let pane = state.pane_hits()[0].clone();
+        let press = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column: pane.content_rect.x,
+            row: pane.content_rect.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert!(state.pointer.pane_mouse_gesture.is_none());
+        assert!(press.actions.iter().any(|action| matches!(
+            action,
+            ClientShellAction::Endpoint { request, .. }
+                if matches!(&request.command, EndpointCommand::PaneFocus(target)
+                    if target.pane_id == test_pane_id("w1:p2"))
+        )));
+    }
+}
+
+#[test]
 fn selection_release_copies_latest_position_before_deferred_paint() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));

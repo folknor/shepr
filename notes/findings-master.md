@@ -18,73 +18,11 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## MST-007 - An uncertain send can be offered for approval again
+## MST-008 - A deploy recheck cannot see changed uncommitted work
 
-**Defect hunt, master-server.**
-
-*The model can be offered the same uncertain send again for approval*
-
-High confidence in the admission path. This requires another model proposal
-and owner approval. I found no automatic second send in this sequence.
-
-The repository says never retry a send with unknown delivery. In mod.rs
-Service::complete stops on an unconfirmed receipt only while more frozen
-orders remain. For a single or final start, an unknown wait goes back to
-Claude, which can propose an orders array containing the identical start
-and another start. Service::complete sets turn.orders before calling
-policy::check. The batch flag exempts every Start from same_attempt,
-including repeats from an earlier model call. needs_decision requires a
-card, but approving it launches the duplicate in the same turn. This is
-different from two identical starts requested together in one original
-batch, which the tests deliberately support.
-
-There is a related mismatch for Prompt. same_attempt compares the full
-action before filling the offer, directory and agent. A normal model
-proposal omits those fields and so differs from its own previous enriched
-attempt. A later read with a fresh offer can let the same task reach a
-second card.
-
-Track attempt identity separately from preflight data and give frozen sends
-an originating plan and position. Reject retries of uncertain sends across
-plans while allowing separate positions within the original plan.
-
-**Hygiene hunt, master-server.**
-
-* policy::same_attempt special-cases Start, ignoring show, profile and resolved. Prompt uses full equality before replacing model fields. A repeated bare prompt with empty defaults usually differs from the prior checked prompt with an offer and directory. A new batch exempts every Start from the duplicate comparison even across earlier calls in the turn. needs_decision can still demand approval and drive rechecks offers. These mechanisms do not implement a consistent retry identity. Define a logical send key before enrichment and distinguish repeated entries frozen together from a later proposal after unknown delivery. Test both with and without changed metadata.
-
-**Design hunt, master-server.**
-
-*Repetition is currently a property of representation*
-
-High confidence on the comparisons, more limited on practical retries. policy::same_attempt excludes show, profile and resolved for Start, but compares the entire Prompt. It runs before the new prompt gets its observed agent, directory and offer. A normal second proposal with default fields compares unequal to its enriched predecessor even with identical machine, pane and text. Conversely starts with different named profiles can compare equal. The batch exemption uses turn.orders.is_some(), which includes an empty remaining vector and a newly proposed batch later in the same turn. It does not identify the batch in which an earlier start occurred.
-
-For example, a single start with a lost report and no submission produces no implicit wait and can return to the model. A new multi-start response can include the same start. needs_decision requires review, but the batch exemption can let the repeat reach review where an identical standalone start would be refused. This is not an automatic resend. Single-use offers also protect prompts independently. Define an attempt key from intended destination and task before enrichment, specify profile identity explicitly, and give each frozen batch its own identity and ordinal. Permit intentionally identical starts within that batch (only_frozen_batch_runs_after_receipts exercises this). Do not extend the exception to an earlier uncertain delivery. Test an ambiguous single send followed by a new batch and a prompt before and after enrichment.
-
-## MST-008 - A deploy card can show a parent repository's HEAD
-
-**Defect hunt, master-server.**
-
-*Deploy approval can display a parent repository's HEAD*
-
-High confidence for the Git behavior, conditional on a successful survey.
-docs/drive.md identifies the value as the local project HEAD.
-
-deploy::inspect checks Catalog::resolve(...).is_some(), then tree runs
-git status --porcelain=v2 --branch in ~/Programs/PROJECT. Resolution checks
-path agreement but does not establish a repository root. If Programs is a
-Git checkout and `PROJECT` is an ordinary subdirectory left after a partial
-checkout, Git walks up to Programs. tree accepts that HEAD, dirty state and
-upstream count. The second check repeats the same mistake. The card can
-thus show a plausible unrelated commit for a missing project checkout.
-I did not verify whether a particular installed deploy rejects this layout
-before returning its dry run.
-
-Verify the worktree root against the resolved project directory, allowing
-equivalent symlinks. Report unknown when the checkout cannot be established.
-
-**Hygiene hunt, master-server.**
-
-* tree runs git status in the project directory with inherited GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and related overrides. crates/shepr-git/src/runner.rs explicitly removes them. Git can also discover a parent checkout in a plain project directory. The card can describe the wrong HEAD. Reuse a shared Git environment policy and verify the worktree root. Test an unrelated inherited repo and a non-repository subdirectory of another tree. Also specify the untracked policy. User status configuration can hide untracked files. The card compares only HEAD, clean/dirty and a cached behind count, so two different dirty trees with those facts equal pass the recheck. Document exactly what is bound or include the intended content identity. Test a change between two dirty states.
+The recheck before a deploy (shepr-server/src/app/master/deploy.rs) compares
+`HEAD`, the dirty flag and the behind count, so uncommitted work that changed
+after the approval passes. docs/drive.md states what is compared.
 
 ## MST-009 - Deploy outcome and progress can contradict the evidence
 
@@ -147,20 +85,6 @@ for a cancelled callback. A storage error may occur after a durable write.
 **Hygiene hunt, master-server.**
 
 * server/headless/master.rs master_query drops a cancelled oneshot with no endpoint reply. A runtime build failure or loop exit with queued requests can cause exactly this. The separate JSON dispatch in server/headless.rs hands its responder directly to master_request. Use a common completion guard that resolves abandoned requests as unavailable with unknown mutation status, preserving request and boot identity. Test worker death during queued reads and mutations on both transports. Failure to send after a client has left is a separate, expected case.
-
-## MST-011 - The guide says unsent orders expire on restart, but a held one survives
-
-**Defect hunt, master-server.**
-
-* High confidence. docs/drive.md says unsent orders expire on restart.
-  Held is idle, so History::open retains it. The test
-  expiry_holds_an_order_across_restart_and_releases_it_once explicitly
-  requires that behavior. Clarify the distinction between a submitted held
-  message and unexecuted items of an in-memory batch in the guide.
-
-**Hygiene hunt, master-server.**
-
-* docs/config.md lists toggle_speech and toggle_speech_master twice together with different capitalization. A table key uniqueness check would catch it. docs/drive.md says unsent orders expire on restart just before the strict-mode discussion but also describes the durable held message. Say explicitly that unexecuted plan entries expire while a submitted order awaiting a session choice survives, as tests.rs expiry_holds_an_order_across_restart_and_releases_it_once verifies.
 
 ## MST-012 - The Publish action is documented as never a model input, but is one
 

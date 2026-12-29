@@ -154,7 +154,9 @@ agent present on its host. They report state and session ids, each under its own
 and rely on screen detection, so dev panes have no reported session ids,
 hook-only states or agent resume. Drive uses inline Python for
 Claude Stop (process-local in dev) and Codex notify (both profiles). Only the
-original drive-launched Codex thread can offer a follow-up. Queue insertion
+original drive-launched Codex thread can offer a follow-up. In release the
+session hook must also name it as the thread in the pane. Dev has no hook, so
+an offer stands until another thread notifies. Queue insertion
 is never a receipt and a queued message can outlive its pane.
 
 ## Workspace layout

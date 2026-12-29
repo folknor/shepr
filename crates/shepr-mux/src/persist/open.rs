@@ -300,7 +300,6 @@ mod tests {
         let job = capture_job(
             &opened.workspaces,
             &PaneRuntimeRegistry::default(),
-            &shepr_core::absolute_path::AbsolutePath::root(),
             opened.host_theme,
         )?
         .into_job();

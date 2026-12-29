@@ -62,6 +62,7 @@ impl Connection {
         })?;
         // The first audio can precede the acknowledgement.
         Reader(&self.wait_reply(deadline, Phase::Uncork(channel, sequence))?).finish()?;
+        self.validate_buffered(channel)?;
         Ok((
             Recording {
                 connection: self,
@@ -74,7 +75,8 @@ impl Connection {
 }
 
 impl Recording {
-    pub(crate) fn check_tail(&self) -> Result<()> {
+    pub(crate) fn check_tail(&mut self) -> Result<()> {
+        self.connection.validate_buffered(self.channel)?;
         anyhow::ensure!(self.partial.is_empty(), "Incomplete microphone sample");
         Ok(())
     }

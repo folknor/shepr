@@ -53,12 +53,16 @@ budget. Colours and the terminal cursor are omitted.
 
 Tap Take over to enable input. Other clients remain connected. Paste
 sends the editor text without Enter. Use the extra key row to send Enter
-or a control key. With an empty editor, pane dictation goes to the
+or a control key. Enter waits for Paste to reach the input queue. After
+a rejected Paste, edit the draft, retry Paste or release takeover before
+using Enter again. With an empty editor, pane dictation goes to the
 original pane. Only its server can append Enter, subject to the same
 agent and prompt checks as desktop dictation. Release ends input.
 Reopen the pane after a disconnect. Check the pane before repeating
 any input. If a recording was interrupted, you can select and copy
-the retained pane transcript. It stays separate from your Master draft.
+the retained pane transcript. Rejected or unconfirmed pane dictations
+stay available for copying with their destination and delivery status.
+They stay separate from your Master draft.
 
 ## Usage
 

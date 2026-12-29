@@ -262,7 +262,9 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
             })
         }
         CliCommand::Stop(command) => {
-            run_with_paths(command.all, |paths| stop::run_stop_command(command, paths))
+            run_with_paths(matches!(command, stop::Command::All), |paths| {
+                stop::run_stop_command(command, paths)
+            })
         }
         CliCommand::Detect(command) => run_with_paths(false, |paths| {
             detect::run_detect_command(command.clone(), paths)
@@ -530,7 +532,7 @@ mod tests {
             assert!(
                 matches!(
                     &*command,
-                    CliCommand::Stop(super::stop::Command { expected_boot, all: false })
+                    CliCommand::Stop(super::stop::Command::Local { expected_boot })
                         if expected_boot.as_deref() == expected
                 ),
                 "{args:?}"
@@ -557,10 +559,7 @@ mod tests {
         };
         assert!(matches!(
             *command,
-            CliCommand::Stop(super::stop::Command {
-                expected_boot: None,
-                all: true
-            })
+            CliCommand::Stop(super::stop::Command::All)
         ));
         let expect_boot = shepr_launch::invocation::FLAG_EXPECT_BOOT;
         assert_eq!(
@@ -724,9 +723,8 @@ mod tests {
         let env = crate::test_support::IsolatedEnv::new();
         env.set(EnvVar::XdgConfigHome, "relative/config");
 
-        let stop = CliCommand::Stop(super::stop::Command {
+        let stop = CliCommand::Stop(super::stop::Command::Local {
             expected_boot: None,
-            all: false,
         });
         let stop_result = super::run(&stop);
         assert!(
@@ -755,10 +753,7 @@ mod tests {
             "status --all must reject an unusable config directory"
         );
 
-        let stop = CliCommand::Stop(super::stop::Command {
-            expected_boot: None,
-            all: true,
-        });
+        let stop = CliCommand::Stop(super::stop::Command::All);
         assert!(
             matches!(super::run(&stop), Err(CliError::Paths(_))),
             "stop --all must reject an unusable config directory"

@@ -914,6 +914,18 @@ fn keyboard_selections_survive_output_and_copy_live_ranges() {
             .expect("selected range")
             .ordered_rows();
 
+        state.handle_input_bytes(b"\x01m");
+        state.handle_input_bytes(b"\x1b");
+        assert_eq!(
+            state
+                .mouse_selection
+                .selection
+                .as_ref()
+                .expect("after Master")
+                .ordered_rows(),
+            range
+        );
+
         pane_surface.surface_revision = pane_surface
             .surface_revision
             .checked_next()

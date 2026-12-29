@@ -18,6 +18,20 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## VOX-055 - A work-scoped Cancel is dropped when work changes mid-phrase
+
+A Cancel phrase set to apply while something can be stopped is not checked if
+the displayed work changes while it is being spoken. Phrases scoped to a
+recording are not affected. Found by reading, not observed.
+
+## VOX-004 - A work change between two renders escapes the voice listener
+
+The window tells the audio listener about changed work from its render callback
+(shepr-gui/src/main.rs, voice/listener.rs). Work that changes and changes back
+between two renders is not seen, so a check bound to the earlier work is not
+invalidated. Publishing work changes from the display and Master state updates
+instead would close it.
+
 ## VOX-002 - Speech from Settings can run a command after it closes
 
 **Defect hunt, voice.**
@@ -57,30 +71,6 @@ In GUI/names.rs, sync_prompt sends Command::WakePrompt(String) to audio/listenin
 Consider a rise with pane A shown, then focus and paint B before the window consumes Wake. If B is now consistently painted and current, every check in pane_destination can pass for B. The later checks confirm B faithfully. The same gap exists for Master revisions, including a newly painted approval. The run id only changes on setup changes. A route alone would also miss changes of revision on the same host. Presses have a real advantage here because they resolve a target synchronously.
 
 Have the GUI publish an opaque generation for the eligible displayed destination, including the Master send permission, together with the vocabulary. Publish an unavailable state too. Snapshot that generation at the rise and echo it in Wake. Bind it to the GUI's pinned target or refuse a stale rise. Keep GPUI and fleet types out of audio. Separate vocabulary refresh from target identity so an improved prompt alone does not revoke a valid recording. Drive an event test with A, rise, B, delayed Wake, including a transition from an empty draft to a visible decision. Also test an inactive window whose destination stays valid.
-
-## VOX-004 - Unrelated work changes can discard a spoken Cancel
-
-**Defect hunt, voice.**
-
-*A change of unrelated work can discard a spoken Cancel and release the final*
-
-High confidence. The declared While dictating scope depends on recording identity. In voice/listener.rs Work includes the entire ClientShellAgent, including terminal titles, plus the Master working revision. listen_events sends Busy(false) then Busy(true) even for a title change while work continues. In listening.rs Command::Busy calls Monitor::reset. In phrases.rs that calls checks.invalidate(true), stopping every running check and clearing the waiting slot regardless of scope.
-
-Release a hold with a Dictating cancellation phrase under decode. Have a background Master turn end before that check completes. The change to Busy(false) removes the check from Checks::pending, even if the decoder has already returned the matching id but poll has not collected it. Listening::complete can now publish the text and the GUI can submit it. No skipped-check warning is set. This also clears partial segments. Preserve checks for unchanged scopes and controls. Bind interrupt eligibility to the actual work identity separately from phrase decoding.
-
-**Hygiene hunt, voice.**
-
-- **Busy context represented as a bool loses transitions.** G/listener.rs listen_events runs from Desktop::render in shepr-gui/src/main.rs. On a working A to working B change it synthesizes false then true and counts BusyApplied events. V/listening.rs command resets only if the bool changes. A false to false change still acknowledges without invalidation. More importantly, listen_events returns early when closed after initial setup, so configure can seed the next run with stale Work. A hold or wake can also cross an unrendered change. Existing work equality and pending checks catch many cases. Use a generation per displayed Work, carried by checks and acknowledgements, updated on state changes independently of paint. Test A-B-A, inactive to enabled, delayed ack and switches with no work.
-
-**Design hunt, voice.**
-
-*Bind phrase checks to actual work and a typed action (high)*
-
-GUI/listener.rs Work includes the entire ClientShellAgent. Its equality therefore includes terminal_title and terminal_title_stripped (shepr-protocol/src/projection.rs). Desktop::listen_events runs from Desktop::render in shepr-gui/src/main.rs. When two unequal snapshots are both busy it sends Busy(false) then Busy(true), increments busy_pending twice and waits for BusyApplied events. audio/listening.rs command resets the monitor and clears partial frames. audio/phrases.rs Monitor::reset invalidates all outstanding checks on a busy edge, even a dictation-scoped cancel. Listening::complete no longer waits for an invalidated check.
-
-A title-only update can discard a spoken cancel while the same work is running. Conversely a real change of work must invalidate a pending interrupt. The relevant agent identity is already spelled out in WindowSession::interrupt and InterruptParams (target, pane, agent, working state and StateChangeSeq). The server adds focus, foreground, screen, hint and once-per-sequence checks. A title is absent there. I did not measure title churn. A lost check during a reset is distinct from the overload warning in Checks::submit.
-
-Publish a typed work snapshot on display or Master state transitions, independently of render cadence. Give audio an opaque work generation and availability, echo the generation captured with the check, and bind the selected interrupt to the matching displayed work. Invalidate work-dependent results on a generation change. Preserve unrelated recording-scoped checks where possible, without allowing a partial utterance to authorize new work. Test title-only changes, working A directly to working B, a hidden Master and a late cancellation. Keep the server rechecks.
 
 ## VOX-005 - Escape can leave an older dictation able to send
 
@@ -169,28 +159,6 @@ GUI/listener.rs lock and Desktop::configure acquire listener.lock only for an en
 A window refused the listener lock can still open a hold or a private trial while another window listens. Even though the trial reply channel is private, the other recognizer can independently hear the trial. Whether simultaneous streams work depends on the sound server. Within a window, can_start also ignores a pending listener. Ready rejects a conflicting recording only after the new stream has opened.
 
 Give one desktop capture owner the lease for the lifetime of any stream, including discovery through shutdown. Require a lease to start a standalone capture or a listener, route holds and trials through an existing listener, and explicitly coordinate replacement within the owning window. Keep file location and lock policy in the desktop adapter. Session::push for already supplied audio needs no lease. Extend GUI/listener.rs one_listener_and_separate_preferences with fake opens for listener versus trial, listener versus hold, two standalone windows and a pending replacement. Check that a refused path never opens the device.
-
-## VOX-011 - A new setup can replace a good run before a known failure is read
-
-**Defect hunt, voice.**
-
-*Setup can replace a good run before processing a known stream failure*
-
-High confidence. pulse/dispatch.rs Phase::defer queues moves, kills, suspensions and overflow during create, verification and uncork. pulse/connection.rs next does not drain pending during setup. pulse/record.rs record returns after the uncork reply. Listening::run publishes Ready before receive encounters the deferred failure.
-
-Send a move for the created channel while its source is being verified, followed by a successful uncork reply. The GUI processes Ready first, adopts and persists the candidate and drops the good run. Failed then shuts down the new one. This violates the failed-candidate guarantee in reference/voice/README.md. Check all already-deferred notifications for that channel before publishing readiness, retaining valid early audio in order. The existing Pulse tests exercise errors on subsequent reads, which is too late for handover.
-
-## VOX-012 - Release can miss a loss notice already in the buffer
-
-**Defect hunt, voice.**
-
-*Release can miss an already buffered loss notification*
-
-High confidence in the read sequence. The same reference says a gap or overflow invalidates the press. For standalone capture let one socket read contain an audio packet followed by Overflow. Recording::append returns as soon as it decoded samples from the first packet. Release during the block callback. microphone::receive exits the loop and check_tail checks only the partial float, ignoring the complete second frame in Connection.buffer. Session::finish can return a clean transcript. The same applies to messages in pending. The test overflow_and_incomplete_samples_cannot_end_a_clean_press explicitly calls next again to observe overflow. Real release need not do that. Establish a capture boundary and validate buffered events through it. This case needs no inference about silent drops.
-
-**Hygiene hunt, voice.**
-
-- **Packet limits and timing are coupled.** V/limits.rs POLL_MS determines microphone block samples, Pulse fragment through pulse/record.rs and decoder polling in lib.rs. microphone.rs receive checks active and stall around append, then pushes every block of an entire frame before checking again. A permitted 16 MiB frame is roughly 262 seconds of mono float audio. Expensive callbacks also precede renewal of the stall deadline. The 20 ms socket poll does not bound stop latency or stale backlog. check_tail checks only partial float bytes, not buffered following notifications. Risk of a queued overflow just behind the last packet escaping detection on release. Split cadence, wait and packet budgets, check cancellation between blocks, define a release boundary, and exercise coalesced audio plus overflow and oversized bursts in the fake server.
 
 ## VOX-013 - The window waits on listener and decoder threads
 

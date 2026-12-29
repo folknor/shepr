@@ -263,7 +263,7 @@ struct SourceState {
     state: SourceReadState,
     /// Active time at the first failed read of the current failing streak.
     failing_since: Option<Duration>,
-    /// The last read could not start: every reader slot was taken.
+    /// The last read could not start because of capacity or spawn failure.
     readers_exhausted: bool,
     /// The epoch of the last accepted read. Below the worker's epoch, the
     /// credential held predates a pause and serves no request.
@@ -288,6 +288,11 @@ enum SourceReadState {
 }
 
 impl SourceState {
+    fn reader_unavailable(&mut self, active_time: Duration) {
+        self.readers_exhausted = true;
+        self.failing_since.get_or_insert(active_time);
+    }
+
     fn stalled(&self, now: Instant, timing: &Timing) -> bool {
         self.reading
             .is_some_and(|read| now.saturating_duration_since(read.started) >= timing.read_deadline)
@@ -787,8 +792,12 @@ impl Worker {
         source.last_read = Some(now);
         // Too late, or from before a pause: discarded, and the next read is
         // the one that counts.
-        if read.epoch != epoch || now.saturating_duration_since(read.started) > deadline {
+        let late = now.saturating_duration_since(read.started) >= deadline;
+        if read.epoch != epoch || late {
             source.unconfirmed = true;
+            if late {
+                source.failing_since.get_or_insert(self.active_time);
+            }
             if read.epoch != epoch {
                 source.last_read = None;
             }
@@ -1053,6 +1062,11 @@ impl Worker {
     }
 
     fn tick(&mut self, now: Instant, wall: SystemTime) {
+        for source in self.sources.values_mut() {
+            if source.stalled(now, &self.timing) {
+                source.failing_since.get_or_insert(self.active_time);
+            }
+        }
         self.expire_failed_reads();
         self.prune_gates(now);
         if !self.active {
@@ -1081,7 +1095,7 @@ impl Worker {
         for locator in due {
             if self.readers >= MAX_CREDENTIAL_READERS {
                 if let Some(source) = self.sources.get_mut(&locator) {
-                    source.readers_exhausted = true;
+                    source.reader_unavailable(self.active_time);
                 }
                 continue;
             }
@@ -1133,7 +1147,7 @@ impl Worker {
                         epoch: self.epoch,
                     });
                 }
-                Err(_) => source.readers_exhausted = true,
+                Err(_) => source.reader_unavailable(self.active_time),
             }
         }
     }
@@ -1609,10 +1623,11 @@ impl Worker {
         // A failing streak's grace ends in active time; while active, that
         // is real time from now.
         for source in self.sources.values() {
-            if let Some(since) = source.failing_since
-                && source.credential.is_some()
-            {
+            if let Some(since) = source.failing_since {
                 let elapsed = self.active_time.saturating_sub(since);
+                if elapsed >= self.timing.unreadable_grace {
+                    continue;
+                }
                 consider(now + self.timing.unreadable_grace.saturating_sub(elapsed));
             }
         }

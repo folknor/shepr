@@ -20,28 +20,19 @@ use super::schema::{
 pub fn capture_job(
     workspaces: &WorkspaceSet,
     terminal_runtimes: &PaneRuntimeRegistry,
-    fallback_cwd: &AbsolutePath,
     host_theme: shepr_term::host::TerminalTheme,
 ) -> Result<SessionCapture, super::SaveError> {
-    capture_job_with_workspace_capture(
-        workspaces,
-        terminal_runtimes,
-        fallback_cwd,
-        host_theme,
-        capture_workspace,
-    )
+    capture_job_with_workspace_capture(workspaces, terminal_runtimes, host_theme, capture_workspace)
 }
 
 fn capture_job_with_workspace_capture(
     workspaces: &WorkspaceSet,
     terminal_runtimes: &PaneRuntimeRegistry,
-    fallback_cwd: &AbsolutePath,
     host_theme: shepr_term::host::TerminalTheme,
     capture_one: impl FnMut(
         usize,
         &Workspace,
         &PaneRuntimeRegistry,
-        &AbsolutePath,
         &mut PendingCwds,
         &mut HashMap<SavedPaneRef, PaneId>,
     ) -> Result<WorkspaceSnapshot, super::SaveError>,
@@ -55,7 +46,6 @@ fn capture_job_with_workspace_capture(
     let (snapshot, cwds, pane_ids) = capture_deferred_with_workspace_capture(
         workspaces,
         terminal_runtimes,
-        fallback_cwd,
         host_theme,
         capture_one,
     )?;
@@ -194,11 +184,9 @@ impl PendingCwds {
 pub fn capture(
     workspaces: &WorkspaceSet,
     terminal_runtimes: &PaneRuntimeRegistry,
-    fallback_cwd: &AbsolutePath,
     host_theme: shepr_term::host::TerminalTheme,
 ) -> Result<SessionSnapshot, super::SaveError> {
-    let (mut snapshot, cwds, _) =
-        capture_deferred(workspaces, terminal_runtimes, fallback_cwd, host_theme)?;
+    let (mut snapshot, cwds, _) = capture_deferred(workspaces, terminal_runtimes, host_theme)?;
     cwds.resolve(&mut snapshot);
     Ok(snapshot)
 }
@@ -209,13 +197,11 @@ pub fn capture(
 fn capture_deferred(
     workspaces: &WorkspaceSet,
     terminal_runtimes: &PaneRuntimeRegistry,
-    fallback_cwd: &AbsolutePath,
     host_theme: shepr_term::host::TerminalTheme,
 ) -> Result<(SessionSnapshot, PendingCwds, HashMap<SavedPaneRef, PaneId>), super::SaveError> {
     capture_deferred_with_workspace_capture(
         workspaces,
         terminal_runtimes,
-        fallback_cwd,
         host_theme,
         capture_workspace,
     )
@@ -224,13 +210,11 @@ fn capture_deferred(
 fn capture_deferred_with_workspace_capture(
     workspaces: &WorkspaceSet,
     terminal_runtimes: &PaneRuntimeRegistry,
-    fallback_cwd: &AbsolutePath,
     host_theme: shepr_term::host::TerminalTheme,
     mut capture_one: impl FnMut(
         usize,
         &Workspace,
         &PaneRuntimeRegistry,
-        &AbsolutePath,
         &mut PendingCwds,
         &mut HashMap<SavedPaneRef, PaneId>,
     ) -> Result<WorkspaceSnapshot, super::SaveError>,
@@ -247,7 +231,6 @@ fn capture_deferred_with_workspace_capture(
             snapshot_index,
             workspace,
             terminal_runtimes,
-            fallback_cwd,
             &mut cwds,
             &mut pane_ids,
         )?;
@@ -276,7 +259,6 @@ fn capture_workspace(
     workspace_index: usize,
     ws: &Workspace,
     terminal_runtimes: &PaneRuntimeRegistry,
-    fallback_cwd: &AbsolutePath,
     cwds: &mut PendingCwds,
     pane_ids: &mut HashMap<SavedPaneRef, PaneId>,
 ) -> Result<WorkspaceSnapshot, super::SaveError> {
@@ -298,27 +280,23 @@ fn capture_workspace(
         let terminal = record.terminal();
         pane_ids.insert(pane_ref, pane);
         let runtime = terminal_runtimes.get(&pane);
-        let cwd = crate::workspace::terminal_cwd(
-            runtime,
-            Some(terminal),
-            crate::workspace::CwdPurpose::Save,
-        )
-        .unwrap_or_else(|| fallback_cwd.clone());
+        let cwd = crate::workspace::save_cwd(runtime, terminal);
         if let Some(runtime) = runtime {
             cwds.probes.push((pane_ref, runtime.cwd_probe()));
         }
+        let agent_session = terminal
+            .ownership()
+            .current_session_identity_for_persistence();
         PaneSnapshot {
             cwd,
             public_number: number,
             label: terminal.manual_label_value().cloned(),
-            agent_session: terminal
-                .ownership()
-                .current_session_identity_for_persistence(),
+            agent: match agent_session {
+                Some(_) => None,
+                None => terminal.agent_for_persistence(),
+            },
+            agent_session,
             unusable_agent_session: None,
-            agent: terminal
-                .agent_resume()
-                .waiting_agent()
-                .or_else(|| terminal.ownership().effective_agent()),
         }
     });
     let Some(shape) = shape else {
@@ -385,7 +363,6 @@ mod tests {
         capture_job(
             workspaces,
             &PaneRuntimeRegistry::default(),
-            &AbsolutePath::root(),
             Default::default(),
         )
         .expect("fixture workspace trees capture consistently")
@@ -469,22 +446,48 @@ mod tests {
         let failed = capture_job_with_workspace_capture(
             &workspaces,
             &PaneRuntimeRegistry::default(),
-            &AbsolutePath::root(),
             Default::default(),
-            |index, workspace, runtimes, fallback, cwds, pane_ids| {
+            |index, workspace, runtimes, cwds, pane_ids| {
                 if workspace.id() == broken_id {
                     return Err(super::super::SaveError::CaptureInconsistent {
                         workspace: workspace.id().to_string(),
                         detail: "layout and pane records disagree",
                     });
                 }
-                capture_workspace(index, workspace, runtimes, fallback, cwds, pane_ids)
+                capture_workspace(index, workspace, runtimes, cwds, pane_ids)
             },
         );
         assert!(matches!(
             failed,
             Err(super::super::SaveError::CaptureInconsistent { .. })
         ));
+    }
+
+    #[test]
+    fn waiting_without_a_runtime_keeps_the_agent_and_missing_directory() {
+        let cwd = AbsolutePath::new(std::path::PathBuf::from("/__shepr_missing__/agent"))
+            .expect("absolute");
+        let mut terminal = TerminalState::new(cwd.clone());
+        terminal.wait_for_shell(shepr_agent::Agent::Pi);
+        let workspace = Workspace::test_from_pane(
+            crate::workspace::test_workspace_id(),
+            Some("waiting".into()),
+            &cwd,
+            shepr_core::layout::PaneId::alloc(),
+            terminal,
+        );
+        let snapshot = capture(
+            &set_of(workspace),
+            &PaneRuntimeRegistry::default(),
+            Default::default(),
+        )
+        .expect("waiting pane captures");
+        let LayoutSnapshot::Pane(saved) = &snapshot.workspaces[0].layout else {
+            panic!("expected one leaf");
+        };
+        assert_eq!(saved.cwd, cwd);
+        assert_eq!(saved.agent, Some(shepr_agent::Agent::Pi));
+        assert!(saved.agent_session.is_none());
     }
 
     #[test]
@@ -528,7 +531,6 @@ mod tests {
             let snapshot = capture(
                 &set_of(workspace),
                 &PaneRuntimeRegistry::default(),
-                &AbsolutePath::root(),
                 Default::default(),
             )
             .expect("a one-pane workspace captures");

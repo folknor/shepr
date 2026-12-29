@@ -29,6 +29,7 @@ impl Scope {
 pub struct Phrase {
     pub id: u64,
     pub scope: Scope,
+    work_bound: bool,
     words: String,
 }
 
@@ -65,7 +66,17 @@ impl Phrase {
                     || (t.starts_with('(') && t.ends_with(')')))),
             "Whisper cleanup can remove this phrase"
         );
-        Ok(Self { id, scope, words })
+        Ok(Self {
+            id,
+            scope,
+            work_bound: scope == Scope::Busy,
+            words,
+        })
+    }
+
+    /// Interrupts depend on displayed work even with an unrestricted scope.
+    pub fn bind_to_work(&mut self) {
+        self.work_bound = true;
     }
 
     pub fn matches(&self, text: &str) -> bool {
@@ -96,9 +107,12 @@ struct Decoder {
     phrases: Vec<Phrase>,
 }
 
-// One running check and one replaceable slot. Bind each to its recording
-// before decoding so a late match cannot be assigned to the next hold.
-type Decode = Box<dyn FnOnce(&AtomicBool) -> Result<Option<u64>> + Send>;
+// One running check. Of the room only the newest waits behind it. Checks of
+// recordings queue, since a lost one can be the owner's Cancel. Bind each to
+// its recording before decoding so a late match cannot be assigned to the
+// next hold.
+type Match = (u64, Option<u64>);
+type Decode = Box<dyn FnOnce(&AtomicBool) -> Result<Option<Match>> + Send>;
 
 struct Check {
     recording: Option<Arc<Control>>,
@@ -108,13 +122,14 @@ struct Check {
 struct Running {
     recording: Option<Arc<Control>>,
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<Result<Option<u64>>>,
+    thread: JoinHandle<Result<Option<Match>>>,
 }
 
 #[derive(Default)]
 pub(super) struct Checks {
+    work_revision: u64,
     running: Option<Running>,
-    waiting: Option<Check>,
+    waiting: VecDeque<Check>,
     skipped: bool,
     reported: bool,
 }
@@ -123,6 +138,14 @@ fn cancelled(recording: &Option<Arc<Control>>) -> bool {
     recording
         .as_ref()
         .is_some_and(|c| c.cancelled.load(Ordering::Relaxed))
+}
+
+// The listener knows a phrase by its id and not its action, so any lost
+// answer about a recording can have been a Cancel.
+fn hold_back(recording: Option<&Arc<Control>>) {
+    if let Some(control) = recording {
+        control.unchecked.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Checks {
@@ -135,9 +158,31 @@ impl Drop for Checks {
 }
 
 impl Checks {
+    fn lose(&mut self, recording: Option<&Arc<Control>>) {
+        self.skipped = true;
+        hold_back(recording);
+    }
+
     fn submit(&mut self, check: Check) {
         if self.running.is_some() {
-            self.skipped |= self.waiting.replace(check).is_some();
+            // Under overload the oldest goes. Somebody who was not heard
+            // says it again, so the newest is the one worth keeping.
+            let room = check.recording.is_none();
+            let limit = if room { 1 } else { WAITING_CHECKS };
+            let mut peers = self
+                .waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, waiting)| waiting.recording.is_none() == room)
+                .map(|(i, _)| i);
+            let oldest = peers.next();
+            let count = usize::from(oldest.is_some()) + peers.count();
+            if count >= limit
+                && let Some(lost) = oldest.and_then(|i| self.waiting.remove(i))
+            {
+                self.lose(lost.recording.as_ref());
+            }
+            self.waiting.push_back(check);
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -151,26 +196,18 @@ impl Checks {
                     thread,
                 });
             }
-            Err(_) => self.skipped = true,
+            Err(_) => self.lose(recording.as_ref()),
         }
     }
 
-    // A busy transition invalidates all outstanding targets. A new
-    // recording invalidates only checks of the room before it started.
-    fn invalidate(&mut self, all: bool) {
+    // A new recording invalidates checks of the room before it started.
+    fn invalidate_room(&mut self) {
         if let Some(job) = &self.running
-            && (all || job.recording.is_none())
+            && job.recording.is_none()
         {
             job.stop.store(true, Ordering::Relaxed);
         }
-        if all
-            || self
-                .waiting
-                .as_ref()
-                .is_some_and(|job| job.recording.is_none())
-        {
-            self.waiting = None;
-        }
+        self.waiting.retain(|job| job.recording.is_some());
     }
 
     pub(super) fn pending(&self, control: &Arc<Control>) -> bool {
@@ -180,10 +217,7 @@ impl Checks {
         self.running
             .as_ref()
             .is_some_and(|job| !job.stop.load(Ordering::Relaxed) && belongs(&job.recording))
-            || self
-                .waiting
-                .as_ref()
-                .is_some_and(|job| belongs(&job.recording))
+            || self.waiting.iter().any(|job| belongs(&job.recording))
     }
 
     pub(super) fn poll(&mut self, wait: bool, publish: &mut impl FnMut(Event)) {
@@ -200,18 +234,27 @@ impl Checks {
             let result = job.thread.join();
             if !job.stop.load(Ordering::Relaxed) && !cancelled(&job.recording) {
                 match result {
-                    Ok(Ok(Some(id))) => publish(Event::Phrase {
-                        id,
-                        recording: job.recording,
-                    }),
+                    Ok(Ok(Some((id, work)))) => {
+                        if work.is_none_or(|revision| revision == self.work_revision) {
+                            publish(Event::Phrase {
+                                id,
+                                recording: job.recording,
+                            });
+                        } else {
+                            // Heard, but for work that has since changed.
+                            hold_back(job.recording.as_ref());
+                        }
+                    }
                     Ok(Ok(None)) => {}
-                    _ => self.skipped = true,
+                    _ => self.lose(job.recording.as_ref()),
                 }
             }
-            if let Some(next) = self.waiting.take()
-                && !cancelled(&next.recording)
+            while self.running.is_none()
+                && let Some(next) = self.waiting.pop_front()
             {
-                self.submit(next);
+                if !cancelled(&next.recording) {
+                    self.submit(next);
+                }
             }
         }
         if self.skipped && !self.reported {
@@ -270,6 +313,7 @@ pub(super) struct Monitor {
     pub(super) checks: Checks,
     recording: Option<Arc<Control>>,
     pub(super) busy: bool,
+    fresh_frames: usize,
 }
 
 impl Monitor {
@@ -316,19 +360,28 @@ impl Monitor {
             checks: Checks::default(),
             recording: None,
             busy: false,
+            fresh_frames: 0,
         })
     }
 
-    pub(super) fn reset(&mut self, busy: bool, recording: Option<Arc<Control>>) {
-        if busy != self.busy || recording.is_some() {
-            self.checks.invalidate(busy != self.busy);
+    pub(super) fn change_work(&mut self, busy: bool) {
+        self.checks.work_revision += 1;
+        self.busy = busy;
+        // Keep the whole utterance for recording actions. Work actions
+        // require a fresh onset and pre-roll under the same revision.
+        self.fresh_frames = 0;
+    }
+
+    pub(super) fn reset(&mut self, recording: Option<Arc<Control>>) {
+        if recording.is_some() {
+            self.checks.invalidate_room();
         }
         self.frames.clear();
         self.segment = Segment {
             armed: recording.is_some(),
             ..Segment::default()
         };
-        self.busy = busy;
+        self.fresh_frames = 0;
         self.recording = recording;
     }
 
@@ -351,6 +404,7 @@ impl Monitor {
     }
 
     pub(super) fn push(&mut self, frame: &[f32; FRAME_SAMPLES], verdict: Verdict) {
+        self.fresh_frames = (self.fresh_frames + 1).min(HISTORY);
         let voiced = verdict == Verdict::Speech;
         let energy = frame.iter().map(|s| s * s).sum::<f32>();
         let power = energy
@@ -393,6 +447,13 @@ impl Monitor {
         let threshold = self.threshold();
         let busy = self.busy;
         let dictating = self.recording.is_some();
+        let work = self.checks.work_revision;
+        let fresh = self.fresh_frames >= len.min(self.frames.len());
+        let eligible =
+            move |p: &Phrase| p.scope.active(busy, dictating) && (!p.work_bound || fresh);
+        if !self.decoder.phrases.iter().any(eligible) {
+            return;
+        }
         if !busy
             && !dictating
             && threshold.is_some_and(|t| {
@@ -408,7 +469,7 @@ impl Monitor {
             && decoder
                 .phrases
                 .iter()
-                .any(|p| p.words == "stopp" && p.scope.active(busy, dictating))
+                .any(|p| p.words == "stopp" && eligible(p))
         {
             self.peak(start, threshold)
         } else {
@@ -424,14 +485,10 @@ impl Monitor {
                     .transcribe(&decoder.engine, &audio, cancel, &mut |_| {})
                     .map_err(|_| anyhow::anyhow!("phrase decode failed"))?;
                 let words = normalize(&text);
-                let active = || {
-                    decoder
-                        .phrases
-                        .iter()
-                        .filter(|p| p.scope.active(busy, dictating))
-                };
+                let active = || decoder.phrases.iter().filter(|p| eligible(p));
+                let matched = |p: &Phrase| (p.id, p.work_bound.then_some(work));
                 if let Some(p) = active().find(|p| p.accepts(&words)) {
-                    return Ok(Some(p.id));
+                    return Ok(Some(matched(p)));
                 }
                 // Never reinterpret a known confusable or extract an order
                 // from a longer reading.
@@ -441,7 +498,7 @@ impl Monitor {
                     && decode_peak(&decoder, &peak, cancel)
                         .map_err(|_| anyhow::anyhow!("syllable decode failed"))?
                 {
-                    return Ok(active().find(|p| p.words == "stopp").map(|p| p.id));
+                    return Ok(active().find(|p| p.words == "stopp").map(matched));
                 }
                 Ok(None)
             }),
@@ -592,6 +649,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn work_changes_preserve_recording_checks_and_reject_old_interrupts() {
+        let mut checks = Checks::default();
+        let control = Arc::new(Control::default());
+        for (id, revision) in [(1, None), (2, Some(0))] {
+            checks.submit(Check {
+                recording: Some(Arc::clone(&control)),
+                decode: Box::new(move |_| Ok(Some((id, revision)))),
+            });
+        }
+        checks.work_revision += 2;
+        assert!(checks.pending(&control));
+        let mut matches = Vec::new();
+        checks.poll(true, &mut |event| {
+            if let Event::Phrase { id, .. } = event {
+                matches.push(id);
+            }
+        });
+        assert_eq!(matches, [1]);
+        assert!(!checks.pending(&control));
+        assert!(control.unchecked());
+    }
+
+    #[test]
+    fn a_queued_recording_keeps_every_check_until_the_queue_is_full() {
+        let mut checks = Checks::default();
+        let control = Arc::new(Control::default());
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let submit = |checks: &mut Checks, recording, id| {
+            checks.submit(Check {
+                recording,
+                decode: Box::new(move |_| Ok(Some((id, None)))),
+            });
+        };
+        checks.submit(Check {
+            recording: None,
+            decode: Box::new(move |_| {
+                receive.recv()?;
+                Ok(None)
+            }),
+        });
+        for id in 0..WAITING_CHECKS as u64 {
+            submit(&mut checks, Some(Arc::clone(&control)), id);
+        }
+        // The room never takes a recording's place.
+        for id in 10..13 {
+            submit(&mut checks, None, id);
+        }
+        assert!(!control.unchecked());
+        send.send(()).expect("blocked check");
+        let mut ids = Vec::new();
+        checks.poll(true, &mut |event| {
+            if let Event::Phrase { id, .. } = event {
+                ids.push(id);
+            }
+        });
+        assert_eq!(ids, [0, 1, 2, 3, 12]);
+        assert!(!control.unchecked());
+    }
+
+    #[test]
     fn overload_keeps_running_and_latest_and_warns_once() -> Result<()> {
         let mut checks = Checks::default();
         let first = Arc::new(Control::default());
@@ -601,13 +718,13 @@ mod tests {
             recording: Some(Arc::clone(&first)),
             decode: Box::new(move |_| {
                 receive.recv()?;
-                Ok(Some(1))
+                Ok(Some((1, None)))
             }),
         });
         for id in 2..=8 {
             checks.submit(Check {
                 recording: Some(Arc::clone(&next)),
-                decode: Box::new(move |_| Ok(Some(id))),
+                decode: Box::new(move |_| Ok(Some((id, None)))),
             });
         }
         let mut ids = Vec::new();
@@ -632,11 +749,13 @@ mod tests {
         });
         checks.submit(Check {
             recording: Some(Arc::clone(&next)),
-            decode: Box::new(|_| Ok(Some(9))),
+            decode: Box::new(|_| Ok(Some((9, None)))),
         });
         checks.poll(true, &mut publish);
-        assert_eq!(ids, [1, 8, 9]);
+        assert_eq!(ids, [1, 5, 6, 7, 8, 9]);
         assert_eq!(warnings, 1);
+        assert!(!first.unchecked());
+        assert!(next.unchecked());
         Ok(())
     }
 

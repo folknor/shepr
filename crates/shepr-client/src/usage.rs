@@ -40,6 +40,9 @@ pub struct Account {
     pub label: String,
     pub reading: Reading,
     pub hosts: Vec<(String, Health)>,
+    /// The first host supplied reading. Master also needs each other
+    /// machine's own clock and windows for starts there.
+    pub other_samples: Vec<(String, Reading)>,
 }
 
 impl crate::WindowSession {
@@ -79,16 +82,27 @@ pub(crate) fn merge<'a>(hosts: impl Iterator<Item = (&'a str, &'a [Reading])>) -
             });
             let source = (host.to_owned(), reading.health);
             if let Some(account) = found {
-                account.hosts.push(source);
+                // Origin clocks may disagree. Only use them to select a
+                // whole display sample, never to judge another host's limits.
                 let rank = |r: &Reading| (r.observed_at, r.health == Health::Current, r.minute);
-                if rank(reading) > rank(&account.reading) {
-                    account.reading.clone_from(reading);
+                if (rank(reading), host) > (rank(&account.reading), account.hosts[0].0.as_str()) {
+                    let previous = std::mem::replace(&mut account.reading, reading.clone());
+                    account
+                        .other_samples
+                        .push((account.hosts[0].0.clone(), previous));
+                    account.hosts.insert(0, source);
+                } else {
+                    account.hosts.push(source);
+                    account
+                        .other_samples
+                        .push((host.to_owned(), reading.clone()));
                 }
             } else {
                 accounts.push(Account {
                     label: String::new(),
                     reading: reading.clone(),
                     hosts: vec![source],
+                    other_samples: vec![],
                 });
             }
         }
@@ -222,6 +236,50 @@ mod tests {
     }
 
     #[test]
+    fn master_keeps_local_limits_across_clock_skew_and_withdrawals() {
+        let mut desk = claude(Some(1));
+        desk.health = Health::Current;
+        desk.observed_at = Some(120);
+        desk.windows.push(Window {
+            reply_at: Some(120),
+            scope: Scope::Main,
+            seconds: Some(18000),
+            remaining_percent: Some(6),
+            reset_at: Some(600),
+        });
+        for (time, health) in [
+            (180, Health::Expired),
+            (60, Health::Current),
+            (120, Health::Current),
+        ] {
+            let mut remote = desk.clone();
+            remote.observed_at = Some(time);
+            remote.health = health;
+            if health == Health::Current {
+                remote.windows.clear();
+            } else {
+                remote.windows[0].remaining_percent = Some(5);
+            }
+            let a = ("desk", std::slice::from_ref(&desk));
+            let b = ("remote", std::slice::from_ref(&remote));
+            for order in [[a, b], [b, a]] {
+                let rows = merge(order.into_iter());
+                let selected = if time < 120 { &desk } else { &remote };
+                assert_eq!(&rows[0].reading, selected);
+                let limits = master_accounts(&rows);
+                assert_eq!(limits.len(), 2);
+                for row in limits {
+                    if row.hosts[0].0 == "desk" {
+                        assert_eq!(row.windows[0].left, Some(6));
+                    } else {
+                        assert!(row.windows.iter().all(|w| w.left.is_none()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn usage_names_follow_connected_membership_and_login() {
         let a = [claude(Some(1))];
         let b = [claude(Some(2))];
@@ -316,7 +374,8 @@ mod limit_tests {
         };
         let account = Account {
             reading,
-            hosts: vec![],
+            hosts: vec![("desk".into(), Health::Current)],
+            other_samples: vec![],
             label: "Codex".into(),
         };
         let Standing::Figures(rows) = account.standing() else {
@@ -364,6 +423,17 @@ mod limit_tests {
                 ("desk".into(), Health::Current),
                 ("remote".into(), Health::LoggedOut),
             ],
+            other_samples: vec![(
+                "remote".into(),
+                Reading {
+                    health: Health::LoggedOut,
+                    provider: Provider::Claude,
+                    identity: None,
+                    observed_at: None,
+                    minute: 10,
+                    windows: vec![],
+                },
+            )],
             reading: Reading {
                 provider: Provider::Claude,
                 identity: Some([123; 32]),
@@ -382,7 +452,7 @@ mod limit_tests {
         let snapshot = master_accounts(std::slice::from_ref(&a));
         let item = &snapshot[0];
         assert_eq!(item.name, a.label);
-        assert_eq!(item.hosts, a.hosts);
+        assert_eq!(item.hosts, a.hosts[..1]);
         assert_eq!(item.windows[0].left, Some(8));
         assert_eq!(item.windows[0].age_minutes, Some(5));
         assert_eq!(item.windows[0].reset_minutes, Some(1));

@@ -93,7 +93,10 @@ pub(super) fn phrases(rows: &[Row]) -> Result<Vec<Phrase>, String> {
         if !actions().any(|a| a.0 == action) {
             return Err("Unknown action".into());
         }
-        let p = Phrase::new(*id, scope, text).map_err(|e| e.to_string())?;
+        let mut p = Phrase::new(*id, scope, text).map_err(|e| e.to_string())?;
+        if action.starts_with("interrupt") {
+            p.bind_to_work();
+        }
         if result
             .iter()
             .enumerate()
@@ -223,7 +226,12 @@ impl Desktop {
                 .display
                 .destination()
                 .filter(|_| !self.master.open)
-                .and_then(|d| self.display.nav.working_agent(d)),
+                .and_then(|d| self.display.nav.working_agent(d))
+                .map(|(target, mut agent)| {
+                    agent.terminal_title = None;
+                    agent.terminal_title_stripped = None;
+                    (target, agent)
+                }),
             in_master: self.master.open,
         }
     }
@@ -267,20 +275,12 @@ impl Desktop {
     }
     pub(crate) fn listen_events(&mut self, w: &gpui::Window, cx: &mut Context<'_, Self>) {
         self.sync_prompt(cx);
-        if !self.voice.listener.open() && self.voice.listener.events.is_some() {
-            return;
-        }
         let busy = self.work();
         let l = &mut self.voice.listener;
         if l.busy != busy {
-            let old = l.busy();
             l.busy = busy;
             let busy = l.busy();
             for r in l.run.iter_mut().chain(&mut l.pending) {
-                if old && busy {
-                    r.busy_pending += 1;
-                    drop(r.tx.send(Command::Busy(false)));
-                }
                 r.busy_pending += 1;
                 drop(r.tx.send(Command::Busy(busy)));
             }
@@ -312,8 +312,12 @@ impl Desktop {
 
     pub(super) fn configure(&mut self, choices: Choices, on: bool, cx: &mut Context<'_, Self>) {
         cx.notify();
+        let work = self.work();
         let v = &mut self.voice;
         let l = &mut v.listener;
+        if !l.open() {
+            l.busy = work;
+        }
         if l.loading() || v.recording.is_some() || !v.finishing.is_empty() {
             l.error = "Wait for the current operation to finish.".into();
             return;
@@ -609,16 +613,13 @@ impl Desktop {
                 }
             }
             Event::Phrase { id, recording } => {
-                if self.settings.open
+                let covered = self.settings.open
                     || popup
                     || self.menus.open()
                     || self.usage_detail.is_some()
                     || v.picker.is_some()
                     || self.display.dialog.is_some()
-                    || self.display.question.is_some()
-                {
-                    return;
-                }
+                    || self.display.question.is_some();
                 let earlier = recording.as_ref().and_then(|control| {
                     v.finishing
                         .iter_mut()
@@ -632,10 +633,14 @@ impl Desktop {
                     return;
                 };
                 let interrupt = action.starts_with("interrupt");
-                if *scope == 2 && !dictating {
+                // Cancelling a recording only ever holds words back. An open
+                // dialog or a change of work must not release them instead.
+                let cancel = dictating && action == "cancel";
+                if (covered && !cancel) || (*scope == 2 && !dictating) {
                     return;
                 }
-                if (*scope == 1 || interrupt)
+                if !cancel
+                    && (*scope == 1 || interrupt)
                     && (v.listener.run.as_ref().is_none_or(|r| r.busy_pending > 0)
                         || v.listener.busy != work
                         || (*scope == 1 && !work.available(action)))

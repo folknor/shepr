@@ -18,75 +18,16 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## NET-069 - Warnings from a successful remote stop are discarded
+
+A stop that succeeds on another machine can still print a warning, for example
+about a running deploy. shepr-remote/src/server_lifecycle.rs drops it, so
+`shepr stop --all` never shows it. Found by reading, not observed.
+
 ## NET-013 - Remote operators miss the boot log notice
 
 A server started over SSH drops its ready notice. shepr-remote/src/host.rs
 cannot print it into the preamble, and there is no other channel to the client.
-
-## NET-068 - A daemon of another build is killed after it answered
-
-In shepr-launch/src/local_server.rs only a starting or stopping answer marks the
-spawned daemon as published. One that answers as running another build goes
-through sibling_build_mismatch and is still killed by the launch guard, though
-it is already serving. Found by reading, not observed.
-
-## NET-003 - A prompt HealthPong can time out a healthy connection
-
-**Defect hunt, client-remote.**
-
-*A prompt HealthPong can time out a healthy connection*
-
-High confidence. In shepr-client/src/endpoint/registry.rs, tick_health synchronizes reader stamps, calls send_to(HealthPing), then obtains a fresh Instant for ping_sent. The native writer in connection_io/writer.rs can consume the queued frame immediately. The server reader in shepr-server/src/server/client_transport.rs answers independently of the app loop.
-
-If the client loop is descheduled after enqueue, the writer, server and reader can finish the round trip before ping_sent runs. EndpointHealth::sync_reader_activity in health.rs records the newer last_received but clears a pending ping only for a stamp strictly later than ping_sent_at. The real pong is now too early. Dispatch in client_loop/dispatch.rs does nothing else with HealthPong. On a quiet, already initialized connection, the client sends no further probe and expires it ten seconds later. With no configured machines that can exit the entire local client.
-
-Mark the probe before publishing it to the writer, or correlate the reply with a probe sequence. Test with a transport that records the pong inside send before returning success, then advance past the timeout. The existing test for a frame received before the probe covers the opposite order.
-
-**Hygiene hunt, client-remote.**
-
-- **Probe response ordering is not structural.** E/registry.rs tick_health queues HealthPing and
-  then reads Instant::now(). The writer and reader can run before that second sample.
-  E/health.rs requires strictly later activity, so an immediate response stamped in between, or
-  at equal clock resolution, can be ignored until a quiet healthy peer expires. Conditional
-  race. E/connection_io/writer.rs EndpointReadActivity already publishes one atomic observation.
-  Use a monotonically increasing arrival sequence sampled at probe admission, or correlate pong
-  IDs, and test an inline response before send returns. The existing pre-probe frame test should
-  continue to pass.
-
-## NET-004 - SSH command timeouts start after a blocking pipe write
-
-**Defect hunt, client-remote.**
-
-*SSH command timeouts start after a potentially blocking pipe write*
-
-High confidence. In shepr-remote/src/ssh.rs, RemoteSsh::sh_output_with_timeout spawns ssh and synchronously writes the whole script to stdin. Only afterwards does process.rs, wait_with_output_timeout, start draining stdout and stderr, arm cleanup and start its timer. This defeats the command and attempt budgets in limits.rs.
-
-DriveReceiver::send embeds the JSON in shell-quoted text. A valid 4096-byte prompt consisting of apostrophes expands to over 16 KiB through shepr-core/src/shell_quote.rs. That exceeds an 8 KiB Linux pipe. The CLI also forwards larger arguments before server validation. If ssh waits for user presence or stalls before consuming stdin, the parent can block outside the timeout. A child filling stderr before reading the script can deadlock both sides. Even a write that eventually completes gets the entire original wait again.
-
-Start supervision and both drains before feeding stdin. Use one absolute deadline and cancellable input. A stand-in child that fills stderr before reading a larger-than-pipe script should time out and be reaped. I did not measure this host's pipe capacity.
-
-**Hygiene hunt, client-remote.**
-
-- **The command timer starts after a potentially blocking write.** R/ssh.rs
-  sh_output_with_timeout writes the entire shell program synchronously before R/process.rs
-  wait_with_output_timeout arms RunningCommand, drains either output or starts timing.
-  R/fleet.rs embeds JSON, including arbitrary CLI text, in that program. src/cli/drive.rs
-  serializes before the server's 4096-byte prompt check in shepr-server/app/drive.rs. Quoting
-  also expands text. A pipe-sized request and a child waiting on authentication or filling
-  stderr before reading stdin can stall indefinitely. Even discovery spends spawn and write time
-  outside its computed remaining duration. Put child ownership, concurrent input, both drains
-  and cancellation under one absolute deadline from before spawn. Bound the drive envelope on
-  both sides (Receive uses from_reader without a byte bound). Test a large input with a fixture
-  that fills stderr and never reads. Keep request bytes and shell diagnostics out of drive
-  errors.
-
-**Design hunt, client-remote.**
-
-*SSH command budgets exclude the write that can block them*
-
-High confidence on the ordering, workload-dependent risk. R/ssh.rs sh_output_with_timeout writes the entire script synchronously to child stdin before R/process.rs wait_with_output_timeout installs RunningCommand, starts either output drain or starts its clock. R/fleet.rs DriveReceiver::send puts serialized request data inside that script. A child blocked before consuming a pipe-sized input can keep the caller outside the timeout indefinitely. A child writing enough startup output before reading can also block both sides. Even an eventual successful write starts a fresh full wait. I did not establish a minimum real prompt size that reproduces this.
-
-Make one child runner own the absolute deadline, child guard and all three pipes from spawn. Drain both outputs immediately and feed stdin with cancellation or bounded nonblocking writes. Reap on timeout. Preserve finish_ssh_command's preference for a real SSH failure over a simultaneous broken stdin. Test using a stand-in that fills stderr before reading and another that never reads. Do not replay an uncertain drive submission.
 
 ## NET-005 - The bridge's bounded join has an unbounded upload half
 
@@ -113,28 +54,6 @@ Make pipe writes nonblocking and wait for writability or cancellation. Test canc
   directions, a bounded diagnostic collection phase and a single completion result published
   outside the mutex. Test stalled stdin plus a failed handshake or disconnect, including a
   retained read descriptor. Keep shutdown errors as secondary evidence.
-
-## NET-007 - A failed foreground login is advertised as retrying automatically
-
-**Defect hunt, client-remote.**
-
-*A failed foreground login can be advertised as automatically retrying*
-
-High confidence. A full batch timeout yields AuthenticationPending and PossibleAuthentication. If the subsequent interactive ssh exits unsuccessfully, shepr-remote/src/preflight.rs keeps that original check. src/preflight/words.rs, result_notices passes its disposition to shepr-launch/src/guidance.rs. The AuthenticationFailed fallback prints "The client keeps retrying it."
-
-MachineSshConnector::from_preflight in machine_ssh.rs correctly converts this same combination into a definite authentication failure. The first attach returns it without SSH and EndpointSupervisors::record_failure unschedules retries. Waiting as instructed will never reconnect. Derive both the notice and the initial supervisor result from the same post-prompt decision. Keep the refusal parked. Test the timeout followed by a failed prompt through both consumers.
-
-**Design hunt, client-remote.**
-
-*Preflight predicts a different retry from the one the client performs*
-
-High confidence, including a specific disagreement. R/ssh.rs classify_command_timeout can yield AuthenticationPending. R/preflight.rs classify_check calls that NeedsAuthentication. If the interactive command fails, preflight_with_checks keeps that check and stores Some(Err(...)). src/preflight/words.rs result_notices reads the original disposition, PossibleAuthentication. L/guidance.rs machine_preflight_notice delegates to failure_client_action and tells the operator the client keeps retrying. Its test even checks that wording.
-
-R/machine_ssh.rs MachineSshConnector::from_preflight instead synthesizes Authentication for this combination. connect consumes the failure on first Attach. E/supervisor.rs record_failure clears next_attempt. With no queued request, this machine stays parked. The conservative behavior makes sense after a failed prompt. The notice is wrong. No prompt and a timeout after a successful prompt are distinct cases worth preserving.
-
-The same broader decision, what the operator can do next, is split across those sites, C/shell/endpoints.rs MachineState::after_failure, action and set_machine_state, and C/client_loop/window.rs connect. The latter separately sets native_window and window_login. HostKey becomes unavailable with timed retry in the terminal and an actionable parked entry in the window. NoServer means a scheduled watch and a Connect entry. These are coherent today but the two flags, the timer and the entry can vary independently. A possible authentication timeout at startup can justify asking, while one at runtime can mean offline. Keep that context.
-
-Resolve the prompt outcome once in R/preflight.rs into a final check with a typed first action and optional notice details. In the shared client, project a failure plus login capability to a machine state, available action and automatic plan (attach after delay, watch after delay, await operator). Let the supervisor own timing and queued operator priority. Render notices from the actual plan. Exercise a matrix covering definite refusal, ambiguous timeout with no prompt, failed prompt, successful prompt followed by timeout, and both host-key policies. Check the next operation and the notice together.
 
 ## NET-008 - A verified but broken executable blocks discovery of a working one
 
@@ -171,43 +90,6 @@ The supervisor holds the connector in flight and never attaches even if another 
 **Design hunt, client-remote.**
 
 - R/machine_ssh.rs wait_for_server passes a deadline to transport and resolution, then polls the child until exit or cancellation. R/server_wait.rs enforces the hour limit only once the remote helper runs. A live SSH session stalled before the helper starts or inside a check has no equivalent local bound. Distinguish setup deadline from the long watch lifetime. Add a local outer bound with grace and keep cancellation immediate. An ordinary idle wait should keep using the remote directory watch.
-
-## NET-010 - The window reply table silently evicts live requests
-
-**Defect hunt, client-remote.**
-
-*The window reply table silently evicts live requests*
-
-High confidence in the mechanism, medium confidence in ordinary UI frequency. In shepr-client/src/endpoint/hub.rs, window_request sends first, evicts the oldest correlation at 32 entries and still returns true. admit consumes a valid Observed, Master, Names or Interrupt reply without forwarding it if the key was evicted. This table is shared across all endpoints and kinds. There is no eviction notification.
-
-At the public WindowSession interface, issue 33 observations on a live target before servicing replies, with room in the transport queue. Even if all 33 are accepted and the server answers all of them, the first reply disappears. The same happens to an outstanding Master reply followed by 32 Names queries. The caller gets no warning that the response to a potentially successful mutation can no longer arrive.
-
-One consumer sensitive to this is shepr-web/src/fleet.rs. Browser::poll records a pending read and sends another only when View::reply clears it. If that read is evicted, the view can stop refreshing indefinitely while the connection remains healthy. For a current read to be evicted it must itself be followed by 32 further submissions before its reply. The per-view limit of 20 inputs alone cannot do that. Names requests also use the table. I did not establish that the stock phone UI can generate enough overlapping requests to trigger this consequence.
-
-Reserve capacity before sending, reject overload explicitly and retire stale correlations on disconnect or cancellation. Check that every accepted request either delivers its matching reply or reports its loss. A refused enqueue must be distinguishable from unknown delivery.
-
-**Hygiene hunt, client-remote.**
-
-- **The window silently forgets sent requests.** E/hub.rs window_request sends first, then
-  evicts the oldest entry at a literal 32 across all machines and kinds. admit intercepts only
-  successful Observed, Master, Names and Interrupt replies. Errors fall through
-  E/message_policy.rs to the ordinary lane or are dropped, leaving the entry outstanding.
-  requests_lost does not drain this deque. G/session.rs separately tracks oneshots by numeric
-  id. A delayed valid answer can disappear behind other queries, while the caller has been told
-  the request was sent. Reserve bounded space before sending, key completion by endpoint,
-  generation, boot and request, retire on failure, disconnect and expiry, and return explicit
-  unavailable or unknown outcomes. Put the cap in C/limits.rs and test 33 interleaved requests,
-  a hidden endpoint error and a reconnect. Do not retry mutations.
-
-**Design hunt, client-remote.**
-
-*Background requests have no reliable completion path in the hub*
-
-High confidence for the loss paths. E/hub.rs window_request sends first and then, at 32 pending entries, evicts the oldest (RequestId, WindowTarget, CommandKind, u64) across all machines and kinds. admit recognizes only successful Observed, Master, Names and Interrupt replies there. An EndpointError follows PresentationGate instead. It can be dropped for a background endpoint or sent toward E/commands.rs, which never registered this request. requests_lost, settle_expired and next_deadline cover the ordinary lanes only. Unanswered entries can remain until eviction. A late valid reply for an evicted request is consumed without delivery.
-
-Despite the name, C/client_loop/mod.rs uses this for terminal Master and follow requests too. C/shell/master/mod.rs pump_master has its own timeout. C/client_loop/window.rs forwards successes and shepr-gui/src/session.rs drive maintains further maps keyed by inner ids. Callers can experience a timeout in place of a known rejection. I did not measure whether 33 concurrent live requests occur or exhaustively check caller timeouts.
-
-Extract a pending request table keyed by wire RequestId with endpoint, generation, boot and typed reply route. Construct the route and inner id from the outgoing command. Match the envelope before looking at success versus failure. Retire on reply, connection loss, cancellation or deadline and deliver a typed outcome. Refuse capacity before sending. Keep independent requests concurrent, separate from the shown endpoint's serialized command lane and the move's focus lane. Preserve checks on reply kind and echoed id. Test an offscreen rejection, disconnect, a stale generation, a full table and simultaneous requests on two machines. Missing evidence for a mutation must stay unknown.
 
 ## NET-011 - Another profile's invalid socket selector still refuses the launch
 

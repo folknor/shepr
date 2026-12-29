@@ -98,10 +98,16 @@ pub(super) fn receive(
         ensure!(Instant::now() < deadline, MicrophoneStep::Stalled);
         ensure!(audio.iter().all(|s| s.is_finite()), MicrophoneStep::Invalid);
         let (blocks, tail) = audio.as_chunks::<{ limits::BLOCK }>();
+        let mut consumed = audio.len() - tail.len();
         for block in blocks {
+            if !control.active() {
+                // A large packet can span many callbacks. Discard its unplayed
+                // suffix but still check for loss behind the packet.
+                consumed = audio.len();
+                break;
+            }
             push(block)?;
         }
-        let consumed = audio.len() - tail.len();
         if consumed > 0 {
             audio.drain(..consumed);
             deadline = Instant::now() + stall;
@@ -147,6 +153,21 @@ mod tests {
             error.downcast_ref::<MicrophoneStep>(),
             Some(&MicrophoneStep::Stalled)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn release_stops_callbacks_inside_a_large_packet() -> Result<()> {
+        let (mut stream, mut server) = fake::recording()?;
+        server.send_audio(&[0.5; limits::BLOCK * 4])?;
+        let control = Control::default();
+        let mut calls = 0;
+        receive(&mut stream, &control, limits::STALL, |_| {
+            calls += 1;
+            control.finish();
+            Ok(())
+        })?;
+        assert_eq!(calls, 1);
         Ok(())
     }
 

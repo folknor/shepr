@@ -62,6 +62,11 @@ def controls():
         call("do", name, "tap:Release", "size:844,390", "still", "shot:wide", "tap:Take over")
         second = call("do", name, *paste, "still", "tree")
         assert second.count(size.group()) == 2, second
+        # An Enter tapped behind a paste that is refused must never arrive.
+        call("do", name, "reject-paste", "tap:textbox=Pane draft", "type:echo refused-$((40+2))",
+             "tap:Paste", "tap:Enter", "reject-now", "text:Input not queued", "tap:Enter")
+        refused = call("do", name, "still", "tree")
+        assert "refused-42" not in refused, refused
         call("do", name, "tap:Usage", "until:heading=Limits left", "tap:Fleet", "text:w9:p1")
         call("do", name, "tap:Workspace 7 Terminal w7:p1", "until:Take over", "tap:Back")
         bad = subprocess.run([tool, "do", name, "unknown"], capture_output=True, text=True)
@@ -115,6 +120,9 @@ def follow():
                    "tap:Send", "tap:Approve", "text:Claude Code", "until:Take over",
                    "tree", "shot:agent", "reload", "text:Start the agent and open its pane", "still", "tree")
         assert tree.count('button "Take over"') == 1, tree
+        # A first frame that arrives after the owner began typing stays put.
+        run("--scenario", path, "hold-frame", "fill:Start the agent and open its pane",
+            "tap:Send", "tap:Approve", "late-frame")
 
 
 def speech():
@@ -149,6 +157,7 @@ if __name__ == "__main__":
     tree = run("--scenario", "approval", "deny-elsewhere", "text:Denied", "turns:1", "tree")
     assert 'button "Approve"' not in tree and 'button "Deny"' not in tree, tree
     run("tap:Record", "text:Microphone unavailable", "turns:0")
+    run("pane-transcripts", "paste-order", "turns:0")
     run("--scenario", "long", "until:heading=Review of fern", "until:heading=Results",
         "until:columnheader=Outcome", "until:cell=Waiting", "turns:1")
     for mode in ("buffer", "error"):

@@ -90,7 +90,7 @@ fn write_client_stream_with_clock(
             Err(error) => return Err(error),
         }
         let remaining = remaining_until(progress + stall_timeout, now()).ok_or_else(timed_out)?;
-        match poll_fd(socket.as_raw_fd(), libc::POLLOUT, remaining) {
+        match poll_fd_writable(socket.as_raw_fd(), remaining) {
             Ok(false) => return Err(timed_out()),
             Ok(true) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

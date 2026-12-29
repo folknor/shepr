@@ -18,8 +18,8 @@ use shepr_protocol::ClientMessage;
 pub(crate) struct EndpointReadActivity {
     started_at: Instant,
     /// Nanoseconds after `started_at` of the last frame, shifted left one bit; the low bit is
-    /// set once a snapshot has arrived. Zero means no frame yet. One word keeps both readable
-    /// together without a lock.
+    /// set once a snapshot has arrived. Zero elapsed means no new frame. One word keeps
+    /// both readable together without a lock.
     stamp: AtomicU64,
 }
 
@@ -47,9 +47,10 @@ impl EndpointReadActivity {
             .store((elapsed << 1) | u64::from(snapshot_seen), Ordering::Release);
     }
 
-    /// When the last frame arrived, if any has, and whether a snapshot has.
-    pub(crate) fn observed(&self) -> EndpointReadObservation {
-        let stamp = self.stamp.load(Ordering::Acquire);
+    /// Consume arrivals since the last sample, retaining the snapshot bit. A frame
+    /// recorded after this exchange is fresh even if the clock has not advanced.
+    pub(crate) fn take_activity(&self) -> EndpointReadObservation {
+        let stamp = self.stamp.fetch_and(1, Ordering::AcqRel);
         let received_at = (stamp >> 1 > 0)
             .then(|| {
                 self.started_at

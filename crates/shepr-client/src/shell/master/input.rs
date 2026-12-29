@@ -8,6 +8,14 @@ impl ClientShellState {
         self.release_input_leases(outcome, &mut Default::default());
         self.pointer.reset_for_projection();
         self.mouse_selection.clear();
+        // Master can close before the next snapshot reprojects keyboard Copy.
+        // A session parked in another pane shows no selection.
+        let focused = self.focused_pane_id();
+        if let Some(session) = &self.copy
+            && session.pane_is_focused(focused.as_ref())
+        {
+            crate::shell::copy::project_selection(session, &mut self.mouse_selection);
+        }
         let chat = self.chat.get_or_insert_with(Chat::closed);
         // The chat asks for itself. A late answer to the button has another serial.
         if matches!(

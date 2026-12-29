@@ -24,36 +24,6 @@ After a green `brokkr check`, the next run reports killing orphaned sleep
 processes that outlived it. Some test starts a sleep that nothing reaps. Which
 one is not known.
 
-## PAN-004 - Agent changes without a session id do not schedule a save
-
-**Defect hunt, panes-persist.**
-
-*Agent changes without a session ID do not schedule persistence*
-
-High confidence. The saved agent field determines whether a pane starts a shell or waits for New shell. docs/config.md explicitly includes agents whose session is unknown.
-
-shepr-mux/persist/capture.rs capture_workspace saves waiting_agent or effective_agent separately from agent_session. In shepr-server/app/state/actions/events.rs update_terminal_state marks the session dirty only for mutation.session_ref_changed. shepr-detect/ownership/source/detection.rs computes that flag by comparing persisted session identities. Both are None when a screen-only agent arrives or leaves. label_pane_agent in app/state.rs invalidates only the shell projection.
-
-Start from a clean saved shell in a dev server. Detect an agent without hooks and leave the layout alone. No autosave follows this change. After a crash restore launches a shell automatically. Conversely, save while that agent is present through an unrelated rename, then exit the agent back to the shell. Recovery can offer an obsolete agent choice. Even an orderly stop can use stale agent data if a protected exit layout exists and the agent change fails to invalidate it before the removal debounce.
-
-Compare the persisted pane identity including agent kind around ownership updates. Exercise arrival, replacement and departure with no session reference and no cwd change. Keep ordinary Working and Idle transitions out of this comparison.
-
-**Design hunt, panes-persist.**
-
-*One owner for the agent facts that change a save*
-
-High confidence. Capture and invalidation disagree today.
-
-- shepr-mux/persist/capture.rs::capture_workspace saves both current_session_identity_for_persistence() and waiting_agent().or_else(effective_agent).
-- shepr-server/app/state/actions/events.rs::update_terminal_state marks the session dirty on mutation.session_ref_changed. It compares agent presence for label work and refreshes the projection on state changes. Neither covers a change of effective kind with no session reference. label_pane_agent in app/state.rs only affects the projection.
-- shepr-detect/ownership/source/detection.rs computes session_ref_changed by comparing the identities from ownership/hooks.rs. Two absent identities compare equal even when the foreground changes from a shell to an agent, between agents, or back. app/session.rs::sync_session_save_schedule and the preserved-layout checks rely on the dirty signal.
-
-A detector-only agent can appear after a plain shell autosave, stay up indefinitely, and leave that file describing a plain shell. Conversely an old New shell choice can survive departure. This matters after abrupt loss, and can also affect a stop that reuses a preserved exit layout. Ordinary fresh final capture sees the new facts.
-
-Define the durable agent projection on TerminalState, for example Shell, AgentWithoutSession(Agent), or Resumable(PersistedAgentSession). Give the projection the precedence restore needs. Compare its borrowed identity before and after ownership or restore changes and use that same projection for capture. Keep Working/Idle churn, labels derived from agents and repeated observations out of the save schedule. Test all three no-reference transitions above, with and without a preserved layout.
-
-The storage model compounds this. persist/schema.rs decodes Option<Result<...>> into separate optional agent_session and unusable_agent_session alongside an optional agent. persist/restore.rs::restore_workspace gives a valid session priority over the agent, uses the session's kind for a duplicate, and otherwise prefers the saved kind to a damaged source hint. A contradictory pair can be accepted without a damage notice. Keep malformed input and its diagnostic in a decoding result, then admit one disposition. Preserve the current source hint recovery and first-owner rule. A valid saved session already knows its agent. I did not establish that live ownership can generate contradictory kinds.
-
 ## PAN-006 - A same-kind agent replacement in one group is missed
 
 **Defect hunt, panes-persist.**
@@ -65,103 +35,6 @@ High confidence in the detector transition, medium confidence in downstream impa
 A shell wrapper running two successive instances of the same agent without job control inside the wrapper can keep one foreground group. Let the first agent exit and the second start between probes. Both probes identify the same kind and group, with different process IDs and start times. observe_process_probe takes ObserveProbe, the presence reducer returns unchanged, and identified_process is overwritten. There is no exit, replacement publication, startup grace reset or OSC evidence clear. shepr-detect/ownership/source/detection.rs advance_replacement_start requires the exit and subsequent presence to admit a parked replacement start. In that path the old session can remain selected for persistence.
 
 Exercise two probes with the same group and different incarnations, plus a parked startup. Distinguish actual replacement from a change in which member of a still-live multi-process agent was recognized.
-
-## PAN-007 - Input can get ahead of a deferred resume command
-
-**Defect hunt, panes-persist.**
-
-*Desktop input can get ahead of the deferred resume command*
-
-High confidence in queue ordering. I did not drive the clients. docs/config.md says Resume opens the saved conversation. The server can concatenate unrelated typing with its command.
-
-shepr-server/app/agent_resume.rs installs the runtime and holds the command in Launching. In shepr-mux/terminal/state/mod.rs this is pending but waiting_agent returns None. The restore card disappears. The phone observer checks is_pending, but the ShellPaneInput arm of server/headless.rs accepts input for a viewed runtime straight away. PaneRuntime::try_send_bytes has no launch gate. Only later does app/pane_launch.rs send_resume_command append its command and carriage return.
-
-Delay settlement, type a few characters into the now visible pane, then let launch settle. Those bytes can prefix the shell command and the resume carriage return submits them. This also applies to a paste arriving from another desktop view. Reserve the first user-input slot for resume or refuse user input with feedback until command admission. Check the order with a held launch and a recording ChildIo.
-
-**Defect hunt, server-core.**
-
-*A restored shell can receive user input ahead of its resume command*
-
-High confidence in the ordering, timing-dependent in use.
-
-app/agent_resume.rs start_restored_pane installs the runtime and holds the
-known session's shell command until launch settlement. During Launching,
-AgentResumeState::is_pending is true but waiting_agent returns None
-(shepr-mux/src/terminal/state/mod.rs). ui/restore_card.rs therefore drops
-the card, and server/pane_surface.rs publishes no restore_buttons. The
-client's shell/restore_choice.rs stops intercepting input at that point.
-This interval can be long if the child's directory is slow to enter.
-
-The observer explicitly refuses pending panes. ShellPaneInput in
-server/headless.rs checks for a runtime and visibility only. Type or paste
-into this newly blank pane while launch is pending. The bytes can enter
-the PTY queue before app/pane_launch.rs handles Launched and calls
-send_resume_command. For example, a typed prefix can become part of the
-shell command terminated by the server's carriage return. A successful
-enqueue still clears the plan. This defeats the documented Enter action
-to resume the saved conversation, even though launch succeeded.
-
-Keep the launching pane unavailable to interactive input until the resume
-command has queue priority. Show that state and report refusals. A test
-can withhold settlement, submit text, then inspect the first queued bytes.
-I did not check the line editing behavior of each supported shell.
-
-**Hygiene hunt, server-core.**
-
-* app/agent_resume.rs installs a runtime and holds a command until
-  app/pane_launch.rs sees Launched. During this interval the mux
-  AgentResumeState is Launching, is_pending is true and waiting_agent
-  returns None. The restore buttons therefore disappear. In
-  headless/endpoint_requests.rs observe_pane and interrupt_agent refuse
-  pending resume. The ShellPaneInput arm of headless.rs requires a runtime
-  and visibility but has no pending check. Text or a dictation paste can
-  enter the fresh shell queue ahead of the deferred resume command.
-  Client restore_choice.rs only protects a painted card. Confidence high
-  in inconsistent admission, medium in timing on a normal client. Make
-  user-input access a ready-runtime capability shared by shell, observer
-  and teardown, with a separate launch-only sender. Hold settlement in
-  a test, attempt input from both viewers and check the first queued bytes.
-
-**Design hunt, panes-persist.**
-
-*Make a restore choice and permission to type distinct states*
-
-High confidence in differing admission, medium in how often clients can hit it.
-
-shepr-mux/terminal/state/mod.rs has AgentResumeState plus independent start_failure, ownership and an external runtime. Launching has an optional Bytes command, so a consumed command and a missing command look alike. app/agent_resume.rs installs the runtime and holds the command. app/pane_launch.rs claims it after settlement and enqueues command plus carriage return through runtime/input.rs. Success here means queued. The agent can still fail later.
-
-The sites answering whether input may proceed use different evidence.
-
-- shepr-server/server/headless/endpoint_requests.rs::observe_pane and interrupt_agent refuse is_pending(), including Launching.
-- server/headless.rs's ClientPaneInputEvent dispatch resolves a visible pane and requires a runtime. It passes dictation to server/pane_input.rs::dictate or other input to apply_client_pane_input_events without the pending check. The restore card in ui/restore_card.rs disappears when waiting_agent() goes away, which happens on entry to Launching. An early paste can therefore precede the deferred resume command in the same user queue. Even when Enter is refused, dictation still pastes. A slow child chdir makes the ordering easy to reason about.
-- app/drive.rs::drive_prompt checks waiting_agent() only, then requires a matching idle offer. That independent offer check limits exposure. I have no evidence of an actual drive send in this interval.
-- For the choice itself, app/agent_resume.rs::start_restored_pane checks waiting_agent plus no runtime, app/api.rs::PaneDiscard checks waiting_agent alone, and RestoreCard and start_restored_pane both infer New shell from the lack of a plan. They agree for normally constructed waiting states. persist/open.rs::open_and_summarize counts every pending choice as resumes_planned, including unknown sessions and dropped duplicates.
-
-Have TerminalState return a typed waiting choice carrying either the plan or the agent needing a shell. Transition through a launching state that owns the pending command until one consuming settlement, then ready or failed with retained recovery information. Give App one checked client-input lookup against that state and runtime generation. Keep internal resume dispatch, key releases, observation, and drive offer validation as explicit separate capabilities. Preserve the runtime outside plain state. Test two clients choosing simultaneously, a paste between fork and settlement, and a failed enqueue. Count actual plans separately from shell choices.
-
-**Design hunt, server-core.**
-
-*A restore card and a launching shell need distinct input policies*
-
-High confidence in the server-side gap, medium confidence in practical
-reachability. shepr-mux/terminal/state/mod.rs::waiting_agent covers planned
-and unknown sessions. is_pending also covers Launching. In app/agent_resume.rs
-a planned resume installs a live runtime and holds the command. In
-app/pane_launch.rs it only queues that command on the later successful
-settlement. In between, ui/restore_card.rs::new no longer produces buttons,
-shepr-client/shell/restore_choice.rs::route_restore_choices has no card to
-guard, and server/headless.rs::apply_server_event accepts shell input on the
-strength of runtime presence and visibility. The observer and interrupt
-paths in server/headless/endpoint_requests.rs both refuse pending resume.
-
-That is a window in which typed input or paste can precede the resume
-command on its own shell. Hold settlement in a fixture, project the
-launching pane to another viewer, send an ordinary key and inspect the
-queue before releasing settlement. I did not verify every client-side input
-gate. Give App a single interactive-runtime lookup that distinguishes
-awaiting choice, launching, offline and ready. Use it for external input
-and keep the launcher's own command separate. Surface the refusal so words
-are recoverable. A plain new shell need not wait on an agent command.
 
 ## PAN-009 - Teardown can report success after failing to look
 
@@ -306,12 +179,6 @@ Build a private captured tree with each leaf's durable record, live ID and optio
 **Hygiene hunt, panes-persist.**
 
 14. **Two duplicate-workspace policies.** mux/persist/restore.rs reserves all ids, reassigns duplicates, remaps bookmarks and records damage before launch. mux/workspace/set.rs WorkspaceSet::restored reserves again and drops a duplicate id or shared pane on insertion, logging only. mux/persist/open.rs builds the runtime registry independently from the plan's launches and computes its summary before that final set construction. A rejection there would leave runtime, bookmark, notice and set out of agreement. No ordinary saved input found that defeats the first check. Construct a validated set before launching, derive launches from accepted records and make a second loss impossible by signature. Test forced insertion refusal with no orphan runtime.
-
-## PAN-026 - The saved directory lookup has a dead fallback
-
-**Hygiene hunt, panes-persist.**
-
-15. **Dead fallback parameter.** mux/persist/capture.rs capture_workspace passes Some(terminal) to mux/workspace.rs terminal_cwd, which always falls back to terminal.cwd(), an AbsolutePath. The following unwrap_or_else on fallback_cwd cannot run. The argument threads through capture_job, capture, the deferred capture helpers and app/session.rs capture_session_save. Remove it there, retain optional lookup for callers genuinely without a terminal, and give save lookup a nonoptional return type. Test missing runtime and missing directory with a saved lexical path.
 
 ## PAN-027 - The save debounce can erase or postpone a retry
 

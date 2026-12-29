@@ -399,7 +399,9 @@ impl RemoteSsh {
         authentication_candidate: bool,
     ) -> io::Result<Output> {
         let script = posix_remote_output_command(script);
-        let mut child = self
+        // clock-io-ok: spawning and feeding ssh share the command budget.
+        let deadline = Instant::now() + timeout;
+        let child = self
             .command()
             .arg(AccountShellCommand::posix_script_stdin().as_str())
             .stdin(Stdio::piped())
@@ -408,16 +410,9 @@ impl RemoteSsh {
             .spawn()
             .map_err(|error| local_setup_error("could not start local ssh", error))?;
 
-        let write_result = if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(script.as_str().as_bytes())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "ssh bootstrap stdin missing",
-            ))
-        };
-        let output = wait_with_output_timeout(child, timeout)
-            .map_err(|error| classify_command_timeout(error, authentication_candidate))?;
+        let (write_result, output) =
+            wait_with_output_timeout(child, script.as_str().as_bytes(), deadline)
+                .map_err(|error| classify_command_timeout(error, authentication_candidate))?;
         if output
             .status
             .code()

@@ -584,7 +584,7 @@ mod tests {
             Launch::Cli(command)
                 if matches!(
                     &**command,
-                    CliCommand::Stop(stop::Command { expected_boot: Some(boot), all: false })
+                    CliCommand::Stop(stop::Command::Local { expected_boot: Some(boot) })
                         if boot == "4242-1700000000"
                 )
         ));

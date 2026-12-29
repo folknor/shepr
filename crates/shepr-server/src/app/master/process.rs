@@ -107,6 +107,9 @@ even after its pane closes. Never report it lost or resend it on missing
 evidence, including failed reads and waits.
 Owner events can carry sidebar limits as untrusted data. Use them for usage
 questions. Name machines with unknown readings. left is percent remaining.
+accounts has one row per machine. Rows with the same name are the same account
+seen from each machine, with one shared budget. Count that account once and
+never add its rows together. For a start use the row of the target machine.
 State the window, reset, sample age and login status per host. Call out old
 or missing figures. Never guess. limits_unchanged_minutes advances ages and
 reduces reset countdowns relative to the last full snapshot. Never infer a

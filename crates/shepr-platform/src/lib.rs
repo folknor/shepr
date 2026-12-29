@@ -35,8 +35,8 @@ mod terminal_environment;
 
 pub use boot_clock::boot_time_nanos;
 pub use child_io::{
-    ChildExitKind, Wait, classify_child_exit, poll_fd_readable, read_fd, remaining_until,
-    set_fd_nonblocking, set_nonblocking,
+    ChildExitKind, Wait, classify_child_exit, poll_fd_readable, poll_fd_writable, read_fd,
+    remaining_until, set_fd_nonblocking, set_nonblocking,
 };
 pub use client_stream::{ClientStreamReader, wait_client_stream_readable, write_client_stream};
 pub use clipboard::{ClipboardRoute, ClipboardSession, read_clipboard_text, read_primary_text};
@@ -94,7 +94,7 @@ fn env_present(var: shepr_core::env::EnvVar) -> bool {
 }
 
 // Shared helpers for sibling platform modules.
-use child_io::{LimitedRead, poll_fd, read_limited_reader};
+use child_io::{LimitedRead, read_limited_reader};
 
 #[cfg(test)]
 use clipboard::{

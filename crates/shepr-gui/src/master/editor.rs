@@ -223,7 +223,9 @@ impl Chat {
         }
         self.input.redo = History::default();
         if self.draft.is_empty() {
-            self.decision_revision = self.painted_approval.get().filter(|&r| {
+            // Typing can begin on any visible page. Sending still requires the last.
+            let reviewed = self.painted_approval.get().or(self.painted_review.get());
+            self.decision_revision = reviewed.filter(|&r| {
                 r == self.end && self.latest() && self.state() == super::State::Blocked
             });
         }

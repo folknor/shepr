@@ -402,7 +402,7 @@ fn write_all_until(
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 let remaining = remaining_until(deadline, now())
                     .ok_or_else(|| std::io::Error::from(ErrorKind::TimedOut))?;
-                match poll_fd(pipe.as_raw_fd(), libc::POLLOUT, remaining) {
+                match poll_fd_writable(pipe.as_raw_fd(), remaining) {
                     Ok(false) => return Err(ErrorKind::TimedOut.into()),
                     Ok(true) => {}
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}

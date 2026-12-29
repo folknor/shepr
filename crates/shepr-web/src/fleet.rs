@@ -6,7 +6,7 @@ use shepr_client::{WindowSession, WindowTarget};
 use shepr_protocol::{
     ClientKeyCode as Key, ClientKeyKind, ClientPaneInputEvent as Input, ContentRevision,
     MAX_INPUT_PAYLOAD, PublicPaneId, WireModifiers,
-    command::{Observation, ObserverAction, ObserverRequest},
+    command::{CommandKind, Observation, ObserverAction, ObserverRequest},
     names,
 };
 use std::sync::Arc;
@@ -137,6 +137,22 @@ impl View {
             Some(json!({"type":"fleet","op":"input","view":view,"id":input,"error":result.err()}))
         }
     }
+
+    /// The reply to a dispatched request will never come. A read changes
+    /// nothing, so the next refresh asks again. An input may have arrived,
+    /// which ends the view: the page then keeps its words as unconfirmed.
+    fn lose(&mut self, id: u64) -> Option<Value> {
+        lost_input(&mut self.read, &self.pending, id)
+            .then(|| error(self.id, "The pane did not answer. Open it again."))
+    }
+}
+
+/// Whether the lost request was an input. A lost read is cleared.
+fn lost_input(read: &mut Option<u64>, pending: &[(u64, u64)], id: u64) -> bool {
+    if *read == Some(id) {
+        *read = None;
+    }
+    pending.iter().any(|(input, _)| *input == id)
 }
 
 fn error(view: u64, message: &str) -> Value {
@@ -360,6 +376,17 @@ pub(crate) async fn run(
                         messages.push(next);
                     }
                 }
+                for (kind,id) in update.lost_replies {
+                    match kind {
+                        CommandKind::Observe => if let Some(message)=browser.view.as_mut().and_then(|v|v.lose(id)) {
+                            browser.view=None;
+                            messages.push(message);
+                        },
+                        // The page delivers the words as heard on its own deadline.
+                        CommandKind::Names if browser.lookup.is_some_and(|(n,..)|n==id) => browser.lookup=None,
+                        _ => {}
+                    }
+                }
                 for answer in update.names{
                     if let Some((n,id,view))=browser.lookup && answer.id==n && let names::ResultData::Match{text,..}=answer.result {
                         browser.lookup=None;
@@ -395,6 +422,17 @@ mod tests {
         let previous = json!({"agent":"claude","boot_id":"old","origin":null});
         assert!(link(&previous, "new").is_none());
         assert!(link(&previous, "old").is_some());
+    }
+
+    #[test]
+    fn a_lost_read_is_asked_again_and_a_lost_input_is_unknown() {
+        let mut read = Some(4);
+        let pending = [(5, 1), (6, 2)];
+        assert!(!lost_input(&mut read, &pending, 3));
+        assert_eq!(read, Some(4));
+        assert!(!lost_input(&mut read, &pending, 4));
+        assert_eq!(read, None);
+        assert!(lost_input(&mut read, &pending, 6));
     }
 
     #[test]

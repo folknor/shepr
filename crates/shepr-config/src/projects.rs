@@ -257,13 +257,26 @@ impl Catalog {
         };
         let root = home.join("Programs");
         if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries
-                .flatten()
-                .filter(|e| fs::metadata(e.path()).is_ok_and(|m| m.is_dir()))
-            {
+            let mut incomplete = false;
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    incomplete = true;
+                    continue;
+                };
+                match fs::metadata(entry.path()) {
+                    Ok(m) if !m.is_dir() => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => incomplete = true,
+                    Ok(_) => {}
+                }
                 if let Ok(name) = entry.file_name().into_string() {
                     catalog.add(name, Some(entry.path()), "Programs");
+                } else {
+                    incomplete = true;
                 }
+            }
+            if incomplete {
+                catalog.unknown.push("Programs".into());
             }
         } else {
             catalog.unknown.push("Programs".into());
@@ -305,36 +318,46 @@ impl Catalog {
         self.profiles = registry.profiles;
         self.machines
             .extend(registry._hosts.keys().filter(|h| valid(h)).cloned());
-        let mut rows = registry._hosts.into_iter().filter(|(name, _)| {
+        let rows = registry._hosts.into_iter().filter(|(name, _)| {
             name.split('.')
                 .next()
                 .is_some_and(|s| s.eq_ignore_ascii_case(host))
         });
-        if let Some((_, row)) = rows.next() {
-            if rows.next().is_some() {
-                return None;
-            }
+        let mut matches = 0;
+        for (_, row) in rows {
+            matches += 1;
             for (name, path) in row.projects {
                 self.add(name, registered(home, &path), "hrafnar");
             }
         }
-        Some(())
+        (matches <= 1).then_some(())
     }
 
     fn cowbell(&mut self, programs: &Path, host: Option<&str>) -> Option<()> {
         let manifest: Cowbell = read(&programs.join("cowbell/cowbell.toml"))?;
         let host = host?;
+        if manifest.repos.iter().any(|repo| !valid(repo))
+            || manifest.hosts.iter().any(|machine| {
+                !valid(machine)
+                    || (manifest.only.contains_key(machine) && manifest.skip.contains_key(machine))
+            })
+            || !manifest.root.is_absolute()
+        {
+            return None;
+        }
+        let root = if let Some(user) = manifest.users.get(host) {
+            Path::new("/home").join(user).join(
+                manifest
+                    .root
+                    .strip_prefix(Path::new("/home").join(manifest.user))
+                    .ok()?,
+            )
+        } else {
+            manifest.root
+        };
         for machine in &manifest.hosts {
-            if !valid(machine)
-                || (manifest.only.contains_key(machine) && manifest.skip.contains_key(machine))
-            {
-                return None;
-            }
             self.machines.push(machine.clone());
             for repo in &manifest.repos {
-                if !valid(repo) {
-                    return None;
-                }
                 let d = self.fleet.entry(repo.clone()).or_default();
                 d.after = manifest.after.contains_key(repo);
                 if manifest
@@ -362,19 +385,6 @@ impl Catalog {
         }
         let only = manifest.only.get(host);
         let skip = manifest.skip.get(host);
-        if only.is_some() && skip.is_some() || !manifest.root.is_absolute() {
-            return None;
-        }
-        let root = if let Some(user) = manifest.users.get(host) {
-            Path::new("/home").join(user).join(
-                manifest
-                    .root
-                    .strip_prefix(Path::new("/home").join(manifest.user))
-                    .ok()?,
-            )
-        } else {
-            manifest.root
-        };
         for name in manifest.repos {
             if only.is_none_or(|v| v.contains(&name)) && !skip.is_some_and(|v| v.contains(&name)) {
                 self.add(name.clone(), Some(root.join(name)), "cowbell checkout");
@@ -461,7 +471,9 @@ fn expand(root: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
                     let entry = entry.ok()?;
                     let n = entry.file_name();
                     let n = n.to_str()?;
-                    if n.starts_with(a) && n.ends_with(b) && entry.file_type().ok()?.is_dir() {
+                    if n.strip_prefix(a).is_some_and(|rest| rest.ends_with(b))
+                        && entry.path().metadata().ok()?.is_dir()
+                    {
                         next.push(entry.path());
                     }
                 }
@@ -490,7 +502,8 @@ fn bins(path: &Path, m: Manifest) -> Option<(String, Vec<String>)> {
         if dir.try_exists().ok()? {
             for entry in fs::read_dir(dir).ok()? {
                 let file = entry.ok()?.path();
-                let target = if file.metadata().ok()?.is_dir() {
+                let directory = file.metadata().ok()?.is_dir();
+                let target = if directory {
                     file.join("main.rs")
                 } else {
                     file.clone()
@@ -504,7 +517,12 @@ fn bins(path: &Path, m: Manifest) -> Option<(String, Vec<String>)> {
                 {
                     continue;
                 }
-                names.push(file.file_stem()?.to_str()?.to_owned());
+                let name = if directory {
+                    file.file_name()?
+                } else {
+                    file.file_stem()?
+                };
+                names.push(name.to_str()?.to_owned());
             }
         }
     }
@@ -519,7 +537,7 @@ fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
     }
     let sel = policy.bin;
     if sel.install_enabled == Some(false) {
-        return Some(BTreeMap::new());
+        return copies(root, home, policy.install, BTreeMap::new());
     }
     let mut manifest: Manifest = read(&root.join("Cargo.toml"))?;
     let ws = manifest.workspace.take().unwrap_or_default();
@@ -570,9 +588,18 @@ fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
             out.insert(bin.clone(), observe(&home.join(".cargo/bin").join(bin)));
         }
     }
+    copies(root, home, policy.install, out)
+}
+
+fn copies(
+    root: &Path,
+    home: &Path,
+    steps: Vec<InstallStep>,
+    mut out: BTreeMap<String, Observation>,
+) -> Option<BTreeMap<String, Observation>> {
     // A copy into a user bin directory can declare an additional executable.
     // Command steps are opaque. Never inspect or run their command strings.
-    for copy in policy.install.into_iter().filter_map(|s| s.copy) {
+    for copy in steps.into_iter().filter_map(|s| s.copy) {
         let Some(to) = copy.to.to_str().and_then(|v| registered(home, v)) else {
             continue;
         };
@@ -594,8 +621,12 @@ fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
         }) {
             continue;
         }
-        if matches!(observe(&root.join(copy.from)), Observation::Seen) {
-            out.insert(to.file_name()?.to_str()?.into(), observe(&to));
+        match observe(&root.join(copy.from)) {
+            Observation::Seen => {
+                out.insert(to.file_name()?.to_str()?.into(), observe(&to));
+            }
+            Observation::Unknown => return None,
+            Observation::Missing => {}
         }
     }
     Some(out)
@@ -667,14 +698,40 @@ mod tests {
         std::os::unix::fs::symlink(home.join("Programs/fern"), home.join("link")).expect("link");
         fs::write(&file, "[_hosts.desk.projects]\nfern='~/link'").expect("registry");
         assert_eq!(load().entries["fern"].present, Some(true));
+        fs::write(
+            &file,
+            "[_hosts.desk.projects]\nfern='~/garden'\n[_hosts.\"desk.example\".projects]\nfern='~/garden'",
+        )
+        .expect("registry");
+        assert_eq!(load().resolve(home, "fern"), None);
         fs::write(file, "[").expect("broken");
         assert_eq!(load().unknown, ["hrafnar"]);
+        fs::write(
+            home.join("Programs/cowbell/cowbell.toml"),
+            "root='/garden'\nuser='x'\nhosts=['desk','..']\nrepos=['fern']",
+        )
+        .expect("manifest");
+        std::os::unix::fs::symlink("loop", home.join("Programs/loop")).expect("loop");
+        let c = load();
+        assert!(c.fleet.is_empty());
+        assert!(c.machines.is_empty());
+        assert_eq!(c.entries["loop"].present, None);
+        assert!(c.unknown.iter().any(|source| source == "Programs"));
     }
 }
 
 #[cfg(test)]
 mod inventory_tests {
     use super::*;
+    #[test]
+    fn wildcard_literals_are_disjoint_and_follow_directory_links() {
+        let scratch = shepr_test_support::ScratchDir::new("patterns");
+        let root = scratch.path();
+        fs::create_dir(root.join("abc")).expect("directory");
+        std::os::unix::fs::symlink("abc", root.join("abbc")).expect("alias");
+        assert_eq!(expand(root, "ab*bc"), Some(vec![root.join("abbc")]));
+    }
+
     #[test]
     fn names_packages_and_layers() {
         let scratch = shepr_test_support::ScratchDir::new("names");
@@ -705,6 +762,12 @@ mod inventory_tests {
         assert!(matches!(names["oak-server"], Observation::Missing));
         write("brokkr.toml", "[bin]\ninstall_enabled=false");
         assert!(programs(root, root).expect("disabled").is_empty());
+        write(
+            "brokkr.toml",
+            "[bin]\ninstall_enabled=false\n[[install]]\ncopy={from='tool',to='~/bin/tool'}",
+        );
+        std::os::unix::fs::symlink("tool", root.join("tool")).expect("loop");
+        assert!(programs(root, root).is_none());
         write(
             "hrafnar/config.toml",
             "[profiles.a.codex]\nmodel='m'\nsecret='private'",

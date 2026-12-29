@@ -19,6 +19,8 @@ pub(super) fn directory(path: &Path) -> Report {
     };
     let present = match path.metadata() {
         Ok(metadata) if metadata.is_dir() => true,
+        // A file blocks checkout creation. Reporting missing would suggest
+        // that cowbell could populate this path.
         Ok(_) => return Report::failed("project path is not a directory"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Report::failed(error.to_string()),
@@ -98,22 +100,49 @@ fn assess(doc: &Value, name: &str, host: &str, present: bool) -> Option<&'static
     {
         return None;
     }
+    for added in doc["selection"]["added"].as_array()? {
+        added.as_str()?;
+    }
+    // Every notice and severity cowbell emits is named here. One it adds later
+    // is unknown until somebody decides what it says about the target.
+    let mut attention = false;
     for notice in doc["notices"].as_array()? {
-        if notice["host"] == host
-            || notice["hosts"]
-                .as_array()
-                .is_some_and(|hosts| hosts.iter().any(|h| h == host))
-        {
-            return None;
+        match notice["code"].as_str()? {
+            // The scope of the selection. Nested checkouts left out of it are
+            // other projects.
+            "selection-added" | "selection-left-out" => {}
+            "host-unfit-skipped" if notice["host"].as_str()? != host => {}
+            // The host was surveyed all the same. Without its root the
+            // project is simply missing.
+            "root-creatable" | "deadlines-missing" => {
+                attention |= notice["host"].as_str()? == host && present;
+            }
+            "hosts-offline-skipped" => {
+                let hosts = notice["hosts"].as_array()?;
+                if hosts.is_empty() {
+                    return None;
+                }
+                for skipped in hosts {
+                    if skipped.as_str()? == host {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
         }
     }
     let report = &doc["report"];
     // Cowbell exits 1 for any fault in the fleet. Every fault has a
     // subject, even when there is no group for the affected checkout.
     let mut fault = false;
-    let mut attention = false;
     for note in report["needs_you"].as_array()? {
-        fault |= note["severity"] == "fault";
+        match note["severity"].as_str()? {
+            "fault" => fault = true,
+            // Hold is worth reading first but never fails the run, such as a
+            // host whose login shell writes to stderr.
+            "hold" | "idle" => {}
+            _ => return None,
+        }
         let who = &note["who"];
         attention |= match who["kind"].as_str()? {
             "host" => who["host"].as_str()? == host,
@@ -127,14 +156,22 @@ fn assess(doc: &Value, name: &str, host: &str, present: bool) -> Option<&'static
     if doc["exit"] != u8::from(fault) {
         return None;
     }
-    let target = |cell: &Value| cell["host"] == host && cell["path"] == name;
+    let target =
+        |cell: &Value| Some((cell["host"].as_str()?, cell["path"].as_str()?) == (host, name));
     let mut changes = false;
     for group in report["groups"].as_array()? {
-        changes |= group["actions"].as_array()?.iter().any(target);
-        attention |= group["standings"].as_array()?.iter().any(target)
-            || (group["kind"] == "upstream"
-                && group["name"] == name
-                && !group["about"].as_array()?.is_empty());
+        for action in group["actions"].as_array()? {
+            changes |= target(action)?;
+        }
+        for standing in group["standings"].as_array()? {
+            attention |= target(standing)?;
+        }
+        let about = group["about"].as_array()?;
+        if group["kind"].as_str()? == "upstream" {
+            attention |= group["name"].as_str()? == name && !about.is_empty();
+        } else if !about.is_empty() {
+            return None;
+        }
     }
     Some(if attention {
         "attention"
@@ -193,6 +230,75 @@ mod tests {
         assert_eq!(assess(&doc, "shepr", "other", true), Some("quiet"));
         assert_eq!(assess(&doc, "shepr", "offline", true), None);
         assert_eq!(assess(&doc, "brokkr", "target", true), None);
+    }
+
+    #[test]
+    fn incomplete_evidence_cannot_establish_quiet() {
+        for path in [
+            "/selection/added",
+            "/notices/0/hosts",
+            "/report/needs_you/0/severity",
+            "/report/groups/0/actions/0/host",
+            "/report/groups/0/actions/0/path",
+            "/report/groups/1/standings/0/host",
+            "/report/groups/1/standings/0/path",
+        ] {
+            let mut doc = fixture(0);
+            *doc.pointer_mut(path).expect("fixture field") = Value::Null;
+            assert_eq!(assess(&doc, "shepr", "other", true), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn every_notice_and_severity_cowbell_emits_is_understood() {
+        let clean = || {
+            let mut doc = fixture(0);
+            doc["report"] = json!({"groups": [], "needs_you": []});
+            doc
+        };
+        for (notice, target, missing) in [
+            (json!({"code": "selection-added"}), "quiet", "missing"),
+            (json!({"code": "selection-left-out"}), "quiet", "missing"),
+            (
+                json!({"code": "hosts-offline-skipped", "hosts": ["other"]}),
+                "quiet",
+                "missing",
+            ),
+            (
+                json!({"code": "host-unfit-skipped", "host": "other", "reasons": []}),
+                "quiet",
+                "missing",
+            ),
+            (
+                json!({"code": "root-creatable", "host": "other"}),
+                "quiet",
+                "missing",
+            ),
+            (
+                json!({"code": "root-creatable", "host": "target"}),
+                "attention",
+                "missing",
+            ),
+            (
+                json!({"code": "deadlines-missing", "host": "target", "detail": null}),
+                "attention",
+                "missing",
+            ),
+        ] {
+            let mut doc = clean();
+            doc["notices"] = json!([notice]);
+            assert_eq!(assess(&doc, "shepr", "target", true), Some(target), "{doc}");
+            assert_eq!(assess(&doc, "shepr", "target", false), Some(missing));
+        }
+        for (host, expected) in [("target", "attention"), ("other", "quiet")] {
+            let mut doc = clean();
+            doc["report"]["needs_you"] =
+                json!([{"severity": "hold", "who": {"kind": "host", "host": host}}]);
+            assert_eq!(assess(&doc, "shepr", "target", true), Some(expected));
+        }
+        let mut doc = clean();
+        doc["notices"] = json!([{"code": "future"}]);
+        assert_eq!(assess(&doc, "shepr", "target", true), None);
     }
 
     #[test]

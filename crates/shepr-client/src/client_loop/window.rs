@@ -15,6 +15,9 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub struct WindowUpdate {
+    /// Accepted requests whose reply failed, expired or was lost with the connection.
+    /// Delivery is unknown. Never replay a mutation on this evidence.
+    pub lost_replies: Vec<(shepr_protocol::command::CommandKind, u64)>,
     pub interrupts: Vec<shepr_protocol::command::InterruptReply>,
     pub observed: Vec<shepr_protocol::command::ObserverReply>,
     pub master: Vec<shepr_protocol::command::MasterMessage>,
@@ -145,6 +148,7 @@ impl WindowSession {
             },
         );
         let (mut hub, events) = prepared.activate(&mut state);
+        hub.lost_replies = Some(Vec::new());
         hub.observing = observing;
         Ok(Self(ClientLoop::new(
             state,
@@ -193,7 +197,10 @@ impl WindowSession {
             if self.0.state.host.detached || self.0.step().await? != ClientLoopAction::NextEvent {
                 return Ok(None);
             }
-            if self.0.state.update_pending() {
+            if let Some(lost) = &mut self.0.hub.lost_replies {
+                self.0.state.host.pending.lost_replies.append(lost);
+            }
+            if self.0.state.update_pending() || !self.0.state.host.pending.lost_replies.is_empty() {
                 return Ok(Some(std::mem::take(&mut self.0.state.host.pending)));
             }
         }
@@ -221,6 +228,12 @@ impl WindowSession {
         state.present();
         Ok(true)
     }
+
+    /// Release a cancelled waiter. The server may already have acted on the request.
+    pub fn forget_reply(&mut self, kind: shepr_protocol::command::CommandKind, id: u64) {
+        self.0.hub.forget_reply(kind, id);
+    }
+
     /// Request a text snapshot or deliver one input to the inspected pane.
     pub fn observe(
         &mut self,

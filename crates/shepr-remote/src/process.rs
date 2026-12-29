@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::process::Output;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -108,8 +109,9 @@ fn read_into(
 
 pub(crate) fn wait_with_output_timeout(
     child: std::process::Child,
-    timeout: Duration,
-) -> io::Result<Output> {
+    mut input: &[u8],
+    deadline: Instant,
+) -> io::Result<(io::Result<()>, Output)> {
     let mut running = RunningCommand::new(child);
     let stdout = running
         .child
@@ -131,21 +133,52 @@ pub(crate) fn wait_with_output_timeout(
         PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT)
             .with_context(running.child.id(), "command stderr"),
     );
-    // clock-io-ok: this deadline measures the running child's wall time.
-    let started = Instant::now();
+    let mut stdin = running.child.stdin.take();
+    let mut written = Ok(());
+    if let Some(pipe) = &stdin {
+        shepr_platform::set_nonblocking(pipe.as_raw_fd())?;
+    } else if !input.is_empty() {
+        return Err(io::Error::other("SSH command stdin missing"));
+    }
+    // Advance only past bytes accepted by this pipe. A timeout can leave
+    // delivery unknown even if ssh has not produced a response.
     let status = loop {
-        match running.child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => return Err(error),
-        }
-        if started.elapsed() >= timeout {
+        // clock-io-ok: every write and child poll shares the spawn deadline.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "SSH command timed out",
             ));
         }
-        thread::sleep(SSH_CHILD_PROCESS_POLL_INTERVAL);
+        if input.is_empty() {
+            stdin = None;
+        }
+        if let Some(pipe) = &mut stdin {
+            match pipe.write(input) {
+                Ok(0) => written = Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => {
+                    input = &input[count..];
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    match shepr_platform::poll_fd_writable(pipe.as_raw_fd(), remaining) {
+                        Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                            return Err(error);
+                        }
+                        // Ready, out of time or interrupted. The deadline above decides.
+                        _ => continue,
+                    }
+                }
+                Err(error) => written = Err(error),
+            }
+            stdin = None;
+        }
+        if let Some(status) = running.child.try_wait()? {
+            break status;
+        }
+        thread::sleep(SSH_CHILD_PROCESS_POLL_INTERVAL.min(remaining));
     };
     running.armed = false;
     let stdout = running
@@ -158,11 +191,12 @@ pub(crate) fn wait_with_output_timeout(
         .ok_or_else(|| io::Error::other("SSH stderr capture missing"))?;
     let stdout = stdout.finish(PIPE_DRAIN_GRACE)?;
     let stderr = stderr.finish(PIPE_DRAIN_GRACE)?;
-    Ok(Output {
+    let output = Output {
         status,
         stdout,
         stderr,
-    })
+    };
+    Ok((written, output))
 }
 
 /// Reaps the command and drains capture threads on every incomplete return.
@@ -261,13 +295,21 @@ mod tests {
     }
 
     #[test]
-    fn timeout_kills_the_child() {
-        let mut command = fixture::command(&[Step::Sleep(Duration::from_secs(10))]);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    fn timeout_kills_the_child_even_when_stdin_is_full() {
+        let mut command = fixture::command(&[
+            Step::PrintErr("banner".repeat(16000)),
+            Step::PrintErr("banner".repeat(16000)),
+            Step::Sleep(Duration::from_secs(10)),
+        ]);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let started = Instant::now();
         let error = wait_with_output_timeout(
             command.spawn().expect("test precondition"),
-            Duration::from_millis(25),
+            &vec![b'x'; 2 * 1024 * 1024],
+            started + Duration::from_millis(25),
         )
         .expect_err("test precondition");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -296,7 +338,7 @@ mod tests {
         let process_group = libc::pid_t::try_from(child.id()).expect("fixture pid fits");
         let fixture_group = FixtureProcessGroupGuard(process_group);
         let started = Instant::now();
-        let output = wait_with_output_timeout(child, Duration::from_secs(10))
+        let (_, output) = wait_with_output_timeout(child, &[], started + Duration::from_secs(10))
             .expect("the child itself exits immediately");
         assert!(
             started.elapsed() < Duration::from_secs(3),

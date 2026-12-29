@@ -188,6 +188,10 @@ pub(crate) const LOCAL_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5)
 /// bridge, so when those finish quickly this cap ends the handshake first.
 pub(crate) const REMOTE_HANDSHAKE_READ_TIMEOUT: Duration = shepr_remote::SSH_START_BRIDGE_BUDGET;
 
+/// Bound outstanding window replies per machine, all kinds together. Refuse new
+/// work for that machine while full.
+pub(crate) const MAX_WINDOW_REQUESTS: usize = 32;
+
 /// Timeout for a client request sent to an endpoint.
 ///
 /// The deadline allows slow remote reads while preventing a request from waiting forever.

@@ -35,7 +35,7 @@ pub use self::{
     refresh::{RefreshOutcome, RefreshTarget, RefreshedStatus},
     worker::{GitStatusWorker, RefreshProgress},
 };
-pub use runner::{GitCommandError, run_git};
+pub use runner::{GitCommandError, probe_environment, run_git};
 
 /// Discovery distinguishes a checkout from a cwd for which no repository was found.
 /// A caller that has admitted no status for a cwd has no key for it, and the

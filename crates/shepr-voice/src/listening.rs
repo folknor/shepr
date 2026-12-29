@@ -15,7 +15,7 @@ pub enum Command {
 }
 
 pub enum Event {
-    /// Ordered after invalidating phrase checks for a change of busy context.
+    /// Ordered after changing the work revision for phrase checks.
     BusyApplied,
     Ready {
         fallback: bool,
@@ -146,7 +146,7 @@ impl Listening {
     fn reset(&mut self, recording: Option<Arc<Control>>) {
         self.frames.clear();
         self.vad.reset();
-        self.monitor.reset(self.monitor.busy, recording);
+        self.monitor.reset(recording);
     }
 
     fn settle_release(&mut self, publish: &mut impl FnMut(Event)) -> Result<()> {
@@ -163,10 +163,14 @@ impl Listening {
                 return Ok(());
             }
             Command::Busy(busy) => {
-                if busy != self.monitor.busy {
+                let enabled = self.monitor.enabled();
+                self.monitor.change_work(busy);
+                if enabled != self.monitor.enabled() {
                     self.monitor
-                        .reset(busy, self.active.as_ref().map(|a| Arc::clone(&a.control)));
+                        .reset(self.active.as_ref().map(|a| Arc::clone(&a.control)));
                     self.frames.clear();
+                    // The end of a wake dictation is still being judged on
+                    // this stream. Unrelated work must not disturb it.
                     if self.active.is_none() {
                         self.vad.reset();
                     }
@@ -549,7 +553,10 @@ mod tests {
         }
         assert!(listener.monitor.checks.pending(&control));
         listener.command(Command::Busy(false), &mut |_| {})?;
-        assert!(!listener.monitor.checks.pending(&control));
+        assert!(listener.monitor.checks.pending(&control));
+        listener.monitor.checks.poll(true, &mut |event| {
+            assert!(!matches!(event, Event::Phrase { .. }));
+        });
         assert!(!listener.monitor.enabled());
         Ok(())
     }

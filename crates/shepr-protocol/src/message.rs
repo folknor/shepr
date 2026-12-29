@@ -82,7 +82,14 @@ impl std::error::Error for HandshakeRefusal {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoticeKind {
+    /// The pane's input queue is full.
     PaneInputDropped {
+        pane_id: PublicPaneId,
+        events: usize,
+    },
+    /// The pane's shell is starting to resume a saved agent. Input now would
+    /// run into the resume command.
+    PaneResuming {
         pane_id: PublicPaneId,
         events: usize,
     },
@@ -237,6 +244,13 @@ impl std::fmt::Display for NoticeKind {
                 write!(
                     f,
                     "Input to pane {pane_id} dropped ({events} {unit}): the pane has not yet read its earlier input"
+                )
+            }
+            Self::PaneResuming { pane_id, events } => {
+                let unit = if *events == 1 { "event" } else { "events" };
+                write!(
+                    f,
+                    "Input to pane {pane_id} dropped ({events} {unit}): its agent is still being resumed. Type it again once the agent has started."
                 )
             }
             Self::LimitExceeded(error) => match error.limit.kind() {

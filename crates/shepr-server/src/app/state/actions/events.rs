@@ -344,11 +344,12 @@ impl AppState {
     where
         F: FnOnce(&mut shepr_mux::terminal::TerminalState) -> Option<AgentOwnershipMutation>,
     {
-        let (mutation, unchanged_change, arrived, left) = {
+        let (mutation, unchanged_change, arrived, left, kind_changed) = {
             let Some(record) = self.workspaces.pane_mut(pane_id) else {
                 return StateUpdate::Unchanged;
             };
             let terminal = record.terminal_mut();
+            let saved_kind = terminal.agent_for_persistence();
             let had_agent = terminal.ownership().effective_agent().is_some();
             let mutation = update(terminal);
             let unchanged_change = mutation
@@ -357,7 +358,14 @@ impl AppState {
                 .then(|| terminal.ownership().unchanged_effective_state_change());
             let has_agent = terminal.ownership().effective_agent().is_some();
             let left = had_agent && !has_agent && terminal.set_agent_label(None);
-            (mutation, unchanged_change, !had_agent && has_agent, left)
+            let kind_changed = saved_kind != terminal.agent_for_persistence();
+            (
+                mutation,
+                unchanged_change,
+                !had_agent && has_agent,
+                left,
+                kind_changed,
+            )
         };
         // An arriving agent's name is the directory it runs in, which only
         // the App can observe: see `label_pane_agent`.
@@ -373,13 +381,15 @@ impl AppState {
         // would lose one made by an update that returns `None` or reports no
         // state change; the drain reads the live authority instead.
         self.lifecycle_authority_dirty.insert(pane_id);
-        let Some(mutation) = mutation else {
-            return StateUpdate::Unchanged;
-        };
-        if mutation.session_ref_changed {
+        // Ownership already compares the persisted sessions. Two absent
+        // sessions can still require different choices on restart.
+        if kind_changed || mutation.as_ref().is_some_and(|m| m.session_ref_changed) {
             self.mark_session_dirty();
             self.mark_shell_projection_dirty();
         }
+        let Some(mutation) = mutation else {
+            return StateUpdate::Unchanged;
+        };
         let agent_released = mutation.agent_released;
         let Some(change) = mutation.effective_state_change.or(unchanged_change) else {
             return StateUpdate::Unchanged;

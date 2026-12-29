@@ -107,3 +107,6 @@ textarea::placeholder { color:var(--muted) }
 .markdown th { background:var(--panel) }
 .approval pre { padding:12px; background:var(--bg); border-radius:8px; font-family:inherit; font-size:15px }
 #uncertain { display:flex; align-items:center; gap:8px; padding:8px 16px; color:var(--warn); background:#302820; font-size:14px }
+#pane-review:empty { display:none }
+#pane-review { overflow:auto; max-height:28dvh; padding:10px 16px; background:#302820; color:var(--warn) }
+#pane-review pre { white-space:pre-wrap; overflow-wrap:anywhere }

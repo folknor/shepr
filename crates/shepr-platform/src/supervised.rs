@@ -697,11 +697,7 @@ fn write_input(
         let Some(remaining) = crate::remaining_until(deadline, Instant::now()) else {
             return Some(io::ErrorKind::TimedOut);
         };
-        match crate::poll_fd(
-            pipe.as_raw_fd(),
-            libc::POLLOUT,
-            remaining.min(SUPERVISED_CANCEL_SLICE),
-        ) {
+        match crate::poll_fd_writable(pipe.as_raw_fd(), remaining.min(SUPERVISED_CANCEL_SLICE)) {
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,

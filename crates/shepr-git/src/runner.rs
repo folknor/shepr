@@ -1,7 +1,9 @@
 //! The one way shepr runs Git: a short read-only probe with a deadline, no
 //! terminal, no prompts and no repository selection inherited from the
 //! caller's environment. Status, discovery and every other Git probe go
-//! through [`run_git`]; what the output means stays with each caller.
+//! through [`run_git`]; what the output means stays with each caller. Only
+//! Master's deploy survey supervises its own child, and it takes the same
+//! environment from [`probe_environment`].
 //!
 //! The child itself is supervised by `shepr_platform::supervised`: its
 //! deadline, output caps, process-group kill and reaping, under Git's own
@@ -61,6 +63,35 @@ pub fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, GitCommandError> {
     run_git_with_program(&program, cwd, args, GIT_COMMAND_TIMEOUT)
 }
 
+/// The environment of a read-only probe of the repository it is started in,
+/// for [`run_git`] and for a caller that supervises its own Git child.
+pub fn probe_environment(command: &mut Command) {
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
+        // Repository selectors from the caller's environment would point the
+        // probe at some other repository than its own; prompt helpers could
+        // open a dialog. Config-source overrides, GIT_CEILING_DIRECTORIES and
+        // GIT_DISCOVERY_ACROSS_FILESYSTEM stay, so Git follows the user's own
+        // configuration and discovery.
+        // GIT_CONFIG selects a file only for `git config`, not for Git's
+        // ordinary repository commands. Keep origin probes on the same
+        // effective chain as the ref queries they cache.
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_ASKPASS")
+        .env_remove(shepr_core::env::ChildEnv::SshAskpass)
+        .env_remove(shepr_core::env::ChildEnv::SshAskpassRequire);
+}
+
 /// [`run_git`] with the program and deadline handed in, for tests that stand
 /// a fixture in for Git.
 fn run_git_with_program(
@@ -83,32 +114,8 @@ fn run_git_with_program_and_clock(
     let deadline = now() + timeout;
     crate::access::check_command().map_err(GitCommandError::Spawn)?;
     let mut command = git_command(program, cwd).map_err(GitCommandError::Spawn)?;
-    command
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        // Repository selectors from the caller's environment would point the
-        // probe at some other repository than `cwd`'s; prompt helpers could
-        // open a dialog. Config-source overrides, GIT_CEILING_DIRECTORIES and
-        // GIT_DISCOVERY_ACROSS_FILESYSTEM stay, so Git follows the user's own
-        // configuration and discovery.
-        // GIT_CONFIG selects a file only for `git config`, not for Git's
-        // ordinary repository commands. Keep origin probes on the same
-        // effective chain as the ref queries they cache.
-        .env_remove("GIT_CONFIG")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_NAMESPACE")
-        .env_remove("GIT_PREFIX")
-        .env_remove("GIT_ASKPASS")
-        .env_remove(shepr_core::env::ChildEnv::SshAskpass)
-        .env_remove(shepr_core::env::ChildEnv::SshAskpassRequire);
+    command.args(["-c", "core.fsmonitor=false"]).args(args);
+    probe_environment(&mut command);
     let capture = |stream| StreamSpec {
         stream,
         cap: MAX_GIT_PIPE_BYTES,

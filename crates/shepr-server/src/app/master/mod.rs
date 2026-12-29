@@ -615,7 +615,17 @@ impl Service {
                 {
                     event = Event::Approval { action };
                 }
+                // Check every position against attempts before this proposal.
+                // Only siblings frozen together may repeat after acceptance.
+                turn.orders = None;
                 if !orders.is_empty() {
+                    if let Event::Running { action } | Event::Approval { action } = &event
+                        && std::iter::once(action)
+                            .chain(&orders)
+                            .any(|next| policy::repeated(next, &context))
+                    {
+                        return self.advance(policy::duplicate_batch());
+                    }
                     turn.orders = Some(
                         orders
                             .into_iter()

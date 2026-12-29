@@ -364,10 +364,7 @@ fn restore_workspace(
             terminal.wait_for_shell(session.agent());
             return terminal;
         }
-        if let Some(agent) = saved.agent.or_else(|| {
-            let source = saved.unusable_agent_session.as_ref()?.source.as_deref()?;
-            shepr_agent::AgentSource::parse(source).map(shepr_agent::AgentSource::agent)
-        }) {
+        if let Some(agent) = saved.agent {
             terminal.wait_for_shell(agent);
             return terminal;
         }
@@ -707,13 +704,9 @@ mod tests {
                     .count(),
                 15
             );
-            let saved = crate::persist::capture(
-                &workspaces,
-                &Default::default(),
-                &AbsolutePath::root(),
-                Default::default(),
-            )
-            .expect("capture");
+            let saved =
+                crate::persist::capture(&workspaces, &Default::default(), Default::default())
+                    .expect("capture");
             snapshot =
                 serde_json::from_str(&serde_json::to_string(&saved).expect("save")).expect("read");
         }
@@ -762,6 +755,7 @@ mod tests {
             shepr_agent::resume::AgentSessionRef::id("planned-session").expect("session id"),
         ));
         let mut duplicate = pane.clone();
+        duplicate.agent = Some(shepr_agent::Agent::Pi);
         duplicate.public_number = number(2);
         let first = pane.clone();
         workspace.next_public_pane_number = number(3);
@@ -780,13 +774,10 @@ mod tests {
             1
         );
         assert!(plan.launches.is_empty());
-        assert!(
-            tree.panes().all(|(_, record)| record
-                .terminal()
-                .agent_resume()
-                .waiting_agent()
-                .is_some())
-        );
+        assert!(tree.panes().all(
+            |(_, record)| record.terminal().agent_resume().waiting_agent()
+                == Some(shepr_agent::Agent::Codex)
+        ));
         // The duplicate loses its session record, so the drop is restore
         // damage: reported by pane and backed up before the first save.
         assert_eq!(
@@ -830,7 +821,6 @@ mod tests {
         let snapshot = crate::persist::capture(
             &workspaces,
             &crate::pane::PaneRuntimeRegistry::default(),
-            &shepr_core::absolute_path::AbsolutePath::root(),
             Default::default(),
         )
         .expect("fixture workspace trees capture consistently");
@@ -948,13 +938,8 @@ mod tests {
                 workspaces,
                 Some(0),
             );
-            let captured = crate::persist::capture(
-                &workspaces,
-                &runtimes,
-                &shepr_core::absolute_path::AbsolutePath::root(),
-                Default::default(),
-            )
-            .expect("fixture workspace trees capture consistently");
+            let captured = crate::persist::capture(&workspaces, &runtimes, Default::default())
+                .expect("fixture workspace trees capture consistently");
             let pane = only_pane(&captured.workspaces[0]);
             assert_eq!(
                 pane.label.as_ref().map(Label::as_str),
@@ -1353,13 +1338,8 @@ mod tests {
                 workspaces,
                 Some(0),
             );
-            let captured = crate::persist::capture(
-                &workspaces,
-                &runtimes,
-                &shepr_core::absolute_path::AbsolutePath::root(),
-                Default::default(),
-            )
-            .expect("fixture workspace trees capture consistently");
+            let captured = crate::persist::capture(&workspaces, &runtimes, Default::default())
+                .expect("fixture workspace trees capture consistently");
             assert_eq!(
                 captured.workspaces.len(),
                 2,

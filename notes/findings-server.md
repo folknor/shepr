@@ -188,27 +188,6 @@ size until navigation resizes it, rewrapping output. A screen flip or other
 geometry settlement can mask this. Choose initial geometry for a new hidden
 workspace using the presenter rule before spawning, for both launch paths.
 
-## SRV-006 - Cursor reveal invents a cursor at the top left
-
-**Defect hunt, server-core.**
-
-*CJK cursor reveal invents a cursor at the top left when clipped*
-
-High confidence. Requires the optional reveal setting.
-
-app/pane_resize.rs promises an out-of-rect cursor stays undrawn. In
-shepr-mux/src/pane/runtime/read.rs place_cursor returns CursorRead::Unavailable
-for a cursor beyond either edge. ui/pane_surface.rs PaneSurface::cursor
-maps that to None and, when reveal is enabled and scrollback is at bottom,
-constructs a visible cursor at area.x, area.y. A large controlling client
-and a narrower viewer with the cursor near the right margin suffice. The
-smaller viewer gets a false input-method anchor. Both ui/surface.rs and
-server/headless/retained_surface.rs use this function.
-
-Reveal only a known in-bounds position. The Shown case already carries a
-visibility bit for a program-hidden cursor. Test a hidden in-bounds cursor
-and a clipped one separately.
-
 ## SRV-007 - Canvas overwrite can leave half a wide glyph
 
 **Defect hunt, server-core.**

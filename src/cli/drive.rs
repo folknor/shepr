@@ -217,9 +217,9 @@ struct Delivery {
 }
 
 impl Delivery {
-    fn checked(self) -> CliResult<Action> {
+    fn checked(self) -> Result<Action, &'static str> {
         if !self.build.is_this_build() {
-            return Err(std::io::Error::other("drive receiver build mismatch").into());
+            return Err("drive receiver build mismatch");
         }
         Ok(self.action)
     }
@@ -227,10 +227,14 @@ impl Delivery {
 
 pub(super) fn run(command: &Command, pinned: Option<fleet::Fleet>) -> CliResult<i32> {
     let Command::Call { machine, action } = command else {
-        let action = serde_json::from_reader::<_, Delivery>(std::io::stdin().lock())
-            .map_err(std::io::Error::from)?
-            .checked()?;
-        let result = local(&AppPaths::resolve()?, &action);
+        let delivery = serde_json::from_reader::<_, Delivery>(std::io::stdin().lock())
+            .map_err(std::io::Error::from)?;
+        // SSH discards the response on nonzero exit. A pre-dispatch
+        // refusal is a complete report, even for a send.
+        let result = match delivery.checked() {
+            Ok(action) => local(&AppPaths::resolve()?, &action),
+            Err(reason) => Report::failed(reason),
+        };
         println!("{}", json!(result));
         return Ok(0);
     };
@@ -517,11 +521,22 @@ mod tests {
     fn replacement_receiver_refuses_the_initiating_build() {
         let wire = json!({
             "build": shepr_protocol::BuildIdentity::Unidentifiable,
-            "action": Action::Project("oak".into()),
+            "action": Action::Prompt(DrivePrompt {
+                pane_id: "w1:p1".into(),
+                offer: "offer".into(),
+                text: "task".into(),
+            }),
         });
         assert!(serde_json::from_value::<Action>(wire.clone()).is_err());
         let delivery: Delivery = serde_json::from_value(wire).expect("delivery");
-        assert!(delivery.checked().is_err());
+        let Err(reason) = delivery.checked() else {
+            panic!("mismatched receiver accepted a prompt")
+        };
+        let bytes = serde_json::to_vec(&Report::failed(reason)).expect("encode refusal");
+        let received: Report = serde_json::from_slice(&bytes).expect("remote report");
+        let (row, failed) = received.render("desk", false);
+        assert!(failed);
+        assert_eq!(row["outcome"], "failed");
     }
 
     #[test]

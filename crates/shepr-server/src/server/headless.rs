@@ -1500,6 +1500,34 @@ impl HeadlessServer {
                 else {
                     return;
                 };
+                // Settlement admits the resume command and clears Launching
+                // in one event. Until then even a release can prefix the
+                // command that the server will submit with Enter.
+                if self
+                    .app
+                    .state()
+                    .terminal(runtime_pane_id)
+                    .is_some_and(|terminal| terminal.agent_resume().is_launching())
+                {
+                    // The key or button that chose Resume is released here.
+                    // Losing a release costs the owner nothing to retype.
+                    let lost = events
+                        .iter()
+                        .filter(|event| !client_pane_input_releases_press(event))
+                        .count();
+                    if lost > 0 {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMessage::ClientShellError {
+                                kind: shepr_protocol::NoticeKind::PaneResuming {
+                                    pane_id,
+                                    events: lost,
+                                },
+                            },
+                        );
+                    }
+                    return;
+                }
                 let Some(runtime) = self.app.pane_runtime(runtime_pane_id) else {
                     return;
                 };

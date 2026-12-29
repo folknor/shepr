@@ -58,15 +58,20 @@ function controls() {
     button.disabled = !!busy || !reviewed || button.dataset.revision !== String(end) || summary.state !== 'blocked';
   }
 }
+function revokeFollow() {
+  navigation++;
+  follow = null;
+}
 function act(op, data = {}) {
   if (locked() || !visible() || voice.busy()) return false;
+  if (op === 'say' || op === 'interrupt' || (op === 'session' && !held)) revokeFollow();
   const request = master(op, {...bound(),...data});
   if (!request) {
     warn('Disconnected. Nothing sent.');
     return false;
   }
   warn('');
-  pending = {...request, navigation};
+  pending = {...request, navigation, connections:op === 'say' ? panes.connections() : null};
   clearTimeout(timer);
   controls();
   return true;
@@ -118,22 +123,36 @@ function position() {
   if (visible() && latest() && summary?.state === 'blocked' && end === summary.revision) reviewed = true;
   controls();
 }
-history.onscroll = position;
+history.onscroll = () => {
+  // Reading a long proposal is part of the order it belongs to. A recording
+  // is bound to the navigation count, so only a pending send may advance it.
+  if (visible() && !latest() && summary?.state !== 'blocked') {
+    if (pending?.op === 'say') revokeFollow();
+    else follow = null;
+  }
+  position();
+};
 $('latest').onclick = () => { history.scrollTop = history.scrollHeight; };
 function followRequest(event,index) {
-  if (follow == null || !visible() || index < follow) return;
-  if (event.kind === 'owner' && index !== follow) follow = null;
+  if (follow == null || !visible() || index < follow.index) return;
+  if (follow.opening) return;
   const a = last?.kind === 'running' && last.action;
   if (event.kind !== 'report' || !(a?.drive === 'show' || (a?.drive === 'start' && a.show))) return;
+  const ticket = follow;
   follow = null;
   const link = event.started || event.output;
   if (!link || link.machine !== a.machine || event.output?.error || event.output?.outcome === 'failed') return;
   if (a.drive === 'start' ? !event.started?.submission : link.pane_id !== a.pane_id) return;
-  const ticket = navigation;
-  const current = () => ticket === navigation && visible() && latest();
-  panes.open(link.machine, link.pane_id, link, current).then(ok => {
-    if (ok && current()) select('fleet');
-    else if (current()) warn('Could not verify the live agent pane.');
+  ticket.opening = true;
+  follow = ticket;
+  const current = () => ticket === follow && visible() && latest();
+  const ready = () => current() && !locked() && !held && !voice.busy();
+  panes.open(link.machine, link.pane_id, link, current, ready, ticket.connections.get(link.machine)).then(ok => {
+    if (!current()) return;
+    const canSwitch = ready();
+    follow = null;
+    if (ok && canSwitch) select('fleet');
+    else if (canSwitch) warn('Could not verify the live agent pane.');
   });
 }
 function update(msg) {
@@ -155,13 +174,14 @@ function update(msg) {
   if ($('status').dataset.state === 'offline') warn('');
   online = true;
   for (const [i,event] of msg.events.entries()) {
-    if (event.kind === 'owner' && end !== follow) navigation++;
+    if ((event.kind === 'owner' && end !== follow?.index) ||
+        (['held','new_session'].includes(event.kind) && (follow?.opening || end >= follow?.index))) revokeFollow();
     if (tail) followRequest(event,end);
-    else follow = null;
+    else revokeFollow();
     events.append(entry(event, msg.times?.[i], ++end));
     last = event;
   }
-  if (end === summary.revision && summary.state === 'idle' && !held) follow = null;
+  if (end === summary.revision && summary.state === 'idle' && !held && !follow?.opening) follow = null;
   $('welcome').hidden = end > 0;
   $('stream').hidden = !msg.draft;
   if (msg.draft) $('stream').replaceChildren(render(msg.draft));
@@ -248,7 +268,8 @@ function receive(msg) {
   if (!pending || msg.serial !== pending.serial || msg.op !== pending.op) return;
   if (msg.type === 'accepted') {
     if (pending.op === 'say') {
-      if (pending.navigation === navigation) follow = msg.follow;
+      if (pending.navigation === navigation && msg.follow != null)
+        follow = {index:msg.follow, connections:pending.connections};
       draft.value = '';
     }
     warn('');
@@ -266,8 +287,7 @@ function receive(msg) {
   schedule(msg.type === 'offline' ? 2000 : 0);
 }
 function abort(reason) {
-  navigation++;
-  follow = null;
+  revokeFollow();
   voice.cancel(reason);
   if (correction) {
     voice.review(correction.text);
@@ -334,9 +354,10 @@ onTurn('send', () => act('say',{text:draft.value}));
 $('older').onclick = () => {
   read('earlier',{id:summary.id,before:first});
 };
-draft.oninput = () => { navigation++; follow = null; voice.check(); controls(); };
+draft.oninput = () => { revokeFollow(); voice.check(); controls(); };
 $('discard').onclick = () => { $('heard').value = ''; $('review').hidden = true; };
 $('keep').onclick = () => {
+  revokeFollow();
   draft.value = [draft.value,$('heard').value].filter(Boolean).join(' ');
   $('discard').click();
   select('master');
@@ -346,6 +367,9 @@ function target() {
   return JSON.stringify([summary?.id,summary?.revision,summary?.state,draft.value,visible(),navigation]);
 }
 $('record').onclick = () => {
+  // The same button stops a recording, whose target includes the navigation
+  // count. Only a new recording revokes.
+  if (!voice.busy() && summary?.state !== 'blocked') revokeFollow();
   const token = target();
   const decision = reviewed && latest() && last?.kind === 'approval' && last.action.drive !== 'publish';
   voice.record($('record'), target, text => {

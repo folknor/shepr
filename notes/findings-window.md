@@ -18,38 +18,17 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-067 - Answering an approval too early gives the wrong warning
+## WIN-068 - An uncertain approval blocks later answers after it took effect
 
-Type ja on page 1 of a multi-page approval and press Enter. The warning says
-"The proposal changed. Clear the draft and answer again." although nothing
-changed, and the draft stays unusable on the last page until it is cleared. The
-message "Review the final page before answering." exists but cannot appear on
-this path. Seen in a private window instance. The warning is also drawn across
-the top of the chat without a background, over transcript text.
+A typed approval whose delivery is unknown is kept as a saved copy. It stays
+even when the transcript shows that the approval took effect, and it blocks
+further answers until Restore is used. Found by reading, not observed.
 
 ## WIN-066 - A very small window can make the session choice do nothing
 
 The session choice counts only once it has been painted. In a very small window
 that may never happen, and Ctrl+1 and Ctrl+2 then do nothing without a message.
 Say why the choice is not available. Found by reading, not observed.
-
-## WIN-065 - The chat warning touches the top edge
-
-The red notice "Answer yes, ja, no or nei." in Master chat sits flush against
-the top edge of the chat area with no padding. Seen in a private window
-instance.
-
-## WIN-003 - A refused or uncertain typed approval loses its text
-
-**Defect hunt, window.**
-
-*A refused or uncertain typed approval loses its text*
-
-docs/drive.md promises that refused messages return ahead of subsequent typing and that uncertain ones retain a separate copy. It explicitly allows a typed yes or no.
-
-In master/mod.rs, Master::send_at on a blocked chat calls decide, then clears the draft and editor as soon as the local channel accepts the command. Only the ordinary Say branch puts text in chat.submitted. The worker treats Decide as a mutation in the same completion path. If the phone answered first, a stale refusal calls recover with no saved text. If the response was lost, update sets a delivery-unknown warning but the Restore control in master/view.rs requires submitted.is_some(). Neither case retains the typed answer. This concerns answers supplied in the editor, not button clicks.
-
-Keep the editor submission and its proposal identity through settlement. A recovered answer must remain unarmed for any different proposal. No automatic retry.
 
 ## WIN-004 - Selecting transcript text across a scroll drops the beginning
 

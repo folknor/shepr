@@ -26,6 +26,9 @@ struct Output {
 
 async fn run(location: &Location, program: &str, args: &[&str], cwd: &Path) -> io::Result<Output> {
     let mut process = child(location, program);
+    if program == "git" {
+        shepr_git::probe_environment(process.as_std_mut());
+    }
     process.current_dir(cwd).args(args).stderr(Stdio::piped());
     let task = process
         .spawn()
@@ -107,7 +110,11 @@ async fn tree(loc: &Location, path: &Path) -> io::Result<String> {
         "git",
         &[
             "--no-optional-locks",
+            // Require this directory's own checkout, including linked worktrees.
+            "--git-dir=.git",
+            "--work-tree=.",
             "status",
+            "--untracked-files=normal",
             "--porcelain=v2",
             "--branch",
         ],
@@ -544,6 +551,34 @@ pub(super) async fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn project_cannot_borrow_its_parent_head() {
+        let dir = shepr_test_support::ScratchDir::new("deploy-root");
+        let service = super::super::tests::service(&dir);
+        let loc = &service.location;
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        for args in [
+            &["init"][..],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.org",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "parent",
+            ],
+        ] {
+            let result = run(loc, "git", args, dir.path()).await.expect("git");
+            assert_eq!(result.code, Some(0), "{}", result.err);
+        }
+        assert!(tree(loc, dir.path()).await.is_ok());
+        assert!(tree(loc, &project).await.is_err());
+    }
 
     #[test]
     fn incomplete_attempts_and_filtered_output() {

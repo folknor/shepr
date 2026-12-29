@@ -782,7 +782,7 @@ mod tests {
         let scratch = shepr_test_support::ScratchDir::new("preflight-denied");
         let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch paths");
-        let outcome = PreflightOutcome {
+        let mut outcome = PreflightOutcome {
             machine: shepr_config::MachineConfig {
                 label: MachineLabel::parse("build").expect("label"),
                 ssh: SshTarget::parse("build.invalid").expect("target"),
@@ -801,6 +801,20 @@ mod tests {
             .expect_err("refused");
         assert!(EndpointFailure::from_error(&error).requires_authentication());
         assert!(connector.state.preflight_failure.is_none());
+
+        outcome.check = MachineCheck::NeedsAuthentication(EndpointFailure::ssh(
+            shepr_launch::SshFailureClass::AuthenticationPending,
+            "SSH command timed out",
+        ));
+        outcome.authentication = Some(Err(crate::AuthenticationError::CouldNotRun(
+            io::Error::other("foreground login failed"),
+        )));
+        let mut connector =
+            MachineSshConnector::from_preflight(&paths, &outcome, MachineProbe::default());
+        let error = connector
+            .connect(std::time::Instant::now(), ConnectMode::Attach, |_| Ok(()))
+            .expect_err("failed login must wait for the operator");
+        assert!(EndpointFailure::from_error(&error).requires_authentication());
     }
 
     #[test]

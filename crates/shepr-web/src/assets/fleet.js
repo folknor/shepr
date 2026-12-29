@@ -2,7 +2,8 @@
 // selecting another pane, and hiding the page all release takeover.
 export function fleet(root, send, record, cancel, review) {
   let machines = [], visible = false, blocked = false, serial = 0;
-  let view = null, active = false, correction = null, pending = new Map();
+  let view = null, active = false, correction = null;
+  const pending = new Map();
   const drafts = new Map();
   const post = (op, fields = {}) => send({ type: 'fleet', op, view: view?.id, ...fields });
   const el = (tag, text = '', cls = '') => {
@@ -114,7 +115,8 @@ export function fleet(root, send, record, cancel, review) {
     event.preventDefault();
     key(event.key, {shift:event.shiftKey, ctrl:event.ctrlKey, alt:event.altKey});
   };
-  editor.oninput = () => {
+  editor.oninput = event => {
+    if (event && view) view.pasteFailed = false;
     editor.readOnly = [...pending.values()].some(x => x.kind === 'paste');
     paste.disabled = !editor.value || editor.readOnly;
     if (view) {
@@ -132,17 +134,49 @@ export function fleet(root, send, record, cancel, review) {
   function target() {
     return active && view ? 'pane-' + view.id + '-' + view.take + '-' + editor.value : '';
   }
+  function retain(sent, status) {
+    if (sent.kind !== 'dictation') return;
+    const card = el('section');
+    card.append(el('b', view.machine + ' / ' + view.pane + ' / ' + status),
+      el('pre', sent.text), button('Discard', () => card.remove()));
+    document.getElementById('pane-review').append(card);
+  }
+  function abandonInputs() {
+    const unknown = pending.size > 0;
+    for (const sent of pending.values()) {
+      clearTimeout(sent.timer);
+      retain(sent, 'Delivery unknown. Check before repeating.');
+    }
+    pending.clear();
+    editor.readOnly = false;
+    return unknown;
+  }
   function input(kind, fields) {
+    // A rejection can arrive between the two taps. Editing the draft or
+    // retrying Paste starts a fresh attempt.
+    const enter = kind === 'key' && fields.key === 'Enter';
+    if (enter && view?.pasteFailed) return;
+    if (kind === 'paste' && view) view.pasteFailed = false;
+    // Hold Enter until its Paste has reached the queue. Disabling the key
+    // instead would lose the common quick Paste, Enter. Keys after a held
+    // Enter wait behind it, and an impatient second Enter is the same one.
+    const batch = kind === 'key' && [...pending.values()].find(sent => sent.kind === 'paste');
+    if (batch && (enter || batch.held.length)) {
+      if (!enter || batch.held.at(-1)?.key !== 'Enter') batch.held.push(fields);
+      return;
+    }
     const id = ++serial;
     if (!active || !view || !post('input', {id, kind, ...fields})) {
+      if (kind === 'paste' && view) view.pasteFailed = true;
       if (kind === 'dictation') review(fields.text);
       notice.textContent = 'Pane unavailable. Input not sent.';
       return;
     }
-    pending.set(id, {kind, text:fields.text});
+    const sent = {kind, text:fields.text, take:view.take, held:[]};
+    pending.set(id, sent);
     if (kind === 'paste') editor.oninput();
-    setTimeout(() => {
-      if (!pending.has(id)) return;
+    sent.timer = setTimeout(() => {
+      abandonInputs();
       release();
       take.disabled = true;
       notice.textContent = 'Input delivery unknown. Check the pane before repeating.';
@@ -176,6 +210,7 @@ export function fleet(root, send, record, cancel, review) {
     if (correction) review(correction.text);
     correction = null;
     microphone.disabled = false;
+    if (view) view.pasteFailed = false;
     active = false;
     ctrl.setAttribute('aria-pressed','false');
     controls.hidden = true;
@@ -184,9 +219,7 @@ export function fleet(root, send, record, cancel, review) {
   function close() {
     release();
     if (view) post('close');
-    if (pending.size) warning.textContent = 'Pane input delivery unknown. Check before repeating.';
-    pending.clear();
-    editor.readOnly = false;
+    if (abandonInputs()) warning.textContent = 'Pane input delivery unknown. Check before repeating.';
     view = null;
     pane.hidden = true;
     browser.hidden = false;
@@ -196,11 +229,10 @@ export function fleet(root, send, record, cancel, review) {
   // Only a live owner submission can initiate this handoff. The endpoint
   // checks the report evidence against drive state before returning the
   // first frame. A start may precede the first snapshot containing it.
-  async function open(machine, pane_id, evidence, current) {
+  async function open(machine, pane_id, evidence, current, ready, original) {
     // Let the transcript finish appending this batch and restore its scroll
     // position before testing whether the owner is still at the latest turn.
     await Promise.resolve();
-    const original = machines.find(m => m.label === machine);
     if (!original?.boot || !evidence || !current || visible) return false;
     const link = evidence.boot_id
       ? {boot_id:evidence.boot_id, agent:evidence.agent, origin:evidence.origin}
@@ -220,7 +252,7 @@ export function fleet(root, send, record, cancel, review) {
       }
       if (opening) {
         if (view !== opening || opening.failed) break;
-        if (!take.disabled) {
+        if (!take.disabled && ready()) {
           opening.verified = true;
           return true;
         }
@@ -237,7 +269,7 @@ export function fleet(root, send, record, cancel, review) {
       warning.textContent = 'Pane unavailable. Check the fleet.';
       return false;
     }
-    view = {id:++serial, take:0, verified:!link, draft:JSON.stringify([machine, m.boot, pane_id])};
+    view = {id:++serial, machine, pane:pane_id, take:0, verified:!link, draft:JSON.stringify([machine, m.boot, pane_id])};
     caption.replaceChildren(el('b',machine), el('small',pane_id));
     editor.value = drafts.get(view.draft) || '';
     editor.oninput();
@@ -295,7 +327,7 @@ export function fleet(root, send, record, cancel, review) {
         view.failed = true;
         release();
         take.disabled = true;
-        notice.textContent = msg.error + (pending.size ? ' Input delivery unknown.' : '');
+        notice.textContent = msg.error + (abandonInputs() ? ' Input delivery unknown.' : '');
         break;
       case 'take':
         if (!msg.on || !visible || document.hidden) {
@@ -320,10 +352,16 @@ export function fleet(root, send, record, cancel, review) {
         const sent = pending.get(msg.id);
         if (!sent) break;
         pending.delete(msg.id);
+        clearTimeout(sent.timer);
         if (msg.error) {
           notice.textContent = msg.error;
-          if (sent.kind === 'dictation' && !editor.value) editor.value = sent.text;
-        } else if (sent.kind === 'paste') editor.value = '';
+          if (sent.kind === 'paste') view.pasteFailed = true;
+          retain(sent, msg.error);
+        } else if (sent.kind === 'paste') {
+          editor.value = '';
+          if (active && sent.take === view.take && visible && !document.hidden)
+            for (const fields of sent.held) input('key', fields);
+        }
         editor.oninput();
         break;
       }
@@ -334,6 +372,7 @@ export function fleet(root, send, record, cancel, review) {
   });
   return {
     receive, open,
+    connections: () => new Map(machines.map(m => [m.label, {boot:m.boot, connection:m.connection}])),
     show() { if (view && !view.verified) close(); visible = true; renderList(); },
     hide() { visible = false; close(); },
     offline() { serial++; close(); machines = []; renderList(); }

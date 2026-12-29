@@ -64,6 +64,7 @@ mod tests {
                 ("first".into(), Health::Current),
                 ("second".into(), Health::Expired),
             ],
+            other_samples: vec![],
             reading: Reading {
                 provider: Provider::Claude,
                 identity: Some([42; 32]),
