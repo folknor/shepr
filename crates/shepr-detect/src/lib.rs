@@ -1609,10 +1609,11 @@ mod tests {
             &shepr_test_support::fixture::resolved_shell(&process),
             false,
         );
+        let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &command,
-            Box::new(drop),
+            deliver,
         )
         .expect("failed to spawn");
         let pid = spawned.child.process_id();
@@ -1663,10 +1664,11 @@ mod tests {
             &shepr_test_support::fixture::resolved_shell(&shell),
             false,
         );
+        let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &cmd,
-            Box::new(drop),
+            deliver,
         )
         .expect("failed to spawn");
         let pid = spawned.child.process_id();
@@ -1722,10 +1724,11 @@ mod tests {
             &shepr_test_support::fixture::resolved_shell(&wrapper),
             false,
         );
+        let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &cmd,
-            Box::new(drop),
+            deliver,
         )
         .expect("failed to spawn");
         let child_pid = spawned.child.process_id();

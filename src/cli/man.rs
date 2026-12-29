@@ -196,7 +196,8 @@ mod tests {
                     })
             })
             .collect::<Vec<_>>();
-        const CONTRIBUTOR_ONLY: [&str; 2] = [
+        const CONTRIBUTOR_ONLY: [&str; 3] = [
+            "reference/pane-owner.md",
             "reference/session-save-shutdown.md",
             "reference/technical-implementation-spec.md",
         ];

@@ -614,6 +614,32 @@ pub fn command_in_scratch(program: impl AsRef<OsStr>, label: &str) -> std::proce
     command
 }
 
+/// Hold the receiving end through PTY startup. Delivery follows the hello,
+/// before the mandatory directory record. Closing it on delivery can make
+/// the child exit 127 before exec, even when the test needs no records.
+#[must_use]
+pub struct LaunchStatus(std::sync::mpsc::Receiver<std::os::fd::OwnedFd>);
+
+impl LaunchStatus {
+    /// # Panics
+    /// If the child never connects its launch channel.
+    pub fn receive(self) -> std::os::fd::OwnedFd {
+        self.0
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("child status channel")
+    }
+}
+
+pub fn launch_status() -> (LaunchStatus, Box<dyn FnOnce(std::os::fd::OwnedFd) + Send>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (
+        LaunchStatus(rx),
+        Box::new(move |fd| {
+            drop(tx.send(fd));
+        }),
+    )
+}
+
 /// Exclusive, restorable access to the process environment for one test.
 ///
 /// Holding it serializes the test against other tests in its process that hold

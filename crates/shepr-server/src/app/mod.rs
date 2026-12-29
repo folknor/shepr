@@ -412,6 +412,12 @@ impl App {
         &mut self.session_saver
     }
 
+    pub(crate) fn use_test_daemon(&mut self) {
+        let daemon = shepr_test_support::fixture::path().with_file_name("shepr-server");
+        assert!(daemon.metadata().expect("test daemon").is_file());
+        self.claude_launcher = Some(daemon.to_str().expect("daemon path").to_owned());
+    }
+
     pub(crate) fn test_paths(&self) -> &shepr_paths::AppPaths {
         &self.paths
     }

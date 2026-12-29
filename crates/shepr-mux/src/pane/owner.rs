@@ -303,14 +303,59 @@ mod tests {
     async fn stalled_report_retains_only_its_own_lock_and_permit_until_the_read_returns() {
         use std::time::Duration;
         static POOL: Semaphore = Semaphore::const_new(2);
-        let a = target();
-        let b = target();
+        use crate::pane::{
+            LaunchKind, LaunchPresentation, PaneLaunchRequest, PaneLauncher, PaneShellConfig,
+            PaneSpawnHandles,
+        };
+        use shepr_test_support::fixture;
+        let env = shepr_test_support::IsolatedEnv::new();
+        let (events, _rx) = tokio::sync::mpsc::channel(16);
+        let tracker = Arc::new(crate::pane::PaneTeardownTracker::default());
+        let launcher = PaneLauncher::new(
+            PaneSpawnHandles {
+                events,
+                render_notify: Arc::default(),
+                render_dirty: Arc::new(crate::render_signal::RenderSignal::new()),
+                pane_teardowns: Arc::clone(&tracker),
+                socket_path: env.socket_root().join("unused"),
+            },
+            PaneShellConfig::new(&fixture::resolved_shell(fixture::idle_shell()), false),
+            shepr_core::scrollback::ScrollbackBudget::new(0),
+            None,
+        );
+        let launch = |n, name| {
+            launcher
+                .launch(PaneLaunchRequest {
+                    pane_id: shepr_test_fixtures::fixed_pane_id(n),
+                    public_id: shepr_test_fixtures::id(name),
+                    geometry: shepr_core::geometry::PaneGeometry::cells_only(80, 24),
+                    cwd: &shepr_core::absolute_path::AbsolutePath::new(env.path()).expect("cwd"),
+                    kind: LaunchKind::Fresh,
+                    presentation: LaunchPresentation::Saved(Default::default()),
+                })
+                .expect("launch")
+        };
+        let one = launch(1, "w1:p1");
+        let two = launch(2, "w1:p2");
+        let a = one.report_target().expect("first");
+        let b = two.report_target().expect("second");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for pane in [&a, &b] {
+            pane.probe(None, false, deadline).await;
+            assert!(pane.current().is_some());
+        }
+        let reading = a.clone();
         let (release, wait) = std::sync::mpsc::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let mut job = a
-            .start(&POOL, move |_probe| {
-                started.send(()).expect("worker");
-                wait.recv().expect("release");
+            .start(&POOL, move |probe| {
+                probe
+                    .scan(reading.root, Instant::now(), None, || {
+                        started.send(()).expect("worker");
+                        wait.recv_timeout(Duration::from_secs(10)).expect("release");
+                        reading.live(deadline)
+                    })
+                    .is_some()
             })
             .await
             .expect("slot");
@@ -329,17 +374,29 @@ mod tests {
         assert_eq!(POOL.available_permits(), 1);
         let held = POOL.try_acquire().expect("last slot");
         assert!(b.start(&POOL, |_| ()).await.is_none());
-        assert!(b.watch.try_probe().is_some());
         drop(held);
-        b.start(&POOL, |probe| probe.commit(None, Instant::now()))
+        let before = a.current();
+        let other = b.clone();
+        assert!(
+            b.start(&POOL, move |probe| other.read(
+                probe,
+                Some(&ProcessHandle::open(other.root).expect("peer")),
+                deadline
+            ))
             .await
             .expect("other pane")
             .await
-            .expect("worker");
-        assert!(b.current().is_some());
-        assert!(a.current().is_none());
+            .expect("worker")
+            .is_some()
+        );
+        drop(one);
+        assert!(tracker.wait(Duration::from_secs(5)));
+        assert!(!a.live(deadline));
         release.send(()).expect("release");
-        job.await.expect("worker");
+        assert!(!job.await.expect("worker"));
+        assert_eq!(a.current(), before);
+        drop(two);
+        assert!(tracker.wait(Duration::from_secs(5)));
         assert!(a.watch.try_probe().is_some());
         assert_eq!(POOL.available_permits(), 2);
     }
@@ -567,3 +624,6 @@ mod tests {
         assert_eq!(watch.latest_presence(), Some(back));
     }
 }
+
+#[cfg(test)]
+mod jobs_tests;

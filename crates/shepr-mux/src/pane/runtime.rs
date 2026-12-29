@@ -1125,10 +1125,11 @@ mod tests {
             ],
         );
         let cmd = PtyCommand::interactive_shell(&fixture::resolved_shell(&program), false);
+        let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = shepr_pty::backend::spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &cmd,
-            Box::new(drop),
+            deliver,
         )
         .expect("spawn session");
         let leader_pid = spawned.child.process_id();
@@ -1465,10 +1466,11 @@ mod tests {
             ),
         );
 
+        let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = shepr_pty::backend::spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &cmd,
-            Box::new(drop),
+            deliver,
         )
         .expect("spawn in pty");
         let status = spawned.child.wait().expect("wait for the fixture");
@@ -1494,10 +1496,11 @@ mod tests {
         );
         cmd.cwd(&shepr_core::absolute_path::AbsolutePath::new(scratch.path()).expect("absolute"));
 
+        let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = shepr_pty::backend::spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &cmd,
-            Box::new(drop),
+            deliver,
         )
         .expect("spawn test shell");
         let command_line = exec_command_line(spawned.child.process_id(), b"-shepr-login-shell");
@@ -1538,10 +1541,11 @@ mod tests {
             PaneShellConfig::new(&resolved, false),
             crate::pane::LaunchKind::Fresh,
         );
+        let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = shepr_pty::backend::spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &cmd,
-            Box::new(drop),
+            deliver,
         )
         .expect("spawn test shell");
         let command_line = exec_command_line(spawned.child.process_id(), shell.as_bytes());
@@ -1575,13 +1579,24 @@ mod tests {
             PaneShellConfig::new(&shell, true),
             crate::pane::LaunchKind::Fresh,
         );
+        let (launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = shepr_pty::backend::spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
             &cmd,
-            Box::new(drop),
+            deliver,
         )
         .expect("the fork does not wait for exec");
         let status = spawned.child.wait().expect("reap the failed launch");
+        use shepr_pty::launch::{LaunchStatusEvent, LaunchStatusReader};
+        let mut reader = LaunchStatusReader::new(spawned.cwd_candidates);
+        let channel = launch.receive();
+        assert!(matches!(
+            reader.read(&channel),
+            Ok(LaunchStatusEvent::Entered(_))
+        ));
+        assert!(
+            matches!(reader.read(&channel), Ok(LaunchStatusEvent::ExecFailed(error)) if error.raw_os_error() == Some(libc::ENOENT))
+        );
         assert_eq!(status.code(), Some(shepr_pty::backend::EXIT_LAUNCH_FAILED));
     }
 

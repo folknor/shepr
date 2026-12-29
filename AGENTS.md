@@ -148,6 +148,12 @@ against: do not add machinery for them or file their absence as a gap.
 
 ### Integrations
 
+The detector and socket reports share one per-runtime owner watch. Only the
+outermost recognised agent on a process line can own the pane. Reconcile
+ownership even on refusal. Order observations by revision and bind reports
+to tenure, including across missed changes. See `reference/pane-owner.md`
+for selection, probe locking, recovery and drive attribution.
+
 A release server installs or updates hooks at launch in the config of every
 agent present on its host. They report state and session ids, each under its own
 `shepr:<agent>` source. Refuse other sources. For state and session reports,

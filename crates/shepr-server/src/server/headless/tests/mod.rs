@@ -23,6 +23,7 @@ mod internal_event_drain;
 mod locations;
 mod navigation;
 mod pane_exit;
+mod pane_owner;
 mod pixel_mouse;
 mod projection;
 mod retained_render;

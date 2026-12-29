@@ -750,25 +750,17 @@ mod tests {
         shepr_core::geometry::PaneGeometry::cells_only(80, 24)
     }
 
-    fn ignore_status() -> StatusDelivery {
-        Box::new(drop)
+    fn spawn_and_read_status(cmd: &PtyCommand) -> (SpawnedPty, Vec<LaunchRecord>) {
+        spawn_with_geometry(test_geometry(), cmd)
     }
 
-    /// Spawns `cmd` and collects every status record until the child's end
-    /// closes.
-    fn spawn_and_read_status(cmd: &PtyCommand) -> (SpawnedPty, Vec<LaunchRecord>) {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let spawned = spawn_pty(
-            test_geometry(),
-            cmd,
-            Box::new(move |channel| {
-                sender.send(channel).ok();
-            }),
-        )
-        .expect("pty setup succeeds");
-        let channel = receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the child connects its status channel");
+    fn spawn_with_geometry(
+        geometry: shepr_core::geometry::PaneGeometry,
+        cmd: &PtyCommand,
+    ) -> (SpawnedPty, Vec<LaunchRecord>) {
+        let (status, deliver) = shepr_test_support::launch_status();
+        let spawned = spawn_pty(geometry, cmd, deliver).expect("pty setup succeeds");
+        let channel = status.receive();
         let mut records = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -828,8 +820,8 @@ mod tests {
         let before = parent_pty_fd_count();
         let cmd = fixture_command(&[Step::Cat]);
 
-        let mut spawned =
-            spawn_pty(test_geometry(), &cmd, ignore_status()).expect("pty setup succeeds");
+        let (mut spawned, records) = spawn_and_read_status(&cmd);
+        assert!(matches!(records.as_slice(), [LaunchRecord::ChdirOk { .. }]));
         let after_spawn = parent_pty_fd_count();
 
         assert_eq!(
@@ -849,19 +841,11 @@ mod tests {
         let _env = shepr_test_support::IsolatedEnv::new();
         let _guard = crate::locks::lock_auxiliary(pty_fd_test_lock());
         let cmd = fixture_command(&[Step::Sleep(std::time::Duration::from_secs(30))]);
-        let mut spawned =
-            spawn_pty(test_geometry(), &cmd, ignore_status()).expect("pty setup succeeds");
+        let (mut spawned, records) = spawn_and_read_status(&cmd);
+        assert!(matches!(records.as_slice(), [LaunchRecord::ChdirOk { .. }]));
         let pid = spawned.child.process_id().as_pid_t();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let foreground = loop {
-            // SAFETY: tcgetpgrp(3) on an fd `spawned` keeps open; no memory.
-            let pgrp = unsafe { libc::tcgetpgrp(spawned.master_fd.as_raw_fd()) };
-            if pgrp == pid || std::time::Instant::now() >= deadline {
-                break pgrp;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
+        // SAFETY: tcgetpgrp on the master kept open by spawned.
+        let foreground = unsafe { libc::tcgetpgrp(spawned.master_fd.as_raw_fd()) };
         // SAFETY: getsid(2) takes a pid and touches no memory.
         let session = unsafe { libc::getsid(pid) };
 
@@ -876,8 +860,8 @@ mod tests {
         let _env = shepr_test_support::IsolatedEnv::new();
         let _guard = crate::locks::lock_auxiliary(pty_fd_test_lock());
         let cmd = fixture_command(&[Step::Print("shepr-pty-ok".into()), Step::Exit(7)]);
-        let mut spawned =
-            spawn_pty(test_geometry(), &cmd, ignore_status()).expect("pty setup succeeds");
+        let (mut spawned, records) = spawn_and_read_status(&cmd);
+        assert!(matches!(records.as_slice(), [LaunchRecord::ChdirOk { .. }]));
         let status = spawned.child.wait().expect("wait for child");
         assert_eq!(status.code(), Some(7));
 
@@ -915,16 +899,15 @@ mod tests {
         let _env = shepr_test_support::IsolatedEnv::new();
         let _guard = crate::locks::lock_auxiliary(pty_fd_test_lock());
         let cmd = fixture_command(&[Step::Sleep(std::time::Duration::from_secs(30))]);
-        let mut spawned = spawn_pty(
+        let (mut spawned, records) = spawn_with_geometry(
             shepr_core::geometry::PaneGeometry::with_cell(
                 100,
                 30,
                 shepr_core::geometry::CellPx::new(9, 18),
             ),
             &cmd,
-            ignore_status(),
-        )
-        .expect("pty setup succeeds");
+        );
+        assert!(matches!(records.as_slice(), [LaunchRecord::ChdirOk { .. }]));
 
         // SAFETY: zero is a valid initial byte representation for winsize, and
         // TIOCGWINSZ writes one winsize to this live local value.
