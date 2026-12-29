@@ -28,7 +28,7 @@ impl HeadlessServer {
             return;
         };
         let Some(slot) =
-            self.admit_completion(BackgroundWork::Start, PendingReply::Start(msg.respond_to))
+            self.admit_completion(BackgroundWork::Start, PendingReply::Api(msg.respond_to))
         else {
             return;
         };
@@ -47,7 +47,7 @@ impl HeadlessServer {
             })
             .await;
             let done = Completion::new(slot, move |server, reply| {
-                let PendingReply::Start(reply) = reply else {
+                let PendingReply::Api(reply) = reply else {
                     return;
                 };
                 let result = match result {

@@ -6,6 +6,7 @@ use tracing::debug;
 use crate::ApiRequestSender;
 
 mod api_service;
+pub use api_service::ReportProbe;
 mod client_protocol;
 mod listener;
 mod socket_owner;

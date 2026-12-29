@@ -19,6 +19,49 @@ impl super::HeadlessServer {
         self.dispatch_api_request(msg)
     }
 
+    pub(super) fn probe_report(
+        &mut self,
+        request: shepr_api::schema::AppRequest,
+        respond_to: std::sync::mpsc::Sender<shepr_api::error::ApiResult>,
+        pane: shepr_core::layout::PaneId,
+        target: shepr_mux::pane::ReportTarget,
+        probe: shepr_api::ReportProbe,
+    ) {
+        use super::{BackgroundWork, Completion, PendingReply};
+        let Some(slot) =
+            self.admit_completion(BackgroundWork::Report, PendingReply::Api(respond_to))
+        else {
+            return;
+        };
+        let tx = self.completions.0.clone();
+        tokio::spawn(async move {
+            let evidence = probe
+                .run(|peer, session, deadline| target.probe(peer, session, deadline))
+                .await;
+            let done = Completion::new(slot, move |server, reply| {
+                let PendingReply::Api(reply) = reply else {
+                    return;
+                };
+                let mut changed = server.drain_all_internal_events_with_forwarding();
+                // Even a timeout or a rejected peer can leave a new owner
+                // behind. Reconcile the original watch, including any later
+                // observation, through the normal generation/revision checks.
+                if let Some(owner) = target.current() {
+                    let event = shepr_mux::events::RuntimeEvent::OwnerObserved(owner);
+                    changed |= server.handle_internal_event_with_forwarding(
+                        event.enveloped(pane, owner.runtime),
+                    );
+                }
+                server.refresh_app_clock();
+                changed |= server.finish_api_request(request, &reply, evidence);
+                if changed {
+                    server.mark_view_changed();
+                }
+            });
+            let _sent = tx.send(done).await;
+        });
+    }
+
     pub(super) fn drain_api_requests_with_shutdown_check(&mut self) -> bool {
         let mut changed = false;
         for _ in 0..API_REQUEST_DRAIN_LIMIT {

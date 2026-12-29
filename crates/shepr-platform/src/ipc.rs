@@ -962,6 +962,33 @@ fn peer_uid_is_same_effective_user(peer_uid: libc::uid_t, own_uid: libc::uid_t) 
     peer_uid == own_uid
 }
 
+/// Pin the actual connecting process even if it exited before we parsed
+/// the request. Opening a pidfd by the numeric peer pid could pin its
+/// successor instead. No attribution on kernels without SO_PEERPIDFD.
+pub fn peer_process(stream: &LocalStream) -> Option<crate::ProcessHandle> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    let mut fd: RawFd = -1;
+    let mut len = libc::socklen_t::try_from(size_of::<RawFd>()).ok()?;
+    // SAFETY: the stream stays open and fd is writable for len bytes.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&raw mut fd).cast(),
+            &raw mut len,
+        )
+    };
+    if result != 0 || fd < 0 {
+        return None;
+    }
+    // SAFETY: SO_PEERPIDFD returned a fresh descriptor owned by the caller.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let pid = peer_credentials(stream.as_raw_fd()).ok()?.pid;
+    let peer = crate::ProcessHandle::from_peer(crate::Pid::new(pid.try_into().ok()?)?, pidfd);
+    peer.confirmed_live().then_some(peer)
+}
+
 /// Describes the process on the other end of a local socket for logs: its pid
 /// from `SO_PEERCRED` and, when `/proc` still has it, its command name, as
 /// `pid 42 (shepr)`. `None` when the credentials cannot be read.

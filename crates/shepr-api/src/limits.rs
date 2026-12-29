@@ -33,6 +33,10 @@ pub const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// It gives local clients time to serialize while bounding idle peers.
 pub(crate) const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Includes classification, parsing, app queueing and foreground handover.
+/// Leave time to answer hooks with a half-second socket timeout.
+pub(crate) const REPORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Bounds how long the server waits for a busy caller's request ID before
 /// refusing the connection without one. It gives a live local client time to
 /// send its line without letting it stall refusal handling.

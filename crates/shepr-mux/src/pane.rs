@@ -11,7 +11,7 @@ mod logging;
 mod osc7;
 mod osc_debug;
 mod owner;
-pub use owner::{OwnerObservation, OwnerWatch};
+pub use owner::{OwnerObservation, OwnerWatch, ReportEvidence, ReportTarget};
 mod process_probe;
 mod runtime;
 mod runtime_registry;

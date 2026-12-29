@@ -111,7 +111,7 @@ impl Dispatch {
                 let peer = stream.peer_addr().ok();
                 if let Err(error) = handle_connection(
                     stream,
-                    accepted + INITIAL_REQUEST_TIMEOUT,
+                    accepted,
                     slot,
                     &self.api_app,
                     &self.api_tx,
@@ -912,7 +912,7 @@ mod tests {
         let ingress = dispatch.api.try_acquire().expect("slot");
         let error = handle_connection(
             stream,
-            Instant::now(),
+            Instant::now() - INITIAL_REQUEST_TIMEOUT,
             ingress,
             &dispatch.api_app,
             &dispatch.api_tx,

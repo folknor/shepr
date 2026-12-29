@@ -49,6 +49,7 @@ type Finish = Box<dyn FnOnce(&mut HeadlessServer, PendingReply) + Send>;
 /// What an admitted background worker does. Each kind has its own slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum BackgroundWork {
+    Report,
     Start,
     Names,
     Master,
@@ -75,9 +76,9 @@ impl Completion {
 
 /// The answer an admitted request is owed. `pending_replies` is its only
 /// owner until the completion runs or shutdown refuses it. The API holds its
-/// admission slot for as long as a `Start` sender lives, so never clone one.
+/// admission slot for as long as an `Api` sender lives, so never clone one.
 enum PendingReply {
-    Start(std::sync::mpsc::Sender<shepr_api::error::ApiResult>),
+    Api(std::sync::mpsc::Sender<shepr_api::error::ApiResult>),
     Endpoint(ClientId, shepr_protocol::BootId, shepr_protocol::RequestId),
 }
 
@@ -1003,12 +1004,16 @@ impl HeadlessServer {
         work: BackgroundWork,
         reply: PendingReply,
     ) -> Option<CompletionSlot> {
-        let Some(slot) = (0..crate::limits::COMPLETIONS_PER_KIND)
+        let limit = match work {
+            BackgroundWork::Report => crate::limits::REPORT_COMPLETIONS,
+            _ => crate::limits::COMPLETIONS_PER_KIND,
+        };
+        let Some(slot) = (0..limit)
             .map(|index| (work, index))
             .find(|slot| !self.pending_replies.contains_key(slot))
         else {
             match reply {
-                PendingReply::Start(tx) => {
+                PendingReply::Api(tx) => {
                     let _sent = tx.send(Err(shepr_api::error::ApiError::new(
                         shepr_api::error::ApiErrorCode::EndpointBusy,
                         "Server busy",
@@ -1053,7 +1058,7 @@ impl HeadlessServer {
         self.completions.1.close();
         for reply in std::mem::take(&mut self.pending_replies).into_values() {
             match reply {
-                PendingReply::Start(tx) => {
+                PendingReply::Api(tx) => {
                     let _sent = tx.send(Err(self.lifecycle.shutdown_error()));
                 }
                 PendingReply::Endpoint(client, boot, request) => {
@@ -1578,18 +1583,35 @@ impl HeadlessServer {
             self.profile_start(msg);
             return false;
         }
-        let request_id = msg.request.id.clone();
-        let method = msg.request.method.traits().name;
-
         let mut changed = self.drain_all_internal_events_with_forwarding();
-        changed |= self.sync_pending_terminal_titles();
+        if let Some(probe) = msg.probe
+            && let Some(pane) = self.app.state().resolve_pane(&probe.pane).map(|p| p.id())
+            && let Some(target) = self
+                .app
+                .pane_runtime(pane)
+                .and_then(shepr_mux::pane::PaneRuntime::report_target)
+        {
+            self.probe_report(msg.request, msg.respond_to, pane, target, probe);
+            return changed;
+        }
+        changed |= self.finish_api_request(msg.request, &msg.respond_to, None);
+        changed
+    }
 
+    fn finish_api_request(
+        &mut self,
+        request: shepr_api::schema::AppRequest,
+        respond_to: &std::sync::mpsc::Sender<shepr_api::error::ApiResult>,
+        // Admission still uses the existing session and drive rules.
+        _evidence: Option<shepr_mux::pane::ReportEvidence>,
+    ) -> bool {
+        let request_id = request.id.clone();
+        let method = request.method.traits().name;
+        let mut changed = self.sync_pending_terminal_titles();
         let geometry = self.drive_start_geometry();
-        let outcome = self
-            .app
-            .handle_api_request_with_render(msg.request, geometry);
+        let outcome = self.app.handle_api_request_with_render(request, geometry);
         changed |= outcome.view_changed;
-        shepr_api::send_api_response(&msg.respond_to, &request_id, method, outcome.response);
+        shepr_api::send_api_response(respond_to, &request_id, method, outcome.response);
 
         changed |= self.create_automatic_workspace(None);
 

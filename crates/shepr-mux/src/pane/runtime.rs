@@ -372,6 +372,17 @@ impl PaneRuntime {
         self.exit_arbiter.ending().is_some() || self.child_liveness.has_exited()
     }
 
+    pub fn report_target(&self) -> Option<ReportTarget> {
+        Some(ReportTarget {
+            watch: Arc::clone(&self.owner_watch),
+            child: Arc::clone(&self.child_liveness),
+            ending: Arc::clone(&self.exit_arbiter),
+            // A hook can beat the launch coordinator after exec. The
+            // target waits for commitment before using this pid.
+            root: self.child_liveness.process_id()?,
+        })
+    }
+
     /// The shell's process id while it is launched and unreaped.
     pub fn child_pid(&self) -> Option<shepr_platform::Pid> {
         self.child_liveness.live_process_id()

@@ -10,6 +10,13 @@ use std::time::Duration;
 
 // Process probe scheduling: when the detector looks at the pane's process tree.
 
+/// Separate from detector capacity. A blocked read retains a slot even
+/// after its socket request is answered.
+pub(crate) const REPORT_PROBE_CONCURRENCY: usize = 16;
+pub(crate) const REPORT_PROBE_RETRY: Duration = Duration::from_millis(10);
+/// Incomplete lines can be permanent. Retry briefly for a changing tree.
+pub(crate) const REPORT_UNDECIDED_ATTEMPTS: usize = 3;
+
 /// Recheck cadence for an already identified process, limiting probe work.
 pub(crate) const PROCESS_RECHECK_IDENTIFIED: Duration = Duration::from_secs(5);
 /// Recheck cadence for an unidentified process after acquisition settles.

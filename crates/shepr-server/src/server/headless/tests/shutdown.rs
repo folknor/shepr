@@ -31,6 +31,7 @@ fn shutdown_test_request(
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     (
         shepr_api::ApiRequestMessage {
+            probe: None,
             request: shepr_api::schema::AppRequest {
                 id: id.into(),
                 method: shepr_api::schema::AppMethod::DetectCapture(
@@ -723,7 +724,7 @@ fn completion_slots_cover_workers_and_ready_results_until_the_running_turn() {
     let mut server = test_headless_server();
     let (tx, rx) = std::sync::mpsc::channel();
     let admit = |server: &mut HeadlessServer, work| {
-        server.admit_completion(work, PendingReply::Start(tx.clone()))
+        server.admit_completion(work, PendingReply::Api(tx.clone()))
     };
     for _ in 0..crate::limits::COMPLETIONS_PER_KIND {
         assert!(admit(&mut server, BackgroundWork::Names).is_some());
@@ -733,6 +734,17 @@ fn completion_slots_cover_workers_and_ready_results_until_the_running_turn() {
         rx.try_recv().expect("busy reply").expect_err("busy").code,
         shepr_api::error::ApiErrorCode::EndpointBusy
     );
+
+    // Even if every admitted API request is a report, each keeps its
+    // own reply through shutdown and a late completion cannot run.
+    let mut reports = Vec::new();
+    for _ in 0..shepr_api::MAX_APP_REQUESTS_IN_FLIGHT {
+        let (reply, rx) = std::sync::mpsc::channel();
+        let slot = server
+            .admit_completion(BackgroundWork::Report, PendingReply::Api(reply))
+            .expect("report");
+        reports.push((slot, rx));
+    }
 
     // A full kind leaves the others open.
     assert!(admit(&mut server, BackgroundWork::Master).is_some());
@@ -753,6 +765,14 @@ fn completion_slots_cover_workers_and_ready_results_until_the_running_turn() {
         .request(shepr_api::StopReason::EventLoopExit);
     server.finish_completion(done);
     server.initiate_shutdown();
+    for (slot, rx) in reports {
+        assert_server_unavailable(&rx, "report");
+        server.finish_completion(Completion::new(slot, |_, _| panic!("late report")));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
     assert_eq!(
         rx.try_iter().count(),
         crate::limits::COMPLETIONS_PER_KIND + 1

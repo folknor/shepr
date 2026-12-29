@@ -295,6 +295,10 @@ pub struct ProcessHandle {
 }
 
 impl ProcessHandle {
+    pub(crate) fn from_peer(pid: Pid, pidfd: std::os::fd::OwnedFd) -> Self {
+        Self { pid, pidfd }
+    }
+
     /// Open a handle on the process that holds `pid` right now. Returns
     /// `None` if it is absent or a pidfd cannot be opened, with one warning per process:
     /// a `/proc` scan can meet the same resource failure for every process.
@@ -423,6 +427,17 @@ impl ProcessHandle {
 
     /// Whether the process has exited. A zombie counts as exited.
     pub fn has_exited(&self) -> bool {
+        self.exit_ready()
+            .is_some_and(|events| events & (libc::POLLIN | libc::POLLHUP) != 0)
+    }
+
+    /// Require positive evidence of life for attribution. A failed poll
+    /// proves neither that the process exited nor that it is still alive.
+    pub fn confirmed_live(&self) -> bool {
+        self.exit_ready() == Some(0)
+    }
+
+    fn exit_ready(&self) -> Option<libc::c_short> {
         let mut descriptor = libc::pollfd {
             fd: self.pidfd.as_raw_fd(),
             events: libc::POLLIN,
@@ -430,7 +445,7 @@ impl ProcessHandle {
         };
         // SAFETY: one pollfd that lives on this stack frame; zero timeout.
         let ready = unsafe { libc::poll(&mut descriptor, 1, Wait::Now.poll_millis()) };
-        ready > 0 && descriptor.revents & (libc::POLLIN | libc::POLLHUP) != 0
+        (ready >= 0).then_some(descriptor.revents)
     }
 }
 

@@ -273,9 +273,10 @@ pub(crate) const NAME_MATCH_AGE: Duration = Duration::from_secs(600);
 /// not run yet. The kinds are counted apart, so a stuck filesystem read or a
 /// stalled Master history cannot refuse the others.
 pub(crate) const COMPLETIONS_PER_KIND: usize = 32;
-/// Every slot of the three kinds: a channel this long takes each admitted
-/// result without waiting.
-pub(crate) const COMPLETION_SLOTS: usize = 3 * COMPLETIONS_PER_KIND;
+/// Reports already have an API app slot. Allow every one to be a report.
+pub(crate) const REPORT_COMPLETIONS: usize = shepr_api::MAX_APP_REQUESTS_IN_FLIGHT;
+/// A channel this long takes every admitted result without waiting.
+pub(crate) const COMPLETION_SLOTS: usize = 3 * COMPLETIONS_PER_KIND + REPORT_COMPLETIONS;
 /// Total spelling bytes and records per cached index, including path prefixes.
 /// These and the alias limits leave the largest checkout of the owner's hosts
 /// several times its size. A project past one keeps a partial index.

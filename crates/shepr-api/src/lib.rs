@@ -8,11 +8,11 @@ mod server;
 mod stop;
 
 pub use limits::{MASTER_REPORT_BYTES, MAX_APP_REQUESTS_IN_FLIGHT, MAX_MASTER_ORDER_BYTES};
-pub use server::start_server;
 pub use server::{
     ClientGate, ClientHandshakeOutcome, ClientHandshakeSilence, ClientProtocolHandler,
     ConnectionSlot, ServerHandle, read_client_handshake,
 };
+pub use server::{ReportProbe, start_server};
 pub use stop::{ServerStopSignal, StopReason};
 
 use tokio::sync::mpsc;
@@ -64,6 +64,7 @@ pub fn send_api_response(
 /// the channel its answer goes back on.
 pub struct ApiRequestMessage {
     pub request: AppRequest,
+    pub probe: Option<ReportProbe>,
     pub respond_to: std::sync::mpsc::Sender<error::ApiResult>,
 }
 

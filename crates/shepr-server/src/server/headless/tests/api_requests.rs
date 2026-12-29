@@ -1,6 +1,90 @@
 use super::*;
 
 #[tokio::test]
+async fn report_completion_reconciles_the_watch_even_after_the_queue_spent_the_budget() {
+    use shepr_api::schema::{Method, PaneReportAgentSessionParams, Request};
+    let _env = IsolatedEnv::new();
+    let mut server = test_headless_server();
+    server
+        .app
+        .set_test_shell(shepr_test_support::fixture::idle_shell());
+    let geometry = server.app.headless_spawn_geometry();
+    assert_eq!(
+        server.app.create_default_workspace(geometry),
+        crate::app::DefaultWorkspace::Created
+    );
+    let pane = server.app.state().ws(0).tree().root();
+    let public = server.app.state().pane(pane).expect("pane").public_id();
+    let target = server
+        .app
+        .test_runtime(pane)
+        .report_target()
+        .expect("child");
+    let paths = server.app.test_paths().clone();
+    let (tx, mut rx) = mpsc::channel(1);
+    let _listener = shepr_api::start_server(
+        tx,
+        Arc::clone(server.lifecycle.stop_signal()),
+        &paths,
+        server.client_shell_boot_id.clone(),
+    )
+    .expect("socket");
+    // Settle the fixture launch before starting the real socket deadline.
+    target
+        .probe(None, false, Instant::now() + Duration::from_secs(5))
+        .await;
+    assert!(target.current().is_some(), "fixture launched");
+    for expired in [false, true] {
+        let client = shepr_api::client::ApiClient::local(&paths);
+        let request = Request {
+            id: "session".into(),
+            method: Method::PaneReportAgentSession(PaneReportAgentSessionParams {
+                pane_id: public.to_string(),
+                source: "shepr:claude".into(),
+                seq: None,
+                agent_session_id: Some("session".into()),
+                agent_session_path: None,
+                session_start_source: None,
+            }),
+        };
+        let answer = tokio::task::spawn_blocking(move || client.request(&request));
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("queued")
+            .expect("request");
+        if expired {
+            tokio::time::sleep(Duration::from_millis(310)).await;
+            // An independent scan published to the watch without delivering an event.
+            target
+                .probe(None, false, Instant::now() + Duration::from_secs(5))
+                .await;
+        }
+        let before = target.current().map_or(0, |o| o.revision);
+        server.handle_api_request_with_shutdown_check(msg);
+        let done = tokio::time::timeout(Duration::from_secs(5), server.completions.1.recv())
+            .await
+            .expect("finished")
+            .expect("completion");
+        let published = target.current().expect("report observed ownership");
+        if !expired {
+            assert!(published.revision > before);
+        }
+        server.finish_completion(done);
+        let applied = server
+            .app
+            .state()
+            .terminal(pane)
+            .expect("terminal")
+            .owner_observation()
+            .expect("applied");
+        assert_eq!(published.runtime, applied.runtime);
+        assert!(applied.revision >= published.revision);
+        assert!(answer.await.expect("client").is_ok());
+    }
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
 async fn headless_api_reads_latest_title() {
     let mut server = test_headless_server();
     server
@@ -145,6 +229,7 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
     // An empty git refresh has no render impact, so the returned `changed` flag is
     // not asserted; this test only covers draining past the per-batch limit.
     server.handle_api_request_with_shutdown_check(shepr_api::ApiRequestMessage {
+        probe: None,
         request: shepr_api::schema::AppRequest {
             id: "headless_capture_after_events".into(),
             method: shepr_api::schema::AppMethod::DetectCapture(shepr_api::schema::PaneTarget {
@@ -179,6 +264,7 @@ fn api_request_drain_is_bounded_and_keeps_remaining_requests_in_order() {
         assert!(
             api_tx
                 .try_send(shepr_api::ApiRequestMessage {
+                    probe: None,
                     request: shepr_api::schema::AppRequest {
                         id: format!("bounded-{index}"),
                         method: shepr_api::schema::AppMethod::DetectCapture(

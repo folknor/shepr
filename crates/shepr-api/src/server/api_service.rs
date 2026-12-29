@@ -84,8 +84,51 @@ pub(super) fn send_busy_refusal(
     }
 }
 
-/// Serves one API connection. `deadline` bounds the request line and is
-/// counted from accept, so classifying the connection does not extend it.
+/// Only the connection service can supply the peer. The app supplies the
+/// runtime after lookup. Neither queueing nor retries renew the budget.
+pub struct ReportProbe {
+    pub pane: shepr_protocol::PublicPaneId,
+    peer: Option<shepr_platform::ProcessHandle>,
+    session: bool,
+    deadline: Instant,
+}
+
+impl ReportProbe {
+    fn capture(request: &AppRequest, stream: &LocalStream, accepted: Instant) -> Option<Self> {
+        use crate::schema::AppMethod;
+        let (pane, session) = match &request.method {
+            AppMethod::PaneReportAgent(p) => (&p.pane_id, false),
+            AppMethod::PaneReportAgentSession(p) => (&p.pane_id, true),
+            AppMethod::DriveObserve(p) => (&p.pane_id, false),
+            _ => return None,
+        };
+        Some(Self {
+            pane: pane.parse().ok()?,
+            peer: shepr_platform::ipc::peer_process(stream),
+            session,
+            deadline: accepted + crate::limits::REPORT_PROBE_TIMEOUT,
+        })
+    }
+
+    pub async fn run<T, F: Future<Output = Option<T>>>(
+        self,
+        probe: impl FnOnce(Option<shepr_platform::ProcessHandle>, bool, Instant) -> F,
+    ) -> Option<T> {
+        // clock-io-ok: do not even poll a probe already expired in the queue.
+        if Instant::now() >= self.deadline {
+            return None;
+        }
+        tokio::time::timeout_at(
+            self.deadline.into(),
+            probe(self.peer, self.session, self.deadline),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+/// Serves one API connection. Both deadlines run from accept.
 ///
 /// Admission is in two parts, so app admission saturation does not prevent
 /// control admission. `ingress` covers reading and parsing the request and
@@ -97,7 +140,7 @@ pub(super) fn send_busy_refusal(
 /// still gets through. Its answer waits for the final save result.
 pub(super) fn handle_connection(
     mut stream: LocalStream,
-    deadline: Instant,
+    accepted: Instant,
     ingress: ConnectionSlot,
     app_requests: &ConnectionAdmission,
     api_tx: &ApiRequestSender,
@@ -105,7 +148,11 @@ pub(super) fn handle_connection(
     boot_id: &shepr_protocol::BootId,
     gate: &ClientGate,
 ) -> std::io::Result<()> {
-    let Some(line) = read_request_line_until(&mut stream, deadline)? else {
+    let Some(line) = read_request_line_until(
+        &mut stream,
+        accepted + crate::limits::INITIAL_REQUEST_TIMEOUT,
+    )?
+    else {
         return Ok(());
     };
 
@@ -162,7 +209,8 @@ pub(super) fn handle_connection(
                 return finish_api_response(&mut stream, &request_id, method_traits, &busy);
             };
             drop(ingress);
-            let dispatch = dispatch_to_app(request, api_tx);
+            let probe = ReportProbe::capture(&request, &stream, accepted);
+            let dispatch = dispatch_to_app(request, api_tx, probe);
             let written =
                 finish_api_response(&mut stream, &request_id, method_traits, &dispatch.response);
             // A timeout response ends the socket request, but the app request
@@ -432,10 +480,14 @@ fn write_api_json_line_allow_disconnect<T: serde::Serialize>(
     }
 }
 
-fn dispatch_to_app(request: AppRequest, api_tx: &ApiRequestSender) -> AppDispatchOutcome {
+fn dispatch_to_app(
+    request: AppRequest,
+    api_tx: &ApiRequestSender,
+    probe: Option<ReportProbe>,
+) -> AppDispatchOutcome {
     let request_id = request.id.clone();
     let (result, late_completion) =
-        dispatch_to_app_result(request, api_tx, ORDINARY_REQUEST_TIMEOUT);
+        dispatch_to_app_result(request, api_tx, probe, ORDINARY_REQUEST_TIMEOUT);
     AppDispatchOutcome {
         response: crate::error::encode_result_with_outcome(request_id, result),
         late_completion,
@@ -452,6 +504,7 @@ struct AppDispatchOutcome {
 fn dispatch_to_app_result(
     request: AppRequest,
     api_tx: &ApiRequestSender,
+    probe: Option<ReportProbe>,
     timeout: std::time::Duration,
 ) -> (
     crate::error::ApiResult,
@@ -461,6 +514,7 @@ fn dispatch_to_app_result(
     let request_id = request.id.clone();
     if let Err(err) = api_tx.try_send(ApiRequestMessage {
         request,
+        probe,
         respond_to,
     }) {
         // A full queue is app-loop saturation too; keep its retry category in
@@ -554,7 +608,7 @@ mod tests {
         match route_request(request, server_stop, &this_boot(), gate, &|| None) {
             Route::Immediate(response) => response,
             Route::StopAnswer(response, _answer) => response,
-            Route::App(request) => dispatch_to_app(request, api_tx).response,
+            Route::App(request) => dispatch_to_app(request, api_tx, None).response,
         }
     }
 
@@ -584,7 +638,7 @@ mod tests {
             .map_err(|exceeded| io::Error::other(exceeded.to_string()))?;
         handle_connection(
             server,
-            Instant::now() + crate::limits::INITIAL_REQUEST_TIMEOUT,
+            Instant::now(),
             ingress,
             app_requests,
             api_tx,
@@ -781,6 +835,85 @@ mod tests {
         assert_eq!(response["id"], "unknown");
         assert_eq!(response["error"]["code"], "invalid_request");
         assert!(api_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn report_deadline_abandons_a_stalled_worker() {
+        let (_client, stream) = LocalStream::pair().expect("pair");
+        let probe = ReportProbe {
+            peer: shepr_platform::ipc::peer_process(&stream),
+            pane: "w1:p1".parse().expect("pane"),
+            session: false,
+            deadline: Instant::now() + Duration::from_millis(20),
+        };
+        let result = probe
+            .run(|_, _, _| std::future::pending::<Option<()>>())
+            .await;
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn report_probes_pin_the_peer_after_ingress_and_share_the_accept_deadline() {
+        for (method, params) in [
+            ("pane.report_agent", serde_json::json!({"state":"working"})),
+            ("pane.report_agent_session", serde_json::json!({})),
+            (
+                "drive.observe",
+                serde_json::json!({"session":"s","offer":"o","seq":1}),
+            ),
+        ] {
+            let mut params = params;
+            params["pane_id"] = "w1:p1".into();
+            params["source"] = "shepr:claude".into();
+            let (mut peer, stream) = LocalStream::pair().expect("pair");
+            writeln!(
+                peer,
+                "{}",
+                serde_json::json!({"id":"hook","method":method,"params":params})
+            )
+            .expect("request");
+            let (tx, mut rx) = mpsc::channel(1);
+            let ingress = app_admission(Arc::default());
+            let app = app_admission(Arc::default());
+            let slot = ingress.try_acquire().expect("ingress");
+            let requests = app.clone();
+            let accepted = Instant::now() - Duration::from_millis(400);
+            let worker = std::thread::spawn(move || {
+                handle_connection(
+                    stream,
+                    accepted,
+                    slot,
+                    &requests,
+                    &tx,
+                    &running(),
+                    &this_boot(),
+                    &ClientGate::default(),
+                )
+            });
+            let msg = rx.recv().await.expect("app request");
+            let probe = msg.probe.expect("pinned report");
+            assert_eq!(ingress.active_count(), 0);
+            assert_eq!(app.active_count(), 1);
+            assert_eq!(
+                probe.peer.as_ref().expect("peer").process_id().get(),
+                std::process::id()
+            );
+            assert_eq!(probe.session, method == "pane.report_agent_session");
+            assert_eq!(probe.deadline, accepted + Duration::from_millis(300));
+            assert_eq!(
+                probe
+                    .run(|_, _, _| async {
+                        panic!("expired probe ran");
+                    })
+                    .await,
+                None::<()>
+            );
+            msg.respond_to
+                .send(Ok(ResponseResult::Ok {}))
+                .expect("response");
+            worker.join().expect("worker").expect("write");
+            assert_eq!(app.active_count(), 0);
+        }
     }
 
     #[test]
@@ -1028,6 +1161,7 @@ mod tests {
         let (respond_to, _response_rx) = std::sync::mpsc::channel();
         assert!(
             tx.try_send(ApiRequestMessage {
+                probe: None,
                 request: AppRequest {
                     id: "already-queued".into(),
                     method: AppMethod::DetectCapture(crate::schema::PaneTarget {
@@ -1047,6 +1181,7 @@ mod tests {
                 }),
             },
             &tx,
+            None,
         );
         let response: serde_json::Value =
             serde_json::from_str(&response.response.body).expect("test precondition");
@@ -1076,7 +1211,7 @@ mod tests {
                     pane_id: "w1:p1".into(),
                 }),
             };
-            let (result, late) = dispatch_to_app_result(request, &tx, Duration::ZERO);
+            let (result, late) = dispatch_to_app_result(request, &tx, None, Duration::ZERO);
             assert!(result.is_err());
             let late = late.expect("still admitted");
             let msg = rx.try_recv().expect("queued");
