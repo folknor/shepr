@@ -57,6 +57,7 @@ impl ClientShellState {
     pub(in crate::shell) fn complete_copy_motion(
         &mut self,
         flight: Ticket,
+        rows: super::CopyRows,
         pane_id: &shepr_protocol::PublicPaneId,
         origin: shepr_protocol::command::PaneTextPoint,
         result: &Result<shepr_protocol::command::PaneCopyMotionReply, ClientShellEndpointError>,
@@ -70,7 +71,7 @@ impl ClientShellState {
                 pane_id: returned_pane_id,
                 cursor,
             }) if returned_pane_id == pane_id => {
-                if self.apply_copy_motion_target(pane_id, origin, *cursor, outcome) {
+                if self.apply_copy_motion_target(pane_id, origin, rows, *cursor, outcome) {
                     Repaint::Needed
                 } else {
                     Repaint::Unchanged
@@ -85,7 +86,7 @@ impl ClientShellState {
     pub(in crate::shell) fn complete_copy_search(
         &mut self,
         flight: Ticket,
-        rows: Ticket,
+        rows: super::CopyRows,
         pane_id: &shepr_protocol::PublicPaneId,
         origin: shepr_protocol::command::PaneTextPoint,
         query: TypedText,
@@ -244,7 +245,7 @@ impl ClientShellState {
             geometry: hit.pane_size,
             alternate_screen_active,
             cursor,
-            rows: self.ledger.ticket(),
+            rows: super::CopyRows(self.ledger.ticket()),
         }));
         self.mode.set(ClientShellMode::Copy);
         true
@@ -274,7 +275,6 @@ impl ClientShellState {
                 if should_clear {
                     if let Some(copy_mode) = self.copy.as_mut() {
                         copy_mode.selection = None;
-                        copy_mode.rows = self.ledger.ticket();
                         copy_mode.search = None;
                     }
                     self.mouse_selection.clear();
@@ -570,16 +570,13 @@ impl ClientShellState {
         query: TypedText,
         direction: shepr_protocol::command::PaneCopySearchDirection,
         repeat: bool,
-        rows: Ticket,
+        rows: super::CopyRows,
         result: ClientCopySearchResult,
         outcome: &mut ClientShellInput,
     ) -> bool {
-        let Some(copy_mode) = self.copy.as_mut() else {
+        let Some(copy_mode) = self.copy_at_origin(pane_id, origin, rows) else {
             return false;
         };
-        if copy_mode.pane_id != *pane_id || copy_mode.cursor != origin || copy_mode.rows != rows {
-            return false;
-        }
         let Some(search) = copy_mode.search.as_mut() else {
             return false;
         };
@@ -650,7 +647,7 @@ impl ClientShellState {
                 return;
             };
             match input {
-                CopyInput::Key(key) => self.handle_key(key, outcome, accounting),
+                CopyInput::Key(key, mode) => self.route_key(key, mode, outcome, accounting),
                 CopyInput::Text(text, event) => {
                     self.route_committed_text(text, event, outcome, accounting);
                 }
@@ -888,6 +885,7 @@ impl ClientShellState {
         }
         let pane_id = copy_mode.pane_id;
         let origin = copy_mode.cursor;
+        let rows = copy_mode.rows;
         let flight = self.ledger.ticket();
         let (command, kind) = match operation {
             ClientCopyOperation::Motion(motion) => (
@@ -902,6 +900,7 @@ impl ClientShellState {
                     pane_id,
                     origin,
                     flight,
+                    rows,
                 },
             ),
             ClientCopyOperation::Search {
@@ -909,8 +908,6 @@ impl ClientShellState {
                 direction,
                 repeat,
             } => {
-                let rows = self.ledger.ticket();
-                copy_mode.rows = rows;
                 let search = copy_mode
                     .search
                     .get_or_insert_with(ClientCopySearch::default);
@@ -954,19 +951,28 @@ impl ClientShellState {
         }
     }
 
+    fn copy_at_origin(
+        &mut self,
+        pane_id: &shepr_protocol::PublicPaneId,
+        origin: shepr_protocol::command::PaneTextPoint,
+        rows: super::CopyRows,
+    ) -> Option<&mut CopySession> {
+        self.copy.as_mut().filter(|session| {
+            session.pane_id == *pane_id && session.cursor == origin && session.rows == rows
+        })
+    }
+
     fn apply_copy_motion_target(
         &mut self,
         pane_id: &shepr_protocol::PublicPaneId,
         origin: shepr_protocol::command::PaneTextPoint,
+        rows: super::CopyRows,
         cursor: shepr_protocol::command::PaneTextPoint,
         outcome: &mut ClientShellInput,
     ) -> bool {
-        let Some(copy_mode) = self.copy.as_mut() else {
+        let Some(copy_mode) = self.copy_at_origin(pane_id, origin, rows) else {
             return false;
         };
-        if copy_mode.pane_id != *pane_id || copy_mode.cursor != origin {
-            return false;
-        }
         copy_mode.cursor = cursor;
         self.reveal_copy_cursor(outcome);
         self.sync_copy_selection();

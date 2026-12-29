@@ -98,7 +98,9 @@ const LOCAL_INPUT_SOURCE: u8 = 0;
 fn is_user_input(event: &RawInputEvent) -> bool {
     match event {
         RawInputEvent::Key(key) => key.kind != KeyEventKind::Release,
-        RawInputEvent::Paste(_) => true,
+        RawInputEvent::Paste(_) | RawInputEvent::PasteStalled | RawInputEvent::PasteTooLarge => {
+            true
+        }
         RawInputEvent::Mouse(mouse) => mouse.kind != crossterm::event::MouseEventKind::Moved,
         RawInputEvent::OuterFocusGained
         | RawInputEvent::OuterFocusLost
@@ -287,7 +289,6 @@ impl ClientShellState {
         let mut outcome = ClientShellInput::default();
         let mut accounting = PaneInputBatchAccounting::default();
         for input in inputs {
-            self.host_keyboard_mode = input.keyboard_mode;
             if let Some(pixels) = input.pixel_mouse {
                 let RawInputEvent::Mouse(mut mouse) = input.event else {
                     continue;
@@ -316,13 +317,20 @@ impl ClientShellState {
                 let previous = self.pointer.host_mouse_pixels.replace(pixels);
                 self.handle_raw_event(
                     RawInputEvent::Mouse(mouse),
+                    input.keyboard_mode,
                     now,
                     &mut outcome,
                     &mut accounting,
                 );
                 self.pointer.host_mouse_pixels = previous;
             } else {
-                self.handle_raw_event(input.event, now, &mut outcome, &mut accounting);
+                self.handle_raw_event(
+                    input.event,
+                    input.keyboard_mode,
+                    now,
+                    &mut outcome,
+                    &mut accounting,
+                );
             }
         }
         outcome
@@ -341,6 +349,7 @@ impl ClientShellState {
     fn handle_raw_event(
         &mut self,
         event: RawInputEvent,
+        mode: shepr_termio::input::HostKeyboardInputMode,
         now: std::time::Instant,
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
@@ -355,10 +364,21 @@ impl ClientShellState {
             push_host_theme_update(&mut outcome.requests, update);
         }
         match event {
-            RawInputEvent::Key(key) => self.handle_key(key, outcome, accounting),
+            RawInputEvent::Key(key) => self.route_key(key, mode, outcome, accounting),
             RawInputEvent::Paste(text) => {
                 self.route_committed_text(text, ClientPaneInputEvent::Paste, outcome, accounting);
             }
+            // No text came with these, so no pane, draft or queue gets any.
+            RawInputEvent::PasteStalled => self.refuse_text(
+                "A paste has not finished. It and all input after it are dropped. \
+                 Press Ctrl+C to type again, or paste again."
+                    .to_owned(),
+                outcome,
+            ),
+            RawInputEvent::PasteTooLarge => self.refuse_text(
+                "The paste is over shepr's 16 MiB limit. Nothing was pasted.".to_owned(),
+                outcome,
+            ),
             RawInputEvent::Mouse(mouse) => {
                 if for_master {
                     self.master_mouse(mouse, outcome);
@@ -475,7 +495,7 @@ impl ClientShellState {
             return None;
         };
         outcome.repaint = true;
-        if let CopyInput::Key(key) = &input
+        if let CopyInput::Key(key, _) = &input
             && self.copy_mode_interrupt_key(key)
         {
             self.abandon_copy_operation();
@@ -492,17 +512,19 @@ impl ClientShellState {
         None
     }
 
-    pub(in crate::shell) fn handle_key(
+    pub(in crate::shell) fn route_key(
         &mut self,
         key: shepr_term::key::TerminalKey,
+        mode: shepr_termio::input::HostKeyboardInputMode,
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
     ) {
-        let Some(CopyInput::Key(key)) = self.queue_copy_input(CopyInput::Key(key), outcome) else {
+        let Some(CopyInput::Key(key, host_keyboard_mode)) =
+            self.queue_copy_input(CopyInput::Key(key, mode), outcome)
+        else {
             return;
         };
         let lease_key = shepr_termio::input::InputLeaseKey::new(LOCAL_INPUT_SOURCE, &key);
-        let host_keyboard_mode = self.host_keyboard_mode;
         self.input_leases.prepare_press(&lease_key, &key);
         match key.kind {
             KeyEventKind::Press => {
@@ -613,6 +635,9 @@ impl ClientShellState {
             return false;
         }
         if let Some(text) = read_clipboard_text() {
+            if self.refuse_text_over_editor_limit(&text, outcome) {
+                return true;
+            }
             let inserted = self.master_paste(&text)
                 || self.insert_copy_search_text(&text)
                 || self.insert_overlay_text(&text);
@@ -860,6 +885,9 @@ impl ClientShellState {
         else {
             return;
         };
+        if self.refuse_text_over_editor_limit(&text, outcome) {
+            return;
+        }
         if self.master_paste(&text) {
             outcome.repaint = true;
             return;
@@ -875,6 +903,55 @@ impl ClientShellState {
         {
             self.push_text_to(pane_id, event(text), outcome, accounting);
         }
+    }
+
+    /// The bytes in the editor that text goes to now, and the most it takes.
+    /// `None` when the text goes to a pane, whose limit `push_text_to` checks.
+    fn text_editor_room(&self) -> Option<(usize, usize)> {
+        if let Some(len) = self.master_draft_len() {
+            return Some((len, shepr_api::MAX_MASTER_ORDER_BYTES));
+        }
+        let search = self
+            .copy
+            .as_ref()
+            .filter(|_| self.copy_mode_owns_input())
+            .and_then(|copy| copy.search.as_ref()?.prompt.as_ref())
+            .map(|prompt| prompt.query.len());
+        let len = search.or_else(|| match self.overlay.as_ref()? {
+            overlay if !overlay.accepts_modal_paste() => None,
+            Overlay::Rename(rename) => Some(rename.input().len()),
+            Overlay::Help(help) => Some(help.query().len()),
+            Overlay::Navigator(navigator) => Some(navigator.query.len()),
+            _ => None,
+        })?;
+        Some((len, shepr_protocol::MAX_SEARCH_TEXT_BYTES))
+    }
+
+    /// Refuses text its editor has no room for, leaving the editor as it was.
+    /// A part of it would read as the whole.
+    fn refuse_text_over_editor_limit(
+        &mut self,
+        text: &str,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        let Some((used, max)) = self.text_editor_room() else {
+            return false;
+        };
+        if text.len() <= max.saturating_sub(used) {
+            return false;
+        }
+        self.refuse_text(
+            format!(
+                "{} bytes do not fit here. The limit is {max} bytes, and {used} are in use",
+                text.len()
+            ),
+            outcome,
+        );
+        true
+    }
+
+    fn refuse_text(&mut self, message: String, outcome: &mut ClientShellInput) {
+        outcome.repaint |= self.warn_in_master(&message) || self.receive_paste_rejection(message);
     }
 
     pub(in crate::shell) fn push_paste_to(
@@ -920,6 +997,15 @@ fn paste_rejected_notice(size: usize, max: usize) -> String {
 
 #[cfg(test)]
 impl ClientShellState {
+    pub(in crate::shell) fn handle_key(
+        &mut self,
+        key: shepr_term::key::TerminalKey,
+        outcome: &mut ClientShellInput,
+        accounting: &mut PaneInputBatchAccounting,
+    ) {
+        self.route_key(key, self.host_keyboard_mode, outcome, accounting);
+    }
+
     pub(super) fn handle_input_bytes(&mut self, data: &[u8]) -> ClientShellInput {
         self.handle_raw_events(shepr_test_fixtures::parse_raw_input_bytes_sync(data))
     }
@@ -942,6 +1028,7 @@ impl ClientShellState {
         self.now = now;
         self.handle_raw_event(
             RawInputEvent::Mouse(mouse),
+            self.host_keyboard_mode,
             now,
             &mut outcome,
             &mut accounting,
@@ -978,7 +1065,13 @@ impl ClientShellState {
         let mut outcome = ClientShellInput::default();
         let mut accounting = PaneInputBatchAccounting::default();
         for event in events {
-            self.handle_raw_event(event, now, &mut outcome, &mut accounting);
+            self.handle_raw_event(
+                event,
+                self.host_keyboard_mode,
+                now,
+                &mut outcome,
+                &mut accounting,
+            );
         }
         outcome
     }
@@ -1248,6 +1341,48 @@ master = "ctrl+v"
             state.handle_raw_events(vec![RawInputEvent::Paste("x".repeat(MAX_INPUT_PAYLOAD))]);
         assert_eq!(at_limit.requests.len(), 1);
         assert_eq!(message_text_bytes(&at_limit.requests[0]), MAX_INPUT_PAYLOAD);
+    }
+
+    #[test]
+    fn refused_pastes_are_announced_and_reach_no_pane_or_editor() {
+        for event in [
+            || RawInputEvent::PasteStalled,
+            || RawInputEvent::PasteTooLarge,
+        ] {
+            let mut state = shell();
+            let outcome = state.handle_raw_events(vec![event()]);
+            assert!(outcome.repaint && outcome.requests.is_empty() && outcome.actions.is_empty());
+            assert!(state.notices.visible().is_some());
+
+            // The chat covers the cards and shows it itself.
+            let mut state = shell();
+            state.open_master(&mut ClientShellInput::default());
+            let outcome = state.handle_raw_events(vec![event()]);
+            assert!(outcome.repaint && state.notices.visible().is_none());
+            assert_eq!(state.master_draft_len(), Some(0));
+        }
+    }
+
+    #[test]
+    fn text_over_an_editors_limit_leaves_it_unchanged() {
+        let max = shepr_protocol::MAX_SEARCH_TEXT_BYTES;
+        for prompt in [0, 5] {
+            let mut state = prompt_shell(prompt);
+            fill_prompt(&mut state, "ab");
+            state.handle_raw_events(vec![RawInputEvent::Paste("x".repeat(max - 1))]);
+            assert_eq!(prompt_text(&state).as_str(), "ab");
+            assert!(state.notices.visible().is_some());
+            state.handle_raw_events(vec![RawInputEvent::Paste("x".repeat(max - 2))]);
+            assert_eq!(prompt_text(&state).len(), max);
+        }
+
+        let mut state = shell();
+        state.open_master(&mut ClientShellInput::default());
+        let max = shepr_api::MAX_MASTER_ORDER_BYTES;
+        state.handle_raw_events(vec![RawInputEvent::Paste("x".repeat(max + 1))]);
+        assert_eq!(state.master_draft_len(), Some(0));
+        state.handle_raw_events(vec![RawInputEvent::Paste("x".repeat(max))]);
+        assert_eq!(state.master_draft_len(), Some(max));
     }
 
     #[test]

@@ -627,18 +627,16 @@ async fn a_surface_larger_than_one_frame_crosses_in_parts() {
         .test_state_mut()
         .test_set_workspaces(vec![workspace]);
     server.app.test_state_mut().seed_bookmark_index(Some(0));
-    // One displayed grapheme large enough that the encoded surface is past
-    // one frame: the surface is split, not refused.
-    let mut screen = String::with_capacity(2_200_001);
-    screen.push('x');
-    for _ in 0..1_100_000 {
-        screen.push('\u{0301}');
-    }
+    // Every cell carries as many four-byte marks as the terminal keeps, so
+    // the encoded surface is past one frame: it is split, not refused.
+    let mut cell = String::from("x");
+    cell.extend(std::iter::repeat_n('\u{e0100}', 32));
+    let screen = cell.repeat(400 * 100);
     server.app.insert_test_runtime(
         pane_id,
-        shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, screen.as_bytes()),
+        shepr_mux::pane::PaneRuntime::test_with_screen_bytes(400, 100, screen.as_bytes()),
     );
-    let (control, render_rx) = connect_test_shell(&mut server, 91, 80, 24);
+    let (control, render_rx) = connect_test_shell(&mut server, 91, 400, 100);
 
     server.render_now();
     let bytes = render_rx
@@ -655,8 +653,10 @@ async fn a_surface_larger_than_one_frame_crosses_in_parts() {
             .frame
             .cells()
             .iter()
-            .any(|cell| cell.symbol.len() > MAX_FRAME_SIZE),
-        "the large grapheme arrives whole"
+            .filter(|sent| sent.symbol == cell)
+            .count()
+            > MAX_FRAME_SIZE / cell.len(),
+        "the marked cells arrive whole"
     );
     assert!(
         std::iter::from_fn(|| control.recv_timeout(Duration::from_millis(200)).ok())

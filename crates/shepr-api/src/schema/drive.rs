@@ -61,7 +61,7 @@ pub struct DriveStatus {
     /// replaces this receipt. Never retry an ambiguous submission.
     pub submission: Option<String>,
     pub acceptance: Acceptance,
-    /// Last completed assistant text, which may predate the submission.
+    /// Last completed assistant text on read, possibly stale. Sends omit it.
     pub last_reply: Option<String>,
 }
 

@@ -123,6 +123,10 @@ pub(crate) const MODAL_PASTE_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis
 ///
 /// The channel suffices because every read has its receiver and completes once.
 pub(crate) const CLIPBOARD_RESULT_QUEUE_CAPACITY: usize = 1;
+/// Longest wait at exit for the user's newest copy to reach the clipboard.
+///
+/// It covers the deadline of a helper already running and that of one more.
+pub(crate) const CLIPBOARD_EXIT_BUDGET: Duration = Duration::from_secs(5);
 
 // The client loop and shutdown.
 
@@ -291,6 +295,9 @@ pub(crate) const START_ATTEMPT_BUDGET: Duration = shepr_remote::SSH_START_ATTEMP
 /// Restart includes conditional stop and a connection that starts this build.
 /// Only the operator starts one, so it is outside the automatic retry bound.
 pub(crate) const RESTART_ATTEMPT_BUDGET: Duration = shepr_remote::SSH_RESTART_ATTEMPT_BUDGET;
+
+/// Largest remembered sidebar state read back. The file holds a few numbers.
+pub(crate) const MAX_SIDEBAR_STATE_BYTES: u64 = 16 * 1024;
 
 // Sidebar geometry.
 

@@ -51,7 +51,7 @@ impl ChromePalette {
     }
 }
 
-use crate::glyph_repair::{blank, split_glyph_cells};
+use crate::glyph_repair::{blank, scratch_at, scratch_remnants, split_glyph_cells};
 use crate::ratatui_conversion::{CellDataExt as _, FrameDataExt as _, WireColorExt as _};
 
 /// Wire flag for each single-bit ratatui modifier that has one. Underline is not here: it
@@ -124,10 +124,6 @@ fn patch_style(cells: &mut [CellData], patch: StylePatch) {
     for cell in cells {
         patch.apply(cell);
     }
-}
-
-fn scratch_at(scratch: &Buffer, x: usize, y: u16) -> Option<&ratatui::buffer::Cell> {
-    scratch.cell((u16::try_from(x).ok()?, y))
 }
 
 /// The composition target. Its frame is a [`FrameData`], so its cell vector
@@ -292,13 +288,8 @@ impl Canvas {
                 |x| covered[x],
                 false,
             );
-            let scratch_remnants = split_glyph_cells(
-                width,
-                move |x| scratch_at(scratch, x, y).map_or(" ", ratatui::buffer::Cell::symbol),
-                |_| GridCellWidth::Grapheme,
-                |x| covered[x],
-                true,
-            );
+            let scratch_remnants =
+                scratch_remnants(scratch, y, |x| covered.get(x).copied().unwrap_or(false));
             for x in underlying_remnants {
                 blank(&mut row[x]);
             }
@@ -807,6 +798,16 @@ mod tests {
         // The union ends inside the glyph: its covered half becomes a blank.
         canvas.overwrite(&[Rect::new(0, 0, 2, 1)], &scratch);
         assert_eq!(text(&canvas), "  cd");
+        assert_eq!(canvas.cells()[1].fg, WireColor::Red);
+    }
+
+    #[test]
+    fn overwrite_blanks_a_styled_glyph_cut_by_the_canvas_edge() {
+        let mut canvas = canvas(frame("ab"));
+        let mut scratch = blank_scratch(3, 1);
+        scratch.set_string(0, 0, "a漢", Style::default().fg(Color::Red));
+        canvas.overwrite(&[Rect::new(0, 0, 2, 1)], &scratch);
+        assert_eq!(text(&canvas), "a ");
         assert_eq!(canvas.cells()[1].fg, WireColor::Red);
     }
 

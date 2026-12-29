@@ -860,7 +860,9 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
                 text: "send a follow-up".into(),
             })
             .expect("order");
-        for _ in 0..MASTER_STEPS - 3 {
+        // Room for both sends and their waits, but not for the read the first
+        // one also needs. The second is left unsent.
+        for _ in 0..MASTER_STEPS - 4 {
             s.history
                 .record(Event::Running {
                     action: Action::List {
@@ -870,6 +872,11 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
                 })
                 .expect("prior work");
         }
+        s.history
+            .record(report(
+                json!({"machine":"desk","workspaces":[],"projects":["shepr"]}),
+            ))
+            .expect("listing");
         let action = Action::Prompt {
             agent: None,
             machine: "desk".into(),
@@ -940,8 +947,11 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
         }
         s.finish(event).expect("advance");
     }
-    assert_eq!(s.history.attempts(), MASTER_STEPS);
+    assert_eq!(s.history.attempts(), MASTER_STEPS - 1);
     assert!(matches!(s.history.last(), Some(Event::Fault { .. })));
+    assert!(s.history.context().expect("context").iter().any(
+        |e| matches!(e, Event::Advisory { text } if text.starts_with("Skipped batch entry."))
+    ));
     assert!(s.job.is_none());
 }
 
@@ -2092,7 +2102,11 @@ async fn bz_reads_are_local_and_issue_text_requires_review_before_sending() {
     let env = shepr_test_support::IsolatedEnv::new();
     let home = env.home();
     env.set(shepr_core::env::EnvVar::Path, &home);
-    let _bz = fixture::stand_in(&home, "bz", &[Step::PrintArgs]);
+    let _bz = fixture::stand_in(
+        &home,
+        "bz",
+        &[Step::PrintErr("private-marker".into()), Step::PrintArgs],
+    );
     let dir = ScratchDir::new("master-bz");
     let svc = service(&dir);
     let owner = Event::Owner {
@@ -2134,7 +2148,69 @@ async fn bz_reads_are_local_and_issue_text_requires_review_before_sending() {
     };
     assert_eq!(output["bz"], "search\n-A\n--closed\n--\n--help\n");
     assert_eq!(output["outcome"], "ok");
+    assert!(!output.to_string().contains("private-marker"));
     assert!(policy::needs_decision(&[owner, report]));
+}
+
+#[tokio::test]
+async fn bz_text_goes_over_stdin_and_a_failure_names_its_reason() {
+    use shepr_test_support::fixture::{self, Step};
+    let env = shepr_test_support::IsolatedEnv::new();
+    let home = env.home();
+    env.set(shepr_core::env::EnvVar::Path, &home);
+    let dir = ScratchDir::new("master-bz-text");
+    let svc = service(&dir);
+    let tool = |value| -> shepr_api::schema::master::BzTool {
+        serde_json::from_value(value).expect("tool")
+    };
+    let bz = fixture::stand_in(&home, "bz", &[Step::PrintArgs, Step::Cat]);
+    // Longer than an argument may be, and the text that asks bz for stdin.
+    let long = "line\n".repeat(20_000);
+    for (value, argv, text) in [
+        (
+            json!({"op":"new","project":"a/b","title":"Tabs","body":long}),
+            "new\n--project=a/b\n--no-commit\n--body=-\n--\nTabs\n",
+            long.as_str(),
+        ),
+        (
+            json!({"op":"comment","project":"b","issue":12,"text":"-"}),
+            "comment\n--project=b\n--no-commit\n--\n12\n-\n",
+            "-",
+        ),
+    ] {
+        let Event::Report { output, .. } =
+            bz::execute(&svc.location, &tool(value)).await.expect("bz")
+        else {
+            panic!("expected tracker report")
+        };
+        assert!(output["bz"] == format!("{argv}{text}\n"));
+        assert_eq!(output["outcome"], "ok");
+        assert!(output.get("error").is_none());
+    }
+    std::fs::remove_file(bz).expect("replace stand-in");
+    let _bz = fixture::stand_in(
+        &home,
+        "bz",
+        &[
+            Step::PrintErr("error: no project b\n".into()),
+            Step::Exit(1),
+        ],
+    );
+    for (value, outcome) in [
+        (json!({"op":"show","project":"b","issue":12}), "failed"),
+        (
+            json!({"op":"comment","project":"b","issue":12,"text":"done"}),
+            "unknown",
+        ),
+    ] {
+        let Event::Report { output, .. } =
+            bz::execute(&svc.location, &tool(value)).await.expect("bz")
+        else {
+            panic!("expected tracker report")
+        };
+        assert_eq!(output["outcome"], outcome);
+        assert_eq!(output["error"], "error: no project b");
+    }
 }
 
 #[test]
@@ -2150,6 +2226,10 @@ fn bz_changes_always_require_review_and_cannot_repeat() {
     ] {
         let action: Action =
             serde_json::from_value(json!({"drive":"bz","tool":tool})).expect("typed change");
+        let Action::Bz { tool } = &action else {
+            unreachable!()
+        };
+        assert_eq!(bz::args(tool).expect("change")[2], "--no-commit");
         let attempt = Event::Running {
             action: action.clone(),
         };
@@ -2215,4 +2295,116 @@ async fn non_owner_refuses_status_and_orders_without_opening_history() {
                 .expect("stat")
         );
     }
+}
+
+#[test]
+fn batch_requires_room_for_each_wait() {
+    let dir = ScratchDir::new("batch-budget");
+    let mut s = service(&dir);
+    s.history
+        .record(Event::Owner { text: "go".into() })
+        .expect("order");
+    s.complete(
+        Event::Running { action: start() },
+        vec![start(); MASTER_STEPS / 2],
+    )
+    .expect("proposal");
+    assert!(matches!(s.history.last(), Some(Event::Fault { .. })));
+    assert_eq!(s.history.attempts(), 0);
+    let manual = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/drive.md");
+    let manual = std::fs::read_to_string(manual).expect("manual");
+    for promise in [
+        format!("to {MASTER_STEPS} actions including checks and receipt waits"),
+        format!("at most {} sends", crate::limits::MASTER_BATCH),
+    ] {
+        assert!(manual.contains(&promise), "{promise}");
+    }
+}
+
+#[test]
+fn drive_proposals_use_utf8_bytes_and_literal_controls() {
+    let mut action = start();
+    for (value, valid) in [
+        ("ø".repeat(crate::limits::DRIVE_PROMPT_BYTES / 2), true),
+        (
+            "ø".repeat(crate::limits::DRIVE_PROMPT_BYTES / 2) + "a",
+            false,
+        ),
+        ("a\rb".into(), false),
+        ("a\n\tb".into(), true),
+        (" \t".into(), false),
+    ] {
+        let Action::Start { text, .. } = &mut action else {
+            unreachable!()
+        };
+        *text = value;
+        assert_eq!(policy::valid_send(&action), valid);
+    }
+    for (name, valid) in [
+        ("", false),
+        (".", false),
+        ("..", false),
+        ("a/b", false),
+        ("a\0", false),
+        ("app.v2", true),
+    ] {
+        let mut action = start();
+        if let Action::Start { project, .. } = &mut action {
+            *project = name.into();
+        }
+        assert_eq!(policy::valid_send(&action), valid);
+    }
+}
+
+#[test]
+fn invalid_bz_arguments_never_reach_review() {
+    let owner = Event::Owner { text: "bz".into() };
+    for tool in [
+        json!({"op":"new","project":"a","title":"a\nb","body":"text"}),
+        json!({"op":"comment","project":"a","issue":1,"text":"a\0b"}),
+        json!({"op":"search","text":"a\0b"}),
+        json!({"op":"search","text":"a".repeat(65_536)}),
+        json!({"op":"list","project":"a b"}),
+        json!({"op":"show","project":"a#b","issue":1}),
+    ] {
+        let action = serde_json::from_value(json!({"drive":"bz","tool":tool})).expect("proposal");
+        let result = policy::check(
+            Event::Running { action },
+            std::slice::from_ref(&owner),
+            true,
+            &mut None,
+            false,
+        );
+        assert!(matches!(result, Event::Fault { .. }));
+    }
+}
+
+#[test]
+fn last_wait_reports_skipped_remote_preview() {
+    let dir = ScratchDir::new("preview-limit");
+    let mut s = service(&dir);
+    s.history
+        .record(Event::Owner { text: "go".into() })
+        .expect("order");
+    for _ in 0..MASTER_STEPS - 3 {
+        s.history
+            .record(Event::Running {
+                action: Action::List {
+                    machine: None,
+                    show: false,
+                },
+            })
+            .expect("prior work");
+        s.history.record(report(json!({}))).expect("result");
+    }
+    s.finish(Event::Running { action: start() }).expect("plan");
+    s.finish(report(
+        json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]}),
+    ))
+    .expect("list");
+    for outcome in ["unknown", "accepted"] {
+        s.finish(report(json!({"local":false,"machine":"desk","pane_id":"w2:p1","submission":"exact","outcome":outcome}))).expect("receipt");
+    }
+    assert_eq!(s.history.attempts(), MASTER_STEPS);
+    assert!(matches!(s.history.last(), Some(Event::Advisory { .. })));
 }

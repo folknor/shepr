@@ -6,7 +6,7 @@ pub mod schema;
 mod server;
 mod stop;
 
-pub use limits::MAX_APP_REQUESTS_IN_FLIGHT;
+pub use limits::{MASTER_REPORT_BYTES, MAX_APP_REQUESTS_IN_FLIGHT, MAX_MASTER_ORDER_BYTES};
 pub use server::start_server;
 pub use server::{
     ClientGate, ClientHandshakeOutcome, ClientHandshakeSilence, ClientProtocolHandler,

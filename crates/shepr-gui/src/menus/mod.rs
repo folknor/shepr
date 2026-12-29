@@ -248,7 +248,9 @@ impl Desktop {
                 Run::Transcript(name) => self.master.navigate_transcript(name, cx),
                 Run::Local(name) => self.local_command(name, window, cx),
                 Run::Shell(command) => {
-                    self.show_master(false, cx);
+                    if command.binding() != KeybindAction::ToggleSidebar {
+                        self.show_master(false, cx);
+                    }
                     let _result = self
                         .actions
                         .send(Action::Dispatch(command.run(destination)));
@@ -807,6 +809,7 @@ mod tests {
                     | "Next Master question"
                     | "Start of Master transcript"
                     | "Latest Master message"
+                    | "toggle sidebar"
                     | "previous workspace"
                     | "next workspace"
             ) || command.label.starts_with("Switch to workspace ");

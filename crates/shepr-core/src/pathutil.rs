@@ -26,18 +26,7 @@ pub fn home_dir_from_env_value(value: Option<&OsStr>) -> io::Result<PathBuf> {
 /// silently turning `~bob/x` into `$HOME/bob/x` would point at the wrong place.
 /// The suffix is handled as path bytes, so non-UTF-8 names after `~/` expand too.
 ///
-/// A path that needs `$HOME` fails when `HOME` is unset, empty, or refused
-/// instead of being returned literally. The literal `~/x` is a relative path,
-/// so every caller would go on to resolve it against its working directory: an
-/// integration install would create a directory named `~` there, and
-/// `--cwd ~/x` would name `$PWD/~/x`. Callers that have a sensible default
-/// (the new-terminal cwd policy) apply it on the error themselves.
-pub fn expand_tilde_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    expand_tilde_path_from(path.as_ref(), &home_dir)
-}
-
-/// Expands a leading bare `~` or `~/` using a home directory already resolved
-/// by the caller. Paths that do not need HOME pass through unchanged.
+/// Paths that need a home directory fail if the caller supplies none.
 pub fn expand_tilde_path_with_home(
     path: impl AsRef<Path>,
     home: Option<&Path>,
@@ -58,17 +47,6 @@ pub fn missing_home_error() -> io::Error {
 
 fn home_dir_from_value(value: Result<Option<PathBuf>, EnvError>) -> io::Result<PathBuf> {
     value?.ok_or_else(missing_home_error)
-}
-
-fn expand_tilde_path_from(
-    path: &Path,
-    home: &dyn Fn() -> io::Result<PathBuf>,
-) -> io::Result<PathBuf> {
-    match tilde_expansion(path.as_os_str()) {
-        Some(TildeExpansion::Home) => home(),
-        Some(TildeExpansion::Relative(rest)) => Ok(home()?.join(rest)),
-        None => Ok(path.to_path_buf()),
-    }
 }
 
 enum TildeExpansion<'a> {
@@ -101,7 +79,7 @@ mod tests {
     }
 
     fn expand(path: &str, raw_home: Option<&str>) -> io::Result<PathBuf> {
-        expand_tilde_path_from(Path::new(path), &|| home_from(raw_home))
+        expand_tilde_path_with_home(path, raw_home.map(Path::new))
     }
 
     const HOME: Option<&str> = Some("/home/me");
@@ -170,7 +148,7 @@ mod tests {
     fn tilde_expansion_keeps_non_utf8_suffix_bytes() {
         let path = Path::new(OsStr::from_bytes(b"~/caf\xe9/state"));
         assert_eq!(
-            expand_tilde_path_from(path, &|| home_from(HOME)).expect("test precondition"),
+            expand_tilde_path_with_home(path, HOME.map(Path::new)).expect("test precondition"),
             Path::new(OsStr::from_bytes(b"/home/me/caf\xe9/state"))
         );
         assert_eq!(
@@ -181,19 +159,12 @@ mod tests {
 
     #[test]
     fn tilde_paths_fail_without_a_home() {
-        for raw_home in [None, Some("")] {
-            assert!(expand("~", raw_home).is_err());
-            assert!(expand("~/x", raw_home).is_err());
-            // Paths that do not need the home directory still pass through.
-            assert_eq!(
-                expand("/abs", raw_home).expect("test precondition"),
-                PathBuf::from("/abs")
-            );
-            assert_eq!(
-                expand("~bob/x", raw_home).expect("test precondition"),
-                PathBuf::from("~bob/x")
-            );
-            assert!(home_from(raw_home).is_err());
-        }
+        assert!(expand("~", None).is_err());
+        assert!(expand("~/x", None).is_err());
+        assert_eq!(expand("/abs", None).expect("literal"), Path::new("/abs"));
+        assert_eq!(
+            expand("~bob/x", None).expect("literal"),
+            Path::new("~bob/x")
+        );
     }
 }

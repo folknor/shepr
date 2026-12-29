@@ -20,7 +20,7 @@ pub(super) enum Panes {
 use shepr_client::WindowTarget;
 use shepr_protocol::{
     ClientShellAgent,
-    command::{CommandKind, InterruptReply},
+    command::{CommandKind, InterruptReply, Observation},
     names,
 };
 use tokio::sync::oneshot;
@@ -33,7 +33,23 @@ pub(super) enum MasterReply {
     NotSent,
 }
 
+/// The answer to one dictation. A channel that closes without one means the
+/// words were sent and their delivery is unknown.
+pub(super) enum SpeechReply {
+    /// Never sent.
+    Refused,
+    /// The server wrote nothing, and says why.
+    Rejected(String),
+    Queued,
+}
+
 pub(super) enum Action {
+    Speech(
+        WindowDestination,
+        String,
+        bool,
+        oneshot::Sender<SpeechReply>,
+    ),
     Master(WindowTarget, String, oneshot::Sender<MasterReply>),
     Names(WindowTarget, names::Query, oneshot::Sender<names::Answer>),
     Interrupt(
@@ -64,6 +80,8 @@ pub(super) struct Display {
     pub accounts: Arc<Vec<shepr_client::usage::Account>>,
     pub codex_reset: Option<shepr_protocol::usage::CodexReset>,
     pub split_cursor: Option<shepr_protocol::PaneSurfaceSplitDirection>,
+    /// Kept apart from the surface, which is parked while Master is open.
+    pub collapsed: bool,
     pub surface: Option<Arc<Surface>>,
     parked: Option<Arc<Surface>>,
     pub detached: bool,
@@ -212,6 +230,8 @@ async fn drive(
     updates: &watch::Sender<Display>,
     config: &shepr_config::ValidatedClientConfig,
 ) -> Result<(), shepr_client::LoopExit> {
+    let mut speech_id = 0_u64;
+    let mut speech = std::collections::HashMap::<u64, oneshot::Sender<SpeechReply>>::new();
     let mut master_id = 0_u64;
     let mut master =
         std::collections::HashMap::<u64, (WindowTarget, oneshot::Sender<MasterReply>)>::new();
@@ -231,6 +251,23 @@ async fn drive(
                 if let Some(action) = result {session.dispatch(action, Instant::now())?;}
             }
             action = actions.recv() => match action {
+                Some(Action::Speech(destination, text, can_submit, tx)) => {
+                    use shepr_protocol::ClientPaneInputEvent;
+                    speech.retain(|id, tx| keep_waiter(session, CommandKind::Observe, *id, tx));
+                    // The waiter has already given the words back for review.
+                    if tx.is_closed() { continue; }
+                    let event = if can_submit {
+                        ClientPaneInputEvent::Dictation(text)
+                    } else {
+                        ClientPaneInputEvent::Paste(text)
+                    };
+                    speech_id += 1;
+                    if session.speech(&destination, speech_id, event) {
+                        speech.insert(speech_id, tx);
+                    } else {
+                        drop(tx.send(SpeechReply::Refused));
+                    }
+                }
                 Some(Action::Master(target, body, tx)) => {
                     master.retain(|id, (_, tx)| keep_waiter(session, CommandKind::Master, *id, tx));
                     master_id += 1;
@@ -291,6 +328,10 @@ async fn drive(
                             updates.send_replace(display);
                         }
                     }
+                    let collapsed = session.sidebar_collapsed();
+                    if updates.borrow().collapsed != collapsed {
+                        updates.send_modify(|d| d.collapsed = collapsed);
+                    }
                     let cursor = session.split_cursor();
                     if updates.borrow().split_cursor != cursor {
                         updates.send_modify(|d| d.split_cursor = cursor);
@@ -304,10 +345,20 @@ async fn drive(
                 // Closing a waiter leaves delivery unknown, including for mutations.
                 for (kind, id) in update.lost_replies {
                     match kind {
+                        CommandKind::Observe => drop(speech.remove(&id)),
                         CommandKind::Master => drop(master.remove(&id)),
                         CommandKind::Names => drop(queries.remove(&id)),
                         CommandKind::Interrupt => drop(interrupts.remove(&id)),
                         _ => {}
+                    }
+                }
+                for answer in update.observed {
+                    let Some(tx) = speech.remove(&answer.id) else { continue };
+                    match answer.result {
+                        Ok(Observation::Queued) => drop(tx.send(SpeechReply::Queued)),
+                        Err(reason) => drop(tx.send(SpeechReply::Rejected(reason))),
+                        // Dropping the sender reports uncertainty.
+                        Ok(_) => {}
                     }
                 }
                 for answer in update.master {
@@ -352,6 +403,9 @@ async fn drive(
                         fleet = Some(key);
                         changed = true;
                     }
+                    let collapsed = session.sidebar_collapsed();
+                    changed |= display.collapsed != collapsed;
+                    display.collapsed = collapsed;
                     let view = session.view();
                     let status = if view.live.is_none() {
                         let label = view.presented.display_label(config.local_label());

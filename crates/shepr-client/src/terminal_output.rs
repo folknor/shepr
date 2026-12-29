@@ -22,7 +22,7 @@ pub(super) struct Terminal {
     pub(super) blit_encoder: render_ansi::BlitEncoder,
     /// Host terminal output shared by frames, host modes, titles, and clipboard writes.
     pub(super) output_writer: Box<dyn io::Write + Send>,
-    /// Server-originated clipboard copies are processed away from the client loop.
+    /// Manual and program copies are processed away from the client loop.
     pub(super) clipboard_write_worker: Option<ClipboardWriteWorker>,
     pub(super) host_modes: terminal_setup::HostModes,
     pub(super) settings: ClientSettings,

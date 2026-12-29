@@ -18,29 +18,23 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-073 - The Master composer ignores the machine accent and the sidebar key
+## WIN-076 - Small display slips seen in a private window
 
-The border of the Master composer is a fixed blue in
-shepr-gui/src/master/view.rs, while the rest of the window follows the accent of
-the selected machine. Separately, Ctrl+Shift+B does nothing while Master is
-open. Find out whether that is meant: docs/config.md and docs/layout.md describe
-the key. Both seen in a private window.
+- The dictation recovery card shows only the first three lines, so longer words
+  look cut off although Copy text gives all of them. Say that there is more.
+- The Master Send button stays blue when the machine colour is another one,
+  while the composer border follows it.
+- When undo skips a broken previous.lua, the error inside the message names
+  layout.lua:1:6 instead of the skipped script.
 
-## WIN-074 - Two window scenarios of the harness cannot run as shipped
+## WIN-075 - A failed check can cost a good layout undo step
 
-scripts/window/program.py prints the login token fixture-external, which is
-shorter than `CLAUDE_TOKEN_MIN`, so a scenario with external = "enabled" ends in
-"Claude exited unsuccessfully" and usage shows a helper problem. And
-scripts/window/audio.toml names a clip below ../../research/rost, which is not
-where the speech fixtures are on this host. scripts/web.py finds them in the
-sibling checkout.
-
-## WIN-072 - Layout undo cannot step past a broken script in its history
-
-A reset over a broken layout keeps that script in the undo history. An undo that
-reaches it is refused and cannot step past it, so older steps are out of reach.
-Skip or remove an entry that no longer evaluates, and say so. Found by reading,
-not observed.
+Files::undo_target in shepr-gui/src/live.rs skips every backup whose check
+failed, also when the layout worker timed out, was busy or crashed. The next
+successful undo then deletes the skipped step, although the script may be fine.
+Tell a script that is broken from a check that did not finish, which the
+evaluator in shepr-layout does not report as a type today, and only skip the
+first. Found by reading, not observed.
 
 ## WIN-015 - The window infers Claude effort from the server's own settings
 
@@ -58,12 +52,6 @@ leaves the window showing Offline with no reattach and nothing to press, also
 after the server answers again. Losing the local server ends the terminal
 client, but the window stays open. Offer a way back or say what to do. Seen in a
 private window with a frozen server.
-
-## WIN-070 - A held Escape can refuse a login that appeared later
-
-An Escape press that began before a login question appeared can still refuse that
-question while the key is held. Act only on a press that started after the
-question was drawn. Found by reading, not observed.
 
 ## WIN-012 - A layout history step is not crash safe, and results are prose
 

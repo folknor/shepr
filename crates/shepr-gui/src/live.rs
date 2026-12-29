@@ -113,6 +113,25 @@ impl Files {
         fs::rename(rotating, older(1))
     }
 
+    // Inspect and undo must agree on the revision offered to Master. Only
+    // consume skipped slots when the selected script is actually installed.
+    fn undo_target(&self) -> (Option<String>, Vec<String>) {
+        let mut skipped = Vec::new();
+        let slots = std::iter::once("previous.lua".to_owned())
+            .chain((1..=7).map(|n| format!("undo-{n}.lua")));
+        for slot in slots {
+            match read(&self.0.join(&slot)) {
+                Ok(None) => break,
+                Ok(Some(source)) => match self.check(&source) {
+                    Ok(()) => return (Some(source), skipped),
+                    Err(error) => skipped.push(format!("Skipped {slot} ({error})")),
+                },
+                Err(error) => skipped.push(format!("Skipped {slot} ({error})")),
+            }
+        }
+        (None, skipped)
+    }
+
     fn pop_backup(&self) -> io::Result<()> {
         let mut dest = self.0.join("previous.lua");
         for n in 1..=7 {
@@ -170,16 +189,20 @@ impl Files {
         &self,
         source: Option<String>,
         expected: Option<(&str, Option<&str>)>,
-    ) -> io::Result<Option<String>> {
+    ) -> io::Result<(Option<String>, Option<String>)> {
         let _guard = acquire_flock_lock(&self.0.join("edit.lock"), LockWait::FailIfHeld)?;
-        let previous = self.0.join("previous.lua");
         let undo = source.is_none();
-        let next = match source {
-            Some(s) => s,
-            None => read(&previous)
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("no previous layout"))?,
+        let (target, skipped) = match source {
+            Some(s) => (Some(s), Vec::new()),
+            None => self.undo_target(),
         };
+        let next = target.ok_or_else(|| {
+            if skipped.is_empty() {
+                io::Error::other("No previous layout")
+            } else {
+                io::Error::other(format!("No usable previous layout. {}", skipped.join("\n")))
+            }
+        })?;
         let old = self.read().map_err(io::Error::other)?;
         if let Some((base, backup)) = expected {
             if revision(&Ok(old.clone())) != base {
@@ -200,12 +223,14 @@ impl Files {
         }
         // Apply must leave a usable undo step. Undo itself can rescue a
         // broken override, so only check the target in that case.
-        if !undo && let Some(installed) = &old {
-            self.check(installed).map_err(|error| {
-                io::Error::other(format!("Fix or reset layout.lua before applying. {error}"))
-            })?;
+        if !undo {
+            if let Some(installed) = &old {
+                self.check(installed).map_err(|error| {
+                    io::Error::other(format!("Fix or reset layout.lua before applying. {error}"))
+                })?;
+            }
+            self.check(&next)?;
         }
-        self.check(&next)?;
         if self.read().map_err(io::Error::other)? != old {
             return Err(io::Error::other(
                 "layout changed during check, read it again",
@@ -214,7 +239,9 @@ impl Files {
         // Returning to the shipped source must follow future upgrades.
         if undo {
             self.transaction(|_, _| {
-                self.pop_backup()?;
+                for _ in 0..=skipped.len() {
+                    self.pop_backup()?;
+                }
                 if next != DEFAULT {
                     replace(&self.path(), &next)?;
                 } else if old.is_some() {
@@ -222,10 +249,11 @@ impl Files {
                 }
                 Ok(())
             })?;
-            return Ok((next != DEFAULT).then_some(next));
+            let notice = (!skipped.is_empty()).then(|| skipped.join("\n"));
+            return Ok(((next != DEFAULT).then_some(next), notice));
         }
         if old.as_deref() == Some(&next) {
-            return Ok(old);
+            return Ok((old, None));
         }
         self.publish_pair(
             old.as_deref().unwrap_or(DEFAULT),
@@ -233,7 +261,7 @@ impl Files {
             stage_file,
             |from, to| fs::rename(from, to),
         )?;
-        Ok(Some(next))
+        Ok((Some(next), None))
     }
 
     // Stage both files before rotating history.
@@ -733,6 +761,22 @@ mod tests {
             .expect("retry");
         assert_eq!(files.read(), Ok(Some("prior".into())));
         assert_eq!(read(&backup), Ok(Some("current".into())));
+    }
+
+    #[test]
+    fn exhausted_undo_reports_each_skip_and_preserves_history() {
+        let root = ScratchDir::new("layout-skips");
+        let files = Files(root.path().to_owned());
+        fs::write(root.join("previous.lua"), [0xff]).expect("newest");
+        fs::write(root.join("undo-1.lua"), [0xfe]).expect("older");
+        let error = files
+            .change(None, None)
+            .expect_err("no usable step")
+            .to_string();
+        assert!(error.contains("Skipped previous.lua"));
+        assert!(error.contains("Skipped undo-1.lua"));
+        assert_eq!(fs::read(root.join("previous.lua")).expect("saved"), [0xff]);
+        assert_eq!(fs::read(root.join("undo-1.lua")).expect("saved"), [0xfe]);
     }
 
     #[test]

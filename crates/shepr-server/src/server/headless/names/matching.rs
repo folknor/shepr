@@ -44,21 +44,29 @@ fn spoken(s: &str) -> String {
 
 // FrequencyWords. See the accompanying licence notice for the input lists,
 // technical supplement and prefix coding. Decode once on a lookup worker.
+fn visit_words(mut visit: impl FnMut(&str)) {
+    let mut word = String::new();
+    let mut bytes = super::common::WORDS;
+    while let Some((&prefix, rest)) = bytes.split_first() {
+        let end = rest.iter().position(|b| *b < 32).unwrap_or(rest.len());
+        let shared = usize::from(prefix);
+        assert!(word.is_char_boundary(shared), "invalid embedded prefix");
+        word.truncate(shared);
+        word.push_str(std::str::from_utf8(&rest[..end]).expect("embedded word"));
+        visit(&word);
+        bytes = &rest[end..];
+    }
+}
+
 fn common(key: &str) -> bool {
     static WORDS: std::sync::OnceLock<std::collections::HashSet<String>> =
         std::sync::OnceLock::new();
     WORDS
         .get_or_init(|| {
             let mut words = std::collections::HashSet::new();
-            let mut word = String::new();
-            let mut bytes = super::common::WORDS;
-            while let Some((&prefix, rest)) = bytes.split_first() {
-                let end = rest.iter().position(|b| *b < 32).unwrap_or(rest.len());
-                word.truncate(usize::from(prefix));
-                word.push_str(std::str::from_utf8(&rest[..end]).expect("embedded word"));
-                words.insert(word.clone());
-                bytes = &rest[end..];
-            }
+            visit_words(|word| {
+                words.insert(word.to_owned());
+            });
             words
         })
         .contains(key)
@@ -377,6 +385,25 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn embedded_words_are_sorted_normalized_and_complete() {
+        let mut previous = String::new();
+        let mut count = 0;
+        visit_words(|word| {
+            assert!(previous.as_str() < word);
+            assert_eq!(fold(word), word);
+            word.clone_into(&mut previous);
+            count += 1;
+        });
+        assert_eq!(count, 35_186);
+        // FNV-1a pins the encoded records, including prefix choices.
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        for &byte in super::super::common::WORDS {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(digest, 0x5e35_56fb_896c_e3e2);
+    }
+
     fn entry(name: &str, kind: Kind) -> Entry {
         Entry {
             name: name.into(),

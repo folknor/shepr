@@ -4,15 +4,15 @@
 //! a failed probe the launch error.
 
 use std::{
-    io::{self, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(1);
+use shepr_platform::publish_file::{PublishTarget, prepare_private, publish_private};
 
 use serde::{Deserialize, Serialize};
 
+use crate::limits::MAX_SIDEBAR_STATE_BYTES;
 use crate::shell::state::{ClientShellInput, ClientShellState};
 
 /// Sidebar chrome changed by hand, remembered by the client across launches.
@@ -86,19 +86,13 @@ pub(crate) enum PreferencesProbeError {
         directory: PathBuf,
         source: io::Error,
     },
-    CreateProbe {
-        probe: PathBuf,
+    Destination {
+        path: PathBuf,
         source: io::Error,
     },
-    /// Writing the probe failed; `cleanup` is why it could not be removed
-    /// afterwards, when it could not.
-    WriteProbe {
-        probe: PathBuf,
-        source: io::Error,
-        cleanup: Option<io::Error>,
-    },
-    RemoveProbe {
-        probe: PathBuf,
+    /// A file could not be written beside the state.
+    Write {
+        path: PathBuf,
         source: io::Error,
     },
 }
@@ -108,9 +102,8 @@ impl PreferencesProbeError {
         match self {
             Self::InvalidPath { .. } => io::ErrorKind::InvalidInput,
             Self::CreateDirectory { source, .. }
-            | Self::CreateProbe { source, .. }
-            | Self::WriteProbe { source, .. }
-            | Self::RemoveProbe { source, .. } => source.kind(),
+            | Self::Destination { source, .. }
+            | Self::Write { source, .. } => source.kind(),
         }
     }
 }
@@ -126,34 +119,17 @@ impl std::fmt::Display for PreferencesProbeError {
                 "failed to create client shell state directory {}: {source}",
                 directory.display()
             ),
-            Self::CreateProbe { probe, source } => write!(
-                f,
-                "failed to create client shell state write probe {}: {source}",
-                probe.display()
-            ),
-            Self::WriteProbe {
-                probe,
-                source,
-                cleanup,
-            } => {
+            Self::Destination { path, source } => {
                 write!(
                     f,
-                    "failed to write client shell state probe {}: {source}",
-                    probe.display()
-                )?;
-                if let Some(cleanup) = cleanup {
-                    write!(
-                        f,
-                        "; failed to remove client shell state write probe {}: {cleanup}",
-                        probe.display()
-                    )?;
-                }
-                Ok(())
+                    "failed to inspect client shell state {}: {source}",
+                    path.display()
+                )
             }
-            Self::RemoveProbe { probe, source } => write!(
+            Self::Write { path, source } => write!(
                 f,
-                "failed to remove client shell state write probe {}: {source}",
-                probe.display()
+                "failed to write beside client shell state {}: {source}",
+                path.display()
             ),
         }
     }
@@ -178,45 +154,26 @@ pub(in crate::shell) enum PreferencesStoreError {
     },
     CreateDirectory(io::Error),
     Encode(serde_json::Error),
-    Write(io::Error),
-    /// Renaming the written file over the state failed; `cleanup` is why the
-    /// written file could not be removed, when it could not.
-    Replace {
-        source: io::Error,
-        temporary: PathBuf,
-        cleanup: Option<io::Error>,
-    },
+    Lock(io::Error),
+    Read(io::Error),
+    Publish(io::Error),
 }
 
 impl std::fmt::Display for PreferencesStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
+        let (stage, error) = match self {
             Self::InvalidPath { path } => {
-                write!(f, "invalid client shell state path: {}", path.display())
+                return write!(f, "invalid state path {}", path.display());
             }
-            Self::CreateDirectory(error) => {
-                write!(f, "failed to create client shell state directory: {error}")
+            Self::CreateDirectory(error) => ("create client shell state directory", error),
+            Self::Encode(error) => {
+                return write!(f, "failed to encode client shell state: {error}");
             }
-            Self::Encode(error) => write!(f, "failed to encode client shell state: {error}"),
-            Self::Write(error) => write!(f, "failed to write client shell state: {error}"),
-            Self::Replace {
-                source,
-                temporary,
-                cleanup,
-            } => {
-                write!(f, "failed to replace client shell state: {source}")?;
-                // A failed cleanup leaves a stray file beside the state, so it is
-                // named in the error the caller already reports rather than dropped.
-                if let Some(cleanup) = cleanup {
-                    write!(
-                        f,
-                        "; the temporary file {} was left behind: {cleanup}",
-                        temporary.display()
-                    )?;
-                }
-                Ok(())
-            }
-        }
+            Self::Lock(error) => ("lock client shell state directory", error),
+            Self::Read(error) => ("read client shell state", error),
+            Self::Publish(error) => ("replace client shell state", error),
+        };
+        write!(f, "failed to {stage}: {error}")
     }
 }
 
@@ -232,9 +189,8 @@ pub(in crate::shell) fn path_for_local_endpoint(state_dir: &Path, socket_path: &
 }
 
 pub(in crate::shell) fn load(path: &Path) -> Option<ClientChromePreferences> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+    match read_preferences(path) {
+        Ok(value) => value,
         Err(error) => {
             shepr_platform::structured_log!(
                 WARN, event = client.preferences_read, outcome = Error,
@@ -242,21 +198,39 @@ pub(in crate::shell) fn load(path: &Path) -> Option<ClientChromePreferences> {
                 error = %error,
                 "failed to read client chrome preferences; using defaults"
             );
-            return None;
-        }
-    };
-    match serde_json::from_str(&content) {
-        Ok(preferences) => Some(preferences),
-        Err(error) => {
-            shepr_platform::structured_log!(
-                WARN, event = client.preferences_parse, outcome = Error,
-                path = %path.display(),
-                error = %error,
-                "failed to parse client chrome preferences; using defaults"
-            );
             None
         }
     }
+}
+
+fn regular(path: &Path) -> io::Result<Option<std::fs::File>> {
+    match shepr_platform::open_regular_file(path) {
+        Ok(Ok(file)) => Ok(Some(file)),
+        Ok(Err(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_preferences(path: &Path) -> io::Result<Option<ClientChromePreferences>> {
+    let Some(file) = regular(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_SIDEBAR_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SIDEBAR_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sidebar state is too large",
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 pub(in crate::shell) fn probe_writable(path: &Path) -> Result<(), PreferencesProbeError> {
@@ -271,57 +245,67 @@ pub(in crate::shell) fn probe_writable(path: &Path) -> Result<(), PreferencesPro
         directory: parent.to_path_buf(),
         source,
     })?;
-    let sequence = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
-    let mut temp_name = path.file_name().ok_or_else(invalid_path)?.to_os_string();
-    temp_name.push(format!(".write-probe-{}-{sequence}", std::process::id()));
-    let temp_path = parent.join(temp_name);
-    let mut probe = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .map_err(|source| PreferencesProbeError::CreateProbe {
-            probe: temp_path.clone(),
-            source,
-        })?;
-    let write_error = probe.write_all(&[0]).err();
-    drop(probe);
-    if let Some(source) = write_error {
-        let cleanup = std::fs::remove_file(&temp_path).err();
-        return Err(PreferencesProbeError::WriteProbe {
-            probe: temp_path,
-            source,
-            cleanup,
-        });
-    }
-    std::fs::remove_file(&temp_path).map_err(|source| PreferencesProbeError::RemoveProbe {
-        probe: temp_path.clone(),
+    regular(path).map_err(|source| PreferencesProbeError::Destination {
+        path: path.to_owned(),
+        source,
+    })?;
+    // Prepared like a store and dropped before it is published.
+    prepare_private(
+        path,
+        &mut io::empty(),
+        0o600,
+        PublishTarget::ReplaceExisting,
+    )
+    .map(drop)
+    .map_err(|source| PreferencesProbeError::Write {
+        path: path.to_owned(),
         source,
     })
 }
 
-pub(in crate::shell) fn store(
+fn merge_store(
     path: &Path,
-    preferences: &ClientChromePreferences,
+    previous: &ClientChromePreferences,
+    current: &ClientChromePreferences,
 ) -> Result<(), PreferencesStoreError> {
-    let invalid_path = || PreferencesStoreError::InvalidPath {
-        path: path.to_path_buf(),
-    };
-    let parent = path.parent().ok_or_else(invalid_path)?;
-    std::fs::create_dir_all(parent).map_err(PreferencesStoreError::CreateDirectory)?;
-    let content = serde_json::to_vec_pretty(preferences).map_err(PreferencesStoreError::Encode)?;
-    let sequence = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
-    let mut temp_name = path.file_name().ok_or_else(invalid_path)?.to_os_string();
-    temp_name.push(format!(".tmp-{}-{sequence}", std::process::id()));
-    let temp_path = parent.join(temp_name);
-    std::fs::write(&temp_path, content).map_err(PreferencesStoreError::Write)?;
-    std::fs::rename(&temp_path, path).map_err(|source| {
-        let cleanup = std::fs::remove_file(&temp_path).err();
-        PreferencesStoreError::Replace {
-            source,
-            temporary: temp_path.clone(),
-            cleanup,
+    use PreferencesStoreError as Error;
+    let parent = path.parent().ok_or_else(|| Error::InvalidPath {
+        path: path.to_owned(),
+    })?;
+    std::fs::create_dir_all(parent).map_err(Error::CreateDirectory)?;
+    // The directory inode survives atomic replacement of any record inside it.
+    let directory = std::fs::File::open(parent).map_err(Error::Lock)?;
+    directory.lock().map_err(Error::Lock)?;
+    let mut merged = match read_preferences(path) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            ClientChromePreferences::default()
         }
-    })
+        Err(error) => return Err(Error::Read(error)),
+    };
+    if previous.sidebar_width != current.sidebar_width {
+        merged.sidebar_width = current.sidebar_width;
+    }
+    if previous.sidebar_collapsed != current.sidebar_collapsed {
+        merged.sidebar_collapsed = current.sidebar_collapsed;
+    }
+    if previous.sidebar_section_split != current.sidebar_section_split {
+        merged.sidebar_section_split = current.sidebar_section_split;
+    }
+    if previous.agent_panel_sort != current.agent_panel_sort {
+        merged.agent_panel_sort = current.agent_panel_sort;
+    }
+    let content = serde_json::to_vec_pretty(&merged.without_configured(current.configured))
+        .map_err(Error::Encode)?;
+    // Not reported when only the directory sync failed: the file is in place.
+    publish_private(
+        path,
+        &mut content.as_slice(),
+        0o600,
+        PublishTarget::ReplaceExisting,
+    )
+    .map(drop)
+    .map_err(Error::Publish)
 }
 
 impl ClientShellState {
@@ -336,11 +320,26 @@ impl ClientShellState {
         // A width or collapse state client.toml sets is only a session change:
         // storing it would bring it back if the key were later removed.
         .without_configured(self.config.preferences.configured);
-        if let Err(error) = store(path, &preferences) {
-            self.set_endpoint_error(error.to_string(), self.now);
+        if let Err(error) = merge_store(path, &self.chrome.last_saved, &preferences) {
+            shepr_platform::structured_log!(
+                WARN, event = client.preferences_write, outcome = Error,
+                path = %path.display(), %error, "failed to save sidebar preferences"
+            );
+            let message = format!("{}: {error}", path.display());
+            self.set_endpoint_error(message, self.now);
             outcome.repaint = true;
+        } else {
+            self.chrome.last_saved = preferences;
         }
     }
+}
+
+#[cfg(test)]
+pub(in crate::shell) fn store(
+    path: &Path,
+    preferences: &ClientChromePreferences,
+) -> Result<(), PreferencesStoreError> {
+    merge_store(path, &ClientChromePreferences::default(), preferences)
 }
 
 #[cfg(test)]
@@ -351,6 +350,45 @@ mod tests {
         load, path_for_local_endpoint, probe_writable, store,
     };
     use shepr_test_fixtures::*;
+
+    #[test]
+    fn stale_clients_merge_independent_edits_and_resets() {
+        let scratch = shepr_test_support::ScratchDir::new("prefs-merge");
+        let path = scratch.join("state.json");
+        let empty = ClientChromePreferences::default();
+        let width = ClientChromePreferences {
+            sidebar_width: Some(30),
+            ..Default::default()
+        };
+        let split = crate::shell::sidebar::sidebar_tokens::SectionSplit::new(0.3);
+        let order = ClientChromePreferences {
+            agent_panel_sort: Some(crate::shell::sidebar::agent_sidebar::AgentPanelSort::Priority),
+            sidebar_section_split: split,
+            ..Default::default()
+        };
+        super::merge_store(&path, &empty, &order).expect("first client");
+        super::merge_store(&path, &empty, &width).expect("second client");
+        let saved = load(&path).expect("merged");
+        assert_eq!(saved.sidebar_width, Some(30));
+        assert_eq!(saved.agent_panel_sort, order.agent_panel_sort);
+        assert_eq!(saved.sidebar_section_split, split);
+        super::merge_store(&path, &width, &empty).expect("reset");
+        let saved = load(&path).expect("reset state");
+        assert_eq!(saved.sidebar_width, None);
+        assert_eq!(saved.agent_panel_sort, order.agent_panel_sort);
+    }
+
+    #[test]
+    fn oversized_and_nonregular_records_are_rejected_and_the_probe_leaves_nothing() {
+        let scratch = shepr_test_support::ScratchDir::new("prefs-probe");
+        let path = scratch.join("state.json");
+        probe_writable(&path).expect("writable");
+        assert_eq!(std::fs::read_dir(scratch.path()).expect("list").count(), 0);
+        std::fs::write(&path, vec![b' '; 65536]).expect("oversized record");
+        assert!(super::read_preferences(&path).is_err());
+        assert!(probe_writable(scratch.path()).is_err());
+        assert!(load(scratch.path()).is_none());
+    }
 
     #[test]
     fn endpoint_paths_are_stable_and_distinct() {

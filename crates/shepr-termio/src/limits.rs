@@ -23,25 +23,24 @@ pub const MOUSE_ACTIVE_CSI_INTRODUCER_FLUSH_TIMEOUT: Duration = Duration::from_m
 /// arrive (seen 350 ms late). Any other input ends the wait early.
 pub const DISAMBIGUATED_MOUSE_TAIL_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Largest bracketed paste body the framer holds while waiting for its
-/// terminator. Past this the held part is closed and delivered as one paste and
-/// the rest of it is dropped up to the terminator, so a paste that never ends
-/// cannot grow the buffer without bound. It is far above the server's
-/// per-message input limit, which rejects such a paste in the client shell
-/// anyway (with a visible notice), so the cut only bounds the buffer.
+/// Largest accepted bracketed paste body in bytes, excluding both markers.
+/// Reject the entire paste on overflow, including in a single complete read.
 pub(crate) const MAX_PENDING_PASTE_BYTES: usize = 16 * 1024 * 1024;
 
-/// How long a held, unterminated bracketed paste may go without receiving a
-/// byte before the framer stops waiting for its terminator. Terminals write a
-/// paste in one go, so a stall this long means the terminator is not coming;
-/// without the limit every later keystroke would queue behind the paste and
-/// the client would look hung. The check runs when input next arrives: the
-/// held part is delivered as a complete paste and the new input is framed
-/// normally.
+/// How long an unfinished paste may go without a byte before the next read,
+/// unless it ends the paste, rejects it. Terminals write a paste in one go, so
+/// a stall this long means the terminator is probably lost. It is also the
+/// spacing of the notice while input is still dropped.
 pub(crate) const PASTE_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long an OSC host reply that an idle flush found unfinished may go
-/// without a byte before the framer stops discarding its remainder. Far above
+/// Quiet time before Ctrl+C ends the wait for a rejected paste. It is above the
+/// gaps inside a paste that still streams over a link, whose remaining lines
+/// would otherwise be typed, and below the time it takes to read the notice.
+pub(crate) const PASTE_RESUME_QUIET: Duration = Duration::from_millis(250);
+
+/// How long an OSC host reply that an idle flush found unfinished, or an
+/// overlong control sequence, may go without a byte before the framer stops
+/// discarding its remainder. Far above
 /// the tens of milliseconds seen between fragments over SSH and tmux, yet short
 /// enough that a reply the link cut off cannot swallow what the user types next.
 /// The check runs when input next arrives: that input is framed normally.
@@ -72,7 +71,9 @@ pub(crate) const MAX_DISCARDED_CONTROL_TAIL_BYTES: usize = 128;
 
 /// Maximum bytes retained for an incomplete CSI sequence.
 ///
-/// Complete sequences are parsed before this bound is applied. The ceiling
-/// accommodates supported key encodings and mouse coordinates while bounding
-/// an unterminated CSI prefix.
-pub(crate) const MAX_INCOMPLETE_CSI_BYTES: usize = 128;
+/// A key report carries its text as decimal code points, so an input method
+/// that commits a paragraph at once takes several thousand bytes. A CSI still
+/// incomplete at this length is discarded through its final byte even when
+/// that byte is already available in the same read, so reads split anywhere
+/// give the same result.
+pub(crate) const MAX_INCOMPLETE_CSI_BYTES: usize = 16 * 1024;

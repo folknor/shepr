@@ -1173,5 +1173,32 @@ async fn observer_preserves_desktop_geometry_and_pins_the_runtime() {
     );
     assert_eq!(server.clients.foreground_client_id(), foreground);
     assert!(!client_is_viewed(&server, client_id));
+
+    // One request from the client that shows the pane, without a read first.
+    // An observer shows nothing, and a refusal writes nothing.
+    let words = |text: &str| Input::Dictation(text.into());
+    assert!(
+        request(
+            &mut server,
+            Some(runtime),
+            ObserverAction::Speak(words("unseen"))
+        )
+        .is_err()
+    );
+    let desktop = ClientId::test_new(4);
+    assert!(
+        server
+            .speak(desktop, &pane_id, &Input::TextCommit("typed".into()))
+            .is_err()
+    );
+    assert!(input.try_recv().is_err());
+    assert!(matches!(
+        server.speak(desktop, &pane_id, &words("shown")),
+        Ok(Observation::Queued)
+    ));
+    assert_eq!(
+        input.try_recv().expect("speech from the shown pane"),
+        Bytes::from_static(b"shown")
+    );
     shutdown_test_runtimes(&mut server);
 }

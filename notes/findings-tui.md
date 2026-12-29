@@ -18,6 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## TUI-038 - Saving sidebar preferences blocks the input loop
+
+shepr-client/src/shell/sidebar/preferences.rs saves on the input and timer path,
+including the wait for the directory lock, so a stalled state mount freezes the
+TUI. Startup can stall on it as well. Moving saves off that path needs ordered
+submission and completion in shell/state.rs and the client loop. Stalled saves,
+short writes and failed cleanup have no regression coverage.
+
 ## TUI-056 - A reopened rename editor can take input meant for the previous one
 
 Native window input in shepr-client/src/shell/window.rs checks the subject of
@@ -25,73 +33,6 @@ the displayed panel, and confirmations and the navigator also carry an identity
 per opening. The rename editor does not. Closing it and reopening it for the
 same target reuses the subject, so input queued for the earlier editor can
 still reach the new one. Found by reading, not observed.
-
-## TUI-009 - An older program copy can overwrite a newer manual copy
-
-**Defect hunt, tui-shell.**
-
-*An older program copy can overwrite a newer manual copy*
-
-High confidence in the ordering race. I did not measure helper latency.
-This is a concurrency observation. The manual specifies coalescing among
-program copies but does not define precedence between producers.
-
-client_loop/dispatch.rs sends program copies to HostEffect::Clipboard.
-clipboard_forwarding.rs has one background worker and a replaceable
-pending slot. Manual copies, including Master F7, instead go through
-HostEffect::Copy synchronously in terminal_host.rs. An older program
-copy can be waiting in the worker when a manual copy completes, then
-run afterward and replace it. The SharedHostWriter mutex serializes
-individual writes but does not order submissions. Local helpers can also
-interleave the clipboard and primary steps and leave different texts,
-contrary to the two-selection behavior in docs/clipboard.md.
-
-Use one ordered owner for both sources. Preserve explicit manual copies
-when coalescing pending program writes. A gated helper can test the order
-without touching a desktop clipboard.
-
-**Hygiene hunt, tui-shell.**
-
-* There are two writers to the same selections. terminal_host.rs HostEffect::
-  Copy synchronously runs the helpers for user actions. HostEffect::Clipboard
-  uses the background worker with one replaceable pending value for all
-  programs. SharedHostWriter serializes terminal bytes only. An older slow
-  helper can finish after a newer F7 copy or set primary between another
-  writer's two helper calls. The user path can also block all events for the
-  helper budget per copy. Give one writer ownership of both selections and
-  helper-to-OSC fallback. Preserve explicit user operations and coalesce
-  background writes within an ordered queue. Test a stalled older write,
-  interleaved selections, replacement and shutdown with fake helpers.
-
-## TUI-010 - Two clients overwrite each other's remembered sidebar
-
-**Defect hunt, tui-shell.**
-
-*Concurrent TUIs overwrite unrelated remembered sidebar changes*
-
-High confidence for clients sharing a preferences path. docs/config.md
-says manual width and collapse changes are remembered when unconfigured
-and the agent sort is always remembered. Start two clients with the same
-defaults. Change the sort in A, then drag the width in B.
-shell/sidebar/preferences.rs::persist_chrome_preferences writes B's entire
-snapshot, including its old or absent sort. On the next launch A's choice
-is gone. These writes need not overlap. The concurrent store test checks
-complete files, which atomic rename provides, but independent edits are
-still lost. Merge only the changed fields under a serialized read and
-replace operation. I did not test separate profile or socket paths.
-
-**Hygiene hunt, tui-shell.**
-
-* Atomic replacement protects complete bytes only. Two TUIs starting on the
-  same socket load the same snapshot. One changes width, the other changes
-  sort and stores its stale width. concurrent_stores_leave_complete_preferences
-  checks only whole records. Merge changed fields under a per-file serialization
-  boundary and test disjoint edits. ConfiguredChrome and without_configured
-  in preferences.rs filter explicit settings on load and store while chrome.rs
-  initial_chrome checks ownership again. Represent configured versus remembered
-  values once and derive persistence from that provenance. docs/config.md
-  describes remembered width, collapse and sort but omits sidebar_section_split.
-  Test a manual split through relaunch and document its scope per local socket.
 
 ## TUI-011 - A sidebar line with no tokens still takes a row
 
@@ -551,34 +492,6 @@ terminal_setup.rs HostMouseMode and HostMouseInputProbe split the applied shepr_
   but register its wake alongside other shell deadlines and test an otherwise
   idle loop. The existing client-clock lints constrain reads, not sample age.
 
-## TUI-038 - Sidebar preferences do unbounded, blocking file IO
-
-**Hygiene hunt, tui-shell.**
-
-* shell/sidebar/preferences.rs load reads an entire file with read_to_string.
-  A huge or nonregular file can exhaust memory or stall startup. store does
-  synchronous directory creation, write and rename from input handlers in
-  input/mouse.rs and navigation/actions.rs. A stalled state mount blocks the
-  loop. Bound reads of this tiny record, require a regular file and serialize
-  writes off the input path. Test oversized state, unavailable storage and
-  stalled saves. The state directory's client-shell/ is the right owner for
-  these files. No other unowned scratch or cache writes found in scope.
-
-* In that file probe_writable uses create_new and cleans up failed writes.
-  store uses fs::write and only cleans up failed renames. A partial failed
-  write leaves a sibling .tmp-PID-sequence file. A stale .write-probe file
-  can refuse a later launch after PID reuse. Store errors usually omit the
-  destination path and persist_chrome_preferences only sets a transient banner.
-  Use one exclusive sibling temporary-file guard with collision retry, cleanup
-  on every failure, destination and stage in the error and a structured log.
-  Keep temporaries beside the client's state for atomic rename. Test a seeded
-  collision, short write, failed cleanup and a directory at the destination
-  (the current probe checks only siblings).
-
-**Design hunt, tui-shell.**
-
-shell/sidebar/preferences.rs persist_chrome_preferences performs create, encode, write and rename on the input or timer path. The immediate, focus-loss and projection-reset paths converge on the same store. Emit a save effect with resolved preferences and keep typed errors through completion. Retain the startup writability probe, configured-value exclusion and atomic replacement. The write-error path can also leave a partial temporary file because cleanup runs only on rename failure. A temporary-file owner can handle both. I would preserve ordering of successive saves.
-
 ## TUI-039 - Old boot notices are kept for the client's lifetime
 
 **Hygiene hunt, tui-shell.**
@@ -676,32 +589,6 @@ High confidence. There are three representations of a live connection in the she
 - MachineEntryHit reduces the displayed offer to actionable in shell/sidebar/layout.rs. handle_machine_entry_click and handle_endpoint_machine_click look up today's action. PinnedLocation::machine_entry and navigation_target_valid require only that some action exists. A formerly passive machine header can now trigger Connect, or a Retry can turn into Connect. WindowAction::Machine checks the specific action. WindowButton's Choice::Go holds an optional WindowTarget, so two offline offers both have None.
 
 Move WindowTarget into shared session vocabulary as a connection identity issued from an online snapshot. Use a separate machine offer containing endpoint and MachineAction. Attach these to the resolved row or share one compact table per frame. Resolve a painted choice against current availability once at activation. Distinguish an agent pane from an arbitrary navigator pane when checking membership. Keep the local reconnect pick and passive status rows explicit. Keep the remote conditional stop check too. shepr-remote/src/server_lifecycle.rs probes and stops by the boot it observes during Restart. That protects the interval after that probe. The confirmation in shell/overlays/confirm_restart.rs currently knows only the endpoint and label.
-
-## TUI-047 - Copy motions and linewise yanks use stale or clipped coordinates
-
-**Design hunt, tui-shell.**
-
-*Copy has two incompatible answers about stale coordinates*
-
-High confidence.
-
-shell/copy/mod.rs surface_presented changes session.rows on a resize or screen switch. shell/copy/keys.rs dispatch_copy_operation and shell/ledger.rs Work::CopySearch carry both flight and rows. apply_copy_search_result checks row validity. Work::CopyMotion carries only flight, pane and origin. apply_copy_motion_target accepts a result if pane and numerical cursor still match. Reflow or a screen switch can leave that origin unchanged while changing the text the result refers to. Both tickets are the same Ticket type, making the two arguments to complete_copy_search swappable.
-
-Use a row-space generation for both motion and search, distinct from operation identity. Separate search cancellation from row-space changes if clearing a prompt should invalidate only searches. A stale answer should finish its own flight and replay eligible queued input without moving the cursor. Mirror shell/copy/tests.rs an_in_flight_search_answered_after_a_resize_finishes_without_applying for motion and for a same-size alternate screen switch.
-
-A second concrete mix-up is linewise copy. shell/view/mod.rs PaneHit has full pane_size and clipped content_rect. shell/copy/mod.rs CopySession.geometry is full, and keys.rs deliberately uses visible_size for cursor movement. shell/navigation/actions.rs request_selection_copy takes the clipped hit width first, falling back to full copy geometry only without a hit. shepr-server/src/app/api/panes/copy.rs pane_selection_text extracts the supplied range. With 100 columns clipped to 60, a one-line yank ends at column 59. The full-width linewise test and the clipped geometry tests in shell/copy/tests.rs exercise these separately. Carry the existing selection shape to extraction or derive the terminal end from the full grid. Give visible bounds and full grid separate accessors with named dimensions. Test a horizontal clip with text beyond the clip.
-
-## TUI-048 - Replayed copy keys use a later keyboard mode
-
-**Design hunt, tui-shell.**
-
-*Preserve the keyboard observation through copy replay*
-
-High confidence in lost provenance. A mode change during the wait is required to see a difference.
-
-shell/input/mod.rs handle_host_input copies ParsedHostInput.keyboard_mode into a mutable shell field. handle_key queues only TerminalKey in shell/copy/pipeline.rs. shell/copy/keys.rs dispatch_queued_copy_input later calls handle_key with the last mode seen by the shell. A queued q followed by an ordinary key can leave Copy and reach a pane. shepr-termio/src/input/lease.rs press_takes_lease treats generated text and unmodified Enter, Tab and Backspace differently under report-all. A later input stamped with a different mode can cause a missing or spurious lease for the replayed press.
-
-Make the queued unit a key plus the reader's HostKeyboardInputMode. Pass it through lease resolution directly. The same issue of representation occurs in events.rs ParsedHostInput, whose independent event and optional pixel data allow a non-mouse event with pixels. handle_host_input silently drops that combination. shell/window.rs native_input manufactures a zero-cell mouse event and temporarily writes primary and pixel context into Pointer. A typed mouse sample can carry cell or pixel coordinates and the optional native primary text together. Keep HostPixelExtent::cell_for_event in shepr-termio as the mapping authority.
 
 ## TUI-049 - Scroll targets are recomputed at four sites without a correction limit
 

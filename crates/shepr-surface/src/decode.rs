@@ -12,7 +12,6 @@ pub enum SurfaceDecodeError {
     MissingBaseline,
     BaselineMismatch,
     PatchBaselineMismatch,
-    MissingMetadata,
     MetadataMismatch,
     UnlistedPane,
     TooManySpans,
@@ -66,7 +65,6 @@ impl std::fmt::Display for SurfaceDecodeError {
             Self::MissingBaseline => f.write_str("surface update without a baseline"),
             Self::BaselineMismatch => f.write_str("surface update does not match its baseline"),
             Self::PatchBaselineMismatch => f.write_str("surface patch does not match its baseline"),
-            Self::MissingMetadata => f.write_str("surface update is missing projection metadata"),
             Self::MetadataMismatch => f.write_str("surface metadata does not match its baseline"),
             Self::UnlistedPane => f.write_str("patch row touches a pane the patch does not list"),
             Self::TooManySpans => f.write_str("surface patch exceeds the span limit"),
@@ -151,30 +149,15 @@ impl<'a> SurfaceBaseline<'a> {
     /// Applies the same patch rule to an update while it is still in its wire form.
     /// Projection updates are not pane patches and are handled by their full metadata.
     pub fn admits_update(&self, update: &SurfaceUpdate) -> Result<(), SurfaceDecodeError> {
-        let derived_panes = if update.meta.is_none() {
-            self.panes
-                .iter()
-                .filter(|pane| {
-                    update
-                        .spans
-                        .iter()
-                        .any(|span| shepr_protocol::row_touches_rect(span, pane.rect))
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let panes = match update.meta.as_ref() {
-            Some(shepr_protocol::SurfaceMeta::Patch(meta)) => &meta.panes,
-            None => &derived_panes,
-            Some(shepr_protocol::SurfaceMeta::Projection(_)) => {
+        let panes = match &update.meta {
+            shepr_protocol::SurfaceMeta::Patch(meta) => &meta.panes,
+            shepr_protocol::SurfaceMeta::Projection(_) => {
                 return Err(SurfaceDecodeError::MetadataMismatch
-                    .with_subject(SurfaceDecodeSubject::from_update(update, None)));
+                    .with_subject(SurfaceDecodeSubject::from_update(update)));
             }
         };
         self.check(&SurfaceTransition::from(update), &update.spans, panes)
-            .map_err(|error| error.with_subject(SurfaceDecodeSubject::from_update(update, None)))
+            .map_err(|error| error.with_subject(SurfaceDecodeSubject::from_update(update)))
     }
 
     fn check(
@@ -305,19 +288,14 @@ struct CellBaseline {
     width: u16,
     height: u16,
     cells: Vec<CellData>,
-    meta: Option<shepr_protocol::SurfaceProjectionMeta>,
+    meta: shepr_protocol::SurfaceProjectionMeta,
 }
 
 impl SurfaceDecodeSubject {
-    /// Names the update's panes, or the baseline's when the update keeps the
-    /// previous metadata.
-    fn from_update(update: &SurfaceUpdate, baseline: Option<&CellBaseline>) -> Self {
-        let panes = match update.meta.as_ref() {
-            Some(shepr_protocol::SurfaceMeta::Projection(meta)) => meta.panes.as_slice(),
-            Some(shepr_protocol::SurfaceMeta::Patch(meta)) => meta.panes.as_slice(),
-            None => baseline
-                .and_then(|base| base.meta.as_ref())
-                .map_or(&[][..], |meta| meta.panes.as_slice()),
+    fn from_update(update: &SurfaceUpdate) -> Self {
+        let panes = match &update.meta {
+            shepr_protocol::SurfaceMeta::Projection(meta) => meta.panes.as_slice(),
+            shepr_protocol::SurfaceMeta::Patch(meta) => meta.panes.as_slice(),
         };
         Self::from_update_header(
             &update.boot_id,
@@ -432,33 +410,31 @@ impl<'a> Baseline<'a> {
             base_surface_revision: self.surface_revision,
             surface_revision: surface.surface_revision,
             projection_revision: surface.projection_revision,
-            meta: Some(
-                if surface.projection_revision == last.projection_revision
-                    && surface.topology().same_topology(&last.topology())
-                    && panes_keep_geometry(&surface.panes, &last.panes)
-                {
-                    // The decoder forwards these panes as the patch's own, so they
-                    // follow its rule: every pane a span touches is listed, as well
-                    // as every pane whose metadata changed.
-                    shepr_protocol::SurfaceMeta::Patch(shepr_protocol::SurfacePatchMeta {
-                        cursor: surface.frame.cursor().cloned(),
-                        panes: surface
-                            .panes
-                            .iter()
-                            .zip(&last.panes)
-                            .filter(|(next, old)| {
-                                next != old
-                                    || spans.iter().any(|span| {
-                                        shepr_protocol::row_touches_rect(span, next.rect)
-                                    })
-                            })
-                            .map(|(next, _)| next.clone())
-                            .collect(),
-                    })
-                } else {
-                    shepr_protocol::SurfaceMeta::from(surface)
-                },
-            ),
+            meta: if surface.projection_revision == last.projection_revision
+                && surface.topology().same_topology(&last.topology())
+                && panes_keep_geometry(&surface.panes, &last.panes)
+            {
+                // The decoder forwards these panes as the patch's own, so they
+                // follow its rule: every pane a span touches is listed, as well
+                // as every pane whose metadata changed.
+                shepr_protocol::SurfaceMeta::Patch(shepr_protocol::SurfacePatchMeta {
+                    cursor: surface.frame.cursor().cloned(),
+                    panes: surface
+                        .panes
+                        .iter()
+                        .zip(&last.panes)
+                        .filter(|(next, old)| {
+                            next != old
+                                || spans
+                                    .iter()
+                                    .any(|span| shepr_protocol::row_touches_rect(span, next.rect))
+                        })
+                        .map(|(next, _)| next.clone())
+                        .collect(),
+                })
+            } else {
+                shepr_protocol::SurfaceMeta::from(surface)
+            },
             spans,
         }
     }
@@ -562,17 +538,23 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// The baseline as a whole surface, for tests that compare it with what
+    /// was encoded. Panics on a baseline `decode` should have refused. The
+    /// client loop and the server never call it: they take decoded messages
+    /// and treat a decode error as the end of the connection.
     pub fn current_surface(&self) -> Option<PaneSurfaceFrame> {
-        let base = self.baseline.as_ref()?;
-        base.meta
-            .clone()?
-            .into_surface(
-                base.boot_id.clone(),
-                base.projection_revision,
-                base.surface_revision,
-                base.cells.clone(),
-            )
-            .ok()
+        self.baseline
+            .as_ref()
+            .map(|base| {
+                base.meta.clone().into_surface(
+                    base.boot_id.clone(),
+                    base.projection_revision,
+                    base.surface_revision,
+                    base.cells.clone(),
+                )
+            })
+            .transpose()
+            .expect("validated surface baseline")
     }
 
     pub fn decode(
@@ -583,111 +565,62 @@ impl Decoder {
             ServerMessage::SurfaceUpdate(update) => {
                 let Some(base) = &mut self.baseline else {
                     return Err(SurfaceDecodeError::MissingBaseline
-                        .with_subject(SurfaceDecodeSubject::from_update(&update, None)));
+                        .with_subject(SurfaceDecodeSubject::from_update(&update)));
                 };
                 if !base.revisions().accepts(&SurfaceTransition::from(&update))
                     || shepr_protocol::FrameGrid::new(&base.cells, base.width, base.height).is_err()
                 {
                     return Err(SurfaceDecodeError::BaselineMismatch
-                        .with_subject(SurfaceDecodeSubject::from_update(&update, Some(base))));
+                        .with_subject(SurfaceDecodeSubject::from_update(&update)));
                 }
                 // Compact metadata makes retained topology explicit. Do not clone or
                 // compare the baseline hyperlink table on a terminal dirty-row update.
-                if !matches!(
-                    &update.meta,
-                    Some(shepr_protocol::SurfaceMeta::Projection(_))
-                ) && update.projection_revision == base.projection_revision
-                {
-                    let Some(previous) = base.meta.as_mut() else {
-                        return Err(SurfaceDecodeError::MissingMetadata.with_subject(
-                            SurfaceDecodeSubject::from_update_header(
-                                &update.boot_id,
-                                update.projection_revision,
-                                update.surface_revision,
-                                &[],
-                            ),
-                        ));
-                    };
-                    let compact = match update.meta {
-                        Some(shepr_protocol::SurfaceMeta::Patch(meta)) => meta,
-                        None => shepr_protocol::SurfacePatchMeta {
-                            cursor: previous.frame.cursor.clone(),
-                            panes: previous
-                                .panes
-                                .iter()
-                                .filter(|pane| {
-                                    update.spans.iter().any(|span| {
-                                        shepr_protocol::row_touches_rect(span, pane.rect)
-                                    })
-                                })
-                                .cloned()
-                                .collect(),
-                        },
-                        // The compact branch excludes projection metadata. Keep
-                        // the exhaustive fallback attributable if that guard changes.
-                        Some(shepr_protocol::SurfaceMeta::Projection(meta)) => {
+                let mut meta = match update.meta {
+                    shepr_protocol::SurfaceMeta::Projection(meta) => meta,
+                    shepr_protocol::SurfaceMeta::Patch(compact) => {
+                        if update.projection_revision != base.projection_revision {
                             return Err(SurfaceDecodeError::MetadataMismatch.with_subject(
                                 SurfaceDecodeSubject::from_update_header(
                                     &update.boot_id,
                                     update.projection_revision,
                                     update.surface_revision,
-                                    &meta.panes,
+                                    &compact.panes,
                                 ),
                             ));
                         }
-                    };
-                    let patch = PaneSurfacePatch {
-                        boot_id: update.boot_id,
-                        projection_revision: update.projection_revision,
-                        base_surface_revision: update.base_surface_revision,
-                        surface_revision: update.surface_revision,
-                        rows: update.spans,
-                        panes: compact.panes,
-                        cursor: compact.cursor,
-                    };
-                    SurfaceBaseline {
-                        revisions: Baseline::new(
-                            &base.boot_id,
-                            base.projection_revision,
-                            base.surface_revision,
-                        ),
-                        cells: &base.cells,
-                        width: base.width,
-                        height: base.height,
-                        hyperlinks: previous.frame.hyperlinks(),
-                        panes: &previous.panes,
-                    }
-                    .admits(&patch)?;
-                    apply_admitted_patch(&mut base.cells, base.width, &mut previous.panes, &patch);
-                    previous.frame.cursor.clone_from(&patch.cursor);
-                    base.surface_revision = patch.surface_revision;
-                    return Ok(DecodedServerMessage::PaneSurfacePatch(patch));
-                }
-                let mut meta = match update.meta {
-                    Some(shepr_protocol::SurfaceMeta::Projection(meta)) => meta,
-                    Some(shepr_protocol::SurfaceMeta::Patch(_)) => {
-                        return Err(SurfaceDecodeError::MetadataMismatch.with_subject(
-                            SurfaceDecodeSubject::from_update_header(
-                                &update.boot_id,
-                                update.projection_revision,
-                                update.surface_revision,
-                                &[],
+                        let previous = &mut base.meta;
+                        let patch = PaneSurfacePatch {
+                            boot_id: update.boot_id,
+                            projection_revision: update.projection_revision,
+                            base_surface_revision: update.base_surface_revision,
+                            surface_revision: update.surface_revision,
+                            rows: update.spans,
+                            panes: compact.panes,
+                            cursor: compact.cursor,
+                        };
+                        SurfaceBaseline {
+                            revisions: Baseline::new(
+                                &base.boot_id,
+                                base.projection_revision,
+                                base.surface_revision,
                             ),
-                        ));
-                    }
-                    None => match base.meta.clone() {
-                        Some(meta) => meta,
-                        None => {
-                            return Err(SurfaceDecodeError::MissingMetadata.with_subject(
-                                SurfaceDecodeSubject::from_update_header(
-                                    &update.boot_id,
-                                    update.projection_revision,
-                                    update.surface_revision,
-                                    &[],
-                                ),
-                            ));
+                            cells: &base.cells,
+                            width: base.width,
+                            height: base.height,
+                            hyperlinks: previous.frame.hyperlinks(),
+                            panes: &previous.panes,
                         }
-                    },
+                        .admits(&patch)?;
+                        apply_admitted_patch(
+                            &mut base.cells,
+                            base.width,
+                            &mut previous.panes,
+                            &patch,
+                        );
+                        previous.frame.cursor.clone_from(&patch.cursor);
+                        base.surface_revision = patch.surface_revision;
+                        return Ok(DecodedServerMessage::PaneSurfacePatch(patch));
+                    }
                 };
                 if meta.frame.width() != base.width || meta.frame.height() != base.height {
                     return Err(SurfaceDecodeError::MetadataMismatch.with_subject(
@@ -702,8 +635,8 @@ impl Decoder {
                 // When topology and hyperlink indices are stable, forward an
                 // internal patch so the client shell can update only touched
                 // cells. Validate everything before changing the baseline.
+                let previous = &base.meta;
                 if update.projection_revision == base.projection_revision
-                    && let Some(previous) = &base.meta
                     && meta.topology().same_topology(&previous.topology())
                     && panes_keep_geometry(&meta.panes, &previous.panes)
                 {
@@ -744,7 +677,7 @@ impl Decoder {
                     .admits(&patch)?;
                     apply_admitted_patch(&mut base.cells, base.width, &mut meta.panes, &patch);
                     meta.frame.cursor.clone_from(&patch.cursor);
-                    base.meta = Some(meta);
+                    base.meta = meta;
                     base.surface_revision = patch.surface_revision;
                     return Ok(DecodedServerMessage::PaneSurfacePatch(patch));
                 }
@@ -816,7 +749,7 @@ impl Decoder {
                             ),
                         )
                     })?;
-                base.meta = Some(meta);
+                base.meta = meta;
                 base.projection_revision = surface.projection_revision;
                 base.surface_revision = surface.surface_revision;
                 return Ok(DecodedServerMessage::Wire(ServerMessage::PaneSurface(
@@ -837,29 +770,27 @@ impl Decoder {
             })?;
             // An existing baseline is overwritten in place to keep its cell
             // buffer; only the first surface allocates one.
-            let base = self.baseline.get_or_insert_with(|| CellBaseline {
-                boot_id: surface.boot_id.clone(),
-                projection_revision: ProjectionRevision::default(),
-                surface_revision: SurfaceRevision::default(),
-                width: 0,
-                height: 0,
-                cells: Vec::new(),
-                meta: None,
-            });
-            base.boot_id.clone_from(&surface.boot_id);
-            base.projection_revision = surface.projection_revision;
-            base.surface_revision = surface.surface_revision;
-            base.width = surface.frame.width();
-            base.height = surface.frame.height();
+            let mut cells = self
+                .baseline
+                .take()
+                .map_or_else(Vec::new, |base| base.cells);
             // Same-size baselines reuse each cell's symbol allocation.
             let source = surface.frame.cells();
-            if base.cells.len() == source.len() {
-                base.cells.clone_from_slice(source);
+            if cells.len() == source.len() {
+                cells.clone_from_slice(source);
             } else {
-                base.cells.clear();
-                base.cells.extend_from_slice(source);
+                cells.clear();
+                cells.extend_from_slice(source);
             }
-            base.meta = Some(surface.into());
+            self.baseline = Some(CellBaseline {
+                boot_id: surface.boot_id.clone(),
+                projection_revision: surface.projection_revision,
+                surface_revision: surface.surface_revision,
+                width: surface.frame.width(),
+                height: surface.frame.height(),
+                cells,
+                meta: surface.into(),
+            });
         }
         Ok(DecodedServerMessage::Wire(message))
     }
@@ -970,7 +901,10 @@ mod tests {
             projection_revision: patch.projection_revision,
             base_surface_revision: patch.base_surface_revision,
             surface_revision: patch.surface_revision,
-            meta: None,
+            meta: shepr_protocol::SurfaceMeta::Patch(shepr_protocol::SurfacePatchMeta {
+                cursor: None,
+                panes: patch.panes.clone(),
+            }),
             spans: patch.rows.clone(),
         };
         assert!(
@@ -1012,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_metadata_derives_panes_touched_by_spans() {
+    fn patch_metadata_carries_panes_touched_by_spans() {
         let mut first = surface();
         let pane = pane(shepr_protocol::SurfaceRect {
             x: 0,
@@ -1031,7 +965,10 @@ mod tests {
             surface_revision: crate::test_counters::surface(2),
             base_projection_revision: first.projection_revision,
             projection_revision: first.projection_revision,
-            meta: None,
+            meta: shepr_protocol::SurfaceMeta::Patch(shepr_protocol::SurfacePatchMeta {
+                cursor: None,
+                panes: vec![pane.clone()],
+            }),
             spans: vec![PaneSurfacePatchRow {
                 x: 0,
                 y: 0,
@@ -1118,7 +1055,7 @@ mod tests {
             surface_revision: crate::test_counters::surface(2),
             base_projection_revision: crate::test_counters::projection(1),
             projection_revision: crate::test_counters::projection(2),
-            meta: None,
+            meta: shepr_protocol::SurfaceMeta::from(&first),
             spans: vec![PaneSurfacePatchRow {
                 x: 1,
                 y: 0,
@@ -1154,7 +1091,10 @@ mod tests {
             surface_revision: crate::test_counters::surface(2),
             base_projection_revision: crate::test_counters::projection(1),
             projection_revision: crate::test_counters::projection(1),
-            meta: None,
+            meta: shepr_protocol::SurfaceMeta::Patch(shepr_protocol::SurfacePatchMeta {
+                cursor: None,
+                panes: Vec::new(),
+            }),
             spans: Vec::new(),
         };
         let error = decoder
@@ -1187,7 +1127,10 @@ mod tests {
             surface_revision: crate::test_counters::surface(2),
             base_projection_revision: crate::test_counters::projection(1),
             projection_revision: crate::test_counters::projection(1),
-            meta: None,
+            meta: shepr_protocol::SurfaceMeta::Patch(shepr_protocol::SurfacePatchMeta {
+                cursor: None,
+                panes: Vec::new(),
+            }),
             spans: vec![PaneSurfacePatchRow {
                 x: 0,
                 y: 0,
@@ -1273,7 +1216,7 @@ mod tests {
             &first,
         );
         assert!(
-            matches!(&update.meta, Some(shepr_protocol::SurfaceMeta::Patch(meta)) if meta.panes.len() == 1)
+            matches!(&update.meta, shepr_protocol::SurfaceMeta::Patch(meta) if meta.panes.len() == 1)
         );
         let mut bad = update.clone();
         bad.spans[0].cells[0].hyperlink = Some(1);

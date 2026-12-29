@@ -45,14 +45,19 @@ struct Submission {
     expected: Option<String>,
 }
 
+/// Whether `text` can be sent to an agent. Master asks before it shows a
+/// proposal, so nothing is approved that the send would refuse.
+pub(super) fn valid_prompt(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= DRIVE_PROMPT_BYTES
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
 impl Submission {
     fn new(text: &str) -> Result<Self, ApiError> {
-        if text.trim().is_empty()
-            || text.len() > DRIVE_PROMPT_BYTES
-            || text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-        {
+        if !valid_prompt(text) {
             return Err(invalid("expected nonempty prompt within byte limit"));
         }
         let id = identifier()?;
@@ -312,7 +317,7 @@ impl App {
             .pane(pane)
             .expect("just committed workspace")
             .public_id();
-        self.drive_read(&public.to_string())
+        self.drive_status(&public.to_string(), false)
     }
 
     /// The session the pane's agent last reported. Not only hook authority:
@@ -332,6 +337,10 @@ impl App {
     }
 
     pub(crate) fn drive_read(&self, raw: &str) -> ApiResult {
+        self.drive_status(raw, true)
+    }
+
+    fn drive_status(&self, raw: &str, include_reply: bool) -> ApiResult {
         let (pane_id, pane) = self.json_pane_with_id(raw)?;
         let terminal = self
             .state
@@ -392,7 +401,9 @@ impl App {
             } else {
                 Acceptance::Unknown
             },
-            last_reply: session.and_then(|s| s.reply.clone()),
+            last_reply: session
+                .filter(|_| include_reply)
+                .and_then(|s| s.reply.clone()),
         }))
     }
 
@@ -405,7 +416,7 @@ impl App {
         {
             return Err(invalid("pane is waiting for a restore choice"));
         }
-        let ResponseResult::Drive(status) = self.drive_read(&params.pane_id)? else {
+        let ResponseResult::Drive(status) = self.drive_status(&params.pane_id, false)? else {
             unreachable!()
         };
         if status.offer.as_ref() != Some(&params.offer) {
@@ -421,7 +432,7 @@ impl App {
         tx.send(submission.message())
             .map_err(|_| invalid("offer expired"))?;
         session.submission = Some(submission);
-        self.drive_read(&params.pane_id)
+        self.drive_status(&params.pane_id, false)
     }
 
     pub(super) fn drive_observe(&mut self, report: DriveObservation) -> ApiResult {
@@ -824,10 +835,15 @@ mod tests {
         let public = app.state.pane(pane).expect("pane").public_id().to_string();
         session.launch = DriveLaunch::Started;
         session.origin = Some(session.submission.as_ref().expect("launch").id.clone());
+        session.reply = Some("x".repeat(150 * 1024));
         app.drive.0.insert(pane, session);
         app.state
             .terminal_mut(pane)
             .set_detected_state(Some(Agent::Codex), shepr_agent::AgentState::Idle);
+        let ResponseResult::Drive(sent) = app.drive_status(&public, false).expect("send") else {
+            panic!("expected send status")
+        };
+        assert!(sent.submission.is_some() && sent.last_reply.is_none());
         let ResponseResult::Drive(status) = app.drive_read(&public).expect("read") else {
             panic!("expected drive status")
         };

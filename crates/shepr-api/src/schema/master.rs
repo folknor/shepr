@@ -329,11 +329,17 @@ pub enum IssueState {
 }
 
 impl BzTool {
+    /// Whether the operation changes the tracker. Such a change needs approval,
+    /// and its failure leaves the result unknown.
     pub fn writes(&self) -> bool {
-        matches!(
-            self,
-            Self::New { .. } | Self::Comment { .. } | Self::Close { .. } | Self::Reopen { .. }
-        )
+        match self {
+            Self::Projects {} | Self::List { .. } | Self::Search { .. } | Self::Show { .. } => {
+                false
+            }
+            Self::New { .. } | Self::Comment { .. } | Self::Close { .. } | Self::Reopen { .. } => {
+                true
+            }
+        }
     }
 
     fn description(&self) -> (String, Option<&str>) {

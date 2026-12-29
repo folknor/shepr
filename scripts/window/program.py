@@ -208,7 +208,7 @@ elif name in ("claude", "codex"):
 elif name == "login":
     if scene["external"] == "failed":
         sys.exit(1)
-    print("fixture-external")
+    print("fixture-external-0000000000000000")
 elif name == "terminal":
     for i in range(scene.get("lines", 80)):
         print(f"\033[38;5;{i % 256}m{i:04}   \u6771\u4eac  bl\u00e5b\u00e6r   \U0001f600\033[0m")

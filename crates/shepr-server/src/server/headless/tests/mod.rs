@@ -32,8 +32,8 @@ mod surface_delta;
 mod surface_interest;
 
 /// The pane entries a surface update's metadata carries, whichever variant it is.
-fn meta_panes(meta: &Option<shepr_protocol::SurfaceMeta>) -> &[shepr_protocol::PaneSurfacePane] {
-    match meta.as_ref().expect("metadata") {
+fn meta_panes(meta: &shepr_protocol::SurfaceMeta) -> &[shepr_protocol::PaneSurfacePane] {
+    match meta {
         shepr_protocol::SurfaceMeta::Projection(meta) => &meta.panes,
         shepr_protocol::SurfaceMeta::Patch(meta) => &meta.panes,
     }

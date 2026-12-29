@@ -88,6 +88,7 @@ pub(in crate::shell) struct ChromeLayout {
     collapsed: Chrome<bool>,
     split: Chrome<SectionSplit>,
     bounds: shepr_config::SidebarBounds,
+    pub(super) last_saved: ClientChromePreferences,
     configured_width: Chrome<shepr_config::SidebarWidth>,
 }
 
@@ -96,6 +97,7 @@ impl ChromeLayout {
         let preferences = &config.preferences;
         let initial = config.initial_chrome();
         Self {
+            last_saved: preferences.clone(),
             width: initial.width,
             collapsed: initial.collapsed,
             split: initial.split,

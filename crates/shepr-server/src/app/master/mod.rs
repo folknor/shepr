@@ -442,7 +442,7 @@ impl Service {
                 text,
                 accounts,
             } => {
-                if text.trim().is_empty() || text.len() > 16384 {
+                if text.trim().is_empty() || text.len() > shepr_api::MAX_MASTER_ORDER_BYTES {
                     return Ok(invalid("invalid order"));
                 }
                 if conversation.state == State::Blocked {
@@ -558,6 +558,27 @@ impl Service {
                 .find_map(|a| turn.routes.missing(a))
         {
             return self.advance(Event::Answer { text });
+        }
+        if let Event::Running { action } | Event::Approval { action } = &event {
+            let proposed = std::iter::once(action).chain(&orders);
+            if proposed.clone().any(|a| match a {
+                Action::Start { .. } | Action::Prompt { .. } => !policy::valid_send(a),
+                Action::Project { project, .. } => {
+                    !shepr_config::projects::valid_project_name(project)
+                }
+                _ => false,
+            }) {
+                return self.advance(Event::Fault {
+                    message: "Expected valid project names and nonblank drive prompts within the byte limit, with only tabs and newlines as controls.".into(),
+                });
+            }
+            if !orders.is_empty()
+                && !Self::fits(&self.history, std::iter::once(action).chain(&orders))
+            {
+                return self.advance(Event::Fault {
+                    message: "The proposed sends and receipt waits exceed the remaining action budget. Ask for a smaller batch.".into(),
+                });
+            }
         }
         let mut plan = turn.pending.take();
         if plan.is_none()
@@ -675,7 +696,36 @@ impl Service {
                 turn.orders.is_some(),
             );
         }
+        if let Event::Running { action } | Event::Approval { action } = &event
+            && self.turn.orders.is_some()
+            && !Self::fits(&self.history, std::iter::once(action))
+        {
+            // The event can be the lookup for a send that waits behind it.
+            let next = self.turn.pending.take().unwrap_or_else(|| event.clone());
+            let rest = self.turn.orders.take().unwrap_or_default();
+            for order in std::iter::once(&next).chain(rest.iter().rev()) {
+                self.history
+                    .record(skipped(order, "The action limit was reached."))?;
+            }
+        }
         self.advance(event)
+    }
+
+    // A batch is admitted by its sends and waits alone. Lookups it needs on the
+    // way are not reserved, so they can use up the steps and leave the last
+    // sends unsent. Accepted: which lookups are needed is known only as the
+    // batch runs. One listing serves every start on its machine, and one may
+    // already be in the turn, so reserving for each send would refuse batches
+    // that finish. Stopping partway is safe. Each send has its receipt before
+    // the next, and `complete` records every unsent one for the owner.
+    fn fits<'a>(history: &History, actions: impl Iterator<Item = &'a Action>) -> bool {
+        let cost: usize = actions
+            .map(|action| match action {
+                Action::Start { .. } | Action::Prompt { .. } => 2,
+                _ => 1,
+            })
+            .sum();
+        history.attempts() + cost <= MASTER_STEPS
     }
 
     fn advance(&mut self, event: Event) -> io::Result<()> {
@@ -683,13 +733,7 @@ impl Service {
         // reserves the next slot for its implicit wait.
         let event = match &event {
             Event::Running { action } | Event::Approval { action }
-                if self.history.attempts()
-                    + 1
-                    + usize::from(matches!(
-                        action,
-                        Action::Start { .. } | Action::Prompt { .. }
-                    ))
-                    > MASTER_STEPS =>
+                if !Self::fits(&self.history, std::iter::once(action)) =>
             {
                 Event::Fault {
                     message: "I reached the action limit for this message. Check what ran before asking for the rest.".into(),
@@ -703,7 +747,6 @@ impl Service {
             self.turn.draft = None;
         }
         let check_projects = matches!(event, Event::Report { .. })
-            && self.history.attempts() < MASTER_STEPS
             && matches!(self.history.last(),Some(Event::Running{action}) if policy::accepted(action,&event) || matches!(action,Action::Project{..}));
         let wait = match self.history.last() {
             Some(Event::Running { action }) => policy::wait(action, &event),
@@ -717,14 +760,18 @@ impl Service {
         }
         self.history.record(event)?;
         if let Some(action) = wait {
-            self.history.record(Event::Running { action })?;
+            return self.advance(Event::Running { action });
         }
         if check_projects
             && self.turn.routes.can_preview()
             && let Some(project) = policy::preview(&self.history.context()?)
         {
-            self.history
-                .record(policy::invoke(project, self.location.strict))?;
+            if Self::fits(&self.history, std::iter::once(&project)) {
+                return self.advance(policy::invoke(project, self.location.strict));
+            }
+            self.history.record(Event::Advisory {
+                text: "Action limit reached. Remaining project freshness checks skipped.".into(),
+            })?;
         }
         if self.history.summary().state != State::Working {
             return Ok(());
@@ -766,6 +813,7 @@ impl Service {
             self.history.summary().revision,
         );
 
+        let remaining = MASTER_STEPS.saturating_sub(self.history.attempts());
         self.job = Some(Box::pin(async move {
             let call = async {
                 if let Some(Event::Running { action }) = context.last() {
@@ -779,7 +827,7 @@ impl Service {
                         return Err(io::Error::from(io::ErrorKind::Interrupted));
                     }
                     let labels = routes.labels()?;
-                    let mut extra = serde_json::json!({});
+                    let mut extra = serde_json::json!({"actions_remaining":remaining});
                     if let Some(readings) = readings {
                         readings.attach(&mut extra, &labels, resume.is_none());
                         if extra.get("limits").is_some() {
@@ -883,6 +931,11 @@ fn model_input(
             }
         }
         rows.push(row);
+    }
+    if let Some(row) = rows.last_mut()
+        && let Some(remaining) = extra.get("actions_remaining")
+    {
+        row["actions_remaining"] = remaining.clone();
     }
     Ok(serde_json::to_string(&rows)?)
 }

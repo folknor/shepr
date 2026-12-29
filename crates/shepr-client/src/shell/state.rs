@@ -231,8 +231,7 @@ pub(crate) struct ClientShellState {
     /// Stored copy cursor state can survive while the Copy input mode is parked.
     pub(in crate::shell) copy: Option<CopySession>,
     pub(in crate::shell) input_leases: ClientInputLeases,
-    /// Keyboard protocol confirmed for the current host input event. The
-    /// reader stamps each event before it enters the client loop queue.
+    /// Default for synthetic input. Host keys carry their own reader snapshot.
     pub(in crate::shell) host_keyboard_mode: shepr_termio::input::HostKeyboardInputMode,
     pub(in crate::shell) notices: crate::shell::notices::Notices,
     pub(in crate::shell) outer_focused: Option<bool>,

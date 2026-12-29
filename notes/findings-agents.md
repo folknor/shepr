@@ -45,26 +45,6 @@ That includes a parse error in the content left after the managed block is
 removed, so the reason is lost at that point. The registry validates the
 original TOML separately. Found by reading, not observed.
 
-## AGT-012 - A window shortcut can be accepted but impossible to press
-
-**Defect hunt, agents-host.**
-
-*Window validation accepts a shortcut the GUI cannot produce*
-
-High confidence. docs/config.md applies the same modifier syntax including Hyper to both tables. shepr-config/keybinds.rs parses Hyper and keybinds/window.rs accepts it, so `[window_keys]` with `reset_layout = "hyper+l"` replaces the working default. shepr-gui/input.rs modifiers emits only Control, Shift, Alt and Super. shepr-term/key/mod.rs KeyChord matching preserves Hyper in the canonical identity. No keystroke through that converter can invoke this binding, including the recovery action needed when Lua fails. Reject unsupported modifiers in the window table or carry them through the input path. The TUI has a separate input path.
-
-## AGT-013 - The pane resize comment contradicts its behaviour
-
-**Defect hunt, agents-host.**
-
-- High confidence. shepr-core/layout.rs TileLayout::resize_pane says positive delta grows the pane. In a two-column layout, resizing the left pane left uses the right divider and reduces its ratio. resize_outer_edges_shrink_focused_pane explicitly expects this. Describe directional divider movement and the opposite-edge fallback in the API comment. The test supports keeping the behavior.
-
-## AGT-014 - The guide promises uppercase shortcuts beyond ASCII
-
-**Defect hunt, agents-host.**
-
-- High confidence. docs/config.md says uppercase letters denote Shift after allowing non-ASCII characters. shepr-config/keybinds.rs parse_key_chord and shepr-term/key/mod.rs CanonicalKey apply that rule only to ASCII. For example U+00C5 and Shift plus U+00E5 are distinct bindings. Document the ASCII restriction.
-
 ## AGT-017 - Agent config directories are resolved by several different rules
 
 **Hygiene hunt, agents-host.**
@@ -280,18 +260,6 @@ Generate shared action identities and window defaults from the existing rows, pl
 shepr-core/src/env.rs env_vocabulary declares names and pane policy. EnvVar::kind classifies them separately. resolve_flag, resolve_present, resolve_text, resolve_path and resolve_os accept any EnvVar and assert the category at runtime. For example AgentDescriptor.config_dir_override accepts a presence key and integration/env.rs IntegrationEnvironment::capture will ask read_path about it. Absolute and selector paths also lose their proof through EnvValue::Text and PathBuf. No current wrong-kind call established.
 
 Generate typed key constants and the erased iterable registry from the same declaration. Constrain config_dir_override to path keys. Return AbsolutePath for absolute inputs, keep the empty selector refusal and retain raw OsString for byte-preserving inputs. Keep one pure resolver for production and fixtures. Derive Hash on EnvRefusal and EnvError so shepr-git/src/lib.rs GitConfigEnvironmentError does not have to enumerate core's refusal variants and reproduce equality by hand.
-
-## AGT-040 - An environment error gives advice that fails
-
-**Hygiene hunt, agents-host.**
-
-- **Misleading environment error.** core/env.rs EnvError::fmt tells every SurroundingWhitespace caller that an empty value equals unset. For SheprSocketPath, resolve explicitly refuses empty selectors. Following the message triggers a second refusal. Derive remediation from EnvKind, test both padded and empty selectors. The diagnostic also echoes the entire padded value. Bound or omit it, especially for user paths. The raw token variables do not pass through this formatter.
-
-## AGT-041 - Two unused public helpers
-
-**Hygiene hunt, agents-host.**
-
-- **Two unused public methods.** Repository-wide identifier search found only declarations of core/pathutil.rs expand_tilde_path and config/validated.rs Setting::into_value. The live path helper is expand_tilde_path_with_home. The private expand_tilde_path_from remains exercised by tests, so those tests can keep testing a parallel implementation after its production caller disappears. Move coverage to the live helper and remove both unused APIs if external consumers are out of scope. Extend scripts/check_dead_test_helpers.py's approach to a review list of unreachable public workspace API, allowing macro uses and entry points. A spelling search cannot prove absence of external callers.
 
 ## AGT-042 - Pane ids come from a process global that can panic
 

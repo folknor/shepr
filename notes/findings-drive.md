@@ -63,20 +63,6 @@ Medium confidence on practical impact, high on mechanism. `crates/shepr-api/src/
 
 - API/client.rs request_value_on_stream_until sets a relative write timeout once, ignores InvalidInput from setting it and then write_request uses write_all twice and flush. API/server/api_service.rs write_text_line similarly uses per-write SO_SNDTIMEO. Repeated partial progress can outlive the advertised overall deadline, and the ignored option error leaves no write bound. The client read side already uses LocalStreamDeadlineReader. Use an absolute-deadline writer as in crates/shepr-platform/src/client_stream.rs, including refusal and newline. Test slow readers making partial progress and option failure. I did not measure actual socket capacity or provoke kernel errors.
 
-## DRV-012 - A single project preview does the work of the whole inventory
-
-**Defect hunt, drive-api.**
-
-- `src/cli/drive.rs::local` enriches every project before retaining one for project preview. It also finishes the entire local inventory before starting any remote list calls. An unrelated stalled mount or blocking read of a project manifest can hold up all rows. The CLI has no local inventory deadline. Prefer resolving the requested entry first and isolating enrichment from machine discovery. This is a performance and availability observation, not a claim that all filesystem reads have a documented deadline.
-
-**Hygiene hunt, drive-api.**
-
-- inventory enriches every present project even in src/cli/drive.rs local Project, which only afterwards retains one entry. machines, fleet and global profiles remain for all projects. Catalog::local even for a plain start stats the entire root and registered paths. read_to_string, workspace member expansion, directory enumeration, package maps and resulting JSON have no local size or elapsed bound. A slow unrelated mount, FIFO manifest or large tree can stall a local command. drive list runs its local row before remote fanout. Split index, targeted resolution and optional enrichment, with explicit file, entry and aggregate limits, bounded blocking work and incomplete results. Test unrelated stalled project, large files, partial list and catalog overflow. The asynchronous profile lane protects the server loop only.
-
-**Design hunt, drive-api.**
-
-Keep program prediction in a separate enrichment module. src/cli/drive.rs local(Project) currently calls inventory on every present project before retaining one entry. An unrelated slow checkout can delay a single directory check. It still serializes all fleet data and global profiles. Enrich just the selected entry. A concrete prediction bug in expand is that pattern ab*bc accepts directory abc because starts_with and ends_with overlap. Require length at least the sum of both literal lengths. I did not compare the rest of this partial Cargo/brokkr interpreter to those tools. Preserve Unknown for unsupported constructs.
-
 ## DRV-013 - Profiled and plain starts take different dispatch paths
 
 **Defect hunt, drive-api.**
@@ -125,16 +111,6 @@ Use ProjectName for the target lookup and a resolved project carrying key, absol
 **Hygiene hunt, drive-api.**
 
 - No profile bypasses profile_args entirely, including approval, summary and sandbox switches. docs/drive.md says omission uses agent defaults, then describes Codex as taking read-only by default and never approval. Qualify the latter as profiled launches. Pin separate argv fixtures for bare, profiled default and workspace-write. Keep profile defaults out of a second prose-only policy.
-
-## DRV-017 - Profile starts share the name service's lanes and errors
-
-**Hygiene hunt, drive-api.**
-
-- Profile work shares the name service's eight lanes and NAME_LOOKUP_TIMEOUT (3 seconds). names.rs Service::lane and lookup collapse saturation, poisoned lock, spawn failure, timeout and dropped work to unavailable. profile_start maps this to InvalidRequest like bad settings. A slow mount can occupy a lane beyond the timeout by design. Keep that bound, distinguish transient infrastructure failures from bad input, and give launch its own explicit budget or document the coupling. Inject a blocked reader, a full lane table and a spawn error. Keep refusal before launch distinguishable from unknown delivery.
-
-**Hygiene hunt, voice.**
-
-- **Profile starts compete with dictation.** N profile_start uses the same eight-key map and three-second lookup wrapper as vocabulary refresh. Eight slow unrelated directories can refuse a launch as InvalidRequest "Profile lookup unavailable". Poisoning, capacity, spawn failure, worker death and timeout all collapse through .ok() and Option. name_query similarly returns Unavailable and unknown ["names"]. Separate launch and speech admission, distinguish refusal from malformed parameters, and emit bounded reason counts without prompts. Test launch amid saturated name reads and channel loss. Holding the owned lane guard across blocking work is deliberate for quarantine, and the cache mutex itself is released before IO.
 
 ## DRV-018 - Launch failures lose their stage and cause
 
@@ -236,20 +212,6 @@ shepr-integration/src/templates/decoders/claude.gate.sh and claude.py decide whe
 **Hygiene hunt, drive-api.**
 
 - drive_common.py serializes the whole reply with default JSON ASCII escaping. A large non-ASCII reply can exceed the 1 MiB protocol request cap and lose the receipt and offer too. Codex must first fit its event in a single exec argument, including prior input messages. That host-dependent limit can fail before Python starts. Bound optional reply separately before encoding, preserve exact receipt, report truncation and test encoded byte size. A missing notify invocation requires external agent evidence. server/limits.rs MASTER_OUTPUT is 128 KiB for the entire CLI result, so even a valid smaller observation can fail on the next hop.
-
-## DRV-029 - A long previous reply can cost a follow-up its submission id
-
-**Design hunt, drive-api.**
-
-*Give each send a small, independent answer*
-
-High confidence. In server/app/drive.rs, drive_prompt takes the offer, sends the tagged message, installs the new submission and returns drive_read. That read clones session.reply, which can still be the preceding turn's entire answer. Start also returns a read. Every wait polls the same read. api/schema/drive.rs explicitly allows last_reply to predate submission.
-
-There is a concrete size mismatch. integration/drive.py puts last_assistant_message in drive.observe. The initial line cap in api/limits.rs and shepr-protocol/src/limits.rs is 1 MiB. A 150 KiB plain ASCII Claude reply fits easily. There is no smaller cap at Session. src/cli/drive.rs Report::render serializes the full DriveStatus. server/app/master/process.rs drive reads at most MASTER_OUTPUT plus one byte, rejecting anything above 128 KiB before extracting the link or parsing any fields. Even Show removes the reply and offer only after that check. A successful follow-up after that reply can lose the only answer naming the new submission. A wait can lose an exact positive receipt alongside a large new reply. No transport fault is needed. I have not measured typical agent output sizes.
-
-Introduce separate results for submission, receipt observation and pane inspection. Return the pane, original launch id where applicable, new submission id, launch state and any required profile facts on a send. Ask for the exact submission when polling and return a bounded result even when another submission superseded it. Keep the full reply available on explicit read. Give the Master adapter an explicit bounded projection for large evidence with an omission or truncation indicator. Select the Show projection before serialization. Preserve the human CLI fields where desired by projecting separately. Never recover a lost id by resending. Test with a previous reply and a current reply each larger than MASTER_OUTPUT, including JSON escaping.
-
-This also removes a type hole. In src/cli/drive.rs local, any DriveList result can satisfy a Start or Wait, and a Drive result can satisfy List. api/client.rs checks the envelope id, but every drive request uses "cli:drive". There is no method/result check here beyond that broad match. Model each operation with its expected answer, as ping_until and server_summary_until already do. Have app methods return domain results and wrap them in ResponseResult at dispatch. There is no reason for drive_prompt to destructure a ResponseResult from drive_read with unreachable!().
 
 ## DRV-030 - What is known about a delivery is decided in several places
 

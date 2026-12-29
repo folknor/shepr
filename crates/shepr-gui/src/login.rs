@@ -231,7 +231,7 @@ async fn forward_questions(
 impl Dialog {
     fn key(&self, key: &str, held: bool) -> Option<bool> {
         match key {
-            "escape" => Some(false),
+            "escape" if !held => Some(false),
             "enter" | "return" if self.kind == Kind::Secret && !held => Some(true),
             _ => None,
         }
@@ -243,7 +243,7 @@ impl Dialog {
     // way to Master. Log in can be chosen again, sent words cannot return.
     fn key_with(&self, key: &str, held: bool, voice: &mut crate::voice::Dictation) -> Option<bool> {
         let accept = self.key(key, held)?;
-        if key == "escape" && !held {
+        if key == "escape" {
             voice.interrupted();
         }
         Some(accept)
@@ -440,7 +440,7 @@ mod tests {
         let live = [voice.test_wake(), voice.test_wake()];
         assert_eq!(prompt.key_with("a", false, &mut voice), None);
         // The repeat of an Escape pressed before the prompt appeared.
-        assert_eq!(prompt.key_with("escape", true, &mut voice), Some(false));
+        assert_eq!(prompt.key_with("escape", true, &mut voice), None);
         assert!(live.iter().all(|control| !control.cancelled()));
         let accept = prompt
             .key_with("escape", false, &mut voice)

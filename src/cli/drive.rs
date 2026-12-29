@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use shepr_api::MASTER_REPORT_BYTES;
 use shepr_api::client::{ApiClient, ApiClientError};
 use shepr_api::error::ApiErrorCode;
 use shepr_api::schema::{
@@ -225,7 +226,7 @@ impl Delivery {
     }
 }
 
-pub(super) fn run(command: &Command, pinned: Option<fleet::Fleet>) -> CliResult<i32> {
+pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> CliResult<i32> {
     let Command::Call { machine, action } = command else {
         let delivery = serde_json::from_reader::<_, Delivery>(std::io::stdin().lock())
             .map_err(std::io::Error::from)?;
@@ -240,8 +241,10 @@ pub(super) fn run(command: &Command, pinned: Option<fleet::Fleet>) -> CliResult<
     };
     let action = action.as_ref();
     let paths = AppPaths::resolve_with_config()?;
+    let master = pinned.is_some();
+    let show = pinned.as_ref().is_some_and(|(_, show)| *show);
     let fleet = match pinned {
-        Some(fleet) => fleet,
+        Some((fleet, _)) => fleet,
         None => fleet::load(&paths)?,
     };
     let here = fleet.local_label.as_str();
@@ -272,15 +275,79 @@ pub(super) fn run(command: &Command, pinned: Option<fleet::Fleet>) -> CliResult<
             None => Report::failed("unknown machine, use shepr drive list").render(label, false),
         },
         None => {
-            let mut rows = vec![local(&paths, action).render(here, true)];
-            rows.extend(on_every_machine(&fleet.machines, remote_row));
+            let rows = std::thread::scope(|scope| {
+                let remote = scope.spawn(|| on_every_machine(&fleet.machines, remote_row));
+                let mut rows = vec![local(&paths, action).render(here, true)];
+                rows.extend(remote.join().expect("drive fleet worker"));
+                rows
+            });
             let error = rows.iter().any(|(_, error)| *error);
             let machines: Vec<_> = rows.into_iter().map(|(row, _)| row).collect();
             (json!({"machines": machines}), error)
         }
     };
+    let output = if show {
+        without_content(output)
+    } else if master {
+        bounded(output, matches!(action, Action::Read(_)))
+    } else {
+        output
+    };
     println!("{output}");
     Ok(i32::from(error))
+}
+
+/// Showing a pane grants no reason to share a reply or a follow-up offer.
+fn without_content(mut output: Value) -> Value {
+    if let Some(row) = output.as_object_mut() {
+        row.remove("last_reply");
+        row.remove("offer");
+    }
+    output
+}
+
+/// Cuts a reply that would push the report past what Master reads. The receipt,
+/// the offer and the pane stay. A read asks for the reply, so it keeps the end,
+/// where an agent sums up. Half the budget is spare for the other fields.
+fn bounded(mut output: Value, keep_end: bool) -> Value {
+    let budget = MASTER_REPORT_BYTES / 2;
+    let size = output.to_string().len();
+    if size <= budget {
+        return output;
+    }
+    let Some(reply) = output["last_reply"].as_str().map(str::to_owned) else {
+        return output;
+    };
+    let others = size - output["last_reply"].to_string().len();
+    output["last_reply"] = if keep_end {
+        json!(ending(&reply, budget.saturating_sub(others)))
+    } else {
+        Value::Null
+    };
+    output["reply_omitted"] = json!(true);
+    output["reply_bytes"] = json!(reply.len());
+    output
+}
+
+/// The longest end of `text` that takes at most `room` bytes inside a JSON
+/// string.
+fn ending(text: &str, room: usize) -> &str {
+    let mut used = 0;
+    let start = text
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| {
+            used += match c {
+                '"' | '\\' | '\n' | '\r' | '\t' => 2,
+                // At most a \u escape.
+                c if c.is_ascii_control() => 6,
+                c => c.len_utf8(),
+            };
+            used <= room
+        })
+        .last()
+        .map_or(text.len(), |(index, _)| index);
+    &text[start..]
 }
 
 fn remote(paths: &AppPaths, machine: &shepr_config::MachineConfig, action: &Action) -> Report {
@@ -345,14 +412,13 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
         let Some(home) = paths.home_dir() else {
             return Report::failed("missing HOME");
         };
-        let mut c = Catalog::inventory(home.as_path());
-        let Some(path) = c.resolve(home.as_path(), name) else {
+        let catalog = Catalog::project_inventory(home.as_path(), name);
+        let Some(path) = catalog.resolve(home.as_path(), name) else {
             return Report::failed("invalid project name or conflicting project paths");
         };
         let mut report = project::directory(&path);
         if let Report::Directory { inventory, .. } = &mut report {
-            c.entries.retain(|n, _| n == name);
-            *inventory = json!(c);
+            *inventory = json!(catalog);
         }
         return report;
     }
@@ -657,7 +723,8 @@ mod tests {
             .try_get_matches_from(["drive", "start", "--", "local", "oak", "task"])
             .expect("start");
         let command = parse(&matches).expect("call");
-        let (result, output) = super::super::output_capture::capture(|| run(&command, Some(fleet)));
+        let (result, output) =
+            super::super::output_capture::capture(|| run(&command, Some((fleet, false))));
         assert_ne!(result.expect("dispatch"), 0);
         let row: Value = serde_json::from_slice(&output).expect("report");
         assert_eq!(
@@ -712,6 +779,47 @@ mod tests {
             acceptance: Acceptance::Unknown,
             last_reply: Some("old".into()),
         }
+    }
+
+    #[test]
+    fn master_preserves_receipts_when_escaped_replies_overflow_the_pipe() {
+        let mut status = observation();
+        let reply = format!("{}Done.", "\n".repeat(150 * 1024));
+        status.last_reply = Some(reply.clone());
+        status.acceptance = Acceptance::Accepted;
+        let (row, _) = check(status, "current", false)
+            .expect("receipt")
+            .render("desk", false);
+        let shown = without_content(row.clone());
+        assert!(shown.get("offer").is_none() && shown.get("last_reply").is_none());
+        for keep_end in [false, true] {
+            let report = bounded(row.clone(), keep_end);
+            assert!(report.to_string().len() < MASTER_REPORT_BYTES);
+            assert_eq!(report["submission"], "current");
+            assert_eq!(report["outcome"], "accepted");
+            assert_eq!(report["offer"], "offer");
+            assert_eq!(report["reply_omitted"], true);
+            assert_eq!(report["reply_bytes"], reply.len());
+            match report["last_reply"].as_str() {
+                Some(end) => assert!(keep_end && end.len() > 1024 && reply.ends_with(end)),
+                None => assert!(!keep_end),
+            }
+        }
+        let mut short = row;
+        short["last_reply"] = json!("done");
+        assert_eq!(bounded(short.clone(), true), short);
+    }
+
+    #[test]
+    fn a_kept_ending_fits_after_escaping_and_never_splits_a_character() {
+        let text = "a\u{1}\u{8}\"\\\n\u{f8}\u{7f}z".repeat(4);
+        let whole = json!(text).to_string().len();
+        for room in 0..whole + 20 {
+            let end = ending(&text, room);
+            assert!(text.ends_with(end));
+            assert!(json!(end).to_string().len() - 2 <= room);
+        }
+        assert_eq!(ending(&text, text.len() * 6), text);
     }
 
     #[test]

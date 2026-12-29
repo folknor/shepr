@@ -171,6 +171,14 @@ pub fn deployments(home: &Path) -> Option<BTreeMap<String, Deployment>> {
     Some(config.projects)
 }
 
+/// Whether `name` can name one project: a single path component without
+/// control characters. Every registry, the CLI and Master use this rule.
+pub fn valid_project_name(name: &str) -> bool {
+    valid(name)
+}
+
+/// The same rule for the other names the registries hold (machines, programs,
+/// parts of a path pattern).
 fn valid(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains('/') && !name.contains(char::is_control)
 }
@@ -202,18 +210,33 @@ impl Catalog {
     /// Enrichment is opt-in. Plain project resolution and deploy checks
     /// never scan workspace members or project configuration.
     pub fn inventory(home: &Path) -> Self {
-        let mut c = Self::local(home);
-        let known = !c.unknown.iter().any(|s| s == "hrafnar");
-        for p in c.entries.values_mut() {
+        let mut catalog = Self::local(home);
+        catalog.enrich(home);
+        catalog
+    }
+
+    /// The inventory with one project's entry, for a caller that asks about
+    /// that project. No other project's files are read. `resolve` answers for
+    /// this name as the whole catalog does.
+    pub fn project_inventory(home: &Path, name: &str) -> Self {
+        let mut catalog = Self::local(home);
+        catalog.entries.retain(|entry, _| entry == name);
+        catalog.enrich(home);
+        catalog
+    }
+
+    fn enrich(&mut self, home: &Path) {
+        let known = !self.unknown.iter().any(|s| s == "hrafnar");
+        for p in self.entries.values_mut() {
             if let Some(path) = p.path.as_ref().filter(|_| p.present == Some(true)) {
                 if known {
-                    p.profiles = local_profiles(path, &c.profiles);
+                    p.profiles = local_profiles(path, &self.profiles);
                 }
                 p.programs = programs(path, home);
             }
         }
-        c
     }
+
     pub fn resolve(&self, home: &Path, name: &str) -> Option<PathBuf> {
         if !valid(name) {
             return None;
@@ -730,6 +753,29 @@ mod inventory_tests {
         fs::create_dir(root.join("abc")).expect("directory");
         std::os::unix::fs::symlink("abc", root.join("abbc")).expect("alias");
         assert_eq!(expand(root, "ab*bc"), Some(vec![root.join("abbc")]));
+    }
+
+    #[test]
+    fn one_project_is_enriched_alone_and_resolves_as_in_the_whole_catalog() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let home = env.home();
+        for name in ["fern", "oak"] {
+            let project = home.join("Programs").join(name);
+            fs::create_dir_all(&project).expect("project");
+            fs::write(project.join("brokkr.toml"), "[bin]\ninstall_enabled=false").expect("policy");
+        }
+        let whole = Catalog::inventory(&home);
+        assert!(whole.entries["fern"].programs.is_some());
+        assert!(whole.entries["oak"].programs.is_some());
+        let one = Catalog::project_inventory(&home, "fern");
+        assert_eq!(one.entries.keys().collect::<Vec<_>>(), ["fern"]);
+        assert!(one.entries["fern"].programs.is_some());
+        for name in ["fern", "new", "a/b"] {
+            assert_eq!(
+                Catalog::project_inventory(&home, name).resolve(&home, name),
+                whole.resolve(&home, name)
+            );
+        }
     }
 
     #[test]

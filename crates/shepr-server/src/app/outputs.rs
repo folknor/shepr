@@ -14,7 +14,8 @@ use tokio::sync::{Notify, mpsc};
 /// Why the loop was woken by the app's outputs.
 pub(crate) enum AppWake {
     Event(AppEvent),
-    /// A pane runtime asked for a render, or a session save ended.
+    /// A pane runtime asked for a render, a session save ended or usage
+    /// figures changed.
     Signal,
 }
 
@@ -47,6 +48,12 @@ impl AppOutputs {
             save_finished,
             event_sender,
         }
+    }
+
+    /// The signal that wakes the loop for a pass without queueing an event, for
+    /// a worker that leaves its result where the pass looks for it.
+    pub(crate) fn waker(&self) -> Arc<Notify> {
+        Arc::clone(&self.render_wake)
     }
 
     /// Waits for an app event, a render request or a finished save. A firing

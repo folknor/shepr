@@ -45,34 +45,15 @@ fn metadata_fits(surface: &PaneSurfaceFrame) -> bool {
             .all(|split| split.path.len() <= MAX_SURFACE_SPLIT_PATH)
 }
 
-fn unchanged_plan(
-    last: &PaneSurfaceFrame,
-    surface: &PaneSurfaceFrame,
-    baseline: &Baseline<'_>,
-) -> Option<SurfaceDeltaPlan> {
-    if !baseline.accepts_surface(surface)
-        || surface.projection_revision != last.projection_revision
-        || !surface.topology().same_topology(&last.topology())
-        || surface.frame != last.frame
-        || surface.panes != last.panes
-    {
-        return None;
-    }
-    let update = baseline.update(surface, Vec::new(), last);
-    Some(SurfaceDeltaPlan::Unchanged(ServerMessage::SurfaceUpdate(
-        update,
-    )))
-}
-
 fn unchanged_message(
     last: &PaneSurfaceFrame,
     surface: &PaneSurfaceFrame,
     baseline: &Baseline<'_>,
 ) -> SurfaceDeltaPlan {
-    // This path and unchanged_plan both require equal projection metadata at
+    // This path requires equal projection metadata at
     // the same projection revision, so Baseline::update emits Patch metadata
     // with only the cursor and an empty pane list, never the candidate's
-    // hyperlink or split tables. That is why neither checks metadata_fits: a
+    // hyperlink or split tables. That is why this skips metadata_fits: a
     // live baseline passed the bounded wire serializers before it was
     // committed, and the client rejects an invalid grid before retaining or
     // applying an update.
@@ -192,7 +173,7 @@ pub fn message(
         || last.frame.width() != surface.frame.width()
         || last.frame.height() != surface.frame.height()
     {
-        return Ok(unchanged_plan(last, surface, &baseline).unwrap_or(SurfaceDeltaPlan::Full));
+        return Ok(SurfaceDeltaPlan::Full);
     }
     // A lower bound on the full message's size from the smallest encoded cell.
     // This avoids another full-grid serialization pass on this per-client path
@@ -250,8 +231,8 @@ mod tests {
     use super::*;
 
     fn assert_update_is_admitted(last: &PaneSurfaceFrame, update: &shepr_protocol::SurfaceUpdate) {
-        match update.meta.as_ref() {
-            Some(shepr_protocol::SurfaceMeta::Projection(_)) => {
+        match &update.meta {
+            shepr_protocol::SurfaceMeta::Projection(_) => {
                 crate::patch::validate_spans(
                     last.frame.width(),
                     last.frame.height(),
@@ -259,7 +240,7 @@ mod tests {
                 )
                 .expect("planned projection spans are valid");
             }
-            Some(shepr_protocol::SurfaceMeta::Patch(_)) | None => {
+            shepr_protocol::SurfaceMeta::Patch(_) => {
                 crate::decode::SurfaceBaseline::new(last)
                     .admits_update(update)
                     .expect("planned patch is admitted");
@@ -290,11 +271,20 @@ mod tests {
     }
 
     #[test]
+    fn repeated_revision_requires_a_full_surface_even_with_equal_cells() {
+        let last = surface();
+        assert!(matches!(
+            message(&last, &last).expect("planning"),
+            SurfaceDeltaPlan::Full
+        ));
+    }
+
+    #[test]
     fn a_candidate_of_another_size_is_sent_in_full() {
         let last = surface();
         let mut next = last.clone();
         next.surface_revision = crate::test_counters::surface(2);
-        next.frame = shepr_protocol::FrameData::blank(199, 100).expect("test frame");
+        next.frame = shepr_protocol::FrameData::blank(100, 200).expect("test frame");
         assert!(matches!(
             message(&last, &next).expect("planning"),
             SurfaceDeltaPlan::Full
@@ -410,7 +400,7 @@ mod tests {
         assert!(update.spans.is_empty());
         assert!(matches!(
             &update.meta,
-            Some(shepr_protocol::SurfaceMeta::Patch(meta)) if meta.panes.is_empty()
+            shepr_protocol::SurfaceMeta::Patch(meta) if meta.panes.is_empty()
         ));
         let mut bytes = Vec::new();
         shepr_protocol::write_message(&mut bytes, &ServerMessage::SurfaceUpdate(update))

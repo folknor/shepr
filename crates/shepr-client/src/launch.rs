@@ -186,20 +186,22 @@ impl Launched {
         let clipboard_route = settings.clipboard_route();
         crate::clipboard_forwarding::set_clipboard_route(clipboard_route);
         let shared_output_writer = SharedHostWriter::new(output_writer);
-        let clipboard_write_worker =
-            match ClipboardWriteWorker::new(clipboard_route, shared_output_writer.clone()) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    shepr_platform::structured_log!(
-                        WARN,
-                        event = clipboard.worker,
-                        outcome = Error,
-                        error_kind = ?error.kind(),
-                        "could not start the server clipboard writer; server copies will be skipped"
-                    );
-                    None
-                }
-            };
+        let clipboard_write_worker = match ClipboardWriteWorker::new(
+            clipboard_route,
+            shared_output_writer.clone(),
+        ) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                shepr_platform::structured_log!(
+                    WARN,
+                    event = clipboard.worker,
+                    outcome = Error,
+                    error_kind = ?error.kind(),
+                    "could not start clipboard writer. Only synchronous manual copies are available"
+                );
+                None
+            }
+        };
         // Cell size reported by the host terminal, packed as width<<32 | height.
         // Zero means the host has not reported one.
         let reported_cell_size = Arc::new(AtomicCellSize::new());

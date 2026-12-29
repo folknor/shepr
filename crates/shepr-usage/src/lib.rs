@@ -40,6 +40,7 @@ pub use model::{
     Measurement, Plan, ReadFailure, RegistryHealth, SourceView, UsageSnapshot,
 };
 pub use reader::{ClaudeLogin, active_claude_login};
+pub use schedule::retry_delay;
 pub use source::{
     DiscoveredSource, Provider, SourceLocator, SourceOrigin, Unresolved, resolve_config_directory,
 };

@@ -156,7 +156,7 @@ pub(crate) const MAX_HELD_ENDPOINT_REPLY_BYTES: usize = CLIENT_CONTROL_QUEUE_MAX
 // ---------------------------------------------------------------------------
 
 /// Refuse oversized copy-mode queries to bound search work per request.
-pub(crate) const MAX_QUERY_BYTES: usize = 4096;
+pub(crate) const MAX_QUERY_BYTES: usize = shepr_protocol::MAX_SEARCH_TEXT_BYTES;
 /// Limit copy-mode matches to bound each response.
 pub(crate) const MAX_RETURNED_MATCHES: usize = 1024;
 
@@ -225,11 +225,20 @@ pub(crate) const USAGE_STALE_SECONDS: u64 = 12 * 60;
 pub(crate) const MASTER_CALL: Duration = Duration::from_secs(180);
 pub(crate) const MASTER_PREVIEW: Duration = Duration::from_secs(5);
 pub(crate) const MASTER_STEPS: usize = 12;
+/// Most sends in one batch. Each costs two steps, itself and its receipt wait,
+/// and the first needs at least one lookup in the same turn.
+pub(crate) const MASTER_BATCH: usize = (MASTER_STEPS - 1) / 2;
+/// Longest part of a failed bz call's own words that is reported.
+pub(crate) const BZ_REASON_CHARS: usize = 240;
+/// A longer word in those words can be a token, so it is left out.
+pub(crate) const BZ_REASON_WORD: usize = 32;
+/// Linux refuses an argument of twice this. Bodies go over stdin instead.
+pub(crate) const BZ_ARGUMENT_BYTES: usize = 65_535;
 pub(crate) const MASTER_CONTEXT: usize = 256 * 1024;
 /// Pipe read size.
 pub(crate) const DEPLOY_CHUNK: usize = 8192;
 pub(crate) const DEPLOY_POLL: Duration = Duration::from_millis(500);
-pub(crate) const MASTER_OUTPUT: usize = 128 * 1024;
+pub(crate) const MASTER_OUTPUT: usize = shepr_api::MASTER_REPORT_BYTES;
 pub(crate) const MASTER_STREAM_LINE: u64 = 2 * 1024 * 1024;
 pub(crate) const MASTER_ACTIVE: usize = 8;
 
@@ -239,6 +248,8 @@ pub(crate) const MASTER_RECAP_MESSAGES: usize = 6;
 
 /// Read-only names work never holds up pane commands or shutdown.
 pub(crate) const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Profile resolution has its own deadline before any launch can begin.
+pub(crate) const PROFILE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const NAME_INDEX_AGE: Duration = Duration::from_secs(15);
 /// A match accepts an older index than a refresh does.
 pub(crate) const NAME_MATCH_AGE: Duration = Duration::from_secs(600);
@@ -254,8 +265,9 @@ pub(crate) const NAME_CANDIDATES: usize = 10;
 pub(crate) const NAME_WORDS: usize = 16;
 /// Longest folded spelling that is compared by edit distance.
 pub(crate) const NAME_DISTANCE_BYTES: usize = 64;
-/// Name indexes kept, and lookups of different indexes running at once.
+/// Name indexes kept.
 pub(crate) const NAME_CACHE_KEYS: usize = 8;
+/// Live keys per independent pool of refreshes, cached matches and starts.
 pub(crate) const NAME_LOOKUP_LANES: usize = 8;
 /// Entries in one page of an index, and the largest vocabulary it carries.
 pub(crate) const NAME_PAGE_ENTRIES: usize = 256;

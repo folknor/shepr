@@ -572,11 +572,20 @@ impl std::fmt::Display for EnvError {
                  value would silently fall back to the default one. Set it to a value, or unset \
                  {name} to use the default on purpose"
             ),
-            EnvRefusal::SurroundingWhitespace(value) => write!(
-                f,
-                "{name} is {value:?}, which has surrounding whitespace; remove it (an empty \
-                 value is the same as unset)"
-            ),
+            EnvRefusal::SurroundingWhitespace(_) => {
+                write!(
+                    f,
+                    "{name} has surrounding whitespace; remove the whitespace"
+                )?;
+                if self.var.kind() == EnvKind::SelectorPath {
+                    write!(
+                        f,
+                        " and supply an absolute path, or unset {name} to use the default"
+                    )
+                } else {
+                    write!(f, " (an empty value is the same as unset)")
+                }
+            }
             EnvRefusal::NotAFlag(value) => write!(
                 f,
                 "{name} is {value:?}; expected exactly one of 1, 0, true, false (lowercase), \
@@ -1201,6 +1210,14 @@ mod tests {
             .collect();
         assert_eq!(selectors, [EnvVar::SheprSocketPath]);
         for var in selectors {
+            let padded = resolve(var, Some(OsStr::new(" /private/socket ")))
+                .expect_err("a padded selector refuses")
+                .to_string();
+            assert!(padded.contains("absolute path"));
+            assert!(padded.contains(&format!("unset {}", var.name())));
+            assert!(!padded.contains("/private/socket"));
+            assert!(!padded.contains("same as unset"));
+
             let error = resolve(var, Some(OsStr::new(""))).expect_err("an empty selector refuses");
             assert_eq!(error.refusal, EnvRefusal::EmptySelector);
             let rendered = error.to_string();

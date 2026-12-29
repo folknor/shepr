@@ -18,13 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## USE-050 - Limits from a Master reply can appear tens of seconds late
-
-After the first Master reply that carried limits, the Claude row did not appear
-at once and the usage view still said that figures would come with the next
-reply. They showed up some tens of seconds later. Seen once in a private window.
-Whether it is older than the recent usage changes is not known.
-
 ## USE-002 - Usage readings still carry a whole-minute clock
 
 The server withdraws expired and stale figures to the second, but the wire keeps
@@ -52,33 +45,6 @@ state. Carry one typed reset state and age computed by the reporting host.
   post-run key check only withdraws results, it cannot undo writes. Verify the CLI's
   storage-selection guarantee or skip ambiguous runs. A host contract needs an integration check
   beyond a Rust lint.
-
-## USE-014 - The public reset feed trusts any lifetime and hides failures
-
-**Defect hunt, usage.**
-
-- The Codex Resets tracker derives its next interval from Cache-Control starting when Tracker::accept runs. It ignores response Age and time spent waiting for collection. A cached response near the end of its lifetime can thus get another full interval. I did not verify the live feed's headers. I found no independent issue with the scheduled-only filter, anonymous request construction, separation from account timers, or clearing on a received failure.
-
-**Hygiene hunt, usage.**
-
-- codex_resets::lifetime accepts up to u32::MAX seconds (over 136 years), prefers s-maxage and
-  ignores Age, no-cache and no-store. Tracker::accept enforces only a minimum. A bad success
-  header can park an announcement indefinitely in practice, while transport::retry_after caps
-  failure hints at six hours. A 304 retains the old ETag even if a replacement arrives. Apply a
-  bounded explicit freshness policy, test extreme and conflicting directives and tag rotation,
-  and document the minimum request interval separately from notice expiry. docs/web.md only
-  describes removal when the feed clears, while docs/layout.md and Tracker also clear on
-  failure.
-- Tracker::poll timestamps a response at consumption, so a delayed completion starts a fresh
-  lifetime when polled. An empty pending receiver beyond REQUEST_BUDGET hides the schedule but
-  keeps the slot, no backoff or diagnostic, and a late reply can still be accepted. A
-  permanently stuck HTTP thread would keep the server checking every second via service_usage.
-  The normal straumr timeout mitigates this. Timestamp completions, separate expired results
-  from outstanding capacity, and test a never-completing and a late fake receiver. fetch maps
-  build, transfer, body and decode errors to Failure::default, loses all non-429 status codes
-  and never logs. Give the anonymous feed its own safe error classes and one transition log with
-  retry delay. Keep explicit scheduled-only decoding. I found no path from the public countdown
-  to a credit in an account.
 
 ## USE-015 - Pane discovery does work on every pass
 
@@ -200,18 +166,6 @@ and the absence of an event.
   HOME and PATH in scripts/window/mocks.py. Represent fixture mode explicitly, reject bad
   initialization with a sanitized cause and distinguish local refusal from provider denial. Test
   the entire dev adapter with fake IO. Keep the release branch that ignores the override.
-
-## USE-022 - Discovery backoff starts at the second step
-
-**Hygiene hunt, usage.**
-
-- server app/usage.rs PaneDiscovery::uncertain increments before retry_delay shifts. The
-  documented first five seconds in server limits.rs is ten, then twenty, forty and sixty. Usage
-  schedule.rs Gate::failed starts at step zero. Both invent exponent caps (8 and 16). Use one
-  saturating delay calculation indexed by prior failures and table-test the first step and cap.
-  A failed rescan leaves pane.found intact, even for an unresolvable override, so an old
-  directory still looks actively discovered. Separate last-known from currently confirmed
-  evidence and test a changed environment under the same shell.
 
 ## USE-023 - Reattaching can briefly show the previous login
 

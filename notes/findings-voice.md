@@ -18,13 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## VOX-056 - A damaged preference file is overwritten without a copy
-
-If a window preference file such as names.json is not valid JSON at all, the
-defaults are used and the next save replaces it. Settings reports the problem,
-but the owner's list is gone after that save. Keep a copy before the first save
-over an unreadable file. Found by reading, not observed.
-
 ## VOX-025 - Consecutive jobs of one agent share an interrupt identity
 
 The interrupt path identifies work by the state change sequence, which advances
@@ -43,24 +36,6 @@ The window tells the audio listener about changed work from its render callback
 between two renders is not seen, so a check bound to the earlier work is not
 invalidated. Publishing work changes from the display and Master state updates
 instead would close it.
-
-## VOX-009 - Pane dictation can end up in an editor or be lost on refusal
-
-**Defect hunt, voice.**
-
-*A paste-only dictation can be routed to a newly opened editor*
-
-High confidence in the routing distinction. voice/mod.rs deliver_voice converts a pane final to WindowInput::Paste when can_submit is false. shepr-client/src/shell/window.rs checks the target, restore card and pane on dispatch, but only the Dictation branch checks terminal mode and absence of overlays. Paste goes through ordinary raw paste routing. A rename or other text overlay opened after the last GUI snapshot but before dispatch can still have the same focused pane. shell/input/mod.rs route_committed_text will insert into the overlay. This breaks the pinned pane contract even without Enter. Preserve the dictation identity with a separate submit permission through the session check. A local rejection currently has no way to return the words for Copy.
-
-**Design hunt, voice.**
-
-*Carry final text through admission (high)*
-
-GUI/mod.rs deliver_voice considers actions.send(Action::Dispatch(...)).is_ok() sufficient to clear the words. shepr-gui/src/session.rs drive discards the bool from WindowSession::dispatch in shepr-client/src/client_loop/window.rs. That function can return Ok(false) when shell/window.rs window_action rejects the destination or native_input rejects the mode. A focus change queued ahead of delivery can therefore cost the owner the only copy even on a known local refusal. A true result still means the shell processed the action. For example shell/input/mod.rs push_text_to can show a size rejection. Server headless.rs reports PTY failures separately. The observer path in headless/endpoint_requests.rs already returns Observation::Queued or an error.
-
-There is a second consequence. A release veto in GUI/hold.rs finish_voice changes the event to WindowInput::Paste. In shell/window.rs that enters ordinary RawInputEvent::Paste routing, while Dictation has a terminal and overlay guard. shell/input/mod.rs route_committed_text knows about modal editors, copy search and Master paste. A stale modal transition between the GUI check and session dispatch should never give an editor ownership of pinned pane speech. I did not demonstrate a reachable modal race on GPUI.
-
-Keep a dedicated pinned pane speech operation with PasteOnly or CheckForEnter through the session. Validate its exact pane and mode there, bypass generic editor routing and report refusal to the recording owner. Keep the words until a correlated result, distinguishing local rejection, server queue admission, server rejection and unknown after disconnect or timeout. On rejection or uncertainty offer recovery and never resend automatically. Queue admission proves no child consumption. Retain ordinary paste as a separate operation. Test with a queued navigation, modal open, full PTY queue and lost reply.
 
 ## VOX-010 - The microphone lease covers only continuous listening
 
@@ -145,22 +120,6 @@ GUI/listener.rs Choices, Run.choices and GUI/mod.rs Dictation all carry device a
 *A missing microphone can remain on fallback indefinitely*
 
 High confidence. docs/layout.md promises another check on each recording. microphone::open resolves the preferred name once per stream. Continuous holds, wakes and trials reuse that stream and Listening::start merely repeats self.fallback. Reconnecting the named device does not restore it on the next press. Ready also sets v.missing before the first Progress::Recording, suppressing the ordinary one-time warning, though the indicator does show Default mic. Document the stream lifetime or re-evaluate between recordings without switching mid-utterance.
-
-## VOX-020 - Cached name matches bypass the limit on stuck readers
-
-**Defect hunt, voice.**
-
-*Warm matches bypass the server's limit on stuck filesystem readers*
-
-High confidence. In server/headless/names.rs Service::lane caps live keys at eight and lookup keeps the guard in the worker after timeout. But name_query gives every cache hit a fresh Lane::default(). Index::answer still calls try_exists for paths. Warm a pane index, stall its mount, then request repeated matches for an existing indexed file. Each can leave a new OS thread behind after the client and server timeouts. NAME_MATCH_AGE permits this for ten minutes. Bound cached path verification separately from refresh so a stalled refresh need not delay ordinary matches.
-
-**Hygiene hunt, voice.**
-
-- **Cached matches bypass the worker bound.** N Service::lane caps live keys at eight, but name_query gives each ready match a fresh Lane::default(). lookup spawns a detached OS thread, and Index::answer can still block on root.join(...).try_exists(). Timeout drops the receiver only. Repeated cached matches on a stuck mount can accumulate threads and pin index generations. Even on the normal path, the lane limits keys, not waiting tasks. The bounded NAME_COMPLETIONS channel in S/headless.rs does not prevent spawned tasks waiting to send. Reserve a separate finite set of match permits before spawning, move permits into workers until actual exit and cap waiters. Test with latched filesystem calls through and beyond timeout, including cache hits.
-
-**Design hunt, voice.**
-
-The scheduling exception deserves a fix independently. Service::lane limits live keys to eight and lookup holds the guard inside the filesystem thread beyond timeout. HeadlessServer::name_query gives every warm Match its own Lane::default() to avoid waiting behind refresh. Index::answer can still call try_exists for a path on that thread. A stuck mount can leave one thread per warm match beyond the three-second timeout, outside the lane budget. The GUI gives up after 400 ms and the cached match index can remain eligible for 600 seconds. Keep fast reads independent of rebuilds, with a bounded pool for path probes whose permit lives until actual worker exit. Fall back unchanged on saturation. Test with a gated fake exists callback. No live filesystem stall was measured.
 
 ## VOX-022 - Foreground checks run blocking lookups on the server loop
 
@@ -389,12 +348,6 @@ Remove the inventory interface from this path. Give the server private indexed n
 Match currently returns original, rewritten text and spans. server/headless/names/matching.rs resolve builds the rewritten string. GUI/names.rs correction reconstructs it from original byte ranges and rejects mismatches, empty or noncanonical text, invalid UTF-8 boundaries and overlaps. shepr-web/src/fleet.rs forwards text by id alone. The JS deliver functions check view or Master state, but lack the original and spans for the same validation. These clients disagree about what makes an answer usable. For instance a replacement containing consecutive spaces fails the desktop canonical form check. shepr-git/src/names.rs filters controls, not repeated spaces.
 
 Have one checked edit applicator in the shared protocol or client library. Send accepted edits against the exact original and request identity. Keep the caller's original until application, verify identity and ordered nonempty ranges against it, and derive text and undo hints once. Keep ambiguity on the server. A malformed, stale or missing answer leaves words as heard. Preserve the live route recheck in GUI/names.rs drain_matches and each client's deadline. They address target changes and latency, separate from edit validity.
-
-## VOX-045 - The common-word table has no build check
-
-**Hygiene hunt, voice.**
-
-- **Generated common words.** N/common.rs is a large prefix-coded byte string. NOTICE-frequency-words.txt pins upstream lists and describes the recipe, matching::common decodes into a process-global OnceLock with truncate and UTF-8 expect. This is trusted embedded input. No operator-triggered panic established here. Add a build check for prefix bounds, valid boundaries, normalized ordering and deterministic count/digest, and keep a reproducible local encoder with the recipe. I did not regenerate it.
 
 ## VOX-046 - A failed voice save is easy to miss
 

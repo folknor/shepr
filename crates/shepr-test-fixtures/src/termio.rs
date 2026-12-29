@@ -12,7 +12,8 @@ pub fn parse_raw_input_bytes_sync(data: &[u8]) -> Vec<RawInputEvent> {
 }
 
 /// The pixel position of one complete SGR mouse report (`ESC [ < b ; x ; y`
-/// then `M` or `m`), or `None` for anything else.
+/// then `M` or `m`). This independent wire oracle checks decimal u32 fields
+/// before host button interpretation or narrowing to terminal cell coordinates.
 pub fn parse_sgr_mouse_report(data: &[u8]) -> Option<(u32, u32)> {
     let body = data.strip_prefix(b"\x1b[<")?;
     let body = body

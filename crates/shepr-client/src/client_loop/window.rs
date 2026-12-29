@@ -178,6 +178,10 @@ impl WindowSession {
         let size = size(self.0.state.reported_geometry);
         self.0.state.shell.window_frame(size.cols, size.rows)
     }
+    /// Belongs to the window, so it is current while no frame is composed.
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.0.state.shell.sidebar_collapsed()
+    }
     /// The same divider a press would grab, or the one already being dragged.
     pub fn split_cursor(&self) -> Option<shepr_protocol::PaneSurfaceSplitDirection> {
         let state = &self.0.state;
@@ -232,6 +236,28 @@ impl WindowSession {
     /// Release a cancelled waiter. The server may already have acted on the request.
     pub fn forget_reply(&mut self, kind: shepr_protocol::command::CommandKind, id: u64) {
         self.0.hub.forget_reply(kind, id);
+    }
+
+    /// Recheck the live destination, then send one finished dictation. False
+    /// means nothing was sent. The server checks that this client still shows
+    /// the pane and answers on `WindowUpdate.observed`.
+    pub fn speech(
+        &mut self,
+        destination: &crate::WindowDestination,
+        id: u64,
+        event: shepr_protocol::ClientPaneInputEvent,
+    ) -> bool {
+        use shepr_protocol::command::{ObserverAction, ObserverRequest};
+        let Some((target, pane_id)) = self.0.state.shell.speech_target(destination) else {
+            return false;
+        };
+        let request = ObserverRequest {
+            id,
+            pane_id,
+            runtime: None,
+            action: ObserverAction::Speak(event),
+        };
+        self.0.hub.observe(target, request)
     }
 
     /// Request a text snapshot or deliver one input to the inspected pane.

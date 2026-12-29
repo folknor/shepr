@@ -29,7 +29,7 @@
 //!   tracker follows.
 //! * `set_title`/`push_title`/`pop_title` reach `Term`, whose `Title` and
 //!   `ResetTitle` events are the adapter's only title source; `set_title`
-//!   first cuts the title to `MAX_TITLE_BYTES`, because alacritty keeps it
+//!   first limits the title to `MAX_TITLE_BYTES`, because alacritty keeps it
 //!   uncapped and clones it onto a 4096-deep title stack; the pane never
 //!   parses OSC 0/2 itself.
 //! * `set_color` for the default foreground/background notes that the child
@@ -70,7 +70,10 @@ use vte::ansi::{
     PrivateMode, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
 
-use crate::limits::{KEYBOARD_MODE_STACK_MAX_DEPTH, MAX_TITLE_BYTES};
+use crate::limits::{
+    KEYBOARD_MODE_STACK_MAX_DEPTH, MAX_LINK_ID_BYTES, MAX_LINK_URI_BYTES, MAX_TITLE_BYTES,
+    MAX_ZERO_WIDTH_PER_CELL,
+};
 
 use super::color::HostDefaults;
 use super::effects::{Effects, TerminalEvent};
@@ -108,6 +111,20 @@ pub(super) fn geometry_for_terminal(
         u16::try_from(cols).unwrap_or(u16::MAX),
         u16::try_from(rows).unwrap_or(u16::MAX),
         cell,
+    )
+}
+
+/// False for the ranges that most output is made of and that hold no
+/// zero-width character: ASCII, Latin, arrows, box drawing, blocks, braille
+/// spinners and CJK ideographs. `Term::input` looks the width up again, so
+/// this spares every such character a second lookup.
+pub(super) fn may_be_zero_width(c: char) -> bool {
+    !matches!(
+        c,
+        '\0'..='\u{ac}'
+            | '\u{ae}'..='\u{2ff}'
+            | '\u{2190}'..='\u{2bff}'
+            | '\u{3400}'..='\u{9fff}'
     )
 }
 
@@ -237,15 +254,12 @@ impl<T: EventListener> CoreHandler<'_, T> {
 
 #[warn(clippy::missing_trait_methods)]
 impl<T: EventListener> Handler for CoreHandler<'_, T> {
-    fn set_title(&mut self, mut title: Option<String>) {
-        if let Some(title) = title.as_mut()
-            && title.len() > MAX_TITLE_BYTES
+    fn set_title(&mut self, title: Option<String>) {
+        if title
+            .as_ref()
+            .is_some_and(|title| title.len() > MAX_TITLE_BYTES)
         {
-            let mut end = MAX_TITLE_BYTES;
-            while !title.is_char_boundary(end) {
-                end -= 1;
-            }
-            title.truncate(end);
+            return;
         }
         Handler::set_title(self.term, title);
     }
@@ -263,6 +277,26 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
     }
 
     fn input(&mut self, c: char) {
+        if may_be_zero_width(c) && shepr_term::width::unicode_codepoint_width(c) == 0 {
+            // Match Term::input's append target, including a pending wrap.
+            // A cursor move can revisit an already full cell in another batch.
+            // Accepted: marks past the limit are dropped. No script stacks
+            // nearly as many, and a cell keeps and redraws every one.
+            let grid = self.term.grid();
+            let mut point = grid.cursor.point;
+            if !grid.cursor.input_needs_wrap {
+                point.column.0 = point.column.0.saturating_sub(1);
+            }
+            if grid[point].flags.contains(crate::Flags::WIDE_CHAR_SPACER) {
+                point.column.0 = point.column.0.saturating_sub(1);
+            }
+            if grid[point]
+                .zerowidth()
+                .is_some_and(|marks| marks.len() >= MAX_ZERO_WIDTH_PER_CELL)
+            {
+                return;
+            }
+        }
         if shepr_term::width::is_halfwidth_voiced_mark(c) {
             self.input_halfwidth_voiced_mark(c);
         } else {
@@ -678,7 +712,21 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
     }
 
     fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
-        Handler::set_hyperlink(self.term, hyperlink);
+        // Accepted: only one link is bounded, not all of them together. A
+        // link lives as long as a cell of the screen or history refers to it,
+        // so a pane never holds more link text than the program wrote for the
+        // rows that are kept. Cells share a private Arc without a last-drop
+        // callback, so a quota that charged each open would run out for good
+        // on a pane that keeps rewriting the same cells, and counting the live
+        // ones would mean walking the whole history.
+        let accepted = hyperlink.filter(|link| {
+            link.uri.len() <= MAX_LINK_URI_BYTES
+                && link
+                    .id
+                    .as_ref()
+                    .is_none_or(|id| id.len() <= MAX_LINK_ID_BYTES)
+        });
+        Handler::set_hyperlink(self.term, accepted);
     }
 
     fn set_mouse_cursor_icon(&mut self, icon: CursorIcon) {

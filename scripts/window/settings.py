@@ -211,7 +211,7 @@ def audio():
     window.BASE.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=window.BASE) as folder:
         scenario = Path(folder) / "voice.toml"
-        clip = root / "research/rost/brokkr.d/speech/npsc-short-east.wav"
+        clip = root.parent / "røst/brokkr.d/speech/npsc-short-east.wav"
         scenario.write_text(f'wav = "{clip}"\n')
 
         def seed(source, destination):

@@ -32,6 +32,21 @@ impl ClientShellState {
         outcome.repaint = true;
     }
 
+    /// Bytes in the open chat's draft.
+    pub(in crate::shell) fn master_draft_len(&self) -> Option<usize> {
+        let chat = self.chat.as_ref().filter(|chat| chat.open)?;
+        Some(chat.draft.len())
+    }
+
+    /// Shows `message` in the open chat, which covers the notice cards.
+    pub(in crate::shell) fn warn_in_master(&mut self, message: &str) -> bool {
+        let Some(chat) = self.chat.as_mut().filter(|chat| chat.open) else {
+            return false;
+        };
+        message.clone_into(&mut chat.warning);
+        true
+    }
+
     pub(in crate::shell) fn master_paste(&mut self, text: &str) -> bool {
         let Some(chat) = self.chat.as_mut().filter(|chat| chat.open) else {
             return false;
@@ -211,7 +226,7 @@ impl Chat {
         let id = conversation.id.clone();
         let cmd = match (key, conversation.state) {
             (KeyCode::Enter, State::Idle) if !stamp.held && !self.draft.trim().is_empty() => {
-                if self.draft.len() > 16384 {
+                if self.draft.len() > shepr_api::MAX_MASTER_ORDER_BYTES {
                     self.warning = "Shorten the message to 16384 bytes.".into();
                     return;
                 }

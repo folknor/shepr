@@ -156,7 +156,19 @@ impl ClientConfig {
         errors: &mut Vec<ConfigDiagnostic>,
     ) -> LiveKeybindConfig {
         let raw = &self.window_keys;
-        for key in raw.keys() {
+        for (key, value) in raw {
+            // The window receives only Control, Shift, Alt and Super from GPUI.
+            if value.values().iter().any(|binding| {
+                binding
+                    .split('+')
+                    .any(|part| parse_modifier_token(part.trim()) == Some(KeyModifiers::HYPER))
+            }) {
+                errors.push(ConfigDiagnostic::validation(
+                    ConfigKeyPath::root().key("window_keys").key(key.clone()),
+                    "hyper is only available in [keys]",
+                ));
+            }
+
             if !DEFAULTS.iter().any(|(name, _)| name == key) {
                 errors.push(ConfigDiagnostic::validation(
                     ConfigKeyPath::root().key("window_keys").key(key.clone()),
@@ -321,6 +333,9 @@ mod tests {
     #[test]
     fn invalid_window_shortcuts() {
         for (name, key) in [
+            ("reset_layout", "hyper+l"),
+            ("prefix", "Hyper+a"),
+            ("switch_workspace", "hyper+1..9"),
             ("bogus", "f5"),
             ("zoom", "x"),
             ("copy", "ctrl+shift+p"),

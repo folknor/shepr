@@ -140,7 +140,7 @@ impl ClientShellState {
                     .pane_hits()
                     .iter()
                     .find(|hit| hit.pane_id == pane_id)
-                    .map(|hit| hit.content_rect.width)
+                    .map(|hit| hit.pane_size.0)
                     .or_else(|| {
                         self.copy
                             .as_ref()

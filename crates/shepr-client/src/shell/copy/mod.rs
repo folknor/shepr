@@ -15,6 +15,9 @@ use pipeline::CopyPipeline;
 use shepr_protocol::{ClientShellSnapshot, PaneSurfaceFrame};
 use shepr_termio::text_editor::TextEditor;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::shell) struct CopyRows(Ticket);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum ClientCopySelection {
     Character {
@@ -81,11 +84,9 @@ pub(in crate::shell) struct CopySession {
     /// They are not a duplicate range: the projection changes as the copy cursor moves.
     pub(in crate::shell) selection: Option<ClientCopySelection>,
     pub(in crate::shell) search: Option<ClientCopySearch>,
-    /// The rows this session's row-addressed answers are checked against. Re-issued at
-    /// session entry, when a resize or screen switch moves the rows, when the search is
-    /// cleared, and at each search dispatch. A search answer carrying another value is
-    /// not applied; its flight still completes, so the keys queued behind it replay.
-    rows: Ticket,
+    /// Entry, resize and screen switches give the session fresh coordinates.
+    /// Stale replies still finish their flight so queued input can replay.
+    rows: CopyRows,
     pipeline: CopyPipeline,
 }
 
@@ -98,7 +99,7 @@ struct CopyEntry {
     alternate_screen_active: bool,
     cursor: shepr_protocol::command::PaneTextPoint,
     /// The session-entry ticket for `CopySession::rows`.
-    rows: Ticket,
+    rows: CopyRows,
 }
 
 impl CopySession {
@@ -285,7 +286,7 @@ pub(in crate::shell) fn surface_presented(
         if let Some(search) = session.search.as_mut() {
             search.results = ClientCopySearchResult::default();
         }
-        session.rows = ledger.ticket();
+        session.rows = CopyRows(ledger.ticket());
     }
     if let Some(scroll) = pane.scroll {
         let top = session.viewport_top();

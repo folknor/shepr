@@ -236,16 +236,14 @@ mod tests {
     }
 
     #[test]
-    fn agent_osc_oversized_title_is_capped() {
+    fn agent_osc_oversized_title_is_dropped() {
         let mut t = TrackedTerminal::new();
+        t.observe(b"\x1b]0;before\x07");
         let mut oversized = Vec::from(b"\x1b]0;".as_slice());
         oversized.extend(std::iter::repeat_n(b'x', 4097));
         oversized.push(0x07);
-        t.observe(&oversized);
-        assert_eq!(
-            t.tracker.latest_title(),
-            Some("x".repeat(AGENT_OSC_MAX_CHARS).as_str())
-        );
+        assert!(!t.observe(&oversized));
+        assert_eq!(t.tracker.latest_title(), Some("before"));
 
         t.observe(b"\x1b]0;after\x07");
         assert_eq!(t.tracker.latest_title(), Some("after"));

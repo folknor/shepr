@@ -727,7 +727,7 @@ impl Master {
         if self.runtime.held.is_some() {
             return Err("Choose a session for the waiting message first.");
         }
-        if chat.draft.len() > 16384 {
+        if chat.draft.len() > shepr_api::MAX_MASTER_ORDER_BYTES {
             return Err("Shorten the message to 16384 bytes");
         }
         Ok(None)

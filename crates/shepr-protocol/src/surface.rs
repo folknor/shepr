@@ -325,8 +325,7 @@ pub struct PaneSurfacePatch {
     pub cursor: Option<CursorState>,
 }
 
-/// One incremental surface update. An absent metadata value retains the
-/// previous projection; an empty span list retains every terminal cell.
+/// One incremental surface update. An empty span list retains every terminal cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceUpdate {
     pub boot_id: BootId,
@@ -334,7 +333,7 @@ pub struct SurfaceUpdate {
     pub surface_revision: SurfaceRevision,
     pub base_projection_revision: ProjectionRevision,
     pub projection_revision: ProjectionRevision,
-    pub meta: Option<SurfaceMeta>,
+    pub meta: SurfaceMeta,
     // Producers collect spans through shepr-surface's `PatchSpanCollector`, which
     // stops at this same cap, so an encode never meets it; a decode refuses a
     // longer list before allocating it.

@@ -12,9 +12,9 @@ mod panel;
 mod worker;
 use devices::Device;
 
-use crate::{Action, Desktop};
+use crate::{Action, Desktop, session::SpeechReply};
 use gpui::{Context, Div, Keystroke, prelude::*};
-use shepr_client::{WindowAction, WindowDestination, WindowInput};
+use shepr_client::WindowDestination;
 use shepr_protocol::ClientKeyKind as Kind;
 use shepr_voice::{Control, Language, Outcome, Progress};
 use std::sync::Arc;
@@ -108,6 +108,20 @@ struct ResultText {
     text: String,
     problem: Option<String>,
     issue: Issue,
+}
+
+fn speech_review(text: String, reply: Option<SpeechReply>) -> Option<ResultText> {
+    let problem = match reply {
+        Some(SpeechReply::Queued) => return None,
+        Some(SpeechReply::Refused) => "Pane changed or unavailable. Nothing pasted.".into(),
+        Some(SpeechReply::Rejected(reason)) => format!("Pane refused speech. {reason}"),
+        None => "Delivery unknown. Check the pane before pasting.".into(),
+    };
+    Some(ResultText {
+        text,
+        problem: Some(problem),
+        issue: Issue::Temporary,
+    })
 }
 
 pub(super) struct Dictation {
@@ -836,6 +850,7 @@ impl Desktop {
                     v.recover(Some(format!("{message}. Nothing pasted")), issue);
                     return;
                 }
+                let (tx, rx) = tokio::sync::oneshot::channel();
                 if !destination.is_some_and(|destination| {
                     current.as_ref() == Some(&destination)
                         && self
@@ -846,14 +861,12 @@ impl Desktop {
                             .any(|m| m.selected && m.label == label && m.target.is_some())
                         && self
                             .actions
-                            .send(Action::Dispatch(WindowAction::Host(
+                            .send(Action::Speech(
                                 destination,
-                                if r.can_submit {
-                                    WindowInput::Dictation(v.text.clone())
-                                } else {
-                                    WindowInput::Paste(v.text.clone())
-                                },
-                            )))
+                                v.text.clone(),
+                                r.can_submit,
+                                tx,
+                            ))
                             .is_ok()
                 }) {
                     worker::failure(&v.device.source, "paste", "Pane changed or unavailable");
@@ -862,6 +875,24 @@ impl Desktop {
                     ));
                     return;
                 }
+                // Each waiter owns its words independently of the next recording.
+                let text = std::mem::take(&mut v.text);
+                cx.spawn(async move |this, cx| {
+                    let timer = cx
+                        .background_executor()
+                        .timer(crate::limits::VOICE_REPLY_WAIT);
+                    let reply = tokio::select! {
+                        result = rx => result.ok(),
+                        _ = timer => None,
+                    };
+                    if let Some(result) = speech_review(text, reply) {
+                        let _updated = this.update(cx, |d, cx| {
+                            d.voice.saved.push(result);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
         }
         v.text.clear();
@@ -938,6 +969,20 @@ mod tests {
             self.finishing.extend(self.recording.replace(recording));
             control
         }
+    }
+
+    #[test]
+    fn only_queue_admission_releases_the_words() {
+        for reply in [
+            None,
+            Some(SpeechReply::Refused),
+            Some(SpeechReply::Rejected("full".into())),
+        ] {
+            let review = speech_review("words".into(), reply).expect("copy");
+            assert_eq!(review.text, "words");
+            assert!(review.problem.is_some());
+        }
+        assert!(speech_review("words".into(), Some(SpeechReply::Queued)).is_none());
     }
 
     #[test]

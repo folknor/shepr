@@ -110,6 +110,9 @@ Open windows keep their own choices. For the same value, the last save
 wins for future windows. A missing family stays selected, with JetBrains
 Mono used until it is available on launch. Settings reports missing fonts
 and unreadable values. An invalid value falls back independently.
+If a window cannot parse a preference file, it saves the original beside
+it with a suffix such as `.damaged-1`. If reading or copying fails, the
+window blocks saves for that file.
 
 ### Speech and phrases
 
@@ -317,6 +320,8 @@ used at the next launch. Once the key is set in the file, the file wins at
 every launch; changes made by hand then last only until you quit. The agent
 panel's order (grouped by workspace, or as a priority queue) is toggled by
 clicking the sort label in the panel header; the client always remembers it.
+The client also remembers where you drag the divider between the two panels.
+These choices are shared by TUIs using the same local server socket and state directory.
 
 **Account limits.** The foot of the expanded sidebar lists each verified
 account once: the percentage left, and at the right the time until it
@@ -463,7 +468,7 @@ A key is written as modifiers and one key joined by `+`, such as `ctrl+b`,
 `alt+shift+left` or `f12`. Names are case-insensitive.
 
 - Modifiers: `ctrl` (or `control`), `alt` (or `option`; `meta` is also alt),
-  `shift`, `super` (or `cmd`, `command`), and `hyper`.
+  `shift`, `super` (or `cmd`, `command`), and `hyper` (only in `[keys]`).
 - Named keys: `enter` (or `return`), `esc` (or `escape`), `tab`, `space`,
   `backspace` (or `bs`), `left`, `right`, `up`, `down`, `home`, `end`,
   `pageup` (or `pgup`), `pagedown` (or `pgdn`), `delete` (or `del`), `insert`
@@ -472,7 +477,7 @@ A key is written as modifiers and one key joined by `+`, such as `ctrl+b`,
   `backslash`, `quote`, `double_quote`, `semicolon`, `colon`, `percent`,
   `ampersand`, `backtick`.
 - Any other single character stands for itself, including non-ASCII ones. An
-  uppercase letter means shift with that letter: `prefix+N` is
+  uppercase ASCII letter means shift with that letter: `prefix+N` is
   `prefix+shift+n`.
 
 The most dependable direct shortcuts are ctrl with a letter, function keys,

@@ -1,5 +1,16 @@
 //! Admit typed proposals against facts in the current turn.
 use shepr_api::schema::master::{Action, Event, LayoutTool};
+use shepr_config::projects::valid_project_name;
+
+use crate::app::drive::valid_prompt;
+
+pub(super) fn valid_send(action: &Action) -> bool {
+    match action {
+        Action::Start { project, text, .. } => valid_project_name(project) && valid_prompt(text),
+        Action::Prompt { text, .. } => valid_prompt(text),
+        _ => false,
+    }
+}
 
 fn fault(message: &str) -> Event {
     Event::Fault {
@@ -272,10 +283,10 @@ pub(super) fn check(
             return fault("Missing order.");
         };
         let preview = *operation == shepr_api::schema::master::DeployOperation::Preview;
-        let names = |name: &str| {
-            text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                .any(|s| s.eq_ignore_ascii_case(name))
-        };
+        if !super::deploy::line_id(project) {
+            return answer("Master deploy needs an ASCII project name using letters, digits, underscores or hyphens, without a leading hyphen.".into());
+        }
+        let names = |name: &str| super::deploy::named(text, name);
         if preview && (!names(project) || !names(target)
             || context[index+1..].iter().any(|event|matches!(event,Event::Running{action} if !matches!(action,Action::List{..})))) {
             return answer("Please give a separate deploy order naming the exact project and target.".into());
@@ -304,6 +315,9 @@ pub(super) fn check(
         return fault("Order outside recent history. Give a new order.");
     }
     if let Action::Bz { tool } = &action {
+        if let Err(error) = super::bz::args(tool) {
+            return fault(&error.to_string());
+        }
         if tool.writes() {
             if current.clone().any(|event| matches!(event, Event::Running { action: Action::Bz { tool } } if tool.writes())) {
                 return answer("Please give a separate order for another bz change.".into());
@@ -322,7 +336,7 @@ pub(super) fn check(
             ..
         } => {
             *resolved = None;
-            if project.contains('/') {
+            if !valid_project_name(project) {
                 return fault("Expected a project name.");
             }
             let listing = current

@@ -53,10 +53,17 @@ impl HeadlessServer {
                 return;
             }
             Err(EndpointLoopCommand::Observe(q)) => {
-                let reply = shepr_protocol::command::ObserverReply {
-                    id: q.id,
-                    result: self.observe_pane(q),
+                use shepr_protocol::command::ObserverAction;
+                let id = q.id;
+                let pane_id = q.pane_id;
+                let result = match q.action {
+                    ObserverAction::Speak(event) if surface_active => {
+                        self.speak(client_id, &pane_id, &event)
+                    }
+                    ObserverAction::Speak(_) => Err("Inactive surface".into()),
+                    _ => self.observe_pane(q),
                 };
+                let reply = shepr_protocol::command::ObserverReply { id, result };
                 self.queue_endpoint_reply(
                     client_id,
                     &crate::server::client_commands::response_message(
@@ -122,10 +129,7 @@ impl HeadlessServer {
         &mut self,
         q: shepr_protocol::command::ObserverRequest,
     ) -> Result<shepr_protocol::command::Observation, String> {
-        use shepr_protocol::{
-            ClientPaneInputEvent as Input,
-            command::{Observation, ObserverAction},
-        };
+        use shepr_protocol::command::{Observation, ObserverAction};
         let pane = self
             .app
             .state()
@@ -171,8 +175,63 @@ impl HeadlessServer {
             ObserverAction::Read(since) => return read(since),
             ObserverAction::Input(event) if q.runtime.is_some() => event,
             ObserverAction::Input(_) => return Err("Read pane before input".into()),
+            ObserverAction::Speak(_) => return Err("Pane not shown".into()),
         };
-        let result = match &event {
+        self.deliver_checked(id, &event)
+    }
+
+    /// One finished dictation from the client that shows the pane. Everything
+    /// is decided in this turn, so a refusal means that nothing was written
+    /// and the client keeps the words. Like other input, speech makes its
+    /// client the most recently active one.
+    pub(super) fn speak(
+        &mut self,
+        client: ClientId,
+        pane_id: &shepr_protocol::PublicPaneId,
+        event: &shepr_protocol::ClientPaneInputEvent,
+    ) -> Result<shepr_protocol::command::Observation, String> {
+        use shepr_protocol::ClientPaneInputEvent as Input;
+        if self.drain_all_internal_events_with_forwarding() {
+            self.mark_view_changed();
+        }
+        if !matches!(event, Input::Dictation(_) | Input::Paste(_)) {
+            return Err("Expected speech".into());
+        }
+        let pane = self
+            .app
+            .state()
+            .resolve_pane(pane_id)
+            .ok_or("Pane closed")?;
+        let id = pane.id();
+        if pane.terminal().agent_resume().is_pending() {
+            return Err("Pane awaits a restore choice".into());
+        }
+        if !self.shell_client_views_pane(client, &pane.workspace().id(), id)
+            || self
+                .shell_focus_target(client)
+                .is_none_or(|focus| focus.pane_id != id)
+        {
+            return Err("Pane lost focus".into());
+        }
+        self.promote_client_to_foreground(client);
+        self.claim_client_geometry(
+            client,
+            super::client_views::GeometryClaimReason::Interaction,
+        );
+        self.deliver_checked(id, event)
+    }
+
+    /// Writes one input whose target the caller has checked. `dictate` alone
+    /// decides whether Enter follows the words.
+    fn deliver_checked(
+        &mut self,
+        id: shepr_core::layout::PaneId,
+        event: &shepr_protocol::ClientPaneInputEvent,
+    ) -> Result<shepr_protocol::command::Observation, String> {
+        use shepr_protocol::{ClientPaneInputEvent as Input, command::Observation};
+        let pane = self.app.state().pane(id).ok_or("Pane closed")?;
+        let runtime = self.app.pane_runtime(id).ok_or("Pane offline")?;
+        let result = match event {
             Input::Dictation(text) if text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
                 let owner = pane.terminal().ownership();
                 crate::server::pane_input::dictate(
@@ -183,13 +242,13 @@ impl HeadlessServer {
                 )
             }
             Input::Paste(text) if text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
-                apply_client_pane_input_events(runtime, std::slice::from_ref(&event))
+                apply_client_pane_input_events(runtime, std::slice::from_ref(event))
             }
             Input::Key {
                 kind: shepr_protocol::ClientKeyKind::Press,
                 generated_text: None,
                 ..
-            } => apply_client_pane_input_events(runtime, std::slice::from_ref(&event)),
+            } => apply_client_pane_input_events(runtime, std::slice::from_ref(event)),
             _ => return Err("Invalid or oversized pane input".into()),
         };
         if match &result {

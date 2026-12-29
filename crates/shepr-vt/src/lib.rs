@@ -42,6 +42,7 @@ mod handler;
 mod history;
 mod limits;
 mod modes;
+mod osc;
 mod read;
 mod render;
 mod rows;
@@ -255,6 +256,7 @@ pub struct Terminal {
     emu: Emulator,
     /// Scans the sequences vte never dispatches (`scan.rs`).
     scanner: Scanner,
+    pending_osc: Option<Vec<u8>>,
     /// The history line capacity and the byte budget behind it.
     history: HistoryCapacity,
     /// Absolute row accounting (`rows.rs`): lines evicted from the top of
@@ -290,6 +292,7 @@ impl Terminal {
         Self {
             emu,
             scanner: Scanner::default(),
+            pending_osc: None,
             history,
             rows: RowOrigin::default(),
             host,
@@ -335,26 +338,57 @@ impl Terminal {
             return;
         }
         let mut skipping_oversized_osc = self.scanner.has_oversized_osc();
-        let events = self.scanner.scan(bytes);
+        let events = self.scanner.scan_stream(bytes);
         let mut written = 0usize;
         // An input without scanner events takes one parser batch. Keep event
         // boundaries so injected spellings and scanner replies stay at their
         // original byte positions, including inside synchronized updates.
-        for scanned in events {
+        let mut events = events.into_iter().peekable();
+        while let Some(scanned) = events.next() {
+            // An OSC that is whole in this input and needs no rewrite stays in
+            // the surrounding batch: each batch of its own costs another round
+            // of row and damage accounting, which link-heavy output would pay
+            // twice a link.
+            if !skipping_oversized_osc
+                && scanned.event == ScanEvent::HoldOsc
+                && events
+                    .next_if(|next| {
+                        next.event == ScanEvent::FlushOsc
+                            && osc::passes_unchanged(&bytes[scanned.end..next.end])
+                    })
+                    .is_some()
+            {
+                continue;
+            }
             let end = scanned.end.min(bytes.len());
             if end > written {
                 if !skipping_oversized_osc {
-                    self.advance(&bytes[written..end], now);
+                    self.feed_segment(&bytes[written..end], now);
                 }
                 written = end;
             }
             match scanned.event {
+                ScanEvent::HoldOsc => self.pending_osc = Some(Vec::new()),
+                ScanEvent::FlushOsc => {
+                    if let Some(body) = self.pending_osc.take() {
+                        self.advance(&osc::validated(body), now);
+                    }
+                }
                 ScanEvent::AbortOversizedOsc {
                     clipboard_store_bytes_at_least,
                 } => {
                     // vte's std parser retains OSC bodies without a size cap.
                     // End it at our bound, then omit the remainder until the
                     // scanner sees the original terminator.
+                    // CAN dispatches the prefix even on synchronized replay.
+                    // Only an explicit link close may reach it on overflow.
+                    if self
+                        .pending_osc
+                        .take()
+                        .is_some_and(|body| body.starts_with(b"8;"))
+                    {
+                        self.advance(b"8;;", now);
+                    }
                     self.advance(b"\x18", now);
                     if let Some(minimum_bytes) = clipboard_store_bytes_at_least {
                         self.effects
@@ -367,7 +401,24 @@ impl Terminal {
             }
         }
         if written < bytes.len() && !skipping_oversized_osc {
-            self.advance(&bytes[written..], now);
+            self.feed_segment(&bytes[written..], now);
+        }
+    }
+
+    fn feed_segment(&mut self, bytes: &[u8], now: Instant) {
+        if let Some(body) = &mut self.pending_osc {
+            // Match vte's ignored C0 bytes. Bound separators too, since they
+            // do not count towards the parser's raw payload limit.
+            let room = limits::MAX_HELD_OSC_BYTES + 1 - body.len();
+            body.extend(
+                bytes
+                    .iter()
+                    .copied()
+                    .filter(|byte| *byte >= 0x20)
+                    .take(room),
+            );
+        } else {
+            self.advance(bytes, now);
         }
     }
 
@@ -478,7 +529,10 @@ impl Terminal {
     fn apply_scan_event(&mut self, event: ScanEvent, now: Instant) {
         match event {
             // `write_at` consumes these boundaries while slicing parser input.
-            ScanEvent::AbortOversizedOsc { .. } | ScanEvent::ResumeAfterOversizedOsc => {}
+            ScanEvent::HoldOsc
+            | ScanEvent::FlushOsc
+            | ScanEvent::AbortOversizedOsc { .. }
+            | ScanEvent::ResumeAfterOversizedOsc => {}
             ScanEvent::ColorSchemeQuery => {
                 if let Some(scheme) = self.host.color_scheme() {
                     self.effects.push_bytes(scheme.report().to_vec());

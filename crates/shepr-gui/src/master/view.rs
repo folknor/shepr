@@ -706,7 +706,7 @@ impl Desktop {
                         .rounded_lg()
                         .p_3()
                         .border_1()
-                        .border_color(rgb(0x669bd4))
+                        .border_color(rgb(self.accent()))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, window, cx| {

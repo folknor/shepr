@@ -78,7 +78,7 @@ pub(crate) fn master_navigation(action: shepr_termio::input::KeybindAction) -> b
     use shepr_termio::input::KeybindAction as A;
     matches!(
         action,
-        A::PreviousWorkspace | A::NextWorkspace | A::SwitchWorkspace(_)
+        A::PreviousWorkspace | A::NextWorkspace | A::SwitchWorkspace(_) | A::ToggleSidebar
     )
 }
 

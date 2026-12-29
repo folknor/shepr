@@ -32,7 +32,8 @@ shepr-gui layout reset
 Check evaluates the candidate at 960 by 600 and each reported window
 size. Without a file, it checks the installed layout. Apply checks before
 atomic replacement. Undo restores the previous script after checking it.
-Undo to the shipped source removes the override.
+Undo reports and skips unusable scripts, consuming them only when it restores
+a usable step. Undo to the shipped source removes the override.
 Apply and reset keep up to eight shared undo steps, newest in previous.lua. Direct edits
 have no automatic backup. Save atomically to avoid intermediate changes.
 
@@ -221,7 +222,9 @@ means the projected time passed while the announcement remains active.
 
 While clients are attached, speilegg checks the public status from
 [Codex Resets](https://codex-resets.com) for the whole fleet. It sends
-no account details or login credentials. The notice clears when the
+no account details or login credentials. Successful checks are at least
+a minute apart. A refresh coming due keeps the notice visible during
+the check for up to ten seconds. The notice clears when the
 announcement clears, the check fails or speilegg disconnects. Forecasts
 and completed resets stay hidden.
 

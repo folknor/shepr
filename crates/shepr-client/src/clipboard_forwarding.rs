@@ -56,14 +56,17 @@ impl Write for SharedHostWriter {
 
 #[derive(Default)]
 struct PendingClipboardWrite {
-    bytes: Option<Vec<u8>>,
+    manual: std::collections::VecDeque<Vec<u8>>,
+    program: Option<Vec<u8>>,
+    manual_active: bool,
     stopping: bool,
     terminal_write_active: bool,
 }
 
-/// Server clipboard writes must not wait for clipboard owner processes on the
-/// event loop. While a write is active, one pending copy is kept; a newer copy
-/// replaces it so a burst cannot build an unbounded queue of stale selections.
+/// Clipboard writes must not wait for clipboard owner processes on the event
+/// loop. The user's own copies are written in order. One copy from a program
+/// waits behind them, and a newer one replaces it, so a burst cannot build an
+/// unbounded queue of stale selections.
 pub(super) struct ClipboardWriteWorker {
     pending: Arc<(Mutex<PendingClipboardWrite>, Condvar)>,
 }
@@ -80,10 +83,21 @@ impl ClipboardWriteWorker {
             .spawn(move || {
                 let mut last_error = None;
                 loop {
-                    let Some(bytes) = take_pending_clipboard_write(&worker_pending) else {
+                    let Some((bytes, manual)) = take_pending_clipboard_write(&worker_pending)
+                    else {
                         return;
                     };
-                    match write_server_clipboard(&bytes, route, &mut writer, &worker_pending) {
+                    let result =
+                        write_server_clipboard(&bytes, route, &mut writer, &worker_pending);
+                    if manual {
+                        let (state, wake) = &*worker_pending;
+                        let mut state = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.manual_active = false;
+                        wake.notify_all();
+                    }
+                    match result {
                         Ok(()) => last_error = None,
                         Err(error) => {
                             let kind = error.kind();
@@ -94,7 +108,7 @@ impl ClipboardWriteWorker {
                                     outcome = Error,
                                     bytes = bytes.len(),
                                     error_kind = ?kind,
-                                    "clipboard copy from the server did not reach the host clipboard"
+                                    "clipboard copy did not reach the host clipboard"
                                 );
                                 last_error = Some(kind);
                             }
@@ -113,7 +127,20 @@ impl ClipboardWriteWorker {
         if pending.stopping {
             return;
         }
-        pending.bytes = Some(bytes);
+        pending.program = Some(bytes);
+        wake.notify_one();
+    }
+
+    pub(super) fn copy(&self, bytes: Vec<u8>) {
+        let (pending, wake) = &*self.pending;
+        let mut pending = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A program's waiting copy is older than this one, so it would be
+        // replaced on the clipboard at once. Accepted: a clipboard history
+        // never sees it. Writing it first would only delay the user's copy.
+        pending.program = None;
+        pending.manual.push_back(bytes);
         wake.notify_one();
     }
 }
@@ -124,8 +151,32 @@ impl Drop for ClipboardWriteWorker {
         let mut pending = pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Quitting keeps the newest copy the user made. Each helper can take
+        // its whole deadline, so a queue behind a stuck one must not hold the
+        // exit. Accepted: copies the newest one replaces are not written.
+        pending.program = None;
+        let replaced = pending.manual.len().saturating_sub(1);
+        pending.manual.drain(..replaced);
+        // clock-io-ok: bounds a real wait for helper processes at exit.
+        let deadline = std::time::Instant::now() + crate::limits::CLIPBOARD_EXIT_BUDGET;
+        while pending.manual_active || !pending.manual.is_empty() {
+            // clock-io-ok: the same wait.
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                shepr_platform::structured_log!(
+                    WARN,
+                    event = clipboard.copy,
+                    outcome = Timeout,
+                    "the last copy did not reach the host clipboard before exit"
+                );
+                break;
+            }
+            (pending, _) = wake
+                .wait_timeout(pending, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        pending.manual.clear();
         pending.stopping = true;
-        pending.bytes = None;
         wake.notify_one();
         while pending.terminal_write_active {
             pending = wake
@@ -137,7 +188,7 @@ impl Drop for ClipboardWriteWorker {
 
 fn take_pending_clipboard_write(
     pending: &Arc<(Mutex<PendingClipboardWrite>, Condvar)>,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, bool)> {
     let (state, wake) = &**pending;
     let mut state = state
         .lock()
@@ -146,8 +197,12 @@ fn take_pending_clipboard_write(
         if state.stopping {
             return None;
         }
-        if let Some(bytes) = state.bytes.take() {
-            return Some(bytes);
+        if let Some(bytes) = state.manual.pop_front() {
+            state.manual_active = true;
+            return Some((bytes, true));
+        }
+        if let Some(bytes) = state.program.take() {
+            return Some((bytes, false));
         }
         state = wake
             .wait(state)
@@ -276,6 +331,9 @@ mod tests {
         drop(state);
 
         worker.submit(b"superseded".to_vec());
+        worker.copy(b"one".to_vec());
+        worker.copy(b"two".to_vec());
+        worker.submit(b"old".to_vec());
         worker.submit(b"latest".to_vec());
 
         let mut state = shared
@@ -285,19 +343,27 @@ mod tests {
         state.released = true;
         wake.notify_all();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while state.writes < 2 && std::time::Instant::now() < deadline {
+        while !state.output.windows(8).any(|part| part == b"bGF0ZXN0")
+            && std::time::Instant::now() < deadline
+        {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let (next, _) = wake
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
         }
-        let output = String::from_utf8(state.output.clone()).expect("OSC 52 is ASCII");
         drop(state);
+        worker.copy(b"end".to_vec());
         drop(worker);
+        let state = shared.0.lock().expect("output");
+        let output = String::from_utf8(state.output.clone()).expect("OSC 52 is ASCII");
+        assert!(output.contains("ZW5k"));
 
         assert!(output.contains("YWN0aXZl"));
         assert!(output.contains("bGF0ZXN0"));
+        assert!(output.find("b25l").expect("one") < output.find("dHdv").expect("two"));
+        assert!(output.rfind("dHdv") < output.find("bGF0ZXN0"));
+        assert!(!output.contains("b2xk"));
         assert!(!output.contains("c3VwZXJzZWRlZA=="));
     }
 }

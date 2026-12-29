@@ -240,12 +240,6 @@ Move the private call and result vocabulary below both binaries. Reuse schema/dr
 - Which returned identity belongs to a send? process.rs drive/link builds AgentLink for starts. policy.rs wait independently extracts machine, pane and submission for starts and prompts. preview accepts a remote start row with matching machine and any string submission, even without a pane. policy::accepted compares all three fields on a wait and excludes errors. crates/shepr-gui/src/master/view.rs receipt reconstructs the same triple on both reports to fold them. crates/shepr-client/src/master_pane.rs MasterPane::report additionally requires a nonempty start submission and no failure or error. The different thresholds for navigation, preview and acceptance are legitimate. The parsing of identity is inconsistent on incomplete rows. Introduce one SendIdentity with distinct SubmissionId, machine label and PublicPaneId. Bind a prompt result to its requested pane as well as its machine. Derive the start link, wait and receipt match from it. Keep live pane verification independent and immediate.
 - Which result proves delivery? src/cli/drive.rs check handles a replaced submission and Report::render gives failed launch priority over acceptance. policy::accepted uses a rendered word plus identity and error absence. The exact-match recheck is valuable. Carry a typed observation and one classification function, then require the matching observation at the batch boundary. Preserve unknown for missing evidence. A failed preview is advisory, as process::execute already recognizes. Keep it a different outcome type from send failure.
 
-## MST-039 - The step limit is not reserved or explained
-
-**Hygiene hunt, master-server.**
-
-* Service::advance counts Running events and reserves a wait. response accepts up to MASTER_STEPS sends even though 12 sends plus their waits cannot fit in 12 steps, before any discovery. The implicit wait and project actions are recorded by different branches outside the ordinary admission guard. At the limit a remote send can be confirmed with no advisory preview. Expose remaining capacity and reserve costs using one planner. Test bounds for preflight, approvals, waits and previews and explain any omitted checks. Keep the docs/drive.md action count in sync with a doc test.
-
 ## MST-040 - Two resolvers decide what a launch profile means
 
 **Hygiene hunt, master-server.**
@@ -274,13 +268,6 @@ Use a pure config-owned profile resolver on either a listed pair of layers or fr
 High confidence. policy.rs check walks catalog.entries[project].profiles and catalog.profiles by JSON key, chooses a harness, builds the available list, selects settings and supplies the Codex read-only default. ../drive.rs resolve_profile does this again from Catalog::effective_profiles and typed settings, called by ../../server/headless/names.rs profile_start. The target rejects empty, leading-dash and control-containing settings and Claude sandbox settings. Master can display those as resolved and request approval. The lists also have different ordering. The target comparison in App::drive_start prevents a changed profile from running and should stay.
 
 Give the inventory and fresh lookup a shared operation on effective Profiles, DriveAgent and profile name returning a checked LaunchProfile or a typed reason. Keep merging and conflict rules in shepr-config projects. Keep latest-owner name evidence separate. policy currently reaches up into crate::server::headless::named_profile, implemented in server/headless/names/matching.rs. Move pure spoken-name matching to a module shared by both callers so application admission has no dependency on the headless transport. The pairwise test names_remote_profile_order checks a good profile through test_arguments. It does not align the two validators on invalid settings.
-
-## MST-041 - Drive and bz text is validated only after approval
-
-**Hygiene hunt, master-server.**
-
-* Start and Prompt text can fit the model's 128 KiB response and be displayed for review yet fail app/drive.rs Submission::new at 4096 bytes, blank or control characters. The owner's 16384-byte order is a different limit. Share the drive text validator at proposal time and keep target validation. Test multibyte boundaries and carriage returns. A machine/project check also rejects slashes in policy::check and process::drive while projects.rs valid additionally rejects empty, dot, dot-dot and control names. Use a shared project-name type for drive and keep distinct bz and deploy grammars.
-* bz.rs args validates project syntax, '-' sentinels and title controls only at execution, after the approval. Schema BzTool::writes uses matches! with a default false for future variants, independently of the mutating argv and --no-commit flags. Tie validation, effect and argv to an exhaustive operation mapping. Test every op, literal dash, embedded NUL and large text before offering a card. The local PATH must supply a compatible bz with those flags. Body, title, comment and search go in argv, visible to process inspection and subject to Linux argument limits even when JSON fits. Prefer a documented literal stdin mode if available or document and cap argv. I did not verify bz capabilities. Both stdout and stderr, even on success, go into history and model input. docs/drive.md discloses reports. Separate tool data from diagnostics and test with a private stderr marker.
 
 ## MST-042 - Spoken and typed decisions are parsed in more than one place
 
@@ -473,12 +460,6 @@ Separately, current is captured from Say or Session, not continually refreshed. 
 **Hygiene hunt, master-server.**
 
 * inspect compares deploy --version to exactly deploy 0.1.0 and list to a project/kind prefix and host suffix. It ignores the intervening repository text. plan checks a separate English INFO line and script delimiters. published queries gh api using the checkout's repo and branch or HEAD. No comparison here establishes that the repository and branch behind the installed tool match the tip being displayed. The same kind and destination can pass with a different middle field. This is a gap in local evidence, not a claim about deploy's own startup checks. Require a machine-readable survey identifying repository, branch and destination, or refuse when agreement is unknowable. Pin realistic fixtures including a same-host different repo. Preserve the warning that execution fetches again.
-
-## MST-056 - Deploy accepts fewer project and commit forms than discovery lists
-
-**Hygiene hunt, master-server.**
-
-* policy::check tokenizes the owner's deploy names with alphanumeric, underscore and hyphen. deploy::line_id accepts only ASCII alphanumeric, underscore and hyphen with no leading dash. config projects.rs valid accepts dotted projects too. Such a catalog entry can be listed but cannot be deployed here. published further restricts owners, repositories and branches, commit assumes 40 hex characters and tail recognizes abbreviated commits only at seven. Unsupported refs or object formats fail, other abbreviations silently lose progress. Put tool-supported names and formats in the deploy adapter, surface eligibility during discovery, and test dotted names, slash branches, alternate abbreviations and private target tokens. The prompt asks for an order naming the project while policy and docs require both names. Generate the instruction from the actual requirement.
 
 ## MST-057 - The plan binding hashes lossy and truncated output
 

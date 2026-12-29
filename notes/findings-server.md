@@ -51,26 +51,6 @@ size until navigation resizes it, rewrapping output. A screen flip or other
 geometry settlement can mask this. Choose initial geometry for a new hidden
 workspace using the presenter rule before spawning, for both launch paths.
 
-## SRV-007 - Canvas overwrite can leave half a wide glyph
-
-**Defect hunt, server-core.**
-
-*Canvas overwrite leaves half a wide glyph at the right edge*
-
-High confidence for the public operation. I did not establish how often
-the client supplies an oversized scratch buffer.
-
-shepr-surface/src/compose.rs Canvas::overwrite promises to blank a scratch
-glyph crossing the replacement boundary. Take a two-column canvas, a
-three-column scratch row containing an ASCII cell followed by a wide
-character and its continuation, and overwrite the two canvas columns.
-The source call to split_glyph_cells uses the canvas width. In
-glyph_repair.rs the glyph end is clamped to that length before testing
-coverage. The lead at column 1 appears fully covered and is copied intact
-without its continuation. The server's overlay_buffer already scans one
-column beyond the scratch edge. Use the same source-boundary rule in
-both paths and check the final cell is a styled blank.
-
 ## SRV-008 - A client can be accepted before its connection is ready
 
 **Hygiene hunt, server-core.**
@@ -447,44 +427,6 @@ both loop comparisons. I did not establish a stale mouse mode on screen.
   Keep the guard at one owner, simplify the caller's outcome and test
   that existing workspaces survive an automatic creation request.
   Reachability here is source reasoning, not a compiler dead-code result.
-
-## SRV-027 - The unchanged-surface plan can never succeed
-
-**Hygiene hunt, server-core.**
-
-* shepr-surface/delta.rs message calls unchanged_plan only if the
-  baseline rejects the transition or dimensions differ. unchanged_plan
-  first requires the same transition to be accepted, then equal frames,
-  which include dimensions. Its success path cannot run. Return Full
-  there and keep unchanged_message after the cell scan. Test equal cells
-  with differing dimensions, bad revision and a real unchanged transition.
-  This also removes a second definition of unchanged.
-
-**Design hunt, server-core.**
-
-There is also dead fallback logic. delta::message invokes unchanged_plan
-only if the baseline rejects the transition or dimensions differ.
-unchanged_plan requires the same transition to be accepted and same_topology,
-which includes equal dimensions in shepr-protocol/surface.rs. It can only
-return None. Return Full there and keep just the post-scan unchanged rule.
-
-## SRV-028 - Surface metadata is optional but always present
-
-**Hygiene hunt, server-core.**
-
-* shepr-protocol/surface.rs SurfaceUpdate.meta is optional. Both production
-  constructors, shepr-surface/decode.rs Baseline::update and
-  server/render_stream.rs prepare_pane_surface_patch, always produce Some.
-  None buys two ways to infer touched panes in admits_update and
-  Decoder::decode and even permits reuse of old metadata at an advanced
-  projection revision. The None examples I found are test constructions.
-  The decoder also stores CellBaseline.meta as Option, initially None
-  only while installing a full surface, always set before return. Drop
-  both optional states, construct a complete baseline and remove
-  MissingMetadata once unreachable. Convert the absence tests to actual
-  Patch/Projection round trips. Decoder::current_surface silently maps
-  reconstruction errors to absence and I found only test callers in
-  the inspected crates. Keep a fallible inspection helper if still needed.
 
 ## SRV-029 - Encoder and decoder each decide what is a patch
 

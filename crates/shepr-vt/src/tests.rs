@@ -1060,7 +1060,7 @@ fn oversized_osc_body_is_skipped_and_parser_recovers_at_its_terminator() {
     sequence.resize(3 + MAX_OSC_RAW_BYTES, b'x');
     terminal.write(&sequence);
 
-    // The scanner and vte have consumed the full raw-byte allowance. The next
+    // The scanner has consumed the full raw-byte allowance. The next
     // body byte ends vte's OSC and later bytes wait for the real terminator.
     terminal.write(b"x");
     terminal.write(&vec![b'y'; MAX_OSC_RAW_BYTES * 2]);
@@ -1854,14 +1854,14 @@ fn plain_reads_trim_trailing_blank_lines_and_spaces() {
 }
 
 #[test]
-fn a_long_title_is_cut_before_alacritty_keeps_or_stacks_it() {
+fn a_long_title_is_dropped_before_alacritty_keeps_or_stacks_it() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(20, 3),
         shepr_core::scrollback::ScrollbackBudget::new(100),
     );
     // Two-byte characters, twice the cap in bytes.
     let long = "\u{e9}".repeat(MAX_TITLE_BYTES);
-    let mut input = format!("\x1b]2;{long}\x07").into_bytes();
+    let mut input = format!("\x1b]2;good\x07\x1b]2;{long}\x07").into_bytes();
     for _ in 0..64 {
         input.extend_from_slice(b"\x1b[22t");
     }
@@ -1869,11 +1869,8 @@ fn a_long_title_is_cut_before_alacritty_keeps_or_stacks_it() {
     let Some(TitleUpdate::Set(title)) = terminal.take_effects().title_update else {
         panic!("test precondition: a title was set");
     };
-    assert!(title.len() <= MAX_TITLE_BYTES);
-    assert!(title.len() > MAX_TITLE_BYTES - 4);
-    assert!(title.chars().all(|ch| ch == '\u{e9}'));
+    assert_eq!(title, "good");
 
-    // Every pushed copy is the capped title, not the original.
     terminal.write(b"\x1b]2;x\x07\x1b[23t");
     let Some(TitleUpdate::Set(popped)) = terminal.take_effects().title_update else {
         panic!("test precondition: a title was popped");
@@ -2492,5 +2489,93 @@ fn kitty_queries_follow_sets_saved_modes_and_screen_changes() {
             terminal.input_modes().kitty_keyboard_flags().bits(),
             expected
         );
+    }
+}
+
+#[test]
+fn combining_limit_follows_the_cell_across_batches_and_wrap() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(4, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(0),
+    );
+    terminal.write("ab界".as_bytes());
+    let marks = "\u{301}".repeat(33);
+    terminal.write(marks.as_bytes());
+    terminal.write(marks.as_bytes());
+    let row = &terminal.emu.term.grid()[Line(0)];
+    assert_eq!(row[Column(2)].zerowidth().map(<[char]>::len), Some(32));
+    terminal.write("x\rZ\u{301}y".as_bytes());
+    let row = &terminal.emu.term.grid()[Line(1)];
+    assert_eq!(row[Column(0)].zerowidth(), Some(&['\u{301}'][..]));
+    assert_eq!(row[Column(1)].c, 'y');
+}
+
+#[test]
+fn ranges_skipped_before_the_width_lookup_hold_no_zero_width_character() {
+    // C0 and C1 controls have no width and never reach a cell.
+    for c in ('\u{a0}'..=char::MAX).filter(|c| !crate::handler::may_be_zero_width(*c)) {
+        assert_ne!(
+            shepr_term::width::unicode_codepoint_width(c),
+            0,
+            "{:x}",
+            u32::from(c)
+        );
+    }
+    assert!(crate::handler::may_be_zero_width('\u{ad}'));
+    assert!(crate::handler::may_be_zero_width('\u{301}'));
+}
+
+#[test]
+fn rejected_links_clear_the_previous_destination_on_replay() {
+    for (params, uri) in [
+        ("id=".to_owned() + &"a".repeat(257), "x".to_owned()),
+        (String::new(), "x".repeat(4097)),
+        (String::new(), "x".repeat(MAX_OSC_RAW_BYTES + 1)),
+    ] {
+        let mut terminal = Terminal::new(
+            shepr_core::geometry::PaneGeometry::cells_only(20, 3),
+            shepr_core::scrollback::ScrollbackBudget::new(0),
+        );
+        terminal.write(b"\x1b[?2026h\x1b]8;;old\x07a\x1b]8;");
+        terminal.write(format!("{params};{uri}").as_bytes());
+        terminal.write(b"\x1b");
+        terminal.write(b"\\b\x1b[?2026l");
+        assert_eq!(
+            terminal
+                .viewport_hyperlink_uri(1, ViewportRow(0))
+                .expect("cell"),
+            None
+        );
+    }
+}
+
+#[test]
+fn child_colours_follow_host_parsing_across_writes() {
+    for value in [
+        "#abc",
+        "#1234",
+        "#123456789",
+        "rgb:8000/f/0000",
+        "rgb:+1/2/3",
+        "#00000000000000000",
+        "#é0000",
+        "rgb:1/2/33333",
+    ] {
+        let mut terminal = Terminal::new(
+            shepr_core::geometry::PaneGeometry::cells_only(20, 3),
+            shepr_core::scrollback::ScrollbackBudget::new(0),
+        );
+        terminal.write(b"\x1b]11;");
+        terminal.write(value.as_bytes());
+        terminal.write(b"\x07\x1b]11;?\x07");
+        let replies = terminal.take_pty_responses();
+        let [PtyResponse::ColorQuery(query)] = replies.as_slice() else {
+            panic!("expected one background query");
+        };
+        let expected = shepr_term::seq::parse_rgb_color(value);
+        assert_eq!(query.child_override(), expected.is_some());
+        if expected.is_some() {
+            assert_eq!(query.core_color(), expected);
+        }
     }
 }

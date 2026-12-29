@@ -103,6 +103,27 @@ fn blank_underlying_remnants(row: &mut [CellData], covered: std::ops::Range<usiz
     }
 }
 
+pub(crate) fn scratch_at(scratch: &Buffer, x: usize, y: u16) -> Option<&ratatui::buffer::Cell> {
+    scratch.cell((u16::try_from(x).ok()?, y))
+}
+
+pub(crate) fn scratch_remnants(
+    scratch: &Buffer,
+    y: u16,
+    covered: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    // One column past the scratch, so a wide glyph in its last column reads as
+    // cut (cells outside the scratch read as spaces).
+    let scratch_len = usize::from(scratch.area.right()) + 1;
+    split_glyph_cells(
+        scratch_len,
+        |x| scratch_at(scratch, x, y).map_or(" ", ratatui::buffer::Cell::symbol),
+        |_| GridCellWidth::Grapheme,
+        covered,
+        true,
+    )
+}
+
 /// Replaces the frame cells from `(x, y)` rightwards with `cells`, clipped to
 /// the frame, and repairs the glyphs the span splits by the one rule the
 /// client compositor uses ([`split_glyph_cells`]): the uncovered part of any
@@ -175,9 +196,6 @@ pub fn overlay_buffer(frame: &mut FrameData, scratch: &Buffer, covered: Rect) {
     if area.left() >= right {
         return;
     }
-    // One column past the scratch, so a wide glyph in its last column reads as
-    // cut (cells outside the scratch read as spaces).
-    let scratch_len = usize::from(scratch.area.right()) + 1;
     let left = usize::from(area.left());
     // The covered span of every row, within both the frame and the scratch.
     let span = left..usize::from(right);
@@ -185,21 +203,14 @@ pub fn overlay_buffer(frame: &mut FrameData, scratch: &Buffer, covered: Rect) {
         let row_start = usize::from(y) * width;
         let row = &mut frame.cells_mut()[row_start..row_start + width];
         blank_underlying_remnants(row, span.clone());
-        let scratch_at = |x: usize| u16::try_from(x).ok().and_then(|x| scratch.cell((x, y)));
-        let scratch_remnants = split_glyph_cells(
-            scratch_len,
-            |x| scratch_at(x).map_or(" ", ratatui::buffer::Cell::symbol),
-            |_| GridCellWidth::Grapheme,
-            |x| span.contains(&x),
-            true,
-        );
+        let scratch_remnants = scratch_remnants(scratch, y, |x| span.contains(&x));
         for (x, slot) in row
             .iter_mut()
             .enumerate()
             .take(usize::from(right))
             .skip(left)
         {
-            let Some(source) = scratch_at(x) else {
+            let Some(source) = scratch_at(scratch, x, y) else {
                 continue;
             };
             slot.assign_ratatui_cell(source);

@@ -6,7 +6,7 @@ use shepr_term::key::TerminalKey;
 use std::collections::VecDeque;
 
 pub(in crate::shell) enum CopyInput {
-    Key(TerminalKey),
+    Key(TerminalKey, shepr_termio::input::HostKeyboardInputMode),
     Text(String, fn(String) -> ClientPaneInputEvent),
 }
 
@@ -20,7 +20,7 @@ pub(super) struct CopyQueue {
 impl CopyInput {
     fn bytes(&self) -> usize {
         match self {
-            CopyInput::Key(key) => key.generated_text.as_ref().map_or(0, String::len),
+            CopyInput::Key(key, _) => key.generated_text.as_ref().map_or(0, String::len),
             CopyInput::Text(text, _) => text.len(),
         }
     }
@@ -127,7 +127,7 @@ mod pipeline_tests {
             KeyCode::Char('j'),
             crossterm::event::KeyModifiers::empty(),
         );
-        assert!(p.enqueue(CopyInput::Key(key)).is_ok());
+        assert!(p.enqueue(CopyInput::Key(key, Default::default())).is_ok());
         p.reset();
         assert!(!p.in_flight());
         assert!(p.keys_is_empty());
@@ -140,9 +140,12 @@ mod pipeline_tests {
             KeyCode::Char('j'),
             crossterm::event::KeyModifiers::empty(),
         );
-        assert!(p.enqueue(CopyInput::Key(key.clone())).is_ok());
+        assert!(
+            p.enqueue(CopyInput::Key(key.clone(), Default::default()))
+                .is_ok()
+        );
         p.finish();
         assert!(!p.in_flight());
-        assert!(matches!(p.take_queue().pop(), Some(CopyInput::Key(k)) if k == key));
+        assert!(matches!(p.take_queue().pop(), Some(CopyInput::Key(k, _)) if k == key));
     }
 }

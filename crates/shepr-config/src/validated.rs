@@ -28,12 +28,6 @@ impl<T> Setting<T> {
         }
     }
 
-    pub fn into_value(self) -> T {
-        match self {
-            Self::Explicit(value) | Self::Default(value) => value,
-        }
-    }
-
     pub fn is_explicit(&self) -> bool {
         matches!(self, Self::Explicit(_))
     }

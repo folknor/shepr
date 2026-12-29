@@ -429,7 +429,11 @@ fn apply_client_pane_input_event(
             changed,
         ),
         ClientPaneInputEvent::Dictation(_) => {
-            Err(PaneInputError::Other("dictation must arrive alone".into()))
+            // Only a pane.observe request is answered, and only an answer
+            // lets the sender keep words that were refused.
+            Err(PaneInputError::Other(
+                "dictation needs an acknowledged request".into(),
+            ))
         }
         ClientPaneInputEvent::Paste(text) => {
             *changed |= runtime.scroll_reset().is_changed();

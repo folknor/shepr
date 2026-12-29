@@ -6,6 +6,18 @@ use std::time::{Duration, Instant};
 
 use crate::transport::RetryAfter;
 
+/// Retry after the first failure with the start delay, then double to the cap.
+pub fn retry_delay(start: Duration, cap: Duration, prior_failures: u32) -> Duration {
+    let mut delay = start.min(cap);
+    for _ in 0..prior_failures {
+        if delay == cap || delay.is_zero() {
+            break;
+        }
+        delay = delay.saturating_mul(2).min(cap);
+    }
+    delay
+}
+
 /// The timing a worker runs with. Production uses [`Timing::default`]; tests
 /// shorten it.
 #[derive(Debug, Clone, Copy)]
@@ -105,11 +117,11 @@ impl Gate {
     /// After a network, transport, server or response failure: doubling
     /// from the start delay up to the maximum, lengthened by a Retry-After.
     pub(crate) fn failed(&mut self, now: Instant, timing: &Timing, hint: RetryAfter) -> Backoff {
-        let doublings = self.failure_streak.min(16);
-        let mut delay = timing
-            .failure_start
-            .saturating_mul(1 << doublings)
-            .min(timing.failure_max);
+        let mut delay = retry_delay(
+            timing.failure_start,
+            timing.failure_max,
+            self.failure_streak,
+        );
         if let RetryAfter::Delay(hint) = hint {
             delay = delay.max(hint);
         }

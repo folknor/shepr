@@ -3,8 +3,8 @@ use crate::input::parse_terminal_key_sequence;
 use crate::limits::{
     DISAMBIGUATED_MOUSE_TAIL_FLUSH_TIMEOUT, HOST_COLOR_REPLY_IDLE_LIMIT,
     MAX_DISCARDED_CONTROL_TAIL_BYTES, MAX_HOST_COLOR_QUERY_REPLIES, MAX_INCOMPLETE_CSI_BYTES,
-    MAX_ORPHANED_SGR_MOUSE_TAIL_BYTES, MAX_PENDING_PASTE_BYTES, PASTE_STALL_TIMEOUT,
-    RAW_INPUT_IDLE_FLUSH_TIMEOUT,
+    MAX_ORPHANED_SGR_MOUSE_TAIL_BYTES, MAX_PENDING_PASTE_BYTES, PASTE_RESUME_QUIET,
+    PASTE_STALL_TIMEOUT, RAW_INPUT_IDLE_FLUSH_TIMEOUT,
 };
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use shepr_term::KittyKeyboardFlags;
@@ -36,6 +36,12 @@ fn partial_suffix_len(haystack: &[u8], needle: &[u8]) -> usize {
 pub enum RawInputEvent {
     Key(TerminalKey),
     Paste(String),
+    /// A paste is unfinished, its text is dropped and so is all input until it
+    /// ends, another paste starts or Ctrl+C is pressed. Repeated while input
+    /// keeps being dropped, so the way out is on screen when it is needed.
+    PasteStalled,
+    /// A paste over the size limit was dropped whole.
+    PasteTooLarge,
     Mouse(MouseEvent),
     OuterFocusGained,
     OuterFocusLost,
@@ -129,6 +135,8 @@ fn raw_input_event_kind(event: &RawInputEvent) -> &'static str {
     match event {
         RawInputEvent::Key(_) => "key",
         RawInputEvent::Paste(_) => "paste",
+        RawInputEvent::PasteStalled => "paste_stalled",
+        RawInputEvent::PasteTooLarge => "paste_too_large",
         RawInputEvent::Mouse(_) => "mouse",
         RawInputEvent::OuterFocusGained => "focus_gained",
         RawInputEvent::OuterFocusLost => "focus_lost",
@@ -304,6 +312,19 @@ impl RawInputFramer {
         chunks
             .into_iter()
             .filter_map(|chunk| {
+                // The byte framer reserves empty and opener-only chunks for
+                // refusals. Neither can be a complete input event.
+                if chunk.is_empty() || chunk.as_slice() == BRACKETED_PASTE_START {
+                    let event = if chunk.is_empty() {
+                        RawInputEvent::PasteStalled
+                    } else {
+                        RawInputEvent::PasteTooLarge
+                    };
+                    return Some(FramedRawInputEvent {
+                        raw: Vec::new(),
+                        event,
+                    });
+                }
                 if chunk.as_slice() == [ESC] {
                     return Some(FramedRawInputEvent {
                         raw: chunk,
@@ -347,17 +368,17 @@ enum Held {
     /// An ordinary incomplete escape/key prefix ends at the next idle flush,
     /// which releases a parseable key or drops the prefix. An incomplete CSI
     /// also ends when it reaches MAX_INCOMPLETE_CSI_BYTES and moves to the
-    /// bounded control-tail discard. Host queries or Escape disambiguation may
+    /// streaming CSI discard. Host queries or Escape disambiguation may
     /// transition it to HostReplyPrefix or MouseWait first.
     Sequence,
     /// An incomplete mouse report ends at the first idle flush: SGR becomes
     /// MouseTail, while other prefixes are released as keys or dropped. The
-    /// CSI byte bound can move an overlong prefix to control-tail discard.
+    /// CSI byte bound can move an overlong prefix to OversizedCsi.
     /// Host Escape disambiguation may first transition it to MouseWait.
     MousePrefix,
     /// Legacy rxvt Alt+arrow may start with two Escapes. The first Escape is
     /// released at the first idle flush, or as soon as bytes rule the key out.
-    /// An overlong wrapped CSI moves to the bounded control-tail discard.
+    /// An overlong wrapped CSI moves to OversizedCsi.
     DoubledEscape,
     /// A valid incomplete UTF-8 scalar (optionally preceded by Escape) survives
     /// idle flushes by design. Continuation or invalid input ends it; storage
@@ -378,27 +399,38 @@ enum Held {
     /// Invalid input or a final byte ends it; prefix plus tail is bounded by
     /// MAX_DISCARDED_CONTROL_TAIL_BYTES. Idle alone cannot validate a report.
     MouseTail { prefix: Vec<u8> },
-    /// Deliver at the terminator, cut at MAX_PENDING_PASTE_BYTES, or close
-    /// after PASTE_STALL_TIMEOUT without progress when input next arrives.
-    /// The byte limit is checked on each read, before holding its body again.
-    /// Scanning resumes with overlap so a split terminator is not missed.
+    /// Scan with overlap through the terminator. Excess body, or a read after
+    /// a stall that still does not end it, rejects the entire paste and enters
+    /// PasteTail.
     Paste {
         scanned: usize,
         last_progress: std::time::Instant,
     },
-    /// A continuing cut paste must stay discarded through its terminator,
-    /// regardless of byte or flush count, so pasted text cannot become keys.
-    /// Retain only a proper terminator suffix. PASTE_STALL_TIMEOUT without
-    /// progress ends the discard when input next arrives.
-    PasteTail { last_progress: std::time::Instant },
+    /// Drop everything up to the terminator, the start of another paste or the
+    /// resume key. Time alone never ends it: a link can stall twice in one
+    /// paste, and what follows can be a newline that would act as Enter.
+    /// `last` is when paste-like bytes last arrived, `noticed` when the user
+    /// was last told.
+    PasteTail {
+        last: std::time::Instant,
+        noticed: std::time::Instant,
+    },
+    /// Discard parameters until a final byte or interruption.
+    OversizedCsi { last: std::time::Instant },
+    /// Discard up to the terminator, or up to an Escape that starts another
+    /// sequence. Like OversizedCsi it also ends at the first read after
+    /// HOST_COLOR_REPLY_IDLE_LIMIT without a byte.
+    OversizedString {
+        family: ControlStringFamily,
+        last: std::time::Instant,
+    },
     /// An incomplete control string, including OSC 10/11, ends at its
     /// terminator, the first idle flush, or MAX_DISCARDED_CONTROL_TAIL_BYTES
-    /// received bytes (including the introducer). Timeout or the byte bound
-    /// transitions to ControlTail with a fresh tail budget, retaining a split
-    /// string terminator without charging its already-received Escape twice.
+    /// received bytes (including the introducer). Idle starts ControlTail.
+    /// Overflow streams through the terminator in OversizedString.
     ControlString { family: ControlStringFamily },
-    /// Discard through the family terminator or at most
-    /// MAX_DISCARDED_CONTROL_TAIL_BYTES tail bytes, charged as they arrive.
+    /// Track up to MAX_DISCARDED_CONTROL_TAIL_BYTES after an idle flush.
+    /// On overflow, opaque strings enter OversizedString.
     /// Ordinary tails also end on an implausible idle flush. Host CSI tails
     /// ignore idle by design but retain their cumulative byte bound.
     /// `charged` counts bytes still in the buffer already charged to `bytes`.
@@ -437,10 +469,29 @@ impl RawInputByteFramer {
     }
 
     fn push_at(&mut self, data: &[u8], now: std::time::Instant) -> Vec<Vec<u8>> {
-        let mut chunks = self.give_up_stalled_paste(now);
+        let mut chunks = Vec::new();
         if !data.is_empty() {
-            self.drop_abandoned_osc_tail(now);
+            if let Held::PasteTail { last, .. } = self.held
+                && is_paste_resume_key(data)
+            {
+                // Paste bytes still arriving close together are not a stall,
+                // and must not start to act as typing.
+                if now.saturating_duration_since(last) >= PASTE_RESUME_QUIET {
+                    self.buffer.clear();
+                    self.held = Held::None;
+                }
+                return chunks;
+            }
+            self.drop_abandoned_discard(data, now);
         }
+        let mut paste_notice_due = !data.is_empty() && self.paste_notice_due(now);
+        if paste_notice_due && data.starts_with(BRACKETED_PASTE_START) {
+            // Pasting again after a stall replaces the paste that stalled.
+            self.buffer.clear();
+            self.held = Held::None;
+            paste_notice_due = false;
+        }
+        let rejected = matches!(self.held, Held::PasteTail { .. });
         self.buffer.extend_from_slice(data);
         if let Held::MouseWait { prefix_len } = self.held {
             self.held = Held::Sequence;
@@ -449,11 +500,37 @@ impl RawInputByteFramer {
             }
         }
         chunks.extend(self.drain_available_chunks());
+        // A paste that ended with this read left a chunk or another state. A
+        // rejected one can also have given way to a new paste.
+        let unfinished = match self.held {
+            Held::Paste { .. } => !rejected,
+            Held::PasteTail { .. } => true,
+            _ => false,
+        };
+        if paste_notice_due && chunks.is_empty() && unfinished {
+            self.keep_split_paste_marker();
+            self.held = Held::PasteTail {
+                last: now,
+                noticed: now,
+            };
+            chunks.push(Vec::new());
+        }
         match &mut self.held {
-            Held::Paste { last_progress, .. } | Held::PasteTail { last_progress }
+            Held::OversizedCsi { last } | Held::OversizedString { last, .. }
                 if !data.is_empty() =>
             {
-                *last_progress = now;
+                *last = now;
+            }
+            // A mouse or key report is not pasted text. Counting it would let
+            // pointer motion hide a stall and keep the resume key from working.
+            Held::Paste {
+                last_progress: last,
+                ..
+            }
+            | Held::PasteTail { last, .. }
+                if !data.is_empty() && !is_lone_csi(data) =>
+            {
+                *last = now;
             }
             Held::ControlTail {
                 idle_since: Some(at),
@@ -466,20 +543,39 @@ impl RawInputByteFramer {
         chunks
     }
 
-    /// Ends a discard of an OSC reply that an idle flush cut short, when it has
-    /// received nothing for HOST_COLOR_REPLY_IDLE_LIMIT: the host will not
-    /// finish that reply, so bytes arriving now are input. The buffer holds at
-    /// most a retained split string terminator, which goes with the reply.
-    fn drop_abandoned_osc_tail(&mut self, now: std::time::Instant) {
-        let Held::ControlTail {
+    /// Ends a discard of an OSC reply that an idle flush cut short, or of an
+    /// overlong sequence, when it has received nothing for
+    /// HOST_COLOR_REPLY_IDLE_LIMIT: the host will not finish it, so bytes
+    /// arriving now are input. The buffer holds at most a retained split string
+    /// terminator, which goes with the reply.
+    ///
+    /// A read that still ends the string is its late remainder and is
+    /// discarded. Accepted: a remainder without a terminator is typed. The host
+    /// writes these strings, not the user, and they carry no line breaks, so
+    /// it can add stray text to a prompt but not submit it. Waiting for the
+    /// terminator instead would leave the terminal deaf when it is lost.
+    fn drop_abandoned_discard(&mut self, data: &[u8], now: std::time::Instant) {
+        let (Held::ControlTail {
             idle_since: Some(at),
             ..
-        } = self.held
+        }
+        | Held::OversizedCsi { last: at }
+        | Held::OversizedString { last: at, .. }) = self.held
         else {
             return;
         };
         if now.saturating_duration_since(at) < HOST_COLOR_REPLY_IDLE_LIMIT {
             return;
+        }
+        if let Held::OversizedString { family, .. } = self.held {
+            let mut rest = self.buffer.clone();
+            rest.extend_from_slice(data);
+            if matches!(
+                oversized_string_end(&rest, family),
+                Some(OversizedEnd::Terminated(_))
+            ) {
+                return;
+            }
         }
         tracing::debug!(
             len = self.buffer.len(),
@@ -489,85 +585,72 @@ impl RawInputByteFramer {
         self.held = Held::None;
     }
 
-    fn give_up_stalled_paste(&mut self, now: std::time::Instant) -> Vec<Vec<u8>> {
-        let last = match self.held {
-            Held::Paste { last_progress, .. } | Held::PasteTail { last_progress } => last_progress,
-            _ => return Vec::new(),
-        };
-        if now.saturating_duration_since(last) < PASTE_STALL_TIMEOUT {
-            return Vec::new();
+    /// Whether an unfinished paste has been quiet long enough that input
+    /// arriving now, unless it ends the paste, needs a word to the user.
+    fn paste_notice_due(&self, now: std::time::Instant) -> bool {
+        match self.held {
+            Held::Paste { last_progress, .. } => {
+                now.saturating_duration_since(last_progress) >= PASTE_STALL_TIMEOUT
+            }
+            // The rest of a rejected paste can stream for longer than that, so
+            // only input after a pause counts.
+            Held::PasteTail { last, noticed } => {
+                now.saturating_duration_since(last) >= PASTE_RESUME_QUIET
+                    && now.saturating_duration_since(noticed) >= PASTE_STALL_TIMEOUT
+            }
+            _ => false,
         }
-        let was_tail = matches!(self.held, Held::PasteTail { .. });
-        self.held = Held::None;
-        if was_tail {
-            shepr_platform::structured_log!(
-                WARN,
-                event = input.paste,
-                outcome = Invalid,
-                "bracketed paste terminator never arrived; resuming input"
+    }
+
+    /// Drops the buffer except a suffix that can still become a paste marker.
+    fn keep_split_paste_marker(&mut self) {
+        let keep = partial_suffix_len(&self.buffer, BRACKETED_PASTE_END)
+            .max(partial_suffix_len(&self.buffer, BRACKETED_PASTE_START));
+        self.buffer.drain(..self.buffer.len() - keep);
+    }
+
+    fn frame_paste(&mut self, chunks: &mut Vec<Vec<u8>>) {
+        let start = BRACKETED_PASTE_START.len();
+        // `push_at` replaces a new paste's time with the time of its read.
+        let (search_from, last_progress) = match self.held {
+            Held::Paste {
+                scanned,
+                last_progress,
+            } => (
+                scanned
+                    .saturating_sub(BRACKETED_PASTE_END.len() - 1)
+                    .max(start),
+                last_progress,
+            ),
+            _ => (start, std::time::Instant::now()),
+        };
+        let end = find_subsequence(&self.buffer[search_from..], BRACKETED_PASTE_END)
+            .map(|offset| search_from + offset);
+        let body_end = end.unwrap_or_else(|| {
+            self.buffer.len() - partial_suffix_len(&self.buffer, BRACKETED_PASTE_END)
+        });
+        if body_end.saturating_sub(start) > MAX_PENDING_PASTE_BYTES {
+            chunks.push(BRACKETED_PASTE_START.to_vec());
+            // The tail ends at the next start marker, so this paste's own goes.
+            self.buffer.drain(..start);
+            let now = std::time::Instant::now();
+            self.held = Held::PasteTail {
+                last: now,
+                noticed: now,
+            };
+        } else if let Some(end) = end {
+            chunks.push(
+                self.buffer
+                    .drain(..end + BRACKETED_PASTE_END.len())
+                    .collect(),
             );
-            self.buffer.clear();
-            return Vec::new();
-        }
-        shepr_platform::structured_log!(
-            WARN,
-            event = input.paste,
-            outcome = Timeout,
-            len = self.buffer.len(),
-            "bracketed paste stalled without a terminator; delivering what arrived"
-        );
-        let mut paste = std::mem::take(&mut self.buffer);
-        let partial_end = partial_suffix_len(&paste, BRACKETED_PASTE_END);
-        paste.truncate(paste.len() - partial_end);
-        paste.extend_from_slice(BRACKETED_PASTE_END);
-        vec![paste]
-    }
-
-    fn pending_paste_is_unterminated(&mut self) -> bool {
-        if !self.buffer.starts_with(BRACKETED_PASTE_START) {
-            return false;
-        }
-        let scanned = match self.held {
-            Held::Paste { scanned, .. } => scanned,
-            _ => 0,
-        };
-        let search_from = scanned
-            .saturating_sub(BRACKETED_PASTE_END.len() - 1)
-            .max(BRACKETED_PASTE_START.len())
-            .min(self.buffer.len());
-        if find_subsequence(&self.buffer[search_from..], BRACKETED_PASTE_END).is_some() {
             self.held = Held::None;
-            return false;
+        } else {
+            self.held = Held::Paste {
+                scanned: self.buffer.len(),
+                last_progress,
+            };
         }
-        let last_progress = match self.held {
-            Held::Paste { last_progress, .. } => last_progress,
-            _ => std::time::Instant::now(),
-        };
-        self.held = Held::Paste {
-            scanned: self.buffer.len(),
-            last_progress,
-        };
-        true
-    }
-
-    fn cut_oversized_paste(&mut self) -> Vec<u8> {
-        shepr_platform::structured_log!(
-            WARN,
-            event = input.paste,
-            outcome = Oversized,
-            len = self.buffer.len(),
-            max = MAX_PENDING_PASTE_BYTES,
-            "bracketed paste exceeds the held-paste limit; delivering its head and dropping the rest"
-        );
-        let split = self.buffer.len() - partial_suffix_len(&self.buffer, BRACKETED_PASTE_END);
-        let mut paste: Vec<u8> = self.buffer.drain(..split).collect();
-        paste.extend_from_slice(BRACKETED_PASTE_END);
-        let last_progress = match self.held {
-            Held::Paste { last_progress, .. } => last_progress,
-            _ => std::time::Instant::now(),
-        };
-        self.held = Held::PasteTail { last_progress };
-        paste
     }
 
     /// Hold a lone trailing ESC for one idle flush so an OSC 10/11 reply split
@@ -643,7 +726,10 @@ impl RawInputByteFramer {
     fn flush_timeout_at(&mut self, now: std::time::Instant) -> Vec<Vec<u8>> {
         let mut chunks = self.drain_available_chunks();
 
-        if matches!(self.held, Held::PasteTail { .. }) {
+        if matches!(
+            self.held,
+            Held::PasteTail { .. } | Held::OversizedCsi { .. } | Held::OversizedString { .. }
+        ) {
             return chunks;
         }
 
@@ -727,7 +813,7 @@ impl RawInputByteFramer {
             return chunks;
         }
 
-        if self.pending_paste_is_unterminated() {
+        if matches!(self.held, Held::Paste { .. }) {
             tracing::trace!(
                 len = self.buffer.len(),
                 "waiting for bracketed paste terminator"
@@ -880,12 +966,10 @@ impl RawInputByteFramer {
     }
 
     fn discard_oversized_csi_prefix(&mut self) {
-        tracing::debug!(
-            len = self.buffer.len(),
-            max = MAX_INCOMPLETE_CSI_BYTES,
-            "discarding oversized incomplete CSI sequence and its bounded tail"
-        );
-        self.begin_control_tail(ControlStringFamily::HostReplyCsi, None);
+        self.buffer.drain(..MAX_INCOMPLETE_CSI_BYTES);
+        self.held = Held::OversizedCsi {
+            last: std::time::Instant::now(),
+        };
     }
 
     fn retain_timed_out_mouse_prefix(&mut self, prefix: Vec<u8>) {
@@ -903,15 +987,21 @@ impl RawInputByteFramer {
 
         loop {
             if matches!(self.held, Held::PasteTail { .. }) {
-                if let Some(end) = find_subsequence(&self.buffer, BRACKETED_PASTE_END) {
-                    self.buffer.drain(..end + BRACKETED_PASTE_END.len());
-                    self.held = Held::None;
-                    continue;
-                }
-                let keep = partial_suffix_len(&self.buffer, BRACKETED_PASTE_END);
-                let drop = self.buffer.len() - keep;
+                let end = find_subsequence(&self.buffer, BRACKETED_PASTE_END);
+                let start = find_subsequence(&self.buffer, BRACKETED_PASTE_START);
+                let drop = match (end, start) {
+                    (Some(end), start) if start.is_none_or(|start| end < start) => {
+                        end + BRACKETED_PASTE_END.len()
+                    }
+                    (_, Some(start)) => start,
+                    (_, None) => {
+                        self.keep_split_paste_marker();
+                        break;
+                    }
+                };
                 self.buffer.drain(..drop);
-                break;
+                self.held = Held::None;
+                continue;
             }
 
             if let Held::MouseTail { prefix } = &self.held {
@@ -962,11 +1052,63 @@ impl RawInputByteFramer {
                 *bytes = bytes.saturating_add(inspected.saturating_sub(*charged));
                 *charged = inspected;
                 if *bytes >= MAX_DISCARDED_CONTROL_TAIL_BYTES {
-                    self.buffer.drain(..inspected);
-                    self.held = Held::None;
+                    self.held = Held::OversizedString {
+                        family: *family,
+                        last: std::time::Instant::now(),
+                    };
                     continue;
                 }
                 break;
+            }
+
+            if let Held::OversizedString { family, .. } = self.held {
+                if let Some(OversizedEnd::Terminated(len) | OversizedEnd::Cancelled(len)) =
+                    oversized_string_end(&self.buffer, family)
+                {
+                    self.buffer.drain(..len);
+                    self.held = Held::None;
+                    continue;
+                }
+                let keep = usize::from(self.buffer.last() == Some(&ESC));
+                self.buffer.drain(..self.buffer.len() - keep);
+                break;
+            }
+
+            if matches!(self.held, Held::OversizedCsi { .. }) {
+                let Some(index) = self
+                    .buffer
+                    .iter()
+                    .position(|byte| !(0x20..=0x3f).contains(byte))
+                else {
+                    self.buffer.clear();
+                    break;
+                };
+                let final_byte = (0x40..=0x7e).contains(&self.buffer[index]);
+                self.buffer.drain(..index + usize::from(final_byte));
+                self.held = Held::None;
+                continue;
+            }
+
+            if let Some(prefix) = self.buffer.get(..MAX_DISCARDED_CONTROL_TAIL_BYTES)
+                && let Some(ControlString::Incomplete { family }) = control_string(prefix)
+            {
+                // The introducer's own Escape must not read as a cancel.
+                self.buffer.drain(..2);
+                self.held = Held::OversizedString {
+                    family,
+                    last: std::time::Instant::now(),
+                };
+                continue;
+            }
+
+            // Inspect the same prefix even if the final arrived in this read.
+            if let Some(prefix) = self.buffer.get(..MAX_INCOMPLETE_CSI_BYTES)
+                && has_csi_introducer_after_escape_prefix(prefix)
+                && complete_escape_sequence_len(prefix).is_none()
+                && !prefix[2..].contains(&ESC)
+            {
+                self.discard_oversized_csi_prefix();
+                continue;
             }
 
             if self.split_coalesced_escape
@@ -974,12 +1116,6 @@ impl RawInputByteFramer {
                 && !starts_with_complete_key_sequence(&self.buffer)
             {
                 if could_be_incomplete_doubled_escape_key_sequence(&self.buffer) {
-                    if self.buffer.len() >= MAX_INCOMPLETE_CSI_BYTES
-                        && has_csi_introducer_after_escape_prefix(&self.buffer)
-                    {
-                        self.discard_oversized_csi_prefix();
-                        continue;
-                    }
                     self.held = Held::DoubledEscape;
                     break;
                 }
@@ -988,39 +1124,16 @@ impl RawInputByteFramer {
                 continue;
             }
 
-            if self.pending_paste_is_unterminated() {
-                if self.buffer.len() - BRACKETED_PASTE_START.len() > MAX_PENDING_PASTE_BYTES {
-                    chunks.push(self.cut_oversized_paste());
-                    continue;
+            if self.buffer.starts_with(BRACKETED_PASTE_START) {
+                self.frame_paste(&mut chunks);
+                if matches!(self.held, Held::Paste { .. }) {
+                    break;
                 }
-                break;
+                continue;
             }
 
             let Some((event, consumed)) = extract_one_event(&self.buffer) else {
-                // An incomplete CSI remains whole in the buffer, so its length
-                // is the cumulative byte count across reads. Complete frames
-                // were extracted above before the bound is checked.
-                if self.buffer.len() >= MAX_INCOMPLETE_CSI_BYTES
-                    && has_csi_introducer_after_escape_prefix(&self.buffer)
-                {
-                    self.discard_oversized_csi_prefix();
-                    continue;
-                }
                 if let Some(ControlString::Incomplete { family }) = control_string(&self.buffer) {
-                    if self.buffer.len() >= MAX_DISCARDED_CONTROL_TAIL_BYTES {
-                        let keep_st = self.buffer[MAX_DISCARDED_CONTROL_TAIL_BYTES - 1] == ESC;
-                        self.buffer.drain(..MAX_DISCARDED_CONTROL_TAIL_BYTES);
-                        if keep_st {
-                            self.buffer.insert(0, ESC);
-                        }
-                        self.held = Held::ControlTail {
-                            family,
-                            bytes: 0,
-                            charged: usize::from(keep_st),
-                            idle_since: None,
-                        };
-                        continue;
-                    }
                     self.held = Held::ControlString { family };
                 } else if starts_with_incomplete_utf8_char(&self.buffer)
                     || self.buffer.first() == Some(&ESC)
@@ -1047,6 +1160,47 @@ impl RawInputByteFramer {
         }
 
         chunks
+    }
+}
+
+/// Whether a whole read is Ctrl+C, the key that ends the wait for a paste. A
+/// terminal writes a paste in large pieces and escapes nothing in them, so the
+/// late rest of one is not this key alone.
+fn is_paste_resume_key(data: &[u8]) -> bool {
+    use crossterm::event::{KeyCode, KeyEventKind};
+    std::str::from_utf8(data)
+        .ok()
+        .and_then(parse_terminal_key_sequence)
+        .is_some_and(|key| {
+            matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.kind == KeyEventKind::Press
+        })
+}
+
+/// Whether a whole read is one CSI sequence, as key and mouse reports are.
+fn is_lone_csi(data: &[u8]) -> bool {
+    data.starts_with(b"\x1b[") && complete_escape_sequence_len(data) == Some(data.len())
+}
+
+/// Where an overlong control string ends, as a length to drop.
+enum OversizedEnd {
+    /// After its terminator.
+    Terminated(usize),
+    /// Before an Escape that starts another sequence.
+    Cancelled(usize),
+}
+
+fn oversized_string_end(buffer: &[u8], family: ControlStringFamily) -> Option<OversizedEnd> {
+    let index = buffer.iter().position(|byte| {
+        *byte == ESC || (family == ControlStringFamily::Osc && *byte == b'\x07')
+    })?;
+    if buffer[index] != ESC {
+        return Some(OversizedEnd::Terminated(index + 1));
+    }
+    match buffer.get(index + 1)? {
+        b'\\' => Some(OversizedEnd::Terminated(index + 2)),
+        _ => Some(OversizedEnd::Cancelled(index)),
     }
 }
 
@@ -1384,28 +1538,33 @@ fn utf8_char_width(first: u8) -> Option<usize> {
 }
 
 fn complete_escape_sequence_len(buffer: &[u8]) -> Option<usize> {
-    if buffer.len() == 1 {
-        return None;
-    }
-
-    if buffer.starts_with(b"\x1b\x1b[<")
-        && let Some(mouse_len) = find_csi_final(&buffer[1..], b"Mm")
-    {
-        let mouse_sequence = std::str::from_utf8(&buffer[1..1 + mouse_len]).ok()?;
-        if parse_sgr_mouse(mouse_sequence).is_some() {
-            return Some(1);
+    // Only the innermost pair needs mouse disambiguation.
+    let escapes = buffer.iter().take_while(|byte| **byte == ESC).count();
+    let offset = escapes.saturating_sub(2);
+    let inner = &buffer[offset..];
+    let len = if inner.starts_with(b"\x1b\x1b") {
+        if inner.starts_with(b"\x1b\x1b[<")
+            && let Some(len) = find_csi_final(&inner[1..], b"Mm")
+            && parse_sgr_mouse(std::str::from_utf8(&inner[1..=len]).ok()?).is_some()
+        {
+            return Some(offset + 1);
         }
-    }
+        if inner.starts_with(b"\x1b\x1b[M")
+            && inner.len() >= 7
+            && parse_default_mouse(&inner[1..7]).is_some()
+        {
+            return Some(offset + 1);
+        }
+        1 + single_escape_len(&inner[1..])?
+    } else {
+        single_escape_len(inner)?
+    };
+    Some(offset + len)
+}
 
-    if buffer.len() >= 7
-        && buffer.starts_with(b"\x1b\x1b[M")
-        && parse_default_mouse(&buffer[1..7]).is_some()
-    {
-        return Some(1);
-    }
-
-    if buffer.starts_with(b"\x1b\x1b") {
-        return complete_escape_sequence_len(&buffer[1..]).map(|len| len + 1);
+fn single_escape_len(buffer: &[u8]) -> Option<usize> {
+    if buffer.len() < 2 {
+        return None;
     }
 
     if buffer.starts_with(b"\x1b[") {
@@ -1632,16 +1791,14 @@ fn plausible_sgr_mouse_prefix(report: &[u8]) -> bool {
         else {
             return false;
         };
-        if field == 0 && value > u16::from(u8::MAX) {
-            return false;
-        }
-        if fields.peek().is_some()
-            && ((field == 0
-                // `field == 0` was already bounds-checked above to be <= u8::MAX.
-                && parse_mouse_cb(u8::try_from(value).unwrap_or(u8::MAX)).is_none())
-                || (field == 1 && value == 0))
-        {
-            return false;
+        // A zero coordinate can still become a release at the final byte.
+        if field == 0 {
+            let Ok(button) = u8::try_from(value) else {
+                return false;
+            };
+            if fields.peek().is_some() && parse_mouse_cb(button).is_none() {
+                return false;
+            }
         }
     }
     true
@@ -1720,6 +1877,10 @@ fn parse_sgr_mouse(sequence: &str) -> Option<MouseEvent> {
         return None;
     }
 
+    let prefix = &sequence.as_bytes()[..sequence.len() - 1];
+    if !plausible_sgr_mouse_prefix(prefix) {
+        return None;
+    }
     let payload = &body[..body.len() - 1];
     let mut parts = payload.split(';');
     let cb = parts.next()?.parse::<u8>().ok()?;
@@ -2861,11 +3022,35 @@ mod tests {
     }
 
     #[test]
+    fn edge_mouse_reports_survive_every_split_and_timeout() {
+        for report in [
+            b"\x1b[<0;0;4m".as_slice(),
+            b"\x1b[<0;4;0m",
+            b"\x1b[<32;0;4M",
+            b"\x1b[<32;4;0M",
+        ] {
+            let sequence = std::str::from_utf8(report).expect("ASCII report");
+            assert!(parse_sgr_mouse(sequence).is_some());
+            for split in 4..report.len() {
+                let mut framer = RawInputByteFramer::default();
+                assert!(framer.push(&report[..split]).is_empty());
+                assert!(framer.flush_timeout().is_empty());
+                let mut tail = report[split..].to_vec();
+                tail.push(b'x');
+                assert_eq!(framer.push(&tail), vec![b"x".to_vec()]);
+            }
+        }
+        for invalid in ["\x1b[<0;1;1;9M", "\x1b[<+0;1;1M", "\x1b[<35;0;4M"] {
+            assert!(parse_sgr_mouse(invalid).is_none());
+        }
+    }
+
+    #[test]
     fn timed_out_sgr_mouse_invalid_syntax_releases_continuation() {
         for tail in [
             b"5;0;31M".as_slice(), // zero coordinate
             b"5;;31M",             // empty field
-            b"5;28;31;1M",         // extra field (the general parser is permissive)
+            b"5;28;31;1M",         // extra field
             b"999;28;31M",         // button overflow
             b"5;65536;31M",        // coordinate overflow
         ] {
@@ -3133,37 +3318,131 @@ mod tests {
     }
 
     #[test]
-    fn stalled_unterminated_paste_is_delivered_when_input_resumes() {
+    fn stalled_paste_discards_delayed_enter_and_split_end() {
         let mut framer = RawInputByteFramer::for_host_input();
         let start = std::time::Instant::now();
-
         assert!(framer.push_at(b"\x1b[200~hello", start).is_empty());
-        assert!(framer.flush_timeout().is_empty());
-        assert!(framer.has_pending_input());
-
-        // Nothing more of the paste arrives; the user types a key.
-        let chunks = framer.push_at(b"x", start + PASTE_STALL_TIMEOUT);
-
-        assert_eq!(
-            chunks,
-            vec![b"\x1b[200~hello\x1b[201~".to_vec(), b"x".to_vec()]
-        );
-        assert!(!framer.has_pending_input());
+        let chunks = framer.push_at(b"\r\x1b[20", start + PASTE_STALL_TIMEOUT);
+        assert!(matches!(
+            RawInputFramer::framed_events_from_chunks(chunks)[0].event,
+            RawInputEvent::PasteStalled
+        ));
+        assert_eq!(framer.push(b"1~x"), vec![b"x".to_vec()]);
     }
 
     #[test]
-    fn stalled_paste_drops_a_partial_terminator_before_resuming_input() {
+    fn a_late_terminator_still_delivers_the_whole_paste() {
         let mut framer = RawInputByteFramer::for_host_input();
         let start = std::time::Instant::now();
-
-        assert!(framer.push_at(b"\x1b[200~hello\x1b[20", start).is_empty());
-        let chunks = framer.push_at(b"x", start + PASTE_STALL_TIMEOUT);
-
+        assert!(framer.push_at(b"\x1b[200~one ", start).is_empty());
         assert_eq!(
-            chunks,
-            vec![b"\x1b[200~hello\x1b[201~".to_vec(), b"x".to_vec()]
+            framer.push_at(b"two\x1b[201~x", start + PASTE_STALL_TIMEOUT),
+            vec![b"\x1b[200~one two\x1b[201~".to_vec(), b"x".to_vec()]
         );
-        assert!(!framer.has_pending_input());
+    }
+
+    /// A paste whose terminator is lost, as of `start`, after the first typed
+    /// key brought up the notice.
+    fn framer_with_lost_paste_end(start: std::time::Instant) -> RawInputByteFramer {
+        let mut framer = RawInputByteFramer::for_host_input();
+        assert!(framer.push_at(b"\x1b[200~rm -rf", start).is_empty());
+        let stalled = framer.push_at(b"a", start + PASTE_STALL_TIMEOUT);
+        assert_eq!(stalled, vec![Vec::<u8>::new()]);
+        framer
+    }
+
+    #[test]
+    fn lost_paste_end_never_types_the_remainder_and_repeats_the_notice() {
+        let start = std::time::Instant::now();
+        let mut framer = framer_with_lost_paste_end(start);
+        let mut at = start + PASTE_STALL_TIMEOUT;
+        for _ in 0..3 {
+            // Any number of further stalls, with a line break after each.
+            at += PASTE_STALL_TIMEOUT;
+            let chunks = framer.push_at(b" build\r", at);
+            assert_eq!(chunks, vec![Vec::<u8>::new()]);
+            assert!(
+                framer
+                    .push_at(b"more\r", at + PASTE_RESUME_QUIET)
+                    .is_empty()
+            );
+            at += PASTE_RESUME_QUIET;
+        }
+    }
+
+    #[test]
+    fn ctrl_c_after_a_pause_ends_the_wait_for_a_lost_paste_end() {
+        for key in [b"\x03".as_slice(), b"\x1b[99;5u", b"\x1b[27;5;99~"] {
+            let start = std::time::Instant::now();
+            let mut framer = framer_with_lost_paste_end(start);
+            let typed = start + PASTE_STALL_TIMEOUT;
+            // Too close to the last byte: the paste may still be streaming.
+            assert!(framer.push_at(key, typed).is_empty());
+            assert!(framer.push_at(b"\r", typed).is_empty());
+            // Pointer motion does not count as more of the paste.
+            let later = typed + PASTE_RESUME_QUIET;
+            assert!(framer.push_at(b"\x1b[<35;5;5M", later).is_empty());
+            // The key itself is not passed on.
+            assert!(framer.push_at(key, later).is_empty());
+            assert_eq!(framer.push_at(b"x", later), vec![b"x".to_vec()]);
+        }
+    }
+
+    #[test]
+    fn another_paste_ends_the_wait_for_a_lost_paste_end() {
+        let again = b"\x1b[200~again\x1b[201~";
+        for split in 0..=again.len() {
+            let start = std::time::Instant::now();
+            let mut framer = framer_with_lost_paste_end(start);
+            let at = start + PASTE_STALL_TIMEOUT;
+            let mut chunks = framer.push_at(&again[..split], at);
+            chunks.extend(framer.push_at(&again[split..], at));
+            assert_eq!(chunks, vec![again.to_vec()], "split at {split}");
+        }
+
+        // The first input after the stall can already be the new paste.
+        let start = std::time::Instant::now();
+        let mut framer = RawInputByteFramer::for_host_input();
+        assert!(framer.push_at(b"\x1b[200~rm -rf", start).is_empty());
+        let at = start + PASTE_STALL_TIMEOUT;
+        assert!(framer.push_at(b"\x1b[200~aga", at).is_empty());
+        assert_eq!(framer.push_at(b"in\x1b[201~", at), vec![again.to_vec()]);
+    }
+
+    #[test]
+    fn lost_control_string_and_csi_ends_release_input_after_a_pause() {
+        for head in [b"\x1b]52;c;".as_slice(), b"\x1bP", b"\x1b[97;1;"] {
+            let start = std::time::Instant::now();
+            let mut long = head.to_vec();
+            long.resize(MAX_INCOMPLETE_CSI_BYTES + 8, b'9');
+
+            let mut framer = RawInputByteFramer::for_host_input();
+            assert!(framer.push_at(&long, start).is_empty());
+            assert!(framer.push_at(b"99", start).is_empty());
+            let later = start + HOST_COLOR_REPLY_IDLE_LIMIT;
+            assert_eq!(
+                framer.push_at(b"7\r", later).concat(),
+                b"7\r",
+                "head {head:?}"
+            );
+
+            // A new sequence cancels the overlong one without a pause.
+            let mut framer = RawInputByteFramer::for_host_input();
+            assert!(framer.push_at(&long, start).is_empty());
+            assert_eq!(
+                framer.push_at(b"\x1b[A", start),
+                vec![b"\x1b[A".to_vec()],
+                "head {head:?}"
+            );
+        }
+        // The late remainder, recognized by its terminator, is not typed.
+        let start = std::time::Instant::now();
+        let mut framer = RawInputByteFramer::for_host_input();
+        let mut long = b"\x1b]52;c;".to_vec();
+        long.resize(512, b'9');
+        assert!(framer.push_at(&long, start).is_empty());
+        let later = start + HOST_COLOR_REPLY_IDLE_LIMIT;
+        assert_eq!(framer.push_at(b"99\x07x", later), vec![b"x".to_vec()]);
     }
 
     /// Pushes an OSC 11 reply cut short by the link and flushes it idle, so the
@@ -3251,78 +3530,29 @@ mod tests {
     }
 
     #[test]
-    fn paste_variants_end_at_the_byte_or_stall_bound() {
-        let start = std::time::Instant::now();
-        let mut framer = RawInputByteFramer::for_host_input();
-        assert!(framer.push_at(BRACKETED_PASTE_START, start).is_empty());
-        assert!(
-            framer
-                .push_at(&vec![b'a'; MAX_PENDING_PASTE_BYTES], start)
-                .is_empty()
-        );
-        assert!(matches!(framer.held, Held::Paste { .. }));
-        assert_eq!(framer.push_at(b"b", start).len(), 1);
-        assert!(matches!(framer.held, Held::PasteTail { .. }));
-        assert_eq!(
-            framer.push_at(b"x", start + PASTE_STALL_TIMEOUT),
-            vec![b"x".to_vec()]
-        );
-        assert!(matches!(framer.held, Held::None));
-
-        let mut stalled = RawInputByteFramer::for_host_input();
-        assert!(stalled.push_at(b"\x1b[200~body", start).is_empty());
-        assert!(matches!(stalled.held, Held::Paste { .. }));
-        assert!(
-            stalled
-                .push_at(b"", start + PASTE_STALL_TIMEOUT / 2)
-                .is_empty()
-        );
-        assert!(stalled.flush_timeout().is_empty());
-        assert_eq!(
-            stalled.push_at(b"x", start + PASTE_STALL_TIMEOUT),
-            vec![b"\x1b[200~body\x1b[201~".to_vec(), b"x".to_vec()]
-        );
-        assert!(matches!(stalled.held, Held::None));
-    }
-
-    #[test]
-    fn oversized_unterminated_paste_is_cut_and_its_tail_dropped() {
-        let mut framer = RawInputByteFramer::for_host_input();
-        let block = vec![b'a'; 1024 * 1024];
-
-        assert!(framer.push(BRACKETED_PASTE_START).is_empty());
-        let mut chunks = Vec::new();
-        while chunks.is_empty() {
-            chunks = framer.push(&block);
+    fn paste_limit_counts_body_only_across_split_terminators() {
+        for extra in 0..=1 {
+            let mut input = BRACKETED_PASTE_START.to_vec();
+            input.resize(input.len() + MAX_PENDING_PASTE_BYTES + extra, b'a');
+            let end = input.len();
+            input.extend_from_slice(BRACKETED_PASTE_END);
+            input.push(b'x');
+            for split in [0, end - 1, end + 4] {
+                let mut framer = RawInputFramer::default();
+                let mut events = framer.push_framed(&input[..split]);
+                events.extend(framer.push_framed(&input[split..]));
+                assert_eq!(events.len(), 2);
+                match &events[0].event {
+                    RawInputEvent::Paste(text) => {
+                        assert_eq!(extra, 0);
+                        assert_eq!(text.len(), MAX_PENDING_PASTE_BYTES);
+                    }
+                    RawInputEvent::PasteTooLarge => assert_eq!(extra, 1),
+                    _ => panic!("unexpected paste outcome"),
+                }
+                assert_eq!(events[1].raw.as_slice(), b"x");
+            }
         }
-
-        assert_eq!(chunks.len(), 1);
-        let paste = &chunks[0];
-        assert!(paste.starts_with(BRACKETED_PASTE_START));
-        assert!(paste.ends_with(BRACKETED_PASTE_END));
-        assert!(paste.len() > MAX_PENDING_PASTE_BYTES);
-
-        // The rest of the paste, terminator split across reads, is dropped;
-        // the key typed after it is not.
-        assert!(framer.push(b"tail\x1b[20").is_empty());
-        assert!(framer.flush_timeout().is_empty());
-        assert_eq!(framer.push(b"1~x"), vec![b"x".to_vec()]);
-        assert!(!framer.has_pending_input());
-    }
-
-    #[test]
-    fn cut_paste_whose_terminator_never_comes_releases_input_after_a_stall() {
-        let mut framer = RawInputByteFramer::for_host_input();
-        let start = std::time::Instant::now();
-        framer.held = Held::PasteTail {
-            last_progress: start,
-        };
-
-        assert!(framer.push_at(b"more paste", start).is_empty());
-        assert_eq!(
-            framer.push_at(b"y", start + PASTE_STALL_TIMEOUT),
-            vec![b"y".to_vec()]
-        );
     }
 
     #[test]
@@ -3330,12 +3560,13 @@ mod tests {
         let mut framer = RawInputByteFramer::for_host_input();
         let start = std::time::Instant::now();
         framer.held = Held::PasteTail {
-            last_progress: start,
+            last: start,
+            noticed: start,
         };
         let block = vec![b'a'; MAX_PENDING_PASTE_BYTES];
 
         // More discarded bytes than the held-paste limit do not make the
-        // remainder safe to deliver as keys. Progress prevents stall expiry.
+        // remainder safe to deliver as keys.
         for _ in 0..4 {
             assert!(framer.push_at(&block, start).is_empty());
             for _ in 0..256 {
@@ -3636,29 +3867,26 @@ mod tests {
                 assert!(framer.buffer.len() < MAX_DISCARDED_CONTROL_TAIL_BYTES);
             }
             assert!(framer.push(b"1").is_empty());
-            assert!(matches!(framer.held, Held::ControlTail { bytes: 0, .. }));
+            assert!(matches!(framer.held, Held::OversizedString { .. }));
             assert!(framer.buffer.is_empty());
-            for _ in 0..MAX_DISCARDED_CONTROL_TAIL_BYTES - 1 {
-                assert!(framer.push(b"2").is_empty());
-                assert!(matches!(framer.held, Held::ControlTail { .. }));
-                assert!(framer.buffer.len() < MAX_DISCARDED_CONTROL_TAIL_BYTES);
-            }
-            assert!(framer.push(b"2").is_empty());
-            assert!(matches!(framer.held, Held::None));
-            assert_eq!(framer.push(b"x"), vec![b"x".to_vec()]);
+            assert!(framer.push(&[b'2'; 512]).is_empty());
+            assert!(framer.flush_timeout().is_empty());
+            assert_eq!(framer.push(b"\x1b\\x"), vec![b"x".to_vec()]);
         }
     }
 
     #[test]
-    fn one_read_can_exhaust_both_control_budgets_and_preserve_overflow() {
+    fn oversized_control_strings_drop_payload_at_every_split() {
         for prefix in [b"\x1b]11;".as_slice(), b"\x1bP".as_slice()] {
-            let mut framer = RawInputByteFramer::default();
-            assert!(framer.push(prefix).is_empty());
-            let initial_remaining = MAX_DISCARDED_CONTROL_TAIL_BYTES - prefix.len();
-            let burst = vec![b'1'; initial_remaining + MAX_DISCARDED_CONTROL_TAIL_BYTES + 3];
-            assert_eq!(framer.push(&burst).concat(), b"111");
-            assert!(matches!(framer.held, Held::None));
-            assert!(!framer.has_pending_input());
+            let mut input = prefix.to_vec();
+            input.resize(512, b'1');
+            input.extend_from_slice(b"\x1b\\x");
+            for split in 0..=input.len() {
+                let mut framer = RawInputByteFramer::default();
+                let mut chunks = framer.push(&input[..split]);
+                chunks.extend(framer.push(&input[split..]));
+                assert_eq!(chunks.concat(), b"x");
+            }
         }
     }
 
@@ -3672,7 +3900,8 @@ mod tests {
             assert!(framer.push(&first).is_empty());
             assert!(matches!(framer.held, Held::ControlTail { bytes, .. }
                 if bytes == first.len()));
-            assert_eq!(framer.push(b"2x"), vec![b"x".to_vec()]);
+            assert!(framer.push(b"2x").is_empty());
+            assert_eq!(framer.push(b"\x1b\\x"), vec![b"x".to_vec()]);
             assert!(matches!(framer.held, Held::None));
         }
 
@@ -3694,7 +3923,7 @@ mod tests {
         prefix.resize(MAX_DISCARDED_CONTROL_TAIL_BYTES - 1, b'a');
         prefix.push(ESC);
         assert!(framer.push(&prefix).is_empty());
-        assert!(matches!(framer.held, Held::ControlTail { .. }));
+        assert!(matches!(framer.held, Held::OversizedString { .. }));
         assert_eq!(framer.buffer, vec![ESC]);
         assert_eq!(framer.push(b"\\x"), vec![b"x".to_vec()]);
         assert!(matches!(framer.held, Held::None));
@@ -3747,47 +3976,56 @@ mod tests {
         assert!(framer.push(b"\x1b[").is_empty());
 
         let before_limit = MAX_INCOMPLETE_CSI_BYTES - 1;
-        for _ in 2..before_limit {
-            assert!(framer.push(b"1").is_empty());
+        for part in vec![b'1'; before_limit - 2].chunks(1000) {
+            assert!(framer.push(part).is_empty());
         }
         assert_eq!(framer.buffer.len(), before_limit);
         assert!(matches!(framer.held, Held::Sequence));
 
         assert!(framer.push(b"1").is_empty());
         assert!(framer.buffer.is_empty());
-        assert!(matches!(
-            framer.held,
-            Held::ControlTail {
-                family: ControlStringFamily::HostReplyCsi,
-                bytes: 0,
-                ..
-            }
-        ));
+        assert!(matches!(framer.held, Held::OversizedCsi { .. }));
+        assert!(framer.push(&[b'1'; 512]).is_empty());
+        assert_eq!(framer.push(b"ux"), vec![b"x".to_vec()]);
+    }
 
-        let tail = [b'1'; MAX_DISCARDED_CONTROL_TAIL_BYTES];
-        assert!(framer.push(&tail).is_empty());
-        assert!(matches!(framer.held, Held::None));
-        assert_eq!(framer.push(b"x"), vec![b"x".to_vec()]);
-
-        let mut doubled = RawInputByteFramer::for_host_input();
-        assert!(doubled.push(b"\x1b\x1b[").is_empty());
-        for _ in 3..before_limit {
-            assert!(doubled.push(b"1").is_empty());
+    #[test]
+    fn long_key_text_arrives_at_every_split() {
+        let mut input = b"\x1b[97;1;".to_vec();
+        input.extend_from_slice(&b"97:".repeat(100));
+        input.extend_from_slice(b"97u");
+        let report = input.clone();
+        input.push(b'x');
+        for split in 0..=input.len() {
+            let mut framer = RawInputByteFramer::for_host_input();
+            let mut chunks = framer.push(&input[..split]);
+            chunks.extend(framer.push(&input[split..]));
+            assert_eq!(chunks, vec![report.clone(), b"x".to_vec()]);
         }
-        assert_eq!(doubled.buffer.len(), before_limit);
-        assert!(matches!(doubled.held, Held::DoubledEscape));
-        assert!(doubled.push(b"1").is_empty());
-        assert!(doubled.buffer.is_empty());
-        assert!(matches!(
-            doubled.held,
-            Held::ControlTail {
-                family: ControlStringFamily::HostReplyCsi,
-                bytes: 0,
-                ..
-            }
-        ));
-        assert!(doubled.push(&tail).is_empty());
-        assert_eq!(doubled.push(b"x"), vec![b"x".to_vec()]);
+        let Some((RawInputEvent::Key(key), _)) = extract_one_event(&report) else {
+            panic!("expected a key");
+        };
+        assert_eq!(
+            key.generated_text.as_deref(),
+            Some("a".repeat(101).as_str())
+        );
+    }
+
+    #[test]
+    fn oversized_csi_is_discarded_through_its_final_whole_or_split() {
+        let mut input = b"\x1b[97;1;".to_vec();
+        input.resize(MAX_INCOMPLETE_CSI_BYTES + 100, b'9');
+        input.extend_from_slice(b"ux");
+        for split in [0, 1, 100, MAX_INCOMPLETE_CSI_BYTES, input.len() - 1] {
+            let mut framer = RawInputByteFramer::for_host_input();
+            let mut chunks = framer.push(&input[..split]);
+            chunks.extend(framer.push(&input[split..]));
+            assert_eq!(chunks.concat(), b"x");
+        }
+        let mut escapes = vec![ESC; 65_536];
+        assert_eq!(complete_escape_sequence_len(&escapes), None);
+        escapes.extend_from_slice(b"[A");
+        assert_eq!(complete_escape_sequence_len(&escapes), Some(escapes.len()));
     }
 
     #[test]

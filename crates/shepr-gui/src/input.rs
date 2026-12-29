@@ -13,6 +13,7 @@ use shepr_protocol::{
     ClientMouseKind as Mouse, WireModifiers as Mods,
 };
 use shepr_term::key::TerminalKey;
+use shepr_termio::input::KeybindAction;
 use std::ops::Range;
 
 fn modifiers(m: Modifiers) -> Mods {
@@ -256,7 +257,7 @@ impl Desktop {
                     && (!self.master.open || commands::master_navigation(action))
                     && let Some(dest) = self.display.destination().cloned()
                 {
-                    if self.master.open {
+                    if self.master.open && action != KeybindAction::ToggleSidebar {
                         self.show_master(false, cx);
                     }
                     let _result = self
@@ -268,18 +269,25 @@ impl Desktop {
             return;
         }
         if self.master.open {
-            // Window and transcript commands have already run. Reserve
-            // shell shortcuts without dispatching to a hidden destination.
+            // Sidebar visibility belongs to the window. Reserve the other
+            // shell shortcuts so they cannot act on a hidden pane.
             if let Some(keys) = &self.display.nav.bindings
                 && let Some(action) = key(k, Kind::Press).and_then(|key| {
                     shepr_termio::input::resolve_direct_binding(&keys.keybinds, &key)
                 })
-                && !(action == shepr_termio::input::KeybindAction::Zoom
+                && !(action == KeybindAction::Zoom
                     && k.key == "z"
                     && m == (Mods::CONTROL | Mods::SHIFT))
             {
                 if kind == Kind::Press {
                     self.consumed_keys.insert(k.key.clone(), false);
+                    if action == KeybindAction::ToggleSidebar
+                        && let Some(dest) = self.display.destination().cloned()
+                    {
+                        let _result = self
+                            .actions
+                            .send(Action::Dispatch(WindowAction::Binding(dest, action)));
+                    }
                 }
             } else if k.key == "tab" && !k.modifiers.control && kind != Kind::Release {
                 window.focus(&self.focus, cx);

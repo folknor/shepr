@@ -62,6 +62,14 @@ pub(crate) const MAX_API_INGRESS_CONNECTIONS: usize = 64;
 /// held by a stalled loop cannot keep a stop from being read.
 pub const MAX_APP_REQUESTS_IN_FLIGHT: usize = 64;
 
+/// Largest Master order, in bytes. The server refuses a longer one, and the
+/// clients say so before sending.
+pub const MAX_MASTER_ORDER_BYTES: usize = 16384;
+
+/// Most bytes Master takes from one tool or model answer. The CLI cuts a long
+/// reply so that its report stays below this.
+pub const MASTER_REPORT_BYTES: usize = 128 * 1024;
+
 /// Maximum connections queued for the refuser thread, of either kind: over a
 /// kind's admission limit, or over the classification limit with no first
 /// byte yet. With the queue full, a known API connection is refused at once

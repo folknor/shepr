@@ -87,9 +87,9 @@ impl Host for ClientState {
         match effect {
             HostEffect::Clear => return clear_endpoint_host_effects(self),
             HostEffect::Copy(bytes) => {
-                // User copies stay synchronous. The helper route has its own deadline;
-                // diagnostics include only the byte count and error.
-                if let Err(error) = shepr_termio::host_term::title::write_clipboard_bytes(
+                if let Some(worker) = &self.host.clipboard_write_worker {
+                    worker.copy(bytes);
+                } else if let Err(error) = shepr_termio::host_term::title::write_clipboard_bytes(
                     &bytes,
                     self.host.settings.clipboard_route(),
                     &mut self.host.output_writer,

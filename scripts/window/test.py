@@ -151,7 +151,7 @@ def master_repeat():
 def spoken_jump():
     # The audio scenario requires the owner's local speech models.
     root = command.parents[1]
-    wav = root / "research/rost/brokkr.d/speech/npsc-short.wav"
+    wav = root.parent / "røst/brokkr.d/speech/npsc-short.wav"
     models = root / ".reports/voice"
     if not wav.exists() or not all((models / d).is_dir() for d in ("stt", "vad")):
         print("Skipping spoken jump without the audio fixtures")

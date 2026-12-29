@@ -74,7 +74,12 @@ async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8
     Ok(bytes)
 }
 
-fn line_id(value: &str) -> bool {
+pub(super) fn named(text: &str, name: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .any(|s| s.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn line_id(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('-')
         && value
@@ -86,6 +91,12 @@ fn commit(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn supported_branch(branch: &str) -> bool {
+    branch
+        .split('/')
+        .all(|s| line_id(&s.replace('.', "_")) && s != "." && s != "..")
+}
+
 async fn published(loc: &Location, home: &Path, entry: &Deployment) -> io::Result<String> {
     let (owner, repo) = entry
         .repo
@@ -94,10 +105,7 @@ async fn published(loc: &Location, home: &Path, entry: &Deployment) -> io::Resul
         .filter(|(a, b)| line_id(a) && line_id(&b.replace('.', "_")))
         .ok_or_else(|| problem("Unsupported repository"))?;
     let branch = entry.branch.as_deref().unwrap_or("HEAD");
-    if !branch
-        .split('/')
-        .all(|s| line_id(&s.replace('.', "_")) && s != "." && s != "..")
-    {
+    if !supported_branch(branch) {
         return Err(problem("Unsupported branch"));
     }
     let path = format!("repos/{owner}/{repo}/commits/{branch}");
@@ -243,7 +251,7 @@ fn status_summary(out: &str, heading: &str) -> Option<String> {
         };
         if let Some(value) = text.strip_prefix("commit:   ") {
             let id = value.split(' ').next().unwrap_or_default();
-            if id.len() != 7 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !(7..=40).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
             let age = value.rsplit_once(" - ").map(|(_, age)| age);
@@ -603,6 +611,20 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn deploy_names_and_abbreviations() {
+        assert!(!line_id("app.v2"));
+        assert!(supported_branch("release/v1.2"));
+        assert!(!supported_branch("release/../next"));
+        assert!(named("Deploy fern to private-abcdef", "private-abcdef"));
+        assert!(!named("Deploy fern to private-abcdef", "private"));
+        let summary = status_summary("fern\n  commit:   abcdef0123 - up to date", "fern");
+        assert_eq!(
+            summary.as_deref(),
+            Some("Last completed deploy abcdef0123, up to date.")
+        );
     }
 
     #[test]

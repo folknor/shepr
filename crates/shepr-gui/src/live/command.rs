@@ -36,9 +36,12 @@ fn command(args: &[std::ffi::OsString]) -> io::Result<String> {
                 files.check(&source)?;
                 return Ok("ok".into());
             }
-            Ok(files.change(Some(source), None)?)
+            Ok(files.change(Some(source), None)?.0)
         }
-        (Some("undo"), []) => Ok(files.change(None, None)?),
+        (Some("undo"), []) => {
+            let (target, notice) = files.change(None, None)?;
+            return with_notice(notice, status(&files, &revision(&Ok(target)), false));
+        }
         (Some("reset"), []) => {
             let notice = files.reset(None)?;
             return with_notice(notice, status(&files, &revision(&Ok(None)), false));
@@ -162,11 +165,9 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
     };
     let changed = match tool {
         LayoutTool::Inspect => {
-            let (previous, previous_error) = match read(&files.0.join("previous.lua")) {
-                Ok(Some(text)) => (Some(revision(&Ok(Some(text)))), None),
-                Ok(None) => (None, None),
-                Err(error) => (None, Some(error)),
-            };
+            let (target, skipped) = files.undo_target();
+            let previous = target.map(|text| revision(&Ok(Some(text))));
+            let previous_error = (!skipped.is_empty()).then(|| skipped.join("\n"));
             return Ok(serde_json::json!({
                 "source":text,"revision":current,"guide":crate::layout::GUIDE,
                 "previous":previous,
@@ -189,11 +190,12 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
         LayoutTool::Apply { revision, edits } => {
             checked(&revision)?;
             let next = edit(text, edits)?;
-            files.change(Some(next), Some((&current, None)))?
+            files.change(Some(next), Some((&current, None)))?.0
         }
         LayoutTool::Undo { revision, previous } => {
             checked(&revision)?;
-            files.change(None, Some((&current, Some(&previous))))?
+            let (target, notice) = files.change(None, Some((&current, Some(&previous))))?;
+            return with_notice(notice, status(files, &super::revision(&Ok(target)), false));
         }
     };
     status(files, &revision(&Ok(changed)), false)

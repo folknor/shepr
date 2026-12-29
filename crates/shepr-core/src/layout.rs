@@ -447,9 +447,10 @@ impl TileLayout {
         equalize_node(&mut self.root)
     }
 
-    /// Moves the split nearest `pane`'s edge in `nav` by `delta`: positive
-    /// grows the pane, negative shrinks it. Focus and its history are
-    /// untouched. True only when a ratio changed.
+    /// Selects the nearest split on the requested edge of `pane`, falling
+    /// back to the opposite edge. Positive `delta` moves the divider in
+    /// direction `nav`, negative moves it the other way. Focus and its history
+    /// are untouched. Returns true only when a ratio changed.
     pub fn resize_pane(
         &mut self,
         pane: PaneId,

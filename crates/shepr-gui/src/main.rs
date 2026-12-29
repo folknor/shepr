@@ -236,9 +236,8 @@ impl Render for Desktop {
         let frame = frame::Frame::new(window);
         let compact = self
             .display
-            .destination()
-            .filter(|d| d.collapsed)
-            .map(|_| menus::compact_layout(&self.layout));
+            .collapsed
+            .then(|| menus::compact_layout(&self.layout));
         let plan = Plan::for_view(
             compact.as_ref().unwrap_or(&self.layout),
             frame.size,

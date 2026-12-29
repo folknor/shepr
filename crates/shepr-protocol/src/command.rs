@@ -409,6 +409,7 @@ pub struct InterruptReply {
 /// A client watching one pane without claiming a workspace surface.
 /// The first read pins the process generation. All subsequent operations
 /// stop at a replacement, even when the public pane number survives.
+/// `Speak` alone comes from the client that shows the pane and needs no read.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserverRequest {
     pub id: u64,
@@ -425,6 +426,12 @@ pub enum ObserverAction {
         agent: Option<shepr_agent::Agent>,
     },
     Input(crate::ClientPaneInputEvent),
+    /// One finished dictation, as `Dictation` or `Paste`. The server checks in
+    /// the same turn that this client still shows and focuses the pane, so a
+    /// refusal means that nothing was written. No runtime is sent: a pane's
+    /// process is only replaced through its restore card, which the client
+    /// refuses to dictate into.
+    Speak(crate::ClientPaneInputEvent),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

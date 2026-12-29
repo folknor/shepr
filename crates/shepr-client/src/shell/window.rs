@@ -524,7 +524,6 @@ pub struct WindowDestination {
     pub notice: Option<std::sync::Arc<(String, String)>>,
     pub terminal: bool,
     pub awaiting_restore: bool,
-    pub collapsed: bool,
 }
 
 impl PartialEq for WindowDestination {
@@ -548,7 +547,6 @@ pub enum WindowInput {
     Key(shepr_term::key::TerminalKey),
     Commit(String),
     Paste(String),
-    Dictation(String),
     Copy,
     Mouse {
         kind: shepr_protocol::ClientMouseKind,
@@ -691,6 +689,10 @@ impl ClientShellState {
         })
     }
 
+    pub(crate) fn sidebar_collapsed(&self) -> bool {
+        self.chrome.collapsed()
+    }
+
     pub(crate) fn window_frame(&self, cols: u16, rows: u16) -> Option<WindowFrame> {
         let (_, surface) = self.window_view().paired?;
         let split = surface
@@ -719,7 +721,6 @@ impl ClientShellState {
                     .window_view()
                     .notice
                     .map(|(a, b)| std::sync::Arc::new((a.to_owned(), b.to_owned()))),
-                collapsed: self.chrome.collapsed(),
                 terminal: self.overlay.is_none() && self.mode.is(ClientShellMode::Terminal),
             },
             modal_paste: self.modal_paste_target_active(),
@@ -738,19 +739,6 @@ impl ClientShellState {
             WindowInput::Copy => {
                 let mut outcome = ClientShellInput::default();
                 self.request_selection_copy(&mut outcome);
-                return Some(outcome);
-            }
-            WindowInput::Dictation(text) => {
-                if !self.mode.is(ClientShellMode::Terminal) || self.overlay.is_some() {
-                    return None;
-                }
-                let mut outcome = ClientShellInput::default();
-                self.route_committed_text(
-                    text,
-                    ClientPaneInputEvent::Dictation,
-                    &mut outcome,
-                    &mut Default::default(),
-                );
                 return Some(outcome);
             }
             WindowInput::Commit(text) => {
@@ -813,6 +801,30 @@ impl ClientShellState {
             }],
             self.now,
         )
+    }
+
+    pub(crate) fn speech_target<'a>(
+        &self,
+        destination: &'a WindowDestination,
+    ) -> Option<(&'a WindowTarget, PublicPaneId)> {
+        let target = &destination.target;
+        let pane = destination.pane?;
+        if !destination.terminal
+            || destination.awaiting_restore
+            || destination.panel.is_some()
+            || self.endpoints.choice().live() != Some(&target.endpoint)
+            || self
+                .target_snapshot(&target.endpoint, &target.boot, target.generation)
+                .is_none()
+            || self.focused_pane_id() != Some(pane)
+            || self.focused_restore_card()
+            || !self.mode.is(ClientShellMode::Terminal)
+            || self.overlay.is_some()
+            || self.modal_paste_target_active()
+        {
+            return None;
+        }
+        Some((target, pane))
     }
 
     pub(crate) fn window_action(&mut self, action: WindowAction) -> Option<ClientShellInput> {
@@ -995,7 +1007,6 @@ mod tests {
             notice: None,
             terminal: false,
             awaiting_restore: false,
-            collapsed: false,
             panel: None,
         };
         shell
@@ -1013,7 +1024,11 @@ mod tests {
             .window_action(dialog.buttons[0].press(dest.clone()))
             .expect("cancel");
         assert!(shell.overlay.is_none());
+        let mut pinned = dest.clone();
+        pinned.terminal = true;
+        assert!(shell.speech_target(&pinned).is_some());
         shell.open_confirm_close_overlay(*pane.workspace_id());
+        assert!(shell.speech_target(&pinned).is_none());
         let old_answer = dialog.buttons.last().expect("confirm").press(dest.clone());
         assert!(shell.window_action(old_answer).is_none());
         let mut drawn = dest.clone();
@@ -1118,7 +1133,6 @@ mod tests {
             notice: None,
             terminal: true,
             awaiting_restore: false,
-            collapsed: true,
             panel: None,
         };
         assert!(palette.reached(&target, Some(pane_id)));

@@ -433,7 +433,15 @@ mod tests {
             projection_revision: crate::revision::at(3),
             base_surface_revision: crate::revision::at(7),
             surface_revision: crate::revision::at(8),
-            meta: None,
+            meta: crate::SurfaceMeta::Patch(crate::SurfacePatchMeta {
+                cursor: Some(CursorState {
+                    x: 2,
+                    y: 4,
+                    visible: true,
+                    shape: crate::CursorShapeParam::SteadyBar,
+                }),
+                panes: Vec::new(),
+            }),
             spans: vec![PaneSurfacePatchRow {
                 x: 2,
                 y: 4,

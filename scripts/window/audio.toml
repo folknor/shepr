@@ -1,2 +1,2 @@
-wav = "../../research/rost/brokkr.d/speech/npsc-short.wav"
+wav = "../../../røst/brokkr.d/speech/npsc-short.wav"
 models = "../../.reports/voice"

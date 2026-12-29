@@ -1583,22 +1583,8 @@ impl HeadlessServer {
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.track_shell_input(&pane_id, runtime.generation(), &events);
                 }
-                let result = if let [shepr_protocol::ClientPaneInputEvent::Dictation(text)] =
-                    events.as_slice()
-                {
-                    let Some(pane) = self.app.state().resolve_pane(&pane_id) else {
-                        return;
-                    };
-                    let owner = pane.terminal().ownership();
-                    super::pane_input::dictate(
-                        runtime,
-                        text,
-                        owner.effective_agent(),
-                        owner.state(),
-                    )
-                } else {
-                    super::pane_input::apply_host_pane_input_events(runtime, &events, host_cell)
-                };
+                let result =
+                    super::pane_input::apply_host_pane_input_events(runtime, &events, host_cell);
                 let scrolled = match &result {
                     Ok(change) => change.is_changed(),
                     Err(failures) => failures.surface_change().is_changed(),

@@ -63,10 +63,44 @@ fn remaining(used: Option<f64>) -> Option<u8> {
     rounded_remaining(100.0 - used)
 }
 
+/// Tells the server loop that figures changed on another thread, so its next
+/// usage pass reads them at once instead of at the next scheduled look.
+#[derive(Clone, Default)]
+pub(super) struct Refresh {
+    due: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Refresh {
+    pub(super) fn new(wake: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            due: std::sync::Arc::default(),
+            wake,
+        }
+    }
+
+    /// Call after storing what changed. Several calls before the loop looks
+    /// are one refresh.
+    pub(super) fn request(&self) {
+        self.due.store(true, std::sync::atomic::Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    pub(super) fn take(&self) -> bool {
+        self.due.swap(false, std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// In-memory only. At most two windows per launch generation, including
 /// replies that arrive before the credential reader or while detached.
 #[derive(Clone, Default)]
-pub(in crate::app) struct ReplyLimits(std::sync::Arc<std::sync::Mutex<Vec<ReplyWindow>>>);
+pub(in crate::app) struct ReplyLimits(std::sync::Arc<ReplyCache>);
+
+#[derive(Default)]
+struct ReplyCache {
+    windows: std::sync::Mutex<Vec<ReplyWindow>>,
+    refresh: Refresh,
+}
 
 struct ReplyWindow {
     digest: [u8; 32],
@@ -74,6 +108,13 @@ struct ReplyWindow {
 }
 
 impl ReplyLimits {
+    pub(super) fn new(refresh: Refresh) -> Self {
+        Self(std::sync::Arc::new(ReplyCache {
+            refresh,
+            ..ReplyCache::default()
+        }))
+    }
+
     pub(in crate::app) fn record(
         &self,
         digest: [u8; 32],
@@ -107,6 +148,7 @@ impl ReplyLimits {
             };
             let mut cache = self
                 .0
+                .windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.retain(|entry| {
@@ -117,12 +159,14 @@ impl ReplyLimits {
             if cache.len() > crate::limits::MASTER_ACTIVE * 2 {
                 cache.remove(0);
             }
+            self.0.refresh.request();
         }
     }
 
     fn windows(&self, digest: [u8; 32], now: u64) -> Vec<Window> {
         let mut cache = self
             .0
+            .windows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.retain(|entry| entry.window.reset_at > Some(now));
@@ -502,7 +546,8 @@ mod tests {
     #[test]
     fn reply_windows_match_only_the_launch_generation_and_expire_independently() {
         use serde_json::json;
-        let replies = ReplyLimits::default();
+        let refresh = Refresh::default();
+        let replies = ReplyLimits::new(refresh.clone());
         let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
         let generation = shepr_usage::Generation::external_claude(b"fixture");
         let digest = generation.local_digest();
@@ -536,6 +581,9 @@ mod tests {
         replies.record([1; 32], &weekly, at(20));
         assert_eq!(read(30).health, Health::AwaitingReply);
         replies.record(digest, &weekly, at(60));
+        assert!(futures_util::FutureExt::now_or_never(refresh.wake.notified()).is_some());
+        assert!(refresh.take());
+        assert!(!refresh.take());
         let first = read(60);
         assert_eq!(first.identity, None);
         assert_eq!(first.windows.len(), 1);

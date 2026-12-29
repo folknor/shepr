@@ -126,6 +126,7 @@ pub(in crate::shell) enum Work {
         pane_id: shepr_protocol::PublicPaneId,
         origin: shepr_protocol::command::PaneTextPoint,
         flight: Ticket,
+        rows: super::copy::CopyRows,
     },
     CopySearch {
         pane_id: shepr_protocol::PublicPaneId,
@@ -134,7 +135,7 @@ pub(in crate::shell) enum Work {
         direction: shepr_protocol::command::PaneCopySearchDirection,
         repeat: bool,
         flight: Ticket,
-        rows: Ticket,
+        rows: super::copy::CopyRows,
     },
 }
 
@@ -298,8 +299,10 @@ impl Work {
                 pane_id,
                 origin,
                 flight,
+                rows,
             } => shell.complete_copy_motion(
                 flight,
+                rows,
                 &pane_id,
                 origin,
                 &decode_reply::<PaneCopyMotionReply>(result),

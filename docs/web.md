@@ -75,8 +75,9 @@ means the percentage is unknown, including after a reset.
 An upcoming reset announced on [Codex Resets](https://codex-resets.com)
 appears above the accounts with a countdown when a time is available.
 Speilegg checks the feed for all clients. The notice disappears when
-the feed clears the announcement. Forecasts and completed resets stay
-hidden. The notice never changes an account's reported limits.
+the feed clears the announcement, a check fails or speilegg disconnects.
+Forecasts and completed resets stay hidden. The notice never changes
+an account's reported limits.
 
 Usage shares the desktop readings and shows login problems by host.
 Opening the tab makes no extra provider request. Switching tabs keeps

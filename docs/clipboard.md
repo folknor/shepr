@@ -17,10 +17,13 @@ when it runs over SSH (see below).
   plain text. Ctrl+C interrupts the displayed Master turn.
 - **Programs in panes.** A program that stores text with OSC 52 to the
   clipboard (`c`) or primary-selection (`p` or `s`) target has its text
-  forwarded through the server to the TUI, which copies it the same way. The
-  TUI stores these copies in the background, one at a time; when a program
-  copies again before the previous copy is stored, only its newest waiting copy
-  is kept.
+  forwarded through the server to the TUI, which copies it the same way.
+
+The TUI stores copies in the background, one at a time. Your own copies are
+stored in the order you made them. Of the copies programs make, only the newest
+one waits, and a copy of your own replaces it. If you quit while copies wait,
+the TUI takes a few seconds at most to store the newest one you made and drops
+the rest.
 
 `copy_on_select` lives under `[ui]` in `client.toml`.
 
@@ -56,7 +59,14 @@ and ignore the primary one. shepr cannot observe either.
 ## Pasting
 
 - **Into a pane.** Paste with your terminal's own paste shortcut. The terminal
-  sends the text to shepr, which passes it to the focused pane.
+  sends the text to shepr, which passes it to the focused pane. Text over
+  16 MiB is dropped whole, and the pane, the chat and each prompt have smaller
+  limits of their own. shepr tells you when it refuses a paste.
+- **An unfinished paste.** A bad connection can lose the end of a paste. If it
+  has stalled for three seconds and the next input does not finish it, shepr
+  drops the text and all input after it, because the rest could arrive late and
+  run as commands. A notice says so. Press Ctrl+C to type again, or paste once
+  more. That Ctrl+C is not passed on.
 - **Middle-click.** When shepr captures the mouse, middle-clicking pane
   content focuses that pane. If the application requested mouse events it
   receives the click. Otherwise shepr pastes the primary selection into

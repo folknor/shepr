@@ -43,11 +43,29 @@ pub(crate) const MAX_CLIPBOARD_BYTES: usize = 192 * KIBIBYTE_BYTES;
 /// even when the truncated base64 cannot be decoded.
 pub(crate) const MAX_OSC_RAW_BYTES: usize = 2 * 4 * MAX_CLIPBOARD_BYTES.div_ceil(3);
 
+/// Bytes one held OSC body may take beyond `MAX_OSC_RAW_BYTES`, which does not
+/// count separators. No supported OSC has nearly this many; the allowance only
+/// bounds a body made of separators.
+const OSC_SEPARATOR_ALLOWANCE: usize = 256;
+
+/// Maximum bytes of one OSC body held until its terminator arrives.
+pub(crate) const MAX_HELD_OSC_BYTES: usize = MAX_OSC_RAW_BYTES + OSC_SEPARATOR_ALLOWANCE;
+
+/// Longest hyperlink target and id a cell may refer to. Browsers and terminals
+/// accept targets of a few thousand bytes; a longer one is not opened, and its
+/// text is printed without a link.
+pub(crate) const MAX_LINK_URI_BYTES: usize = 4096;
+pub(crate) const MAX_LINK_ID_BYTES: usize = 256;
+
+/// Most zero-width characters (combining marks, joiners, variation selectors)
+/// one cell keeps.
+pub(crate) const MAX_ZERO_WIDTH_PER_CELL: usize = 32;
+
 /// Maximum bytes of a window title handed to alacritty. Its `Term` keeps the
 /// title uncapped and `CSI 22 t` clones it onto a title stack up to 4096 deep,
 /// so a title of up to `MAX_OSC_RAW_BYTES` pushed repeatedly (5 bytes per push)
 /// would hold gigabytes per pane. The cap is far above what any title display
-/// or detection needs; a longer title is cut on a character boundary. This is a
+/// or detection needs; a longer title is discarded. This is a
 /// resource limit on parser input, not a display rule: what a displayable
 /// title is, and the shorter character caps on what is retained or shown, live
 /// in `shepr_term::title` and its callers.

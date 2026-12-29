@@ -273,15 +273,19 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
             // Local caller only. Reuse public parsing without printing any
             // arguments on errors or allowing a nested receive operation.
             let invalid = || std::io::Error::other("invalid master drive request");
-            let (args, fleet): (Vec<String>, fleet::Fleet) =
+            let (mut args, fleet): (Vec<String>, fleet::Fleet) =
                 serde_json::from_reader(std::io::stdin().lock()).map_err(|_| invalid())?;
+            let show = args.get(1).is_some_and(|verb| verb == "show");
+            if show {
+                args[1] = "read".into();
+            }
             let matches = spec::drive_command()
                 .try_get_matches_from(args)
                 .map_err(|_| invalid())?;
             let Some(command @ drive::Command::Call { .. }) = drive::parse(&matches) else {
                 return Err(invalid().into());
             };
-            drive::run(&command, Some(fleet))
+            drive::run(&command, Some((fleet, show)))
         }
         CliCommand::Drive(command) => drive::run(command, None),
         CliCommand::Man(command) => man::run(command),

@@ -55,34 +55,6 @@ High confidence. shepr-term/src/host_tint.rs Polarity::of compares Oklch lightne
 
 - **Both blits spell out the host transaction.** blit_patch_to and blit_frame_to_with_cursor_memory_and_clear_policy duplicate synchronized output, cursor hiding, OSC 8 reset, final cursor placement, sync end, IME anchor and flush. Factor that sequence around just the paint operation. Compare ordering on full, diff and patch output, including hidden cursors and active links. sanitized_frame_hyperlinks prepares strings for comparison while write_hyperlink_if_changed sanitizes raw strings again per cell. Carry one sanitized table through equality and emission and test equal-after-filtering links. The ESC and BEL tests duplicate is_control.
 
-## TRM-012 - A cell has no limit on combining text
-
-**Hygiene hunt, terminal.**
-
-- **A cell has no bound on combining text.** shepr-vt/src/handler.rs CoreHandler::input forwards combining characters. In alacritty_terminal src/term/mod.rs Term::input, width zero selects the preceding cell (including the wide spacer adjustment), appends and returns without advancing. src/term/cell.rs Cell::push_zerowidth grows a Vec<char> through Arc::make_mut. A base and repeated combining accents can grow a single live cell indefinitely, even with scrollback disabled. shepr-vt/src/cell.rs cell_text_into and CellView, and src/format.rs push_cell_text copy all those marks. A bound at the wire comes too late. Put a per-cell byte or scalar ceiling at the emulator append itself, ideally in the pinned dependency, and count omissions without logging text. Test repeated batches, wrap pending, wide cells, replacement and a following ordinary character. An input-run counter alone misses revisiting a cell.
-
-## TRM-013 - Oversized links and titles are truncated instead of dropped
-
-**Hygiene hunt, terminal.**
-
-- **A link can cost nearly the entire OSC budget per distinct linked cell.** shepr-vt/src/limits.rs ties MAX_OSC_RAW_BYTES (524288) to clipboard size. The 16 KiB MAX_OSC_BYTES only limits scanner capture. vte src/ansi.rs OSC 8 builds the id and URI, shepr-vt/src/handler.rs set_hyperlink passes them through, alacritty retains shared links, and src/read.rs viewport_hyperlink_uri clones a URI for each lookup. shepr-mux/src/pane/terminal/backend.rs does that before interning each linked cell. Sharing helps repeated use of one link, not many different links. On overflow shepr-vt/src/lib.rs write_at inserts CAN, which vte src/lib.rs dispatches as an OSC end, so a cut link can also become a different, truncated destination. Bound id and URI separately at set_hyperlink, clear the active link on refusal, and budget retained link bytes. Test the next cell after an oversized link, including the scanner cut and a preceding valid link. I did not quantify later frame limits.
-
-**Design hunt, terminal.**
-
-*Two parsers decide where child controls end*
-
-High confidence in the mechanics. shepr-vt/src/scan.rs Scanner::step mirrors vte src/lib.rs escape, CSI, OSC and DCS states before Processor sees the stream. Terminal::write_at and apply_scan_event in lib.rs slice input, inject replacement controls for ED3 and modifyOtherKeys, and emit some replies immediately. CoreHandler and alacritty handle the rest at replay. Inside synchronized output an earlier DA can therefore follow a later cell-size reply. The comment on Terminal::write explains why simply delaying every scanner answer until after replay would also break sentinel ordering.
-
-There is a concrete mismatch between cutting a body and suppressing its effects. AbortOversizedOsc injects CAN at MAX_OSC_RAW_BYTES and skips the tail. In vte src/lib.rs advance_osc_string calls osc_end on CAN, and osc_end dispatches the accumulated prefix. vte src/ansi.rs osc_dispatch can install that prefix as an OSC 8 hyperlink or dispatch an OSC 2 title. The scanner omits oversized captured bodies. An over-limit OSC 8 with a long ASCII URI can thus leave a truncated link on subsequent cells. The title has a further cap in CoreHandler::set_title. I did not establish whether truncated effects are desired. The existing OSC 52 size accounting and recovery checks are different guarantees.
-
-I would replace the parallel grammar with a narrow extension to the pinned parser, maintained locally if necessary. Expose bounded OSC discard before dispatch, and hooks for currently undispatched CSI/DCS operations at their actual parser positions. Keep raw side observations such as working directory and progress on their intended arrival clock. Explicitly test synchronized query order on both sides of DA, split terminators, CAN/SUB, and over-limit links followed by text. If keeping the scanner, define the cut policy per effect and test the emitted handler effects, not just recovery. A flag around the CAN write alone cannot survive buffered replay. This is the costliest recommendation because it adds dependency maintenance.
-
-## TRM-014 - Child and host colours are parsed by different rules
-
-**Hygiene hunt, terminal.**
-
-- **Child and host colour parsing disagree, and the child path can panic.** shepr-term/src/seq.rs parse_rgb_color checks equal hash component lengths of 1 through 4 and rounds rgb: components. shepr-termio/src/host_term/theme.rs and shepr-palette-preview/src/main.rs use it. vte src/ansi.rs xparse_color, parse_rgb_color and parse_legacy_color handle OSC 4/10/11/12 before shepr-vt/src/handler.rs set_color. They truncate rgb: instead (8000 hex maps to 127 versus 128), divide the hash length by three and put the remainder in blue (#1234 is accepted), and shift a usize by 4 times the component length minus one digit without a length bound. A 17-digit zero component parses numerically and requests a 64-bit shift on a 64-bit build. Root Cargo.toml enables release overflow checks too. The parser can unwind before the adapter gets a colour. I did not establish the outer task's recovery. Fix validation in the parser before arithmetic, choose a single rounding rule and run a shared corpus through both sides including oversized zero-padded, unequal, signed and non-ASCII components. A dependency boundary warrants a differential test even if the parsers stay separate.
-
 ## TRM-015 - A width workaround has outlived its reason
 
 **Hygiene hunt, terminal.**
@@ -129,37 +101,11 @@ For pane reads, keep the distinction between physical detection rows, search wit
 
 - **Render generations have no terminal identity.** shepr-vt/src/damage.rs starts each counter at one. src/render.rs RenderState::update accepts any Terminal and compares only dimensions and generations before reusing rows. Updating from a second same-size terminal at an equal generation can leave the first terminal's cells in the snapshot. shepr-mux/src/pane/terminal.rs PaneTerminalCore pairs the objects today and terminal/backend.rs constructs a fresh snapshot. I found no live cross-use. Bind the snapshot to a damage source or invalidate it on source change. Test two equal-sized terminals with different content at equal generations.
 
-## TRM-022 - A stalled or oversized paste becomes typing or a partial draft
-
-**Hygiene hunt, terminal.**
-
-- **A paste can turn into normal input or a silent partial draft.** shepr-termio/src/input/raw_input.rs give_up_stalled_paste synthesizes an end after three seconds without progress on the next push. A delayed continuation is now ordinary keystrokes, including any carriage returns. cut_oversized_paste delivers the held head and discards the rest. It checks only incomplete bodies after appending a whole read. src/limits.rs says the 16 MiB head will be rejected visibly. shepr-client/src/shell/input/mod.rs route_committed_text calls master_paste and editor routes before push_text_to checks shepr-protocol/src/limits.rs MAX_INPUT_PAYLOAD (1 MiB). shell/master/input.rs directly inserts the text. The warning goes to logs and the editor gets an ordinary Paste. Return distinct incomplete/oversized outcomes, let each destination state its limit, display a refusal or recovery choice and keep uncertain continuations out of command dispatch. Test a paused paste into Master and a pane, split terminators, a delayed newline and both sides of the cap in one versus multiple reads. Existing stalled/cut tests deliberately pin current delivery. A byte stream alone cannot distinguish a disconnected paste from new typing.
-
 ## TRM-023 - Draft text is normalised differently per client
 
 **Hygiene hunt, terminal.**
 
 - **Master draft normalization varies by client.** The TUI multiline TextEditor::insert maps tabs to one space and drops other controls while normalizing line endings. shepr-gui/src/master/editor.rs replace normalizes CRLF/CR but preserves tabs and other characters at that point. Pasting indented material can change the submitted text. Put the intended multiline normalization in a shared pure function with parity tests, keeping single-line prompts separate. High confidence at these entry points, downstream submission transformations unchecked.
-
-## TRM-024 - Long key sequences parse whole but not split
-
-**Hygiene hunt, terminal.**
-
-- **Incomplete and complete CSI have different acceptance limits.** shepr-termio/src/input/raw_input.rs drain_available_chunks extracts complete sequences before MAX_INCOMPLETE_CSI_BYTES (128), otherwise discard_oversized_csi_prefix drops the prefix. A valid associated-text CSI u longer than 256 bytes inside a 4096-byte read can parse. Split after byte 128, the prefix is dropped and discard_host_reply_csi_tail consumes only another 128 bytes before trailing digits can appear as keys. Control strings similarly have a bounded discard tail after which remaining bytes are framed normally. complete_escape_sequence_len also recurses once per leading ESC before checking length, including on startup's up-to-64 KiB buffered input (shepr-client/src/terminal_setup.rs and src/limits.rs). Stack exhaustion depends on build and thread stack, untested. Use iterative prefix scanning, one total frame limit and explicit discard/recovery states. Test every split of long keys, arbitrary ESC runs and recovery to the next key.
-
-## TRM-025 - Mouse reports are validated by three grammars
-
-**Hygiene hunt, terminal.**
-
-- **SGR mouse validation has already diverged.** In raw_input.rs parse_sgr_mouse consumes three fields without checking for a fourth, so ESC [ < 0 ; 1 ; 1 ; 9 M can become a left press. plausible_sgr_mouse_prefix rejects extra fields and a completed zero column, even though parse_sgr_mouse deliberately accepts zero coordinates for drags/releases. classify_sgr_mouse_continuation uses the stricter prefix before the final parse. shepr-test-fixtures/src/termio.rs parse_sgr_mouse_report requires three digit fields but parses u32, while production uses u8/u16 and Rust unsigned parsing accepts a leading plus. A delayed edge report can therefore leave its tail as input. Use one incremental field grammar, validate zero after the button/final are known, and test whole, split and timed-out edge reports and malformed extras. Keep the independent fixture oracle explicit about its different purpose.
-
-**Design hunt, terminal.**
-
-*A delayed valid mouse release can become literal input*
-
-High confidence. In that file parse_sgr_mouse accepts zero coordinates on drag and release. plausible_sgr_mouse_prefix rejects a completed zero column before seeing the final byte. retain_timed_out_mouse_prefix and classify_sgr_mouse_continuation use that predicate. After `ESC [ < 0` has timed out into MouseTail, `;0;4m` fails the prefix test, so drain_available_chunks clears the hold and parses the tail as keys. Together those bytes are a valid left release under the complete parser. A zero row with a positive column avoids the same early rejection.
-
-Use a shared incremental field parser with a possible-completion result. Wait for M versus m where it changes legality. Preserve the stricter timeout policy for extra fields documented in timed_out_sgr_mouse_invalid_syntax_releases_continuation. That test's zero case reconstructs button 35, a move, so it does not cover the valid release. Test both axes, drag, release, move, and a real key following every split.
 
 ## TRM-026 - Keyboard fields are validated differently by spelling
 

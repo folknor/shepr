@@ -12,6 +12,13 @@ type Cache = HashMap<Key, (Instant, Arc<Index>)>;
 #[derive(Default)]
 pub(super) struct Service {
     cache: Arc<std::sync::Mutex<Cache>>,
+    refresh: Lanes,
+    matches: Lanes,
+    starts: Lanes,
+}
+
+#[derive(Default)]
+struct Lanes {
     lanes: std::sync::Mutex<HashMap<Key, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
@@ -29,9 +36,12 @@ impl HeadlessServer {
         let home = self.app.home_dir().map(|h| h.as_path().to_owned());
         let tx = self.completions.0.clone();
         let reply = msg.respond_to;
-        let lane = self.names.lane(Key::Launch(PathBuf::from(&p.project)));
+        let lane = self
+            .names
+            .starts
+            .lane(Key::Launch(PathBuf::from(&p.project)));
         tokio::spawn(async move {
-            let result = lookup(lane, move || {
+            let result = lookup(lane, crate::limits::PROFILE_LOOKUP_TIMEOUT, move || {
                 let result = home
                     .ok_or_else(|| "Missing home".to_owned())
                     .and_then(|h| crate::app::resolve_profile(&Catalog::local(&h), &p));
@@ -40,13 +50,13 @@ impl HeadlessServer {
             .await;
             let done = Completion::new(slot, move |server| {
                 let result = match result {
-                    Some((p, Ok(profile))) => server.app.drive_start(p, Some(profile)),
-                    Some((_, Err(reason))) => {
+                    Ok((p, Ok(profile))) => server.app.drive_start(p, Some(profile)),
+                    Ok((_, Err(reason))) => {
                         Err(ApiError::new(ApiErrorCode::InvalidRequest, reason))
                     }
-                    None => Err(ApiError::new(
-                        ApiErrorCode::InvalidRequest,
-                        "Profile lookup unavailable",
+                    Err(reason) => Err(ApiError::new(
+                        ApiErrorCode::EndpointBusy,
+                        format!("Profile lookup refused before launch: {reason:?}"),
                     )),
                 };
                 if result.is_ok() {
@@ -73,19 +83,29 @@ enum Key {
 }
 
 type Lane = Arc<tokio::sync::Mutex<()>>;
-impl Service {
-    fn lane(&self, key: Key) -> Option<Lane> {
-        let mut lanes = self.lanes.lock().ok()?;
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    Poisoned,
+    Full,
+    Spawn,
+    WorkerLost,
+    Timeout,
+    MissingContext,
+}
+
+impl Lanes {
+    fn lane(&self, key: Key) -> Result<Lane, Failure> {
+        let mut lanes = self.lanes.lock().map_err(|_| Failure::Poisoned)?;
         if let Some(lane) = lanes.get(&key).and_then(std::sync::Weak::upgrade) {
-            return Some(lane);
+            return Ok(lane);
         }
         lanes.retain(|_, v| v.strong_count() > 0);
         if lanes.len() >= NAME_LOOKUP_LANES {
-            return None;
+            return Err(Failure::Full);
         }
         let lane = Arc::new(tokio::sync::Mutex::new(()));
         lanes.insert(key, Arc::downgrade(&lane));
-        Some(lane)
+        Ok(lane)
     }
 }
 
@@ -93,10 +113,11 @@ impl Service {
 // after timeout. Waiting requests spend the same deadline and never launch
 // stale work. Each start rechecks its own profile, index readers share cache.
 async fn lookup<T: Send + 'static>(
-    lane: Option<Lane>,
+    lane: Result<Lane, Failure>,
+    timeout: std::time::Duration,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    tokio::time::timeout(NAME_LOOKUP_TIMEOUT, async move {
+) -> Result<T, Failure> {
+    tokio::time::timeout(timeout, async move {
         let guard = lane?.lock_owned().await;
         let (send, recv) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
@@ -105,12 +126,11 @@ async fn lookup<T: Send + 'static>(
                 drop(guard);
                 let _sent = send.send(result);
             })
-            .ok()?;
-        recv.await.ok()
+            .map_err(|_| Failure::Spawn)?;
+        recv.await.map_err(|_| Failure::WorkerLost)
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|_| Failure::Timeout)?
 }
 
 struct Index {
@@ -404,17 +424,23 @@ impl HeadlessServer {
             .as_ref()
             .filter(|_| matches!(q.operation, Operation::Match { .. }))
             .and_then(|k| known(&cache, k, now, NAME_MATCH_AGE));
-        let lane = if ready.is_some() {
-            Some(Lane::default())
+        // Even a warm index can block checking a path. Serialize those
+        // probes per key independently of any refresh on the same mount.
+        let lanes = if ready.is_some() {
+            &self.names.matches
         } else {
-            key.as_ref().and_then(|k| self.names.lane(k.clone()))
+            &self.names.refresh
         };
+        let lane = key
+            .clone()
+            .ok_or(Failure::MissingContext)
+            .and_then(|k| lanes.lane(k));
         let home = self.app.home_dir().map(|h| h.as_path().to_owned());
         let tx = self.completions.0.clone();
         tokio::spawn(async move {
-            let answer = lookup(lane, move || {
-                let key = key?;
-                let home = home?;
+            let answer = lookup(lane, NAME_LOOKUP_TIMEOUT, move || {
+                let key = key.ok_or(Failure::MissingContext)?;
+                let home = home.ok_or(Failure::MissingContext)?;
                 let cached = ready.or_else(|| known(&cache, &key, now, NAME_INDEX_AGE));
                 let index = cached.unwrap_or_else(|| {
                     let index = Arc::new(Index::load(&home, &key));
@@ -427,16 +453,25 @@ impl HeadlessServer {
                     }
                     index
                 });
-                Some(index.answer(q))
+                Ok(index.answer(q))
             })
             .await
-            .flatten()
-            .unwrap_or(Answer {
-                id,
-                host: None,
-                project: None,
-                unknown: vec!["names".into()],
-                result: ResultData::Unavailable,
+            .and_then(|answer| answer)
+            .unwrap_or_else(|reason| {
+                shepr_platform::structured_log!(
+                    WARN,
+                    event = server.name_lookup,
+                    outcome = Error,
+                    error = ?reason,
+                    "name lookup unavailable"
+                );
+                Answer {
+                    id,
+                    host: None,
+                    project: None,
+                    unknown: vec!["names".into()],
+                    result: ResultData::Unavailable,
+                }
             });
             let _sent = tx
                 .send(Completion::new(slot, move |server| {
@@ -461,16 +496,63 @@ mod tests {
     async fn names_same_key_waits_for_first_reader() {
         let service = Service::default();
         for key in [Key::Host, Key::Launch(PathBuf::from("fern"))] {
-            let guard = service.lane(key.clone()).expect("lane").lock_owned().await;
-            let second = service.lane(key).expect("queued");
+            let guard = service
+                .refresh
+                .lane(key.clone())
+                .expect("lane")
+                .lock_owned()
+                .await;
+            let second = service.refresh.lane(key).expect("queued");
             assert!(second.try_lock().is_err());
-            let pending = tokio::spawn(lookup(Some(second), || 42));
+            let pending = tokio::spawn(lookup(Ok(second), NAME_LOOKUP_TIMEOUT, || 42));
             tokio::task::yield_now().await;
             assert!(!pending.is_finished());
             drop(guard);
-            assert_eq!(pending.await.expect("join"), Some(42));
+            assert_eq!(pending.await.expect("join"), Ok(42));
         }
     }
+    #[tokio::test]
+    async fn dropped_worker_is_a_refusal() {
+        let lane = Lanes::default().lane(Key::Host);
+        let result = lookup::<()>(lane, NAME_LOOKUP_TIMEOUT, || panic!("worker lost")).await;
+        assert_eq!(result, Err(Failure::WorkerLost));
+    }
+
+    #[tokio::test]
+    async fn timed_out_probe_keeps_its_lane_and_starts_have_their_own_budget() {
+        let service = Service::default();
+        let key = Key::Host;
+        let refresh = service.refresh.lane(key.clone()).expect("refresh");
+        let _guard = refresh.lock_owned().await;
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let lane = service.matches.lane(key.clone()).expect("probe");
+        let probe = tokio::spawn(lookup(Ok(lane), NAME_LOOKUP_TIMEOUT, move || {
+            let _sent = started.send(());
+            gate.recv().expect("release");
+        }));
+        entered.await.expect("worker entered");
+        assert_eq!(probe.await.expect("join"), Err(Failure::Timeout));
+        let next = service.matches.lane(key).expect("same key");
+        assert!(next.try_lock().is_err());
+        let mut held = Vec::new();
+        for i in 1..NAME_LOOKUP_LANES {
+            let dir = Key::Pane(i.to_string().into());
+            held.push(service.refresh.lane(dir.clone()).expect("refresh"));
+            held.push(service.matches.lane(dir).expect("probe"));
+        }
+        let extra = Key::Pane("extra".into());
+        assert!(matches!(
+            service.matches.lane(extra.clone()),
+            Err(Failure::Full)
+        ));
+        assert!(matches!(service.refresh.lane(extra), Err(Failure::Full)));
+        let start = service.starts.lane(Key::Launch("fern".into()));
+        assert_eq!(lookup(start, NAME_LOOKUP_TIMEOUT, || 42).await, Ok(42));
+        release.send(()).expect("release");
+        let _finished = next.lock_owned().await;
+    }
+
     #[test]
     fn names_pane_project_and_missing_path() {
         let env = shepr_test_support::IsolatedEnv::new();

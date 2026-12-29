@@ -269,7 +269,7 @@ impl ClientRenderState {
             base_surface_revision: patch.base_surface_revision,
             surface_revision: patch.surface_revision,
             projection_revision: patch.projection_revision,
-            meta: Some(meta),
+            meta,
             spans: patch.rows.clone(),
         });
         Ok(PreparedRender::SemanticPatch { message, patch })

@@ -128,6 +128,8 @@ impl std::fmt::Display for Progress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ScanEvent {
+    HoldOsc,
+    FlushOsc,
     /// An OSC exceeded the adapter's payload bound. The parser must be ended
     /// here, and its input skipped until the scanner reaches the real end. A
     /// recognized OSC 52 clipboard store also carries a decoded-size lower
@@ -207,7 +209,7 @@ impl Scanner {
         self.state == State::Osc && self.osc_cut
     }
 
-    pub(super) fn scan(&mut self, bytes: &[u8]) -> Vec<ScannedEvent> {
+    pub(super) fn scan_stream(&mut self, bytes: &[u8]) -> Vec<ScannedEvent> {
         let mut events = Vec::new();
         let mut index = 0;
         while index < bytes.len() {
@@ -231,6 +233,13 @@ impl Scanner {
                 if byte == 0x1b {
                     self.enter(State::Escape);
                 }
+            }
+            State::Escape if byte == b']' => {
+                self.enter(State::Osc);
+                events.push(ScannedEvent {
+                    end: index + 1,
+                    event: ScanEvent::HoldOsc,
+                });
             }
             State::Escape => self.escape(byte),
             State::EscapeIntermediate => match byte {
@@ -398,7 +407,6 @@ impl Scanner {
         match byte {
             0x20..=0x2f => self.enter(State::EscapeIntermediate),
             b'[' => self.enter(State::Csi),
-            b']' => self.enter(State::Osc),
             b'P' => self.enter(State::DcsIntro),
             b'X' | b'^' | b'_' => self.enter(State::StringIgnore),
             0x18 | 0x1a | 0x30..=0x7e => self.enter(State::Ground),
@@ -472,6 +480,12 @@ impl Scanner {
     }
 
     fn dispatch_osc(&mut self, index: usize, events: &mut Vec<ScannedEvent>) {
+        // Release the body before the original terminator, even if the
+        // smaller observation buffer overflowed.
+        events.push(ScannedEvent {
+            end: index,
+            event: ScanEvent::FlushOsc,
+        });
         if self.overflow {
             return;
         }
@@ -629,6 +643,15 @@ fn append_upper_hex(bytes: &[u8], output: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Scanner {
+        fn scan(&mut self, bytes: &[u8]) -> Vec<ScannedEvent> {
+            self.scan_stream(bytes)
+                .into_iter()
+                .filter(|entry| !matches!(entry.event, ScanEvent::HoldOsc | ScanEvent::FlushOsc))
+                .collect()
+        }
+    }
 
     fn scan_chunks(chunks: &[&[u8]]) -> Vec<ScannedEvent> {
         let mut scanner = Scanner::default();

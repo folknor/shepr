@@ -45,7 +45,7 @@ fn session() -> CopySession {
             row: shepr_term::AbsRow(0),
             col: 0,
         },
-        rows: Ticket::fixture(1),
+        rows: super::CopyRows(Ticket::fixture(1)),
     })
 }
 
@@ -3032,4 +3032,101 @@ fn copy_queue_rejects_the_suffix_after_text_overflow() {
     state.handle_input_bytes(b"\r");
     assert_eq!(state.copy_keys_len(), 1);
     assert!(state.endpoint_error.message().is_some());
+}
+
+#[test]
+fn clipped_linewise_yank_requests_the_last_terminal_column() {
+    let (mut state, _, _) = clipped_pane_shell();
+    assert!(state.pane_hits()[0].content_rect.width < 200);
+    assert!(state.enter_copy_mode(&mut ClientShellInput::default()));
+    state.handle_input_bytes(b"V");
+    let copied = state.handle_input_bytes(b"y");
+    assert!(copied.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(&request.command, EndpointCommand::PaneSelectionRead(params)
+                if params.anchor.col == 0 && params.cursor.col == 199)
+    )));
+}
+
+#[test]
+fn stale_motion_after_resize_or_screen_switch_replays_the_next_key() {
+    for switch in [false, true] {
+        let (mut state, id) = shell_awaiting_copy_operation(b"");
+        let origin = state.copy.as_ref().expect("copy").cursor;
+        state.handle_input_bytes(b"l");
+        let mut frame = surface();
+        frame.surface_revision = frame.surface_revision.checked_next().expect("revision");
+        frame.panes[0].content_revision.advance();
+        if switch {
+            frame.panes[0].alternate_screen_active = true;
+        } else {
+            frame.panes[0].content_rect.width -= 1;
+        }
+        let generation = state
+            .endpoints
+            .active
+            .generation()
+            .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST);
+        state.receive_pane_surface_from(frame, generation);
+        assert_eq!(state.copy.as_ref().expect("copy").cursor, origin);
+        answer(
+            &mut state,
+            &id,
+            Ok(EndpointReply::PaneCopyMotion {
+                pane_id: test_pane_id("w1:p1"),
+                cursor: shepr_protocol::command::PaneTextPoint { col: 5, ..origin },
+            }),
+        );
+        assert!(!state.copy_in_flight());
+        assert!(state.copy_keys_empty());
+        assert_eq!(
+            state.copy.as_ref().expect("copy").cursor.col,
+            origin.col + 1
+        );
+    }
+}
+
+#[test]
+fn replayed_generated_text_uses_the_press_reporting_mode() {
+    use shepr_termio::input::HostKeyboardInputMode;
+
+    for reports_all_keys in [false, true] {
+        let (mut state, id) = shell_awaiting_copy_operation(b"");
+        state.handle_input_bytes(b"q");
+        let key = shepr_term::key::TerminalKey::new(KeyCode::Char('x'), KeyModifiers::empty())
+            .with_generated_text(Some("x".to_owned()));
+        state.handle_host_input(
+            vec![crate::events::ParsedHostInput {
+                event: RawInputEvent::Key(key),
+                pixel_mouse: None,
+                keyboard_mode: HostKeyboardInputMode {
+                    reports_event_types: true,
+                    reports_all_keys,
+                },
+            }],
+            state.now,
+        );
+        state.host_keyboard_mode = HostKeyboardInputMode {
+            reports_event_types: true,
+            reports_all_keys: !reports_all_keys,
+        };
+        answer_motion_in_place(&mut state, &id);
+        let lost = state.handle_raw_events(vec![RawInputEvent::OuterFocusLost]);
+        let released = lost.requests.iter().any(|request| {
+            matches!(
+                request,
+                ClientShellRequest::Shown(ClientMessage::ClientShellPaneInput { events, .. })
+                    if events.iter().any(|event| matches!(
+                        event,
+                        ClientPaneInputEvent::Key {
+                            code: shepr_protocol::ClientKeyCode::Char('x'),
+                            kind: shepr_protocol::ClientKeyKind::Release,
+                            ..
+                        }
+                    ))
+            )
+        });
+        assert_eq!(released, reports_all_keys);
+    }
 }

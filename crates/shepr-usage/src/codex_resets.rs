@@ -1,7 +1,7 @@
 //! One anonymous status check for the fleet. An explicit schedule is
 //! independent of measured usage. Never infer a refill from the clock.
 use crate::{
-    limits::{CODEX_RESETS_MIN_INTERVAL, REQUEST_BUDGET, USAGE_POLL_CADENCE},
+    limits::{CODEX_RESETS_MIN_INTERVAL, REQUEST_BUDGET, RETRY_AFTER_MAX, USAGE_POLL_CADENCE},
     schedule::{Gate, Timing},
     time::parse_rfc3339,
     transport::{self, RetryAfter},
@@ -47,20 +47,41 @@ fn decode(bytes: &[u8]) -> Result<Option<Schedule>, ()> {
     Ok(Some(Schedule { banked, at }))
 }
 
-fn lifetime(control: &str) -> Option<Duration> {
-    // Speilegg caches a single response on behalf of every client.
-    let directive = |key: &str| {
-        control.split(',').find_map(|item| {
-            let (name, value) = item.trim().split_once('=')?;
-            if !name.eq_ignore_ascii_case(key) {
-                return None;
+// One shared fleet cache. Shared age wins. Revalidate conflicting directives
+// at the first permitted check. No-store also discards the validator.
+fn cache_policy(control: &str) -> (Option<Duration>, bool) {
+    let mut shared = None;
+    let mut general = None;
+    let mut validate = false;
+    for item in control.split(',') {
+        let item = item.trim();
+        let (name, value) = item.split_once('=').unwrap_or((item, ""));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "no-store" => return (Some(Duration::ZERO), false),
+            "no-cache" => validate = true,
+            key @ ("max-age" | "s-maxage") => {
+                let slot = if key == "max-age" {
+                    &mut general
+                } else {
+                    &mut shared
+                };
+                let value = value.trim();
+                let digits = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(value);
+                let seconds = digits.parse::<u64>().unwrap_or_default();
+                if slot.replace(Duration::from_secs(seconds)).is_some() {
+                    validate = true;
+                }
             }
-            value.trim_matches('"').parse::<u32>().ok().map(u64::from)
-        })
-    };
-    directive("s-maxage")
-        .or_else(|| directive("max-age"))
-        .map(Duration::from_secs)
+            _ => {}
+        }
+    }
+    if validate {
+        return (Some(Duration::ZERO), true);
+    }
+    (shared.or(general).map(|d| d.min(RETRY_AFTER_MAX)), true)
 }
 
 #[derive(Clone, Default)]
@@ -68,12 +89,34 @@ struct Cache {
     schedule: Option<Schedule>,
     etag: Option<String>,
     lifetime: Option<Duration>,
+    age: Duration,
 }
 
 #[derive(Default, Debug)]
 struct Failure {
-    throttled: bool,
+    kind: FailureKind,
     retry: RetryAfter,
+}
+
+#[derive(Default, Debug)]
+enum FailureKind {
+    #[default]
+    Worker,
+    Build,
+    Transfer,
+    Body,
+    Decode,
+    Status(u16),
+    Timeout,
+}
+
+impl Failure {
+    fn new(kind: FailureKind) -> Self {
+        Self {
+            kind,
+            retry: RetryAfter::None,
+        }
+    }
 }
 
 type Reply = Result<Cache, Failure>;
@@ -90,31 +133,53 @@ fn fetch(port: Option<NonZeroU16>, cache: Cache) -> Reply {
         .and_then(|r| r.header("User-Agent", concat!("shepr/", env!("CARGO_PKG_VERSION"))))
         .and_then(|r| r.header("Accept", "application/json"))
         .and_then(|r| r.header("Accept-Encoding", "identity"))
-        .map_err(|_| Failure::default())?;
+        .map_err(|_| Failure::new(FailureKind::Build))?;
     if let Some(tag) = &cache.etag {
         get = get
             .header("If-None-Match", tag)
-            .map_err(|_| Failure::default())?;
+            .map_err(|_| Failure::new(FailureKind::Build))?;
     }
-    let response = transport::send(get, policy).map_err(|_| Failure::default())?;
+    let response = transport::send(get, policy).map_err(|_| Failure::new(FailureKind::Transfer))?;
     let header = |name: &str| response.headers.get(name).and_then(|v| v.to_str().ok());
-    let lifetime = header("Cache-Control").and_then(lifetime);
+    let controls = response
+        .headers
+        .get_all("Cache-Control")
+        .iter()
+        .map(|v| v.to_str().unwrap_or("no-store"))
+        .collect::<Vec<_>>();
+    let (mut lifetime, store) = cache_policy(&controls.join(","));
+    if controls.is_empty() {
+        lifetime = cache.lifetime.filter(|_| response.status.as_u16() == 304);
+    }
+    let age = response.headers.get("Age").map_or(Duration::ZERO, |v| {
+        Duration::from_secs(
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(u64::MAX),
+        )
+    });
+    let etag = header("ETag").filter(|_| store).map(str::to_owned);
     match response.status.as_u16() {
         304 if cache.etag.is_some() => Ok(Cache {
-            lifetime: lifetime.or(cache.lifetime),
-            ..cache
+            lifetime,
+            age,
+            etag: if store { etag.or(cache.etag) } else { None },
+            schedule: cache.schedule,
         }),
         200 => {
-            let etag = header("ETag").map(str::to_owned);
-            let body = response.bytes().map_err(|_| Failure::default())?;
+            let body = response
+                .bytes()
+                .map_err(|_| Failure::new(FailureKind::Body))?;
             Ok(Cache {
-                schedule: decode(&body).map_err(|_| Failure::default())?,
+                schedule: decode(&body).map_err(|_| Failure::new(FailureKind::Decode))?,
                 etag,
                 lifetime,
+                age,
             })
         }
         status => Err(Failure {
-            throttled: status == 429,
+            kind: FailureKind::Status(status),
             // clock-io-ok: HTTP dates refer to wall time at receipt.
             retry: transport::retry_after(header("Retry-After"), SystemTime::now()),
         }),
@@ -127,7 +192,13 @@ pub struct Tracker {
     port: Option<NonZeroU16>,
     cache: Cache,
     gate: Gate,
-    pending: Option<(Instant, mpsc::Receiver<Reply>)>,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    started: Instant,
+    rx: mpsc::Receiver<(Instant, Reply)>,
+    expired: bool,
 }
 
 impl Tracker {
@@ -141,39 +212,57 @@ impl Tracker {
     }
 
     pub fn pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.as_ref().is_some_and(|job| !job.expired)
     }
 
-    fn accept(&mut self, now: Instant, reply: Reply) {
+    fn accept(&mut self, now: Instant, finished: Instant, reply: Reply) {
         match reply {
             Ok(cache) => {
-                let interval = cache.lifetime.unwrap_or(USAGE_POLL_CADENCE);
+                let interval = cache
+                    .lifetime
+                    .unwrap_or(USAGE_POLL_CADENCE)
+                    .saturating_sub(cache.age);
                 self.gate
-                    .succeeded_after(now, interval.max(CODEX_RESETS_MIN_INTERVAL));
+                    .succeeded_after(finished, interval.max(CODEX_RESETS_MIN_INTERVAL));
                 self.cache = cache;
             }
             Err(failure) => {
                 self.cache = Cache::default();
-                if failure.throttled {
-                    self.gate.throttled(now, &Timing::default(), failure.retry);
+                let backoff = if matches!(failure.kind, FailureKind::Status(429)) {
+                    self.gate.throttled(now, &Timing::default(), failure.retry)
                 } else {
-                    self.gate.failed(now, &Timing::default(), failure.retry);
-                }
+                    self.gate.failed(now, &Timing::default(), failure.retry)
+                };
+                shepr_platform::structured_log!(
+                    WARN,
+                    event = usage.codex_resets,
+                    outcome = Error,
+                    error = ?failure.kind,
+                    retry_seconds = (backoff.retry_at - now).as_secs(),
+                    "Codex reset check failed"
+                );
             }
         }
     }
 
     pub fn poll(&mut self, now: Instant, active: bool) -> Option<Schedule> {
-        if let Some((started, rx)) = &self.pending {
-            match rx.try_recv() {
+        if let Some(mut job) = self.pending.take() {
+            let deadline = job.started + REQUEST_BUDGET;
+            match job.rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
-                    return (now.duration_since(*started) < REQUEST_BUDGET)
-                        .then_some(self.cache.schedule)
-                        .flatten();
+                    // Keep the only slot until the thread exits, but stop fast polling.
+                    if !job.expired && now >= deadline {
+                        job.expired = true;
+                        self.accept(now, now, Err(Failure::new(FailureKind::Timeout)));
+                    }
+                    self.pending = Some(job);
+                    return self.cache.schedule;
                 }
-                result => self.accept(now, result.unwrap_or_else(|_| Err(Failure::default()))),
+                _ if job.expired => {}
+                Ok((finished, reply)) if finished <= deadline => self.accept(now, finished, reply),
+                Ok(_) => self.accept(now, now, Err(Failure::new(FailureKind::Timeout))),
+                Err(_) => self.accept(now, now, Err(Failure::default())),
             }
-            self.pending = None;
         }
         if self.gate.due_at().is_none_or(|t| t <= now) {
             if !active {
@@ -186,13 +275,19 @@ impl Tracker {
             if std::thread::Builder::new()
                 .name("codex-resets".into())
                 .spawn(move || {
-                    let _sent = tx.send(fetch(port, cache));
+                    let reply = fetch(port, cache);
+                    // clock-io-ok: collection may lag the network worker.
+                    let _sent = tx.send((Instant::now(), reply));
                 })
                 .is_ok()
             {
-                self.pending = Some((now, rx));
+                self.pending = Some(Pending {
+                    started: now,
+                    rx,
+                    expired: false,
+                });
             } else {
-                self.accept(now, Err(Failure::default()));
+                self.accept(now, now, Err(Failure::default()));
             }
         }
         self.cache.schedule
@@ -254,6 +349,72 @@ mod tests {
     }
 
     #[test]
+    fn shared_freshness_is_bounded_and_age_precedes_the_poll_floor() {
+        assert_eq!(
+            cache_policy("max-age=4294967295"),
+            (Some(RETRY_AFTER_MAX), true)
+        );
+        assert_eq!(
+            cache_policy("max-age=90, NO-CACHE"),
+            (Some(Duration::ZERO), true)
+        );
+        assert_eq!(
+            cache_policy("no-store, s-maxage=90"),
+            (Some(Duration::ZERO), false)
+        );
+        assert_eq!(
+            cache_policy("max-age=90,max-age=30"),
+            (Some(Duration::ZERO), true)
+        );
+        let mut tracker = Tracker::new(None);
+        let done = Instant::now();
+        let cache = Cache {
+            lifetime: Some(Duration::from_secs(90)),
+            age: Duration::from_secs(89),
+            ..Cache::default()
+        };
+        tracker.accept(done + REQUEST_BUDGET, done, Ok(cache));
+        assert_eq!(
+            tracker.gate.due_at(),
+            Some(done + CODEX_RESETS_MIN_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn timeout_hides_the_notice_and_holds_capacity_until_the_late_reply_is_discarded() {
+        let started = Instant::now();
+        let mut tracker = Tracker::new(None);
+        let (tx, rx) = mpsc::channel();
+        tracker.pending = Some(Pending {
+            started,
+            rx,
+            expired: false,
+        });
+        let schedule = Schedule {
+            banked: false,
+            at: None,
+        };
+        tracker.cache.schedule = Some(schedule);
+        let deadline = started + REQUEST_BUDGET;
+        assert_eq!(tracker.poll(started, true), Some(schedule));
+        assert_eq!(tracker.poll(deadline, true), None);
+        assert!(!tracker.pending());
+        let retry = tracker.gate.due_at().expect("backoff");
+        assert_eq!(tracker.poll(retry, true), None);
+        tx.send((
+            retry,
+            Ok(Cache {
+                schedule: Some(schedule),
+                ..Cache::default()
+            }),
+        ))
+        .expect("slot held");
+        assert_eq!(tracker.poll(retry, false), None);
+        assert!(tracker.pending.is_none());
+        assert!(tracker.cache.schedule.is_none());
+    }
+
+    #[test]
     fn public_requests_are_anonymous_and_revalidate_the_shared_schedule() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("loopback");
@@ -267,7 +428,7 @@ mod tests {
                     "ETag: \"v1\"\r\nCache-Control: public, max-age=14400, s-maxage=90",
                     body.as_str(),
                 ),
-                ("304 Not Modified", "ETag: \"v1\"", ""),
+                ("304 Not Modified", "ETag: \"v2\"", ""),
                 ("429 Too Many Requests", "Retry-After: 900", ""),
             ]
             .into_iter()
@@ -287,7 +448,9 @@ mod tests {
                     assert!(!request.iter().any(|line| line.starts_with(header)));
                 }
                 assert_eq!(
-                    request.iter().any(|line| line == "if-none-match: \"v1\""),
+                    request
+                        .iter()
+                        .any(|line| line == &format!("if-none-match: \"v{i}\"")),
                     i > 0
                 );
                 write!(socket, "HTTP/1.1 {code}\r\n{headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}", data.len()).expect("reply");
@@ -298,7 +461,7 @@ mod tests {
         for i in 0..3 {
             let now = start + Duration::from_secs(i * 90);
             let result = fetch(tracker.port, tracker.cache.clone());
-            tracker.accept(now, result);
+            tracker.accept(now, now, result);
             let delay = if i < 2 { 90 } else { 900 };
             assert_eq!(
                 tracker.gate.due_at(),
@@ -322,14 +485,15 @@ mod tests {
                 at: None,
             }),
             lifetime: Some(Duration::ZERO),
+            age: Duration::ZERO,
             etag: Some("\"abc\"".into()),
         };
-        t.accept(now, Ok(cache.clone()));
+        t.accept(now, now, Ok(cache.clone()));
         assert_eq!(t.gate.due_at(), Some(now + CODEX_RESETS_MIN_INTERVAL));
         assert_eq!(t.poll(now, true), cache.schedule);
-        t.accept(now, Ok(Cache::default()));
+        t.accept(now, now, Ok(Cache::default()));
         assert!(t.poll(now, true).is_none());
-        t.accept(now, Ok(cache));
+        t.accept(now, now, Ok(cache));
         assert!(t.poll(now + CODEX_RESETS_MIN_INTERVAL, false).is_none());
         assert!(!t.pending());
         assert!(t.cache.etag.is_none());

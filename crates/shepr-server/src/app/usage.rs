@@ -25,7 +25,7 @@ use shepr_protocol::usage::{CodexReset, Reading};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use shepr_agent::Agent;
 use shepr_core::layout::PaneId;
@@ -43,6 +43,7 @@ use crate::limits::{
 
 pub(crate) struct UsageTracking {
     pub(super) limits: ReplyLimits,
+    refresh: readings::Refresh,
     worker: UsageWorker,
     agy: Option<shepr_usage::agy::Worker>,
     resets: Option<shepr_usage::codex_resets::Tracker>,
@@ -76,7 +77,7 @@ struct PaneDiscovery {
     /// Consecutive uncertain scans, for backoff.
     uncertain_streak: u32,
     attempt: Option<Attempt>,
-    /// The directory its agent was last found using.
+    /// Confirmed by the latest scan. The worker separately remembers old directories.
     found: Option<DiscoveredSource>,
 }
 
@@ -121,8 +122,9 @@ impl<F: FnOnce()> Drop for OnUnwind<F> {
 
 impl App {
     /// Starts usage tracking for this server. Called once by the bootstrap;
-    /// a worker that cannot start leaves tracking off, logged.
-    pub(crate) fn start_usage_tracking(&mut self) {
+    /// a worker that cannot start leaves tracking off, logged. `wake` is the
+    /// loop's own signal (`AppOutputs::waker`).
+    pub(crate) fn start_usage_tracking(&mut self, wake: Arc<tokio::sync::Notify>) {
         let fixture_port = match shepr_paths::BuildProfile::current() {
             shepr_paths::BuildProfile::Release => None,
             shepr_paths::BuildProfile::Dev => {
@@ -143,7 +145,15 @@ impl App {
             user_agent: format!("shepr/{}", env!("CARGO_PKG_VERSION")),
             registry: Some(self.paths.usage_sources_path()),
         };
-        let worker = match UsageWorker::start(config, || {}) {
+        // A Master reply shows its limits only once the credential reader has
+        // listed the account, so a new snapshot has to wake the loop as well
+        // as a new reply. Accepted: a failed or slow login helper is not run
+        // again until the next credential read, which can delay the first
+        // figures by half a minute. Retrying sooner would run the owner's
+        // token command more often for every login that is simply broken.
+        let refresh = readings::Refresh::new(wake);
+        let published = refresh.clone();
+        let worker = match UsageWorker::start(config, move || published.request()) {
             Ok(worker) => worker,
             Err(error) => {
                 shepr_platform::structured_log!(
@@ -180,7 +190,8 @@ impl App {
             .ok()
         });
         self.usage = Some(UsageTracking {
-            limits: ReplyLimits::default(),
+            limits: ReplyLimits::new(refresh.clone()),
+            refresh,
             agy,
             // One anonymous check on the fleet's Master host, even with
             // multiple clients, machines or Codex subscriptions.
@@ -230,7 +241,8 @@ impl App {
             usage.start_scans(now);
         }
         usage.send_sources();
-        if now >= usage.next_snapshot_read {
+        // Left set while nobody is attached: the attach reads at once anyway.
+        if (active && usage.refresh.take()) || now >= usage.next_snapshot_read {
             usage.next_snapshot_read = now + USAGE_SNAPSHOT_READ_INTERVAL;
             let snapshot = usage.worker.snapshot();
             if (snapshot.incarnation, snapshot.revision)
@@ -528,15 +540,15 @@ impl PaneDiscovery {
     /// Schedules a retry after an uncertain outcome, the delay doubling with
     /// each consecutive one up to the discovery interval.
     fn uncertain(&mut self, now: Instant) {
+        self.found = None;
+        self.due = now
+            + shepr_usage::retry_delay(
+                USAGE_DISCOVERY_RETRY_START,
+                USAGE_DISCOVERY_INTERVAL,
+                self.uncertain_streak,
+            );
         self.uncertain_streak = self.uncertain_streak.saturating_add(1);
-        self.due = now + retry_delay(self.uncertain_streak);
     }
-}
-
-fn retry_delay(streak: u32) -> Duration {
-    USAGE_DISCOVERY_RETRY_START
-        .saturating_mul(1 << streak.min(8))
-        .min(USAGE_DISCOVERY_INTERVAL)
 }
 
 fn provider_of(agent: Agent) -> Option<Provider> {
@@ -672,4 +684,33 @@ fn log_snapshot(snapshot: &UsageSnapshot) {
         sources = snapshot.sources.len(),
         "usage tracking updated"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_override_with_same_shell_withdraws_confirmation_and_backs_off() {
+        let now = Instant::now();
+        let mut pane = PaneDiscovery {
+            hint: Provider::Claude,
+            shell: Pid::new(1).expect("pid"),
+            due: now,
+            uncertain_streak: 0,
+            attempt: None,
+            found: Some(DiscoveredSource {
+                locator: SourceLocator {
+                    provider: Provider::Claude,
+                    directory: "/old".into(),
+                },
+                origin: SourceOrigin::Agent,
+            }),
+        };
+        for seconds in [5, 10, 20, 40, 60, 60] {
+            pane.uncertain(now);
+            assert!(pane.found.is_none());
+            assert_eq!(pane.due - now, std::time::Duration::from_secs(seconds));
+        }
+    }
 }

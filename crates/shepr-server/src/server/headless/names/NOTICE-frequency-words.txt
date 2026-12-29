@@ -13,6 +13,8 @@ is one byte giving the shared ASCII prefix length with the preceding word
 byte or EOF. Write these bytes as one Rust byte string, escaping all
 bytes outside a-z as hexadecimal and wrapping between records.
 
+Run python3 encode.py PATH_TO_FrequencyWords/content/2018 with the pinned checkout.
+
 Supplement
 aapne agent agents api args argument arguments array assets async audio
 auth autosave await backend bench benchmark bin binaries binary bootstrap

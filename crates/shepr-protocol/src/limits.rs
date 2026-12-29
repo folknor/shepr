@@ -68,6 +68,10 @@ pub const MAX_CLIENT_REQUEST_BYTES: usize = 1024 * 1024;
 /// a rejection notice for an oversized paste received from a peer.
 pub const MAX_INPUT_PAYLOAD: usize = MAX_CLIENT_REQUEST_BYTES;
 
+/// Largest copy-mode search text, in bytes. The server refuses a longer one to
+/// bound the work of one search, and the client refuses it at the prompt.
+pub const MAX_SEARCH_TEXT_BYTES: usize = 4096;
+
 /// Maximum JSON API request line accepted before parsing.
 ///
 /// Reuses the shared client-request budget so the API line reader and pane
