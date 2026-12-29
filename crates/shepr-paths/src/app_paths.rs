@@ -383,13 +383,7 @@ fn resolve_paths_from_env_with_marker(
     };
     let state_dir =
         shepr_core::env::xdg_state_home_with(read_base).map(|path| path.join(SHARED_APP_DIR_NAME));
-    // A relative XDG_RUNTIME_DIR is refused by the environment policy. Unset
-    // or empty falls back to the directory logind makes for the user.
-    let xdg_runtime_dir = match shepr_core::env::read_path(EnvVar::XdgRuntimeDir) {
-        Ok(Some(path)) => Ok(path),
-        Ok(None) => logind_runtime_dir(Path::new(LOGIND_RUNTIME_ROOT)),
-        Err(error) => Err(io::Error::other(error.to_string())),
-    };
+    let xdg_runtime_dir = xdg_runtime_dir_with(read_base);
     let runtime_dir = xdg_runtime_dir
         .as_ref()
         .map(|path| path.join(profile.app_dir_name()))
@@ -449,6 +443,16 @@ fn resolve_paths_from_env_with_marker(
         }
         _ => Err(PathsError::new(problems)),
     }
+}
+
+/// The XDG runtime root as `read` gives it. The environment policy refuses a
+/// relative XDG_RUNTIME_DIR. Unset or empty falls back to the directory
+/// logind makes for the user.
+pub fn xdg_runtime_dir_with(
+    read: impl FnOnce(EnvVar) -> io::Result<Option<PathBuf>>,
+) -> io::Result<PathBuf> {
+    read(EnvVar::XdgRuntimeDir)?
+        .map_or_else(|| logind_runtime_dir(Path::new(LOGIND_RUNTIME_ROOT)), Ok)
 }
 
 /// Where logind creates each user's runtime directory, named by uid.

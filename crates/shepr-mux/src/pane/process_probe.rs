@@ -173,6 +173,28 @@ pub(super) fn probe_foreground_process_from_jobs(
     }
 }
 
+/// The identity of the `held` incarnation if it still runs an agent in the
+/// foreground group.
+fn held_foreground_agent(
+    held: ProcessInstance,
+    foreground_pgid: Option<Pgid>,
+) -> Option<ProcessProbeIdentity> {
+    let process_group_id = foreground_pgid?;
+    let stat = shepr_platform::ProcStat::read(held.pid).ok()?;
+    if stat.process_group != process_group_id || stat.state.is_finished() {
+        return None;
+    }
+    let process = shepr_platform::process_facts(held.pid)?;
+    if process.instance() != held {
+        return None;
+    }
+    let identity = agent_identity(&shepr_platform::ForegroundJob {
+        process_group_id,
+        processes: vec![process],
+    });
+    matches!(identity, ProcessProbeIdentity::Agent { .. }).then_some(identity)
+}
+
 /// Probes the pane's foreground for an agent. `held` is the incarnation the
 /// detector last identified an agent from. Only when it is set and the
 /// foreground now holds no agent does the probe look for that process outside
@@ -183,15 +205,29 @@ pub(super) fn probe_foreground_process(
     foreground_pgid: Option<Pgid>,
     held: Option<ProcessInstance>,
 ) -> ProcessProbeResult {
+    let mut partial = false;
     let mut probe = probe_foreground_process_from_jobs(
         pid,
         foreground_pgid,
         foreground_pgid
             .and_then(shepr_platform::foreground_group_leader_job)
             .as_ref(),
-        || shepr_platform::foreground_job(pid),
+        || {
+            let scan = shepr_platform::scan_foreground_job(pid);
+            partial = scan.partial;
+            scan.job
+        },
     );
     if let Some(held) = held {
+        // A partial scan can miss an agent below its wrapper. Ask about the
+        // held process itself, so the answer is still evidence and a scan
+        // that is always partial cannot keep an agent that left.
+        if partial
+            && probe.agent().is_none()
+            && let Some(identity) = held_foreground_agent(held, probe.process_group_id)
+        {
+            probe.identity = identity;
+        }
         match probe.agent_process() {
             None => probe.background_agents = shepr_detect::background_agent_processes(pid, held),
             Some(current) if current != held => probe.previous_process = Some(held.presence()),
@@ -271,6 +307,43 @@ mod tests {
 
         assert_eq!(result.agent(), Some(Agent::Codex));
         assert_eq!(result.process_name(), Some("codex"));
+    }
+
+    #[test]
+    fn a_held_agent_counts_only_while_it_is_in_the_foreground_group() {
+        use shepr_test_support::fixture::{self, Step};
+
+        let scratch = shepr_test_support::ScratchDir::new("held-agent");
+        let program = fixture::stand_in(
+            scratch.path(),
+            "codex",
+            &[Step::Sleep(std::time::Duration::from_secs(999))],
+        );
+        let mut child = shepr_test_support::command_in_scratch(program, "held-agent-cwd")
+            .spawn()
+            .expect("start the agent");
+        let pid = test_pid(child.id());
+        let stat = shepr_platform::ProcStat::read(pid).expect("agent stat");
+        let held = ProcessInstance {
+            pid,
+            start_ticks: stat.start_ticks,
+        };
+        let found = held_foreground_agent(held, Some(stat.process_group));
+        let elsewhere = held_foreground_agent(held, Some(test_pgid(1)));
+        let reused = ProcessInstance {
+            start_ticks: held.start_ticks + 1,
+            ..held
+        };
+        let reused = held_foreground_agent(reused, Some(stat.process_group));
+        child.kill().expect("kill the agent");
+        child.wait().expect("reap the agent");
+
+        assert!(matches!(
+            found,
+            Some(ProcessProbeIdentity::Agent { agent: Agent::Codex, process, .. }) if process == held
+        ));
+        assert!(elsewhere.is_none());
+        assert!(reused.is_none());
     }
 
     #[test]

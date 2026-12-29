@@ -13,6 +13,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
+/// The proxy's socket in the disposable home.
+pub(super) const SOCKET: &str = "bus";
+
 pub(super) struct Proxy {
     child: Child,
     ready: UnixStream,
@@ -85,7 +88,7 @@ impl Probe {
         deadline: Instant,
     ) -> Result<Proxy, Problem> {
         self.unlocked(deadline)?;
-        let socket = root.join("bus");
+        let socket = root.join(SOCKET);
         let proxy = self
             .proxy(&socket, deadline)
             .map_err(|_| Problem::Unreachable)?;

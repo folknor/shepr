@@ -129,7 +129,7 @@ impl ClientShellState {
                     outcome
                         .actions
                         .push(ClientShellAction::ClipboardWrite(text.into_bytes()));
-                    chat.warning = "Copied the last reply on this page.".into();
+                    chat.warning = "Queued the last reply for copying.".into();
                 }
             }
             KeyCode::F(8)

@@ -44,4 +44,4 @@ pub use schedule::retry_delay;
 pub use source::{
     DiscoveredSource, Provider, SourceLocator, SourceOrigin, Unresolved, resolve_config_directory,
 };
-pub use worker::{ClaudeSelector, UsageConfig, UsageWorker};
+pub use worker::{ClaudeSelector, OnUnwind, UsageConfig, UsageWorker, WriterEnd};

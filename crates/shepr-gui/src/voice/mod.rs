@@ -441,24 +441,27 @@ impl Desktop {
         } else {
             "dictation-language"
         };
-        self.settings
-            .problems
-            .retain(|message| !message.contains(file));
-        if let Err(error) = preferences::save(mic.then_some(&v.device), v.language()) {
+        let result = preferences::save(mic.then_some(&v.device), v.language());
+        let failure = result.as_ref().err().map(ToString::to_string);
+        v.listener.saved(file, result);
+        if let Some(error) = failure {
+            worker::failure(&v.device.source, "save preferences", &error);
+            v.notify_briefly("Could not save dictation settings", cx);
+        } else {
+            // A good save replaces the file a problem at launch was about.
             self.settings
                 .problems
-                .push(format!("Cannot save {file}: {error}"));
-            worker::failure(&v.device.source, "save preferences", &error.to_string());
-            v.notify_briefly("Could not save dictation settings", cx);
-        } else if !mic {
-            v.notify_briefly(
-                if v.english {
-                    "Dictation language: English"
-                } else {
-                    "Dictation language: Norwegian"
-                },
-                cx,
-            );
+                .retain(|message| !message.contains(file));
+            if !mic {
+                v.notify_briefly(
+                    if v.english {
+                        "Dictation language: English"
+                    } else {
+                        "Dictation language: Norwegian"
+                    },
+                    cx,
+                );
+            }
         }
     }
 
@@ -725,10 +728,10 @@ impl Desktop {
                 self.sync_room();
             }
             self.voice.listener.levels = Some(levels);
-            if !woke && !self.voice.listener.send(shepr_voice::Command::Hold(token)) {
+            if !woke && !self.voice.listener.press(shepr_voice::Command::Hold(token)) {
                 self.voice.recording = None;
                 self.voice
-                    .notify_briefly("Listener stopped. Try again.", cx);
+                    .notify_briefly("Listener not ready. Try again shortly.", cx);
             }
             return;
         };

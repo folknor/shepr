@@ -28,19 +28,35 @@ extern "C" fn record_terminal_resize_signal(_signal: libc::c_int) {
 /// ends, the default action ignores this signal, and a child gets that default
 /// because `exec` resets a handled signal.
 pub fn watch_terminal_resize_signal() -> std::io::Result<()> {
-    // SAFETY: sigaction is a plain C struct; all-zero is a valid value (no
-    // flags, empty mask, SIG_DFL), and the fields that matter are set below.
+    install_signal(
+        libc::SIGWINCH,
+        record_terminal_resize_signal,
+        libc::SA_RESTART,
+    )
+}
+
+fn install_signal(
+    signal: libc::c_int,
+    handler: extern "C" fn(libc::c_int),
+    flags: libc::c_int,
+) -> std::io::Result<()> {
+    set_disposition(signal, handler as libc::sighandler_t, flags)
+}
+
+fn set_disposition(
+    signal: libc::c_int,
+    handler: libc::sighandler_t,
+    flags: libc::c_int,
+) -> std::io::Result<()> {
+    // SAFETY: zero initializes the plain C struct, including unused fields.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    let handler: extern "C" fn(libc::c_int) = record_terminal_resize_signal;
-    action.sa_sigaction = handler as libc::sighandler_t;
-    // Keep blocking stdin and socket reads from failing with EINTR.
-    action.sa_flags = libc::SA_RESTART;
-    // SAFETY: `action` is a live local that sigaction only reads, the old
-    // action pointer is null, and the handler is async-signal-safe: it does
-    // one atomic store and nothing else.
+    action.sa_sigaction = handler;
+    action.sa_flags = flags;
+    // SAFETY: the mask is writable and the action lives through registration.
+    // Callers supply SIG_DFL or an async-signal-safe process-lifetime handler.
     unsafe {
         if libc::sigemptyset(&mut action.sa_mask) != 0
-            || libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut()) != 0
+            || libc::sigaction(signal, &action, std::ptr::null_mut()) != 0
         {
             return Err(std::io::Error::last_os_error());
         }
@@ -53,22 +69,16 @@ pub fn take_terminal_resize_signal() -> bool {
     TERMINAL_RESIZE_SIGNALLED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
-fn set_sigpipe_disposition(handler: libc::sighandler_t) {
-    // SAFETY: sigaction is a plain C struct; all-zero is a valid value.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = handler;
-    // SAFETY: `action` is a live local that sigaction only reads; the old
-    // action pointer is null. `handler` is SIG_DFL or SIG_IGN, not a function.
-    unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        // Rust starts with SIGPIPE ignored. If this best-effort transition
-        // fails, stdout retains the existing Rust behavior.
-        libc::sigaction(libc::SIGPIPE, &action, std::ptr::null_mut());
-    }
-}
-
 pub fn begin_cli_output() {
-    set_sigpipe_disposition(libc::SIG_DFL);
+    static WARNING: std::sync::Once = std::sync::Once::new();
+    if let Err(error) = set_disposition(libc::SIGPIPE, libc::SIG_DFL, 0) {
+        WARNING.call_once(|| {
+            use std::io::Write;
+            // stderr-relay-ok: only command line entry points call this, and
+            // they have no log to report it in.
+            writeln!(std::io::stderr(), "could not restore SIGPIPE: {error}").ok();
+        });
+    }
 }
 
 extern "C" fn discard_signal(_signal: libc::c_int) {}
@@ -79,19 +89,8 @@ extern "C" fn discard_signal(_signal: libc::c_int) {}
 ///
 /// A no-op handler, not `SIG_IGN`: an ignored disposition survives `exec`, so
 /// pane children would inherit it, while a handled one resets to the default.
-pub fn ignore_server_hangup() {
-    // SAFETY: sigaction is a plain C struct; all-zero is a valid value.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    let handler: extern "C" fn(libc::c_int) = discard_signal;
-    action.sa_sigaction = handler as libc::sighandler_t;
-    action.sa_flags = libc::SA_RESTART;
-    // SAFETY: `action` is a live local that sigaction only reads, the old
-    // action pointer is null, and the handler does nothing, so it is trivially
-    // async-signal-safe. Failure leaves the default disposition.
-    unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut());
-    }
+pub fn ignore_server_hangup() -> std::io::Result<()> {
+    install_signal(libc::SIGHUP, discard_signal, libc::SA_RESTART)
 }
 
 /// A child process command that runs in `cwd` rather than inheriting this
@@ -224,6 +223,13 @@ pub fn effective_uid() -> libc::uid_t {
 #[cfg(test)]
 mod tests {
     use super::{HostNames, short_hostname};
+
+    #[test]
+    fn failed_registration_preserves_the_os_error() {
+        let error = super::install_signal(libc::SIGKILL, super::discard_signal, 0)
+            .expect_err("uncatchable");
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    }
 
     #[test]
     fn hostname_matches_tmux_short_hostname_form() {

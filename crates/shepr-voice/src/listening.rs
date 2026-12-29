@@ -177,7 +177,12 @@ impl Listening {
                     {
                         return Ok(microphone::Packet::DiscardRest);
                     }
-                    self.push(samples, &mut publish)?;
+                    if samples.is_empty() {
+                        self.settle_release(&mut publish)?;
+                        self.complete(false, &mut publish)?;
+                    } else {
+                        self.push(samples, &mut publish)?;
+                    }
                 }
                 Ok(microphone::Packet::Continue)
             })
@@ -652,6 +657,67 @@ mod tests {
         held.complete(true, &mut handle)?;
         assert_eq!(matches, 1);
         assert!(cancelled);
+        Ok(())
+    }
+
+    // Compare the wake path with the press decoder on the exact same
+    // suffix. Repeated words can be intentional. Never trim them on delivery.
+    #[test]
+    #[ignore = "requires local models and NPSC"]
+    fn replay_window_dictation() -> Result<()> {
+        let models = root().join("../røst/models");
+        let voice = Voice::load_paths(
+            &models.join("stt/nb-whisper-small-q5_0.bin"),
+            &models.join("vad/silero_vad.onnx"),
+        )?;
+        let wake = Wake::load(
+            &models.join("wake_word/hey_jarvis_v0.1.onnx"),
+            Probability::new(f32::MIN_POSITIVE),
+            |_| Err(std::io::Error::other("unexpected sidecar")),
+        )?;
+        let mut listener = Listening::new(
+            voice.clone(),
+            Language::NORWEGIAN,
+            Some(wake),
+            PhraseSet::new(vec![])?,
+            false,
+        )?;
+        listener.command(Command::Room(Some(1)), &mut |_| {})?;
+        let mut audio =
+            roest::wav::read(&root().join("../røst/brokkr.d/speech/npsc-short-east.wav"))?;
+        audio.resize(audio.len() + 16000 * 4, 0.);
+        let mut results = Vec::new();
+        let mut start = None;
+        let mut end = 0;
+        let mut collect = |event| {
+            if let Event::Finished(_, Outcome::Text(text)) = event {
+                results.push(text);
+            }
+        };
+        for (index, block) in audio.chunks(320).enumerate() {
+            listener.push(block, &mut collect)?;
+            if let Some(active) = &listener.active {
+                let limit = index * 320 + block.len();
+                let offset = *start.get_or_insert(limit - active.session.samples);
+                assert_eq!(active.session.samples, limit - offset);
+                end = limit;
+            } else if start.is_some() {
+                end += block.len();
+                break;
+            }
+        }
+        listener.complete(true, &mut collect)?;
+        assert_eq!(results.len(), 1);
+        let mut direct = voice.start(Language::NORWEGIAN, "")?;
+        let offset = start.context("missing wake")?;
+        for block in audio[offset..end].chunks(320) {
+            direct.push(block, &mut |_| {})?;
+        }
+        let Outcome::Text(text) = direct.finish(&Control::default(), &mut |_| {})? else {
+            bail!("missing direct result");
+        };
+        eprintln!("listener {:?}, direct {text:?}", results[0]);
+        assert_eq!(results[0], text);
         Ok(())
     }
 

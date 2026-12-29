@@ -22,11 +22,9 @@ pub(super) enum PermissionPolicy<'a> {
 /// defer commit until their lock and snapshot conflict checks have passed.
 ///
 /// Process exit can leave a staged file behind because destructors do not run.
-/// Do not sweep sibling staging files here: release processes with different
-/// XDG state roots can hold different data-directory leases while sharing agent
-/// directories, and managed-asset writes have no common lock. A sweep could
-/// remove another live installer's file. Reclamation needs
-/// an installer-wide ownership lock shared by managed assets and user configs.
+/// A target's lock only excludes cooperating installers of that target.
+/// Sibling staging names do not prove their destination or ownership, so
+/// never sweep them on retry. A fresh install rechecks each published file.
 pub(super) struct AtomicReplace {
     target: std::path::PathBuf,
     prepared: shepr_platform::publish_file::PreparedFile,

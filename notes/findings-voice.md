@@ -18,21 +18,16 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## VOX-058 - A recorded sentence appeared twice in one dictation
+## VOX-058 - The speech model repeats a sentence on some alignments
 
-In the window harness's audio settings scenario the recorded sentence was
-delivered twice in the pane. The replacement notice listed both together, which
-suggests one result holding the sentence twice, not two deliveries. It was not
-established whether the fixture, the capture or the transcription repeats it, or
-whether an earlier build does the same. `scripts/window/settings.py`,
-`shepr-voice` and `crates/shepr-gui/src/voice`.
-
-## VOX-024 - A stalled voice stream delays the overload answer
-
-Refused presses, trials and wakes are now reported as refusals, and the window
-counts pending presses against the recording limit. What remains: the listener's
-command channel has no bound, and while the audio stream is stalled a refusal
-waits for the next audio block or the stream timeout. `shepr-voice` listening.
+The recorded sentence of the window harness can come out twice in one result.
+The capture, the fixture and the delivery hold it once. Transcribing the clip
+directly gives one sentence for samples 32480 to 80640 and 32640 to 80800, and
+two for 32800 to 80960 and 34080 to 80960, with or without a prompt. The decoder
+settings are the place to look. Trimming repeats would drop words the owner said
+twice. `replay_window_dictation` passes because its wake lands on a good
+alignment, and `scripts/window/settings.py` passes because it matches a part of
+the text.
 
 ## VOX-025 - Consecutive jobs of one agent share an interrupt identity
 
@@ -248,12 +243,6 @@ The model inventory is distributed across repository reference/voice/install.py 
 Match currently returns original, rewritten text and spans. server/headless/names/matching.rs resolve builds the rewritten string. GUI/names.rs correction reconstructs it from original byte ranges and rejects mismatches, empty or noncanonical text, invalid UTF-8 boundaries and overlaps. shepr-web/src/fleet.rs forwards text by id alone. The JS deliver functions check view or Master state, but lack the original and spans for the same validation. These clients disagree about what makes an answer usable. For instance a replacement containing consecutive spaces fails the desktop canonical form check. shepr-git/src/names.rs filters controls, not repeated spaces.
 
 Have one checked edit applicator in the shared protocol or client library. Send accepted edits against the exact original and request identity. Keep the caller's original until application, verify identity and ordered nonempty ranges against it, and derive text and undo hints once. Keep ambiguity on the server. A malformed, stale or missing answer leaves words as heard. Preserve the live route recheck in GUI/names.rs drain_matches and each client's deadline. They address target changes and latency, separate from edit validity.
-
-## VOX-046 - A failed voice save is easy to miss
-
-**Hygiene hunt, voice.**
-
-- **Names and save errors.** G/listener.rs remember sets enabled even when saving fails. G/panel.rs clears listener.error on unrelated actions, and G/mod.rs remember_voice clears settings problems by filename substring. A failed Off save can lead to automatic listening next launch with only a transient warning. Preserve separate requested, running and persisted state with durable in-window errors keyed by preference until successful save. Test a failing publisher followed by unrelated navigation.
 
 ## VOX-047 - Voice preferences are keyed by repeated strings and labels
 

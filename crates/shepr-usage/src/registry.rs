@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use shepr_platform::ipc::{LockWait, acquire_flock_lock};
 
 use crate::limits::{MAX_REGISTRY_FILE_BYTES, MAX_REMEMBERED_SOURCES};
 use crate::source::{Provider, SourceLocator};
@@ -199,20 +200,47 @@ impl RegistryWriter {
         std::thread::Builder::new()
             .name("usage-registry".into())
             .spawn(move || {
+                // The server waits a bounded time for this thread before it
+                // gives up the data directory. A write stalled for longer
+                // still holds this lock, so a successor cannot publish while
+                // the old write is pending. It can still read the last
+                // complete file.
+                let lock_path = path.with_extension("lock");
+                let mut lease = None;
                 loop {
                     let newest = {
                         let (lock, ready) = &*shared;
                         let mut pending = lock_pending(lock);
                         loop {
-                            if let Some(newest) = pending.newest.take() {
-                                break newest;
-                            }
+                            // A set still waiting is dropped: starting it now
+                            // could outlive the data directory's lease. Its
+                            // directories are discovered again.
                             if pending.closed {
                                 return;
+                            }
+                            if let Some(newest) = pending.newest.take() {
+                                break newest;
                             }
                             pending = ready.wait(pending).unwrap_or_else(PoisonError::into_inner);
                         }
                     };
+                    if lease.is_none() {
+                        match acquire_flock_lock(&lock_path, LockWait::FailIfHeld) {
+                            Ok(owner) => lease = Some(owner),
+                            Err(error) => {
+                                shepr_platform::structured_log!(
+                                    WARN,
+                                    event = usage.registry_write,
+                                    outcome = Error,
+                                    error = %error,
+                                    path = %lock_path.display(),
+                                    "could not lock remembered usage sources"
+                                );
+                                report(false);
+                                continue;
+                            }
+                        }
+                    }
                     let written = encode(&newest).and_then(|bytes| {
                         shepr_platform::publish_file::publish_private(
                             &path,
@@ -339,6 +367,27 @@ mod tests {
             std::fs::write(&path, body).expect("write");
             assert!(load(&path).is_err());
         }
+    }
+
+    #[test]
+    fn an_overlapping_writer_cannot_replace_the_registry() {
+        let scratch = shepr_test_support::ScratchDir::new("usage-registry-overlap");
+        let path = scratch.join("usage-sources.json");
+        let lease = acquire_flock_lock(&path.with_extension("lock"), LockWait::FailIfHeld)
+            .expect("old publication");
+        let (done, written) = std::sync::mpsc::channel();
+        let writer = RegistryWriter::start(path.clone(), move |ok| {
+            done.send(ok).ok();
+        })
+        .expect("writer");
+        writer.save(Vec::new());
+        let timeout = std::time::Duration::from_secs(30);
+        assert!(!written.recv_timeout(timeout).expect("refusal"));
+        assert!(!path.try_exists().expect("stat registry"));
+        drop(lease);
+        writer.save(Vec::new());
+        assert!(written.recv_timeout(timeout).expect("successor"));
+        assert!(path.try_exists().expect("stat registry"));
     }
 
     #[test]

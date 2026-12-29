@@ -25,38 +25,29 @@ pub struct ServerHandle {
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
-        // Read after `running` is cleared, so the listener binds no other.
+        // Only the listener binds. A restore already in flight can publish a
+        // new claim after this wake-up, so retire it before choosing the file
+        // to remove. A missed wake costs a poll interval. Filesystem work
+        // (including a bind in progress) has no duration bound.
+        if let Some(file) = self.socket.file() {
+            self.wake_listener(&file);
+        }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            shepr_platform::structured_log!(
+                WARN,
+                event = ipc.listener_join,
+                outcome = Panicked,
+                "server listener thread panicked"
+            );
+        }
+
         let socket_file = self.socket.file();
-
-        // The listener thread only looks at `running` between accepts, so
-        // without a wake-up it would keep the listening fd until its next
-        // check of the socket file. Connect to it once while the socket file
-        // is still ours; the accept returns, the thread sees `running` false
-        // and exits, dropping the listener. Only then is joining safe.
-        let can_join = socket_file
-            .as_ref()
-            .is_some_and(|file| self.wake_listener(file));
-
         if let Some(Err(err)) = socket_file.map(|file| file.remove_if_still_ours())
             && err.kind() != std::io::ErrorKind::NotFound
         {
             shepr_platform::structured_log!(WARN, event = ipc.socket_remove, outcome = Error, path = %self.socket.path().display(), error = %err, "failed to remove server socket on shutdown");
-        }
-
-        if let Some(thread) = self.thread.take() {
-            if can_join {
-                // Bounded by one accept-failure backoff (at most a second).
-                if thread.join().is_err() {
-                    shepr_platform::structured_log!(
-                        WARN,
-                        event = ipc.listener_join,
-                        outcome = Panicked,
-                        "server listener thread panicked"
-                    );
-                }
-            } else {
-                debug!("server listener not woken; leaving its thread to process exit");
-            }
         }
 
         // Last, once the socket file is removed and the listener joined: a
@@ -75,19 +66,18 @@ impl ServerHandle {
     /// Unblocks the listener's `accept` with a throwaway connection. Skipped
     /// when the socket path no longer names this listener's socket (removed,
     /// or replaced by another server), since connecting would then reach
-    /// somebody else. Returns whether it is safe to join the listener.
-    fn wake_listener(&self, socket_file: &shepr_platform::ipc::OwnedSocketFile) -> bool {
+    /// somebody else.
+    fn wake_listener(&self, socket_file: &shepr_platform::ipc::OwnedSocketFile) {
         if !socket_file.is_still_ours() {
-            return false;
+            return;
         }
         match shepr_platform::ipc::connect_local_stream(self.socket.path()) {
-            Ok(_stream) => true,
+            Ok(_stream) => {}
             // It can see the stop flag and close the socket before we
             // connect, while still holding its other thread resources.
-            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => true,
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
             Err(err) => {
                 debug!(error = %err, "could not wake server listener for shutdown");
-                false
             }
         }
     }
@@ -192,18 +182,50 @@ mod tests {
             .expect("cleanup");
     }
 
+    #[test]
+    fn recovery_and_retirement_leave_a_replacement_alone() {
+        let scratch = ScratchDir::new("socket-replaced");
+        let path = scratch.socket_root().join("s");
+        let handle = serve(&path, Duration::from_secs(1));
+        std::fs::remove_file(&path).expect("unlink");
+        std::os::unix::fs::symlink("missing", &path).expect("replacement");
+        let mut failed = false;
+        assert!(
+            handle
+                .socket
+                .restore_if_missing(&handle.running, &mut failed)
+                .is_none()
+        );
+        drop(handle);
+        assert_eq!(
+            std::fs::read_link(path).expect("replacement"),
+            Path::new("missing")
+        );
+    }
+
     /// logind removes the runtime directory of a user with no session left,
     /// and a later login makes it again.
     #[test]
     fn a_removed_runtime_directory_gets_its_socket_back() {
-        let root = ScratchDir::new("socket-restore").socket_root().join("run");
+        let scratch = ScratchDir::new("socket-restore");
+        let root = scratch.socket_root().join("run");
         let path = root.join("shepr").join("s");
         let handle = serve(&path, Duration::from_millis(10));
 
         // A file where the directory was keeps it from being made again.
         std::fs::remove_dir_all(&root).expect("remove the runtime directory");
         std::fs::write(&root, "").expect("block the runtime directory");
-        std::thread::sleep(Duration::from_millis(100));
+        let mut failed = false;
+        assert!(
+            handle
+                .socket
+                .restore_if_missing(&handle.running, &mut failed)
+                .is_none()
+        );
+        assert!(
+            failed,
+            "a non-directory ancestor must report a probe failure"
+        );
         std::fs::remove_file(&root).expect("unblock the runtime directory");
 
         let client = crate::client::ApiClient::for_socket(&path);

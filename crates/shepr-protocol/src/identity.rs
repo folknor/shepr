@@ -181,8 +181,9 @@ impl RequestId {
     /// Allocates a distinct identity across all request lanes in this client process.
     pub fn allocate() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        // The counter would wrap at u64::MAX, which no process reaches: at a
-        // billion requests per second that takes centuries.
+        // Requests span views, so the sequence is process-wide. It assumes
+        // fewer than 2^64 allocations: at a billion requests per second the
+        // counter takes centuries to wrap.
         let value = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(value)
     }

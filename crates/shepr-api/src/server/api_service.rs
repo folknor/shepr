@@ -12,8 +12,8 @@ use tracing::debug;
 
 use super::client_protocol::{ClientGate, ConnectionAdmission, ConnectionSlot};
 use crate::limits::{
-    BUSY_REQUEST_ID_TIMEOUT, FINAL_SAVE_ANSWER_TIMEOUT, INITIAL_REQUEST_READ_CHUNK_BYTES,
-    MAX_INITIAL_REQUEST_BYTES, MAX_RESPONSE_BYTES, ORDINARY_REQUEST_TIMEOUT, STREAM_WRITE_TIMEOUT,
+    FINAL_SAVE_ANSWER_TIMEOUT, INITIAL_REQUEST_READ_CHUNK_BYTES, MAX_INITIAL_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, ORDINARY_REQUEST_TIMEOUT, STREAM_WRITE_TIMEOUT,
 };
 use crate::schema::{
     AppRequest, ErrorResponse, MethodRoute, MethodTraits, Request, ResponseResult, SocketMethod,
@@ -46,9 +46,11 @@ fn request_id_from_line(line: &str) -> Option<String> {
 /// Refuses an API connection over the limit, echoing the caller's request ID
 /// when its request line arrives within a short bound. Runs on the refuser
 /// thread, or inline on a classification thread that found the limit full.
-pub(super) fn reject_busy_connection(mut stream: LocalStream, admission: &ConnectionAdmission) {
-    // clock-io-ok: the bound covers a real socket read of the request line.
-    let deadline = Instant::now() + BUSY_REQUEST_ID_TIMEOUT;
+pub(super) fn reject_busy_connection(
+    mut stream: LocalStream,
+    admission: &ConnectionAdmission,
+    deadline: Instant,
+) {
     let request_id = match read_request_line_until(&mut stream, deadline) {
         Ok(Some(line)) => request_id_from_line(line.trim()),
         Ok(None) => None,
@@ -432,7 +434,8 @@ fn write_api_json_line_allow_disconnect<T: serde::Serialize>(
 
 fn dispatch_to_app(request: AppRequest, api_tx: &ApiRequestSender) -> AppDispatchOutcome {
     let request_id = request.id.clone();
-    let (result, late_completion) = dispatch_to_app_result(request, api_tx);
+    let (result, late_completion) =
+        dispatch_to_app_result(request, api_tx, ORDINARY_REQUEST_TIMEOUT);
     AppDispatchOutcome {
         response: crate::error::encode_result_with_outcome(request_id, result),
         late_completion,
@@ -449,6 +452,7 @@ struct AppDispatchOutcome {
 fn dispatch_to_app_result(
     request: AppRequest,
     api_tx: &ApiRequestSender,
+    timeout: std::time::Duration,
 ) -> (
     crate::error::ApiResult,
     Option<std::sync::mpsc::Receiver<crate::error::ApiResult>>,
@@ -475,7 +479,9 @@ fn dispatch_to_app_result(
         return (Err(crate::error::ApiError::new(code, message)), None);
     }
 
-    match response_rx.recv_timeout(ORDINARY_REQUEST_TIMEOUT) {
+    // A timeout alone cannot retire queued work. Either a result or the loss
+    // of the last reply handle releases the slot.
+    match response_rx.recv_timeout(timeout) {
         Ok(response) => (response, None),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (
             Err(crate::error::ApiError::new(
@@ -650,7 +656,11 @@ mod tests {
                 crate::limits::MAX_API_INGRESS_CONNECTIONS,
             ),
         );
-        reject_busy_connection(server, &admission);
+        reject_busy_connection(
+            server,
+            &admission,
+            Instant::now() + crate::limits::BUSY_REQUEST_ID_TIMEOUT,
+        );
 
         let response: ErrorResponse =
             serde_json::from_str(&read_line(&mut client)).expect("valid refusal response");
@@ -1054,6 +1064,41 @@ mod tests {
                 .id,
             "already-queued"
         );
+    }
+
+    #[test]
+    fn timed_out_work_finishes_on_reply_or_last_sender_drop() {
+        for reply in [true, false] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let request = AppRequest {
+                id: "late".into(),
+                method: AppMethod::DetectCapture(crate::schema::PaneTarget {
+                    pane_id: "w1:p1".into(),
+                }),
+            };
+            let (result, late) = dispatch_to_app_result(request, &tx, Duration::ZERO);
+            assert!(result.is_err());
+            let late = late.expect("still admitted");
+            let msg = rx.try_recv().expect("queued");
+            let retained = msg.respond_to.clone();
+            drop(msg);
+            assert!(matches!(
+                late.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            if reply {
+                retained
+                    .send(Ok(ResponseResult::Ok {}))
+                    .expect("late answer");
+                assert!(matches!(late.try_recv(), Ok(Ok(ResponseResult::Ok {}))));
+            } else {
+                drop(retained);
+                assert!(matches!(
+                    late.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                ));
+            }
+        }
     }
 
     #[test]

@@ -44,6 +44,8 @@ fn read_source(path: &Path) -> io::Result<Option<String>> {
     let file = match open_regular_file(path) {
         Ok(file) => file.map_err(io::Error::other)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
+        // The platform already names the file on reopen (including EACCES).
+        Err(e) if e.kind() == io::ErrorKind::Other => return Err(e),
         Err(e) => return Err(io::Error::other(format!("{}: {e}", path.display()))),
     };
     let mut text = String::new();
@@ -561,11 +563,35 @@ pub(super) fn initial() -> (Layout, Live, Source) {
 struct Update {
     source: Source,
     result: Result<Layout, String>,
-    /// Why the reset did not go as usual.
-    reset_notice: Option<String>,
+    local_default: bool,
+}
+
+// The watcher serializes store operations. Keep the completion until a
+// viewport accepts it, then retain local recovery until the file changes.
+struct Recovery {
+    disk: Source,
+    notice: Option<String>,
+    pending: bool,
 }
 
 impl Files {
+    fn recover(&self) -> Recovery {
+        let (disk, notice) = match self.reset(None) {
+            Ok(notice) => (Ok(None), notice),
+            Err(e) => (
+                self.read(),
+                Some(format!(
+                    "Default only in this window. Cannot reset layout.lua: {e}"
+                )),
+            ),
+        };
+        Recovery {
+            disk,
+            notice,
+            pending: true,
+        }
+    }
+
     // Recheck after both editor writes and the supervised call. A slow
     // rejection must never replace feedback for a newer edit.
     fn poll(
@@ -573,28 +599,27 @@ impl Files {
         previous: &Source,
         resized: bool,
         viewport: Viewport,
-        reset: bool,
+        recovery: Option<&Recovery>,
     ) -> Option<Update> {
-        let reset_notice = if reset {
-            self.reset(None).unwrap_or_else(|e| {
-                Some(format!(
-                    "Default only in this window. Cannot reset layout.lua: {e}"
-                ))
-            })
-        } else {
-            None
-        };
+        if let Some(reset) = recovery.filter(|r| r.pending) {
+            return Some(Update {
+                source: reset.disk.clone(),
+                result: evaluate(DEFAULT, viewport),
+                local_default: true,
+            });
+        }
         let source = self.read();
-        if !reset && &source == previous && !resized {
+        if &source == previous && !resized {
             return None;
         }
-        if !reset && &source != previous {
+        if &source != previous {
             std::thread::sleep(limits::LAYOUT_SETTLE);
             if self.read() != source {
                 return None;
             }
         }
-        let result = if reset {
+        let local_default = recovery.is_some_and(|r| r.disk == source);
+        let result = if local_default {
             evaluate(DEFAULT, viewport)
         } else {
             run(&source, viewport)
@@ -605,7 +630,7 @@ impl Files {
         Some(Update {
             source,
             result,
-            reset_notice,
+            local_default,
         })
     }
 }
@@ -622,26 +647,29 @@ impl Desktop {
         self.live.reset = true;
     }
 
-    fn accept(&mut self, update: Update, reset: bool, cx: &mut Context<'_, Self>) -> Source {
-        // Recovery is reserved even when a user binding takes the
-        // normal chat shortcut. Also reveal chat if Lua hid its button.
-        if reset && !self.master.open && !self.live.master_visible {
-            self.show_master(true, cx);
-        }
+    fn accept(
+        &mut self,
+        update: Update,
+        notice: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) -> Source {
         match update.result {
             Ok(layout) => {
                 self.layout = layout;
                 self.settings.apply(&mut self.layout.style);
-                self.live.active = if reset {
+                self.live.active = if update.local_default {
                     "default".into()
                 } else {
                     revision(&update.source)
                 };
-                self.live.error = update.reset_notice;
+                self.live.error = notice;
                 self.live.rejected = false;
             }
             Err(error) => {
-                self.live.error = Some(error);
+                self.live.error = Some(match notice {
+                    Some(message) => format!("{message}\n{error}"),
+                    None => error,
+                });
                 self.live.rejected = true;
             }
         }
@@ -668,6 +696,7 @@ impl Desktop {
                 }
             };
             let mut report = None;
+            let mut recovery = None;
             let mut publish = true;
             loop {
                 let Ok((viewport, reset, active, error)) = this.update(cx, |this, _| {
@@ -704,20 +733,35 @@ impl Desktop {
                         this.update(cx, |this, cx| this.live.set_report_error(failure, cx));
                 }
                 let reader = files.clone();
-                let (prior, update) = cx
+                let (prior, completed, update) = cx
                     .background_executor()
                     .spawn(async move {
-                        let update = reader.poll(&previous, last != viewport, viewport, reset);
-                        (previous, update)
+                        if reset {
+                            recovery = Some(reader.recover());
+                        }
+                        let update =
+                            reader.poll(&previous, last != viewport, viewport, recovery.as_ref());
+                        (previous, recovery, update)
                     })
                     .await;
                 previous = prior;
+                recovery = completed;
                 if let Some(update) = update {
                     let Ok(Some(accepted)) = this.update(cx, |this, cx| {
                         if this.live.viewport != viewport || this.live.reset {
                             return None;
                         }
-                        Some(this.accept(update, reset, cx))
+                        if !update.local_default {
+                            recovery = None;
+                        }
+                        let notice = recovery.as_mut().and_then(|r| {
+                            if r.pending && !this.master.open && !this.live.master_visible {
+                                this.show_master(true, cx);
+                            }
+                            r.pending = false;
+                            r.notice.clone()
+                        });
+                        Some(this.accept(update, notice, cx))
                     }) else {
                         continue;
                     };
@@ -737,6 +781,42 @@ impl Desktop {
 mod tests {
     use super::*;
     use shepr_test_support::ScratchDir;
+
+    #[test]
+    fn reset_tracks_the_store_result_across_lock_contention_and_publication() {
+        let root = ScratchDir::new("layout-recovery");
+        let files = Files(root.path().to_owned());
+        fs::write(files.path(), "old").expect("override");
+        let lock = acquire_flock_lock(&root.join("edit.lock"), LockWait::FailIfHeld).expect("lock");
+        let failed = files.recover();
+        assert!(failed.notice.is_some());
+        assert_eq!(failed.disk, Ok(Some("old".into())));
+        let mut failed = failed;
+        // Discard a stale evaluation, then accept the retry at a new size.
+        let previous = files.read();
+        for width in [320., 480.] {
+            let update = files
+                .poll(&previous, false, size(px(width), px(300.)), Some(&failed))
+                .expect("pending recovery");
+            assert!(update.local_default);
+        }
+        failed.pending = false;
+        let resized = files
+            .poll(&previous, true, opening_size(), Some(&failed))
+            .expect("resize");
+        assert!(resized.local_default);
+        drop(lock);
+        let mut reset = files.recover();
+        fs::write(files.path(), "new").expect("competing edit");
+        assert_eq!(reset.disk, Ok(None));
+        reset.pending = false;
+        let edit = files
+            .poll(&reset.disk, false, opening_size(), Some(&reset))
+            .expect("new publication");
+        assert!(!edit.local_default);
+        assert_eq!(edit.source, files.read());
+        assert_eq!(read(&root.join("previous.lua")), failed.disk);
+    }
 
     #[test]
     fn reset_notice_is_not_a_rejection() {

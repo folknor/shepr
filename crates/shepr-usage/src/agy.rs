@@ -15,7 +15,6 @@ use shepr_platform::supervised::{
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -162,19 +161,71 @@ fn identity(log: &[u8]) -> Option<[u8; 32]> {
     )
 }
 
-struct Home(PathBuf);
+// The desktop proxy's socket is `agy/<number>/bus` in the runtime directory.
+// With at most two digits it is no longer than the server's own `shepr.sock`
+// there, whose length the launch checks against the Unix socket limit. Only a
+// server on an overridden socket skips that check of the runtime directory.
+const PROBES: &str = "agy";
+// limits-exempt: two digits, by the path format above.
+const MAX_PROBE_ID: u8 = 99;
+
+// Serialize reservation and recovery on the runtime directory. A live
+// invocation keeps its own directory locked through child teardown.
+struct Home {
+    path: PathBuf,
+    _lease: fs::File,
+}
+
+impl Home {
+    fn reserve(runtime: &Path) -> io::Result<Self> {
+        let owner = fs::File::open(runtime)?;
+        owner.try_lock()?;
+        let root = runtime.join(PROBES);
+        shepr_platform::create_private_directory_all(&root)?;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Ok(directory) = fs::File::open(entry.path())
+                && directory.try_lock().is_ok()
+                && let Err(error) = fs::remove_dir_all(entry.path())
+            {
+                // The next free number is used instead.
+                cleanup_failed(&error);
+            }
+        }
+        for id in 0..=MAX_PROBE_ID {
+            let path = root.join(id.to_string());
+            match fs::create_dir(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            let lease = fs::File::open(&path)?;
+            lease.try_lock()?;
+            return Ok(Self {
+                path,
+                _lease: lease,
+            });
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            shepr_platform::structured_log!(
-                WARN,
-                event = usage.agy_cleanup,
-                outcome = Error,
-                error = %error,
-                "could not remove disposable agy home"
-            );
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            cleanup_failed(&error);
         }
     }
+}
+
+fn cleanup_failed(error: &io::Error) {
+    shepr_platform::structured_log!(
+        WARN,
+        event = usage.agy_cleanup,
+        outcome = Error,
+        error = %error,
+        "could not remove disposable agy home"
+    );
 }
 
 fn read(file: &Path, limit: u64) -> io::Result<SecretBuffer> {
@@ -239,25 +290,14 @@ impl Probe {
         if self.synthetic_only && !file.is_some_and(|login| login.bytes.0.starts_with(b"fixture")) {
             return Err(Problem::SignIn);
         }
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = self
-            .runtime
-            .join(format!("agy-{}-{stamp}", std::process::id()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .map_err(|_| Problem::Failed)?;
-        let home = Home(root);
-        let dir = home.0.join(DIRECTORY);
-        let log = home.0.join("usage.log");
-        let mut command = shepr_platform::child_command("agy", &home.0);
+        let home = Home::reserve(&self.runtime).map_err(|_| Problem::Failed)?;
+        let dir = home.path.join(DIRECTORY);
+        let log = home.path.join("usage.log");
+        let mut command = shepr_platform::child_command("agy", &home.path);
         command
             .env_clear()
             .env("PATH", &self.path)
-            .env("TMPDIR", &home.0)
+            .env("TMPDIR", &home.path)
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .arg("--log-file")
             .arg(&log)
@@ -273,8 +313,8 @@ impl Probe {
             };
             setup().map_err(|_| Problem::Failed)?;
             command
-                .env("HOME", &home.0)
-                .env("USERPROFILE", &home.0)
+                .env("HOME", &home.path)
+                .env("USERPROFILE", &home.path)
                 .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
                 .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
                 .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
@@ -288,7 +328,7 @@ impl Probe {
             }) {
                 return Err(Problem::Install);
             }
-            Some(self.desktop(&home.0, &mut command, deadline)?)
+            Some(self.desktop(&home.path, &mut command, deadline)?)
         };
         let run = SupervisedRun {
             budget: &BUDGET,
@@ -437,6 +477,7 @@ impl Probe {
             activation,
             wake,
             results,
+            next_check: None,
             pending: None,
             latest: Err(Problem::Changed),
         })
@@ -449,6 +490,8 @@ pub struct Worker {
     activation: Arc<AtomicU64>,
     wake: mpsc::SyncSender<()>,
     results: mpsc::Receiver<(u64, Reading)>,
+    // Snapshot notifications and reset polls can arrive between checks.
+    next_check: Option<Instant>,
     // A blocked filesystem or proxy teardown keeps the only worker slot.
     pending: Option<Instant>,
     latest: Reading,
@@ -460,6 +503,7 @@ impl Worker {
         if active != (epoch % 2 == 1) {
             self.activation.store(epoch + 1, Ordering::Release);
             self.latest = Err(Problem::Changed);
+            self.next_check = None;
         }
     }
 
@@ -476,9 +520,11 @@ impl Worker {
                 if start.elapsed() >= AGY_PROBE_TIMEOUT {
                     return Err(Problem::Timeout);
                 }
-            } else {
+            } else if self.next_check.is_none_or(|at| Instant::now() >= at) {
                 self.wake.try_send(()).map_err(|_| Problem::Failed)?;
-                self.pending = Some(Instant::now());
+                let now = Instant::now();
+                self.pending = Some(now);
+                self.next_check = Some(now + crate::limits::AGY_CHECK_INTERVAL);
             }
         }
         self.latest.as_deref().map_err(|e| *e)
@@ -516,6 +562,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_skips_live_homes_and_discards_interrupted_ones() {
+        let scratch = ScratchDir::new("agy-recovery");
+        let live = Home::reserve(&scratch).expect("live");
+        let log = live.path.join("usage.log");
+        fs::File::create(&log)
+            .and_then(|file| file.set_len(AGY_LOG_BYTES + 1))
+            .expect("oversized");
+        assert!(read(&log, AGY_LOG_BYTES).is_err());
+        let stale = scratch.join(PROBES).join("interrupted");
+        fs::create_dir(&stale).expect("interrupted");
+        let next = Home::reserve(&scratch).expect("restart");
+        assert!(live.path.try_exists().expect("stat live"));
+        assert_ne!(next.path, live.path);
+        assert!(!stale.try_exists().expect("stat stale"));
+    }
+
+    #[test]
+    fn the_proxy_socket_fits_wherever_the_server_socket_does() {
+        let proxy = format!("{PROBES}/{MAX_PROBE_ID}/{}", desktop::SOCKET);
+        assert!(proxy.len() <= "shepr.sock".len(), "{proxy}");
+    }
+
+    #[test]
     fn detach_discards_completed_and_pending_checks() {
         let (wake, ticks) = mpsc::sync_channel(1);
         let (send, results) = mpsc::channel();
@@ -523,14 +592,18 @@ mod tests {
             activation: Arc::new(AtomicU64::new(1)),
             wake,
             results,
+            next_check: None,
             pending: None,
             latest: Err(Problem::Locked),
         };
         assert_eq!(worker.tick().err(), Some(Problem::Locked));
+        ticks.recv().expect("queued");
+        send.send((1, Err(Problem::Locked))).expect("completion");
+        assert_eq!(worker.tick().err(), Some(Problem::Locked));
+        assert!(ticks.try_recv().is_err());
         worker.pending = Some(Instant::now() - AGY_PROBE_TIMEOUT);
         assert_eq!(worker.tick().err(), Some(Problem::Timeout));
         worker.set_active(false);
-        ticks.recv().expect("queued");
         let old = 1;
         assert_ne!(old, worker.activation.load(Ordering::Acquire));
         send.send((old, Err(Problem::Install)))
@@ -618,7 +691,8 @@ mod tests {
             fs::read_to_string(dir.join(LEGACY)).expect("legacy"),
             "unused"
         );
-        assert_eq!(fs::read_dir(scratch.path()).expect("runtime").count(), 0);
+        let probes = scratch.join(PROBES);
+        assert_eq!(fs::read_dir(probes).expect("runtime").count(), 0);
     }
 
     fn desktop_probe(env: &IsolatedEnv, scratch: &ScratchDir) -> Probe {
@@ -684,7 +758,8 @@ mod tests {
             probe.home.display(),
             probe.runtime.display()
         )));
-        assert_eq!(fs::read_dir(scratch.path()).expect("runtime").count(), 0);
+        let probes = scratch.join(PROBES);
+        assert_eq!(fs::read_dir(probes).expect("runtime").count(), 0);
     }
 
     #[test]

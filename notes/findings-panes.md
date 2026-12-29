@@ -18,29 +18,30 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## PAN-012 - Output after a pane's exit has a fixed quarter of a second
+
+The death of a pane now waits up to 250 ms for its reader. What remains: output
+that takes longer is lost, and a clipboard effect is lost when the event queue is
+full. `crates/shepr-mux/src/pane/launch_status.rs`.
+
+## PAN-043 - A child's setup failure is only in the log
+
+Early child failures now report their stage. What remains: the server still shows
+an unconfirmed launch as an ordinary exit, so the owner sees no reason, and a
+failed socket or hello leaves no precise report. `LaunchOutcome` and
+`crates/shepr-server/src/app/pane_launch.rs`.
+
 ## PAN-065 - A test leaves sleep children behind
 
 After a green `brokkr check`, the next run reports killing orphaned sleep
 processes that outlived it. Some test starts a sleep that nothing reaps. Which
 one is not known.
 
-## PAN-012 - A pane's last output can be lost at exit
-
-**Defect hunt, panes-persist.**
-
-* The launch coordinator orders its two lifecycle messages, but the child watcher does not wait for the reader to drain final PTY output. A final clipboard write can also lose its runtime generation if pane removal wins. I did not establish how often this happens. Waiting unconditionally for EOF would be unsafe when a descendant retains the slave.
-
 ## PAN-015 - Restore launches every saved pane without a budget
 
 **Hygiene hunt, panes-persist.**
 
 3. **A file size limit is not a restore resource budget.** mux/persist/restore.rs plan_restore collects all plans and launches, then SessionRestorePlan::launch attempts every plain pane before serving. Each can allocate a terminal, fork and start an actor and tasks. A large valid flat list can saturate memory, fds or process limits, including when failing launches leave placeholders. WorkspaceSet::restored in mux/workspace/set.rs also checks each insertion against prior workspaces. Limit counts on both admission and load, and bound concurrent launch work. Keep excess panes explicitly unstarted and preserve the original. Test with small injected limits and a counting launcher. Host-dependent impact.
-
-## PAN-020 - Recovery history ignores replaced sessions and names
-
-**Hygiene hunt, panes-persist.**
-
-9. **Recovery cadence and identity are narrower than the reference suggests.** mux/persist/recovery.rs layout_fingerprint records workspace count, tree shape, direction, ratio and pane numbers. Replacing one single-pane workspace by another numbered identically, changing only sessions, names or directories, or swapping identical shapes can leave recovery history unchanged indefinitely. snapshot_plan can also skip a clear inside the interval. This may be intended. State precisely what recovery protects in reference/session-save-shutdown.md, include stable workspace or session identity if replacement should count, and pin both equal-shape and clear cases in tests.
 
 ## PAN-021 - Snapshot cadence mixes three notions of time
 
@@ -216,12 +217,6 @@ Keep argv structured to the last moment. shepr-agent/resume.rs::AgentResumePlan 
 
 34. **Opt-in OSC logging is content logging.** mux/pane/osc_debug.rs records OSC 0, 2 and 9 payloads at INFO with SHEPR_DEBUG_OSC_EVIDENCE. Removing control characters and limiting characters does not remove titles, notification text, paths or prompt fragments. A child can also produce many small records. The flag is registered and sampled at startup, but enabled() silently reads false before initialization. Document the content exposure, pass a startup setting to the terminal, default to metadata and rate-limit deliberate content capture. Test repeated private markers and omitted initialization. The debug body ceiling and the larger shepr-vt scanner ceiling serve different purposes.
 
-## PAN-043 - Early child setup errors look like an ordinary exit
-
-**Hygiene hunt, panes-persist.**
-
-36. **Setup errors lose their stage before the channel exists.** PTY/backend.rs run_child uses EXIT_SETUP_FAILED for signal reset, descriptor setup, setsid, controlling terminal, socket and connect failures. Only later signal-mask errors carry ChildSetupStage. pane/logging.rs correctly notes that a real shell can also return 125. pane/launch_status.rs status_unavailable erases the cause on confirmed exit, coordinate has no Unconfirmed diagnostic, and app/pane_launch.rs ignores that outcome for ordinary launches. Some failures thus look like an immediate normal exit. Keep an explicit unconfirmed reason and pane id through the coordinator, and report early stages where safe without introducing an inheritable status writer. Test early setup failure separately from a shell returning 125. The EOF versus death race is already acknowledged in settle.
-
 ## PAN-044 - The launch status record layout is implicit
 
 **Hygiene hunt, panes-persist.**
@@ -285,12 +280,6 @@ Keep argv structured to the last moment. shepr-agent/resume.rs::AgentResumePlan 
 **Design hunt, panes-persist.**
 
 Related identity hole, high confidence in the API only. pane/runtime_registry.rs::insert accepts an independent PaneId beside a PaneRuntime that already owns its ID. From<HashMap<...>> bypasses even that seam. app/events.rs::install_runtime and persist/restore.rs::SessionRestorePlan::launch both supply the key. Derive it from the runtime in a registry insertion method, including boot restore. A wrong pairing would route input and fail generation admission of the child's own events. I saw no actual mismatched call.
-
-## PAN-056 - Identity counters have mixed lifetimes
-
-**Hygiene hunt, panes-persist.**
-
-52. **Global and local identity lifetimes differ.** shepr-core/src/layout.rs PaneId::alloc, mux/events.rs RuntimeGeneration::alloc and PTY/launch.rs next_ticket use ambient counters, while mux/workspace/set.rs explicitly owns a checked allocator per session. Tickets belong to the process-wide listener and runtime generations must survive removal. Keep those lifetime constraints, scope private pane allocation to a server or use explicit allocator capabilities where deterministic replay matters. Test concurrent independent sessions and late delivery after replacement. I found no realistic counter exhaustion case.
 
 ## PAN-057 - Some pane time limits cannot be injected
 

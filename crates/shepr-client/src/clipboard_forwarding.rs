@@ -1,3 +1,4 @@
+use shepr_termio::host_term::title::ClipboardCarrier;
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -72,9 +73,13 @@ pub(super) struct ClipboardWriteWorker {
 }
 
 impl ClipboardWriteWorker {
+    /// `unassisted` hears of each of the user's own copies that no helper took
+    /// although the route has some, on the worker's thread. It gets the name of
+    /// the helpers' package and must not block.
     pub(super) fn new(
         route: shepr_platform::ClipboardRoute,
         mut writer: SharedHostWriter,
+        unassisted: impl Fn(&'static str) + Send + 'static,
     ) -> io::Result<Self> {
         let pending = Arc::new((Mutex::new(PendingClipboardWrite::default()), Condvar::new()));
         let worker_pending = Arc::clone(&pending);
@@ -98,7 +103,15 @@ impl ClipboardWriteWorker {
                         wake.notify_all();
                     }
                     match result {
-                        Ok(()) => last_error = None,
+                        Ok(carrier) => {
+                            last_error = None;
+                            if manual
+                                && let Some(package) =
+                                    carrier.and_then(|carrier| unassisted_package(route, carrier))
+                            {
+                                unassisted(package);
+                            }
+                        }
                         Err(error) => {
                             let kind = error.kind();
                             if last_error != Some(kind) {
@@ -210,14 +223,27 @@ fn take_pending_clipboard_write(
     }
 }
 
+/// The package of the helpers that were expected to take a copy, when it went
+/// to the terminal instead.
+pub(super) fn unassisted_package(
+    route: shepr_platform::ClipboardRoute,
+    carrier: ClipboardCarrier,
+) -> Option<&'static str> {
+    match carrier {
+        ClipboardCarrier::Helper => None,
+        ClipboardCarrier::Terminal => route.helper_package(),
+    }
+}
+
+/// `None` when the client was already shutting down and nothing was written.
 fn write_server_clipboard(
     bytes: &[u8],
     route: shepr_platform::ClipboardRoute,
     writer: &mut impl Write,
     pending: &Arc<(Mutex<PendingClipboardWrite>, Condvar)>,
-) -> io::Result<()> {
+) -> io::Result<Option<ClipboardCarrier>> {
     if route.write_with_helpers(bytes) {
-        return Ok(());
+        return Ok(Some(ClipboardCarrier::Helper));
     }
     // A helper may have occupied its full deadline while the client was
     // shutting down. Do not write a late OSC 52 sequence after terminal restore.
@@ -227,14 +253,14 @@ fn write_server_clipboard(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stopping {
-            return Ok(());
+            return Ok(None);
         }
         state.terminal_write_active = true;
     }
     let active_write = ActiveTerminalWrite(Arc::clone(pending));
     let result = forward_clipboard(bytes, shepr_platform::ClipboardRoute::Osc52, writer);
     drop(active_write);
-    result
+    result.map(Some)
 }
 
 struct ActiveTerminalWrite(Arc<(Mutex<PendingClipboardWrite>, Condvar)>);
@@ -256,7 +282,7 @@ pub(super) fn forward_clipboard(
     data: &[u8],
     route: shepr_platform::ClipboardRoute,
     writer: &mut impl io::Write,
-) -> io::Result<()> {
+) -> io::Result<ClipboardCarrier> {
     shepr_termio::host_term::title::write_clipboard_bytes(data, route, writer)
 }
 
@@ -271,6 +297,38 @@ mod tests {
         forward_clipboard(b"test", shepr_platform::ClipboardRoute::Osc52, &mut output)
             .expect("clipboard bytes are written through OSC 52");
         assert_eq!(output, b"\x1b]52;c;dGVzdA==\x07\x1b]52;p;dGVzdA==\x07");
+    }
+
+    /// The packages one manual copy reported, with `helpers` as the whole
+    /// search path of an X11 session.
+    fn reported_by_a_copy(helpers: &std::path::Path) -> Vec<&'static str> {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set(shepr_core::env::EnvVar::Path, helpers);
+        env.set(shepr_core::env::EnvVar::Display, ":fixture");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = ClipboardWriteWorker::new(
+            shepr_platform::ClipboardRoute::from_env(),
+            SharedHostWriter::new(io::sink()),
+            move |package| {
+                tx.send(package).ok();
+            },
+        )
+        .expect("clipboard writer thread starts");
+        worker.copy(b"text".to_vec());
+        drop(worker);
+        // Ends when the worker's thread, which owns the sender, has ended.
+        rx.iter().collect()
+    }
+
+    #[test]
+    fn only_a_copy_that_no_helper_took_is_reported() {
+        use shepr_test_support::fixture::{Step, stand_in};
+
+        let scratch = shepr_test_support::ScratchDir::new("clipboard-helpers");
+        assert_eq!(reported_by_a_copy(scratch.path()), ["xclip or xsel"]);
+
+        let _xclip = stand_in(scratch.path(), "xclip", &[Step::Drain]);
+        assert!(reported_by_a_copy(scratch.path()).is_empty());
     }
 
     #[test]
@@ -315,6 +373,7 @@ mod tests {
         let worker = ClipboardWriteWorker::new(
             shepr_platform::ClipboardRoute::Osc52,
             SharedHostWriter::new(GateWriter(Arc::clone(&shared))),
+            |package| panic!("OSC 52 is this route's way out, not {package}"),
         )
         .expect("clipboard writer thread starts");
         worker.submit(b"active".to_vec());

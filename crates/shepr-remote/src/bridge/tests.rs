@@ -1,4 +1,5 @@
 use super::*;
+use crate::failure::{REMAPPED_REMOTE_255_EXIT_CODE, SSH_OWN_FAILURE_EXIT_CODE};
 use crate::host::classified_bridge_failure;
 use crate::ssh::normalize_remote_stdout;
 use shepr_launch::{EndpointFailure, FailureCause, FailureDisposition, SshFailureClass};

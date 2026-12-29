@@ -619,21 +619,44 @@ fn write_managed_ssh_config_at(
 pub(crate) fn command_failed(context: &str, output: &Output) -> io::Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
-    let message = if stderr.is_empty() {
-        format!("{context}: {}", output.status)
-    } else {
-        format!("{context}: {stderr}")
+    io::Error::other(exit_diagnostic(
+        context,
+        output.status,
+        stderr,
+        output.reached_shell,
+    ))
+}
+
+pub(crate) fn exit_diagnostic(
+    context: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+    established_session: bool,
+) -> SshFailureDiagnostic {
+    use crate::failure::{
+        REMAPPED_REMOTE_255_EXIT_CODE, RemoteExit, SSH_OWN_FAILURE_EXIT_CODE, SshExit,
     };
-    let diagnostic = if output.reached_shell
-        && stderr.is_empty()
-        && crate::failure::SshExit::from_code(output.status.code())
-            == crate::failure::SshExit::SshFailed
-    {
+
+    let exit = SshExit::from_code(status.code());
+    let exit_status = match exit {
+        SshExit::SshFailed => format!("exit status {SSH_OWN_FAILURE_EXIT_CODE}"),
+        // SSH exposes a single byte. A native 254 aliases the remapped 255.
+        SshExit::Remote(RemoteExit::Remapped255Or254) => format!(
+            "reported exit status {REMAPPED_REMOTE_255_EXIT_CODE} (remote status {SSH_OWN_FAILURE_EXIT_CODE} is remapped to {REMAPPED_REMOTE_255_EXIT_CODE}; a native {REMAPPED_REMOTE_255_EXIT_CODE} is indistinguishable)"
+        ),
+        SshExit::Remote(remote) => format!("exit status {}", remote.code()),
+        SshExit::Signalled => status.to_string(),
+    };
+    let message = if stderr.is_empty() {
+        format!("{context} ({exit_status})")
+    } else {
+        format!("{context} ({exit_status}): {stderr}")
+    };
+    if established_session && stderr.is_empty() && exit == SshExit::SshFailed {
         SshFailureDiagnostic::silent_established_session_link(&message)
     } else {
-        SshFailureDiagnostic::from_ssh_output(output.status.code(), &message)
-    };
-    io::Error::other(diagnostic)
+        SshFailureDiagnostic::from_ssh_output(status.code(), &message)
+    }
 }
 
 /// The command an operator runs to check SSH access to `target` by hand, with

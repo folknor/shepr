@@ -134,7 +134,9 @@ impl Dispatch {
                 }
             }
             Service::Client(handler, slot) => handler.serve(stream, slot, accepted),
-            Service::RefuseApi => reject_busy_connection(stream, &self.api),
+            Service::RefuseApi => {
+                reject_busy_connection(stream, &self.api, accepted + BUSY_REQUEST_ID_TIMEOUT);
+            }
             Service::RefuseClient(reason) => refuse_client(stream, reason),
         }
     }
@@ -175,13 +177,10 @@ fn spawn_refuser(dispatch: Dispatch) -> Option<SyncSender<Pending>> {
                 } = pending;
                 let kind = match known {
                     Some(kind) => kind,
-                    None => {
-                        // clock-io-ok: bounds a real first-byte read of an overflow peer.
-                        match peek_first_byte(&stream, Instant::now() + BUSY_REQUEST_ID_TIMEOUT) {
-                            Ok(FirstByte::Byte(byte)) => kind(byte),
-                            _ => continue,
-                        }
-                    }
+                    None => match peek_first_byte(&stream, accepted + BUSY_REQUEST_ID_TIMEOUT) {
+                        Ok(FirstByte::Byte(byte)) => kind(byte),
+                        _ => continue,
+                    },
                 };
                 let service = dispatch.admit(kind);
                 match service {
@@ -287,16 +286,19 @@ fn start_listener_with_overflow_observer(
             };
             let mut listener = listener;
             let mut backoff = AcceptBackoff::new();
-            loop {
-                if !running.load(Ordering::Acquire) {
-                    break;
-                }
-                // A failed wait falls through to the accept, which reports
-                // what is wrong with the listener.
-                if matches!(wait_for_peer(&listener, socket.check_interval()), Ok(false)) {
-                    if let Some(restored) = socket.restore_if_missing(&running) {
+            // clock-io-ok: socket poll schedule.
+            let mut last_check = Instant::now();
+            let mut probe_failed = false;
+            while running.load(Ordering::Acquire) {
+                // clock-io-ok: busy listeners also need a periodic filesystem probe.
+                let remaining = socket.check_interval().saturating_sub(last_check.elapsed());
+                let idle = matches!(wait_for_peer(&listener, remaining), Ok(false));
+                if idle || last_check.elapsed() >= socket.check_interval() {
+                    if let Some(restored) = socket.restore_if_missing(&running, &mut probe_failed) {
                         listener = restored;
                     }
+                    // clock-io-ok: schedule from completion even after slow storage.
+                    last_check = Instant::now();
                     continue;
                 }
                 let peer = match accept_peer(listener.as_raw_fd(), PeerAdmission::OwnerOrRoot) {
@@ -713,6 +715,41 @@ mod tests {
         // A refusal without a read request has no ID to echo: the wave made
         // that absent (null), distinct from a caller-supplied empty string.
         assert_eq!(answer["id"], serde_json::Value::Null);
+        assert_eq!(answer["error"]["code"], "endpoint_busy");
+    }
+
+    #[test]
+    fn queue_delay_counts_against_both_overflow_reads() {
+        let dispatch = dispatch();
+        let _slots = hold(&dispatch.api, MAX_API_INGRESS_CONNECTIONS);
+        let tx = spawn_refuser(dispatch).expect("refuser");
+        let accepted = Instant::now() - BUSY_REQUEST_ID_TIMEOUT;
+        let mut silent = Vec::new();
+        for _ in 0..BUSY_REFUSAL_QUEUE {
+            let (peer, stream) = LocalStream::pair().expect("pair");
+            silent.push(peer);
+            tx.send(Pending {
+                stream,
+                accepted,
+                kind: None,
+            })
+            .expect("enqueue silent peer");
+        }
+        let (mut peer, stream) = LocalStream::pair().expect("pair");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("deadline");
+        tx.send(Pending {
+            stream,
+            accepted,
+            kind: Some(Kind::Api),
+        })
+        .expect("enqueue expired API peer");
+        let mut line = String::new();
+        BufReader::new(&mut peer)
+            .read_line(&mut line)
+            .expect("refusal");
+        let answer: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert!(answer["id"].is_null());
         assert_eq!(answer["error"]["code"], "endpoint_busy");
     }
 

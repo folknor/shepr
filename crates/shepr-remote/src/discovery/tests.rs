@@ -320,11 +320,14 @@ fn ssh_exit_255_from_a_discovery_command_has_no_remote_result() {
     assert!(failure_evidence(&lost).preserves_discovery());
     assert_eq!(
         lost.to_string(),
-        "remote SSH connection failed: Connection reset by peer"
+        "remote SSH connection failed (exit status 255): Connection reset by peer"
     );
     let remote = command_failed("remote binary discovery failed", &ssh_output(1, "boom"));
     assert!(!failure_evidence(&remote).preserves_discovery());
-    assert_eq!(remote.to_string(), "remote binary discovery failed: boom");
+    assert_eq!(
+        remote.to_string(),
+        "remote binary discovery failed (exit status 1): boom"
+    );
     // A `command -v` lookup whose ssh failed is not "no shepr on PATH".
     assert!(path_lookup_result(&ssh_output(1, "")).is_ok_and(|path| path.is_none()));
     let error = path_lookup_result(&ssh_output(255, "Connection timed out"))
@@ -374,13 +377,13 @@ fn status_probe_diagnostic_distinguishes_ssh_failure_from_remote_failure() {
     let ssh_failure = remote_client_status_failure(&ssh_output(255, "Connection refused"));
     assert_eq!(
         ssh_failure.to_string(),
-        "remote SSH connection failed: Connection refused"
+        "remote SSH connection failed (exit status 255): Connection refused"
     );
 
     let remote_failure = remote_client_status_failure(&ssh_output(2, "status command failed"));
     assert_eq!(
         remote_failure.to_string(),
-        "remote client status probe failed: status command failed"
+        "remote client status probe failed (exit status 2): status command failed"
     );
 }
 
@@ -556,7 +559,7 @@ fn remote_sibling_text_is_filtered_before_local_output() {
 
 #[test]
 fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
-    struct QuotedInstall(Option<RejectedShellUnsafeCandidate>);
+    struct QuotedInstall(Option<RejectedCandidate>);
     impl DiscoverySteps for QuotedInstall {
         fn path_via_account_shell(&mut self) -> io::Result<Option<RemoteExecutable>> {
             Ok(
@@ -575,7 +578,7 @@ fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
         fn target(&self) -> &SshTarget {
             build_target()
         }
-        fn take_rejected_shell_unsafe_candidate(&mut self) -> Option<RejectedShellUnsafeCandidate> {
+        fn take_rejected_candidate(&mut self) -> Option<RejectedCandidate> {
             self.0.take()
         }
     }
@@ -593,10 +596,18 @@ fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
         remote_executable_from_path_discovery_with_rejected_candidate("bin/shepr\n", &mut rejected)
             .is_none()
     );
-    assert!(
-        rejected.is_none(),
-        "a relative path is not a quoting rejection"
+    assert_eq!(
+        rejected.expect("relative path").reason,
+        RemoteExecutableError::NotAbsolute
     );
+    for path in [
+        "/bin/shepr ",
+        " /bin/shepr",
+        "/bin/shepr\r",
+        "/bin/shepr\n/other\n",
+    ] {
+        assert!(remote_executable_from_path_discovery(path).is_none());
+    }
 }
 
 #[test]
@@ -609,7 +620,7 @@ fn remote_path_discovery_uses_path_binary() {
             .bridge_command(crate::host::BridgeMode::Attach)
             .as_str(),
         format!(
-            "/bin/sh -c 'echo; echo shepr-remote-output-ready; /usr/bin/shepr remote-client-bridge; shepr_exit_status=$?; if [ $shepr_exit_status -eq {SSH_OWN_FAILURE_EXIT_CODE} ]; then exit {REMAPPED_REMOTE_255_EXIT_CODE}; fi; exit $shepr_exit_status'"
+            "/bin/sh -c 'echo; echo shepr-remote-output-ready; if ( /usr/bin/shepr remote-client-bridge ); then exit 0; else shepr_exit_status=$?; fi; if [ $shepr_exit_status -eq {SSH_OWN_FAILURE_EXIT_CODE} ]; then exit {REMAPPED_REMOTE_255_EXIT_CODE}; fi; exit $shepr_exit_status'"
         )
     );
 }
@@ -628,9 +639,8 @@ fn remote_path_discovery_ignores_binaries_that_need_quoting() {
 
 #[test]
 fn remote_path_discovery_reads_multiple_absolute_paths() {
-    let candidates = remote_executables_from_path_discovery(
-        "/usr/bin/shepr\nbin/shepr\n /opt/shepr-bin/shepr\n",
-    );
+    let candidates =
+        remote_executables_from_path_discovery("/usr/bin/shepr\nbin/shepr\n/opt/shepr-bin/shepr\n");
 
     assert_eq!(candidates.len(), 2);
     assert_eq!(candidates[0].as_str(), "/usr/bin/shepr");

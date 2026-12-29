@@ -121,7 +121,7 @@ fn remote_bridge_command_uses_installed_binary() {
             .bridge_command(crate::host::BridgeMode::Attach)
             .as_str(),
         format!(
-            "/bin/sh -c 'echo; echo shepr-remote-output-ready; /usr/bin/shepr remote-client-bridge; shepr_exit_status=$?; if [ $shepr_exit_status -eq {SSH_OWN_FAILURE_EXIT_CODE} ]; then exit {REMAPPED_REMOTE_255_EXIT_CODE}; fi; exit $shepr_exit_status'"
+            "/bin/sh -c 'echo; echo shepr-remote-output-ready; if ( /usr/bin/shepr remote-client-bridge ); then exit 0; else shepr_exit_status=$?; fi; if [ $shepr_exit_status -eq {SSH_OWN_FAILURE_EXIT_CODE} ]; then exit {REMAPPED_REMOTE_255_EXIT_CODE}; fi; exit $shepr_exit_status'"
         )
     );
     let starting = crate::host::BridgeMode::Start(shepr_protocol::BuildIdentity::for_this_build());
@@ -130,7 +130,7 @@ fn remote_bridge_command_uses_installed_binary() {
             .bridge_command(starting)
             .as_str()
             .contains(&format!(
-                "/usr/bin/shepr remote-client-bridge --start {};",
+                "/usr/bin/shepr remote-client-bridge --start {} )",
                 shepr_protocol::BUILD_ID
             ))
     );
@@ -138,7 +138,7 @@ fn remote_bridge_command_uses_installed_binary() {
         remote_shepr
             .wait_for_server_command()
             .as_str()
-            .contains("/usr/bin/shepr remote-wait-for-server;")
+            .contains("/usr/bin/shepr remote-wait-for-server )")
     );
 }
 
@@ -220,9 +220,26 @@ fn remote_output_wrapper_accepts_newline_scripts_and_remaps_exit_255() {
     normalize_remote_stdout(&mut stdout, true).expect("marker line is present");
     assert_eq!(stdout, format!("{}\n", candidate.display()).as_bytes());
     assert_eq!(run("exit 3\n").status.code(), Some(3));
-    let remote_ssh_status = format!("(exit {SSH_OWN_FAILURE_EXIT_CODE})\n");
-    assert_eq!(
-        run(&remote_ssh_status).status.code(),
-        Some(REMAPPED_REMOTE_255_EXIT_CODE)
-    );
+    for code in [
+        125,
+        126,
+        127,
+        REMAPPED_REMOTE_255_EXIT_CODE,
+        SSH_OWN_FAILURE_EXIT_CODE,
+    ] {
+        let expected = code.min(REMAPPED_REMOTE_255_EXIT_CODE);
+        assert_eq!(run(&format!("exit {code}")).status.code(), Some(expected));
+        let errexit = format!("set -e; /bin/sh -c 'exit {code}'");
+        assert_eq!(run(&errexit).status.code(), Some(expected));
+    }
+
+    std::fs::remove_file(&candidate).expect("remove stand-in");
+    std::fs::create_dir(&candidate).expect("searchable directory");
+    let mut stdout = run(&known_remote_binary_candidate_script()).stdout;
+    normalize_remote_stdout(&mut stdout, true).expect("marker");
+    assert!(stdout.is_empty());
+    let no_home = format!("unset HOME\n{}", known_remote_binary_candidate_script());
+    let mut stdout = run(&no_home).stdout;
+    normalize_remote_stdout(&mut stdout, true).expect("marker");
+    assert!(stdout.is_empty());
 }

@@ -135,6 +135,7 @@ pub(super) fn spawn(
         } = status;
         let failure_probe = registration.failure_probe();
         let settling = settle(
+            pane_id,
             channel,
             cwd_candidates,
             &program,
@@ -208,7 +209,7 @@ async fn coordinate<Claim>(
             RecordedEnding::Observed { child_exit_confirmed: false, .. } => {
                 tokio::time::timeout(settle_after_end, settling)
                     .await
-                    .unwrap_or(LaunchOutcome::Unconfirmed)
+                    .unwrap_or_else(|_| unconfirmed(pane_id, "pane ended before launch settlement"))
             }
         },
         settlement = &mut settling => settlement,
@@ -255,11 +256,23 @@ async fn coordinate<Claim>(
         return;
     }
     let RecordedEnding::Observed {
-        ending, ended_at, ..
+        ending,
+        ended_at,
+        child_exit_confirmed,
     } = arbiter.decided().await
     else {
         return;
     };
+    // Keep the generation live until the actor has enqueued final effects.
+    // A descendant can hold the slave indefinitely even after a successful wait.
+    if child_exit_confirmed {
+        tokio::time::timeout(
+            crate::limits::PTY_DRAIN_AFTER_EXIT,
+            arbiter.reader_finished.notified(),
+        )
+        .await
+        .ok();
+    }
     // Wait for channel capacity so this critical pane exit is not dropped.
     if let Err(error) = events
         .send(crate::events::RuntimeEvent::PaneDied { ending, ended_at })
@@ -270,6 +283,7 @@ async fn coordinate<Claim>(
 }
 
 async fn settle(
+    pane_id: PaneId,
     mut channel: oneshot::Receiver<OwnedFd>,
     cwd_candidates: Vec<shepr_core::absolute_path::AbsolutePath>,
     program: &Path,
@@ -277,6 +291,13 @@ async fn settle(
     failure_probe: impl Fn() -> Option<std::io::Error> + Send + Sync + 'static,
     route_timeout: std::time::Duration,
 ) -> LaunchOutcome {
+    let status_unavailable = |error: std::io::Error| {
+        if child_liveness.has_exited() {
+            unconfirmed(pane_id, error)
+        } else {
+            LaunchOutcome::StatusUnavailable(error)
+        }
+    };
     let mut wait_completion = child_liveness.wait_completion();
     // The child watcher owns the one exit wait and publishes its completion
     // through ChildLiveness, so launch settlement needs no second pidfd or poll.
@@ -301,7 +322,7 @@ async fn settle(
         biased;
         channel = &mut channel => match channel {
             Ok(channel) => channel,
-            Err(_) => return status_unavailable(delivery_lost(), child_liveness),
+            Err(_) => return status_unavailable(delivery_lost()),
         },
         () = tokio::time::sleep(route_timeout) => {
             return status_unavailable(
@@ -309,7 +330,6 @@ async fn settle(
                     std::io::ErrorKind::TimedOut,
                     "pane launch status handshake timed out",
                 ),
-                child_liveness,
             );
         },
         () = child_exited => {
@@ -321,14 +341,13 @@ async fn settle(
             // a failure that must end the still-unobservable child.
             match tokio::time::timeout(LAUNCH_STATUS_AFTER_EXIT, &mut channel).await {
                 Ok(Ok(channel)) => channel,
-                Ok(Err(_)) => return status_unavailable(delivery_lost(), child_liveness),
+                Ok(Err(_)) => return status_unavailable(delivery_lost()),
                 Err(_) => {
                     return status_unavailable(
                         std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "pane launch status channel did not arrive before the child wait ended",
                         ),
-                        child_liveness,
                     );
                 }
             }
@@ -341,7 +360,7 @@ async fn settle(
         Err(error) => {
             let error = std::io::Error::from(error);
             shepr_platform::structured_log!(WARN, event = pane.launch_watch, outcome = Error, %error, "could not watch a pane launch status channel");
-            return status_unavailable(error, child_liveness);
+            return status_unavailable(error);
         }
     };
     let mut reader = LaunchStatusReader::new(cwd_candidates);
@@ -350,7 +369,7 @@ async fn settle(
             Ok(ready) => ready,
             Err(error) => {
                 shepr_platform::structured_log!(WARN, event = pane.launch_status, outcome = Error, %error, "pane launch status channel failed");
-                return status_unavailable(error, child_liveness);
+                return status_unavailable(error);
             }
         };
         match reader.read(ready.get_inner()) {
@@ -379,7 +398,7 @@ async fn settle(
                 // the ordinary death path; the window is too small to pay a
                 // grace delay on every launch.
                 return if child_liveness.has_exited() {
-                    LaunchOutcome::Unconfirmed
+                    unconfirmed(pane_id, "child exited before exec could be confirmed")
                 } else {
                     LaunchOutcome::Launched {
                         cwd: crate::UsableCwd::entered(path),
@@ -391,28 +410,25 @@ async fn settle(
                 };
             }
             Ok(LaunchStatusEvent::Unconfirmed) => {
-                return status_unavailable(
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "pane launch status channel ended before confirming chdir",
-                    ),
-                    child_liveness,
-                );
+                return status_unavailable(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "pane launch status channel ended before confirming chdir",
+                ));
             }
             Err(error) => {
                 shepr_platform::structured_log!(WARN, event = pane.launch_status, outcome = Error, %error, "pane launch status channel failed");
-                return status_unavailable(error, child_liveness);
+                return status_unavailable(error);
             }
         }
     }
 }
 
-fn status_unavailable(error: std::io::Error, child_liveness: &ChildLiveness) -> LaunchOutcome {
-    if child_liveness.has_exited() {
-        LaunchOutcome::Unconfirmed
-    } else {
-        LaunchOutcome::StatusUnavailable(error)
-    }
+fn unconfirmed(pane_id: PaneId, error: impl std::fmt::Display) -> LaunchOutcome {
+    shepr_platform::structured_log!(
+        WARN, event = pane.launch_status, outcome = Unavailable,
+        pane = %pane_id, %error, "pane launch could not be confirmed"
+    );
+    LaunchOutcome::Unconfirmed
 }
 
 fn directory_failure(path: PathBuf, error: std::io::Error) -> PaneStartFailure {
@@ -585,6 +601,7 @@ mod tests {
         let (_sleeping, child_liveness) = sleeping_child();
         let (_sender, channel) = oneshot::channel();
         let outcome = settle(
+            shepr_test_fixtures::fixed_pane_id(1),
             channel,
             Vec::new(),
             Path::new("shell"),
@@ -606,6 +623,7 @@ mod tests {
         drop(sender);
 
         let outcome = settle(
+            shepr_test_fixtures::fixed_pane_id(1),
             channel,
             Vec::new(),
             Path::new("shell"),
@@ -631,6 +649,7 @@ mod tests {
             child_exit_confirmed: true,
             ended_at: std::time::Instant::now(),
         });
+        arbiter.reader_finished.notify_one();
         // A reaped child still lets the settlement finish, failure included.
         let settling = async {
             tokio::task::yield_now().await;
@@ -638,6 +657,46 @@ mod tests {
         };
         assert_eq!(
             run(&arbiter, settling).await,
+            [Told::Settled("failed"), Told::Died(PaneEndReason::Exited)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reaped_child_waits_for_final_reader_effects() {
+        let arbiter = PaneExitArbiter::default();
+        arbiter.decide(RecordedEnding::Observed {
+            ending: PaneEnding::new(PaneEndReason::Exited),
+            child_exit_confirmed: true,
+            ended_at: std::time::Instant::now(),
+        });
+        let publishing = run(&arbiter, std::future::ready(failed()));
+        tokio::pin!(publishing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut publishing)
+                .await
+                .is_err()
+        );
+        arbiter.reader_finished.notify_one();
+        assert_eq!(
+            publishing.await,
+            [Told::Settled("failed"), Told::Died(PaneEndReason::Exited)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_descendant_holding_the_terminal_cannot_prevent_death_publication() {
+        let arbiter = PaneExitArbiter::default();
+        arbiter.decide(RecordedEnding::Observed {
+            ending: PaneEnding::new(PaneEndReason::Exited),
+            child_exit_confirmed: true,
+            ended_at: std::time::Instant::now(),
+        });
+        let publishing = run(&arbiter, std::future::ready(failed()));
+        let messages = tokio::time::timeout(Duration::from_secs(5), publishing)
+            .await
+            .expect("bounded reader drain");
+        assert_eq!(
+            messages,
             [Told::Settled("failed"), Told::Died(PaneEndReason::Exited)]
         );
     }

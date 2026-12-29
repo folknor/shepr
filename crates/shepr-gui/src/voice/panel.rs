@@ -549,9 +549,7 @@ impl Desktop {
                     v.names.words = words;
                     p.go(Page::Names);
                 }
-                if let Err(e) = v.names.save() {
-                    v.listener.error = format!("Cannot save names. {e}");
-                }
+                v.listener.saved("names.json", v.names.save());
                 return;
             }
             Item::Listen => {
@@ -663,7 +661,8 @@ impl Desktop {
         v.panel.heard = "Listening privately. Press again to finish.".into();
         let (tx, rx) = std::sync::mpsc::channel();
         if v.listener.active() {
-            v.listener.send(Command::Try(Arc::clone(&control), tx));
+            // A refused press drops the reply sender, which ends the trial below.
+            v.listener.press(Command::Try(Arc::clone(&control), tx));
         } else {
             let lease = match v.listener.microphone() {
                 Ok(lease) => lease,
@@ -887,6 +886,9 @@ impl Desktop {
         }
         if v.listener.loading() {
             page = page.child("Loading...");
+        }
+        for message in v.listener.save_errors.values() {
+            page = page.child(div().text_color(rgb(0xffbc83)).child(message.clone()));
         }
         if !v.listener.error.is_empty() {
             page = page.child(

@@ -17,7 +17,9 @@ when it runs over SSH (see below).
   plain text. Ctrl+C interrupts the displayed Master turn.
 - **Programs in panes.** A program that stores text with OSC 52 to the
   clipboard (`c`) or primary-selection (`p` or `s`) target has its text
-  forwarded through the server to the TUI, which copies it the same way.
+  forwarded through the server to the TUI, which copies it the same way. A
+  copy over 192 KiB is dropped whole without a notice, and only the server log
+  records it, once per pane.
 
 The TUI stores copies in the background, one at a time. Your own copies are
 stored in the order you made them. Of the copies programs make, only the newest
@@ -46,7 +48,8 @@ The TUI decides once, at launch, from its own environment:
 
   The copy counts as done once the clipboard helper takes the text. Setting the
   primary selection is best effort after that. If no helper is installed, or
-  every one fails, shepr falls back to OSC 52.
+  every one fails, shepr falls back to OSC 52. For a copy you made yourself, a
+  notice then says so and names the package to check.
 - **SSH or VS Code remote.** When any of those variables is set, shepr writes
   OSC 52 to the host terminal, which sets the clipboard on the machine you are
   sitting at. It writes two sequences, one for the clipboard (`c`) and one for

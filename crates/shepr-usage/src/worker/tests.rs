@@ -941,7 +941,29 @@ fn isolated_scheduler() -> Worker {
         Box::new(|| {}),
         1,
         None,
+        mpsc::channel().0,
     )
+}
+
+#[test]
+fn stopping_waits_for_the_remembered_sources_writer() {
+    let scratch = shepr_test_support::ScratchDir::new("usage-writer-end");
+    let mut worker = UsageWorker::start_with(
+        Arc::new(FakeIo::default()),
+        Some(scratch.join("usage-sources.json")),
+        fast_timing(),
+        Box::new(|| {}),
+    )
+    .expect("worker");
+    let writer = worker
+        .writer_end
+        .as_ref()
+        .expect("a wait")
+        .recv_timeout(Duration::ZERO);
+    assert_eq!(writer, Err(mpsc::RecvTimeoutError::Timeout));
+    let end = worker.stop().expect("first stop");
+    assert!(end.wait(Duration::from_secs(30)));
+    assert!(worker.stop().is_none());
 }
 
 #[test]
@@ -1074,4 +1096,29 @@ fn detached_measurements_expire_independently_of_schedules_and_refusals() {
     assert!(worker.accounts.is_empty());
     assert!(worker.gates.is_empty());
     assert!(!worker.gates_exhausted);
+}
+
+#[test]
+fn scheduler_unwind_marks_the_handle_dead_and_wakes_the_consumer() {
+    let (send, notifications) = mpsc::channel();
+    let worker = UsageWorker::start_with(
+        Arc::new(FakeIo::default()),
+        None,
+        fast_timing(),
+        Box::new(move || {
+            send.send(()).expect("wake");
+            if !std::thread::panicking() {
+                panic!("publication failed");
+            }
+        }),
+    )
+    .expect("worker");
+    worker.set_active(true);
+    notifications
+        .recv_timeout(Duration::from_secs(5))
+        .expect("publish");
+    notifications
+        .recv_timeout(Duration::from_secs(5))
+        .expect("exit");
+    assert!(!worker.running());
 }

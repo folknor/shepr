@@ -737,7 +737,7 @@ fn completion_slots_cover_workers_and_ready_results_until_the_running_turn() {
     // A full kind leaves the others open.
     assert!(admit(&mut server, BackgroundWork::Master).is_some());
 
-    let done = Completion::new((BackgroundWork::Names, 0), |server| {
+    let done = Completion::new((BackgroundWork::Names, 0), |server, _| {
         server.mark_view_changed();
     });
     assert!(server.completions.0.try_send(done).is_ok());
@@ -746,7 +746,7 @@ fn completion_slots_cover_workers_and_ready_results_until_the_running_turn() {
     assert_ne!(before, server.view_epoch);
 
     let slot = admit(&mut server, BackgroundWork::Names).expect("rearmed");
-    let done = Completion::new(slot, |_| panic!("late launch"));
+    let done = Completion::new(slot, |_, _| panic!("late launch"));
     server
         .lifecycle
         .stop_signal()

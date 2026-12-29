@@ -154,6 +154,8 @@ pub(crate) const LAUNCH_ROUTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// before it is settled as unconfirmed. Lets a failure report already sent
 /// arrive, without letting a child stuck in its chdir keep the pane open.
 pub(crate) const LAUNCH_SETTLE_AFTER_PANE_END: Duration = Duration::from_secs(1);
+/// Bound final output delivery when a descendant keeps the slave open.
+pub(crate) const PTY_DRAIN_AFTER_EXIT: Duration = Duration::from_millis(250);
 /// How long a pane whose terminal closed waits for its child watcher to
 /// report the exit before ending the pane on its own. A child that exits
 /// closes its terminal moments before it is reaped, so this normally runs out

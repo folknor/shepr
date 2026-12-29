@@ -40,7 +40,10 @@ fn main() -> ExitCode {
     // First, before anything can take long: the server outlives the terminal
     // or shell that launched it, so a hangup must not reach its default action
     // before the signal task that logs and ignores it exists.
-    shepr_platform::ignore_server_hangup();
+    if let Err(error) = shepr_platform::ignore_server_hangup() {
+        eprintln!("{SERVER_BINARY_NAME}: could not ignore hangup signals: {error}");
+        return exit_with(DaemonExit::Failed);
+    }
     let args: Vec<String> = match std::env::args_os()
         .skip(1)
         .map(std::ffi::OsString::into_string)
@@ -89,7 +92,7 @@ fn serve(client_spawned: bool) -> ExitCode {
         Ok(config) => config,
         Err(diagnostics) => return config_error(&diagnostics),
     };
-    let on_ready = |ready: &ServerReady| {
+    let on_ready = move |ready: &ServerReady| {
         if !client_spawned {
             eprintln!("{ready}\n{}", server_ready_hint());
         } else if ready.log_file_unavailable.is_some() {

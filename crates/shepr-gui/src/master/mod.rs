@@ -646,13 +646,15 @@ impl Master {
         let empty = self.chat.draft.is_empty();
         if self.chat.id == id {
             if let Some(original) = original {
-                let start = self.chat.range().start;
+                let range = self.chat.range();
+                // CRLF shrinks on insert and caret repair can cross a grapheme.
+                let suffix = self.chat.draft.len() - range.end;
                 self.chat.insert(original);
                 if empty && !send {
                     self.chat.decision_revision = None;
                 }
                 self.chat
-                    .replace(start..start + original.len(), text, false);
+                    .replace(range.start..self.chat.draft.len() - suffix, text, false);
             } else {
                 self.chat.insert(text);
             }
@@ -1147,6 +1149,19 @@ mod tests {
         assert!(m.interrupt(id, rev));
         assert!(matches!(rx.try_recv(),Ok(Command::Interrupt{id,revision:7}) if id=="chat"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn corrected_speech_preserves_the_suffix_after_normalization() {
+        let mut m = master();
+        m.commit("æ");
+        m.chat.caret = 0;
+        m.chat.deselect();
+        let id = m.chat.id.clone();
+        assert!(!m.speech_with_original(&id, None, "new", Some("a\r\nb")));
+        assert_eq!(m.chat.draft, "newæ");
+        m.chat.replay(false);
+        assert_eq!(m.chat.draft, "a\nbæ");
     }
 
     #[test]

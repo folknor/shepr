@@ -30,30 +30,27 @@ pub(crate) trait DiscoverySteps {
     fn target(&self) -> &SshTarget;
 
     /// A path rejected because nested remote shell commands cannot safely use it.
-    fn take_rejected_shell_unsafe_candidate(&mut self) -> Option<RejectedShellUnsafeCandidate> {
+    fn take_rejected_candidate(&mut self) -> Option<RejectedCandidate> {
         None
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RejectedShellUnsafeCandidate {
+pub(crate) struct RejectedCandidate {
     path: String,
     reason: RemoteExecutableError,
 }
 
 struct SshDiscovery<'a> {
     ssh: &'a RemoteSsh,
-    rejected_shell_unsafe_candidate: Option<RejectedShellUnsafeCandidate>,
+    rejected_candidate: Option<RejectedCandidate>,
 }
 
 impl DiscoverySteps for SshDiscovery<'_> {
     fn path_via_account_shell(&mut self) -> io::Result<Option<RemoteExecutable>> {
         let script = PosixScript::new(format!("command -v {REMOTE_INSTALL_NAME}"));
         let output = self.ssh.sh_output(&script)?;
-        path_lookup_result_with_rejected_candidate(
-            &output,
-            &mut self.rejected_shell_unsafe_candidate,
-        )
+        path_lookup_result_with_rejected_candidate(&output, &mut self.rejected_candidate)
     }
 
     fn known_locations(&mut self) -> io::Result<Vec<RemoteExecutable>> {
@@ -65,7 +62,7 @@ impl DiscoverySteps for SshDiscovery<'_> {
         Ok(
             remote_executables_from_path_discovery_with_rejected_candidate(
                 &String::from_utf8_lossy(&output.stdout),
-                &mut self.rejected_shell_unsafe_candidate,
+                &mut self.rejected_candidate,
             ),
         )
     }
@@ -89,18 +86,17 @@ impl DiscoverySteps for SshDiscovery<'_> {
         self.ssh.target()
     }
 
-    fn take_rejected_shell_unsafe_candidate(&mut self) -> Option<RejectedShellUnsafeCandidate> {
-        self.rejected_shell_unsafe_candidate.take()
+    fn take_rejected_candidate(&mut self) -> Option<RejectedCandidate> {
+        self.rejected_candidate.take()
     }
 }
 
 /// Reads a `command -v` result. A failed lookup means no remote executable on that PATH,
 /// except when the typed failure says ssh itself exited 255: then nothing was learned
-/// about the remote, and recording "not found" would be wrong. A path rejected for
-/// needing shell quoting is recorded in `rejected_candidate`.
+/// about the remote, and recording "not found" would be wrong.
 fn path_lookup_result_with_rejected_candidate(
     output: &Output,
-    rejected_candidate: &mut Option<RejectedShellUnsafeCandidate>,
+    rejected_candidate: &mut Option<RejectedCandidate>,
 ) -> io::Result<Option<RemoteExecutable>> {
     if !output.status.success() {
         let error = command_failed("remote SSH connection failed", output);
@@ -145,7 +141,7 @@ pub(crate) struct DiscoveryProgress {
     /// failed, or it reported an incompatible build. Probing goes on in case a
     /// later path is the install this client can use.
     first_candidate_rejection: Option<io::Error>,
-    rejected_shell_unsafe_candidate: Option<RejectedShellUnsafeCandidate>,
+    rejected_candidate: Option<RejectedCandidate>,
 }
 
 impl DiscoveryProgress {
@@ -203,7 +199,7 @@ impl DiscoveryProgress {
             return Err(error);
         }
         let rejection = self
-            .rejected_shell_unsafe_candidate
+            .rejected_candidate
             .as_ref()
             .map_or_default(|candidate| {
                 format!(
@@ -217,10 +213,10 @@ impl DiscoveryProgress {
     }
 
     fn remember_rejected_candidate(&mut self, steps: &mut impl DiscoverySteps) {
-        if let Some(candidate) = steps.take_rejected_shell_unsafe_candidate()
-            && self.rejected_shell_unsafe_candidate.is_none()
+        if let Some(candidate) = steps.take_rejected_candidate()
+            && self.rejected_candidate.is_none()
         {
-            self.rejected_shell_unsafe_candidate = Some(candidate);
+            self.rejected_candidate = Some(candidate);
         }
     }
 
@@ -239,7 +235,7 @@ pub(crate) fn verify_remote_shepr(
 ) -> io::Result<bool> {
     SshDiscovery {
         ssh,
-        rejected_shell_unsafe_candidate: None,
+        rejected_candidate: None,
     }
     .matches(candidate)
 }
@@ -251,7 +247,7 @@ pub(crate) fn resume_installed_remote_shepr_discovery(
 ) -> io::Result<RemoteExecutable> {
     progress.advance(&mut SshDiscovery {
         ssh,
-        rejected_shell_unsafe_candidate: None,
+        rejected_candidate: None,
     })
 }
 
@@ -264,7 +260,7 @@ pub(crate) fn installed_remote_shepr_candidates(
 ) -> io::Result<Vec<RemoteExecutable>> {
     let mut steps = SshDiscovery {
         ssh,
-        rejected_shell_unsafe_candidate: None,
+        rejected_candidate: None,
     };
     let path = steps.path_via_account_shell()?;
     let known = steps.known_locations()?;
@@ -311,7 +307,12 @@ if [ -z "$cargo_home" ] && [ -n "$home" ]; then
 fi
 emit() {{
     path=$1
-    if [ -n "$path" ] && [ -x "$path" ]; then
+    # A line record cannot carry a newline in a directory name.
+    case "$path" in
+        *'
+'*) return 0 ;;
+    esac
+    if [ -f "$path" ] && [ -x "$path" ]; then
         printf '%s\n' "$path"
     fi
 }}
@@ -327,10 +328,10 @@ fi
 
 fn remote_executables_from_path_discovery_with_rejected_candidate(
     stdout: &str,
-    rejected_candidate: &mut Option<RejectedShellUnsafeCandidate>,
+    rejected_candidate: &mut Option<RejectedCandidate>,
 ) -> Vec<RemoteExecutable> {
     stdout
-        .lines()
+        .split_terminator('\n')
         .filter_map(|path| {
             remote_executable_from_path_recording_rejection(path, rejected_candidate)
         })
@@ -339,33 +340,37 @@ fn remote_executables_from_path_discovery_with_rejected_candidate(
 
 fn remote_executable_from_path_discovery_with_rejected_candidate(
     stdout: &str,
-    rejected_candidate: &mut Option<RejectedShellUnsafeCandidate>,
+    rejected_candidate: &mut Option<RejectedCandidate>,
 ) -> Option<RemoteExecutable> {
-    stdout
-        .lines()
-        .find_map(|path| remote_executable_from_path_recording_rejection(path, rejected_candidate))
+    // command -v emits one name. An embedded newline belongs to that name.
+    let path = stdout.strip_suffix('\n').unwrap_or(stdout);
+    remote_executable_from_path_recording_rejection(path, rejected_candidate)
 }
 
-/// Parses one discovered path. The first absolute path rejected because it needs
-/// shell quoting is kept in `rejected_candidate`, so a failed discovery can say why
-/// an installed binary was skipped.
+/// Preserve every character of the path record, including trailing spaces.
+/// Keep the first rejection for the exhausted discovery diagnostic.
 fn remote_executable_from_path_recording_rejection(
     path: &str,
-    rejected_candidate: &mut Option<RejectedShellUnsafeCandidate>,
+    rejected_candidate: &mut Option<RejectedCandidate>,
 ) -> Option<RemoteExecutable> {
-    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
     match RemoteExecutable::parse(path.to_owned()) {
         Ok(executable) => Some(executable),
-        Err(reason @ RemoteExecutableError::NeedsShellQuoting) => {
+        Err(reason) => {
             if rejected_candidate.is_none() {
-                *rejected_candidate = Some(RejectedShellUnsafeCandidate {
-                    path: path.to_owned(),
+                *rejected_candidate = Some(RejectedCandidate {
+                    path: if reason == RemoteExecutableError::TooLong {
+                        format!("<{} bytes>", path.len())
+                    } else {
+                        path.to_owned()
+                    },
                     reason,
                 });
             }
             None
         }
-        Err(_) => None,
     }
 }
 
@@ -443,9 +448,9 @@ pub(crate) fn candidate_command(
 ) -> PosixScript {
     let missing = RemoteExit::CandidateMissing.code();
     PosixScript::new(format!(
-        "test -x {} || exit {missing}; {}",
-        executable.shell_word(),
-        command.as_str()
+        "test -f {path} && test -x {path} || exit {missing}; {}",
+        command.as_str(),
+        path = executable.shell_word()
     ))
 }
 

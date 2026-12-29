@@ -220,9 +220,17 @@ impl Launched {
         let clipboard_route = settings.clipboard_route();
         crate::clipboard_forwarding::set_clipboard_route(clipboard_route);
         let shared_output_writer = SharedHostWriter::new(output_writer);
+        let copy_tx = prepared.event_tx.clone();
         let clipboard_write_worker = match ClipboardWriteWorker::new(
             clipboard_route,
             shared_output_writer.clone(),
+            move |package| {
+                // Never wait on a full queue here: that would hold up later
+                // copies. The next unassisted copy reports again.
+                copy_tx
+                    .try_send(ClientLoopEvent::CopyUnassisted(package))
+                    .ok();
+            },
         ) {
             Ok(worker) => Some(worker),
             Err(error) => {

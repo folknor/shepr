@@ -185,11 +185,7 @@ struct Room {
 
 impl Room {
     fn pause(&mut self) -> bool {
-        if self.displayed.take().is_none() {
-            return false;
-        }
-        self.pauses_pending += 1;
-        true
+        self.displayed.take().is_some()
     }
 
     fn show(&mut self, target: Option<Target>, route: Option<names::Route>) -> Option<u64> {
@@ -218,10 +214,88 @@ struct Run {
     room: Room,
     id: u64,
     life: Arc<Control>,
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::SyncSender<Command>,
     lease: Option<Arc<FlockLock>>,
     choices: Choices,
     busy_pending: usize,
+    waiting: Waiting,
+}
+
+/// State the listener has not been given yet. Only the newest value of each
+/// matters, so a listener that falls behind costs no memory and loses
+/// nothing. The flags count each pause and work change once, as the listener
+/// answers it once.
+#[derive(Default)]
+struct Waiting {
+    pause: bool,
+    busy: Option<bool>,
+    prompt: Option<String>,
+    room: Option<u64>,
+}
+
+impl Run {
+    fn update(&mut self, command: Command) {
+        let waiting = &mut self.waiting;
+        match command {
+            Command::Room(None) => {
+                waiting.room = None;
+                if !std::mem::replace(&mut waiting.pause, true) {
+                    self.room.pauses_pending += 1;
+                }
+            }
+            Command::Room(room) => waiting.room = room,
+            Command::Busy(busy) => {
+                if waiting.busy.replace(busy).is_none() {
+                    self.busy_pending += 1;
+                }
+            }
+            Command::WakePrompt(prompt) => waiting.prompt = Some(prompt),
+            Command::Hold(_) | Command::Try(..) => return,
+        }
+        self.flush();
+    }
+
+    /// Hands over what fits. The listener's own events call this again, so
+    /// the rest follows once it catches up. A pause goes first, and a prompt
+    /// goes before the room revision it belongs to.
+    fn flush(&mut self) -> bool {
+        let waiting = &mut self.waiting;
+        if waiting.pause {
+            if self.tx.try_send(Command::Room(None)).is_err() {
+                return false;
+            }
+            waiting.pause = false;
+        }
+        if let Some(busy) = waiting.busy {
+            if self.tx.try_send(Command::Busy(busy)).is_err() {
+                return false;
+            }
+            waiting.busy = None;
+        }
+        if let Some(prompt) = waiting.prompt.take()
+            && let Err(
+                mpsc::TrySendError::Full(command) | mpsc::TrySendError::Disconnected(command),
+            ) = self.tx.try_send(Command::WakePrompt(prompt))
+        {
+            if let Command::WakePrompt(prompt) = command {
+                waiting.prompt = Some(prompt);
+            }
+            return false;
+        }
+        if let Some(room) = waiting.room {
+            if self.tx.try_send(Command::Room(Some(room))).is_err() {
+                return false;
+            }
+            waiting.room = None;
+        }
+        true
+    }
+
+    /// A press is only taken after every state change before it. A listener
+    /// too far behind refuses it, which leaves an active recording alone.
+    fn press(&mut self, command: Command) -> bool {
+        self.flush() && self.tx.try_send(command).is_ok()
+    }
 }
 impl Drop for Run {
     fn drop(&mut self) {
@@ -263,6 +337,8 @@ pub(super) struct Listener {
     busy: Work,
     pub error: String,
     pub enabled: bool,
+    persisted: bool,
+    pub save_errors: std::collections::BTreeMap<&'static str, String>,
     pub override_value: Option<f32>,
     pub levels: Option<tokio::sync::watch::Sender<meter::Levels>>,
 }
@@ -278,20 +354,36 @@ impl Listener {
             .unwrap_or(false);
         Self {
             enabled,
+            persisted: enabled,
             ..Default::default()
         }
     }
     pub(super) fn remember(&mut self, on: bool) {
         self.enabled = on;
-        if preferences::write("listening", if on { b"true" } else { b"false" }).is_err() {
-            self.error = "Cannot save listening choice. Check state directory.".into();
+        let result = preferences::write("listening", if on { b"true" } else { b"false" });
+        if result.is_ok() {
+            self.persisted = on;
+        }
+        self.saved("listening", result);
+    }
+
+    pub(super) fn saved(&mut self, file: &'static str, result: io::Result<()>) {
+        if let Err(error) = result {
+            let mut message = format!("Cannot save {file}. {error}");
+            if file == "listening" && self.persisted {
+                message.push_str(" Listening is saved as On for next launch.");
+            }
+            self.save_errors.insert(file, message);
+        } else {
+            self.save_errors.remove(file);
         }
     }
+
     pub(super) fn pause_room(&mut self) {
         if let Some(run) = &mut self.run
             && run.room.pause()
         {
-            drop(run.tx.send(Command::Room(None)));
+            run.update(Command::Room(None));
         }
     }
 
@@ -304,8 +396,14 @@ impl Listener {
     pub(super) fn open(&self) -> bool {
         self.active() || self.pending.as_ref().is_some_and(|p| p.lease.is_some())
     }
-    pub(super) fn send(&self, cmd: Command) -> bool {
-        self.run.as_ref().is_some_and(|r| r.tx.send(cmd).is_ok())
+    /// Whether the listener took this press.
+    pub(super) fn press(&mut self, command: Command) -> bool {
+        self.run.as_mut().is_some_and(|r| r.press(command))
+    }
+    pub(super) fn wake_prompt(&mut self, prompt: String) {
+        if let Some(run) = &mut self.run {
+            run.update(Command::WakePrompt(prompt));
+        }
     }
     fn busy(&self) -> bool {
         self.busy.available("")
@@ -400,7 +498,7 @@ impl Desktop {
         if let Some(run) = &mut self.voice.listener.run
             && let Some(revision) = run.room.show(target, route)
         {
-            self.voice.listener.send(Command::Room(Some(revision)));
+            run.update(Command::Room(Some(revision)));
         }
     }
 
@@ -415,8 +513,7 @@ impl Desktop {
             l.busy = busy;
             let busy = l.busy();
             for r in l.run.iter_mut().chain(&mut l.pending) {
-                r.busy_pending += 1;
-                drop(r.tx.send(Command::Busy(busy)));
+                r.update(Command::Busy(busy));
             }
         }
         if l.events.is_some() {
@@ -473,7 +570,7 @@ impl Desktop {
         l.error.clear();
         l.next += 1;
         let id = l.next;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(limits::LISTENER_COMMANDS);
         let life = Arc::new(Control::default());
         let lifetime = Arc::clone(&life);
         let c = choices.clone();
@@ -588,6 +685,7 @@ impl Desktop {
             lease,
             room: Room::default(),
             busy_pending: 0,
+            waiting: Waiting::default(),
             choices,
         });
         cx.spawn(async move |this, cx| {
@@ -607,6 +705,9 @@ impl Desktop {
     pub(super) fn off(&mut self, cx: &mut Context<'_, Self>) {
         self.stop_listener(true, cx);
         self.voice.listener.remember(false);
+        if let Some(message) = self.voice.listener.save_errors.get("listening").cloned() {
+            self.voice.notify_briefly(message, cx);
+        }
     }
     fn stop_listener(&mut self, discard_completed: bool, cx: &mut Context<'_, Self>) {
         let v = &mut self.voice;
@@ -650,6 +751,10 @@ impl Desktop {
             }
             self.sync_prompt(cx);
             self.sync_room();
+            // The listener just took a block, so its queue has room again.
+            if let Some(run) = &mut self.voice.listener.run {
+                run.flush();
+            }
             let (control, value) = &*levels.borrow();
             if let Some(control) = control
                 && self
@@ -923,15 +1028,34 @@ impl Desktop {
 }
 impl Dictation {
     pub(super) fn save_choices(&mut self, previous: &Choices) {
-        if let Err(e) = self.choices.save(previous) {
-            self.listener.error = format!("Could not save speech settings. {e}");
-        }
+        self.listener
+            .saved("speech.json", self.choices.save(previous));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_off_survives_navigation_and_other_saves() -> io::Result<()> {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("XDG_STATE_HOME", env.path().join("state"));
+        let mut listener = Listener::load(&mut Vec::new());
+        listener.remember(true);
+        let path = preferences::path("listening")?;
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        listener.remember(false);
+        listener.error.clear();
+        listener.saved("names.json", Ok(()));
+        assert!(!listener.enabled && listener.persisted);
+        assert!(listener.save_errors["listening"].contains("On"));
+        std::fs::remove_dir(path)?;
+        listener.remember(false);
+        assert!(!listener.persisted && listener.save_errors.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn queued_wake_requires_the_same_display_even_after_returning() {
@@ -947,6 +1071,7 @@ mod tests {
         assert_eq!(room.show(Some(draft()), None), Some(3));
         assert!(!room.accepts(1, &draft(), None));
         assert!(room.pause());
+        room.pauses_pending += 1;
         assert!(!room.accepts(3, &draft(), None));
         assert_eq!(room.show(Some(draft()), None), Some(4));
         assert!(!room.accepts(3, &draft(), None));
@@ -1000,7 +1125,7 @@ mod tests {
     fn cancelled_setup_retires_before_the_lease_is_released() -> Result<(), String> {
         let env = shepr_test_support::IsolatedEnv::new();
         env.set("XDG_STATE_HOME", env.path().join("state"));
-        let (tx, _commands) = mpsc::channel();
+        let (tx, commands) = mpsc::sync_channel(limits::LISTENER_COMMANDS);
         let life = Arc::new(Control::default());
         let lease = lock()?;
         let stream = Arc::clone(&lease);
@@ -1013,11 +1138,37 @@ mod tests {
                 lease: Some(lease),
                 choices: Choices::load(&mut Vec::new()),
                 busy_pending: 0,
+                waiting: Waiting::default(),
             }),
             ..Default::default()
         };
         assert!(listener.loading() && !listener.active());
         assert!(listener.open());
+        // A listener that falls behind keeps running. It gets the newest
+        // state once it catches up, and refuses presses until then.
+        let run = listener.pending.as_mut().ok_or("missing setup")?;
+        for _ in 0..limits::LISTENER_COMMANDS {
+            run.update(Command::Busy(true));
+        }
+        for prompt in ["old", "new"] {
+            run.update(Command::Room(Some(1)));
+            run.update(Command::Room(None));
+            run.update(Command::Busy(false));
+            run.update(Command::WakePrompt(prompt.into()));
+            run.update(Command::Room(Some(2)));
+        }
+        assert!(!run.press(Command::Hold(Arc::default())));
+        assert!(!life.cancelled());
+        assert_eq!(run.busy_pending, limits::LISTENER_COMMANDS + 1);
+        assert_eq!(run.room.pauses_pending, 1);
+        assert_eq!(commands.try_iter().count(), limits::LISTENER_COMMANDS);
+        assert!(run.press(Command::Hold(Arc::default())));
+        assert!(matches!(commands.try_recv(), Ok(Command::Room(None))));
+        assert!(matches!(commands.try_recv(), Ok(Command::Busy(false))));
+        assert!(matches!(commands.try_recv(), Ok(Command::WakePrompt(p)) if p == "new"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Room(Some(2)))));
+        assert!(matches!(commands.try_recv(), Ok(Command::Hold(_))));
+        assert!(commands.try_recv().is_err());
         drop(listener.pending.take());
         assert!(life.cancelled());
         assert!(lock().is_err());

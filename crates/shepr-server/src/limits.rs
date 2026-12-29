@@ -200,6 +200,9 @@ pub(crate) const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// is one short line to a local peer; the bound only matters for a peer that
 /// stopped reading.
 pub(crate) const STOP_ANSWER_WAIT: Duration = Duration::from_secs(1);
+/// How long shutdown waits for a write of the remembered usage sources before
+/// it releases the data directory's lease.
+pub(crate) const USAGE_WRITER_WAIT: Duration = Duration::from_secs(1);
 /// How long a transport thread waits for a client it could not register to
 /// receive its shutdown frame.
 pub(crate) const UNREGISTERED_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -247,6 +250,11 @@ pub(crate) const MASTER_RECORD: usize = 64 * 1024 * 1024;
 /// Pipe read size.
 pub(crate) const DEPLOY_CHUNK: usize = 8192;
 pub(crate) const DEPLOY_POLL: Duration = Duration::from_millis(500);
+/// How long a deploy record may stay unreadable before its outcome is settled
+/// as unknown and Master is free again.
+pub(crate) const DEPLOY_UNREADABLE: Duration = Duration::from_secs(60);
+/// A signed process status and a newline, with room to spare.
+pub(crate) const DEPLOY_EXIT_BYTES: usize = 16;
 pub(crate) const MASTER_OUTPUT: usize = shepr_api::MASTER_REPORT_BYTES;
 pub(crate) const MASTER_STREAM_LINE: u64 = 2 * 1024 * 1024;
 

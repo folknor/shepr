@@ -190,6 +190,8 @@ impl WorkspaceSet {
     pub fn prepare_workspace(&mut self, cwd: &AbsolutePath) -> Option<PreparedWorkspace> {
         let id = self.ids.try_allocate()?;
         let terminal = TerminalState::new(cwd.clone());
+        // Private pane IDs also come from splits and restore. They must stay
+        // distinct across trees while old pane events can still arrive.
         let tree = PaneTree::single(PaneId::alloc(), terminal);
         Some(PreparedWorkspace {
             workspace: Workspace::from_tree(id, None, cwd.clone(), tree),

@@ -2476,6 +2476,38 @@ fn odd_checkpoints_from_other_builds_keep_the_conversation() {
     }
 }
 
+#[test]
+fn queue_pressure_and_worker_loss_have_distinct_replies() {
+    let (tx, rx) = mpsc::channel::<super::Request>(1);
+    let (reply, answer) = std::sync::mpsc::channel::<ApiResult>();
+    let submit = || {
+        let reply = reply.clone();
+        super::enqueue(
+            &tx,
+            (
+                Command::Status,
+                Box::new(move |r| reply.send(r).expect("client")),
+            ),
+        );
+    };
+    submit();
+    submit();
+    assert_eq!(
+        answer.try_recv().expect("full").expect_err("busy").code,
+        ApiErrorCode::EndpointBusy
+    );
+    drop(rx);
+    submit();
+    assert_eq!(
+        answer
+            .try_recv()
+            .expect("closed")
+            .expect_err("stopped")
+            .code,
+        ApiErrorCode::ServerUnavailable
+    );
+}
+
 #[tokio::test]
 async fn a_conversation_that_cannot_be_opened_says_why() {
     let dir = ScratchDir::new("master-unopened");

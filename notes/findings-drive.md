@@ -18,6 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## DRV-044 - Shutdown still waits for socket recovery on a slow filesystem
+
+Socket recovery no longer holds the claim lock during filesystem work, and
+probes run during traffic. What remains: shutdown waits for filesystem work in
+flight, and no test pauses a rebind while shutdown runs.
+`crates/shepr-api/src/server/socket_owner.rs`.
+
 ## DRV-062 - An auxiliary Codex thread hides an accepted receipt in dev
 
 In a dev build, which has no session hook, a notification from another Codex
@@ -248,29 +255,11 @@ Two budgets deserve explicit treatment. shepr-launch/src/limits.rs allows a 60-s
 
 - API/server/listener.rs Dispatch::classify_and_serve drops the unclassified ConnectionSlot before admitting. When admission is full it runs serve inline, including reject_busy_connection or refuse_client. Those threads now hold neither classification nor service slots and bypass the bounded refuser queue. Repeated peers that send their first byte just after classification can create more simultaneously waiting refusal threads than the advertised caps. This is a structural gap, with actual concurrency dependent on scheduling. Keep the slot through inline refusal or route all refusals through the bounded queue. Test delayed first bytes while service slots are occupied and count live workers. hand_off on a full queue also writes an idless refusal on the accept thread. Keep that fallback strictly nonblocking.
 
-## DRV-043 - A queued silent peer gets a fresh identification window
-
-**Hygiene hunt, drive-api.**
-
-- The single refuser starts a fresh BUSY_REQUEST_ID_TIMEOUT for unknown peers when dequeued and can then start another for the line. A queued peer later admitted instead gets the original accepted + INITIAL_REQUEST_TIMEOUT. Sixteen queued silent peers can consume more than the five-second ingress window. Test a delayed queue with an injected clock, define one maximum age from accept and avoid spending another full interval on expired peers.
-
-## DRV-044 - Restoring a missing socket holds a lock shutdown needs
-
-**Hygiene hunt, drive-api.**
-
-- API/server/socket_owner.rs restore_if_missing holds claim across try_exists, old-lock release, filesystem bind and logging. ServerHandle::drop in API/server.rs needs that same lock before wake and join. A slow runtime filesystem can extend shutdown beyond the accept-backoff comment. try_exists errors silently return like a healthy path, and a replacement file intentionally prevents rebind. The listener checks only on a quiet poll. Make probe failure observable with rate-limited recovery, keep exclusive bind ownership with the listener and use explicit stop/retirement coordination. Test EACCES or a failed metadata adapter, replacement and a paused bind racing release. Preserve lease-before-socket retirement. A lock lint alone cannot prove this ordering.
-
 ## DRV-045 - App requests queue during restore and can run after their timeout
 
 **Hygiene hunt, drive-api.**
 
 - API/server/api_service.rs route_request checks stopping for app methods but gate.is_open only contributes to pong. Raw app requests can queue during restore and execute later, even after the socket timeout. CLI drive checks starting, src/cli.rs ensure_server_build_matches for detect checks only build. The timeout response explicitly warns work may still run. Decide admission per method at the gate and test a slow restore with a queued start and hook. Keep ping and conditional stop available throughout.
-
-## DRV-046 - A retained reply sender can hold an admission slot forever
-
-**Hygiene hunt, drive-api.**
-
-- API/lib.rs ApiRequestMessage publicly exposes a cloneable std mpsc Sender with one intended reply. api_service.rs dispatch_to_app_result uses an unbounded channel, and after timeout the worker deliberately waits for a result or all senders to drop while holding admission. This bounds abandoned work but makes a retained sender a permanent slot loss. Ordinary dispatch uses send_api_response, profile and Master branches send directly and ignore errors. Use a consuming reply token including method and safe correlation, with explicit cancellation on drop and one late-completion path. Test dropped completion and late reply. I found no actual multiple sends by current handlers.
 
 ## DRV-047 - API logging loses codes and uses inconsistent levels
 

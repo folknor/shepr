@@ -425,10 +425,12 @@ Master never launches again on recovery.
 A detached supervisor uses `/usr/bin/python3` and keeps the output and
 exit status in private files beside Master history. The next server
 checks the live lock and the saved result. Success requires a successful
-exit. Deploy gives a refusal, a failed build and a lost connection the
-same exit, so any of them leaves the remote outcome unknown, even if work
-continues remotely. Ask for the deploy status before any further order.
-It reports how the last attempt ended.
+exit. If these files stay unreadable for a minute, Master reports the
+outcome as unknown and takes orders again. Deploy gives a refusal, a
+failed build and a lost connection the same exit, so any of them leaves
+the remote outcome unknown, even if work continues remotely. Ask for the
+deploy status before any further order. It reports how the last attempt
+ended.
 
 A status query reports the last completed commit, lock, last attempt,
 recovery warnings and service state in fixed words. Service logs, failed

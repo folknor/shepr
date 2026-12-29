@@ -73,6 +73,9 @@ pub(super) fn capture(
     let (mut recording, fallback) = opened?;
     publish(Progress::Recording { fallback });
     receive(&mut recording, control, limits::STALL, |samples| {
+        if samples.is_empty() {
+            return Ok(Packet::Continue);
+        }
         publish(Progress::Level(level(samples)));
         session
             .push(samples, publish)
@@ -98,11 +101,16 @@ pub(super) fn receive(
     let mut deadline = Instant::now() + stall;
     while control.active() {
         let until = deadline.min(Instant::now() + Duration::from_millis(limits::POLL_MS.into()));
-        recording
+        let received = recording
             .append(until, &mut audio)
             .context(MicrophoneStep::Read)?;
         ensure!(Instant::now() < deadline, MicrophoneStep::Stalled);
         ensure!(audio.iter().all(|s| s.is_finite()), MicrophoneStep::Invalid);
+        // A poll timeout services listener commands without manufacturing
+        // silence, consuming the partial block or extending the stall deadline.
+        if !received && control.active() && matches!(push(&[])?, Packet::DiscardRest) {
+            audio.clear();
+        }
         let (blocks, tail) = audio.as_chunks::<{ limits::BLOCK }>();
         let mut consumed = audio.len() - tail.len();
         for block in blocks {
@@ -145,6 +153,17 @@ mod tests {
     fn level_tracks_signal_even_on_short_reads() {
         assert_eq!(level(&[0.; limits::BLOCK]), 0.);
         assert!((level(&[-0.5, 0.5]) - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn silent_stream_services_commands_before_stall() -> Result<()> {
+        let (mut stream, _server) = fake::recording()?;
+        let control = Control::default();
+        receive(&mut stream, &control, limits::STALL, |block| {
+            assert!(block.is_empty());
+            control.finish();
+            Ok(Packet::Continue)
+        })
     }
 
     #[test]
@@ -215,6 +234,9 @@ mod tests {
                 }
             });
             receive(&mut stream, &control, limits::STALL, |block| {
+                if block.is_empty() {
+                    return Ok(Packet::Continue);
+                }
                 lengths.push(block.len());
                 if lengths.len() == 2 {
                     tx.send(())?;

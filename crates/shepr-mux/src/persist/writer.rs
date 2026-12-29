@@ -506,7 +506,11 @@ mod tests {
                 .expect("lease"),
             SessionBackupPolicy::NoBackupNeeded,
         );
-        writer.save_for_test(&snapshot()).expect("save");
+        let mut value = serde_json::to_value(snapshot()).expect("fixture");
+        value["workspaces"][0]["id"] = serde_json::json!("w2");
+        value["workspaces"][0]["name"] = serde_json::json!("replacement");
+        let replacement = serde_json::from_value(value).expect("same shape, different workspace");
+        writer.save_for_test(&replacement).expect("save");
         assert_eq!(snapshots(&writer), vec![(1, old)]);
     }
 

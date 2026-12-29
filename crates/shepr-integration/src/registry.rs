@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use shepr_agent::IntegrationTarget as Target;
 
-use super::config_edit::HOOK_COMMAND_FIELDS;
 use super::env::{AgentIntegrationPaths, IntegrationEnvironment};
 use super::registration::{HookEventPolicy, HooksRoot, JsonShape, Registration, RequiredJsonField};
 use super::types::{ArtifactRole, InstallError, IntegrationOutdatedReason};
@@ -446,129 +445,18 @@ fn read_config_content(path: &Path) -> InstallResult<Option<String>> {
     super::file_ops::read_if_file(path)
 }
 
-fn read_json(path: &Path) -> InstallResult<Option<serde_json::Value>> {
-    let Some(content) = read_config_content(path)? else {
-        return Ok(None);
-    };
-    serde_json::from_str(&content).map(Some).map_err(|error| {
-        InstallError::config_unparseable(format!("cannot parse {}: {error}", path.display()))
-    })
-}
-
-fn json_hook_commands_registered(
-    target: Target,
-    config_path: &Path,
-    root: HooksRoot,
-    expected: &serde_json::Map<String, serde_json::Value>,
-    required_fields: &[RequiredJsonField],
-    hook_path: &Path,
+/// An unchanged edit is the only current registration. Refusals, including
+/// duplicate keys, propagate before the launcher can skip a current asset.
+fn json_registration_current(
+    path: &Path,
+    edit: impl FnOnce(&str) -> InstallResult<String>,
 ) -> InstallResult<bool> {
-    let Some(document) = read_json(config_path)? else {
+    let Some(content) = read_config_content(path)? else {
         return Ok(false);
     };
-    if !required_fields
-        .iter()
-        .all(|field| document.get(field.key).is_some())
-    {
-        return Ok(false);
-    }
-    let events = match root {
-        HooksRoot::HooksKey => document.get("hooks"),
-        HooksRoot::Document => Some(&document),
-    };
-    let Some(events) = events.and_then(serde_json::Value::as_object) else {
-        return Ok(false);
-    };
-    let canonical = expected.iter().all(|(event, entries)| {
-        let Some(actual) = events.get(event).and_then(serde_json::Value::as_array) else {
-            return false;
-        };
-        entries.as_array().is_some_and(|entries| {
-            entries.iter().all(|expected| {
-                actual.iter().any(|entry| {
-                    super::json_edit::canonical_registration_entry_matches(entry, expected)
-                })
-            })
-        })
-    });
-    let mut installed = Vec::new();
-    let mut commands = Vec::new();
-    let expected_commands = expected
-        .values()
-        .flat_map(super::json_edit::expected_hook_commands)
-        .collect::<Vec<_>>();
-    for (event, entries) in events {
-        collect_hook_path_commands(
-            entries,
-            target,
-            hook_path,
-            event,
-            &expected_commands,
-            &mut installed,
-        );
-    }
-    for (event, entries) in expected {
-        collect_hook_path_commands(
-            entries,
-            target,
-            hook_path,
-            event,
-            &expected_commands,
-            &mut commands,
-        );
-    }
-    installed.sort();
-    commands.sort();
-    Ok(canonical && installed == commands)
-}
-
-fn collect_hook_path_commands(
-    value: &serde_json::Value,
-    target: Target,
-    hook_path: &Path,
-    event: &str,
-    expected_commands: &[String],
-    output: &mut Vec<(String, String)>,
-) {
-    match value {
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect_hook_path_commands(
-                    value,
-                    target,
-                    hook_path,
-                    event,
-                    expected_commands,
-                    output,
-                );
-            }
-        }
-        serde_json::Value::Object(object) => {
-            for &field in HOOK_COMMAND_FIELDS {
-                if let Some(command) = object.get(field).and_then(serde_json::Value::as_str)
-                    && super::json_edit::is_managed_hook_command(
-                        command,
-                        target,
-                        hook_path,
-                        expected_commands,
-                    )
-                {
-                    output.push((event.to_string(), command.to_string()));
-                }
-            }
-            if let Some(hooks) = object.get("hooks") {
-                collect_hook_path_commands(
-                    hooks,
-                    target,
-                    hook_path,
-                    event,
-                    expected_commands,
-                    output,
-                );
-            }
-        }
-        _ => {}
-    }
+    let updated = edit(&content)?;
+    super::file_ops::check_file_size(path, updated.len())?;
+    Ok(updated == content)
 }
 
 fn read_toml(path: &Path) -> InstallResult<Option<toml::Value>> {
@@ -629,9 +517,15 @@ fn hook_registration_is_current(
         }
         Registration::AntigravityCli { file, timeout } => {
             let expected_block = super::targets::antigravity_cli_hook_block_with_timeout(timeout)?;
-            read_json(&dir.join(file))?.is_some_and(|document| {
-                document.get(super::ANTIGRAVITY_CLI_HOOK_BLOCK_NAME) == Some(&expected_block)
-            })
+            let path = dir.join(file);
+            json_registration_current(&path, |content| {
+                super::json_edit::install_block(
+                    content,
+                    &path,
+                    super::ANTIGRAVITY_CLI_HOOK_BLOCK_NAME,
+                    &expected_block,
+                )
+            })?
         }
         Registration::Codex {
             hooks,
@@ -639,16 +533,22 @@ fn hook_registration_is_current(
             timeout,
             required_fields,
             event_policy,
+            document_description,
             ..
         } => {
-            json_hook_commands_registered(
-                spec.target,
-                &dir.join(hooks),
-                HooksRoot::HooksKey,
-                &JsonShape::Nested(timeout).expected_events(spec.target, event_policy)?,
-                required_fields,
-                hook_path,
-            )? && codex_hooks_feature_enabled(&dir.join(config))?
+            let path = dir.join(hooks);
+            json_registration_current(&path, |content| {
+                super::json_edit::install_json(
+                    spec.target,
+                    content,
+                    &path,
+                    hook_path,
+                    HooksRoot::HooksKey,
+                    JsonShape::Nested(timeout).expected_events(spec.target, event_policy)?,
+                    required_fields,
+                    document_description,
+                )
+            })? && codex_hooks_feature_enabled(&dir.join(config))?
         }
         Registration::Json {
             file,
@@ -656,15 +556,23 @@ fn hook_registration_is_current(
             shape,
             required_fields,
             event_policy,
+            document_description,
             ..
-        } => json_hook_commands_registered(
-            spec.target,
-            &dir.join(file),
-            root,
-            &shape.expected_events(spec.target, event_policy)?,
-            required_fields,
-            hook_path,
-        )?,
+        } => {
+            let path = dir.join(file);
+            json_registration_current(&path, |content| {
+                super::json_edit::install_json(
+                    spec.target,
+                    content,
+                    &path,
+                    hook_path,
+                    root,
+                    shape.expected_events(spec.target, event_policy)?,
+                    required_fields,
+                    document_description,
+                )
+            })?
+        }
     };
     Ok(registered)
 }
@@ -974,17 +882,28 @@ mod registration_tests {
         );
     }
 
+    fn read_test_json(path: &Path) -> serde_json::Value {
+        let bytes = fs::read(path).expect("read installed config");
+        serde_json::from_slice(&bytes).expect("installed JSON")
+    }
+
     #[test]
     fn config_status_readers_distinguish_missing_files_from_errors() {
         let dir = base("config-status-readers");
         let json_path = dir.join("settings.json");
         let toml_path = dir.join("config.toml");
 
-        assert!(
-            read_json(&json_path)
-                .expect("missing JSON config")
-                .is_none()
-        );
+        let json_status = || {
+            json_registration_current(&json_path, |text| {
+                super::super::json_edit::install_block(
+                    text,
+                    &json_path,
+                    "shepr",
+                    &serde_json::Value::Null,
+                )
+            })
+        };
+        assert!(!json_status().expect("missing JSON config"));
         assert!(
             read_toml(&toml_path)
                 .expect("missing TOML config")
@@ -992,8 +911,8 @@ mod registration_tests {
         );
 
         fs::write(&json_path, "{ invalid json").expect("test precondition");
-        let error = read_json(&json_path).expect_err("invalid JSON must be reported");
-        assert!(error.to_string().contains("cannot parse"));
+        let error = json_status().expect_err("invalid JSON must be reported");
+        assert_eq!(error.kind(), InstallErrorKind::ConfigUnparseable);
 
         fs::write(&toml_path, "[broken\n").expect("test precondition");
         let error = read_toml(&toml_path).expect_err("invalid TOML must be reported");
@@ -1001,7 +920,7 @@ mod registration_tests {
 
         fs::remove_file(&json_path).expect("test precondition");
         fs::create_dir(&json_path).expect("test precondition");
-        let error = read_json(&json_path).expect_err("JSON read failure must be reported");
+        let error = json_status().expect_err("JSON read failure must be reported");
         assert_eq!(error.kind(), InstallErrorKind::NotRegularFile);
     }
 
@@ -1078,7 +997,7 @@ mod registration_tests {
         fs::write(&settings_path, "{ not json").expect("test precondition");
         let error = integration_status_at(IntegrationTarget::Claude, hook.clone())
             .expect_err("invalid config must be reported");
-        assert!(error.to_string().contains("cannot parse"));
+        assert_eq!(error.kind(), InstallErrorKind::ConfigUnparseable);
 
         fs::remove_file(&settings_path).expect("test precondition");
         fs::create_dir(&settings_path).expect("test precondition");
@@ -1140,7 +1059,7 @@ mod registration_tests {
     #[test]
     fn codex_needs_the_hooks_entry_and_the_feature_flag() {
         let dir = base("codex");
-        let hook = dir.join("shepr-agent-state.sh");
+        let hook = dir.join(super::super::CODEX_HOOK_INSTALL_NAME);
         write_current_hook(IntegrationTarget::Codex, &hook);
         let entry = |action| {
             serde_json::json!([
@@ -1179,7 +1098,7 @@ mod registration_tests {
     #[test]
     fn kimi_needs_every_hook_table() {
         let dir = base("kimi");
-        let hook = dir.join("hooks").join("shepr-agent-state.sh");
+        let hook = dir.join("hooks").join(super::super::KIMI_HOOK_INSTALL_NAME);
         write_current_hook(IntegrationTarget::Kimi, &hook);
         let config_path = dir.join("config.toml");
         let config = super::super::config_edit::build_kimi_config_with_hooks("", &hook)
@@ -1287,7 +1206,9 @@ mod registration_tests {
     #[test]
     fn mastracode_checks_flat_top_level_events() {
         let dir = base("mastracode");
-        let hook = dir.join("hooks").join("shepr-agent-state.sh");
+        let hook = dir
+            .join("hooks")
+            .join(super::super::MASTRACODE_HOOK_INSTALL_NAME);
         write_current_hook(IntegrationTarget::Mastracode, &hook);
         let mut document = serde_json::Map::new();
         let timeout_millis = super::super::registration::timeout_millis(super::super::HOOK_TIMEOUT)
@@ -1455,9 +1376,7 @@ mod registration_tests {
                     .expect("managed hook file name")
                     .to_string_lossy()
                     .into_owned();
-                let mut document = read_json(&config_path)
-                    .expect("read config")
-                    .expect("config exists");
+                let mut document = read_test_json(&config_path);
                 let events = match root {
                     HooksRoot::HooksKey => document.get_mut("hooks"),
                     HooksRoot::Document => Some(&mut document),
@@ -1479,6 +1398,17 @@ mod registration_tests {
 
             install(&paths).expect("install");
             assert_eq!(status().state, IntegrationStatusKind::Current, "{target:?}");
+
+            let original = fs::read_to_string(&config_path).expect("installed JSON");
+            let duplicate = original.replacen('{', r#"{"hooks":{},"hooks":{},"#, 1);
+            fs::write(&config_path, &duplicate).expect("duplicate keys");
+            assert!(integration_status(&paths, target).is_err());
+            install(&paths).expect_err("ambiguous document");
+            assert_eq!(
+                fs::read_to_string(&config_path).expect("unchanged"),
+                duplicate
+            );
+            fs::write(&config_path, original).expect("restore JSON");
 
             edit_entries(&|entry| {
                 entry.insert("disabled".to_owned(), serde_json::Value::Bool(true));
@@ -1531,9 +1461,7 @@ mod registration_tests {
                 }),
                 _ => unreachable!("only JSON hook targets are listed"),
             };
-            let mut document = read_json(&config_path)
-                .expect("read config")
-                .expect("config exists");
+            let mut document = read_test_json(&config_path);
             let events = match root {
                 HooksRoot::HooksKey => document.get_mut("hooks"),
                 HooksRoot::Document => Some(&mut document),
@@ -1555,9 +1483,7 @@ mod registration_tests {
 
             install(&paths).expect("reinstall removes stale event registrations");
             assert_eq!(status().state, IntegrationStatusKind::Current, "{target:?}");
-            let document = read_json(&config_path)
-                .expect("read config")
-                .expect("config exists");
+            let document = read_test_json(&config_path);
             let events = match root {
                 HooksRoot::HooksKey => document.get("hooks"),
                 HooksRoot::Document => Some(&document),

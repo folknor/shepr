@@ -259,12 +259,10 @@ struct Browser {
 }
 
 impl Browser {
-    fn interrupt_audio(&mut self) -> Result<()> {
+    fn interrupt_audio(&mut self, error: audio::Failure) -> Result<()> {
         let id = self.recording.take().context("no recording")?.id();
         self.interrupted = Some(id);
-        self.tx.try_send(json!({
-            "type":"voice_error","id":id,"error":"Recording interrupted. Nothing sent."
-        }))?;
+        self.tx.try_send(error.message(id))?;
         Ok(())
     }
 
@@ -278,8 +276,8 @@ impl Browser {
                     return Ok(());
                 }
                 let recording = self.recording.as_mut().context("no recording")?;
-                if recording.push(&data).is_err() {
-                    self.interrupt_audio()?;
+                if let Err(error) = recording.push(&data) {
+                    self.interrupt_audio(error)?;
                 }
                 return Ok(());
             }
@@ -332,19 +330,26 @@ impl Browser {
                 let id = u32::try_from(msg["id"].as_u64().context("missing recording id")?)?;
                 if msg["type"] == "record" {
                     self.interrupted = None;
-                    self.recording = Some(audio::Recording::start(
+                    self.recording = None;
+                    match audio::Recording::start(
                         id,
                         msg["language"] == "en",
                         Arc::clone(&self.models),
                         self.tx.clone(),
-                    ));
+                    ) {
+                        Ok(recording) => self.recording = Some(recording),
+                        Err(error) => {
+                            self.interrupted = Some(id);
+                            self.tx.try_send(error.message(id))?;
+                        }
+                    }
                 } else if self.interrupted == Some(id) {
                     return Ok(());
                 } else if msg["type"] == "stop" {
                     let count = msg["count"].as_u64().context("missing packet count")?;
                     let recording = self.recording.as_mut().context("no recording")?;
-                    if recording.stop(id, count).is_err() {
-                        self.interrupt_audio()?;
+                    if let Err(error) = recording.stop(id, count) {
+                        self.interrupt_audio(error)?;
                     }
                 } else if self.recording.as_ref().is_some_and(|r| r.matches(id)) {
                     self.recording = None;

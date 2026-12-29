@@ -122,14 +122,16 @@ fn is_retained_selection_copy_key(key: &shepr_term::key::TerminalKey) -> bool {
 static CLIPBOARD_READ_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Reads the host clipboard for a modal paste without letting a hung helper stall the client.
-///
-/// Key routing runs on the client's event loop, so a clipboard owner that never answers
-/// (e.g. `xclip -out` against an unresponsive X selection owner) would freeze rendering and
-/// input for every pane. The native reader has no timeout and cannot be cancelled, so it runs
-/// on its own thread. This wrapper waits only until `MODAL_PASTE_CLIPBOARD_TIMEOUT`; an
-/// abandoned read keeps its thread (and helper process) until the helper exits, and later
-/// pastes are skipped immediately until then.
+struct ClipboardReadGuard(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for ClipboardReadGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+// The platform reader owns its helper timeout. Keep the slot until it
+// exits, even if the caller has already abandoned this paste.
 fn read_clipboard_text_bounded() -> Option<String> {
     read_clipboard_text_bounded_with(
         &CLIPBOARD_READ_IN_FLIGHT,
@@ -167,19 +169,22 @@ fn read_clipboard_text_bounded_with(
         );
         return None;
     }
+    let guard = ClipboardReadGuard(in_flight);
     let (sender, receiver) = std::sync::mpsc::sync_channel(CLIPBOARD_RESULT_QUEUE_CAPACITY);
     let spawned = std::thread::Builder::new()
         // Linux exposes at most 15 bytes through `pthread_setname_np`.
         .name("clip-read".into())
         .spawn(move || {
+            // Release the slot before disconnecting the channel on unwind.
+            let reply = sender;
+            let slot = guard;
             let text = read(route);
-            in_flight.store(false, Ordering::Release);
+            drop(slot);
             // The receiver is gone only after the wait below timed out, which already
             // logged the skipped paste; the late text is correctly dropped.
-            sender.send(text).ok();
+            reply.send(text).ok();
         });
     if let Err(error) = spawned {
-        in_flight.store(false, Ordering::Release);
         shepr_platform::structured_log!(WARN, event = clipboard.paste, outcome = Error, %error, "could not start the clipboard reader; paste skipped");
         return None;
     }
@@ -187,7 +192,16 @@ fn read_clipboard_text_bounded_with(
     // compare a clock, so a separate clock seam would duplicate timeout behavior.
     match receiver.recv_timeout(timeout) {
         Ok(text) => text,
-        Err(_) => {
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            shepr_platform::structured_log!(
+                WARN,
+                event = clipboard.paste,
+                outcome = Error,
+                "clipboard reader exited without a result; paste skipped"
+            );
+            None
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             shepr_platform::structured_log!(
                 WARN,
                 event = clipboard.paste,
@@ -1409,6 +1423,19 @@ master = "ctrl+v"
             RawInputEvent::Paste("b".into()),
         ]);
         assert_eq!(small.requests.len(), 1, "small pastes still batch");
+    }
+
+    #[test]
+    fn disconnected_reader_releases_the_paste_slot() {
+        static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let result = read_clipboard_text_bounded_with(
+            &IN_FLIGHT,
+            std::time::Duration::from_secs(5),
+            shepr_platform::ClipboardRoute::Osc52,
+            |_| panic!("reader disconnected"),
+        );
+        assert_eq!(result, None);
+        assert!(!IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

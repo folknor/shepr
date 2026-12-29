@@ -460,6 +460,39 @@ fn send_record(channel: RawFd, record: &[u8; LAUNCH_STATUS_RECORD_BYTES]) -> boo
     usize::try_from(sent).is_ok_and(|sent| sent == record.len())
 }
 
+// Open only in the child so another fork can never inherit the writer.
+// A failed socket, connect or hello leaves only an unconfirmed launch.
+fn child_status_channel(plan: &ChildPlan<'_>) -> RawFd {
+    // SAFETY: socket(2) takes integers and returns a new fd or -1.
+    let status =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if status < 0 {
+        child_exit(EXIT_SETUP_FAILED);
+    }
+    // SAFETY: `plan.address` is the listener's sockaddr_un with its exact
+    // length; connect(2) reads it during the call only.
+    if unsafe {
+        libc::connect(
+            status,
+            std::ptr::from_ref(plan.address).cast(),
+            plan.address_len,
+        )
+    } != 0
+        || !send_record(status, &plan.hello)
+    {
+        child_exit(EXIT_SETUP_FAILED);
+    }
+    status
+}
+
+// Preserve errno before the diagnostic connection changes it. On the normal
+// path keep closing inherited fds before opening the status socket.
+fn early_setup_failed(plan: &ChildPlan<'_>, stage: launch::ChildSetupStage) -> ! {
+    let error = errno();
+    let status = child_status_channel(plan);
+    report_setup_failure(status, stage, error)
+}
+
 /// The forked child. Every call is async-signal-safe and touches only this
 /// process's own state: no allocation, no lock, no destructor, no panic.
 ///
@@ -482,7 +515,7 @@ unsafe fn run_child(plan: &ChildPlan<'_>) -> ! {
     default_action.sa_flags = 0;
     // SAFETY: `default_action.sa_mask` is a live writable sigset_t.
     if unsafe { libc::sigemptyset(&mut default_action.sa_mask) } != 0 {
-        child_exit(EXIT_SETUP_FAILED);
+        early_setup_failed(plan, launch::ChildSetupStage::ResetSignals);
     }
     for signo in 1..=MAX_SIGNAL_NUMBER {
         if matches!(signo, libc::SIGKILL | libc::SIGSTOP) {
@@ -494,43 +527,31 @@ unsafe fn run_child(plan: &ChildPlan<'_>) -> ! {
         if unsafe { libc::sigaction(signo, &default_action, std::ptr::null_mut()) } != 0
             && errno() != libc::EINVAL
         {
-            child_exit(EXIT_SETUP_FAILED);
+            early_setup_failed(plan, launch::ChildSetupStage::ResetSignals);
         }
     }
     for target in 0..=2 {
         // SAFETY: dup2(2) takes two fds; the slave is open in this child.
         if unsafe { libc::dup2(plan.slave, target) } < 0 {
-            child_exit(EXIT_SETUP_FAILED);
+            early_setup_failed(plan, launch::ChildSetupStage::DuplicateSlave);
         }
     }
     if !close_inherited_fds() {
-        child_exit(EXIT_SETUP_FAILED);
+        // The procfs fallback can reject a malformed record without setting errno.
+        let status = child_status_channel(plan);
+        report_setup_failure(status, launch::ChildSetupStage::CloseDescriptors, libc::EIO);
     }
     // New session, then take the PTY (now on stdin) as the controlling
     // terminal so job control and SIGWINCH reach the child.
-    // SAFETY: setsid(2) takes no arguments; TIOCSCTTY on fd 0 takes an integer.
-    if unsafe { libc::setsid() } == -1 || unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } == -1 {
-        child_exit(EXIT_SETUP_FAILED);
+    // SAFETY: setsid(2) takes no arguments.
+    if unsafe { libc::setsid() } == -1 {
+        early_setup_failed(plan, launch::ChildSetupStage::CreateSession);
     }
-    // SAFETY: socket(2) takes integers and returns a new fd or -1.
-    let status =
-        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    if status < 0 {
-        child_exit(EXIT_SETUP_FAILED);
+    // SAFETY: TIOCSCTTY on fd 0 takes an integer.
+    if unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } == -1 {
+        early_setup_failed(plan, launch::ChildSetupStage::TakeTerminal);
     }
-    // SAFETY: `plan.address` is the listener's sockaddr_un with its exact
-    // length; connect(2) reads it during the call only.
-    if unsafe {
-        libc::connect(
-            status,
-            std::ptr::from_ref(plan.address).cast(),
-            plan.address_len,
-        )
-    } != 0
-        || !send_record(status, &plan.hello)
-    {
-        child_exit(EXIT_SETUP_FAILED);
-    }
+    let status = child_status_channel(plan);
     // SAFETY: sigset_t is a plain bit array; sigemptyset sets it.
     let mut empty: libc::sigset_t = unsafe { std::mem::zeroed() };
     // SAFETY: `empty` is a live writable sigset_t.
@@ -593,7 +614,10 @@ unsafe fn run_child(plan: &ChildPlan<'_>) -> ! {
 }
 
 fn child_setup_failed(channel: RawFd, stage: launch::ChildSetupStage) -> ! {
-    let error = errno();
+    report_setup_failure(channel, stage, errno())
+}
+
+fn report_setup_failure(channel: RawFd, stage: launch::ChildSetupStage, error: i32) -> ! {
     let error = if error > 0 { error } else { libc::EIO };
     let record = launch::setup_failed_record(stage, error);
     send_record(channel, &record);
@@ -873,6 +897,17 @@ mod tests {
             String::from_utf8_lossy(&output).contains("shepr-pty-ok"),
             "unexpected pty output: {output:?}"
         );
+    }
+
+    #[test]
+    fn an_executed_program_can_return_the_setup_exit_code() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let _guard = crate::locks::lock_auxiliary(pty_fd_test_lock());
+        let cmd = fixture_command(&[Step::Exit(125)]);
+        let (mut spawned, records) = spawn_and_read_status(&cmd);
+        assert!(matches!(records.as_slice(), [LaunchRecord::ChdirOk { .. }]));
+        let status = spawned.child.wait().expect("wait for child");
+        assert_eq!(status.code(), Some(EXIT_SETUP_FAILED));
     }
 
     #[test]

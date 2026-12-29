@@ -109,6 +109,8 @@ pub(super) struct PaneExitArbiter {
     /// Wakes the publisher. It is the only waiter, and a notification sent
     /// before it waits is kept as a permit, so no decision is missed.
     published: Notify,
+    /// The reader can finish before the watcher or after the child is reaped.
+    pub(super) reader_finished: Notify,
     /// Set with the decision, so a task can poll for the ending without the
     /// lock. The pane's detection task is the only one that waits on
     /// `cancel_wake`, which keeps its notification as a permit.

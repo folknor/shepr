@@ -383,8 +383,11 @@ pub(super) use shepr_platform::publish_file::PublishTarget;
 /// configured session path and remain in its recovery directories.
 ///
 /// With `PublishTarget::CreateOnly` an existing `target` is atomically refused with `AlreadyExists`,
-/// and a published target is withdrawn again when the directory sync fails,
-/// so that mode only ever returns `Published::Durable` or an error.
+/// and that mode only ever returns `Published::Durable` or an error. When the
+/// directory sync fails it tries to withdraw the published target. If that
+/// fails too, the error carries `WithdrawalFailed` and a complete copy, not
+/// known to be durable, stays at `target`. A retry takes another name, and
+/// pruning counts the stray like any other recovery copy.
 /// With `PublishTarget::ReplaceExisting` the target is overwritten, and a completed rename is
 /// kept even when the directory sync then reports an error; that comes back
 /// as `Published::NotDurable`.

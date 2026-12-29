@@ -47,7 +47,7 @@ impl HeadlessServer {
                 Ok(EndpointReply::Master(MasterMessage { id, body })),
             );
             let _sent = tx
-                .send(Completion::new(slot, move |server| {
+                .send(Completion::new(slot, move |server, _| {
                     server.queue_endpoint_reply(client, &message);
                 }))
                 .await;

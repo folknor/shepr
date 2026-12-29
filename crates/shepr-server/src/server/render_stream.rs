@@ -39,6 +39,7 @@ fn warn_surface_encoding_failure(
     );
 }
 
+/// Local invalidation assumes fewer than 2^64 advances per view lifetime.
 /// Moves whenever something every client's projection or surface may depend
 /// on changed (application state, theme, PTY sizes, the client set). A
 /// version, compared against what each client last settled at, so a client

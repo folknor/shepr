@@ -296,11 +296,30 @@ pub struct ProcessHandle {
 
 impl ProcessHandle {
     /// Open a handle on the process that holds `pid` right now. Returns
-    /// `None` if it is absent or a pidfd cannot be opened, without logging:
+    /// `None` if it is absent or a pidfd cannot be opened, with one warning per process:
     /// a `/proc` scan can meet the same resource failure for every process.
     /// A caller that must report why uses [`Self::open_checked`].
     pub fn open(pid: Pid) -> Option<Self> {
-        Self::open_checked(pid).ok().flatten()
+        Self::open_with(pid, Self::open_checked)
+    }
+
+    fn open_with(
+        pid: Pid,
+        open: impl FnOnce(Pid) -> std::io::Result<Option<Self>>,
+    ) -> Option<Self> {
+        static WARNING: std::sync::Once = std::sync::Once::new();
+        match open(pid) {
+            Ok(handle) => handle,
+            Err(error) => {
+                WARNING.call_once(|| {
+                    crate::structured_log!(
+                        WARN, event = process.pidfd_open, outcome = Error, error = %error,
+                        "cannot pin process identity"
+                    );
+                });
+                None
+            }
+        }
     }
 
     /// [`Self::open`] with the failure kept: `Ok(None)` when no process holds
@@ -687,6 +706,16 @@ mod reap_tests {
     use super::*;
     use std::os::fd::AsFd;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn unavailable_pidfd_never_yields_a_process_handle() {
+        let pid = Pid::new(std::process::id()).expect("test pid");
+        for errno in [libc::ENOSYS, libc::EMFILE, libc::EPERM] {
+            let handle =
+                ProcessHandle::open_with(pid, |_| Err(std::io::Error::from_raw_os_error(errno)));
+            assert!(handle.is_none());
+        }
+    }
 
     use shepr_test_support::fixture::{self, Step};
 

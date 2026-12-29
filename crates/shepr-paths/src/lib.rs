@@ -17,7 +17,7 @@ mod layout;
 mod profile;
 
 pub use self::address::ServerAddress;
-pub use self::app_paths::AppPaths;
+pub use self::app_paths::{AppPaths, xdg_runtime_dir_with};
 pub use self::error::PathsError;
 pub use self::layout::{
     BACKUP_DIRECTORY_NAME, BOOT_LOG_FILE_NAME, CLIENT_LOG_FILE_NAME, DATA_DIR_LEASE_FILE_NAME,
@@ -29,10 +29,12 @@ pub use self::layout::{
 };
 pub use self::profile::{BuildProfile, in_own_profile_pane};
 
-/// The integration installer lock directory beneath the XDG state home.
-/// Agent config is shared by build profiles, so this root is shared too.
-pub fn integration_lock_dir(xdg_state_home: &std::path::Path) -> std::path::PathBuf {
-    xdg_state_home
+/// The integration installer lock directory beneath the XDG runtime root.
+/// Agent config is shared by build profiles and by servers with different
+/// state homes, so this root is one per user, and the locks need not outlive
+/// the login.
+pub fn integration_lock_dir(xdg_runtime_dir: &std::path::Path) -> std::path::PathBuf {
+    xdg_runtime_dir
         .join(shepr_core::env::SHARED_APP_DIR_NAME)
         .join("integration-locks")
 }

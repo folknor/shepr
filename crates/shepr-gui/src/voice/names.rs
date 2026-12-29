@@ -120,9 +120,7 @@ impl Desktop {
         if self.voice.names.wake != route {
             self.voice.names.wake = route.clone();
             let prompt = self.refresh(route.as_ref(), cx);
-            self.voice
-                .listener
-                .send(shepr_voice::Command::WakePrompt(prompt));
+            self.voice.listener.wake_prompt(prompt);
         }
     }
     pub(super) fn refresh(&mut self, route: Option<&Route>, cx: &mut Context<'_, Self>) -> String {
@@ -182,9 +180,7 @@ impl Desktop {
                         && !n.cache.iter().any(|r| r.0 == route && r.1 > id)
                     {
                         if n.wake.as_ref() == Some(&route) {
-                            d.voice
-                                .listener
-                                .send(shepr_voice::Command::WakePrompt(vocabulary.clone()));
+                            d.voice.listener.wake_prompt(vocabulary.clone());
                         }
                         n.cache.retain(|r| r.0 != route);
                         n.cache.push_front((route, id, vocabulary));

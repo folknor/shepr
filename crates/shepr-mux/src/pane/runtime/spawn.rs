@@ -23,23 +23,26 @@ pub(super) fn reader_exit_callback(
         // clock-io-ok: timestamp the reader ending, before any closed-terminal grace.
         ended_at: std::time::Instant::now(),
     };
-    Box::new(move |exit| match exit {
-        ReaderExit::ShutdownRequested => {}
-        ReaderExit::Closed => {
-            let closed = ending(PaneEndReason::TerminalClosed);
-            if arbiter.decide_after(closed_grace, closed) {
-                shepr_platform::structured_log!(
-                    WARN, event = pane.exit, outcome = Timeout,
-                    pane = %pane_id,
-                    "pane terminal closed and its child's exit was not reported in time; ending the pane"
-                );
+    Box::new(move |exit| {
+        arbiter.reader_finished.notify_one();
+        match exit {
+            ReaderExit::ShutdownRequested => {}
+            ReaderExit::Closed => {
+                let closed = ending(PaneEndReason::TerminalClosed);
+                if arbiter.decide_after(closed_grace, closed) {
+                    shepr_platform::structured_log!(
+                        WARN, event = pane.exit, outcome = Timeout,
+                        pane = %pane_id,
+                        "pane terminal closed and its child's exit was not reported in time; ending the pane"
+                    );
+                }
             }
-        }
-        ReaderExit::Panicked => {
-            arbiter.decide(ending(PaneEndReason::ReaderPanicked));
-        }
-        ReaderExit::IoFailed => {
-            arbiter.decide(ending(PaneEndReason::ReaderIoFailed));
+            ReaderExit::Panicked => {
+                arbiter.decide(ending(PaneEndReason::ReaderPanicked));
+            }
+            ReaderExit::IoFailed => {
+                arbiter.decide(ending(PaneEndReason::ReaderIoFailed));
+            }
         }
     })
 }

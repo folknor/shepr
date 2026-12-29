@@ -8,11 +8,14 @@ use std::{
     io,
     path::Path,
     process::Stdio,
+    time::Duration,
 };
 use tokio::io::AsyncReadExt;
 
 use super::{Location, process::child};
-use crate::limits::{MASTER_OUTPUT, MASTER_STREAM_LINE};
+use crate::limits::{
+    DEPLOY_EXIT_BYTES, DEPLOY_POLL, DEPLOY_UNREADABLE, MASTER_OUTPUT, MASTER_STREAM_LINE,
+};
 
 fn problem(reason: &str) -> io::Error {
     io::Error::other(reason.to_owned())
@@ -118,6 +121,9 @@ async fn published(loc: &Location, home: &Path, entry: &Deployment) -> io::Resul
     Ok(result.out.trim().into())
 }
 
+// Approval compares checkout status, not file contents. Edits within a
+// dirty tree can pass: deploy builds the published branch and surveys its
+// own plan. Keep the displayed status and the recheck on this same basis.
 async fn tree(loc: &Location, path: &Path) -> io::Result<String> {
     let result = run(
         loc,
@@ -542,27 +548,117 @@ pub(super) async fn publish(
         .spawn()
         .map_err(|_| problem("Could not start deploy supervisor"))?;
     drop(command);
-    progress.send_replace(format!("Deploy of {project} to {target} is running."));
-    let _wait = task.wait().await;
+    progress.send_replace(format!(
+        "Deploy of {project} to {target} is running. Interrupt stops observation only."
+    ));
+    if let Err(error) = task.wait().await {
+        observation_error("wait", record, &error);
+    }
     Ok(observe(record, project, target, progress).await)
 }
 
+fn observation_error(phase: &'static str, record: &Path, error: &io::Error) {
+    shepr_platform::structured_log!(
+        WARN, event = persist.master, outcome = Error,
+        phase = phase, path = %record.display(), error_kind = ?error.kind(),
+        "Cannot observe Master deploy"
+    );
+}
+
+#[derive(Debug, PartialEq)]
+#[expect(
+    variant_size_differences,
+    reason = "one short-lived value per deploy poll; a second enum to save a few bytes buys nothing"
+)]
+enum Observation {
+    Running,
+    Completed(i32),
+    Absent,
+    Unreadable(&'static str, io::ErrorKind),
+}
+
+fn inspect_record(record: &Path) -> Observation {
+    use std::io::Read;
+    match shepr_paths::deploy_running(&record.with_extension("running")) {
+        Ok(true) => return Observation::Running,
+        Ok(false) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Observation::Unreadable("lock", error.kind()),
+    }
+    // Python writes a signed process status and a newline.
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(record.with_extension("exit")).and_then(|file| {
+        file.take(DEPLOY_EXIT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+    });
+    match read {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Observation::Absent,
+        Err(error) => Observation::Unreadable("exit", error.kind()),
+        Ok(count) => std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|_| count <= DEPLOY_EXIT_BYTES)
+            .and_then(|s| s.trim().parse().ok())
+            .map_or(
+                Observation::Unreadable("exit", io::ErrorKind::InvalidData),
+                Observation::Completed,
+            ),
+    }
+}
+
+/// Waits for the outcome. A record that stays unreadable settles as unknown:
+/// Master must not stay busy for good over evidence that may never come, and
+/// an unknown outcome tells the owner to check before any further order.
 pub(super) async fn observe(
     record: &Path,
     project: &str,
     target: &str,
     progress: &tokio::sync::watch::Sender<String>,
 ) -> Event {
-    let lock = record.with_extension("running");
-    if shepr_paths::deploy_running(&lock).unwrap_or(false) {
-        progress.send_replace(format!("Deploy of {project} to {target} is running."));
-        while shepr_paths::deploy_running(&lock).unwrap_or(false) {
-            tokio::time::sleep(crate::limits::DEPLOY_POLL).await;
+    observe_within(record, project, target, progress, DEPLOY_UNREADABLE).await
+}
+
+async fn observe_within(
+    record: &Path,
+    project: &str,
+    target: &str,
+    progress: &tokio::sync::watch::Sender<String>,
+    patience: Duration,
+) -> Event {
+    let mut previous = None;
+    let mut unreadable = Duration::ZERO;
+    let code = loop {
+        let state = inspect_record(record);
+        if let Observation::Unreadable(phase, kind) = state {
+            if unreadable >= patience {
+                observation_error(phase, record, &kind.into());
+                break None;
+            }
+            unreadable += DEPLOY_POLL;
+        } else {
+            unreadable = Duration::ZERO;
         }
-    }
-    let code = std::fs::read_to_string(record.with_extension("exit"))
-        .ok()
-        .and_then(|s| s.trim().parse().ok());
+        if previous.as_ref() != Some(&state) {
+            let message = match state {
+                Observation::Completed(code) => break Some(code),
+                Observation::Absent => {
+                    observation_error("exit", record, &io::ErrorKind::NotFound.into());
+                    break None;
+                }
+                Observation::Running => format!(
+                    "Deploy of {project} to {target} is running. Waiting for exit. Interrupt stops observation only."
+                ),
+                Observation::Unreadable(phase, kind) => {
+                    observation_error(phase, record, &kind.into());
+                    format!(
+                        "Deploy outcome unknown. Cannot read {phase} ({kind}). Checking again. Interrupt stops observation only."
+                    )
+                }
+            };
+            progress.send_replace(message);
+            previous = Some(state);
+        }
+        tokio::time::sleep(DEPLOY_POLL).await;
+    };
     Event::Answer {
         text: format!("Deploy of {project} to {target} {}", outcome(code)),
     }
@@ -643,6 +739,45 @@ mod tests {
         assert!(status_summary(report, "fern (rust) on blue").is_none());
         assert!(status_summary("  service:  running (enabled)\n", heading).is_none());
         assert!(status_summary("fern (rust) on green\n", heading).is_none());
+    }
+
+    #[test]
+    fn exit_record_is_bounded_and_can_recover() {
+        let dir = shepr_test_support::ScratchDir::new("deploy-observation");
+        let record = dir.path().join("attempt");
+        let exit = record.with_extension("exit");
+        assert_eq!(inspect_record(&record), Observation::Absent);
+        for value in ["private-marker", "0                 "] {
+            std::fs::write(&exit, value).expect("exit");
+            assert_eq!(
+                inspect_record(&record),
+                Observation::Unreadable("exit", io::ErrorKind::InvalidData)
+            );
+        }
+        let lock = record.with_extension("running");
+        std::os::unix::fs::symlink("attempt.running", &lock).expect("loop");
+        std::fs::write(&exit, "0\n").expect("exit");
+        assert!(matches!(
+            inspect_record(&record),
+            Observation::Unreadable("lock", _)
+        ));
+        std::fs::remove_file(lock).expect("restore");
+        assert_eq!(inspect_record(&record), Observation::Completed(0));
+    }
+
+    #[tokio::test]
+    async fn a_record_that_stays_unreadable_settles_as_unknown() {
+        let dir = shepr_test_support::ScratchDir::new("deploy-unreadable");
+        let record = dir.path().join("attempt");
+        std::fs::write(record.with_extension("exit"), "private-marker").expect("exit");
+        let (tx, _) = tokio::sync::watch::channel(String::new());
+        let Event::Answer { text } =
+            observe_within(&record, "fern", "green", &tx, Duration::ZERO).await
+        else {
+            panic!("a settled outcome is an answer");
+        };
+        assert!(text.contains("unknown"), "{text}");
+        assert!(!text.contains("private-marker"), "{text}");
     }
 
     #[tokio::test]

@@ -93,7 +93,8 @@ impl std::fmt::Display for PaneId {
 /// owned allocator would sit above this crate and need to be passed through
 /// each layout creation and split path without changing that invariant. Tests
 /// that want fixed ids build them with `from_raw`, and the exhaustion rule
-/// is tested through `alloc_from`.
+/// is tested through `alloc_from`. A per-server counter would still exhaust
+/// at the same point because the daemon serves one server per process.
 static NEXT_PANE_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(FIRST_PANE_ID);
 

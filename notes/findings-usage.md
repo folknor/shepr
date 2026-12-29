@@ -18,6 +18,18 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## USE-026 - Usage worker failures lack direct tests
+
+The end of the scheduler and failed starts are now reported. What remains:
+thread creation failure and cancellation have no direct tests, and scan and read
+attempts are counted apart.
+
+## USE-032 - agy can write an oversized log to disk
+
+Abandoned private homes are now recovered by the next query. What remains: agy's
+own log has no size limit on disk, recovery waits for another query, and
+directories made by older builds are not covered.
+
 ## USE-020 - Several malformed login fields have no stated meaning
 
 Blank account ids are refused. What remains is undecided behaviour that
@@ -140,39 +152,6 @@ and the absence of an event.
   transitions and keep real waits in adapters. Add a brokkr clock rule for usage like the client
   rule. Test the exact batch bound, expiry, grace and jitter without sleeping.
 
-## USE-026 - Worker startup, wake and death are not reported
-
-**Hygiene hunt, usage.**
-
-- UsageWorker::start takes a wake callback but the production caller passes an empty closure.
-  Server snapshots poll every ten seconds, accelerated to one second by an unrelated pending
-  reset and sometimes by reply or announcement boundaries. This also changes agy tick frequency.
-  A dead scheduler leaves the last Arc readable, signal ignores send failure and the server has
-  no liveness check. start_request consumes host spacing even on spawn failure with no health
-  update. Registry loader spawn failure sets only internal health. Use a coalesced change and
-  termination notification with a fallback deadline, propagate admission failures and remove the
-  unused callback if polling remains. Test dropped workers, failed thread creation and
-  independent cadence. Worker and server discovery also duplicate OnUnwind and live-attempt
-  accounting. A shared completion guard with panic and cancellation tests would make this
-  invariant structural.
-
-**Design hunt, usage.**
-
-- In app/usage.rs start_usage_tracking a main worker start failure disables agy and the public tracker too. agy start drops its error with ok(), yet WorkerFailed tells the operator to check the log. service_usage passes an empty wake callback to the worker at construction and polls snapshots, drives a separate agy thread through readings::agy and polls the public tracker. readings::agy both starts work via tick and maps data. Separate pane discovery, independent provider handles, and pure projection. Let each provider publish its own failed or pending state. Either use the worker notification or remove the unused production callback. Keep the anonymous tracker only on the Master host.
-
-## USE-027 - The source list writer can outlive the server's lease
-
-**Hygiene hunt, usage.**
-
-- RegistryWriter serializes writes inside one worker only. Drop sets closed and wakes the
-  detached thread, which takes newest before checking closed. UsageWorker::drop also only sends
-  Shutdown. Neither ties the last publish to server data lease release. Exit can lose a pending
-  save, and an old writer that survives lease release could replace a newer registry. This is a
-  lifecycle risk, not an observed race. Keep the file at shepr-paths' usage_sources_path in
-  server-owned data. Tie commit permission to lease lifetime or explicitly discard pending work
-  at shutdown. Test two writer lifetimes with a blocked publication and no unbounded shutdown
-  wait.
-
 ## USE-028 - agy login selection is spread over markers and flags
 
 **Hygiene hunt, usage.**
@@ -222,20 +201,6 @@ High confidence in the code paths. I would keep agy's process and desktop setup 
   executable once per invocation for each helper, preserve the intentionally narrow environment
   and document prerequisites. Test relative-only PATH, absent helpers and launch failure. Keep
   host utility plumbing in platform.
-
-## USE-032 - The private agy home can be left behind
-
-**Hygiene hunt, usage.**
-
-- agy.rs Home uses pid and wall-clock nanoseconds for a directory under the server runtime. A
-  collision fails the probe. The CLI writes usage.log containing at least an email in the
-  expected format, plus possible files in the private home. read caps later ingestion only. Drop
-  removes the tree on normal paths, but abrupt exit or failed cleanup can leave credentials and
-  personal logs with no recovery path here. Use a shepr-owned private runtime subtree with
-  unique reservations, bounded log capture and stale cleanup under ownership of the runtime.
-  Test interrupted cleanup, collision and oversized log. I found no direct shepr write back to
-  the selected source file, foreign build output or another tool's cache. I did not inspect
-  external CLI side effects.
 
 ## USE-033 - agy identity and errors are parsed from English logs
 

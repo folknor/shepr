@@ -33,6 +33,14 @@ fn captured_directory(result: &CapturedDirectory) -> InstallResult<PathBuf> {
 type CapturedDirectory = Result<PathBuf, std::sync::Arc<super::types::InstallError>>;
 type CapturedEnvPath = Result<Option<PathBuf>, DirectoryError>;
 
+/// Captured besides each agent's own directory override.
+const BASE_VARIABLES: [EnvVar; 4] = [
+    EnvVar::Home,
+    EnvVar::XdgConfigHome,
+    EnvVar::XdgStateHome,
+    EnvVar::XdgRuntimeDir,
+];
+
 #[derive(Clone, Debug)]
 pub(super) struct IntegrationEnvironment {
     paths: HashMap<EnvVar, CapturedEnvPath>,
@@ -40,7 +48,7 @@ pub(super) struct IntegrationEnvironment {
 
 impl IntegrationEnvironment {
     fn capture(read_path: impl Fn(EnvVar) -> io::Result<Option<PathBuf>>) -> Self {
-        let paths = [EnvVar::Home, EnvVar::XdgConfigHome, EnvVar::XdgStateHome]
+        let paths = BASE_VARIABLES
             .into_iter()
             .chain(
                 shepr_agent::AGENTS
@@ -97,7 +105,7 @@ impl IntegrationEnvironment {
 pub struct AgentIntegrationPaths {
     directories: HashMap<IntegrationTarget, CapturedDirectory>,
     opencode_state: CapturedDirectory,
-    config_update_lock_dir: CapturedDirectory,
+    lock_dir: CapturedDirectory,
 }
 
 impl AgentIntegrationPaths {
@@ -121,7 +129,7 @@ impl AgentIntegrationPaths {
         Self {
             directories,
             opencode_state: capture_directory(opencode_state_dir(&environment)),
-            config_update_lock_dir: capture_directory(resolve_config_update_lock_dir(&environment)),
+            lock_dir: capture_directory(resolve_lock_dir(&environment)),
         }
     }
 
@@ -139,17 +147,17 @@ impl AgentIntegrationPaths {
         captured_directory(&self.opencode_state)
     }
 
-    pub(crate) fn config_update_lock_dir(&self) -> InstallResult<PathBuf> {
-        captured_directory(&self.config_update_lock_dir)
+    pub(crate) fn lock_dir(&self) -> InstallResult<PathBuf> {
+        captured_directory(&self.lock_dir)
     }
 }
 
-fn resolve_config_update_lock_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    // Agent configs are shared by dev and release builds. Resolve the shared
-    // installer lock directory from the same environment snapshot.
-    let xdg_state_home =
-        shepr_core::env::xdg_state_home_with(|variable| environment.path(variable))?;
-    Ok(shepr_paths::integration_lock_dir(&xdg_state_home))
+/// The locks of every installed file, in one place per user. Never put them
+/// beside the files: the agents' config directories are often kept in version
+/// control.
+fn resolve_lock_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
+    let xdg_runtime_dir = shepr_paths::xdg_runtime_dir_with(|variable| environment.path(variable))?;
+    Ok(shepr_paths::integration_lock_dir(&xdg_runtime_dir))
 }
 
 pub(super) fn pi_extension_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
@@ -602,18 +610,15 @@ mod tests {
                 .map_err(io::Error::from)
         });
 
-        for variable in [EnvVar::Home, EnvVar::XdgConfigHome, EnvVar::XdgStateHome]
-            .into_iter()
-            .chain(
-                shepr_agent::AGENTS
-                    .iter()
-                    // Only agents with an integration target have a directory
-                    // to install into; another agent's override is never read.
-                    .filter_map(|descriptor| {
-                        descriptor.integration.and(descriptor.config_dir_override)
-                    }),
-            )
-        {
+        for variable in BASE_VARIABLES.into_iter().chain(
+            shepr_agent::AGENTS
+                .iter()
+                // Only agents with an integration target have a directory
+                // to install into; another agent's override is never read.
+                .filter_map(|descriptor| {
+                    descriptor.integration.and(descriptor.config_dir_override)
+                }),
+        ) {
             assert_eq!(reads.borrow().get(&variable), Some(&1), "{variable}");
         }
         for unused in [EnvVar::QoderConfigDir, EnvVar::QwenHome] {

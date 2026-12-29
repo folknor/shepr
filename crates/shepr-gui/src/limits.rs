@@ -56,6 +56,9 @@ pub(crate) const SPEECH_SETUP_POLL: Duration = Duration::from_millis(100);
 /// Saved words and diagnostics at which no new dictation starts. Results of
 /// recordings already underway are always kept.
 pub(crate) const REVIEW_BYTES: usize = 1024 * 1024;
+/// Commands waiting for the listener. It takes them all with each microphone
+/// block, so only a stalled one lets them pile up.
+pub(crate) const LISTENER_COMMANDS: usize = 32;
 pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
 pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);
 

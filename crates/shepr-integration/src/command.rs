@@ -70,10 +70,20 @@ fn registered_command(
 }
 
 pub(super) fn previous_registration(target: Target, command: &str) -> bool {
+    let Ok(directory) = CommandDirectory::new(target) else {
+        return false;
+    };
+    let filename = super::registry::primary_asset_path(target).last().copied();
     target.hook_events().iter().any(|event| {
         let action = event.action.map(shepr_agent::IntegrationHookAction::as_str);
-        CommandDirectory::new(target)
-            .is_ok_and(|directory| registered_command(&directory, action, false) == command)
+        [false, true].into_iter().any(|validate| {
+            let generated = registered_command(&directory, action, validate);
+            (!validate && generated == command)
+                || filename.is_some_and(|name| {
+                    name != super::SHELL_HOOK_INSTALL_NAME
+                        && generated.replace(name, super::SHELL_HOOK_INSTALL_NAME) == command
+                })
+        })
     })
 }
 

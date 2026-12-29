@@ -80,14 +80,22 @@ pub struct ForegroundJob {
 /// effort once a budget is exhausted.
 #[derive(Debug)]
 struct ForegroundScanBudget {
+    partial: bool,
     task_entries: usize,
     child_bytes: usize,
     child_pids: usize,
 }
 
 impl ForegroundScanBudget {
+    fn unavailable(&mut self, error: &std::io::Error) {
+        self.partial = true;
+        // Tasks routinely disappear during enumeration.
+        warn_proc_once(error);
+    }
+
     fn for_probe() -> Self {
         Self {
+            partial: false,
             task_entries: FOREGROUND_TASK_ENTRY_LIMIT,
             child_bytes: FOREGROUND_CHILD_BYTE_LIMIT,
             child_pids: FOREGROUND_CHILD_PID_LIMIT,
@@ -104,9 +112,37 @@ struct ProcGroupMember {
 }
 
 pub fn foreground_job(child_pid: Pid) -> Option<ForegroundJob> {
-    let process_group_id = foreground_process_group_id(child_pid)?;
-    let members = foreground_process_group_members(child_pid, process_group_id)?;
-    foreground_job_from_members(process_group_id, members, process_argv)
+    scan_foreground_job(child_pid).job
+}
+
+/// A partial tree walk can miss a wrapper child even when the leader is visible.
+/// A complete walk still races process exit and does not guarantee readable argv.
+#[derive(Debug)]
+pub struct ForegroundScan {
+    pub job: Option<ForegroundJob>,
+    pub partial: bool,
+}
+
+pub fn scan_foreground_job(child_pid: Pid) -> ForegroundScan {
+    let Ok(shell) = ProcStat::read(child_pid).inspect_err(warn_proc_once) else {
+        return ForegroundScan {
+            job: None,
+            partial: true,
+        };
+    };
+    let mut partial = false;
+    let job = shell.foreground_group.and_then(|group| {
+        let members = foreground_process_group_members_from(
+            child_pid,
+            group,
+            process_task_ids,
+            process_task_children,
+            live_process_group_member,
+            &mut partial,
+        )?;
+        foreground_job_from_members(group, members, process_argv)
+    });
+    ForegroundScan { job, partial }
 }
 
 /// Find live descendants of the pane shell that are in its session but in
@@ -125,8 +161,13 @@ pub fn background_processes(
     let Ok(shell) = ProcStat::read(child_pid) else {
         return Vec::new();
     };
-    process_tree_pids([child_pid], process_task_ids, process_task_children)
-        .into_iter()
+    let pids = process_tree_pids(
+        [child_pid],
+        process_task_ids,
+        process_task_children,
+        &mut false,
+    );
+    pids.into_iter()
         .filter_map(|pid| {
             if pid == child_pid {
                 return None;
@@ -201,25 +242,13 @@ fn foreground_job_from_members(
     })
 }
 
-fn foreground_process_group_members(
-    child_pid: Pid,
-    process_group_id: Pgid,
-) -> Option<Vec<ProcGroupMember>> {
-    foreground_process_group_members_from(
-        child_pid,
-        process_group_id,
-        process_task_ids,
-        process_task_children,
-        live_process_group_member,
-    )
-}
-
 fn foreground_process_group_members_from(
     child_pid: Pid,
     process_group_id: Pgid,
     task_ids: impl FnMut(Pid, &mut ForegroundScanBudget) -> Vec<Pid>,
     task_children: impl FnMut(Pid, Pid, &mut ForegroundScanBudget) -> Vec<Pid>,
     mut live_member: impl FnMut(Pgid, Pid) -> Option<ProcGroupMember>,
+    partial: &mut bool,
 ) -> Option<Vec<ProcGroupMember>> {
     // The leader is passed first; `process_tree_pids` advances both roots round-robin
     // so a truncated scan cannot let the pane shell's unrelated descendants starve
@@ -228,6 +257,7 @@ fn foreground_process_group_members_from(
         [process_group_id.leader_pid(), child_pid],
         task_ids,
         task_children,
+        partial,
     )
     .into_iter()
     .filter_map(|pid| live_member(process_group_id, pid))
@@ -240,6 +270,7 @@ fn process_tree_pids(
     roots: impl IntoIterator<Item = Pid>,
     mut task_ids: impl FnMut(Pid, &mut ForegroundScanBudget) -> Vec<Pid>,
     mut task_children: impl FnMut(Pid, Pid, &mut ForegroundScanBudget) -> Vec<Pid>,
+    partial: &mut bool,
 ) -> Vec<Pid> {
     // Keep one breadth-first frontier with its own work budget per root, so a large
     // expansion on one side cannot consume the other side's allowance. Frontier turns
@@ -265,12 +296,13 @@ fn process_tree_pids(
     loop {
         let mut progressed = false;
         for frontier in &mut frontiers {
-            if pids.len() >= FOREGROUND_TREE_SCAN_LIMIT {
-                return pids;
-            }
             let Some(pid) = frontier.pending.pop_front() else {
                 continue;
             };
+            if pids.len() >= FOREGROUND_TREE_SCAN_LIMIT {
+                *partial = true;
+                return pids;
+            }
             progressed = true;
             pids.push(pid);
             for tid in task_ids(pid, &mut frontier.budget) {
@@ -282,21 +314,42 @@ fn process_tree_pids(
             }
         }
         if !progressed {
+            *partial = frontiers.iter().any(|frontier| frontier.budget.partial);
             return pids;
         }
     }
 }
 
+fn warn_proc_once(error: &std::io::Error) {
+    // Both say that the process ended between two reads.
+    if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) {
+        return;
+    }
+    static WARNING: std::sync::Once = std::sync::Once::new();
+    WARNING.call_once(|| {
+        crate::structured_log!(
+            WARN, event = process.scan, outcome = Error, error = %error,
+            "procfs task enumeration incomplete"
+        );
+    });
+}
+
 fn process_task_ids(pid: Pid, budget: &mut ForegroundScanBudget) -> Vec<Pid> {
     let mut ids = Vec::new();
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .inspect_err(|error| budget.unavailable(error))
+    else {
         return ids;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
         if budget.task_entries == 0 {
+            budget.partial = true;
             break;
         }
         budget.task_entries -= 1;
+        let Ok(entry) = entry.inspect_err(|error| budget.unavailable(error)) else {
+            continue;
+        };
         if let Some(tid) = crate::process::numeric_file_name(&entry) {
             ids.push(tid);
         }
@@ -306,9 +359,12 @@ fn process_task_ids(pid: Pid, budget: &mut ForegroundScanBudget) -> Vec<Pid> {
 
 fn process_task_children(pid: Pid, tid: Pid, budget: &mut ForegroundScanBudget) -> Vec<Pid> {
     if budget.child_bytes == 0 || budget.child_pids == 0 {
+        budget.partial = true;
         return Vec::new();
     }
-    let Ok(file) = std::fs::File::open(format!("/proc/{pid}/task/{tid}/children")) else {
+    let Ok(file) = std::fs::File::open(format!("/proc/{pid}/task/{tid}/children"))
+        .inspect_err(|error| budget.unavailable(error))
+    else {
         return Vec::new();
     };
     read_bounded_pid_list(file, budget)
@@ -332,7 +388,10 @@ fn read_bounded_pid_list(mut reader: impl Read, budget: &mut ForegroundScanBudge
             }
             Ok(bytes_read) => bytes_read,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return pids,
+            Err(error) => {
+                budget.unavailable(&error);
+                return pids;
+            }
         };
         budget.child_bytes -= bytes_read;
         for &byte in &buffer[..bytes_read] {
@@ -342,11 +401,13 @@ fn read_bounded_pid_list(mut reader: impl Read, budget: &mut ForegroundScanBudge
             }
             push_pid_token(&mut pids, &mut token, budget);
             if budget.child_pids == 0 {
+                budget.partial = true;
                 return pids;
             }
         }
     }
 
+    budget.partial = true;
     // The byte budget ran out mid-stream: drop the trailing token in case the read
     // truncated it.
     pids
@@ -449,8 +510,23 @@ fn parse_process_argv(bytes: &[u8]) -> Option<Vec<String>> {
 /// Get the current working directory of a process.
 /// Uses the `/proc/<pid>/cwd` symlink. An unlinked cwd is unavailable.
 pub fn process_cwd(pid: Pid) -> Option<PathBuf> {
-    let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-    strip_proc_deleted_suffix(&path).is_none().then_some(path)
+    let link = format!("/proc/{pid}/cwd");
+    cwd_from_link(Path::new(&link))
+}
+
+fn cwd_from_link(link: &Path) -> Option<PathBuf> {
+    let path = std::fs::read_link(link).ok()?;
+    if strip_proc_deleted_suffix(&path).is_some() {
+        // A literal suffix is legal. A namesake of an unlinked cwd cannot
+        // identify it, so compare both directory identities before accepting.
+        use std::os::unix::fs::MetadataExt;
+        let cwd = std::fs::metadata(link).ok()?;
+        let named = std::fs::metadata(&path).ok()?;
+        if (cwd.dev(), cwd.ino()) != (named.dev(), named.ino()) {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 #[cfg(test)]
@@ -483,6 +559,7 @@ fn foreground_process_group_members_with(
                 .collect()
         },
         |group, pid| live_member(group.get(), pid.get()),
+        &mut false,
     )
 }
 

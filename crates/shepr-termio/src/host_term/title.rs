@@ -37,7 +37,7 @@ fn osc52_sequence(bytes: &[u8]) -> String {
 /// terminal on the user's machine. Some terminals still only honor BEL-
 /// terminated writes, so OSC 52 uses BEL here.
 ///
-/// `Ok` means the native tool took the bytes or the OSC 52 sequence was
+/// `Ok` says whether the native tool took the bytes or the OSC 52 sequence was
 /// written and flushed to the host terminal (whether the terminal honours
 /// OSC 52 cannot be observed). `Err` means the copy did not happen; the caller
 /// logs it with its own context. Clipboard bytes may contain private text, so
@@ -46,11 +46,20 @@ pub fn write_clipboard_bytes<W: Write>(
     bytes: &[u8],
     route: shepr_platform::ClipboardRoute,
     writer: &mut W,
-) -> io::Result<()> {
+) -> io::Result<ClipboardCarrier> {
     if route.write_with_helpers(bytes) {
-        return Ok(());
+        return Ok(ClipboardCarrier::Helper);
     }
-    write_osc52(bytes, writer)
+    write_osc52(bytes, writer)?;
+    Ok(ClipboardCarrier::Terminal)
+}
+
+/// What a copy was handed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardCarrier {
+    Helper,
+    /// OSC 52 in the host terminal, which may ignore it.
+    Terminal,
 }
 
 fn write_osc52<W: Write>(bytes: &[u8], writer: &mut W) -> io::Result<()> {

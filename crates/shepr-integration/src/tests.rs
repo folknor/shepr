@@ -266,7 +266,7 @@ fn extension_aliases_block_both_installers_even_before_extensions_exist() {
 }
 
 #[test]
-fn aliased_hook_directories_refuse_both_reporters() {
+fn aliased_hook_directories_keep_distinct_reporters() {
     let env = IsolatedEnv::new();
     let base = unique_base(&env);
     let claude = base.join("claude");
@@ -277,21 +277,51 @@ fn aliased_hook_directories_refuse_both_reporters() {
     fs::create_dir_all(&copilot).expect("create Copilot");
     std::os::unix::fs::symlink(claude.join("hooks"), copilot.join("hooks")).expect("alias hooks");
     for target in [Target::Claude, Target::Copilot] {
-        let error = install_target_for_test(target)
-            .expect_err("shared reporter")
-            .to_string();
-        assert!(
-            error.contains("claude") && error.contains("copilot"),
-            "{error}"
-        );
+        install_target_for_test(target).expect("distinct reporters");
     }
-    assert!(
-        !claude
-            .join("hooks")
-            .join(CLAUDE_HOOK_INSTALL_NAME)
-            .try_exists()
-            .expect("stat hook")
+    let hooks = claude.join("hooks");
+    assert_eq!(
+        fs::read(hooks.join(CLAUDE_HOOK_INSTALL_NAME)).expect("Claude"),
+        CLAUDE_HOOK_ASSET.as_bytes()
     );
+    assert_eq!(
+        fs::read(hooks.join(COPILOT_HOOK_INSTALL_NAME)).expect("Copilot"),
+        COPILOT_HOOK_ASSET.as_bytes()
+    );
+}
+
+#[test]
+fn busy_reporter_preserves_settings_and_retry_repairs_partial_install() {
+    let env = IsolatedEnv::new();
+    let dir = unique_base(&env).join("copilot");
+    env.set(EnvVar::CopilotHome, &dir);
+    let hooks = dir.join("hooks");
+    fs::create_dir_all(&hooks).expect("create hooks");
+    let path = hooks.join(COPILOT_HOOK_INSTALL_NAME);
+    let settings = dir.join(COPILOT_SETTINGS_NAME);
+    let owner = r#"{"hooks":{"SessionStart":[{"command":"echo keep"}]}}"#;
+    fs::write(&settings, owner).expect("owner settings");
+    let guard = super::config_file::lock_target(&path, &AgentIntegrationPaths::resolve())
+        .expect("other publisher");
+    assert!(install_target_for_test(Target::Copilot).is_err());
+    assert_eq!(fs::read_to_string(&settings).expect("unchanged"), owner);
+    assert!(!path.try_exists().expect("stat reporter"));
+    drop(guard);
+
+    // Simulate an exit after the script rename and before settings publication.
+    fs::write(&path, COPILOT_HOOK_ASSET).expect("published reporter");
+    install_target_for_test(Target::Copilot).expect("repair registration");
+    let current = fs::read_to_string(&settings).expect("updated settings");
+    assert!(current.contains("echo keep"));
+    assert!(current.contains(COPILOT_HOOK_INSTALL_NAME));
+
+    let previous = current.replace(COPILOT_HOOK_INSTALL_NAME, SHELL_HOOK_INSTALL_NAME);
+    fs::write(&settings, previous).expect("earlier registration");
+    install_target_for_test(Target::Copilot).expect("upgrade registration");
+    let updated = fs::read_to_string(&settings).expect("upgraded settings");
+    assert!(updated.contains("echo keep"));
+    assert!(!updated.contains(SHELL_HOOK_INSTALL_NAME));
+    assert!(updated.contains(COPILOT_HOOK_INSTALL_NAME));
 }
 
 #[test]
@@ -2592,7 +2622,7 @@ fn install_grok_writes_hook_and_config() {
     assert_eq!(session_start.len(), 1);
     let command = grok_session_command(&config);
     assert!(command.starts_with("hook_dir="));
-    assert!(command.contains("shepr-agent-state.sh"));
+    assert!(command.contains(GROK_HOOK_INSTALL_NAME));
     assert!(command.ends_with(" session"));
 }
 

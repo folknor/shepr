@@ -281,6 +281,24 @@ impl Sender {
 }
 
 impl Receiver {
+    fn discard(&self, action: Action, updates: &watch::Sender<Display>) {
+        // The old surface is gone. Its receipts and releases have no
+        // destination. Reattach carries current geometry and visibility.
+        if action.kept()
+            || action.motion().is_some()
+            || matches!(action, Action::Dispatch(WindowAction::Drawn(_)))
+        {
+            return;
+        }
+        if let Action::Speech(_, _, _, reply) = action {
+            let _result = reply.send(SpeechReply::Refused);
+        }
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.refused = true;
+        }
+        updates.send_modify(|_| {});
+    }
+
     fn pop(&self) -> Option<Action> {
         let mut q = self.queue.lock().ok()?;
         let action = q.items.pop_front()?;
@@ -350,6 +368,7 @@ fn connect(
     // parks that supervisor until the operator chooses Log in.
     let machines = config.machines();
     let mut connectors = shepr_client::admitted_connectors(config)?;
+    let mut panes = Panes::Visible;
     let mut closed = false;
     let restart = shepr_client::offer_local_restart(
         config.paths(),
@@ -372,7 +391,8 @@ fn connect(
                         closed = true;
                         return RestartDecision::Keep;
                     }
-                    Some(_) => {}
+                    Some(Action::Panes(next)) => panes = next,
+                    Some(action) => actions.discard(action, updates),
                 }
             }
         }),
@@ -398,7 +418,6 @@ fn connect(
         .enable_all()
         .build()?;
     let guard = runtime.enter();
-    let mut panes = Panes::Visible;
     // Only the first launch may offer a restart or ensure a server. A
     // local-only retry acquires a new surface on an existing socket.
     let result = loop {
@@ -418,7 +437,7 @@ fn connect(
             Err(error) if !machines.is_empty() => break Err(error),
             Err(error) => {
                 updates.send_modify(|d| d.offline(error.to_string(), true));
-                let Some(next) = wait_for_reattach(&mut actions) else {
+                let Some(next) = wait_for_reattach(&mut actions, updates) else {
                     break Ok(());
                 };
                 (grid, panes) = next;
@@ -433,12 +452,15 @@ fn connect(
 
 // Drop queued input from the lost connection. Only the operator may
 // request another attach, and closing the window cancels the wait.
-fn wait_for_reattach(actions: &mut Receiver) -> Option<(HostGeometry, Panes)> {
+fn wait_for_reattach(
+    actions: &mut Receiver,
+    updates: &watch::Sender<Display>,
+) -> Option<(HostGeometry, Panes)> {
     loop {
         match actions.blocking_recv() {
             Some(Action::Reattach(grid, panes)) => return Some((grid, panes)),
             Some(Action::Close) | None => return None,
-            Some(_) => {}
+            Some(action) => actions.discard(action, updates),
         }
     }
 }
@@ -573,7 +595,8 @@ async fn drive(
                     return Ok(Some((grid, panes)));
                 }
                 Some(Action::Close) | None => return Ok(None),
-                Some(_) => {}
+                Some(Action::Panes(_)) => {}
+                Some(action) => actions.discard(action, updates),
             },
             update = session.next_update() => {
                 let Some(update) = update? else { return Ok(None); };
@@ -830,10 +853,24 @@ mod recovery_tests {
     }
 
     #[test]
+    fn disconnected_input_sets_the_window_warning() {
+        let (tx, mut rx) = channel();
+        let (updates, display) = watch::channel(Display::default());
+        tx.send(Action::Decide("old".into(), RestartDecision::Keep))
+            .expect("decision");
+        tx.send(Action::Close).expect("close");
+        assert!(wait_for_reattach(&mut rx, &updates).is_none());
+        assert!(tx.refused());
+        assert!(display.has_changed().expect("notification"));
+    }
+
+    #[test]
     fn queued_input_cannot_authorize_an_attach() {
         let (tx, mut rx) = channel();
         tx.send(Action::Panes(Panes::Visible)).expect("visibility");
         tx.send(Action::Close).expect("close");
-        assert!(wait_for_reattach(&mut rx).is_none());
+        let (updates, _display) = watch::channel(Display::default());
+        assert!(wait_for_reattach(&mut rx, &updates).is_none());
+        assert!(!tx.refused());
     }
 }

@@ -27,5 +27,8 @@ pub(super) enum ClientLoopEvent {
         error: std::io::Error,
     },
     EndpointSupervisor(endpoint::EndpointSupervisorEvent),
+    /// The clipboard writer sent the user's copy to the host terminal because
+    /// none of this package's helpers took it.
+    CopyUnassisted(&'static str),
     Timer,
 }

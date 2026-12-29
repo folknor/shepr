@@ -11,10 +11,9 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 pub enum Durability {
     /// Sync the contents, but do not sync the containing directory.
     FileOnly,
-    /// Keep a published replacement and report uncertain crash durability.
+    /// Sync the directory. On failure keep replacements and attempt to
+    /// withdraw exclusive creates, whose name was previously absent.
     Directory,
-    /// Withdraw a newly published, exclusively named file if directory sync fails.
-    DirectoryOrWithdraw,
 }
 
 /// What publication does with a target that already exists.
@@ -43,6 +42,26 @@ pub enum Published {
     Durable,
     NotDurable(io::Error),
 }
+
+/// Downcast the inner error of an exclusive create to this type when the
+/// target may still be visible after a directory sync failure.
+#[derive(Debug)]
+pub struct WithdrawalFailed {
+    pub sync: io::Error,
+    pub unlink: io::Error,
+}
+
+impl std::fmt::Display for WithdrawalFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "directory sync failed: {}. Target may still be visible, withdrawal failed: {}",
+            self.sync, self.unlink
+        )
+    }
+}
+
+impl std::error::Error for WithdrawalFailed {}
 
 /// A fully written, synced file awaiting atomic publication. Dropping it
 /// removes its staging name. Callers may perform their own conflict check
@@ -104,14 +123,6 @@ impl PreparedFile {
         source: &mut impl io::Read,
         options: &PublishOptions<'_>,
     ) -> io::Result<Self> {
-        if options.existing == PublishTarget::ReplaceExisting
-            && matches!(options.durability, Durability::DirectoryOrWithdraw)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "withdrawal requires exclusive publication",
-            ));
-        }
         let output = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -160,6 +171,14 @@ impl PreparedFile {
         self,
         sync: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<Published> {
+        self.commit_with(sync, |path| fs::remove_file(path))
+    }
+
+    fn commit_with(
+        self,
+        sync: impl FnOnce(&Path) -> io::Result<()>,
+        withdraw: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Published> {
         match fs::symlink_metadata(&self.target) {
             Ok(_) if self.existing == PublishTarget::CreateOnly => {
                 return Err(io::Error::new(
@@ -191,8 +210,20 @@ impl PreparedFile {
         }
         match sync(parent(&self.target)) {
             Ok(()) => Ok(Published::Durable),
-            Err(error) if matches!(self.durability, Durability::DirectoryOrWithdraw) => {
-                cleanup(&self.target);
+            Err(error) if self.existing == PublishTarget::CreateOnly => {
+                if let Err(unlink) = withdraw(&self.target)
+                    && unlink.kind() != io::ErrorKind::NotFound
+                {
+                    // Keep the kind of the sync error, by which callers decide
+                    // whether a retry can help.
+                    return Err(io::Error::new(
+                        error.kind(),
+                        WithdrawalFailed {
+                            sync: error,
+                            unlink,
+                        },
+                    ));
+                }
                 Err(error)
             }
             Err(error) => Ok(Published::NotDurable(error)),
@@ -208,7 +239,7 @@ impl Drop for PreparedFile {
 
 /// Prepares a private publication with the shared session and metadata-cache
 /// policy: new files use `mode`, replacements use rename and keep a completed
-/// publish if the directory sync fails, and exclusive creates are withdrawn
+/// publish if the directory sync fails, and exclusive creates attempt withdrawal
 /// if that sync fails. The final target component must be absent or regular.
 ///
 /// Use [`publish_private`] when no work is needed between staging and commit.
@@ -218,17 +249,13 @@ pub fn prepare_private(
     mode: u32,
     existing: PublishTarget,
 ) -> io::Result<PreparedFile> {
-    let durability = match existing {
-        PublishTarget::ReplaceExisting => Durability::Directory,
-        PublishTarget::CreateOnly => Durability::DirectoryOrWithdraw,
-    };
     PreparedFile::prepare(
         target,
         source,
         &PublishOptions {
             preserve_metadata_from: None,
             refuse_symlink_target: true,
-            durability,
+            durability: Durability::Directory,
             existing,
             mode,
         },
@@ -378,7 +405,7 @@ mod tests {
         let prepared = prepare(
             &target,
             b"new",
-            &options(Durability::DirectoryOrWithdraw, PublishTarget::CreateOnly),
+            &options(Durability::Directory, PublishTarget::CreateOnly),
         );
         let error = prepared
             .commit_with_directory_sync(|_| Err(io::Error::other("sync failed")))
@@ -433,20 +460,28 @@ mod tests {
     }
 
     #[test]
-    fn withdrawal_requires_exclusive_publication() {
-        let scratch = shepr_test_support::ScratchDir::new("publish-withdraw-replace");
+    fn failed_withdrawal_reports_both_failures_and_possible_visibility() {
+        let scratch = shepr_test_support::ScratchDir::new("publish-visible");
         let target = scratch.path().join("target");
-        let Err(error) = PreparedFile::prepare(
+        let prepared = prepare(
             &target,
-            &mut &b"x"[..],
-            &options(
-                Durability::DirectoryOrWithdraw,
-                PublishTarget::ReplaceExisting,
-            ),
-        ) else {
-            panic!("withdrawal and replacement conflict");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            b"new",
+            &options(Durability::Directory, PublishTarget::CreateOnly),
+        );
+        let error = prepared
+            .commit_with(
+                |_| Err(io::Error::new(io::ErrorKind::StorageFull, "sync failed")),
+                |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            )
+            .expect_err("withdrawal failed");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let failure = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<WithdrawalFailed>())
+            .expect("possibly visible");
+        assert_eq!(failure.sync.to_string(), "sync failed");
+        assert_eq!(failure.unlink.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(target).expect("visible"), b"new");
     }
 
     #[test]

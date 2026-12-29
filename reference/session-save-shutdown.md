@@ -31,6 +31,13 @@ has already replaced the old one. The first save of a boot also syncs every
 directory above the session file that it can open, since an earlier start may
 have created some of them. Later saves sync only the file's own directory.
 
+Periodic snapshots copy the full file when due. The interval also applies to
+clears. A changed previous layout takes priority over its replacement. Only
+workspace count, ordered split trees, directions, ratios and public pane
+numbers distinguish layouts. Replacing a workspace with the same shape and
+numbers or changing names, directories or agent sessions alone can leave
+snapshot history unchanged indefinitely.
+
 An existing session file that could not be loaded is never replaced before its
 backup is durable. A backup failure that can pass, such as exhausted
 descriptors or a full disk, fails that save and is retried like any other write
@@ -148,6 +155,14 @@ Shutdown signals the master worker before client flushes. After the
 final workspace save and pane teardown, retirement joins the master
 before releasing the shared data lease. That wait has no deadline if
 history storage or process creation stalls.
+
+Usage tracking then stops. A write of the remembered usage sources that is
+already running gets `USAGE_WRITER_WAIT` in
+`crates/shepr-server/src/limits.rs` to finish before the lease is released. A
+set still waiting to be written is dropped, since its directories are
+discovered again. A write that stalls past the bound is logged and keeps its
+own lock beside the file, so a successor can read the last complete file but
+cannot replace it at the same time.
 
 The session writer is retired after pane teardown. Retirement drains queued
 work, joins the persister thread, and releases the data-directory lease. The

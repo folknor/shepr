@@ -211,6 +211,8 @@ impl Effects {
                     // `text` is already decoded valid UTF-8, so `len()` is
                     // the decoded OSC 52 store size in bytes. Keep only that
                     // count for the pane's diagnostic; never retain the text.
+                    // The drop is deliberate, logged and documented for the
+                    // user, with no notice in the client.
                     self.dropped_clipboard_store_sizes
                         .push(ClipboardStoreSize::Exact(text.len()));
                 }

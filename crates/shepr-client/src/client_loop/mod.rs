@@ -222,6 +222,12 @@ where
                 generation,
                 error,
             } => self.handle_server_disconnected(&endpoint_id, generation, &error),
+            ClientLoopEvent::CopyUnassisted(package) => {
+                if self.state.shell.copy_unassisted(package) {
+                    self.state.mark_chrome_dirty();
+                }
+                Ok(ClientLoopAction::NextEvent)
+            }
             ClientLoopEvent::Timer => self.handle_timer(now),
         }?;
         if action == ClientLoopAction::NextEvent {
@@ -528,6 +534,21 @@ mod client_timer_tests {
                 .expect("quit event is handled"),
             ClientLoopAction::Exit
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_no_helper_took_shows_a_notice() {
+        let (mut client_loop, _event_tx) = test_client_loop(endpoint::EndpointRegistry::empty());
+        client_loop
+            .handle_event(
+                ClientLoopEvent::CopyUnassisted("wl-clipboard"),
+                Instant::now(),
+            )
+            .expect("the report is handled");
+        assert_eq!(
+            client_loop.state.shell.visible_notice_title(),
+            Some("No clipboard helper took the copy")
+        );
     }
 
     #[test]

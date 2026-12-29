@@ -18,6 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## WEB-034 - A lost end of a phone recording shows only as a timeout
+
+Recording failures now carry their own codes. What remains: when the last answer
+is lost the page learns it from a timeout or a disconnect, and a model call that
+stalls keeps the service's only recording slot, because `shepr-voice` cannot
+cancel a load or a decode.
+
 ## WEB-025 - A full outgoing queue still ends the phone's connection
 
 Admission is now separate for Master and fleet requests, with refusals shown.
@@ -166,22 +173,6 @@ High confidence. pcm.js integrates at 16000, audio.js budgets 120 * 16000 and se
   cold buffering. Test a delayed fake loader. The ready message currently
   has no behavior beyond validation and consuming queue capacity.
 
-## WEB-032 - Model loads repeat and ignore cancellation
-
-**Hygiene hunt, web-chat.**
-
-- audio.rs Models::load holds a std mutex across environment resolution,
-  verification and model load. Failure leaves None, so concurrent callers
-  can repeat expensive failures serially. Every record spawns a blocking task
-  even when replacing another. Drop cancels Control but a worker waiting to
-  load can still start a session, send ready and drain buffered PCM before
-  noticing cancellation. push does not consult Control. The blocking task
-  pool and model memory are shared with Master requests. Use a supervised
-  single load per attempt with bounded admission, cancellation before setup
-  and between blocks, and explicit per-service recording concurrency.
-  Exercise repeated record/cancel and load failure with a held fake loader.
-  Keep retry on a later deliberate recording.
-
 ## WEB-033 - The model folder is resolved by several programs
 
 **Hygiene hunt, web-chat.**
@@ -200,44 +191,6 @@ High confidence. pcm.js integrates at 16000, audio.js budgets 120 * 16000 and se
 **Design hunt, web-chat.**
 
 Language travels from a button's display text through a string comparison in main.rs to an english bool in Recording::start. Missing or misspelled language silently selects Norwegian. Use a two-case wire language mapped once to shepr_voice::Language. Keep the label separate from the selection. audio.rs Models::load and shepr-gui/src/voice/worker.rs also independently select rost/models under the config home. Put the default model location next to Voice::load while keeping caching and microphone policy per host.
-
-## WEB-034 - Phone audio failures share one message
-
-**Hygiene hunt, web-chat.**
-
-- audio.rs collapses all errors to one voice_error. A worker that exits on
-  load failure drops the receiver, so a following packet may instead cause
-  "audio stalled" and a socket close before that message reaches the page.
-  audio.js catches context, worklet, device and setup exceptions as a
-  permission problem. release ignores close rejection. Distinguish setup,
-  stream gap, overload, decoder and teardown failures by safe codes and
-  recording id, let a failed recording drain or reject just its own packets
-  and test each code. Preview loss on a full outbox is explicitly acceptable
-  for tentative text. Final delivery failures need a terminal outcome.
-
-## WEB-035 - Dictation ends at three different points
-
-**Hygiene hunt, web-chat.**
-
-- Both audio.js and fleet.js write the pane microphone's disabled state.
-  release() can re-enable it while correction is being abandoned. Master
-  and pane have separate correction holders sharing a single review field.
-  In particular app.js abort calls voice.cancel before panes.hide and the
-  visibility handlers are installed in separate modules. Make a recording
-  own setup, capture, flushing, correction and review transitions through
-  one terminal result. Test cancel, switch, page hide, close and late
-  responses at each step. I found identity checks on current and correction
-  and no direct send from a canceled preview.
-
-**Design hunt, web-chat.**
-
-*Dictation has three different end points*
-
-High confidence. audio.js receive calls clear before r.finish. That ends microphone ownership, clears the busy signal and hides Cancel. app.js and fleet.js then start separate correction operations. Each has its own serial, pinned target, timeout of one second, late-result suppression, fallback and review path. fleet.rs Browser::lookup has one anonymous (sequence, id, optional view) tuple for both. The JS sides agree on the timeout and fallback today. They disagree on what a changed draft means.
-
-- Master draft.oninput advances navigation and checks the recording. Pane editor.oninput only updates the draft map and button. fleet.js target embeds the current editor string and takeover count. Editing and clearing the pane draft between checks, especially during the correction wait, recreates the original token. deliver can now send dictation directly instead of holding it for review. A changed and restored Master draft invalidates the operation.
-
-- audio.js review uses a single textarea and a boolean master. The distinction matters because only a Master transcript can be added to its draft. Carry a destination through capture, final, correction, dispatch and review. A recording id, a monotonically changing draft generation, and either a displayed conversation revision or a pane view and takeover generation should identify one delivery. Share the correction and timeout transition. Let the destination decide append, submit, decide or review. End microphone capture promptly on Stop. Keep cancellation and busy state explicit through the last cancellable stage, and separate unknown delivery after dispatch.
 
 ## WEB-036 - Observer setup blocks the service's only thread
 

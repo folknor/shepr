@@ -94,7 +94,10 @@ fn with_notice<T>(
             output,
             "A running deploy will continue after shepr stops. Reopen Master to check its result."
         ),
-        Err(_) => writeln!(output, "Could not determine whether a deploy is running."),
+        Err(error) => writeln!(
+            output,
+            "Could not determine whether a deploy is running: {error}. A running deploy continues after shepr stops."
+        ),
     };
     drop(output);
     (stop(), notice.map_err(super::CliError::Io))
@@ -226,6 +229,12 @@ mod tests {
         std::fs::create_dir_all(&master).expect("master");
         std::os::unix::fs::symlink("missing", master.join("deploy-test.running")).expect("link");
         assert!(running_deploy(&master).is_err());
+        let mut warning = Vec::new();
+        let (result, written) = with_notice(&paths, &mut warning, || 7);
+        assert_eq!(result, 7);
+        written.expect("warning");
+        let warning = String::from_utf8(warning).expect("UTF-8");
+        assert!(warning.contains("Could not determine"), "{warning}");
         let broken: &mut [u8] = &mut [];
         let (result, warning) = with_notice(&paths, broken, || 7);
         assert_eq!(result, 7);

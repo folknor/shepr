@@ -8,10 +8,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::failure::{
-    REMAPPED_REMOTE_255_EXIT_CODE, RemoteExit, SSH_OWN_FAILURE_EXIT_CODE, SshExit,
-    SshFailureDiagnostic, local_setup_error,
-};
+use crate::failure::{SshExit, SshFailureDiagnostic, local_setup_error};
 use crate::host::{BRIDGE_FAILURE_MARKER, BridgeMode};
 use crate::limits::{
     BRIDGE_CHILD_POLL, BRIDGE_CONNECTION_SHUTDOWN_GRACE, BRIDGE_IO_BUFFER_BYTES,
@@ -538,42 +535,12 @@ fn ssh_bridge_exit_error_with_session(
     {
         return error;
     }
-    let (failure, exit_status) = match SshExit::from_code(status.code()) {
-        SshExit::SshFailed => (
-            "remote SSH connection failed",
-            format!("exit status {SSH_OWN_FAILURE_EXIT_CODE}"),
-        ),
-        SshExit::Remote(RemoteExit::Remapped255Or254) => {
-            // SSH exposes one exit byte, so remapping remote 255 to 254 aliases
-            // a native remote 254. Name the mapping without guessing which ran.
-            (
-                "remote command failed",
-                format!(
-                    "reported exit status {REMAPPED_REMOTE_255_EXIT_CODE} (remote status {SSH_OWN_FAILURE_EXIT_CODE} is remapped to {REMAPPED_REMOTE_255_EXIT_CODE}; a native {REMAPPED_REMOTE_255_EXIT_CODE} is indistinguishable)"
-                ),
-            )
-        }
-        exit => {
-            let exit_status = match exit {
-                SshExit::Remote(exit) => format!("exit status {}", exit.code()),
-                _ => status.to_string(),
-            };
-            ("remote command failed", exit_status)
-        }
-    };
-    let message = if stderr.is_empty() {
-        format!("{failure} ({exit_status})")
+    let failure = if SshExit::from_code(status.code()) == SshExit::SshFailed {
+        "remote SSH connection failed"
     } else {
-        format!("{failure} ({exit_status}): {stderr}")
+        "remote command failed"
     };
-    let diagnostic = if established_session
-        && stderr.is_empty()
-        && SshExit::from_code(status.code()) == SshExit::SshFailed
-    {
-        SshFailureDiagnostic::silent_established_session_link(&message)
-    } else {
-        SshFailureDiagnostic::from_ssh_output(status.code(), &message)
-    };
+    let diagnostic = crate::ssh::exit_diagnostic(failure, status, stderr, established_session);
     io::Error::new(io::ErrorKind::ConnectionAborted, diagnostic)
 }
 

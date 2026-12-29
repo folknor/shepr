@@ -31,7 +31,7 @@ use shepr_agent::Agent;
 use shepr_core::layout::PaneId;
 use shepr_platform::{Pid, ProcessInstance};
 use shepr_usage::{
-    DiscoveredSource, Provider, SourceLocator, SourceOrigin, UsageConfig, UsageSnapshot,
+    DiscoveredSource, OnUnwind, Provider, SourceLocator, SourceOrigin, UsageConfig, UsageSnapshot,
     UsageWorker,
 };
 
@@ -101,24 +101,6 @@ enum ScanOutcome {
     Found(DiscoveredSource),
     /// Nothing usable this time; retried with backoff.
     Uncertain(&'static str),
-}
-
-/// Runs a closure if dropped while armed: a scan thread that unwinds still
-/// delivers a completion, so its slot is never held by a dead thread.
-struct OnUnwind<F: FnOnce()>(Option<F>);
-
-impl<F: FnOnce()> OnUnwind<F> {
-    fn defuse(mut self) {
-        self.0 = None;
-    }
-}
-
-impl<F: FnOnce()> Drop for OnUnwind<F> {
-    fn drop(&mut self) {
-        if let Some(deliver) = self.0.take() {
-            deliver();
-        }
-    }
 }
 
 impl App {
@@ -235,6 +217,14 @@ impl App {
         });
     }
 
+    /// Ends usage tracking at shutdown. Its remembered sources are written in
+    /// the data directory, so the caller waits on the returned handle before
+    /// it releases the lease.
+    pub(super) fn stop_usage_tracking(&mut self) -> Option<shepr_usage::WriterEnd> {
+        let mut usage = self.usage.take()?;
+        usage.worker.stop()
+    }
+
     /// Returns whether a new usage projection needs sending.
     /// One pass of usage tracking on the event loop: the active flag, scan
     /// results, new scans, the source set and the latest snapshot. Its only
@@ -291,11 +281,15 @@ impl App {
                     }
                     reset
                 });
-                let mut readings = readings::project(
-                    &usage.latest,
-                    self.clock.wall_now,
-                    self.master_session.as_ref().map(|_| &usage.limits),
-                );
+                let mut readings = if usage.worker.running() {
+                    readings::project(
+                        &usage.latest,
+                        self.clock.wall_now,
+                        self.master_session.as_ref().map(|_| &usage.limits),
+                    )
+                } else {
+                    readings::WORKER_FAILED[1..].to_vec()
+                };
                 readings.push(readings::agy(usage.agy.as_mut(), self.clock.wall_now));
                 if let Some(delay) = readings::project_clocks(&mut readings, self.clock.wall_now) {
                     usage.next_snapshot_read = usage.next_snapshot_read.min(now + delay);

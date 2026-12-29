@@ -285,6 +285,7 @@ pub(super) fn install(
         }
     }
     let mut installed_assets = Vec::new();
+    let mut asset_locks = Vec::new();
     for asset in managed_assets(target) {
         let mut path = dir.clone();
         for part in asset.path {
@@ -293,6 +294,7 @@ pub(super) fn install(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(InstallError::at("create", parent))?;
         }
+        asset_locks.push(super::config_file::lock_target(&path, paths)?);
         write_managed_asset(&path, asset.contents.as_bytes(), asset.executable)?;
         // The V2 module re-exports the TUI plugin; it is not a second
         // operator-facing plugin artifact.

@@ -188,13 +188,68 @@ async function step(spec) {
             return control("textbox=Message").waitFor();
         case "pane-transcripts":
             return page.evaluate(async () => {
+                const build = new URL(document.querySelector("script[type=module]").src).search;
+                const {microphone} = await import("/audio.js" + build);
+                const cancel = document.getElementById("cancel");
+                const previous = cancel.onclick;
+                const context = window.AudioContext, node = window.AudioWorkletNode;
+                const media = navigator.mediaDevices;
+                const get = media.getUserMedia;
+                const button = document.createElement("button");
+                document.body.append(button);
+                try {
+                    let port, request, deliveries = 0;
+                    window.AudioContext = class {
+                        state = "running";
+                        audioWorklet = {addModule() {}};
+                        resume() {}
+                        close() { return Promise.resolve(); }
+                        createMediaStreamSource() { return {connect() {}}; }
+                    };
+                    window.AudioWorkletNode = class {
+                        constructor() { this.port = port = {postMessage() {}}; }
+                        connect() {}
+                        disconnect() {}
+                    };
+                    const track = {readyState:"live", muted:false, stop() {}};
+                    media.getUserMedia = async () => ({
+                        getTracks:() => [track], getAudioTracks:() => [track],
+                    });
+                    const voice = microphone(msg => { request = msg; return true; }, () => {}, () => {});
+                    const tap = () => voice.record(button, () => "pane", () => deliveries++, () => true);
+                    for (const phase of ["capture", "flush", "decode", "names"]) {
+                        await tap();
+                        const id = request.id;
+                        await port.onmessage({data:new Int16Array(800)});
+                        if (phase !== "capture") await tap();
+                        if (phase === "decode" || phase === "names") await port.onmessage({data:null});
+                        const final = {type:"final", id, text:"lost"};
+                        if (phase === "names") voice.receive(final);
+                        if (!voice.busy()) throw Error("Recording released too soon");
+                        voice.cancel();
+                        await port.onmessage({data:null});
+                        voice.receive(final);
+                        voice.correct({op:"pane-names", id, text:"late"});
+                        if (deliveries || voice.busy()) throw Error("Cancelled recording delivered");
+                    }
+                } finally {
+                    button.remove();
+                    cancel.onclick = previous;
+                    window.AudioContext = context;
+                    window.AudioWorkletNode = node;
+                    media.getUserMedia = get;
+                }
                 const {fleet} = await import("/fleet.js" + new URL(document.querySelector("script[type=module]").src).search);
                 const root = document.createElement("div");
-                let request;
+                let request, pinned, targetNow;
                 const client = fleet(root, msg => {
                     request = msg;
                     return true;
-                }, (button, target, deliver) => deliver("spoken words"), () => {}, () => {});
+                }, (button, target, deliver) => {
+                    targetNow = target;
+                    pinned = target();
+                    deliver("spoken words");
+                }, () => {}, () => {}, () => {});
                 client.show();
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();
@@ -203,15 +258,22 @@ async function step(spec) {
                 [...root.querySelectorAll("button")].find(b => b.textContent === "Take over").click();
                 client.receive({...request});
                 const editor = root.querySelector("textarea");
+                const record = root.querySelector(".fleet-record");
                 const dictate = () => {
-                    root.querySelector(".fleet-record").click();
-                    client.receive({...request, op:"pane-names"});
+                    record.click();
                     if (request.kind !== "dictation") throw Error("Missing pane dictation");
                 };
                 dictate();
+                editor.value = "temporary";
+                editor.oninput();
+                editor.value = "";
+                editor.oninput();
+                if (pinned === targetNow()) throw Error("Restored draft revived dictation");
                 editor.value = "new words";
                 editor.oninput();
+                pinned = targetNow();
                 client.receive({...request, error:"Input not queued"});
+                if (pinned !== targetNow()) throw Error("Input receipt counted as an edit");
                 if (editor.value !== "new words") throw Error("Draft overwritten");
                 editor.value = "";
                 editor.oninput();
@@ -299,7 +361,7 @@ async function step(spec) {
                 const client = fleet(root, msg => {
                     sent.push(msg);
                     return true;
-                }, () => {}, () => {}, () => {});
+                }, () => {}, () => {}, () => {}, () => {});
                 client.show();
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();

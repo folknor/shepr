@@ -356,7 +356,7 @@ pub fn remote_client_mismatch(
 
 pub fn remote_install_not_ready(target: &impl std::fmt::Display, rejection: &str) -> String {
     format!(
-        "matching {PROGRAM_NAME} is not ready on {target}{rejection}; install or update it there manually and retry"
+        "matching {PROGRAM_NAME} is not ready on {target}{rejection}; checked /bin/sh PATH, $CARGO_HOME/bin (or $HOME/.cargo/bin) and $HOME/.local/bin when set; install or update it there manually and retry"
     )
 }
 

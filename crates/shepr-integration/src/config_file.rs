@@ -5,6 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use shepr_platform::ipc::{FlockLock, LockWait, acquire_flock_lock, keyed_lock_path};
+
 use crate::limits::MAX_CONFIG_SYMLINK_DEPTH;
 
 use super::atomic_replace::{AtomicReplace, PermissionPolicy};
@@ -12,7 +14,7 @@ use super::env::AgentIntegrationPaths;
 
 /// Holds the persistent lock for one user-owned config file.
 pub(super) struct ConfigUpdateLock {
-    _lock: shepr_platform::ipc::FlockLock,
+    _lock: FlockLock,
     target: PathBuf,
     contents: Option<Vec<u8>>,
 }
@@ -39,25 +41,7 @@ pub(super) fn lock_config_for_update(
 ) -> InstallResult<ConfigUpdateLock> {
     check_config_target(path)?;
     let target = resolve_target(path)?;
-    let lock_path = config_update_lock_path(&target, paths)?;
-    // No lock means no edit: a lock directory that cannot be created or a
-    // lock that cannot be taken fails the change instead of editing unlocked.
-    // A busy installer must not stall all later agents in the detached worker.
-    // Skip this target with a logged error; the next launch can retry.
-    let lock = shepr_platform::ipc::acquire_flock_lock(
-        &lock_path,
-        shepr_platform::ipc::LockWait::FailIfHeld,
-    )
-    .map_err(|error| {
-        InstallError::from(io::Error::new(
-            error.kind(),
-            format!(
-                "could not lock {} for editing ({}): {error}",
-                target.display(),
-                lock_path.display()
-            ),
-        ))
-    })?;
+    let lock = lock_target(&target, paths)?;
     let contents = read_config_snapshot(&target)?;
     Ok(ConfigUpdateLock {
         _lock: lock,
@@ -66,14 +50,35 @@ pub(super) fn lock_config_for_update(
     })
 }
 
-fn config_update_lock_path(target: &Path, paths: &AgentIntegrationPaths) -> InstallResult<PathBuf> {
+/// Excludes every other installer of this user from publishing `target`, a
+/// config file or a managed asset.
+///
+/// No lock means no edit: a lock directory that cannot be created or a lock
+/// that cannot be taken fails the change instead of editing unlocked. A busy
+/// installer must not stall all later agents in the detached worker, so this
+/// target is then skipped with a logged error; the next launch can retry.
+pub(super) fn lock_target(
+    target: &Path,
+    paths: &AgentIntegrationPaths,
+) -> InstallResult<FlockLock> {
+    let lock_path = target_lock_path(target, paths)?;
+    acquire_flock_lock(&lock_path, LockWait::FailIfHeld).map_err(|error| {
+        InstallError::from(io::Error::new(
+            error.kind(),
+            format!(
+                "could not lock {} for editing ({}): {error}",
+                target.display(),
+                lock_path.display()
+            ),
+        ))
+    })
+}
+
+fn target_lock_path(target: &Path, paths: &AgentIntegrationPaths) -> InstallResult<PathBuf> {
     // Resolve an existing target or parent so two symlinked agent config
     // directories still key the same persistent lock file.
     let key = canonicalize_config_target(target)?;
-    Ok(shepr_platform::ipc::keyed_lock_path(
-        &paths.config_update_lock_dir()?,
-        &key,
-    ))
+    Ok(keyed_lock_path(&paths.lock_dir()?, &key))
 }
 
 /// Resolves existing ancestors while allowing the target or its parent to be

@@ -71,10 +71,32 @@ pub(super) struct Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.take();
-        if let Some(thread) = self.thread.take() {
-            drop(thread.join());
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            shepr_platform::structured_log!(
+                ERROR,
+                event = persist.master,
+                outcome = Error,
+                phase = "join",
+                error_kind = "panic",
+                "Master worker panicked"
+            );
         }
     }
+}
+
+fn worker_error(
+    phase: &'static str,
+    directory: &std::path::Path,
+    revision: usize,
+    error: &io::Error,
+) {
+    shepr_platform::structured_log!(
+        ERROR, event = persist.master, outcome = Error,
+        phase = phase, path = %directory.display(), revision = revision,
+        error_kind = ?error.kind(), "Master worker failure"
+    );
 }
 
 impl super::App {
@@ -106,35 +128,43 @@ impl super::App {
             };
             let (requests, rx) = mpsc::channel(shepr_api::MAX_APP_REQUESTS_IN_FLIGHT);
             let (stop, stopped) = oneshot::channel();
+            let directory = location.directory.clone();
             let thread = std::thread::Builder::new()
                 .name("master".into())
                 .spawn(move || {
-                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                     {
-                        runtime.block_on(async {
+                        Ok(runtime) => runtime.block_on(async {
                             tokio::select! {
                                 biased;
                                 _ = stopped => {}
                                 _ = serve(location, rx) => {}
                             }
-                        });
+                        }),
+                        Err(error) => worker_error("runtime", &location.directory, 0, &error),
                     }
                 });
-            if let Ok(thread) = thread {
-                self.master = Some(Worker {
-                    requests,
-                    stop: Some(stop),
-                    thread: Some(thread),
-                });
-            }
+            let thread = match thread {
+                Ok(thread) => thread,
+                Err(error) => {
+                    worker_error("spawn", &directory, 0, &error);
+                    reply(Err(ApiError::new(
+                        ApiErrorCode::ServerUnavailable,
+                        "Could not start Master worker",
+                    )));
+                    return;
+                }
+            };
+            self.master = Some(Worker {
+                requests,
+                stop: Some(stop),
+                thread: Some(thread),
+            });
         }
         if let Some(worker) = &self.master {
-            if let Err(e) = worker.requests.try_send((command, Box::new(reply))) {
-                let (_, reply) = e.into_inner();
-                reply(Err(unavailable()));
-            }
+            enqueue(&worker.requests, (command, Box::new(reply)));
         } else {
             reply(Err(unavailable()));
         }
@@ -147,10 +177,23 @@ impl super::App {
     }
 }
 
+fn enqueue(requests: &mpsc::Sender<Request>, request: Request) {
+    match requests.try_send(request) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full((_, reply))) => {
+            reply(Err(ApiError::new(
+                ApiErrorCode::EndpointBusy,
+                "Master request queue is full",
+            )));
+        }
+        Err(mpsc::error::TrySendError::Closed((_, reply))) => reply(Err(unavailable())),
+    }
+}
+
 fn unavailable() -> ApiError {
     ApiError::new(
         ApiErrorCode::ServerUnavailable,
-        "master unavailable, check storage and restart before sending more orders",
+        "Master worker stopped. Check server logs and history before sending more orders. Restart the server to reconnect.",
     )
 }
 
@@ -185,11 +228,11 @@ async fn opened(
             Ok(history) => return Some(history),
             Err(error) => error,
         };
-        let message = error.to_string();
+        let message = error.kind();
         if last_error.as_ref() != Some(&message) {
             shepr_platform::structured_log!(
                 ERROR, event = persist.master, outcome = Error,
-                path = %directory.display(), error = %message, "cannot open Master conversation"
+                path = %directory.display(), error_kind = ?message, "cannot open Master conversation"
             );
             last_error = Some(message);
         }
@@ -224,13 +267,17 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     loop {
         tokio::select! {
             Some((event, orders)) = service.run_job(), if service.job.is_some() => {
-                if service.complete(event, orders).is_err() { break; }
+                if let Err(error) = service.complete(event, orders) {
+                    worker_error("complete", &service.location.directory, service.history.summary().revision, &error);
+                    break;
+                }
             }
             request = requests.recv() => {
                 let Some((command, reply)) = request else { break };
                 match service.dispatch(command).await {
                     Ok(result) => { reply(result); }
-                    Err(_) => {
+                    Err(error) => {
+                        worker_error("dispatch", &service.location.directory, service.history.summary().revision, &error);
                         reply(Err(unavailable()));
                         break;
                     }

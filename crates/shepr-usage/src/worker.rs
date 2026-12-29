@@ -18,6 +18,7 @@
 //! or host stays held by a thread that died.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -78,10 +79,10 @@ impl UsageIo for SystemIo {
 
 /// Runs a closure if dropped while armed: how a thread that unwinds still
 /// delivers its completion.
-struct OnUnwind<F: FnOnce()>(Option<F>);
+pub struct OnUnwind<F: FnOnce()>(pub Option<F>);
 
 impl<F: FnOnce()> OnUnwind<F> {
-    fn defuse(mut self) {
+    pub fn defuse(mut self) {
         self.0 = None;
     }
 }
@@ -158,15 +159,33 @@ pub struct UsageConfig {
 /// The handle to the usage worker. Dropping it stops the scheduler; threads
 /// it started finish on their own and their results are dropped.
 pub struct UsageWorker {
+    running: Arc<AtomicBool>,
     events: mpsc::Sender<Event>,
     control: Arc<ControlShared>,
     shared: Arc<Mutex<Arc<UsageSnapshot>>>,
+    writer_end: Option<mpsc::Receiver<Infallible>>,
+}
+
+/// Disconnects when the writer thread has ended, or was never started.
+pub struct WriterEnd(mpsc::Receiver<Infallible>);
+
+impl WriterEnd {
+    /// Whether the writer ended within `limit`.
+    pub fn wait(&self, limit: Duration) -> bool {
+        matches!(
+            self.0.recv_timeout(limit),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        )
+    }
 }
 
 impl UsageWorker {
     /// Starts a worker. `wake` is called, on the worker's thread, after each
-    /// new snapshot is published; it must not block (a `try_send`).
-    pub fn start(config: UsageConfig, wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+    /// publication and on unexpected exit. It must not block or panic.
+    pub fn start(
+        config: UsageConfig,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let registry = config.registry.clone();
         let io = Arc::new(SystemIo { config });
         Self::start_with(io, registry, Timing::default(), Box::new(wake))
@@ -176,7 +195,7 @@ impl UsageWorker {
         io: Arc<dyn UsageIo>,
         registry: Option<PathBuf>,
         timing: Timing,
-        wake: Box<dyn Fn() + Send>,
+        wake: Box<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Self> {
         let (events, receiver) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Arc::new(UsageSnapshot::default())));
@@ -187,27 +206,48 @@ impl UsageWorker {
         let incarnation = next_incarnation();
         let thread_shared = Arc::clone(&shared);
         let thread_control = Arc::clone(&control);
+        let running = Arc::new(AtomicBool::new(true));
+        let live = Arc::clone(&running);
         let thread_events = events.clone();
+        let (writing, writer_end) = mpsc::channel();
         std::thread::Builder::new()
             .name("usage-worker".into())
             .spawn(move || {
+                let shared_wake: Arc<dyn Fn() + Send + Sync> = Arc::from(wake);
+                let notify = Arc::clone(&shared_wake);
+                let stopped = OnUnwind(Some(move || {
+                    live.store(false, Ordering::Release);
+                    notify();
+                }));
                 let mut worker = Worker::new(
                     io,
                     timing,
                     thread_events,
                     thread_control,
                     thread_shared,
-                    wake,
+                    Box::new(move || shared_wake()),
                     incarnation,
                     registry,
+                    writing,
                 );
                 worker.run(&receiver);
+                stopped.defuse();
             })?;
         Ok(Self {
+            running,
             events,
             control,
             shared,
+            writer_end: Some(writer_end),
         })
+    }
+
+    /// Stops the worker and returns the wait for its remembered-sources
+    /// writer, which writes in the server's data directory: that wait belongs
+    /// before the directory's lease is released. `None` once taken.
+    pub fn stop(&mut self) -> Option<WriterEnd> {
+        self.events.send(Event::Shutdown).ok();
+        self.writer_end.take().map(WriterEnd)
     }
 
     /// Replaces the set of sources the server discovered. Remembered sources
@@ -237,6 +277,11 @@ impl UsageWorker {
         if !self.control.signalled.swap(true, Ordering::SeqCst) {
             self.events.send(Event::Control).ok();
         }
+    }
+
+    /// False after the scheduler unwinds, even if a previous snapshot survives.
+    pub fn running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
     }
 
     /// The latest published snapshot.
@@ -515,6 +560,7 @@ impl Worker {
         wake: Box<dyn Fn() + Send>,
         incarnation: u64,
         registry_path: Option<PathBuf>,
+        writing: mpsc::Sender<Infallible>,
     ) -> Self {
         let mut registry = None;
         let mut registry_load = RegistryLoad::Disabled;
@@ -539,12 +585,22 @@ impl Worker {
                     load_events.send(Event::RegistryLoaded(loaded)).ok();
                     guard.defuse();
                 });
-            if loading.is_err() {
+            if let Err(error) = loading {
+                shepr_platform::structured_log!(
+                    WARN,
+                    event = usage.registry_read,
+                    outcome = Error,
+                    error = %error,
+                    "could not start the remembered usage sources reader"
+                );
                 registry_load = RegistryLoad::Disabled;
                 registry_health = RegistryHealth::ReadFailed;
             }
             let report = events.clone();
             match RegistryWriter::start(path, move |ok| {
+                // Owned by the writer thread alone, so its end shows when
+                // that thread has ended.
+                let _writing = &writing;
                 report.send(Event::RegistryWritten(ok)).ok();
             }) {
                 Ok(writer) => registry = Some(writer),
@@ -1362,9 +1418,18 @@ impl Worker {
                 guard.defuse();
             });
         let state = self.hosts.entry(host).or_default();
-        // Spacing counts from the start, whatever the request turns out to be.
+        // Back off even on admission failure so thread exhaustion cannot spin.
         state.not_before = Some(now + self.timing.host_spacing);
-        if started.is_ok() {
+        if let Err(error) = started {
+            shepr_platform::structured_log!(
+                WARN,
+                event = usage.request_start,
+                outcome = Error,
+                error = %error,
+                "could not start usage request"
+            );
+            self.failed(&job, FailureClass::Transport, RetryAfter::None, now, wall);
+        } else {
             state.next_class = job.class() + 1;
             state.in_flight = Some(attempt);
             self.pending.insert(

@@ -44,7 +44,7 @@ mod api_dispatcher;
 mod master;
 mod names;
 pub(crate) use names::named_profile;
-type Finish = Box<dyn FnOnce(&mut HeadlessServer) + Send>;
+type Finish = Box<dyn FnOnce(&mut HeadlessServer, PendingReply) + Send>;
 
 /// What an admitted background worker does. Each kind has its own slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,7 +64,7 @@ struct Completion {
 impl Completion {
     fn new(
         slot: CompletionSlot,
-        finish: impl FnOnce(&mut HeadlessServer) + Send + 'static,
+        finish: impl FnOnce(&mut HeadlessServer, PendingReply) + Send + 'static,
     ) -> Self {
         Self {
             slot,
@@ -73,6 +73,9 @@ impl Completion {
     }
 }
 
+/// The answer an admitted request is owed. `pending_replies` is its only
+/// owner until the completion runs or shutdown refuses it. The API holds its
+/// admission slot for as long as a `Start` sender lives, so never clone one.
 enum PendingReply {
     Start(std::sync::mpsc::Sender<shepr_api::error::ApiResult>),
     Endpoint(ClientId, shepr_protocol::BootId, shepr_protocol::RequestId),
@@ -438,16 +441,6 @@ impl HeadlessServer {
     /// - Renders virtually and streams frames to clients
     pub(crate) async fn run(&mut self) -> Result<(), RunServerError> {
         crate::logging::startup();
-        // The fallible setup below returns before the loop, so it skips the
-        // final save; `Drop` still releases the lease and socket in order. No
-        // save is owed: no client has connected and no event has been applied,
-        // so nothing has changed since bootstrap left the session on disk.
-        // Every failure inside the loop goes through `initiate_shutdown` and
-        // the save after it.
-        // SIGINT and SIGTERM stop the server gracefully; SIGHUP is ignored.
-        let stop_signal = Arc::clone(self.lifecycle.stop_signal());
-        let signal_quit = Arc::clone(self.lifecycle.signal_quit_request_flag());
-        spawn_signal_task(stop_signal, signal_quit).map_err(RunServerError::SignalInstall)?;
         self.lifecycle
             .start_host_shutdown_monitor(&self.outbox_wake);
 
@@ -1037,8 +1030,10 @@ impl HeadlessServer {
     }
 
     fn finish_completion(&mut self, done: Completion) {
-        if !self.lifecycle.stop_requested() && self.pending_replies.remove(&done.slot).is_some() {
-            (done.finish)(self);
+        if !self.lifecycle.stop_requested()
+            && let Some(reply) = self.pending_replies.remove(&done.slot)
+        {
+            (done.finish)(self, reply);
         }
     }
 

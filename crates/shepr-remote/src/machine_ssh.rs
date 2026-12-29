@@ -40,7 +40,7 @@ fn ensure_managed_ssh(
 
 /// One machine's executable resolution and preflight server validation. Disk metadata is an
 /// untrusted hint until the installed client and sibling have been verified. A
-/// verified hint is reused during this process; only evidence about that executable
+/// verified hint is reused during this process; evidence about that executable or a changed target
 /// invalidates it. An incompatible answer (the bridge's own build differs, or
 /// its opening is not one this build reads) and an operator's Connect or
 /// Restart turn it back into a hint, so the next resolution verifies the
@@ -129,7 +129,7 @@ impl MachineProbe {
         let remote = self.resolve(cache, verify, discover)?;
         let result = read_status(&remote);
         if let Err(error) = &result {
-            self.observe_failure(cache, error);
+            self.observe_failure(error);
         }
         result.map(|()| remote)
     }
@@ -162,7 +162,7 @@ impl MachineProbe {
                     Err(error) if !failure_evidence(&error).rejects_candidate() => {
                         return Err(error);
                     }
-                    Ok(false) | Err(_) => self.invalidate(cache),
+                    Ok(false) | Err(_) => self.invalidate(),
                 }
             }
             ProbeExecutable::Unseeded | ProbeExecutable::Missing => {}
@@ -189,24 +189,24 @@ impl MachineProbe {
         Ok(discovered)
     }
 
-    fn invalidate(&mut self, cache: &SshMetadataCache) {
+    fn invalidate(&mut self) {
         self.executable = ProbeExecutable::Missing;
         self.discovery = DiscoveryProgress::default();
-        if let Err(error) = cache.invalidate() {
-            shepr_platform::structured_log!(
-                WARN, event = remote.metadata_invalidate, outcome = Error,
-                %error,
-                path = %cache.path().display(),
-                "could not drop stale SSH machine metadata"
-            );
-        }
+        // Another process may already have replaced the disk hint. Each new
+        // probe verifies it before use, and successful discovery overwrites it.
     }
 
-    fn observe_failure(&mut self, cache: &SshMetadataCache, error: &io::Error) -> bool {
-        if failure_evidence(error).invalidates_executable() {
-            self.invalidate(cache);
+    fn observe_failure(&mut self, error: &io::Error) -> bool {
+        let evidence = failure_evidence(error);
+        if evidence.invalidates_executable() {
+            self.invalidate();
             true
         } else {
+            if evidence == crate::failure::FailureEvidence::TargetUntrusted {
+                self.discovery = DiscoveryProgress::default();
+                self.recheck_executable();
+                return false;
+            }
             // Only an incompatible answer can be the installed executable's: the
             // bridge's own preamble proves its build first, so a server of
             // another build (DifferentBuild) says nothing about the install,
@@ -521,20 +521,20 @@ impl MachineSshConnector {
         let remote = probe.resolve_remote(ssh, &metadata_cache)?;
         if let ConnectMode::Restart(expected) = mode {
             stop_server_of_another_build(ssh, &remote, expected).inspect_err(|error| {
-                probe.observe_failure(&metadata_cache, error);
+                probe.observe_failure(error);
             })?;
         }
         let bridge_mode = mode.bridge_mode();
         match probe.attempt(ssh, &target, &remote, bridge_mode, deadline, &mut establish) {
             Ok(connected) => Ok(connected),
-            Err(error) if probe.observe_failure(&metadata_cache, &error) => {
+            Err(error) if probe.observe_failure(&error) => {
                 // The remote command proved the path stale after probing. Resolve
                 // once more within the same deadline, through the same state machine.
                 let remote = probe.resolve_remote(ssh, &metadata_cache)?;
                 probe
                     .attempt(ssh, &target, &remote, bridge_mode, deadline, &mut establish)
                     .inspect_err(|error| {
-                        probe.observe_failure(&metadata_cache, error);
+                        probe.observe_failure(error);
                     })
             }
             Err(error) => Err(error),
@@ -639,7 +639,7 @@ impl MachineSshConnector {
         } else {
             ssh_bridge_exit_error(status, &stderr)
         };
-        probe.observe_failure(&metadata_cache, &error);
+        probe.observe_failure(&error);
         Err(error)
     }
 }
@@ -1203,8 +1203,8 @@ mod tests {
             executable: ProbeExecutable::Verified(executable("/old/shepr")),
             ..MachineProbe::default()
         };
-        assert!(probe.observe_failure(&cache, &error));
-        assert!(cache.load().is_none());
+        assert!(probe.observe_failure(&error));
+        assert_eq!(cache.load(), Some(executable("/old/shepr")));
         assert_eq!(
             probe
                 .resolve(
@@ -1345,7 +1345,7 @@ mod tests {
             ..MachineProbe::default()
         };
         let bridge_changed = io::Error::other(EndpointFailure::incompatible("bridge changed"));
-        assert!(!probe.observe_failure(&cache, &bridge_changed));
+        assert!(!probe.observe_failure(&bridge_changed));
         assert!(matches!(probe.executable, ProbeExecutable::Hint(_)));
         probe
             .resolve(&cache, |_| Ok(true), |_| panic!("same path verified"))
@@ -1366,7 +1366,7 @@ mod tests {
             ..MachineProbe::default()
         };
         let server_changed = io::Error::other(EndpointFailure::different_build("server changed"));
-        assert!(!probe.observe_failure(&cache, &server_changed));
+        assert!(!probe.observe_failure(&server_changed));
         assert!(matches!(probe.executable, ProbeExecutable::Verified(_)));
         probe
             .resolve(&cache, |_| panic!("no recheck"), |_| panic!("no discovery"))
@@ -1641,7 +1641,27 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_exec_failure_drops_memory_and_disk_then_rediscovers() {
+    fn changed_target_requires_verification_before_attach() {
+        let scratch = shepr_test_support::ScratchDir::new("changed-target");
+        let cache = cache_in(&scratch);
+        let mut probe = MachineProbe {
+            executable: ProbeExecutable::Verified(executable("/old/shepr")),
+            ..MachineProbe::default()
+        };
+        let error = io::Error::other(SshFailureDiagnostic::from_ssh_output(
+            Some(SSH_OWN_FAILURE_EXIT_CODE),
+            "Host key verification failed",
+        ));
+        assert!(!probe.observe_failure(&error));
+        assert!(matches!(probe.executable, ProbeExecutable::Hint(_)));
+        let found = probe
+            .resolve(&cache, |_| Ok(false), |_| Ok(executable("/new/shepr")))
+            .expect("discovery on repaired target");
+        assert_eq!(found, executable("/new/shepr"));
+    }
+
+    #[test]
+    fn a_remote_exec_failure_preserves_a_concurrently_replaced_hint() {
         let scratch = shepr_test_support::ScratchDir::new("machine-probe-stale-memory");
         let cache = cache_in(&scratch);
         cache
@@ -1651,12 +1671,15 @@ mod tests {
         probe
             .resolve(&cache, |_| Ok(true), |_| panic!("verified cache"))
             .expect("verified");
+        cache
+            .store(&executable("/replacement/shepr"))
+            .expect("another client published a new hint");
         let error = io::Error::other(SshFailureDiagnostic::from_ssh_output(
             Some(127),
             "remote executable disappeared",
         ));
-        assert!(probe.observe_failure(&cache, &error));
-        assert!(cache.load().is_none());
+        assert!(probe.observe_failure(&error));
+        assert_eq!(cache.load(), Some(executable("/replacement/shepr")));
         let found = probe
             .resolve(
                 &cache,
@@ -1681,7 +1704,7 @@ mod tests {
                 &cache,
                 |_| Err(remote_candidate_mismatch_error("installed pair changed")),
                 |_| {
-                    assert!(cache.load().is_none(), "stale cache is removed first");
+                    assert!(cache.load().is_some());
                     Ok(executable("/new/shepr"))
                 },
             )
@@ -1722,7 +1745,7 @@ mod tests {
                             .expect("the cached hint is verified once"))
                     },
                     |_| {
-                        assert!(cache.load().is_none(), "rejected hint is invalidated first");
+                        assert!(cache.load().is_some());
                         Ok(executable("/discovered/shepr"))
                     },
                 )
@@ -1751,7 +1774,7 @@ mod tests {
             )
             .expect_err("executable changed between discovery and server status");
         assert!(remote_executable_must_be_rediscovered(&error));
-        assert!(cache.load().is_none());
+        assert_eq!(cache.load(), Some(executable("/found/shepr")));
         assert!(matches!(probe.executable, ProbeExecutable::Missing));
     }
 

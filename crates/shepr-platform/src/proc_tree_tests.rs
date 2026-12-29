@@ -208,6 +208,7 @@ fn bounded_child_list_read_drops_a_token_cut_off_by_the_byte_budget() {
     let pids = read_bounded_pid_list(std::io::Cursor::new(b" 10 20 300"), &mut budget);
     assert_eq!(pids, vec![process_id(10), process_id(20)]);
     assert_eq!(budget.child_bytes, 0);
+    assert!(budget.partial);
 }
 
 #[test]
@@ -495,4 +496,47 @@ fn process_argv_parses_nul_separated_arguments() {
         parse_process_argv(b"codex\0--resume\0session\0"),
         Some(vec!["codex".into(), "--resume".into(), "session".into()])
     );
+}
+
+#[test]
+fn inaccessible_children_preserve_known_roots_and_mark_the_walk_partial() {
+    struct Denied;
+    impl std::io::Read for Denied {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    let root = process_id(100);
+    let mut partial = false;
+    let pids = process_tree_pids(
+        [root],
+        |pid, _| vec![pid],
+        |_, _, budget| read_bounded_pid_list((&b"200 "[..]).chain(Denied), budget),
+        &mut partial,
+    );
+    assert!(partial);
+    assert_eq!(pids, [root, process_id(200)]);
+}
+
+#[test]
+fn a_literal_deleted_suffix_needs_the_same_directory_identity() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let scratch = shepr_test_support::ScratchDir::new("cwd-literal");
+    let mut name = b"live".to_vec();
+    name.extend_from_slice(PROC_DELETED_SUFFIX);
+    let literal = scratch.path().join(std::ffi::OsString::from_vec(name));
+    std::fs::create_dir(&literal).expect("literal cwd");
+    let link = scratch.path().join("cwd");
+    std::os::unix::fs::symlink(&literal, &link).expect("cwd link");
+    assert_eq!(cwd_from_link(&link), Some(literal.clone()));
+
+    let base = scratch.path().join("live");
+    std::fs::create_dir(&base).expect("original cwd");
+    let pinned = std::fs::File::open(&base).expect("pin cwd");
+    std::fs::remove_dir(&base).expect("unlink cwd");
+    use std::os::fd::AsRawFd;
+    let fd = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    assert_eq!(cwd_from_link(Path::new(&fd)), None);
 }

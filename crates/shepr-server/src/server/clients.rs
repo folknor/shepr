@@ -27,6 +27,9 @@ pub(crate) struct ClientPaneIdentity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ClientId(u64);
 
+// Cache generations and activity stamps saturate, while connection ids wrap.
+// Both assume fewer than 2^64 advances per boot. Wire revisions disconnect
+// on exhaustion because peers check each successor.
 /// Identifies the workspace selected by one client shell.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ClientShellLocationGeneration(u64);

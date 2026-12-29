@@ -10,13 +10,20 @@ export function microphone(send, notify, changed) {
     clearTimeout(r.timer);
     r.track = null;
     r.stream?.getTracks().forEach(track => track.stop());
-    r.node?.disconnect();
-    if (r.context && r.context.state !== 'closed') r.context.close().catch(() => {});
+    const {node, context} = r;
     r.stream = r.node = r.context = null;
+    try {
+      node?.disconnect();
+      if (context && context.state !== 'closed') return context.close();
+    } catch (error) {
+      return Promise.reject(error);
+    }
   };
   function clear(r) {
     current = null;
-    release(r);
+    release(r)?.catch(() => {
+      if (next === r.id) notify('Microphone cleanup failed. Reload the page.');
+    });
     r.button.replaceChildren(...r.original);
     r.button.classList.remove('recording');
     r.button.disabled = false;
@@ -40,7 +47,7 @@ export function microphone(send, notify, changed) {
     const r = current;
     send({type:'cancel', id:r.id});
     if (reason) {
-      review(r.heard, r.button === $('record'));
+      review(r.heard, r.master);
       notify(reason);
     }
     clear(r);
@@ -63,12 +70,23 @@ export function microphone(send, notify, changed) {
   function capturing(r) {
     return r.track?.readyState === 'live' && !r.track.muted && r.context.state === 'running';
   }
-  function block(r, data) {
+  async function block(r, data) {
     if (!valid(r)) return;
-    if (data === 'lost') return cancel('Microphone interrupted.');
+    if (r.flushed || data === 'lost') return cancel('Microphone interrupted.');
     if (data === null) {
-      if (!r.stopping || !capturing(r)) return cancel('Audio interrupted.');
-      release(r);
+      if (!r.stopping || !r.samples || !capturing(r)) return cancel('Audio interrupted.');
+      r.flushed = true;
+      try {
+        const released = release(r);
+        // Release clears the timer, and closing the context can hang.
+        timeout(r, 3000);
+        await released;
+      } catch {
+        if (current === r) cancel('Microphone cleanup failed. Nothing sent.');
+        return;
+      }
+      if (!valid(r)) return;
+      r.waiting = true;
       // The service allows a minute plus twice the length of the recording,
       // final_wait in shepr-voice. Wait a little longer, to hear its answer.
       timeout(r, 65000 + r.samples / 8);
@@ -84,7 +102,7 @@ export function microphone(send, notify, changed) {
     for (let i = 0; i < data.length; i++) view.setInt16(8 + 2*i, data[i], true);
     if (!send(bytes)) cancel('Audio interrupted.');
   }
-  async function record(button, target, finish) {
+  async function record(button, target, finish, names) {
     if (current) {
       const r = current;
       if (button !== r.button || !r.node || r.stopping || !valid(r)) return;
@@ -98,7 +116,7 @@ export function microphone(send, notify, changed) {
     }
     if (!$('review').hidden) return notify('Review the last recording first.');
     const r = {id:++next, count:0, samples:0, button, target, token:target(), finish,
-      original:[...button.childNodes], heard:''};
+      master:button === $('record'), names, original:[...button.childNodes], heard:''};
     current = r;
     language.disabled = true;
     button.disabled = true;
@@ -106,17 +124,21 @@ export function microphone(send, notify, changed) {
     $('phase').textContent = 'Starting microphone...';
     changed();
     timeout(r, 30000);
+    let failure = 'Audio context unavailable.';
     try {
       const context = r.context = new AudioContext();
       await context.resume();
       if (!valid(r)) return;
+      failure = 'Audio worklet unavailable.';
       await context.audioWorklet.addModule('/pcm.js?__BUILD__');
       if (!valid(r)) return;
+      failure = 'Microphone unavailable.';
       const stream = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1}});
       if (!valid(r)) {
         stream.getTracks().forEach(t => t.stop());
         return;
       }
+      failure = 'Microphone connection failed.';
       r.stream = stream;
       const track = r.track = stream.getAudioTracks()[0];
       if (!capturing(r)) return cancel('Microphone interrupted.');
@@ -135,19 +157,35 @@ export function microphone(send, notify, changed) {
       button.disabled = false;
       $('phase').textContent = 'Recording';
       timeout(r, 121000);
-    } catch {
-      if (r === current) cancel('Microphone unavailable. Check permission or type your message.');
+    } catch (error) {
+      if (failure === 'Microphone unavailable.' && error.name === 'NotAllowedError')
+        failure = 'Microphone permission denied.';
+      if (r === current) cancel(failure);
     }
   }
   function receive(msg) {
     const r = current;
     if (!r || msg.id !== r.id || !valid(r)) return;
     if (msg.type === 'voice_error') return cancel(msg.error);
-    if (msg.type === 'preview') $('preview').textContent = r.heard = msg.text;
-    if (msg.type === 'final' && r.stopping && !r.track) {
-      clear(r);
-      r.finish(msg.text);
-    }
+    if (msg.type === 'preview' && !r.correcting) $('preview').textContent = r.heard = msg.text;
+    if (msg.type !== 'final' || !r.waiting) return;
+    r.waiting = false;
+    r.correcting = true;
+    $('preview').textContent = r.heard = msg.text;
+    $('phase').textContent = 'Checking names...';
+    clearTimeout(r.timer);
+    r.timer = setTimeout(() => deliver(r), 1000);
+    if (!r.names({id:r.id, text:r.heard})) deliver(r);
   }
-  return {record, receive, cancel, review, busy:() => !!current, check:() => current && valid(current)};
+  function correct(msg) {
+    const r = current;
+    if (r?.correcting && msg.id === r.id && msg.op === (r.master ? 'names' : 'pane-names'))
+      deliver(r, msg.text);
+  }
+  function deliver(r, words) {
+    if (!valid(r)) return;
+    clear(r);
+    if (r.heard) r.finish(words || r.heard, r.heard);
+  }
+  return {record, receive, correct, cancel, review, busy:() => !!current, check:() => current && valid(current)};
 }

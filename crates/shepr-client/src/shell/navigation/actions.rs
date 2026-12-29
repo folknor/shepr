@@ -174,6 +174,21 @@ impl ClientShellState {
         );
     }
 
+    /// Says that a copy went to the terminal because no helper from `package`
+    /// took it. A helper can be missing or have failed, and the terminal gives
+    /// no answer, so the text claims neither. Returns whether it is shown.
+    pub(crate) fn copy_unassisted(&mut self, package: &str) -> bool {
+        self.push_endpoint_notice(
+            ClientEndpointNoticeKind::Unavailable,
+            NoticeCode::CopyUnassisted,
+            "No clipboard helper took the copy",
+            format!(
+                "It went to the terminal as OSC 52, which the terminal may ignore. \
+                 Check that {package} is installed and works."
+            ),
+        )
+    }
+
     pub(in crate::shell) fn push_endpoint_notice(
         &mut self,
         kind: ClientEndpointNoticeKind,

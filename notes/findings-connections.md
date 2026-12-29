@@ -18,6 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## NET-030 - Unusual paths are skipped or altered in remote discovery
+
+Whitespace is preserved and rejections are reported. What remains: discovery
+skips directories whose name holds a newline, and a path that is not UTF-8 is
+decoded with losses before it is checked.
+`crates/shepr-remote/src/discovery.rs`.
+
 ## NET-020 - Watches of stopped machines have no capacity of their own
 
 Fleet batches, preflight and the client helpers now survive a thread that cannot
@@ -77,19 +84,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   pre-session refusals. Test unfamiliar, truncated and mixed diagnostics alongside known network
   errors. Text matching cannot prove the reason for every OpenSSH exit.
 
-## NET-028 - The remote wrapper does not always reach its exit remapping
-
-**Hygiene hunt, client-remote.**
-
-- **The wrapper does not always reach its exit remapping.** R/shell_command.rs
-  posix_remote_output_command appends status handling after arbitrary script text.
-  R/discovery.rs candidate_command intentionally exits early with 125, and a shell with errexit
-  enabled can bypass the suffix for failed commands. Native 254 and remapped 255 are
-  intentionally indistinguishable. R/bridge.rs explains this while R/ssh.rs command_failed drops
-  the status altogether when stderr exists. Put the payload in an explicitly status-tested
-  subshell and share one decoder and bounded formatter. Test early exit, errexit, 125, 126, 127,
-  254 and 255. The SSH byte boundary forces a mapping or an additional record.
-
 ## NET-029 - Client and fleet run discovery with different policies
 
 **Hygiene hunt, client-remote.**
@@ -103,21 +97,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   a supplied acceptance predicate, leaving resumability to the caller. Test the same
   rejected-only and mixed lists in both modes.
 
-## NET-030 - Candidate parsing changes or drops executable names
-
-**Hygiene hunt, client-remote.**
-
-- **Candidate parsing changes or drops names.** R/discovery.rs
-  remote_executable_from_path_recording_rejection trims each line before R/machine/executable.rs
-  validates it. A trailing space can turn one pathname into another. TooLong, control and
-  relative rejections vanish. The known-location script tests -x alone, which admits searchable
-  directories. Both the script and the PATH lookup assume /bin/sh, a compatible account command
-  parser, an absolute shell-plain PATH result, and HOME, CARGO_HOME or the two usual install
-  trees. An absent shell or unconventional layout can look like a missing installation. Validate
-  exact records, check regular file plus execute access, preserve rejection categories and
-  report searched locations. Exercise spaces, relative PATH, a directory and missing HOME in the
-  generated-script fixtures.
-
 ## NET-031 - Discovery's candidate count and command budget are hand-counted
 
 **Hygiene hunt, client-remote.**
@@ -130,20 +109,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   emissions. Bound parsing before accumulating all lines and quadratic deduplication. The 1 MiB
   stdout tail bounds bytes, but many tiny distinct absolute paths can make the work enormous
   before truncate.
-
-## NET-032 - Cached executables survive evidence of a different host
-
-**Hygiene hunt, client-remote.**
-
-- **Cache trust and invalidation use different identities.** R/failure/evidence.rs describes
-  TargetUntrusted as possibly another host. R/machine_ssh.rs observe_failure leaves a Verified
-  executable intact for this evidence. A later automatic attach can execute that path without
-  verification after a host key or configuration repair. The bridge preamble still checks the
-  build after invocation. R/machine/ssh_metadata.rs invalidation also removes the current file
-  even if another process just replaced the rejected hint. These are stale-state risks on
-  trusted hosts. Demote verified paths on changed target evidence and make cache invalidation
-  conditional on the rejected generation or avoid deleting disposable hints. Test replacement
-  between load and failure.
 
 ## NET-033 - Two labels for one target act independently
 

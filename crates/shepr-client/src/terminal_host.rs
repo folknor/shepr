@@ -89,17 +89,28 @@ impl Host for ClientState {
             HostEffect::Copy(bytes) => {
                 if let Some(worker) = &self.host.clipboard_write_worker {
                     worker.copy(bytes);
-                } else if let Err(error) = shepr_termio::host_term::title::write_clipboard_bytes(
+                    return Ok(());
+                }
+                let route = self.host.settings.clipboard_route();
+                match crate::clipboard_forwarding::forward_clipboard(
                     &bytes,
-                    self.host.settings.clipboard_route(),
+                    route,
                     &mut self.host.output_writer,
                 ) {
-                    shepr_platform::structured_log!(
+                    Ok(carrier) => {
+                        if let Some(package) =
+                            crate::clipboard_forwarding::unassisted_package(route, carrier)
+                            && self.shell.copy_unassisted(package)
+                        {
+                            self.mark_chrome_dirty();
+                        }
+                    }
+                    Err(error) => shepr_platform::structured_log!(
                         WARN, event = clipboard.copy, outcome = Error,
                         bytes = bytes.len(),
                         %error,
                         "clipboard copy did not reach the host clipboard"
-                    );
+                    ),
                 }
             }
             HostEffect::Resize => {

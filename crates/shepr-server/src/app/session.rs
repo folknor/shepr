@@ -863,6 +863,11 @@ impl App {
                 .await
                 .map_err(std::io::Error::other)?;
         }
+        if let Some(writer) = self.stop_usage_tracking() {
+            tokio::task::spawn_blocking(move || await_usage_writer(&writer))
+                .await
+                .map_err(std::io::Error::other)?;
+        }
         if let Some(save) = self.session_saver.in_flight.take() {
             let result = wait_off_the_runtime(save.pending).await;
             self.finish_session_save(save.kind, result);
@@ -886,6 +891,9 @@ impl App {
     /// the data directory lease. A `shepr stop` waits for that release.
     pub(crate) fn retire_session_writer(&mut self) {
         self.master.take();
+        if let Some(writer) = self.stop_usage_tracking() {
+            await_usage_writer(&writer);
+        }
         if let Some(save) = self.session_saver.in_flight.take() {
             let result = save.pending.wait();
             self.finish_session_save(save.kind, result);
@@ -894,6 +902,20 @@ impl App {
         if let Some(persister) = self.session_saver.persister.as_mut() {
             persister.retire();
         }
+    }
+}
+
+/// The remembered usage sources are a convenience, so a stalled write holds
+/// shutdown only briefly. Its own lock then keeps a successor from writing
+/// the file at the same time.
+fn await_usage_writer(writer: &shepr_usage::WriterEnd) {
+    if !writer.wait(crate::limits::USAGE_WRITER_WAIT) {
+        shepr_platform::structured_log!(
+            WARN,
+            event = usage.registry_write,
+            outcome = Timeout,
+            "remembered usage sources are still being written; releasing the data directory anyway"
+        );
     }
 }
 

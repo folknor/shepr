@@ -27,14 +27,6 @@ fail after a successful open leaves stale text on the phone with no sign of it.
 Telling them apart needs the mux read, the protocol's observer answer and
 `crates/shepr-web/src/fleet.rs` to change together, under the same lock.
 
-## SRV-010 - A full control lane can still cut off a shutdown notice
-
-Shutdown now ends each connection with one terminal barrier under the shared
-deadline (shepr-server/src/server/outbox.rs, headless/lifecycle.rs). The control
-lane itself has no room reserved for it, so a client whose lane is full at that
-moment is closed without the notice and without replies that were accepted
-earlier. Reserving capacity changes the admission policy.
-
 ## SRV-002 - A profile start can run after its caller gave up
 
 A drive start that waits for its profile lookup launches when the lookup
@@ -139,22 +131,6 @@ before and after to infer whether PTYs changed. resize_workspace_panes already
 knows whether full PaneGeometry changed. Return both facts directly. A
 pending cell-only resize flushed at identical recorded geometry can escape
 both loop comparisons. I did not establish a stale mouse mode on screen.
-
-## SRV-024 - Exhausted counters wrap in some places and saturate in others
-
-**Hygiene hunt, server-core.**
-
-* The shared session generation and client location generation in
-  clients.rs, ViewEpoch in render_stream.rs and activity stamps saturate.
-  AppState::mark_shell_projection_dirty has a separate forced rebuild
-  rule at exhaustion. Wire revisions disconnect on checked_next
-  failure in headless/render.rs and surface_interest.rs. ClientIdAllocator
-  and shepr-protocol/identity.rs RequestId::allocate instead wrap, the
-  latter using ambient process-global state. These horizons are practically
-  unreachable. Distinguish uniqueness, cache invalidation and ordering in
-  the counter types, inject one allocator per required lifetime and test
-  the last two values. A rule against raw counters in identity definitions
-  is feasible. Do not make request ids unique only inside one view.
 
 ## SRV-026 - Unreachable duplicate guards around workspaces
 
@@ -536,49 +512,6 @@ will consume a result.
   Derive paths from validated config at the entry point. Tests that need
   isolation should construct the matching config. This can be enforced
   by the signature.
-
-## SRV-048 - Boot identity assumes pid and time never repeat
-
-**Hygiene hunt, server-core.**
-
-* bootstrap.rs mint_boot_id passes an injected wall sample but reads the
-  process id itself. protocol/identity.rs BootId::from_process_clock
-  distinguishes pre-epoch time, but uniqueness assumes PID and wall
-  nanoseconds never repeat together. Clock rollback or an identically
-  restored machine image with PID reuse can alias boots. Low practical
-  likelihood, important because stop_if_boot uses it. Pass an explicit
-  boot identity source, preserve the launcher's PID and the cross-build
-  stop contract, and test two boots with identical PID and wall time.
-  A deterministic test can demonstrate the assumption, not guarantee
-  uniqueness on arbitrary hosts.
-
-## SRV-049 - Readiness is announced before signals are handled
-
-**Hygiene hunt, server-core.**
-
-* start_server opens the client gate before run_server calls on_ready
-  and before HeadlessServer::run installs its signal task. In foreground
-  mode the daemon writes the ready text synchronously to stderr. Its
-  local eprintln macro handles EPIPE but a full undrained pipe can block
-  indefinitely with the protocol already open. Early SIGHUP handling
-  does not close this SIGTERM/SIGINT window. Prepare signal handling
-  before publishing ready and keep readiness output off the serving
-  critical path. Test an injected blocking callback and stop after
-  gate publication. Also move spawn_integration_install after successful
-  bind if a refused launch should never update agent files. It currently
-  starts before bind, on release only, and is detached. Those writes
-  are authorized integration-owned writes, not server scratch.
-
-**Design hunt, server-core.**
-
-A distinct startup issue is that server/headless/bootstrap.rs::start_server
-opens the client gate and run_server calls on_ready before HeadlessServer::
-run installs SIGINT and SIGTERM handling. Signal registration can still
-return RunServerError::SignalInstall after readiness. A foreground ready
-write in shepr-daemon/main.rs can also delay entry into run. Move fallible
-signal registration inside the runtime before opening the gate and ensure
-a stop latched during startup receives an answer. Keep early SIGHUP handling
-in the binary. I did not simulate signal delivery or registration failure.
 
 ## SRV-050 - Diagnostics have no sink when the log file fails
 

@@ -63,8 +63,9 @@ fn idle_server_stop_subprocess_entry_point() {
     );
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let result = run_server(&config, &paths, |ready| {
+        let result = run_server(&config, &paths, move |ready| {
             // The stop goes out once the server is up and has nothing else
             // to do, so only the stop request itself can wake its loop.
             let socket = ready.socket.clone();
@@ -80,6 +81,8 @@ fn idle_server_stop_subprocess_entry_point() {
                     .request(&request)
                     .expect("the server accepts the stop");
             });
+            // Simulate an undrained foreground pipe until run_server returns.
+            blocked.recv().ok();
         });
         // The receiver is gone only once the test has already failed.
         drop(done_tx.send(result.map_err(|error| error.to_string())));
@@ -88,5 +91,6 @@ fn idle_server_stop_subprocess_entry_point() {
     let result = done_rx
         .recv_timeout(STOP_BUDGET)
         .expect("the idle server kept running after server.stop");
+    drop(release);
     result.expect("the server stopped cleanly");
 }

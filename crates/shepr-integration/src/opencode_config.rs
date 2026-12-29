@@ -321,7 +321,7 @@ mod tests {
             return;
         }
 
-        // The child inherits this isolated HOME and XDG state for its lock.
+        // The child inherits this isolated HOME and XDG runtime directory for its lock.
         let _env = shepr_test_support::IsolatedEnv::new();
         let dir = unique_dir();
         let path = dir.join("cli.json");
@@ -358,7 +358,7 @@ mod tests {
             actual, original,
             "failed registration must preserve preferences"
         );
-        // The update lock lives under the XDG state directory, not beside the config.
+        // The update lock lives under the runtime directory, not beside the config.
         assert_eq!(remaining_files, 1, "only the config should remain");
     }
 

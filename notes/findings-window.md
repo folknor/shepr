@@ -18,18 +18,22 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-080 - A layout undo error names the backup file twice
+## WIN-081 - Dictation joins its first word to the draft's last
 
-When `previous.lua` cannot be opened for lack of permission, the undo error
-repeats its path: `read_source` in `crates/shepr-gui/src/live.rs` prefixes a path
-the open error already carries.
+Dictating into a Master draft that does not end in a space puts no space between
+the words. Compare the dictation delivery into a pane.
 
-## WIN-020 - Startup and reattach discard queued window actions silently
+## WIN-082 - The listening notice covers part of the sidebar
 
-The window action queues are bounded, refusals are shown, and receipts, resizes,
-visibility, focus and Close are never refused. What remains: startup and
-reattach still discard some queued actions without a message. `shepr-gui`
-session queue.
+The window's "Listening unavailable" notice lies over the bottom of the usage
+limits in the sidebar.
+
+## WIN-083 - A successful layout reset may repeat its notice on resize
+
+The recovery notice is kept through resizes until the layout file changes, which
+suits a failed reset. Reading the code suggests a successful one repeats it too.
+A window run with the reset key saw no notice after two resizes, so check the
+command line reset. `crates/shepr-gui/src/live.rs`.
 
 ## WIN-079 - The first typed non-ASCII letter is sometimes lost in the harness
 
@@ -123,20 +127,6 @@ Store BuiltIn or Custom(source) in each history entry and derive revision from t
 **Hygiene hunt, window.**
 
 - **Lock spans worker launches.** Files::change holds edit.lock while scanning reports and running one synchronous supervised worker per distinct size in Files::check. Each gets 500 ms, no overall check budget. Recovery uses FailIfHeld, so Ctrl+Shift+L can lose persistent reset during a long check. Move evaluation out of the critical section and revalidate the staged inputs before commit. Test delayed evaluator plus concurrent reset. live/command.rs status starts its two-second clock only after this operation. That matches the guide's acknowledgement phase, not a bound on the command.
-
-## WIN-031 - A layout reset can be lost or credited to the wrong file
-
-**Hygiene hunt, window.**
-
-- **Reset intent can be lost or attributed to the wrong source.** watch_layout takes live.reset before background work. A resize discards an obsolete Update, including reset_error and the reveal-chat action. In Files::poll, if a new override arrives after reset and before the first read, it evaluates `DEFAULT` but returns the new source as previous. accept labels it default and the next unchanged poll skips that new override. A failed persistent reset also falls back only until the next resize reevaluates the old source. Model reset completion separately from viewport-dependent evaluation with a generation and an explicit local fallback policy. Test edit between reset and read, resize during reset, and lock contention.
-
-**Design hunt, window.**
-
-*Reset is a side effect inside a discardable evaluation*
-
-High confidence in the paths. watch_layout takes live.reset before Files::poll. poll calls reset(None), reads the file and evaluates `DEFAULT` even when reset failed. It can discard the update on a changed file. The UI can also discard it on resize. In either case the consumed reset request and its error are gone. On an accepted failed reset, accept records the actual custom source as previous and marks default active. A later resize runs that unchanged custom source again. If another writer puts a custom file between successful reset and the first read, poll can acknowledge that source as requested while evaluating the default and suppress another poll of the same bytes.
-
-Split a one-shot store operation from repeatable evaluation keyed by source identity and viewport. Record its result once regardless of resize. A local recovery override should have an explicit lifetime, for example until the next file change or explicit retry. Supersede only stale evaluations. Keep the last good plan on failure and the existing settle delay. Test a resize while resetting, failed lock acquisition, and a competing publication between reset and read.
 
 ## WIN-032 - Window records reuse process ids and remove their lock files
 
@@ -273,12 +263,6 @@ Move draft, caret, anchor, decision binding and history into a real draft editor
 **Hygiene hunt, window.**
 
 - **Recovery copy and history each have limits with different lifetimes.** master/editor.rs History::push bounds snapshots, but replace accepts a clipboard or IME string of any size, and snapshots clone the whole active draft before trimming. oversized_paste_can_be_shortened_and_sent explicitly requires editing over the send limit. Keep that behavior with a distinct working-memory bound and refusal before replacing the selection. Chat::recover in master/mod.rs also prepends to existing typing. Test a large paste, a recovery merge and undo memory. master/view.rs expanded report indices survive page eviction, since navigation/mod.rs evicts cached answers only. They can grow with visited history until clear_page or a changed live start. Tie purely page-local display state to eviction or document its lifetime.
-
-## WIN-050 - A corrected dictation can replace the wrong range
-
-**Hygiene hunt, window.**
-
-- **Original and normalized lengths can disagree.** master/mod.rs speech_with_original inserts original via Chat::insert, then uses start + original.len() in replace. master/editor.rs replace normalizes CRLF to LF. An original containing CRLF followed by a correction can overrun the new draft or consume following text. I did not prove a current decoder supplies CRLF. Have the insertion return its actual byte range and test a normalized insertion before non-ASCII text.
 
 ## WIN-051 - Transcript times are ambiguous local times
 

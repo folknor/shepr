@@ -178,7 +178,7 @@ fn a_vanished_status_executable_uses_the_candidate_missing_evidence() {
     let remote = RemoteExecutable::parse(scratch.join("vanished").to_str().expect("path"))
         .expect("executable path");
     let error = remote_server_status(&ssh, &remote).expect_err("candidate vanished");
-    assert!(error.to_string().contains("exit status: 125"), "{error}");
+    assert!(error.to_string().contains("exit status 125"), "{error}");
     assert!(crate::failure::failure_evidence(&error).invalidates_executable());
 }
 

@@ -27,15 +27,13 @@ impl HeadlessServer {
         let shepr_api::schema::AppMethod::DriveStart(p) = msg.request.method else {
             return;
         };
-        let Some(slot) = self.admit_completion(
-            BackgroundWork::Start,
-            PendingReply::Start(msg.respond_to.clone()),
-        ) else {
+        let Some(slot) =
+            self.admit_completion(BackgroundWork::Start, PendingReply::Start(msg.respond_to))
+        else {
             return;
         };
         let home = self.app.home_dir().map(|h| h.as_path().to_owned());
         let tx = self.completions.0.clone();
-        let reply = msg.respond_to;
         let lane = self
             .names
             .starts
@@ -48,7 +46,10 @@ impl HeadlessServer {
                 (p, result)
             })
             .await;
-            let done = Completion::new(slot, move |server| {
+            let done = Completion::new(slot, move |server, reply| {
+                let PendingReply::Start(reply) = reply else {
+                    return;
+                };
                 let result = match result {
                     // Clients come and go during the lookup, so the size is
                     // chosen now.
@@ -425,7 +426,7 @@ impl HeadlessServer {
                 }
             });
             let _sent = tx
-                .send(Completion::new(slot, move |server| {
+                .send(Completion::new(slot, move |server, _| {
                     let message = crate::server::client_commands::response_message(
                         boot,
                         request,

@@ -345,7 +345,7 @@ fn remove_managed_hook_commands(
 /// Recursive subset comparison for registration fields and array entries.
 /// The registration-level wrapper also checks matcher absence and is shared by
 /// install and status.
-pub(super) fn canonical_entry_matches(actual: &Value, expected: &Value) -> bool {
+fn canonical_entry_matches(actual: &Value, expected: &Value) -> bool {
     match expected {
         Value::Object(fields) => actual.as_object().is_some_and(|object| {
             fields.iter().all(|(key, value)| {
@@ -371,7 +371,7 @@ pub(super) fn canonical_entry_matches(actual: &Value, expected: &Value) -> bool 
 /// entry are preserved. Current measures registration. Only interpret a
 /// disable switch where the host defines it, as with Codex features.hooks.
 /// Treating an unknown Claude field as a switch would invite a rewrite.
-pub(super) fn canonical_registration_entry_matches(actual: &Value, expected: &Value) -> bool {
+fn canonical_registration_entry_matches(actual: &Value, expected: &Value) -> bool {
     (expected.get("matcher").is_some() || actual.get("matcher").is_none())
         && canonical_entry_matches(actual, expected)
 }
@@ -420,7 +420,10 @@ pub(super) fn is_managed_hook_command(
         return false;
     };
     let path = Path::new(path);
-    if !path.is_absolute() || path.file_name() != hook_path.file_name() {
+    if !path.is_absolute()
+        || (path.file_name() != hook_path.file_name()
+            && path.file_name() != Some(super::SHELL_HOOK_INSTALL_NAME.as_ref()))
+    {
         return false;
     }
     // Round-trip the complete command to reject shell syntax between quoted paths.
@@ -433,7 +436,7 @@ pub(super) fn is_managed_hook_command(
     })
 }
 
-pub(super) fn expected_hook_commands(value: &Value) -> Vec<String> {
+fn expected_hook_commands(value: &Value) -> Vec<String> {
     fn collect(value: &Value, output: &mut Vec<String>) {
         match value {
             Value::Array(values) => {

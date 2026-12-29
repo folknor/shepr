@@ -10,6 +10,9 @@ pub(crate) const WRITE: Duration = Duration::from_secs(10);
 pub(crate) const IDLE: Duration = Duration::from_secs(45);
 pub(crate) const AUDIO: usize = 64;
 pub(crate) const CHUNK: usize = 8192;
+/// Recordings admitted at once. The second lets the owner record again while a
+/// cancelled one is still stuck in the model.
+pub(crate) const RECORDINGS: usize = 2;
 
 /// At most one outstanding read. Leave command slots for reads and name
 /// corrections even during a sustained stream of keypresses.

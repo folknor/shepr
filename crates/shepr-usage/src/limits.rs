@@ -107,4 +107,5 @@ pub(crate) const AGY_CHILD_SLOTS: usize = 1;
 pub(crate) const AGY_STDOUT_BYTES: usize = 256 * 1024;
 pub(crate) const AGY_STDERR_BYTES: usize = 16 * 1024;
 pub(crate) const AGY_BUS_BYTES: usize = 32;
+pub(crate) const AGY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const AGY_LOG_BYTES: u64 = 256 * 1024;

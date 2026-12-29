@@ -48,6 +48,11 @@ const RECORD_SETUP_FAILED: u32 = 5;
 pub(crate) enum ChildSetupStage {
     InitializeSignalMask,
     RestoreSignalMask,
+    ResetSignals,
+    DuplicateSlave,
+    CloseDescriptors,
+    CreateSession,
+    TakeTerminal,
 }
 
 impl ChildSetupStage {
@@ -55,6 +60,11 @@ impl ChildSetupStage {
         match self {
             Self::InitializeSignalMask => 1,
             Self::RestoreSignalMask => 2,
+            Self::ResetSignals => 3,
+            Self::DuplicateSlave => 4,
+            Self::CloseDescriptors => 5,
+            Self::CreateSession => 6,
+            Self::TakeTerminal => 7,
         }
     }
 
@@ -62,6 +72,11 @@ impl ChildSetupStage {
         match code {
             1 => Some(Self::InitializeSignalMask),
             2 => Some(Self::RestoreSignalMask),
+            3 => Some(Self::ResetSignals),
+            4 => Some(Self::DuplicateSlave),
+            5 => Some(Self::CloseDescriptors),
+            6 => Some(Self::CreateSession),
+            7 => Some(Self::TakeTerminal),
             _ => None,
         }
     }
@@ -70,6 +85,11 @@ impl ChildSetupStage {
         match self {
             Self::InitializeSignalMask => "initialize signal mask",
             Self::RestoreSignalMask => "restore signal mask",
+            Self::ResetSignals => "reset signal dispositions",
+            Self::DuplicateSlave => "duplicate terminal descriptors",
+            Self::CloseDescriptors => "close inherited descriptors",
+            Self::CreateSession => "create child session",
+            Self::TakeTerminal => "take controlling terminal",
         }
     }
 }
@@ -670,6 +690,8 @@ impl LaunchService {
         (&self.address, self.address_len)
     }
 
+    // One listener routes all launches, including late hellos after a pane
+    // disappears. Its ticket sequence must span every session using it.
     pub(crate) fn reserve(&'static self) -> Registration {
         let ticket = self
             .next_ticket
@@ -1353,6 +1375,20 @@ mod tests {
                 .accept(RecordRead::Record(LaunchRecord::ChdirFailed(libc::ENOENT)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn early_setup_failure_survives_the_status_socket() {
+        let (sender, receiver) = pair();
+        let stage = ChildSetupStage::TakeTerminal;
+        send_record(&sender, &setup_failed_record(stage, libc::ENOTTY));
+        assert!(matches!(
+            read_record(&receiver).expect("setup report"),
+            RecordRead::Record(LaunchRecord::SetupFailed {
+                stage: ChildSetupStage::TakeTerminal,
+                errno: libc::ENOTTY,
+            })
+        ));
     }
 
     #[test]

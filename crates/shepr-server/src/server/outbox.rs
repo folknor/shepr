@@ -113,12 +113,9 @@ impl ClientOutbox {
 
     /// Only the last notice needs a barrier. Earlier refusals share its FIFO.
     pub(crate) fn shutdown(&self) -> Option<ClosingClient> {
-        self.discard_pending_surface();
-        if self.send(&ServerMessage::server_shutdown()) == Delivery::Closed {
-            return None;
-        }
+        let notice = self.frame(&ServerMessage::server_shutdown())?;
         Some(ClosingClient {
-            ack: self.queue.send_flush(),
+            ack: self.queue.send_shutdown(notice)?,
             queue: Arc::clone(&self.queue),
         })
     }
@@ -230,7 +227,6 @@ impl Drop for ClosingClient {
 pub(crate) enum CloseCause {
     Departure,
     Control,
-    Flush,
     HeldReplies { items: usize, bytes: usize },
     Encode(String),
     Write(io::Error),
@@ -385,22 +381,32 @@ impl OutboxQueue {
         Ok(())
     }
 
-    fn send_flush(&self) -> tokio::sync::oneshot::Receiver<()> {
+    /// Queues a held reply at shutdown whatever room the lane has left. Closing
+    /// a full lane here would lose the reply and the notice behind it.
+    fn push_final_reply(&self, data: Vec<u8>) -> Result<(), Vec<u8>> {
+        let mut state = self.lock_state();
+        if !state.writer_alive || state.draining {
+            return Err(data);
+        }
+        self.push_control(&mut state, data);
+        Ok(())
+    }
+
+    // One fixed notice and its barrier have dedicated room beyond the normal
+    // budget. Seal the lane under the same lock so no reader can interleave.
+    fn send_shutdown(&self, notice: Vec<u8>) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let (ack, receiver) = tokio::sync::oneshot::channel();
         let mut state = self.lock_state();
         if !state.writer_alive || state.draining {
-            return receiver;
-        }
-        if state.control_items >= self.max_control_items {
-            self.end(state, CloseCause::Flush, 1, 0);
-            return receiver;
+            return None;
         }
         state.render = None;
         state.draining = true;
+        self.push_control(&mut state, notice);
         state.control_items += 1;
         state.control.push_back(ClientControlItem::Flush(ack));
         self.ready.notify_one();
-        receiver
+        Some(receiver)
     }
 
     pub(crate) fn try_send_render(&self, data: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
@@ -562,8 +568,9 @@ pub(crate) enum ReleaseMode {
     /// Only into room the lane has; a reply that does not fit waits
     /// loop-side, with everything behind it, until the writer drains.
     WithinBudget,
-    /// Under the lane's ordinary policy (overflow closes): the connection is
-    /// ending, and the shutdown notice must follow the replies.
+    /// Past the lane's budget if need be: the connection is ending, the held
+    /// bounds already limit these bytes, and the shutdown notice must follow
+    /// the replies.
     Shutdown,
 }
 
@@ -622,7 +629,7 @@ impl ClientOutbox {
             let len = bytes.len();
             let result = match mode {
                 ReleaseMode::WithinBudget => self.queue.try_send_control_within_budget(bytes),
-                ReleaseMode::Shutdown => self.queue.send_control(bytes).map_err(|error| error.0),
+                ReleaseMode::Shutdown => self.queue.push_final_reply(bytes),
             };
             match result {
                 Ok(()) => {
@@ -950,12 +957,21 @@ mod tests {
 
     #[test]
     fn terminal_flush_discards_render_and_ends_with_a_live_reader() {
-        let (writer, queue) = test_queue_writer();
+        let reply = single_frame(&payload("reply"));
+        let queue = test_queue(1, reply.len());
+        let writer = ClientOutbox::from_queue(Arc::clone(&queue));
         let reader = writer.control_sender();
         queue.try_send_render(vec![1]).expect("pending render");
+        assert_eq!(writer.send(&payload("reply")), Delivery::Queued);
         let closing = writer.shutdown().expect("shutdown");
         assert_eq!(reader.send(&payload("late")), Delivery::Closed);
-        assert!(matches!(queue.recv(), Some(ClientWriteItem::Control(_))));
+        for expected in [reply, single_frame(&ServerMessage::server_shutdown())] {
+            let Some(ClientWriteItem::Control(bytes)) = queue.recv() else {
+                panic!("expected control frame");
+            };
+            assert_eq!(bytes, expected);
+            queue.finish_control_item(bytes.len());
+        }
         let Some(ClientWriteItem::Flush(ack)) = queue.recv() else {
             panic!("expected terminal flush");
         };
@@ -1211,6 +1227,28 @@ mod tests {
         assert!(outbox.frame(&Unencodable).is_none());
         assert!(outbox.is_closed());
         assert_eq!(outbox.send(&payload("later")), Delivery::Closed);
+    }
+
+    #[test]
+    fn shutdown_delivers_held_replies_and_the_notice_past_a_full_lane() {
+        let first = single_frame(&payload("first"));
+        let queue = test_queue(1, first.len());
+        let mut outbox = ClientOutbox::from_queue(Arc::clone(&queue));
+        assert_eq!(outbox.send(&payload("first")), Delivery::Queued);
+        outbox.hold_reply(&payload("held"));
+        outbox.release_replies(ReleaseMode::Shutdown);
+        assert_eq!(outbox.held_reply_count(), 0);
+        let _closing = outbox.shutdown().expect("shutdown");
+        let held = single_frame(&payload("held"));
+        let notice = single_frame(&ServerMessage::server_shutdown());
+        for expected in [first, held, notice] {
+            let Some(ClientWriteItem::Control(bytes)) = queue.recv() else {
+                panic!("expected control frame");
+            };
+            assert_eq!(bytes, expected);
+            queue.finish_control_item(bytes.len());
+        }
+        assert!(matches!(queue.recv(), Some(ClientWriteItem::Flush(_))));
     }
 
     #[test]

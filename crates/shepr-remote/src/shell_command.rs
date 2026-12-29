@@ -50,12 +50,13 @@ impl AccountShellCommand {
 /// [`posix_shell_command`] reaches a non-POSIX account shell as `/bin/sh -c` plus one
 /// single-quoted argument with nothing inside it to escape.
 ///
-/// Scripts fed to `/bin/sh -s` end with a newline; it is trimmed so the status
-/// suffix does not start a line with `;`, which is a shell syntax error.
+/// Scripts fed to `/bin/sh -s` end with a newline; it is trimmed so the
+/// closing parenthesis stays on the last line. Testing the subshell catches
+/// explicit exits and keeps outer errexit from skipping the mapping.
 pub(crate) fn posix_remote_output_command(command: &PosixScript) -> PosixScript {
     let command = command.as_str().trim_end();
     PosixScript::new(format!(
-        "echo; echo {REMOTE_OUTPUT_READY_MARKER}; {command}; shepr_exit_status=$?; if [ $shepr_exit_status -eq {SSH_OWN_FAILURE_EXIT_CODE} ]; then exit {REMAPPED_REMOTE_255_EXIT_CODE}; fi; exit $shepr_exit_status"
+        "echo; echo {REMOTE_OUTPUT_READY_MARKER}; if ( {command} ); then exit 0; else shepr_exit_status=$?; fi; if [ $shepr_exit_status -eq {SSH_OWN_FAILURE_EXIT_CODE} ]; then exit {REMAPPED_REMOTE_255_EXIT_CODE}; fi; exit $shepr_exit_status"
     ))
 }
 

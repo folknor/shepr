@@ -82,8 +82,8 @@ fn config_update_lock_covers_the_full_read_modify_write() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let env = IsolatedEnv::new();
-    let state_home = env.path().join("state");
-    env.set("XDG_STATE_HOME", &state_home);
+    let runtime = env.path().join("runtime-root");
+    env.set("XDG_RUNTIME_DIR", &runtime);
     let dir = Directory::new();
     let path = dir.0.join("settings.json");
     fs::write(&path, "0").expect("test precondition");
@@ -96,17 +96,26 @@ fn config_update_lock_covers_the_full_read_modify_write() {
         Err(error) => error,
     };
     assert_eq!(error.io_kind(), io::ErrorKind::WouldBlock);
+    let other = super::super::env::AgentIntegrationPaths::resolve();
+    let Err(error) = lock_config_for_update(&path, &other) else {
+        panic!("the destination lock must span state roots");
+    };
+    assert_eq!(error.io_kind(), io::ErrorKind::WouldBlock);
     write_config_for_update(&path, &lock, "1").expect("holder publishes");
     drop(lock);
     let lock = lock_config_for_update(&path, &paths).expect("retry after holder leaves");
     write_config_for_update(&path, &lock, "2").expect("retry publishes");
     drop(lock);
     assert_eq!(fs::read_to_string(&path).expect("test precondition"), "2");
-    assert_eq!(fs::read_dir(&dir.0).expect("test precondition").count(), 1);
+    assert_eq!(
+        fs::read_dir(&dir.0).expect("test precondition").count(),
+        1,
+        "nothing of shepr's stays beside the config"
+    );
 
     let target = resolve_target(&path).expect("test precondition");
-    let lock_path = config_update_lock_path(&target, &paths).expect("test precondition");
-    assert!(lock_path.starts_with(state_home));
+    let lock_path = target_lock_path(&target, &paths).expect("test precondition");
+    assert!(lock_path.starts_with(runtime));
     let metadata = fs::metadata(&lock_path).expect("persistent config lock");
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     assert_eq!(
@@ -159,31 +168,25 @@ fn config_update_preserves_a_change_from_an_agent_after_the_lock_snapshot() {
 }
 
 #[test]
-fn config_update_lock_ignores_empty_and_refuses_relative_state_home() {
+fn config_update_lock_refuses_a_relative_runtime_directory() {
     let env = IsolatedEnv::new();
     let dir = Directory::new();
     let target = dir.0.join("settings.json");
-    let default_dir = env.home().join(".local/state/shepr/integration-locks");
-    env.set("XDG_STATE_HOME", "");
-    let paths = super::super::env::AgentIntegrationPaths::resolve();
-    let lock_path = config_update_lock_path(&target, &paths).expect("test precondition");
-    assert!(lock_path.starts_with(&default_dir), "{lock_path:?}");
-
-    env.set("XDG_STATE_HOME", "relative/state");
+    env.set("XDG_RUNTIME_DIR", "relative/runtime");
     let paths = super::super::env::AgentIntegrationPaths::resolve();
     let error =
-        config_update_lock_path(&target, &paths).expect_err("a relative state home is refused");
-    assert!(error.to_string().contains("XDG_STATE_HOME"), "{error}");
+        target_lock_path(&target, &paths).expect_err("a relative runtime directory is refused");
+    assert!(error.to_string().contains("XDG_RUNTIME_DIR"), "{error}");
 }
 
 #[test]
 fn config_update_lock_that_cannot_be_created_fails_the_edit() {
     let env = IsolatedEnv::new();
-    // A regular file where the state directory should be: the lock directory
+    // A regular file where the runtime directory should be: the lock directory
     // cannot be created, and the edit must not go ahead unlocked.
-    let blocker = env.path().join("state-file");
+    let blocker = env.path().join("runtime-file");
     fs::write(&blocker, "").expect("test precondition");
-    env.set("XDG_STATE_HOME", &blocker);
+    env.set("XDG_RUNTIME_DIR", &blocker);
     let dir = Directory::new();
     let path = dir.0.join("settings.json");
     let paths = super::super::env::AgentIntegrationPaths::resolve();
@@ -200,9 +203,7 @@ fn config_update_lock_that_cannot_be_created_fails_the_edit() {
 
 #[test]
 fn config_update_lock_resolves_parent_symlink_aliases() {
-    let env = IsolatedEnv::new();
-    let state_home = env.path().join("state");
-    env.set("XDG_STATE_HOME", &state_home);
+    let _env = IsolatedEnv::new();
     let dir = Directory::new();
     let actual = dir.0.join("actual");
     fs::create_dir(&actual).expect("test precondition");
@@ -214,8 +215,8 @@ fn config_update_lock_resolves_parent_symlink_aliases() {
     let alias_target = resolve_target(&alias_config).expect("test precondition");
     let actual_target = resolve_target(&actual_config).expect("test precondition");
     let paths = super::super::env::AgentIntegrationPaths::resolve();
-    let alias_lock = config_update_lock_path(&alias_target, &paths).expect("test precondition");
-    let actual_lock = config_update_lock_path(&actual_target, &paths).expect("test precondition");
+    let alias_lock = target_lock_path(&alias_target, &paths).expect("test precondition");
+    let actual_lock = target_lock_path(&actual_target, &paths).expect("test precondition");
     assert_eq!(alias_lock, actual_lock);
 
     let _lock = lock_config_for_update(&alias_config, &paths).expect("test precondition");

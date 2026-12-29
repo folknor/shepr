@@ -68,8 +68,9 @@ pub use proc_environ::{
     EnvironRefusal, ProcessInstance, ProcessPresence, read_allowlisted_environ,
 };
 pub use proc_tree::{
-    ForegroundJob, ForegroundProcess, background_processes, foreground_group_leader_job,
-    foreground_job, foreground_process_group_id, process_cwd, process_facts,
+    ForegroundJob, ForegroundProcess, ForegroundScan, background_processes,
+    foreground_group_leader_job, foreground_job, foreground_process_group_id, process_cwd,
+    process_facts, scan_foreground_job,
 };
 pub use process::{
     Pgid, Pid, ProcStat, ProcState, ProcessHandle, SessionId, SessionScan, Signal, limit_worker,

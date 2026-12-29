@@ -74,9 +74,12 @@ fn already_running_subprocess_entry_point() {
     )
     .expect("hold the socket");
 
-    let ready = AtomicBool::new(false);
-    let error = run_server(&config, &paths, |_| ready.store(true, Ordering::Relaxed))
-        .expect_err("a server holding the socket refuses the second");
+    let ready = std::sync::Arc::new(AtomicBool::new(false));
+    let reported = std::sync::Arc::clone(&ready);
+    let error = run_server(&config, &paths, move |_| {
+        reported.store(true, Ordering::Relaxed);
+    })
+    .expect_err("a server holding the socket refuses the second");
 
     match error {
         RunServerError::AlreadyRunning { path } => {
@@ -109,9 +112,12 @@ fn refuse_a_held_data_dir_lease() {
     let held = shepr_mux::persist::DataDirLease::acquire(paths.data_dir())
         .expect("hold the data-directory lease");
 
-    let ready = AtomicBool::new(false);
-    let error = run_server(&config, &paths, |_| ready.store(true, Ordering::Relaxed))
-        .expect_err("a server holding the data-directory lease refuses the second");
+    let ready = std::sync::Arc::new(AtomicBool::new(false));
+    let reported = std::sync::Arc::clone(&ready);
+    let error = run_server(&config, &paths, move |_| {
+        reported.store(true, Ordering::Relaxed);
+    })
+    .expect_err("a server holding the data-directory lease refuses the second");
 
     match error {
         RunServerError::DataDirHeld { directory } => {

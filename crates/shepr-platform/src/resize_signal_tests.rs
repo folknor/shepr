@@ -38,6 +38,12 @@ fn terminal_resize_signal_subprocess_entry_point() {
         return;
     }
 
+    ignore_server_hangup().expect("install SIGHUP handler");
+    // SAFETY: the isolated child installed a no-op handler above.
+    unsafe {
+        libc::raise(libc::SIGHUP);
+    }
+
     watch_terminal_resize_signal().expect("install SIGWINCH handler");
     assert!(!take_terminal_resize_signal());
 

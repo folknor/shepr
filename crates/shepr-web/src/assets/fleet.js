@@ -4,23 +4,10 @@ const capacity = __INPUT_LIMIT__;
 const namedKeys = new Set(__NAMED_KEYS__);
 const scalar = value => typeof value === 'string' && /^[^\p{Cc}\p{Cs}]$/u.test(value);
 
-// The phone allows one second for a round trip through the web observer.
-export function lookup(id, text, send, apply) {
-  let timer;
-  function deliver(words) {
-    clearTimeout(timer);
-    apply(words ?? text);
-  }
-  return {id, text, deliver, start() {
-    timer = setTimeout(() => deliver(text), 1000);
-    if (!send({id, text})) deliver(text);
-  }};
-}
-
-export function fleet(root, send, record, cancel, review) {
+export function fleet(root, send, record, cancel, review, check) {
   let machines = [], visible = false, blocked = false, serial = 0;
   let unavailable = "";
-  let view = null, active = false, correction = null;
+  let view = null, active = false, edits = 0;
   const pending = new Map();
   const drafts = new Map();
   const post = (op, fields = {}, reject) =>
@@ -108,7 +95,7 @@ export function fleet(root, send, record, cancel, review) {
   editor.placeholder = 'Text to paste';
   editor.setAttribute('aria-label', 'Pane draft');
   const paste = button('Paste', () => input('paste', {text: editor.value}), 'fleet-paste');
-  const microphone = button('Record', () => record(microphone, target, dictate), 'fleet-record');
+  const microphone = button('Record', () => record(microphone, target, dictate, fields => post('names', fields)), 'fleet-record');
   const ctrl = button('Ctrl', () => {
     const next = ctrl.getAttribute('aria-pressed') !== 'true';
     ctrl.setAttribute('aria-pressed', String(next));
@@ -139,7 +126,14 @@ export function fleet(root, send, record, cancel, review) {
     key(event.key, {shift:event.shiftKey, ctrl:event.ctrlKey, alt:event.altKey});
   };
   editor.oninput = event => {
+    edits++;
+    check();
     if (event && view) view.pasteFailed = false;
+    refresh();
+  };
+  // An input receipt that leaves the draft alone is not an edit. Counting it
+  // would end a recording begun before the receipt arrived.
+  function refresh() {
     editor.readOnly = [...pending.values()].some(x => x.kind === 'paste');
     paste.disabled = !editor.value || editor.readOnly;
     if (view?.draft) {
@@ -152,7 +146,7 @@ export function fleet(root, send, record, cancel, review) {
       }
       else drafts.delete(view.draft);
     }
-  };
+  }
   const compose = el('div', '', 'fleet-compose');
   compose.append(editor, paste, microphone);
   controls.append(keys, compose);
@@ -161,7 +155,7 @@ export function fleet(root, send, record, cancel, review) {
   pane.hidden = controls.hidden = true;
 
   function target() {
-    return active && view ? 'pane-' + view.id + '-' + view.take + '-' + editor.value : '';
+    return active && view ? 'pane-' + view.id + '-' + view.take + '-' + edits + '-' + editor.value : '';
   }
   function retain(sent, status) {
     if (sent.kind !== 'dictation') return;
@@ -224,7 +218,7 @@ export function fleet(root, send, record, cancel, review) {
     }
     const sent = {kind, text:fields.text, take:view.take, held:[]};
     pending.set(id, sent);
-    if (kind === 'paste') editor.oninput();
+    if (kind === 'paste') refresh();
     sent.timer = setTimeout(() => {
       abandonInputs();
       view.failed = true;
@@ -234,23 +228,12 @@ export function fleet(root, send, record, cancel, review) {
       notice.textContent = 'Input delivery unknown. Check the pane before repeating.';
     }, 10000);
   }
-  function dictate(text) {
-    if (!active || !text) return;
-
-    const id = ++serial, pinned = target();
-    function deliver(words) {
-      if (correction?.id !== id) return;
-      correction = null;
-      microphone.disabled = false;
-      if (editor.readOnly || pinned !== target() || document.hidden) return review(words);
-      if (editor.value) {
-        editor.value += ' ' + words;
-        editor.oninput();
-      } else input('dictation', {text:words});
-    }
-    correction = lookup(id, text, fields => post('names', fields), deliver);
-    microphone.disabled = true;
-    correction.start();
+  function dictate(words) {
+    if (!active || editor.readOnly) return review(words);
+    if (editor.value) {
+      editor.value += ' ' + words;
+      editor.oninput();
+    } else input('dictation', {text:words});
   }
   function release() {
     clearTimeout(view?.takeTimer);
@@ -267,9 +250,6 @@ export function fleet(root, send, record, cancel, review) {
       }
       cancel('Pane released. Nothing sent.');
     }
-    if (correction) review(correction.text);
-    correction = null;
-    microphone.disabled = false;
     if (view) view.pasteFailed = false;
     active = false;
     ctrl.setAttribute('aria-pressed','false');
@@ -439,9 +419,6 @@ export function fleet(root, send, record, cancel, review) {
         if (!view.takeTimer) take.disabled = false;
         break;
       }
-      case 'pane-names':
-        if (correction?.id === msg.id) correction.deliver(msg.text);
-        break;
       case 'input': {
         const sent = pending.get(msg.id);
         if (!sent) break;
@@ -455,8 +432,10 @@ export function fleet(root, send, record, cancel, review) {
           editor.value = '';
           if (active && sent.take === view.take && visible && !document.hidden)
             for (const fields of sent.held) input('key', fields);
+          editor.oninput();
+          break;
         }
-        editor.oninput();
+        refresh();
         break;
       }
     }

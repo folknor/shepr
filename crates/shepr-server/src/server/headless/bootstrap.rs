@@ -104,18 +104,16 @@ impl std::fmt::Display for ServerReady {
 }
 
 /// Runs the headless server: [`start_server`] takes it from the
-/// data-directory lease to an open TUI gate, then `on_ready` reports it and
-/// the loop runs. Shutdown keeps the socket through the final save, retires
-/// the lease, then removes the socket
+/// data-directory lease to an open TUI gate, then the loop runs.
+/// Shutdown keeps the socket through the final save, retires the lease, then removes the socket
 /// (`HeadlessServer::release_socket_after_save`).
 ///
-/// `on_ready` runs once, after the TUI gate is open and before the event
-/// loop starts; the binary uses it to tell a foreground operator where the
-/// server listens. It runs on the tokio runtime, so it must not block.
+/// A detached thread reports readiness after the gate opens. A blocked
+/// foreground stderr can delay or lose the report without delaying service.
 pub fn run_server(
     config: &shepr_config::ValidatedServerConfig,
     paths: &shepr_paths::AppPaths,
-    on_ready: impl FnOnce(&ServerReady),
+    on_ready: impl FnOnce(&ServerReady) + Send + 'static,
 ) -> Result<(), RunServerError> {
     let StartedServer {
         runtime: rt,
@@ -127,10 +125,14 @@ pub fn run_server(
 
     let result = rt.block_on(async move {
         shepr_platform::structured_log!(INFO, event = server.startup, outcome = Ok, socket = %ready.socket.display(), "shepr server started");
-        on_ready(&ready);
+        if let Err(error) = std::thread::Builder::new()
+            .name("server-ready".into())
+            .spawn(move || on_ready(&ready))
+        {
+            shepr_platform::structured_log!(WARN, event = server.startup, outcome = Error, %error, "could not start readiness reporter");
+        }
 
         server.run().await.map_err(|error| {
-            // A client-spawned server's stderr is /dev/null by now.
             // Run errors also cover shutdown work such as the final save.
             shepr_platform::structured_log!(ERROR, event = server.run, outcome = Error, %error, "the server run failed");
             error
@@ -166,10 +168,10 @@ struct StartedServer {
 /// The startup sequence of [`run_server`], in this order: take the
 /// data-directory lease; refuse a session path no save could replace; start
 /// file logging (`start_logging`, the one process-wide step, which only a
-/// server process may take), the detection manifests, the pane launch service
-/// and the integration installer; bind the socket, which answers `ping` as
-/// `starting` from then on; build the runtime; restore panes; build
-/// [`HeadlessServer`]; open the TUI gate. `on_step` hears each
+/// server process may take), the detection manifests and the pane launch
+/// service; bind the socket, which answers `ping` as `starting` from then on;
+/// start the integration installer; build the runtime; restore panes; build
+/// [`HeadlessServer`]; register the signals; open the TUI gate. `on_step` hears each
 /// [`StartupStep`] as it completes.
 fn start_server(
     config: &shepr_config::ValidatedServerConfig,
@@ -217,33 +219,32 @@ fn start_server(
     // block (the launch status listener, the passwd lookup, resolving this
     // binary's path), done before any pane is restored or created.
     shepr_mux::pane::init_pane_launches().map_err(RunServerError::PaneLaunch)?;
-    spawn_integration_install();
     let api = shepr_api::start_server(api_tx, Arc::clone(&stop_signal), paths, boot_id.clone())
         .map_err(startup_error)?;
     on_step(StartupStep::SocketBound);
+    spawn_integration_install();
     let reserved = Reserved {
         lease,
         api,
         file_logging,
     };
 
+    // A stop accepted since bind needs its answer before the socket drops.
+    let startup_failed = |error| {
+        if stop_signal
+            .complete_unfinished_final_save(super::lifecycle::UNFINISHED_FINAL_SAVE_MESSAGE)
+        {
+            stop_signal.wait_for_stop_answers(crate::limits::STOP_ANSWER_WAIT);
+        }
+        error
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|error| {
-            // The socket is bound, so a stop may already be waiting on the
-            // final save result; a failed start owes it an explicit answer,
-            // written before `reserved` drops and the socket goes.
-            if stop_signal
-                .complete_unfinished_final_save(super::lifecycle::UNFINISHED_FINAL_SAVE_MESSAGE)
-            {
-                stop_signal.wait_for_stop_answers(crate::limits::STOP_ANSWER_WAIT);
-            }
-            RunServerError::Runtime(error)
-        })?;
+        .map_err(|error| startup_failed(RunServerError::Runtime(error)))?;
 
     // The restore spawns pane tasks, so it runs inside the runtime.
-    let (server, ready) = runtime.block_on(async move {
+    let (server, ready) = runtime.block_on(async {
         let Reserved {
             lease,
             api,
@@ -253,7 +254,13 @@ fn start_server(
         app.start_usage_tracking(outputs.waker());
         seed_startup_workspace_if_empty(&mut app, startup_cwd);
         on_step(StartupStep::PanesRestored);
-        let server = HeadlessServer::new(app, outputs, api_rx, api, stop_signal, boot_id);
+        let server =
+            HeadlessServer::new(app, outputs, api_rx, api, Arc::clone(&stop_signal), boot_id);
+        super::spawn_signal_task(
+            Arc::clone(server.lifecycle.stop_signal()),
+            Arc::clone(server.lifecycle.signal_quit_request_flag()),
+        )
+        .map_err(|error| startup_failed(RunServerError::SignalInstall(error)))?;
         server.open_client_protocol();
         on_step(StartupStep::ClientProtocolOpen);
         let ready = ServerReady {
@@ -261,8 +268,8 @@ fn start_server(
             log_file: paths.server_log(),
             log_file_unavailable: file_logging.unavailable,
         };
-        (server, ready)
-    });
+        Ok::<_, RunServerError>((server, ready))
+    })?;
     Ok(StartedServer {
         runtime,
         server,
@@ -288,6 +295,8 @@ fn start_file_logging(
 /// The boot identity of a server lifetime starting at `wall_now` in this
 /// process. The launcher reads the server's pid back out of it, and its clock
 /// part tells this lifetime from an earlier server that had the same pid.
+/// The cross-build stop guard assumes PID and wall nanoseconds never recur
+/// together. Injecting the same pair cannot distinguish a restored machine.
 fn mint_boot_id(wall_now: std::time::SystemTime) -> shepr_protocol::BootId {
     let since_epoch = match wall_now.duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => Ok(duration),

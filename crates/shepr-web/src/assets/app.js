@@ -1,18 +1,18 @@
 import {render} from './chat.js?__BUILD__';
-import {fleet, lookup} from './fleet.js?__BUILD__';
+import {fleet} from './fleet.js?__BUILD__';
 import {microphone} from './audio.js?__BUILD__';
 
 const $ = id => document.getElementById(id);
 const history = $('history'), events = $('events'), draft = $('draft');
 let socket, timer, reading, pending, summary, first = 0, end = 0, online = false;
-let follow, last, navigation = 0, expired, held, correction, sequence = 0;
+let follow, last, navigation = 0, expired, held, sequence = 0;
 let proposal;
 const voice = microphone(send, warn, controls);
-const panes = fleet($('fleet'), send, voice.record, voice.cancel, text => voice.review(text, false));
+const panes = fleet($('fleet'), send, voice.record, voice.cancel, text => voice.review(text, false), voice.check);
 const bound = () => ({id:summary.id, revision:summary.revision});
 const visible = () => !$('master').hidden && !document.hidden;
 const latest = () => history.scrollHeight - history.scrollTop - history.clientHeight < 48;
-const locked = () => !$('uncertain').hidden || !online || pending || correction || end !== summary?.revision;
+const locked = () => !$('uncertain').hidden || !online || pending || end !== summary?.revision;
 function warn(message) {
   $('warning').textContent = message;
   $('warning').hidden = !message;
@@ -277,7 +277,7 @@ function showUsage(accounts, reset) {
 function receive(msg) {
   if (msg.type === 'usage') return showUsage(msg.accounts, msg.codexReset);
   if (msg.type === 'fleet') {
-    if (msg.op === 'names' && correction?.id === msg.id) correction.deliver(msg.text);
+    if (msg.op === 'names' || msg.op === 'pane-names') voice.correct(msg);
     else panes.receive(msg);
     return;
   }
@@ -322,10 +322,6 @@ function receive(msg) {
 function abort(reason) {
   revokeFollow();
   voice.cancel(reason);
-  if (correction) {
-    voice.review(correction.text);
-    correction = null;
-  }
 }
 function unavailable(reason) {
   online = false;
@@ -436,31 +432,22 @@ onTurn($('record'), () => {
   if (!voice.busy() && summary?.state !== 'blocked') revokeFollow();
   const token = target();
   const decision = canDecide() && last?.kind === 'approval' && last.action.drive !== 'publish';
-  voice.record($('record'), target, text => {
-    const id = ++sequence;
-    function deliver(words) {
-      if (correction?.id !== id) return;
-      correction = null;
-      controls();
-      if (token !== target() || locked()) return voice.review(words);
-      if (draft.value) {
-        draft.value += ' ' + words;
-        return controls();
-      }
-      if (summary.state === 'blocked') {
-        // A name match can turn "project yes" into "yes".
-        const answer = text.trim().toLowerCase().replace(/[.!,]+$/,'');
-        if (!decision || !canDecide() || !['yes','ja','no','nei'].includes(answer)
-          || !act('decide',{approve:['yes','ja'].includes(answer)})) voice.review(text);
-      } else {
-        draft.value = words;
-        act('say',{text:words});
-      }
+  voice.record($('record'), target, (words, text) => {
+    if (token !== target() || locked()) return voice.review(words);
+    if (draft.value) {
+      draft.value += ' ' + words;
+      return controls();
     }
-    correction = lookup(id, text, fields => send({type:'fleet',op:'names',...fields}), deliver);
-    controls();
-    correction.start();
-  });
+    if (summary.state === 'blocked') {
+      // A name match can turn "project yes" into "yes".
+      const answer = text.trim().toLowerCase().replace(/[.!,]+$/,'');
+      if (!decision || !canDecide() || !['yes','ja','no','nei'].includes(answer)
+        || !act('decide',{approve:['yes','ja'].includes(answer)})) voice.review(text);
+    } else {
+      draft.value = words;
+      act('say',{text:words});
+    }
+  }, fields => send({type:'fleet',op:'names',...fields}));
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) abort('Recording interrupted. Nothing sent.');

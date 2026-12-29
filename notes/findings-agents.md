@@ -18,6 +18,24 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## AGT-055 - Background scans and single process reads fail without a mark
+
+Detection now checks a known agent's own process when a foreground scan was
+partial. What remains: background scans return only a list, and reading the
+status or arguments of one process can still fail without saying so.
+
+## AGT-076 - Renamed hook scripts leave the old file behind
+
+Shell reporters now have distinct file names per agent, and earlier registrations
+are migrated. The old `shepr-agent-state.sh` stays in the directories of agents
+other than Claude, where nothing uses or removes it.
+
+## AGT-021 - A crash during a hook install leaves mixed files
+
+Installs from different state roots now exclude each other. What remains: a crash
+between files leaves a mixed set until the next install, and orphaned staging
+files cannot be removed safely without knowing who wrote them.
+
 ## AGT-029 - A new reporter process can repeat a sequence seed
 
 Reporters now share a counter across reloads in one JavaScript runtime. What
@@ -38,16 +56,6 @@ Shell resolution uses captured inputs and prints no directories. What remains:
 `PATH` and `SHELL` are captured while the config is validated, and the working
 directory at another moment, so the three need not belong together. One launch
 snapshot next to `AppPaths` would settle it.
-
-## AGT-007 - Several agents still install a hook of the same file name
-
-Claude and Copilot both install hooks/shepr-agent-state.sh with different bytes.
-The installer (shepr-integration/src/targets.rs) now refuses a target whose
-managed asset resolves to another agent's destination, so nothing is
-overwritten, but one of the two then has no hook. A distinct file name per agent
-would remove the clash. It needs a decision on registrations that already exist
-and on configs shared across hosts. The check runs per target and skips peers
-whose config path does not resolve.
 
 ## AGT-004 - An oversized command line reads like an unreadable one
 
@@ -107,12 +115,6 @@ Put the override key and default root recipe in one lower-level description. Let
 High confidence. shepr-usage/src/source.rs resolve_config_directory establishes absoluteness then returns PathBuf. SourceLocator has public PathBuf, registry.rs load validates it again for disk input, and reader.rs active_claude_login can construct a locator from any PathBuf. shepr-server/src/claude.rs directory uses read_path and its own HOME fallback. shepr-core/src/env.rs treats ClaudeConfigDir as Path, allowing relative values and turning empty into absent. server_sources always tracks defaults and passes overrides through the usage resolver. A relative override can be used by the private launcher after chdir but cannot be discovered as that path by usage. An empty Claude override from raw pane bytes is unresolved, while the launcher's environment path lookup defaults it. The server intentionally inventories more directories than the selected login.
 
 Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLocator, credential reader and registry, allowing the core dependency in brokkr.toml and the usage manifest. Keep raw pane bytes and noncanonical symlinks. Have one provider definition for override variable, default and empty-value semantics, with separate actions for inventory and choosing the active directory. If a relative path is meaningful after chdir, resolve there explicitly and do not guess a pane cwd on the server. Keep validation at external entry points.
-
-## AGT-021 - Installer locks and assets do not cover shared files
-
-**Hygiene hunt, agents-host.**
-
-- **Installer serialization has a narrower scope than the files.** config_file.rs config_update_lock_path keys a canonical target below env.rs resolve_config_update_lock_dir's XDG state root. Two processes with different state roots can edit the same file under separate locks. atomic_replace.rs explicitly records the lack of a managed-asset lock and the orphan staging problem. targets.rs installs assets before configs, so interruption can leave a mixed generation. A host-shared per-target lock under a common shepr-owned runtime root would cover cooperating local publishers across state roots. Require that lock for both asset and config publication and recovery. Keep rename staging on the destination filesystem, reclaim only proven shepr staging files under the lock, never sweep an agent directory by age alone. Test overlapping installs with two state roots and failure after each publication. Shared files across hosts or external writers still need conflict handling.
 
 ## AGT-026 - Hook transport rules differ per runtime
 
@@ -174,12 +176,6 @@ shepr-core/src/env.rs env_vocabulary declares names and pane policy. EnvVar::kin
 
 Generate typed key constants and the erased iterable registry from the same declaration. Constrain config_dir_override to path keys. Return AbsolutePath for absolute inputs, keep the empty selector refusal and retain raw OsString for byte-preserving inputs. Keep one pure resolver for production and fixtures. Derive Hash on EnvRefusal and EnvError so shepr-git/src/lib.rs GitConfigEnvironmentError does not have to enumerate core's refusal variants and reproduce equality by hand.
 
-## AGT-042 - Pane ids come from a process global that can panic
-
-**Hygiene hunt, agents-host.**
-
-- **Ambient pane IDs.** core/layout.rs PaneId::alloc uses process-global NEXT_PANE_ID and panics at exhaustion. alloc_from is already fallible and tested, and from_raw is restricted to fixtures. No plausible single hostile input or observed exhaustion here. Keep the uniqueness scope at the server, pass a fallible allocator through creation and split paths, and test exhaustion without affecting an unrelated layout. A type can require the allocator and forbid raw production construction.
-
 ## AGT-043 - Checked grid sizes lose their type at once
 
 **Hygiene hunt, agents-host.**
@@ -210,12 +206,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 
 - **Clock injection stops at the worker.** git/status.rs git_status_snapshot samples Instant directly, config.rs builds read_at at several sites and tests elapsed internally, worker.rs samples progress while abandon_stalled takes an external now. runner.rs has a clock seam and server scheduling already passes now. Give cache decisions and progress the same clock source, leave wall IO deadlines at the boundary and extend brokkr.toml's clock rule to Git. Test retry and stall thresholds without real sleeps.
 
-## AGT-055 - Partial process information looks like absence
-
-**Hygiene hunt, agents-host.**
-
-- **Partial procfs is often indistinguishable from absence.** platform/proc_tree.rs process_task_ids and process_task_children return empty on unreadable task or children files. Missing procfs support, access restrictions and scan budget exhaustion can leave only the leader and miss a wrapper child. process_cwd also rejects a live directory literally ending in " (deleted)". private_file.rs reopens pinned files through /proc/self/fd, so a restricted proc mount can also refuse config reads. process.rs ProcessHandle::open hides pidfd failure while open_checked retains it, and platform/tests.rs expects pidfd_open on a live child. Preserve refusal of unsafe fallback. Surface a partial-scan flag and rate-limited capability diagnostic, and exercise unavailable proc and pidfd through injected adapters. Test the literal suffix ambiguity and keep unknown when identity cannot be proven.
-
 ## AGT-057 - Long-lived helper children have uneven ownership
 
 **Hygiene hunt, agents-host.**
@@ -227,12 +217,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 **Hygiene hunt, agents-host.**
 
 - **Helper discovery can give false advice.** clipboard.rs missing_helper_package checks relative PATH candidates against the caller's cwd, but clipboard_helper_dir starts helpers in /. integration/actions.rs uses mode bits for Python, config/shell.rs uses classify_executable and its captured cwd, and git/access.rs performs yet another search. Share executable classification and make cwd and unset PATH behavior required arguments. Test an executable visible only relative to the original directory and a non-executable mount through a fake classifier.
-
-## AGT-059 - Signal setup is global and unchecked
-
-**Hygiene hunt, agents-host.**
-
-- **Signal setup is global and unchecked.** platform/host.rs watch_terminal_resize_signal, ignore_server_hangup and set_sigpipe_disposition discard sigaction results and previous handlers. Failed SIGWINCH installation loses short gestures between polls, failed SIGHUP protection can end the daemon before its own task starts, and an unrelated later handler can replace either. The resize flag is consumed by the first caller. Make the process entry point own registration and propagate critical failures, recording best-effort fallback once for the others. Use isolated child tests like resize_signal_tests.rs plus injected registration failure.
 
 ## AGT-060 - Directory watches report fewer changes than they promise
 
@@ -322,16 +306,6 @@ shepr-detect/src/manifest.rs compile_manifest_with_catalog owns stable priority 
 
 Have a single priority walk return a winning rule index or typed fallback. With an evidence sink, continue to collect all matches into declaration-order slots. With no sink, return immediately and allocate no evidence. Derive explanation fields from the winner including the fallback reason. Keep the manifest compiler, region extraction and runtime evaluation as separate modules. Keep the bundled TOML as the rule vocabulary. There is no reason to introduce another manifest source.
 
-## AGT-069 - Hook status accepts a file the installer refuses
-
-**Design hunt, agents-host.**
-
-*Status can accept a document the installer refuses. High confidence*
-
-shepr-integration/src/actions.rs install_if_present skips a Current installation. registry.rs read_json decodes into serde_json::Value. json_hook_commands_registered and the Antigravity arm of hook_registration_is_current inspect that value. Duplicate object keys have collapsed. targets.rs prepare_json and the Antigravity install branch instead go through json_edit.rs install_json or install_block, both calling parse_root and reject_duplicate_keys before even a no-op. A Claude settings file with two hooks keys, last one canonical, and current asset bytes can therefore pass silently until a later asset update causes an installation error.
-
-Give user-owned JSON one strict document reader. Compute a registration plan with unchanged, edit and typed refusal outcomes. Use that plan for inspection and editing. Today registry.rs recursively counts installed commands and checks canonical entries, while json_edit.rs remove_managed_hook_commands decides what actually stays. Both share some predicates, but only an installation exercises the complete decision. Preserve the no-write current path, the locked reread and conflict checks, and the distinction between a repairable managed block and ambiguous user data. Grok's wholly owned file already shares a semantic predicate. Kimi can repair malformed content inside its own markers. Neither needs blanket rejection.
-
 ## AGT-070 - Integration assets are listed in several inventories
 
 **Design hunt, agents-host.**
@@ -365,16 +339,6 @@ Related diagnostic loss in runner.rs run_git_with_program_and_clock turns ChildE
 shepr-platform/src/supervised.rs SupervisedRun has extra_pipes and a Vec<StreamSpec> with Extra(usize). validate_streams proves the indexes, uniqueness and count dynamically. ChildReport returns an unlabelled vector. shepr-git/src/runner.rs consumes stdout then stderr by position, shepr-server/src/claude.rs helper takes first(), and shepr-usage/src/agy.rs and agy/desktop.rs index reports. Reordering a valid request can silently swap data and diagnostics. No current swap found.
 
 Use named optional stdout and stderr specs and an ordered collection of extra specs whose length defines the pipes. Return the same named shape including partial reports on deadline. Encapsulate complete capture versus usable prefix in StreamReport methods. Keep the deadline, child budget, process-group teardown and reaper here. Consumers still decide which partial evidence is useful.
-
-## AGT-073 - A failed publication can leave a visible file
-
-**Design hunt, agents-host.**
-
-*Publication can report failure with a visible target. High confidence on the error path*
-
-shepr-platform/src/publish_file.rs PublishOptions permits ReplaceExisting with DirectoryOrWithdraw, rejected at prepare_at. prepare_private already knows which durability belongs to each publication mode. More importantly commit_with_directory_sync calls cleanup(target) after a failed directory sync for an exclusive create. cleanup only logs an unlink error. The caller gets the same original Err whether withdrawal succeeded or the newly linked target remains visible. Published::NotDurable already represents a kept replacement. Staging cleanup from Drop and deliberate withdrawal have different information requirements.
-
-Encode valid combinations as replace or exclusive create with their allowed sync policies. Separate best-effort staging cleanup from withdrawal. Return a typed possibly published result with both errors if withdrawal fails. Test with injected sync and unlink failures. Keep shepr-integration/src/atomic_replace.rs on its file-only policy with separate metadata handling. I did not reproduce filesystem failure or determine which operators have encountered it.
 
 # How each report spells its paths
 

@@ -18,6 +18,20 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## MST-061 - Deploy observation cannot be polled by a test
+
+An unreadable deploy record now settles as unknown after a bound. What remains:
+the polling of a running deploy uses real time and cannot be injected, so the
+bound and the recovery have no fast test.
+`crates/shepr-server/src/app/master/deploy.rs`.
+
+## MST-028 - Startup and terminal failures of Master's workers are untested
+
+Worker failures are now logged, and a full queue is told from a stopped worker.
+What remains: a runtime that fails to start can still drop a callback already
+queued, a panic is logged only at join, and neither failure is injected in a
+test. `shepr-server` Master.
+
 ## MST-023 - Opening the journal replays it all and keeps growing indexes
 
 Record scanning and appends are now bounded. What remains: opening replays the
@@ -37,12 +51,6 @@ The private launcher now reports its startup failures before the digest. What
 remains: an exec that fails after the ready byte still appears as an ordinary
 unsuccessful exit, and no test drives the launcher as a process.
 `crates/shepr-server/src/claude.rs` and Master's process module.
-
-## MST-008 - A deploy recheck cannot see changed uncommitted work
-
-The recheck before a deploy (shepr-server/src/app/master/deploy.rs) compares
-`HEAD`, the dirty flag and the behind count, so uncommitted work that changed
-after the approval passes. docs/drive.md states what is compared.
 
 ## MST-016 - The whole client config is reloaded and validated before every call
 
@@ -101,12 +109,6 @@ Schema Page puts events and times in parallel vectors and omits the returned ran
 **Hygiene hunt, master-server.**
 
 * History::open and Routes::pin draw unpredictable_token internally. History, deploy and route tests cannot choose ids or force entropy failure without the OS. Inject a generator at creation, keep production randomness in shepr-platform, and test collision and failure. history.rs trusts the stored conversation id when composing a deploy stem. Dots alter with_extension and separators can introduce path components in a damaged log. Validate the generated id format on load and give shepr-paths a typed stem.
-
-## MST-028 - Worker startup and terminal errors are discarded
-
-**Hygiene hunt, master-server.**
-
-* mod.rs App::master_request silently discards thread spawn and runtime build errors. Worker::drop drops the join result. serve discards History::open, dispatch and complete errors. Failed open serves unavailable forever, later failures terminate the loop and leave a closed sender installed. try_send full and closed get the same instruction to check storage and restart. Full can be transient. Map Full to EndpointBusy, surface worker startup/terminal failure separately and log the failing phase, operation, revision, safe path and error kind through shepr_platform::structured_log! per scripts/check_structured_logs.py. Never log prompts, offers, model streams, config source or deploy output. Test each failure and verify redaction with marker strings.
 
 ## MST-029 - Endpoint queries can pile up behind the completion queue
 
@@ -394,12 +396,6 @@ Put the 16384-byte order rule and 8192-event Turns bound in shepr-api/src/schema
 **Hygiene hunt, master-server.**
 
 * The supervisor embeds Python import, subprocess, lock inheritance via stdin, fsync and rename semantics. /usr/bin/python3 -I, setsid, a deploy executable found on PATH from HOME, shared lock semantics and atomic rename within the data directory are deployment prerequisites. setsid cannot promise survival of a service manager killing its whole control group. os.fsync(1) failure prevents recording even a known exit. The exit file is synced before replace but the containing directory is never synced afterward. Missing result correctly stays unknown. Document these assumptions, use a small dedicated supervisor with a tested record protocol or keep an explicit Python conformance test. Inject spawn, fsync and rename failures. No live service-manager behavior was checked.
-
-## MST-061 - Deploy observation swallows lock, exit and output errors
-
-**Hygiene hunt, master-server.**
-
-* publish drops task.wait errors. observe twice uses deploy_running(...).unwrap_or(false), silently suppresses exit read/parse and output read errors and reads the whole exit file. src/cli/stop.rs deploy_notice likewise treats listing, entry and lock errors as no warning. An inaccessible lock can end observation prematurely, commit unknown and prevent resume_deploy from observing a later success. Use a bounded exit reader and a typed observation of running, completed, absent or unreadable. Surface uncertainty and log safe phase/error kind, never replay. Test missing, malformed, permission-denied and temporarily inaccessible records. A genuinely stuck supervisor currently keeps the worker observation alive indefinitely until interrupted. Give prolonged observation a visible state and injectable polling without killing the detached deploy.
 
 ## MST-062 - The master directory and attempt file names are repeated
 

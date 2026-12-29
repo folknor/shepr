@@ -27,7 +27,7 @@ pub(super) struct SocketOwner {
     path: SocketPath,
     lock_path: PathBuf,
     check_interval: Duration,
-    /// `None` after a failed attempt to bind a vanished socket again, and once
+    /// `None` during a bind, after a failed attempt to bind a vanished socket again, and once
     /// released.
     claim: Mutex<Option<Claim>>,
 }
@@ -60,15 +60,15 @@ impl SocketOwner {
         self.claim.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The socket file as last bound. Once `running` is false it changes no
-    /// more, since [`Self::restore_if_missing`] reads that under the claim.
+    /// A wake-up hint until the listener joins, then the final binding.
     pub(super) fn file(&self) -> Option<OwnedSocketFile> {
         self.claim().as_ref().map(|claim| claim.file.clone())
     }
 
     /// Gives up the startup lock, so another server may claim the path.
     pub(super) fn release(&self) {
-        drop(self.claim().take());
+        let retired = self.claim().take();
+        drop(retired);
     }
 
     /// Binds the socket again when nothing is left at its path, returning the
@@ -76,17 +76,42 @@ impl SocketOwner {
     /// alone. A failure (the directory is still missing) is logged once and
     /// tried again on the next call. The server's data-directory lease keeps
     /// other servers of this profile off the path meanwhile.
-    pub(super) fn restore_if_missing(&self, running: &AtomicBool) -> Option<UnixListener> {
-        let mut claim = self.claim();
-        if !running.load(Ordering::Acquire) || !matches!(self.path().try_exists(), Ok(false)) {
+    pub(super) fn restore_if_missing(
+        &self,
+        running: &AtomicBool,
+        probe_failed: &mut bool,
+    ) -> Option<UnixListener> {
+        if !running.load(Ordering::Acquire) {
+            return None;
+        }
+        // A dangling symlink is a replacement too.
+        match self.path().symlink_metadata() {
+            Ok(_) => {
+                *probe_failed = false;
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                *probe_failed = false;
+            }
+            Err(error) => {
+                if !*probe_failed {
+                    shepr_platform::structured_log!(WARN, event = ipc.socket_restore, outcome = Retry, path = %self.path().display(), %error, "cannot inspect server socket yet; retrying");
+                    *probe_failed = true;
+                }
+                return None;
+            }
+        }
+        if !running.load(Ordering::Acquire) {
             return None;
         }
         // The old lock goes first: its file may still be there, and a second
         // lock on it would be refused.
-        let first_attempt = claim.take().is_some();
+        let previous = self.claim().take();
+        let first_attempt = previous.is_some();
+        drop(previous);
         match bind_claim(&self.path, &self.lock_path) {
             Ok((bound, listener)) => {
-                *claim = Some(bound);
+                *self.claim() = Some(bound);
                 shepr_platform::structured_log!(WARN, event = ipc.socket_restore, outcome = Recovered, path = %self.path().display(), "the server socket file was removed; bound it again");
                 Some(listener)
             }

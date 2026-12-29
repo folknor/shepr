@@ -18,12 +18,17 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TUI-058 - A program's oversized clipboard copy is dropped without a message
+## TUI-059 - The pane's cursor shows through a notice box
 
-A clipboard copy sent by a program in a pane is dropped above the 192 KiB limit,
-and the window harness showed no message. The owner then pastes older content
-believing the copy worked. Check what `docs/clipboard.md` promises, and whether
-the terminal client says anything.
+In the terminal client the cursor of the pane below is drawn inside a notice.
+
+## TUI-020 - A clipboard read still holds the input loop
+
+A failed reader now frees its slot and is logged apart from a timeout. What
+remains: the event loop waits up to 500 ms for the read. Delivering it later
+needs the original pane or prompt pinned and stale results discarded. The
+readers in `crates/shepr-platform/src/clipboard.rs` also fold empty, unsupported,
+oversized, timed out and failed into one answer and take no deadline.
 
 ## TUI-028 - A partly written keyboard mode change leaves the depth unknown
 
@@ -126,45 +131,6 @@ Two related representation problems:
   Hand one clipboard service to the terminal host, with a distinct native host
   implementation. Test successive loops with opposite routes in one process.
   A dependency or text rule can forbid platform clipboard calls from shell/.
-
-## TUI-019 - Copy notices claim success before the copy runs
-
-**Hygiene hunt, tui-shell.**
-
-* shell/master/input.rs announces a successful F7 copy when it queues bytes.
-  shell/ledger.rs says OSC 52 was sent based on missing_helper_package before
-  execution. crates/shepr-platform/src/clipboard.rs performs a synchronous
-  PATH scan there, drops environment errors via ok().flatten(), and resolves
-  relative entries against the client's cwd while helpers start in /. An
-  installed helper that fails also falls back without that notice. F7 has no
-  equivalent warning. Even successful OSC output cannot confirm receipt, as
-  docs/clipboard.md explains. Return a typed helper, terminal-write or failure
-  result from the writer and derive feedback from that. Test relative PATH,
-  missing and failing helpers, failed terminal writes and unobservable receipt.
-
-**Design hunt, tui-shell.**
-
-*Put clipboard delivery and preferences I/O behind the host boundary*
-
-High confidence in the flows. I did not test clipboard helper behavior or filesystem latency.
-
-launch.rs selects a route, writes it into clipboard_forwarding.rs CLIPBOARD_ROUTE and separately supplies it to the worker. terminal_host.rs HostEffect::Copy uses host settings. shell/input/mod.rs reads the global route and synchronously waits for a bounded worker for modal and primary paste. Busy, timeout, spawn failure and no text all become None. shell/ledger.rs Work::SelectionCopy probes missing_helper_package before dispatch and claims OSC 52 was sent. shell/master/input.rs F7 says the reply was copied before HostEffect::Copy runs. Actual helper and terminal errors are handled elsewhere. shepr-platform/src/clipboard.rs write_with_helpers returns false for intentional OSC 52, absent helpers and failed helpers. shepr-termio/src/host_term/title.rs write_clipboard_bytes and clipboard_forwarding.rs write_server_clipboard separately implement helper-first fallback, with the latter correctly guarding shutdown before terminal output.
-
-Let the host own the chosen route and result. Have it report helper acceptance, terminal sequence written, skipped or failed, distinguishing terminal write from clipboard acknowledgement. A user-copy notice can then describe what happened. Keep the server burst worker's newest-pending policy, SharedHostWriter serialization and shutdown guard. Move bounded reads into that adapter, preserving the one-outstanding guard. If serviced asynchronously, bind replies to an editor or pane instance and discard late results. Keep native selections in the native adapter.
-
-## TUI-020 - Clipboard reads block the loop and lose their failure
-
-**Hygiene hunt, tui-shell.**
-
-* shell/input/mod.rs read_clipboard_text_bounded_with waits 500 ms on the
-  event loop. crates/shepr-platform/src/clipboard.rs gives the worker its own
-  two seconds from worker start (both crates' limits.rs). After timeout both
-  selections remain busy until that worker finishes. None collapses no data,
-  unsupported OSC reads, oversized data and failed commands. recv_timeout
-  disconnection is called timeout and a panicking reader skips the flag reset.
-  Pass one absolute deadline and typed read result to a worker with a drop
-  guard. Pin the recipient before asynchronous paste. Test delayed start,
-  disconnect, busy, empty and failed reads without real sleeps.
 
 ## TUI-021 - The clipboard guide misstates route selection and timing
 

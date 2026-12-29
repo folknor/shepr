@@ -61,15 +61,6 @@ impl SshMetadataCache {
         );
         Ok(())
     }
-
-    /// Forgets the remembered executable. An absent cache is already forgotten. A
-    /// failure leaves a stale hint that later connections try first.
-    pub(crate) fn invalidate(&self) -> io::Result<()> {
-        match std::fs::remove_file(&self.path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
-    }
 }
 
 /// A stable 64-bit FNV-1a hash of the target, naming its cache file. Targets can
@@ -248,10 +239,6 @@ mod tests {
             std::fs::write(&first.path, bytes).expect("test precondition");
             assert!(first.load().is_none());
         }
-        first.invalidate().expect("invalidate");
-        assert!(first.load().is_none());
-        // Invalidating an absent cache is not a failure.
-        first.invalidate().expect("invalidate absent");
         assert_eq!(second.load(), Some(metadata));
         std::fs::remove_dir_all(root).expect("test precondition");
     }
