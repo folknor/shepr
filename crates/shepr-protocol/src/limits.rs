@@ -167,6 +167,15 @@ impl InputBatchCharge {
     }
 }
 
+/// Trigger words of a name match, across all kinds. Clients refuse a longer
+/// list, and the server does not answer one.
+pub const MAX_TRIGGERS: usize = 64;
+
+/// Largest text, in bytes and in words, the server matches names in. A longer
+/// dictation is delivered as heard.
+pub const MATCH_BYTES: usize = 8192;
+pub const MATCH_TOKENS: usize = 256;
+
 /// Minimum permitted width or height for a client-requested surface grid.
 ///
 /// A surface used by the terminal renderer must be nonempty on each axis;

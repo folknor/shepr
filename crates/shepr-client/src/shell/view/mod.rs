@@ -484,6 +484,7 @@ impl PaneHit {
 
 #[derive(Clone)]
 pub(in crate::shell) struct PaneSplitHit {
+    pub(in crate::shell) workspace_id: shepr_protocol::WorkspaceId,
     pub(in crate::shell) direction: shepr_protocol::PaneSurfaceSplitDirection,
     pub(in crate::shell) pos: u16,
     pub(in crate::shell) area: Rect,

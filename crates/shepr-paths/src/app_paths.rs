@@ -181,14 +181,14 @@ impl AppPaths {
     /// from the inherited process environment, for this build's profile.
     /// `XDG_CONFIG_HOME` is deliberately left unread.
     pub fn resolve() -> Result<Self, PathsError> {
-        resolve_paths_from_env(BuildProfile::current(), CurrentDirOrigin::Process)
+        resolve_paths_from_env(BuildProfile::current(), CurrentDirOrigin::Process, false)
     }
 
     /// Resolve paths for a local CLI operation that reads `client.toml`.
     /// Ordinary CLI operations use [`resolve`](Self::resolve), which does not
     /// inspect or validate `XDG_CONFIG_HOME`.
     pub fn resolve_with_config() -> Result<Self, PathsError> {
-        resolve_paths_with_config_from_env(BuildProfile::current(), CurrentDirOrigin::Process)
+        resolve_paths_from_env(BuildProfile::current(), CurrentDirOrigin::Process, true)
     }
 
     /// Resolve paths for a TUI or its internal client launch. A client launched
@@ -223,9 +223,10 @@ impl AppPaths {
     /// against. A server started without the handoff (by hand, from a shell)
     /// uses its own working directory.
     pub fn resolve_for_server() -> Result<Self, PathsError> {
-        resolve_paths_with_config_from_env(
+        resolve_paths_from_env(
             BuildProfile::current(),
             CurrentDirOrigin::StartupHandoff,
+            true,
         )
     }
 
@@ -322,6 +323,7 @@ fn resolve_current_dir(
 fn resolve_paths_from_env(
     profile: BuildProfile,
     current_dir_origin: CurrentDirOrigin,
+    resolve_config_dir: bool,
 ) -> Result<AppPaths, PathsError> {
     let mut target_env_problems = Vec::new();
     let pane_marker = PaneMarker {
@@ -333,25 +335,7 @@ fn resolve_paths_from_env(
         current_dir_origin,
         pane_marker,
         target_env_problems,
-        false,
-    )
-}
-
-fn resolve_paths_with_config_from_env(
-    profile: BuildProfile,
-    current_dir_origin: CurrentDirOrigin,
-) -> Result<AppPaths, PathsError> {
-    let mut target_env_problems = Vec::new();
-    let pane_marker = PaneMarker {
-        in_pane: false,
-        owner_profile: PaneMarker::read_profile(&mut target_env_problems),
-    };
-    resolve_paths_from_env_with_marker(
-        profile,
-        current_dir_origin,
-        pane_marker,
-        target_env_problems,
-        true,
+        resolve_config_dir,
     )
 }
 
@@ -362,18 +346,16 @@ fn resolve_paths_from_env_with_marker(
     mut target_env_problems: Vec<String>,
     resolve_config_dir: bool,
 ) -> Result<AppPaths, PathsError> {
-    let mut socket_override =
-        socket_path_override(EnvVar::SheprSocketPath, &mut target_env_problems);
-    // A pane names the profile of the server that owns it next to the socket
-    // variable it exports. A process of another profile started in that pane
-    // would otherwise follow it to the wrong server, so it drops it. With
-    // no marker the variable came from a user or a script and applies as given.
-    if pane_marker
+    // A foreign pane's selector is irrelevant even when malformed.
+    // Without a marker a user or script may select either profile's target.
+    let socket_override = if pane_marker
         .owner_profile
-        .is_some_and(|owner| owner != profile)
+        .is_none_or(|owner| owner == profile)
     {
-        socket_override = None;
-    }
+        socket_path_override(EnvVar::SheprSocketPath, &mut target_env_problems)
+    } else {
+        None
+    };
     if !target_env_problems.is_empty() {
         return Err(PathsError::new(target_env_problems));
     }
@@ -660,9 +642,9 @@ mod tests {
     fn release_profile_keeps_the_default_locations_and_dev_gets_its_own() {
         let env = shepr_test_support::IsolatedEnv::new();
         let release =
-            resolve_paths_with_config_from_env(BuildProfile::Release, CurrentDirOrigin::Process)
+            resolve_paths_from_env(BuildProfile::Release, CurrentDirOrigin::Process, true)
                 .expect("release paths resolve");
-        let dev = resolve_paths_with_config_from_env(BuildProfile::Dev, CurrentDirOrigin::Process)
+        let dev = resolve_paths_from_env(BuildProfile::Dev, CurrentDirOrigin::Process, true)
             .expect("dev paths resolve");
         let state = env.home().join(".local/state");
         let runtime = env.socket_root().join("runtime");
@@ -714,7 +696,7 @@ mod tests {
         let env = shepr_test_support::IsolatedEnv::new();
         env.set(EnvVar::SheprSocketPath, env.socket_root().join("api.sock"));
         for profile in [BuildProfile::Release, BuildProfile::Dev] {
-            let paths = resolve_paths_from_env(profile, CurrentDirOrigin::Process)
+            let paths = resolve_paths_from_env(profile, CurrentDirOrigin::Process, false)
                 .expect("override resolves");
             assert_eq!(
                 paths.server_address().socket(),
@@ -733,7 +715,7 @@ mod tests {
         env.set(EnvVar::SheprSocketPath, env.socket_root().join("api.sock"));
         for profile in [BuildProfile::Release, BuildProfile::Dev] {
             env.set(EnvVar::SheprBuildProfile, profile.marker());
-            let paths = resolve_paths_from_env(profile, CurrentDirOrigin::Process)
+            let paths = resolve_paths_from_env(profile, CurrentDirOrigin::Process, false)
                 .expect("override resolves");
             assert_eq!(
                 paths.server_address().socket(),
@@ -751,8 +733,8 @@ mod tests {
             (BuildProfile::Release, BuildProfile::Dev),
         ] {
             env.set(EnvVar::SheprBuildProfile, owner.marker());
-            let paths =
-                resolve_paths_from_env(profile, CurrentDirOrigin::Process).expect("paths resolve");
+            let paths = resolve_paths_from_env(profile, CurrentDirOrigin::Process, false)
+                .expect("paths resolve");
             let runtime = env
                 .socket_root()
                 .join("runtime")
@@ -765,10 +747,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_foreign_marker_exempts_a_malformed_socket_selector() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let env = shepr_test_support::IsolatedEnv::new();
+        for value in [b"".as_slice(), b"relative", b" /padded", b"/bad\xff"] {
+            env.set(EnvVar::SheprSocketPath, std::ffi::OsStr::from_bytes(value));
+            let resolve =
+                || resolve_paths_from_env(BuildProfile::Dev, CurrentDirOrigin::Process, false);
+            env.remove(EnvVar::SheprBuildProfile);
+            assert!(resolve().is_err());
+            env.set(EnvVar::SheprBuildProfile, BuildProfile::Dev.marker());
+            assert!(resolve().is_err());
+            env.set(EnvVar::SheprBuildProfile, BuildProfile::Release.marker());
+            assert!(
+                resolve()
+                    .expect("foreign selector")
+                    .server_address()
+                    .is_runtime_address()
+            );
+        }
+    }
+
+    #[test]
     fn an_unknown_profile_marker_fails_resolution() {
         let env = shepr_test_support::IsolatedEnv::new();
         env.set(EnvVar::SheprBuildProfile, "staging");
-        let errors = resolve_paths_from_env(BuildProfile::Dev, CurrentDirOrigin::Process)
+        let errors = resolve_paths_from_env(BuildProfile::Dev, CurrentDirOrigin::Process, false)
             .expect_err("an unknown marker is refused");
         assert!(
             errors

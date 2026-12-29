@@ -710,6 +710,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_needs_a_visible_master_entry() {
+        use shepr_layout::{Axis, Content, Layout, Node, Size, Widget};
+        let mut layout = Layout {
+            style: Default::default(),
+            root: Node {
+                size: Size::Weight(1),
+                content: Content::Group {
+                    axis: Axis::Row,
+                    gap: 0,
+                    children: vec![
+                        Node {
+                            size: Size::Pixels(120),
+                            content: Content::Widget(Widget::Master),
+                        },
+                        Node {
+                            size: Size::Weight(1),
+                            content: Content::Widget(Widget::Panes),
+                        },
+                    ],
+                },
+            },
+        };
+        let visible = |tree: &Layout, width| {
+            crate::Plan::new(tree, gpui::size(px(width), px(400.)), false, false)
+                .has_usable_master()
+        };
+        assert!(visible(&layout, 600.));
+        assert!(!visible(&compact_layout(&layout), 600.));
+        assert!(!visible(&layout, 200.));
+        layout.root.content = Content::Widget(Widget::Panes);
+        assert!(!visible(&layout, 600.));
+    }
+
+    #[test]
     fn collapse_reclaims_the_rail_without_changing_the_layout() {
         use shepr_layout::{Axis, Content, Layout, Node, Size, Widget};
         let widget = |w| Node {

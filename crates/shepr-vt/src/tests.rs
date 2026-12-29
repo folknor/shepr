@@ -1140,6 +1140,19 @@ fn dictation_checks_the_whole_cursor_tail_and_the_painted_cursor() {
 }
 
 #[test]
+fn a_filled_block_ends_where_its_background_does() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(12, 5),
+        shepr_core::scrollback::ScrollbackBudget::new(0),
+    );
+    assert_eq!(terminal.cursor_fill_end(), None);
+    terminal.write(b"\r\n\x1b[48;5;236m> \x1b[K\r\n\x1b[K\x1b[0m\r\nfooter\x1b[2;3H");
+    assert_eq!(terminal.cursor_fill_end(), Some(3));
+    terminal.write(b"\x1b[4;1H\x1b[48;5;236m\x1b[K\r\n\x1b[K\x1b[2;3H");
+    assert_eq!(terminal.cursor_fill_end(), Some(5));
+}
+
+#[test]
 fn active_screen_and_cursor_visibility_contract() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(12, 3),

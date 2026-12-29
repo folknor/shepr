@@ -412,6 +412,8 @@ impl Desktop {
             self.grid = grid;
             let _result = self.actions.send(Action::Resize(grid));
         }
+        // A reset opens chat unless this frame leaves a way to it.
+        self.live.master_visible = false;
         if let Some(dialog) = &self.display.dialog {
             return self.dialog(dialog, cx);
         }
@@ -440,6 +442,7 @@ impl Desktop {
             plan.widgets.clear();
             plan.panes = Bounds::new(gpui::point(px(0.), px(0.)), viewport);
         }
+        self.live.master_visible = plan.has_usable_master();
         let feedback = self.dictation_feedback(plan.panes, &metrics, cx);
         let mut startup = true;
         // In the default column let GPUI measure the wrapped limits and
@@ -561,7 +564,24 @@ impl Desktop {
 
 impl Desktop {
     fn with_layout_error(&self, mut root: gpui::Div, viewport: layout::Viewport) -> gpui::Div {
-        if let Some(error) = &self.live.error {
+        let error = self.live.error.as_ref().map(|error| {
+            let heading = self.live.rejected.then(|| {
+                let key = self.shortcut_label("reset_layout");
+                if key.is_empty() {
+                    "Layout rejected. Use Restore default layout in Commands.".to_owned()
+                } else {
+                    format!("Layout rejected. {key} restores the default.")
+                }
+            });
+            (heading, error)
+        });
+        // Losing the report blinds only the layout commands. Whether the
+        // layout itself was accepted is a separate matter.
+        let report = self.live.report_error.as_ref().map(|error| {
+            let heading = "Cannot report this window to the layout commands.".to_owned();
+            (Some(heading), error)
+        });
+        if error.is_some() || report.is_some() {
             root = root.child(
                 div()
                     .absolute()
@@ -578,16 +598,9 @@ impl Desktop {
                             .id("layout-error")
                             .max_h(viewport.height * 0.45)
                             .overflow_y_scroll()
-                            .children(self.live.rejected.then(|| {
-                                let key = self.shortcut_label("reset_layout");
-                                if key.is_empty() {
-                                    "Layout rejected. Use Restore default layout in Commands."
-                                        .to_owned()
-                                } else {
-                                    format!("Layout rejected. {key} restores the default.")
-                                }
-                            }))
-                            .child(div().child(error.clone())),
+                            .children(error.into_iter().chain(report).map(|(heading, text)| {
+                                div().children(heading).child(div().child(text.clone()))
+                            })),
                     ),
             );
         }

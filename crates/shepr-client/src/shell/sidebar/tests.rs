@@ -1109,7 +1109,9 @@ fn a_restart_entry_asks_before_it_restarts() {
     let lines = question.lines().join(" ");
     assert!(lines.contains("ends every pane process"), "{lines}");
     assert!(lines.contains("saved layout is restored"), "{lines}");
-    assert!(lines.contains("agents are resumed"), "{lines}");
+    for choice in ["fresh shells", "Resume", "New shell", "Close pane"] {
+        assert!(lines.contains(choice), "{lines}");
+    }
 
     // Cancelling restarts nothing.
     let cancelled =

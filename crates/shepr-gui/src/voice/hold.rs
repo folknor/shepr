@@ -27,6 +27,30 @@ impl Desktop {
         }
     }
 
+    // Stay out of sight until the press has lasted long enough to be a hold.
+    fn start_hold(&mut self, master: bool, cx: &mut Context<'_, Self>) {
+        self.start_voice(master, true, cx);
+        let Some(r) = self.voice.recording.as_mut() else {
+            return;
+        };
+        r.hidden = true;
+        let control = Arc::clone(&r.control);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::limits::SPEECH_HOLD)
+                .await;
+            let _shown = this.update(cx, |d, cx| {
+                if let Some(r) = d.voice.recording.as_mut()
+                    && Arc::ptr_eq(&r.control, &control)
+                {
+                    r.hidden = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn abandon_hold(&mut self) {
         if let Some(r) = self.voice.recording.take() {
             r.control.cancel();
@@ -82,7 +106,7 @@ impl Desktop {
             Edge::None => return,
             Edge::Start(master) => {
                 if !self.voice.can_start()
-                    || self.speech_destination(master).is_none()
+                    || self.checked_destination(master).is_none()
                     || self.menus.open()
                     || self.usage_detail.is_some()
                     || self.voice.picker.is_some()
@@ -90,40 +114,29 @@ impl Desktop {
                     self.voice.gesture.interrupt();
                     return;
                 }
-                self.start_voice(master, true, cx);
-                let Some(r) = self.voice.recording.as_mut() else {
-                    return;
-                };
-                r.hidden = true;
-                let control = Arc::clone(&r.control);
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(crate::limits::SPEECH_HOLD)
-                        .await;
-                    let _shown = this.update(cx, |d, cx| {
-                        if let Some(r) = d.voice.recording.as_mut()
-                            && Arc::ptr_eq(&r.control, &control)
-                        {
-                            r.hidden = false;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
+                self.start_hold(master, cx);
             }
             Edge::Retarget(master) => {
-                let target = self.speech_destination(master);
+                let target = self.checked_destination(master);
+                let route = target.as_ref().and_then(|t| self.route(t));
+                let recording = self.voice.recording.as_mut();
+                let restart =
+                    target.is_some() && recording.as_ref().is_some_and(|r| r.route != route);
                 if let Some(target) = target
-                    && let Some(r) = self.voice.recording.as_mut()
+                    && let Some(r) = recording
+                    && !restart
                 {
-                    r.route = self.display.nav.name_route(match &target {
-                        Target::Pane(d, _) => d.as_ref(),
-                        _ => None,
-                    });
                     r.master_key = master;
                     r.target = target;
                 } else {
                     self.abandon_hold();
+                    // The decoder cannot take back the names of the first
+                    // destination. Start over with those of the new one. Only
+                    // the sound between Alt and Shift is lost, and a plain Alt
+                    // press keeps its names from the first word.
+                    if restart {
+                        self.start_hold(master, cx);
+                    }
                 }
             }
             Edge::Cancel => self.abandon_hold(),

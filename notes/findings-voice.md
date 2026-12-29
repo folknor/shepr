@@ -18,6 +18,24 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## VOX-056 - A damaged preference file is overwritten without a copy
+
+If a window preference file such as names.json is not valid JSON at all, the
+defaults are used and the next save replaces it. Settings reports the problem,
+but the owner's list is gone after that save. Keep a copy before the first save
+over an unreadable file. Found by reading, not observed.
+
+## VOX-025 - Consecutive jobs of one agent share an interrupt identity
+
+The interrupt path identifies work by the state change sequence, which advances
+only when the presented state changes. Two jobs of the same agent that are seen
+as Working throughout share it, so an interrupt can reach the replacement work,
+or its first interrupt can be suppressed as a repeat. A runtime id alone would
+miss a new turn in the same process. Closing it needs a work identity owned by
+the mux, carried through server events, the displayed pane state and
+InterruptParams (shepr-protocol/src/command.rs) back to
+shepr-server/src/server/headless/endpoint_requests.rs.
+
 ## VOX-004 - A work change between two renders escapes the voice listener
 
 The window tells the audio listener about changed work from its render callback
@@ -25,72 +43,6 @@ The window tells the audio listener about changed work from its render callback
 between two renders is not seen, so a check bound to the earlier work is not
 invalidated. Publishing work changes from the display and Master state updates
 instead would close it.
-
-## VOX-002 - Speech from Settings can run a command after it closes
-
-**Defect hunt, voice.**
-
-*Speech captured in Settings can run a command after Settings closes*
-
-High confidence in the state transition. docs/config.md says Settings pauses wake and phrases. settings/panel.rs open_settings calls voice.interrupted, which cancels known recordings. It sends no pause to Listening. In listening.rs push still segments room audio, submits checks and detects wake edges. voice/listener.rs checks settings.open only when handling the resulting event.
-
-Configure an Always phrase for Toggle Master. Speak it in Settings outside a trial, wait for the segment to close and leave before Whisper returns. With unchanged busy state, the result has the current run id and no recording, and passes every check. It toggles Master. A queued Wake can also be accepted after closing. Conversely, a rejected wake in Settings briefly occupies the capture slot and can cause a Try to be refused. An accepted Try itself uses a private result channel. I found no direct forwarding of its transcript.
-
-Give pause/resume a generation that invalidates queued events, check jobs and partially accumulated segments. Allow only private capture while paused. Include the case where a new setup reaches Ready inside Settings.
-
-**Hygiene hunt, voice.**
-
-- **Settings suppresses events at consumption.** shepr-gui/src/settings/panel.rs interrupts current work, but V/listening.rs continues wake inference and room segmentation. G/listener.rs checks settings.open when handling Phrase and Wake. A phrase spoken in Settings can complete after closing it, or a segment can span the boundary. Try itself has a private reply and excludes monitor.push while active. The wake network still consumes the trial, and ordinary listening resumes once capture ends. This is a timing risk around the trial, not evidence of a private transcript being sent. Send an explicit pause epoch, flush segment and pending checks, reject pre-resume events, and test delayed results from before, during and after Settings.
-
-## VOX-003 - A wake picks its destination after the word was heard
-
-**Defect hunt, voice.**
-
-*The wake destination is selected after the wake edge*
-
-High confidence in the race, frequency unknown. docs/config.md promises the destination at the time the word is heard. Listening::start uses the worker's prompt and emits Event::Wake(control) on an unbounded channel. No target or display generation accompanies that event. In voice/listener.rs the GUI later calls begin_voice, which reads the then-current pane or Master revision.
-
-Delay consumption of the wake event while switching from pane A to B and painting B. The worker may already be recording with A's vocabulary. B passes the painted and live checks, is pinned and can receive the final. Similarly, an approval painted after the wake can become eligible. Rechecking B at delivery cannot detect this. Pair a wake with the exact destination snapshot and prompt generation available at the edge. Refuse automatic delivery on disagreement.
-
-**Hygiene hunt, voice.**
-
-- **A wake has no destination when detected.** V/listening.rs push/start uses the last WakePrompt and publishes Wake(control). G/listener.rs listener_event calls begin_voice on receipt, which looks up whatever is visible then. The event has no route, revision, display generation or Settings state. Risk under a GUI stall or switch between detection and dequeue, including a newly displayed approval. The subsequent destination checks protect the later target. G/hold.rs Edge::Retarget also directly replaces target and route for a fast Shift after Alt, bypassing begin_voice's restore check and route's enabled check, leaving Control.prompt for the old target. Pass the worker an immutable displayed target token together with the prompt, echo it on wake and reject changed generations. Make modifier retargeting pass through the same checked constructor, suppress obsolete prompts. Test queued wake across a switch, Settings and a revision change, plus both Alt/Shift orders.
-
-**Design hunt, voice.**
-
-*Pin the wake context at the audio edge (high confidence in the gap)*
-
-In GUI/names.rs, sync_prompt sends Command::WakePrompt(String) to audio/listening.rs. Listening::start uses that string and publishes Event::Wake(Arc<Control>). The message to GPUI goes through an unbounded queue. GUI/listener.rs listener_event checks the run id and the overlays at receipt, then GUI/mod.rs begin_voice calls speech_destination against the window as it looks now. It also refreshes a route, but the wake decoder has already started with the previous prompt.
-
-Consider a rise with pane A shown, then focus and paint B before the window consumes Wake. If B is now consistently painted and current, every check in pane_destination can pass for B. The later checks confirm B faithfully. The same gap exists for Master revisions, including a newly painted approval. The run id only changes on setup changes. A route alone would also miss changes of revision on the same host. Presses have a real advantage here because they resolve a target synchronously.
-
-Have the GUI publish an opaque generation for the eligible displayed destination, including the Master send permission, together with the vocabulary. Publish an unavailable state too. Snapshot that generation at the rise and echo it in Wake. Bind it to the GUI's pinned target or refuse a stale rise. Keep GPUI and fleet types out of audio. Separate vocabulary refresh from target identity so an improved prompt alone does not revoke a valid recording. Drive an event test with A, rise, B, delayed Wake, including a transition from an empty draft to a visible decision. Also test an inactive window whose destination stays valid.
-
-## VOX-008 - A blank second row can hide a Codex draft
-
-**Defect hunt, voice.**
-
-*An empty first line and blank second line can hide a Codex draft*
-
-High confidence in the predicate, medium confidence in live occurrence. shepr-detect/src/manifest.rs agent_prompt_row for Codex inspects only the next line after the marker. Try a screen with the Codex composer marker, a blank line, then "  keep this draft", with the cursor at column 2 on the marker line. No later block marker is present. current_codex_prompt_start accepts it and shepr-vt/src/read.rs blank_or_faint_cursor_row reads only the cursor row. Given an eligible foreground Codex and idle owner, dictate requires only that screen_state is not Blocked. It can append Enter. The existing test covers an immediately adjacent continuation. Verify against a live multiline composer with two leading newlines and require evidence for the full composer extent.
-
-**Defect hunt, agents-host.**
-
-*A blank second row is insufficient evidence of an empty Codex composer*
-
-High confidence in the predicate, medium confidence in live reachability. I did not inspect a Codex capture.
-
-In shepr-detect/manifest.rs agent_prompt_row for Codex rejects a nonblank line immediately below the marker. It ignores subsequent lines except for a few response markers. Consider the rows below, with U+203A standing for the actual marker.
-
-    U+203A <space>
-    <blank>
-      existing draft text
-    <blank>
-      model
-
-With the cursor at column 2 on the first line, current_codex_prompt_start accepts the marker and nth(1) is blank. shepr-vt/read.rs blank_or_faint_cursor_row checks only that first row. In shepr-server/server/pane_input.rs dictate, an idle owner, matching foreground and no detected blocker now suffice for Enter. A multiline draft with two leading newlines and the cursor moved to its start can meet these checks if rendered this way. This conflicts with docs/drive.md requiring paste only for existing text or an uncertain prompt.
-
-Extend dictation_requires_the_current_prompt_geometry with a blank continuation followed by text. Verify the composer boundary against a real capture before changing detection. A footer can also follow blank rows, so rejecting every later nonblank row would reject the existing positive fixture.
 
 ## VOX-009 - Pane dictation can end up in an editor or be lost on refusal
 
@@ -194,58 +146,6 @@ GUI/listener.rs Choices, Run.choices and GUI/mod.rs Dictation all carry device a
 
 High confidence. docs/layout.md promises another check on each recording. microphone::open resolves the preferred name once per stream. Continuous holds, wakes and trials reuse that stream and Listening::start merely repeats self.fallback. Reconnecting the named device does not restore it on the next press. Ready also sets v.missing before the first Progress::Recording, suppressing the ordinary one-time warning, though the indicator does show Default mic. Document the stream lifetime or re-evaluate between recordings without switching mid-utterance.
 
-## VOX-017 - Literal paths can be changed by folding, and match limits are scattered
-
-**Defect hunt, voice.**
-
-*Literal path protection can silently change an extension or duplicate a dot*
-
-High confidence. server/headless/names/matching.rs resolve says a literal path must not silently change a named extension. It forbids fuzzy edits and requires a full alias, but fold removes separators from both sides. With just foo.rs indexed, "file f.oo.rs" and "file foo.r.s" both match the same foors key. The latter changes extension s to rs. With just .xyz987654 indexed, the untriggered literal .xyz987654 becomes ..xyz987654. The span starts after the leading dot, and the replacement includes it. Compare literal components and include the leading path punctuation in the original span.
-
-**Hygiene hunt, voice.**
-
-- **Matching policy is scattered.** N/matching.rs distance uses 64 and a 65-cell row, resolve uses thresholds 4/5/6/8, edit caps 1/2, a half-string prefilter and rank tuple. N has inline page size 256, vocabulary maximum 4096 versus GUI request 160, and independent cache/lane eights. Only some limits live in the respective limits.rs. Derive array dimensions and publish one named matching policy with table tests. Literal handling suppresses fuzzy matches but fold erases slash and dot. With only path a/bc.rs indexed, "file ab/c.rs" folds to the same full alias and can change a missing literal into an existing different path. Preserve component boundaries for literal comparisons and test punctuation collisions.
-
-## VOX-018 - Name triggers are validated and matched by different rules
-
-**Defect hunt, voice.**
-
-*Trigger validation and matching use different equivalence rules*
-
-High confidence. voice/panel.rs SaveWords compares lowercase strings across kinds. The server folds punctuation away and transliterates Norwegian letters. Add "fi-le" to folders while "file" is a file trigger. Settings accepts both, then resolve uses the first folded match for either spelling. A punctuation-only trigger can also be saved without a usable word. Share token validation and canonical comparison in the protocol vocabulary. The positional Query and Answer types themselves showed no independent defect.
-
-**Hygiene hunt, voice.**
-
-- **Trigger validation differs in three places.** G/panel.rs SaveWords lowercases and checks cross-kind duplicates before folding. G/names.rs Names::load accepts nonblank duplicates and multiword values. N/matching.rs resolve folds punctuation and Norwegian letters and takes the first equal trigger. "foo-bar" and "foobar", or "aa" and the Norwegian letter a with ring, can silently select one of two kinds. P Kind includes Deployment which GUI `KINDS` excludes. The GUI limit NAME_TRIGGERS, hard-coded 64 in its error, and server 64 currently agree. Server-only text 8192 bytes and 256 tokens silently bypass correction. Move a checked trigger set, normalization and wire budgets into shared code. Validate both storage and received requests. Test normalized collisions, empty folds and exact boundaries.
-
-**Design hunt, voice.**
-
-*Make trigger identity agree with matching (high)*
-
-GUI/panel.rs Item::SaveWords splits on commas and whitespace, lowercases, deduplicates and checks other kinds by string equality. GUI/names.rs Names::load accepts any nonblank spelling of a selectable kind under the count limit. server/headless/names/matching.rs resolve folds away punctuation and transliterates Norwegian letters, then takes the first matching trigger. Thus "foo-bar" for File and "foobar" for Project pass the editor but select whichever kind is first. Saving a kind removes and appends its rows, so a save can change the winner. A punctuation-only key can also fold to empty. The GUI limit NAME_TRIGGERS and server literal 64 agree. GUI `KINDS` excludes Deployment but Operation::Match accepts it.
-
-Define a shared TriggerSet constructor with one token grammar, folded nonempty unique keys, triggerable kind and count bound. Use it for defaults in shepr-protocol/src/names.rs triggers, preference load, panel save and request validation. Preserve original display spelling separately. Revalidate on decode. Put the shared spelling rules somewhere both sides can use without linking server code into the GUI. Keep fuzzy ranking server-side.
-
-## VOX-019 - Naming a profile shares the correction matcher's loose rules
-
-**Defect hunt, voice.**
-
-*A profile can be authorized from across sentence boundaries*
-
-High confidence. docs/drive.md and app/master/policy.rs require the owner to name the profile. names/matching.rs named_profile throws away all punctuation and concatenates up to 16 tokens across boundaries. With a sole profile "read-only", the order "Check the read. Only report failures." authorizes a proposed read-only profile. No such name or spoken equivalent appeared as a unit. The matcher also gives ordinary English "to" the numeric value 2, so "write to disk" can authorize write-2. The model still has to propose that profile. Preserve phrase boundaries and handle ambiguous number words in the appropriate language or require clarification.
-
-**Hygiene hunt, voice.**
-
-- **Authorization and correction share accidental policy.** N/matching.rs named_profile and resolve independently split on all but alphanumeric, dash and underscore and build raw/spoken keys. Both use NAME_WORDS and spoken, including mappings such as "to" to 2. shepr-server/src/app/master/policy.rs uses named_profile for launch authorization. A vocabulary tuning change can silently expand authorization. Share tokenization but give authorization its own explicit equivalence policy and regression fixtures, including collisions and ordinary words. Keep fuzzy matching out of authorization.
-
-**Design hunt, voice.**
-
-*Separate profile authority and filesystem scheduling from correction (high for coupling, medium for policy consequence)*
-
-server/headless/names.rs owns DriveStart handling in profile_start, a Key::Launch(PathBuf) built from a project string, a keyed filesystem lane pool, inventory and correction. Index::load even has to account for a launch key. shepr-server/src/app/master/policy.rs calls back through server/headless.rs into names/matching.rs named_profile to decide if an owner named exactly one profile. That function and resolve separately tokenize and accumulate raw and spoken keys. They share fold and spoken, but intentionally differ on punctuation boundaries, longest matches, fuzzy distance, context and collisions. Preserve the stricter authorization question. Move it next to Master policy, share a pure tokenizer and spoken spelling library, and move profile_start to the drive handler. Give filesystem scheduling its own typed keys for a project name versus a cwd.
-
-There is a subtle evidence boundary. resolve can accept a fuzzy Profile hit, GUI/names.rs supplies the original only for editor undo, and shepr-gui/src/master/mod.rs speech_with_original and send_at submit the corrected draft. named_profile later examines Event::Owner text. Exact matching there proves a name in the submitted order, not that the raw transcript named it exactly. If original wording is required as evidence, preserve provenance for automatically corrected spans or require review for that case. I did not establish that policy or exercise a launch. Do not silently broaden named_profile to use fuzzy matching.
-
 ## VOX-020 - Cached name matches bypass the limit on stuck readers
 
 **Defect hunt, voice.**
@@ -291,29 +191,6 @@ Use a bounded asynchronous probe with a final check of the original target and r
 **Hygiene hunt, voice.**
 
 - **Admission happens twice.** G/mod.rs can_start allows any new press behind an ending continuous recording. V/listening.rs command limits active plus finals to three, returning Finished(Cancelled) on overload, and push silently skips wake at capacity. The GUI treats refusal like intentional cancellation. Commands are drained only on a complete block, so rapid release before acceptance also disappears. Return a typed admission/refusal and show overload separately. Bound outstanding commands and test a stalled input and a fourth press.
-
-## VOX-025 - An interrupt can be sent after its evidence changed
-
-**Hygiene hunt, voice.**
-
-- **Interrupt has a weaker last check.** S/headless/endpoint_requests.rs interrupt_agent drains events, checks focus and deduplicates state changes across clients. S/pane_input.rs interrupt compares the revision then calls apply_key after releasing the guard. A redraw can intervene during encoding or scroll reset. Unlike dictation there is no final guarded enqueue. Give mux a conditional key admission on the verified revision, refuse on change, and test a redraw between check and enqueue. Neither path can prove eventual processing by a child after queueing.
-
-**Hygiene hunt, server-core.**
-
-* Interrupt relies on last_agent_state_change_seq, which
-  app/state/actions/events.rs record_agent_state_change_seq advances only
-  on a change in presented state for sorting. A replaced job or new turn
-  observed as Working throughout is indistinguishable if pane and agent
-  kind stay the same. The interrupted map in headless/endpoint_requests.rs
-  also suppresses a later operation under that sequence. In pane_input.rs
-  interrupt checks the content revision then separately calls apply_key,
-  which samples modes and resets scroll before enqueue. A PTY redraw can
-  intervene, unlike the Enter path. Carry a runtime and work identity
-  independent of presentation order, refuse uncertain identity and make
-  the final revision check and key admission one mux operation. Test a
-  same-kind replacement without an idle tick and a redraw at admission.
-  Confidence medium on actual replacement timing. No screen-only check
-  can prove process identity through PTY consumption.
 
 ## VOX-026 - Which agents and prompts take dictation is decided in several layers
 

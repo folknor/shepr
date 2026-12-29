@@ -16,13 +16,16 @@ pub(super) struct Frame {
     pub size: crate::layout::Viewport,
 }
 
+fn edge(tiled: bool) -> gpui::Pixels {
+    px(if tiled { 0. } else { INSET })
+}
+
 impl Frame {
     pub(super) fn new(window: &Window) -> Self {
         let mut size = window.viewport_size();
         let mut origin = gpui::point(px(0.), px(0.));
         let tiling = match window.window_decorations() {
             Decorations::Client { tiling } if !window.is_fullscreen() => {
-                let edge = |tiled| px(if tiled { 0. } else { INSET });
                 origin.x = edge(tiling.left);
                 origin.y = edge(tiling.top) + px(HEIGHT);
                 size.width = (size.width - origin.x - edge(tiling.right)).max(px(0.));
@@ -156,6 +159,9 @@ impl Frame {
 }
 fn handles(tiling: Tiling) -> impl Iterator<Item = Div> {
     let inset = px(INSET);
+    // Only a free adjoining edge installs a corner handle.
+    let (left, right) = (edge(tiling.left), edge(tiling.right));
+    let (top, bottom) = (edge(tiling.top), edge(tiling.bottom));
     [
         (ResizeEdge::Top, !tiling.top),
         (ResizeEdge::Bottom, !tiling.bottom),
@@ -177,10 +183,10 @@ fn handles(tiling: Tiling) -> impl Iterator<Item = Div> {
             },
         );
         match edge {
-            ResizeEdge::Top => handle.top_0().left(inset).right(inset).h(inset),
-            ResizeEdge::Bottom => handle.bottom_0().left(inset).right(inset).h(inset),
-            ResizeEdge::Left => handle.left_0().top(inset).bottom(inset).w(inset),
-            ResizeEdge::Right => handle.right_0().top(inset).bottom(inset).w(inset),
+            ResizeEdge::Top => handle.top_0().left(left).right(right).h(inset),
+            ResizeEdge::Bottom => handle.bottom_0().left(left).right(right).h(inset),
+            ResizeEdge::Left => handle.left_0().top(top).bottom(bottom).w(inset),
+            ResizeEdge::Right => handle.right_0().top(top).bottom(bottom).w(inset),
             ResizeEdge::TopLeft => handle.top_0().left_0().size(inset),
             ResizeEdge::TopRight => handle.top_0().right_0().size(inset),
             ResizeEdge::BottomLeft => handle.bottom_0().left_0().size(inset),

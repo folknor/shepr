@@ -873,11 +873,12 @@ impl<I: PtyIo> PtyIoActorRunner<I> {
     /// must still get its SIGWINCH. Only the replies take the request's place
     /// in the sequence. Returns whether anything changed.
     ///
-    /// A failed ioctl is logged and not retried. TIOCSWINSZ on a PTY master
-    /// this actor owns has no transient failure: Linux resizes the pair under
-    /// a plain mutex and fails only on a bad fd, a bad pointer or a non-tty,
-    /// none of which a later attempt changes. The replies go out either way:
-    /// they describe the emulator, which the runtime has already resized.
+    /// A failed ioctl is logged and not retried, an interrupted one included.
+    /// TIOCSWINSZ on a PTY master this actor owns has no transient failure:
+    /// Linux resizes the pair under a plain mutex, which no signal interrupts,
+    /// and fails only on a bad fd, a bad pointer or a non-tty, none of which a
+    /// later attempt changes. The replies go out either way: they describe the
+    /// emulator, which the runtime has already resized.
     fn apply_pending_resize(&mut self) -> bool {
         let (order, resize) = {
             let inbox = crate::locks::lock_auxiliary(&self.inbox);
@@ -905,13 +906,14 @@ impl<I: PtyIo> PtyIoActorRunner<I> {
             // A failure that cannot clear would repeat on every resize, so
             // only the first one per pane is a warning.
             if self.resize_failure_logged {
-                debug!(pane = %self.pane_id, error = %err, "PTY resize failed");
+                debug!(pane = %self.pane_id, ?resize, error = %err, "PTY resize failed");
             } else {
                 self.resize_failure_logged = true;
                 shepr_platform::structured_log!(
                     WARN, event = pty.resize, outcome = Error,
                     pane = %self.pane_id,
                     error = %err,
+                    ?resize,
                     "PTY resize failed; the child keeps its previous window size"
                 );
             }

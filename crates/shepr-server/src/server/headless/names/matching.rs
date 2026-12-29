@@ -1,19 +1,11 @@
 //! Pure token matching. Offsets always refer to the untouched input.
+use crate::limits::NAME_DISTANCE_BYTES;
 use shepr_protocol::names::*;
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
 };
 
-fn fold(s: &str) -> String {
-    s.to_lowercase()
-        .replace('æ', "ae")
-        .replace('ø', "oe")
-        .replace('å', "aa")
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect()
-}
 fn spoken(s: &str) -> String {
     let w = fold(s);
     match w.as_str() {
@@ -77,51 +69,6 @@ pub(super) fn distinctive(name: &str) -> bool {
     !key.is_empty() && !common(&key)
 }
 
-// Authorization uses exact speech equivalents only. Count collisions across
-// all harnesses before considering which one the proposed start requested.
-pub(crate) fn named_profile<'a>(
-    order: &str,
-    requested: &str,
-    names: impl Iterator<Item = &'a String>,
-) -> bool {
-    let keys: Vec<_> = names.map(|n| (n, fold(n))).collect();
-    let words: Vec<_> = order
-        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-        .filter(|s| !s.is_empty())
-        .map(|s| (fold(s), spoken(s)))
-        .collect();
-    let mut found = BTreeSet::new();
-    let mut i = 0;
-    while i < words.len() {
-        let mut raw = String::new();
-        let mut key = String::new();
-        let mut best = None;
-        for (j, (a, b)) in words
-            .iter()
-            .enumerate()
-            .skip(i)
-            .take(crate::limits::NAME_WORDS)
-        {
-            raw.push_str(a);
-            key.push_str(b);
-            let mut matches = keys.iter().filter(|(_, k)| *k == raw || *k == key);
-            if let Some((name, _)) = matches.next() {
-                best = Some((j, name, matches.next().is_none()));
-            }
-        }
-        if let Some((end, name, unique)) = best {
-            if !unique {
-                return false;
-            }
-            found.insert(name.as_str());
-            i = end + 1;
-        } else {
-            i += 1;
-        }
-    }
-    found.len() == 1 && found.contains(requested)
-}
-
 pub(super) fn vocabulary(entries: &[Entry], project: Option<&str>, limit: usize) -> String {
     let mut words = BTreeSet::new();
     for e in entries {
@@ -148,16 +95,32 @@ pub(super) fn vocabulary(entries: &[Entry], project: Option<&str>, limit: usize)
     out
 }
 
+fn strong_match(edits: usize, len: usize, triggered: bool) -> bool {
+    edits == 0 || len >= if triggered { 5 } else { 6 }
+}
+
+fn edit_budget(len: usize, triggered: bool) -> usize {
+    match len {
+        0..=3 => 0,
+        8.. if triggered => 2,
+        _ => 1,
+    }
+}
+
 // Bounded Levenshtein distance over folded ASCII spellings. Exact Unicode
 // matches have already been accepted.
 fn distance(a: &str, b: &str, max: usize) -> Option<usize> {
     if a == b {
         return Some(0);
     }
-    if a.len().abs_diff(b.len()) > max || !a.is_ascii() || !b.is_ascii() || b.len() > 64 {
+    if a.len().abs_diff(b.len()) > max
+        || !a.is_ascii()
+        || !b.is_ascii()
+        || b.len() > NAME_DISTANCE_BYTES
+    {
         return None;
     }
-    let mut row = [0usize; 65];
+    let mut row = [0usize; NAME_DISTANCE_BYTES + 1];
     for (i, v) in row.iter_mut().enumerate().take(b.len() + 1) {
         *v = i;
     }
@@ -243,34 +206,26 @@ pub(super) fn resolve(
     triggers: &[(String, Kind)],
     exists: impl Fn(&Entry) -> bool,
 ) -> ResultData {
-    if original.len() > 8192 || triggers.len() > 64 {
+    let Ok(triggers) = TriggerSet::new(triggers) else {
+        return ResultData::Unavailable;
+    };
+    if original.len() > MATCH_BYTES {
         return ResultData::Unavailable;
     }
-    let words = original
-        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-        .filter(|s| !s.is_empty())
+    let words = tokens(&original)
         .map(|s| {
             let i = s.as_ptr() as usize - original.as_ptr() as usize;
             (i, i + s.len(), fold(s), spoken(s))
         })
         .collect::<Vec<_>>();
-    if words.len() > 256 {
+    if words.len() > MATCH_TOKENS {
         return ResultData::Unavailable;
     }
-    let triggers = triggers
-        .iter()
-        .map(|(word, k)| (fold(word), *k))
-        .collect::<Vec<_>>();
     let mut spans = Vec::new();
     let mut text = String::new();
     let (mut i, mut copied) = (0, 0);
     while i < words.len() {
-        let trigger = |j: usize| {
-            triggers
-                .iter()
-                .find(|(t, _)| *t == words[j].2)
-                .map(|(_, k)| *k)
-        };
+        let trigger = |j: usize| triggers.get(&words[j].2);
         let kind = trigger(i);
         let from = i + usize::from(kind.is_some());
         let mut raw = String::new();
@@ -279,15 +234,24 @@ pub(super) fn resolve(
         // A literal path is one unit. Do not consume a matching prefix of
         // a missing file or silently change a named extension.
         let linked = |j: usize| {
-            j + 1 < words.len() && matches!(&original[words[j].1..words[j + 1].0], "." | "/")
+            j + 1 < words.len()
+                && original[words[j].1..words[j + 1].0]
+                    .chars()
+                    .all(|c| matches!(c, '.' | '/'))
         };
         if i > 0 && linked(i - 1) {
             i += 1;
             continue;
         }
+        if from >= words.len() || kind.is_some() && linked(i) {
+            i += 1;
+            continue;
+        }
+        let prefix = &original[..words[from].0];
+        let start = prefix.trim_end_matches(['.', '/']).len();
         for j in from..words.len().min(from + crate::limits::NAME_WORDS) {
             if j > from
-                && (trigger(j).is_some()
+                && (trigger(j).is_some() && !linked(j - 1)
                     || original[words[j - 1].1..words[j].0]
                         .contains([',', '!', '?', '\n', ':', ';']))
             {
@@ -298,14 +262,15 @@ pub(super) fn resolve(
             if words[j].3.is_empty() || linked(j) {
                 continue;
             }
-            let literal = original[words[from].0..words[j].1].contains(['.', '/']);
+            let phrase = &original[start..words[j].1];
+            let literal = phrase.contains(['.', '/']);
             let mut hits = Vec::new();
             let common_input = kind.is_none() && common(&raw);
             for query in std::iter::once(&raw).chain((key != raw).then_some(&key)) {
-                let max = if query.len() >= 8 && kind.is_some() {
-                    2
+                let max = if literal {
+                    0
                 } else {
-                    usize::from(query.len() >= 4)
+                    edit_budget(query.len(), kind.is_some())
                 };
                 for len in query.len().saturating_sub(max)..=query.len() + max {
                     for a in aliases.get(&len).into_iter().flatten() {
@@ -315,7 +280,7 @@ pub(super) fn resolve(
                         {
                             continue;
                         }
-                        if max <= 1 && query.len() >= 4 && a.key.len() >= 4 {
+                        if max == 1 && edit_budget(a.key.len(), false) > 0 {
                             let mid = query.len() / 2;
                             let (left, right) = query.as_bytes().split_at(mid);
                             let bytes = a.key.as_bytes();
@@ -329,12 +294,18 @@ pub(super) fn resolve(
                         if d > 0 && (common_input || literal || j > from && chosen.is_some()) {
                             continue;
                         }
-                        if literal && (!matches!(e.kind, Kind::File | Kind::Folder) || !a.full) {
+                        if literal
+                            && (!matches!(e.kind, Kind::File | Kind::Folder)
+                                || !a.full
+                                || !e.name.strip_suffix(phrase).is_some_and(|parent| {
+                                    parent.is_empty() || parent.ends_with('/')
+                                }))
+                        {
                             continue;
                         }
                         let current = project.is_some() && e.project.as_deref() == project;
                         let changed = matches!(e.details, Details::Path { changed: true });
-                        let strong = d == 0 || query.len() >= if kind.is_some() { 5 } else { 6 };
+                        let strong = strong_match(d, query.len(), kind.is_some());
                         let rank = (d, !current, !a.full, !changed);
                         let clue = if a.clues {
                             "path or type"
@@ -375,7 +346,7 @@ pub(super) fn resolve(
                 chosen = Some((
                     j,
                     Span {
-                        start: u32::try_from(words[i].0).expect("bounded input"),
+                        start: u32::try_from(words[i].0.min(start)).expect("bounded input"),
                         end: u32::try_from(words[j].1).expect("bounded input"),
                         replacement,
                         candidates,
@@ -426,6 +397,45 @@ mod tests {
         assert_eq!(s, original);
         (text, spans)
     }
+    #[test]
+    fn literal_components() {
+        for (name, input) in [
+            ("foo.rs", "file f.oo.rs"),
+            ("foo.rs", "file foo.r.s"),
+            ("a/bc.rs", "file ab/c.rs"),
+            (".xyz987654", ".xyz987654"),
+            ("foo.rs", "./foo.rs"),
+        ] {
+            assert_eq!(run(&[entry(name, Kind::File)], input).0, input);
+        }
+        let e = [entry("src/.xyz987654", Kind::File)];
+        assert_eq!(run(&e, ".xyz987654").0, "src/.xyz987654");
+        assert_eq!(run(&e, "file .xyz987654").0, "src/.xyz987654");
+    }
+
+    #[test]
+    fn matching_limits() {
+        for (len, plain, triggered) in [(3, 0, 0), (4, 1, 1), (7, 1, 1), (8, 1, 2)] {
+            assert_eq!(edit_budget(len, false), plain);
+            assert_eq!(edit_budget(len, true), triggered);
+        }
+        for (len, plain, triggered) in [(4, false, false), (5, false, true), (6, true, true)] {
+            assert!(strong_match(0, len, false));
+            assert_eq!(strong_match(1, len, false), plain);
+            assert_eq!(strong_match(1, len, true), triggered);
+        }
+        let allowed = |s: String| {
+            matches!(
+                resolve(&[], &Aliases::new(), None, s, &triggers(), |_| true),
+                ResultData::Match { .. }
+            )
+        };
+        assert!(allowed("a".repeat(MATCH_BYTES)));
+        assert!(!allowed("a".repeat(MATCH_BYTES + 1)));
+        assert!(allowed("a ".repeat(MATCH_TOKENS)));
+        assert!(!allowed("a ".repeat(MATCH_TOKENS + 1)));
+    }
+
     #[test]
     fn names_rules() {
         let e = [
@@ -501,6 +511,7 @@ mod tests {
         let e = [entry("messagx", Kind::Program)];
         assert_eq!(run(&e, "message").0, "message");
         assert_eq!(run(&e, "program message").0, "messagx");
+        use super::super::named_profile;
         let names = ["write-l4".to_owned(), "write_l4".to_owned()];
         for form in ["write l4", "write L 4", "write-l fire"] {
             assert!(named_profile(form, "write-l4", names[..1].iter()));

@@ -392,7 +392,7 @@ fn socket_pair_bridge_relays_the_one_connection_and_returns_ssh_diagnostics() {
     );
     env.set("PATH", &echoing_dir);
     // The managed config lives under its own root, so the entry count of
-    // `scratch` below sees only the two stand-in directories.
+    // `scratch` below sees only the three stand-in directories.
     let ssh_root = shepr_test_support::ScratchDir::new("bridge-pair-ssh");
     let ssh_paths = shepr_paths::AppPaths::rooted_at(ssh_root.socket_root(), Some(&ssh_root), None)
         .expect("scratch roots fit a socket");
@@ -439,6 +439,34 @@ fn socket_pair_bridge_relays_the_one_connection_and_returns_ssh_diagnostics() {
     assert!(started.elapsed() < Duration::from_secs(3));
     drop(idle_stream);
 
+    // Fill both the pipe and socket while ssh keeps stdout open. The
+    // supervisor must see the owner's end even with unread socket data.
+    let stalled_dir = scratch.join("stalled");
+    std::fs::create_dir(&stalled_dir).expect("stalled fake SSH directory");
+    let _stalled = fixture::stand_in(&stalled_dir, "ssh", &[Step::Sleep(Duration::from_secs(10))]);
+    env.set("PATH", &stalled_dir);
+    let (stalled, mut stream) = SshStdioBridge::start_command(
+        SshTarget::parse("example").expect("target"),
+        AccountShellCommand::from_account_shell_text("unused"),
+        &ssh_options,
+    )
+    .expect("stalled socket pair bridge");
+    stream
+        .set_write_timeout(Some(Duration::from_millis(100)))
+        .expect("write timeout");
+    let error = stream
+        .write_all(&vec![0; 4 * 1024 * 1024])
+        .expect_err("backpressure");
+    assert!(matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ));
+    stalled.diagnose_end();
+    stream.shutdown(std::net::Shutdown::Both).expect("end");
+    let started = Instant::now();
+    assert!(stalled.reported_failure().is_none());
+    assert!(started.elapsed() < Duration::from_secs(3));
+
     // The next connection fails without a client close. Its own worker must
     // return the typed SSH diagnostic after EOF.
     env.set("PATH", &failing_dir);
@@ -460,7 +488,7 @@ fn socket_pair_bridge_relays_the_one_connection_and_returns_ssh_diagnostics() {
         std::fs::read_dir(scratch.path())
             .expect("scratch entries")
             .count(),
-        2
+        3
     );
 }
 

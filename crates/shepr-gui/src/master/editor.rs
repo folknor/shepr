@@ -93,7 +93,17 @@ fn word(text: &str, at: usize, back: bool) -> usize {
     }
 }
 
-fn unit(text: &str, at: usize, line: bool) -> Range<usize> {
+pub(super) fn grapheme_start(text: &str, at: usize) -> usize {
+    if at >= text.len() {
+        return text.len();
+    }
+    text.grapheme_indices(true)
+        .take_while(|(i, _)| *i <= at)
+        .last()
+        .map_or(0, |(i, _)| i)
+}
+
+pub(super) fn unit(text: &str, at: usize, line: bool) -> Range<usize> {
     if line {
         let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);

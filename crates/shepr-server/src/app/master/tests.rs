@@ -898,7 +898,7 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
     assert_eq!(
         b.description(),
         (
-            "Queue a follow-up for Codex on desk, workspace 1, pane 1 (/two). Wait for its receipt.".into(),
+            "Queue a follow-up for Codex on desk, w1:p1 (/two). Wait for its receipt.".into(),
             Some("review two\nwith tests")
         )
     );

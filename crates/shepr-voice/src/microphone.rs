@@ -76,8 +76,14 @@ pub(super) fn capture(
         publish(Progress::Level(level(samples)));
         session
             .push(samples, publish)
-            .context("process microphone input")
+            .context("process microphone input")?;
+        Ok(Packet::Continue)
     })
+}
+
+pub(super) enum Packet {
+    Continue,
+    DiscardRest,
 }
 
 // Poll after setup so release never looks like a server disconnect. Packet
@@ -86,7 +92,7 @@ pub(super) fn receive(
     recording: &mut Recording,
     control: &Control,
     stall: Duration,
-    mut push: impl FnMut(&[f32]) -> Result<()>,
+    mut push: impl FnMut(&[f32]) -> Result<Packet>,
 ) -> Result<()> {
     let mut audio = Vec::new();
     let mut deadline = Instant::now() + stall;
@@ -106,7 +112,10 @@ pub(super) fn receive(
                 consumed = audio.len();
                 break;
             }
-            push(block)?;
+            if matches!(push(block)?, Packet::DiscardRest) {
+                consumed = audio.len();
+                break;
+            }
         }
         if consumed > 0 {
             audio.drain(..consumed);
@@ -116,7 +125,7 @@ pub(super) fn receive(
     if !control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         recording.check_tail().context(MicrophoneStep::Read)?;
         if !audio.is_empty() {
-            push(&audio)?;
+            let _tail = push(&audio)?;
         }
     }
     Ok(())
@@ -146,7 +155,7 @@ mod tests {
             &mut stream,
             &Control::default(),
             Duration::from_millis(50),
-            |_| Ok(()),
+            |_| Ok(Packet::Continue),
         )
         .expect_err("no complete block");
         assert_eq!(
@@ -154,6 +163,24 @@ mod tests {
             Some(&MicrophoneStep::Stalled)
         );
         Ok(())
+    }
+
+    #[test]
+    fn resume_discards_the_buffered_suffix_and_partial_block() -> Result<()> {
+        let (mut stream, mut server) = fake::recording()?;
+        server.send_audio(&[0.5; limits::BLOCK * 3 + 1])?;
+        server.send_audio(&[0.25; limits::BLOCK])?;
+        let control = Control::default();
+        let mut resumed = false;
+        receive(&mut stream, &control, limits::STALL, |block| {
+            if !resumed {
+                resumed = true;
+                return Ok(Packet::DiscardRest);
+            }
+            assert_eq!(block, &[0.25; limits::BLOCK]);
+            control.finish();
+            Ok(Packet::Continue)
+        })
     }
 
     #[test]
@@ -165,7 +192,7 @@ mod tests {
         receive(&mut stream, &control, limits::STALL, |_| {
             calls += 1;
             control.finish();
-            Ok(())
+            Ok(Packet::Continue)
         })?;
         assert_eq!(calls, 1);
         Ok(())
@@ -192,7 +219,7 @@ mod tests {
                 if lengths.len() == 2 {
                     tx.send(())?;
                 }
-                Ok(())
+                Ok(Packet::Continue)
             })
         })?;
         assert_eq!(lengths, [limits::BLOCK, limits::BLOCK, 1]);

@@ -18,48 +18,11 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## PAN-066 - A shift between two live agent processes can end in a false exit
-
-In shepr-mux/src/pane/detect/probe.rs the recorded identity moves to a newly
-selected member of the foreground group while the old one is still alive. If the
-new member then ends and the selection moves back, that reads as an exit and a
-replacement of the agent. Found by reading, not observed.
-
 ## PAN-065 - A test leaves sleep children behind
 
 After a green `brokkr check`, the next run reports killing orphaned sleep
 processes that outlived it. Some test starts a sleep that nothing reaps. Which
 one is not known.
-
-## PAN-009 - Teardown can report success after failing to look
-
-**Defect hunt, panes-persist.**
-
-*Session teardown can report success after failing to enumerate survivors*
-
-High confidence. This crosses into shepr-platform/src/process.rs. The documented teardown allowance permits incomplete teardown, but the log can positively report termination when the scan failed.
-
-session_members flattens read_dir errors into an empty iterator and skips failures to open individual process handles. terminate_pane_session in shepr-mux/pane/teardown.rs treats an empty rescan after known handles exit as proof of success. Under descriptor pressure, a surviving background job that ignores hangup can be skipped on both scans. The leader exits, the worker logs pane.session_terminate Ok and returns before Term and Kill. The tracker then has no unfinished pane to report.
-
-Return scan completeness separately from the safely identified handles. Preserve the checks against PID reuse. Retry incomplete scans during escalation and report an unknown result if the final scan is incomplete.
-
-**Hygiene hunt, panes-persist.**
-
-39. **A failed session scan can be reported as a successful teardown.** shepr-platform/src/process.rs session_members flattens read_dir and entry errors, loses stat and handle failures, and returns an empty vector when leader reuse cannot be ruled out. mux/pane/teardown.rs terminate_pane_session interprets an empty confirmation scan as proof of termination once known handles exit. Restricted procfs or fd exhaustion can leave descendants behind with an Ok log. Keep the conservative signaling behavior, return scan completeness and distinguish unknown from empty. Test inaccessible procfs, handle failure, possible reuse and a genuinely empty session. The final Partial log can conversely show an empty survivors list when the last grace expired just before the final scan.
-
-## PAN-010 - A failed resize is never retried at the same size
-
-**Defect hunt, panes-persist.**
-
-* **Resize failure becomes permanent for the same geometry.** High confidence. PaneRuntime::resize in shepr-mux/pane/runtime.rs updates current_size before the ioctl. shepr-pty/actor.rs apply_pending_resize removes the request and inserts its terminal replies even on error. fd.rs resize_pty_fd makes one ioctl attempt. A transient failure leaves the child at the old size while geometry reports the new one. shepr-server/app/pane_resize.rs sees no discrepancy and the runtime short-circuits the same size. Test a failed resize followed by the same target. Retain the unsatisfied target for retry and distinguish desired geometry from confirmed PTY geometry.
-
-**Hygiene hunt, panes-persist.**
-
-49. **Resize success has two meanings.** app/pane_resize.rs compares runtime.geometry() with target, mux/pane/runtime.rs resize updates current_size before asynchronous application, and PTY/actor.rs apply_pending_resize deliberately consumes failed ioctls and retains emulator replies. A child can keep its old size while the server considers the resize settled and a repeated identical size is a no-op. The test failed_resize_is_not_retried_and_its_replies_keep_their_place confirms the policy. Track desired and last applied child size separately or explicitly name this as emulator geometry, carry the rejected dimensions in diagnostics and test subsequent convergence. I found no independent second debounce duration.
-
-**Design hunt, panes-persist.**
-
-**Resize delivery, high confidence.** shepr-server/app/pane_resize.rs::panes_out_of_size and resize_workspace_panes compare with PaneRuntime::geometry. shepr-mux/pane/runtime.rs::resize sets current_size before the IO callback. shepr-pty/actor.rs::apply_pending_resize takes the latest request and inserts its replies even if the ioctl failed. It logs that the child kept its old size. The next identical target is already satisfied according to the runtime, so a transient failure can persist until another size change. The emulator's geometry is valid for rendering. It is also being used as evidence of PTY delivery. Make the actor own the last applied PTY size and bounded retry or explicit failure state for its newest request. Let runtime expose requested grid geometry honestly. Preserve reply order and decide explicitly how to report emulator dimensions when kernel delivery failed. Test failure then success at an unchanged target, plus supersession during failure. I did not exercise kernel errors.
 
 ## PAN-011 - An older OSC 52 copy can arrive last
 

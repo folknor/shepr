@@ -515,7 +515,7 @@ impl Worker {
                     guard.defuse();
                 });
             if loading.is_err() {
-                registry_load = RegistryLoad::Loaded;
+                registry_load = RegistryLoad::Disabled;
                 registry_health = RegistryHealth::ReadFailed;
             }
             let report = events.clone();
@@ -672,7 +672,8 @@ impl Worker {
         let unsaved = !self.remembered.is_empty();
         match loaded {
             Ok(sources) => {
-                self.remembered.extend(sources);
+                let disk = sources.into_iter().collect::<BTreeSet<_>>();
+                crate::registry::remember(&mut self.remembered, disk);
             }
             Err(error) => {
                 shepr_platform::structured_log!(
@@ -682,7 +683,10 @@ impl Worker {
                     error = %error,
                     "could not read remembered usage sources; starting without them"
                 );
+                // A later discovery must not replace an unreadable set.
                 self.registry_health = RegistryHealth::ReadFailed;
+                self.registry_load = RegistryLoad::Disabled;
+                return;
             }
         }
         self.registry_load = RegistryLoad::Loaded;
@@ -696,14 +700,14 @@ impl Worker {
     /// remembered sources. A newly seen agent source is remembered.
     fn apply_sources(&mut self) {
         let mut wanted: BTreeMap<SourceLocator, SourceOrigin> = BTreeMap::new();
-        let mut remembered_changed = false;
+        let agents = self
+            .discovered
+            .iter()
+            .filter(|source| source.origin == SourceOrigin::Agent)
+            .map(|source| source.locator.clone())
+            .collect();
+        let remembered_changed = crate::registry::merge(&mut self.remembered, agents);
         for source in &self.discovered {
-            if source.origin == SourceOrigin::Agent
-                && self.remembered.len() < crate::limits::MAX_REMEMBERED_SOURCES
-                && self.remembered.insert(source.locator.clone())
-            {
-                remembered_changed = true;
-            }
             let origin = wanted
                 .entry(source.locator.clone())
                 .or_insert(source.origin);
@@ -849,9 +853,20 @@ impl Worker {
                     .credential
                     .take()
                     .map(|credential| credential.generation);
-                source.failing_since = None;
+                // Stop using a missing login immediately. Forget its directory
+                // only after another missing read confirms the absence.
+                let confirmed = matches!(source.state, SourceReadState::Missing);
+                if !confirmed {
+                    source.failing_since = Some(self.active_time);
+                }
                 source.state = SourceReadState::Missing;
-                if source.origin == SourceOrigin::Remembered && self.remembered.remove(locator) {
+                if confirmed
+                    && source.origin == SourceOrigin::Remembered
+                    && source.failing_since.is_some_and(|since| {
+                        self.active_time.saturating_sub(since) >= self.timing.unreadable_grace
+                    })
+                    && self.remembered.remove(locator)
+                {
                     self.sources.remove(locator);
                     self.save_registry();
                 }

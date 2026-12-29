@@ -421,6 +421,12 @@ fn wait_for_process_exits_with_clock(
     }
 }
 
+pub struct SessionScan {
+    pub handles: Vec<ProcessHandle>,
+    /// Only a complete scan can confirm an empty session.
+    pub complete: bool,
+}
+
 /// Every live process of session `session_id` other than its leader, each
 /// held through a [`ProcessHandle`] so later signals cannot reach a reused
 /// pid.
@@ -441,34 +447,77 @@ fn wait_for_process_exits_with_clock(
 /// and then exits and is reaped while its session lives on, all before this
 /// runs. That needs a full pid wraparound between the pane's leader dying
 /// and its teardown.
-pub fn session_members(wanted: SessionId, leader_reaped: impl Fn() -> bool) -> Vec<ProcessHandle> {
+pub fn session_members(wanted: SessionId, leader_reaped: impl Fn() -> bool) -> SessionScan {
     let session_leader = wanted.leader_pid();
+    scan_session(wanted, std::fs::read_dir("/proc"), || {
+        if leader_reaped() {
+            Path::new(&format!("/proc/{session_leader}")).try_exists()
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+fn scan_session(
+    wanted: SessionId,
+    entries: std::io::Result<std::fs::ReadDir>,
+    leader_reused: impl FnOnce() -> std::io::Result<bool>,
+) -> SessionScan {
     let mut handles = Vec::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+    let mut complete = entries.is_ok();
+    for entry in entries.into_iter().flatten() {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let Some(pid) = numeric_file_name(&entry) else {
             continue;
         };
-        if pid == session_leader || process_session_id(pid) != Some(wanted) {
+        if pid == wanted.leader_pid() || !in_session(pid, wanted, &mut complete) {
             continue;
         }
-        let Some(handle) = ProcessHandle::open(pid) else {
-            continue;
+        let handle = match ProcessHandle::open_checked(pid) {
+            Ok(Some(handle)) => handle,
+            // Gone since the stat read, so no survivor was missed.
+            Ok(None) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
-        if process_session_id(pid) == Some(wanted) && handle.is_unreaped() {
+        if in_session(pid, wanted, &mut complete) && handle.is_unreaped() {
             handles.push(handle);
         }
     }
-    // A stat failure other than absence cannot rule out reuse, so it is read
-    // as "reused" and nothing is returned: the members are left alone rather
-    // than risk signalling another session's processes.
-    if leader_reaped()
-        && Path::new(&format!("/proc/{session_leader}"))
-            .try_exists()
-            .unwrap_or(true)
-    {
-        return Vec::new();
+    // Proven reuse means the original session ended. An unreadable leader
+    // also vetoes signalling, but cannot confirm that the session ended.
+    match leader_reused() {
+        Ok(false) => {}
+        Ok(true) => {
+            handles.clear();
+            complete = true;
+        }
+        Err(_) => {
+            handles.clear();
+            complete = false;
+        }
     }
-    handles
+    SessionScan { handles, complete }
+}
+
+#[test]
+fn failed_enumeration_cannot_confirm_an_empty_session() {
+    let wanted = SessionId::of_leader(Pid::new(42).expect("valid pid"));
+    for reused in [
+        Ok(false),
+        Err(std::io::Error::other("unknown leader")),
+        Ok(true),
+    ] {
+        let proven = matches!(reused, Ok(true));
+        let scan = scan_session(wanted, Err(std::io::Error::other("no proc")), || reused);
+        assert!(scan.handles.is_empty());
+        assert_eq!(scan.complete, proven);
+    }
 }
 
 pub(crate) fn numeric_file_name(entry: &std::fs::DirEntry) -> Option<Pid> {
@@ -480,8 +529,17 @@ pub(crate) fn numeric_file_name(entry: &std::fs::DirEntry) -> Option<Pid> {
     value.parse().ok().and_then(Pid::new)
 }
 
-fn process_session_id(pid: Pid) -> Option<SessionId> {
-    ProcStat::read(pid).ok().map(|stat| stat.session)
+fn in_session(pid: Pid, wanted: SessionId, complete: &mut bool) -> bool {
+    match ProcStat::read(pid) {
+        Ok(stat) => stat.session == wanted,
+        Err(error) => {
+            // A process can disappear between readdir and opening stat.
+            if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) {
+                *complete = false;
+            }
+            false
+        }
+    }
 }
 
 /// Reap the exited child behind `pidfd` with `waitid(P_PIDFD, WEXITED)` and

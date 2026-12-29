@@ -246,7 +246,13 @@ impl DetectorState {
         // the next probe asks about it again.
         let same_agent = identified_agent.is_some() && identified_agent == previous_agent;
         let member_gone = probe.previous_process == Some(ProcessPresence::Gone);
-        let member_unknown = same_agent && probe.previous_process == Some(ProcessPresence::Unknown);
+        // Selection can move to a helper and back. Keep probing the original
+        // member until its exit is confirmed, even when the helper is live.
+        let keep_member = same_agent
+            && matches!(
+                probe.previous_process,
+                Some(ProcessPresence::Live | ProcessPresence::Unknown)
+            );
         if action == ForegroundShellAgentAction::ObserveProbe
             && same_agent
             && self.agent_presence.identified_group.is_some()
@@ -313,7 +319,7 @@ impl DetectorState {
             && (process_group_id.is_some() || agent_changed)
         {
             self.agent_presence.identified_group = process_group_id;
-            if !(member_unknown && action == ForegroundShellAgentAction::ObserveProbe) {
+            if !(keep_member && action == ForegroundShellAgentAction::ObserveProbe) {
                 self.agent_presence.identified_process = probe.agent_process();
             }
         }
@@ -628,7 +634,7 @@ mod tests {
                 *process = next;
             }
             for (seen, identified) in [
-                (ProcessPresence::Live, next),
+                (ProcessPresence::Live, agent_process()),
                 (ProcessPresence::Unknown, agent_process()),
             ] {
                 probe.previous_process = Some(seen);
@@ -639,6 +645,15 @@ mod tests {
                 assert!(!members.process_exited());
                 assert_eq!(members.identified_process(), Some(identified));
             }
+            let mut stable = detector_with_identified_claude(now);
+            probe.previous_process = Some(ProcessPresence::Live);
+            stable.observe_process_probe(&tick(now, 27), &probe, probe_decision(false));
+            let original = probe_result(27, false, Vec::new(), identified(Agent::Claude));
+            stable.observe_process_probe(&tick(now, 27), &original, probe_decision(false));
+            assert_eq!(stable.identified_process(), Some(agent_process()));
+            assert!(!stable.process_exited());
+
+            probe.previous_process = Some(ProcessPresence::Unknown);
             // An exit nobody could read is still reported once it can be.
             detector.observe_process_probe(&tick(now, 27), &probe, probe_decision(false));
             assert!(!detector.process_exited());

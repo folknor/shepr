@@ -224,8 +224,10 @@ reading earlier messages when the result arrives, Master stays put.
 Reconnecting cancels the jump. Answering the approval still works
 by button, keyboard or voice. Use Open pane later if you stayed in chat.
 
-Details expands the drive reports. Use Earlier messages and Back to latest
-to page through a long conversation. Only the latest page takes orders.
+Details expands the drive reports. Scroll up to read earlier messages.
+Use Latest to return to the end. You can send an order while reading
+history once the chat is current. Sending takes you back to the end.
+To answer a proposal, first review its final page in the window.
 A refused message returns ahead of any new typing. On an uncertain
 response the window keeps a separate copy. Check history before using
 Restore a copy to draft. Never resend an uncertain order. Closing the
@@ -457,7 +459,9 @@ even while finishing. Losing focus during capture ends it without sending.
 - The voice line shows Send for a ready Claude or Codex pane and Paste
   otherwise. On delivery the owning server checks again. It submits one
   line only with a matching foreground agent, an idle or queueing state
-  and a visibly empty prompt. A blocker, existing text, uncertain prompt
+  and a visibly empty prompt. For Codex that means its grey hint, in a
+  message box whose end is visible, so its footer is not taken for a
+  draft. A blocker, existing text, uncertain prompt
   or other program leaves Enter to you. So does recent input to the
   pane, until the agent has kept drawing for about a second after it.
   An agent that goes quiet sooner leaves Enter to you until it draws

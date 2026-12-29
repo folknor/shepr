@@ -240,8 +240,11 @@ fn empty_agent_prompt(
 ) -> bool {
     // Both composers start after one marker and one space. Home on a
     // draft puts the cursor there too, so require faint ink throughout.
-    shepr_detect::manifest::agent_prompt_row(agent, screen)
-        .is_some_and(|row| revision.and_then(|r| read.blank_or_faint_cursor_row(r, 2)) == Some(row))
+    revision
+        .and_then(|r| read.blank_or_faint_cursor_row(r, 2))
+        .is_some_and(|(row, fill_end)| {
+            shepr_detect::manifest::agent_prompt_row(agent, screen, fill_end) == Some(row)
+        })
 }
 
 fn screen_state(
@@ -333,15 +336,16 @@ pub(super) fn interrupt(
     if foreground(runtime) != Some(agent) {
         return Err("Foreground agent changed or unavailable");
     }
-    if runtime.read().content_revision() != Some(revision) {
-        return Err("Agent screen changed");
+    match runtime.try_send_interrupt(revision) {
+        Ok(true) => {
+            // Leaving scrollback counts as a new screen, so only do it once
+            // the key is queued.
+            *changed |= runtime.scroll_reset().is_changed();
+            Ok(())
+        }
+        Ok(false) => Err("Agent screen changed"),
+        Err(_) => Err("Interrupt key could not be queued"),
     }
-    apply_key(
-        runtime,
-        TerminalKey::new(KeyCode::Esc, KeyModifiers::NONE),
-        changed,
-    )
-    .map_err(|_| "Interrupt key could not be queued")
 }
 
 pub(super) fn dictate(
@@ -680,6 +684,76 @@ mod tests {
     }
 
     #[test]
+    fn redraw_after_interrupt_verification_refuses_escape() {
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(40, 5, 0, b"", 1);
+        let revision = runtime.read().content_revision().expect("screen");
+        runtime.test_process_pty_bytes(b"new turn");
+        assert!(!runtime.try_send_interrupt(revision).expect("queue"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_scrolled_back_pane_can_be_interrupted() {
+        use shepr_agent::Agent;
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
+                60,
+                3,
+                4096,
+                b"1\r\n2\r\n3\r\n4\r\nWorking (1s \xe2\x80\xa2 esc to interrupt)\r\n\xe2\x80\xba ",
+                1,
+            );
+        assert_eq!(runtime.scroll_up(2), SurfaceChange::Changed);
+        let mut changed = false;
+        interrupt(|_| Some(Agent::Codex), &runtime, Agent::Codex, &mut changed).expect("working");
+        assert!(changed);
+        assert_eq!(rx.try_recv().expect("key"), Bytes::from_static(b"\x1b"));
+        assert_eq!(runtime.scroll_reset(), SurfaceChange::Unchanged);
+    }
+
+    /// Codex 0.180.0 fills its composer and one row of padding below it, or
+    /// rules both off when the terminal does not report its background. Its
+    /// footer follows, in ordinary ink.
+    #[test]
+    fn a_codex_footer_is_told_from_a_draft_by_where_the_composer_ends() {
+        use shepr_agent::Agent::Codex;
+        let fill = "\x1b[48;5;236m";
+        let footer = "\x1b[0m\r\n  gpt-5 \u{b7} ~/code";
+        let rule = "\u{2500}".repeat(40);
+        for (composer, empty) in [
+            (
+                format!("{fill}\u{203a} \x1b[2mAsk Codex\x1b[22m\x1b[K\r\n\x1b[K"),
+                true,
+            ),
+            // Without its hint the composer holds something, if only blank lines.
+            (format!("{fill}\u{203a} \x1b[K\r\n\x1b[K"), false),
+            (
+                format!("{fill}\u{203a} \x1b[K\r\n\x1b[K\r\n  keep this\x1b[K\r\n\x1b[K"),
+                false,
+            ),
+            (
+                format!("{fill}\u{203a} \x1b[2mAsk\x1b[22m\x1b[K\r\n\x1b[K\r\n  draft\x1b[K"),
+                false,
+            ),
+            (format!("\u{203a} \x1b[2mAsk Codex\x1b[0m\r\n{rule}"), true),
+            (format!("\u{203a} \r\n  keep this\r\n{rule}"), false),
+            // No boundary is visible, so the later text could be a draft.
+            ("\u{203a} \x1b[2mAsk Codex\x1b[0m\r\n".to_owned(), false),
+        ] {
+            let screen = format!("{composer}{footer}\x1b[1;3H");
+            let runtime =
+                shepr_mux::pane::PaneRuntime::test_with_screen_bytes(40, 8, screen.as_bytes());
+            let read = runtime.read();
+            assert_eq!(
+                empty_agent_prompt(read, read.content_revision(), Codex, &read.detection_text()),
+                empty,
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
     fn dictation_distinguishes_hints_from_drafts_even_at_home() {
         use shepr_agent::Agent::{Claude, Codex};
         let rule = "\u{2500}".repeat(30);
@@ -688,6 +762,7 @@ mod tests {
                 ("", true),
                 ("\x1b[2mexample", true),
                 ("example", false),
+                ("\r\n\r\n  keep this draft", false),
                 ("\x1b[7me\x1b[27mxample", false),
                 ("\x1b[2mexampl\x1b[0me", false),
                 ("\x1b[2mexample\r\n  draft", false),

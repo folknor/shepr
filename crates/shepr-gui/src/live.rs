@@ -198,6 +198,13 @@ impl Files {
                 }
             }
         }
+        // Apply must leave a usable undo step. Undo itself can rescue a
+        // broken override, so only check the target in that case.
+        if !undo && let Some(installed) = &old {
+            self.check(installed).map_err(|error| {
+                io::Error::other(format!("Fix or reset layout.lua before applying. {error}"))
+            })?;
+        }
         self.check(&next)?;
         if self.read().map_err(io::Error::other)? != old {
             return Err(io::Error::other(
@@ -426,7 +433,8 @@ pub(super) struct Live {
     pub(super) error: Option<String>,
     /// `error` says why a layout was rejected, not what a reset did.
     pub(super) rejected: bool,
-    report_error: Option<String>,
+    pub(super) report_error: Option<String>,
+    pub(super) master_visible: bool,
     shot: Option<String>,
     saving: bool,
     active: String,
@@ -434,6 +442,17 @@ pub(super) struct Live {
 }
 
 impl Live {
+    fn rejection(&self) -> Option<&str> {
+        self.error.as_deref().filter(|_| self.rejected)
+    }
+
+    fn set_report_error(&mut self, error: Option<String>, cx: &mut Context<'_, Desktop>) {
+        if self.report_error != error {
+            self.report_error = error;
+            cx.notify();
+        }
+    }
+
     pub(super) fn is_default(&self) -> bool {
         self.active == "default"
     }
@@ -463,6 +482,7 @@ pub(super) fn initial() -> (Layout, Live, Source) {
             error,
             active,
             report_error: None,
+            master_visible: false,
             shot: None,
             saving: false,
             reset: false,
@@ -538,20 +558,8 @@ impl Desktop {
     fn accept(&mut self, update: Update, reset: bool, cx: &mut Context<'_, Self>) -> Source {
         // Recovery is reserved even when a user binding takes the
         // normal chat shortcut. Also reveal chat if Lua hid its button.
-        if reset && !self.master.open {
-            let plan = layout::Plan::new(
-                &self.layout,
-                self.live.viewport,
-                crate::usage::shown(&self.display.accounts, self.display.codex_reset),
-                !self.dismissed_startup && !self.display.startup.is_empty(),
-            );
-            if !plan.widgets.iter().any(|(widget, bounds)| {
-                *widget == shepr_layout::Widget::Master
-                    && bounds.size.width >= px(80.)
-                    && bounds.size.height >= px(28.)
-            }) {
-                self.show_master(true, cx);
-            }
+        if reset && !self.master.open && !self.live.master_visible {
+            self.show_master(true, cx);
         }
         match update.result {
             Ok(layout) => {
@@ -583,7 +591,7 @@ impl Desktop {
                     Ok(files) => break files,
                     Err(error) => {
                         if this
-                            .update(cx, |this, _| this.live.report_error = Some(error))
+                            .update(cx, |this, cx| this.live.set_report_error(Some(error), cx))
                             .is_err()
                         {
                             return;
@@ -601,7 +609,7 @@ impl Desktop {
                         live.viewport,
                         std::mem::take(&mut live.reset),
                         live.active.clone(),
-                        live.error.clone(),
+                        live.rejection().map(str::to_owned),
                     )
                 }) else {
                     break;
@@ -625,7 +633,8 @@ impl Desktop {
                     report = guard;
                     // Retry at the normal poll interval even without another edit.
                     publish = failure.is_some();
-                    let _result = this.update(cx, |this, _| this.live.report_error = failure);
+                    let _result =
+                        this.update(cx, |this, cx| this.live.set_report_error(failure, cx));
                 }
                 let reader = files.clone();
                 let (prior, update) = cx
@@ -661,6 +670,25 @@ impl Desktop {
 mod tests {
     use super::*;
     use shepr_test_support::ScratchDir;
+
+    #[test]
+    fn reset_notice_is_not_a_rejection() {
+        let mut live = Live {
+            viewport: opening_size(),
+            error: Some("saved aside".into()),
+            rejected: false,
+            report_error: None,
+            master_visible: false,
+            shot: None,
+            saving: false,
+            active: "default".into(),
+            reset: false,
+        };
+        assert_eq!(live.rejection(), None);
+        live.rejected = true;
+        live.error = Some("bad syntax".into());
+        assert_eq!(live.rejection(), Some("bad syntax"));
+    }
 
     #[test]
     fn failed_second_publish_preserves_both_scripts() {

@@ -290,8 +290,8 @@ impl PaneRuntime {
         ContentRevision::certify(before, after)
     }
 
-    /// The size the pane's terminal grid and PTY were last given, cell size
-    /// included.
+    /// Emulator geometry, including cell size. PTY delivery is asynchronous
+    /// and can fail independently of the grid used for rendering.
     pub fn geometry(&self) -> shepr_core::geometry::PaneGeometry {
         self.current_size
     }
@@ -1131,7 +1131,8 @@ mod tests {
         let members = shepr_platform::session_members(
             shepr_platform::SessionId::of_leader(leader_pid),
             || true,
-        );
+        )
+        .handles;
         assert_eq!(members.len(), 1, "the background job survives its leader");
 
         let tracker = Arc::new(PaneTeardownTracker::default());

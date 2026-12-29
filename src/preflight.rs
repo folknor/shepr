@@ -41,7 +41,6 @@ pub(crate) fn run(
     // the terminal too, so asking needs both to be a terminal.
     let can_prompt = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let machines = config.machines();
-    let has_remote_machines = !machines.is_empty();
     let ssh = shepr_remote::MachineSshPreflight::new(paths);
     let mut before_authentication = |machine: &MachineConfig| {
         crate::cli::print_notice(&prompt_notice(machine));
@@ -68,7 +67,6 @@ pub(crate) fn run(
     };
     let local = shepr_client::offer_local_restart(
         paths,
-        has_remote_machines,
         |notice| crate::cli::print_notice(&notice),
         local_decision,
     );

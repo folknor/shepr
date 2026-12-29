@@ -43,7 +43,7 @@ pub struct Sample {
 
 pub struct Bucket {
     pub family: Family,
-    pub remaining: f64,
+    pub remaining: Option<f64>,
     pub seconds: Option<u64>,
     pub reset: Option<SystemTime>,
 }
@@ -77,6 +77,7 @@ struct Group {
 }
 #[derive(Deserialize)]
 struct Quota {
+    #[serde(default)]
     id: String,
     window: Option<String>,
     remaining_fraction: Option<f64>,
@@ -101,9 +102,6 @@ fn decode(bytes: &[u8]) -> Result<Vec<Bucket>, Problem> {
             });
         let name = group.name.unwrap_or_default().to_ascii_lowercase();
         for quota in group.buckets {
-            let Some(left) = quota.remaining_fraction else {
-                continue;
-            };
             let family = match name.trim() {
                 "gemini" | "gemini models" => Family::Gemini,
                 "claude and gpt" | "claude and gpt models" => Family::ThirdParty,
@@ -113,7 +111,10 @@ fn decode(bytes: &[u8]) -> Result<Vec<Bucket>, Problem> {
             };
             buckets.push(Bucket {
                 family,
-                remaining: left.clamp(0., 1.) * 100.,
+                remaining: quota
+                    .remaining_fraction
+                    .filter(|left| (0.0..=1.0).contains(left))
+                    .map(|left| left * 100.0),
                 seconds: match quota.window.as_deref() {
                     Some("5h") => Some(18000),
                     Some("weekly") => Some(604800),
@@ -431,8 +432,14 @@ mod tests {
     fn quota_families_and_managed_accounts() {
         let rows=decode(br#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
             {"buckets":[{"id":"gemini-a","window":"5h","remaining_fraction":1.2,"reset_time":"1970-01-01T00:00:00Z"}]},
-            {"buckets":[{"id":"3p-a","window":"weekly","remaining_fraction":0.25,"reset_time":"2030-01-01T00:00:00Z"}]}
+            {"buckets":[{"id":"3p-a","window":"weekly","remaining_fraction":0.25,"reset_time":"2030-01-01T00:00:00Z"},
+                {"remaining_fraction":-0.1},{"reset_time":"2030-01-01T00:00:00Z"}]}
         ]}}}"#).expect("quota");
+        assert_eq!(rows[0].remaining, None);
+        assert_eq!(rows[1].remaining, Some(25.0));
+        assert_eq!(rows[2].remaining, None);
+        assert_eq!(rows[3].remaining, None);
+        assert!(rows[3].reset.is_some());
         assert!(matches!(rows[0].family, Family::Gemini));
         assert!(rows[0].reset.is_none());
         assert_eq!(rows[0].seconds, Some(18000));

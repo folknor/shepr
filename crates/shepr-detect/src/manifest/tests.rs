@@ -662,7 +662,7 @@ fn dictation_locates_the_composer_even_with_a_background_agent_list() {
         CLAUDE_BACKGROUND_AGENT_RUNNING,
         CLAUDE_BACKGROUND_AGENT_DONE,
     ] {
-        let row = agent_prompt_row(Agent::Claude, screen).expect("composer");
+        let row = agent_prompt_row(Agent::Claude, screen, None).expect("composer");
         assert!(
             screen
                 .lines()
@@ -1667,26 +1667,40 @@ fn dictation_requires_the_current_prompt_geometry() {
     let rule = "\u{2500}".repeat(28);
     for body in ["\u{276f}\n  second line", "1. Yes", "\u{276f}x"] {
         assert_eq!(
-            agent_prompt_row(Agent::Claude, &format!("{rule}\n{body}\n{rule}")),
+            agent_prompt_row(Agent::Claude, &format!("{rule}\n{body}\n{rule}"), None),
             None
         );
     }
     assert_eq!(
         agent_prompt_row(
             Agent::Claude,
-            &format!("{rule}\n\u{276f}\u{a0}hint\n{rule}")
+            &format!("{rule}\n\u{276f}\u{a0}hint\n{rule}"),
+            None
         ),
         Some(1)
     );
-    assert_eq!(
-        agent_prompt_row(Agent::Codex, "\u{203a} old\n\n\u{203a} hint\n\n  model"),
-        Some(2)
-    );
+    let footer = "\u{203a} old\n\n\u{203a} hint\n\n  model";
+    for (screen, fill_end) in [
+        ("\u{203a} old\n\n\u{203a} hint\n\n", None),
+        (footer, Some(4)),
+        (footer, Some(3)),
+    ] {
+        assert_eq!(agent_prompt_row(Agent::Codex, screen, fill_end), Some(2));
+    }
+    // The filled block still holds the text, or the hint is missing.
+    for (screen, fill_end) in [
+        (footer, Some(5)),
+        ("\u{203a} \n\n  keep this draft", Some(2)),
+    ] {
+        assert_eq!(agent_prompt_row(Agent::Codex, screen, fill_end), None);
+    }
     for body in [
         "$ ",
+        "\u{203a} \n\n  keep this draft\n\n  model",
+        "\u{203a} old\n\n\u{203a} hint\n\n  model",
         "\u{203a}\n  second line",
         "\u{203a}\n\n\u{2022} response",
     ] {
-        assert_eq!(agent_prompt_row(Agent::Codex, body), None);
+        assert_eq!(agent_prompt_row(Agent::Codex, body, None), None);
     }
 }

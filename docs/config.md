@@ -141,6 +141,11 @@ checks as releasing a dictation key apply. Escape cancels.
 
 In Names, Correct names starts on. Edit the trigger words for files,
 folders, projects, programs, machines and profiles, or restore the defaults.
+Use up to 64 single words in total. Case, hyphens and underscores do not
+distinguish triggers. The letters æ, ø and å count as ae, oe and aa.
+A saved word that breaks these rules is ignored. Settings names it, and
+the next change to Names saves the list without it.
+Master keeps spoken profile names for the profile check.
 The owning server supplies vocabulary and checks final words. Master uses
 speilegg and panes use their own working directory. The window
 waits up to 400 ms for corrections before normal delivery. Ties keep the
@@ -210,7 +215,6 @@ machine, workspace, agent, Master and usage widgets together.
 | `limits` | Ctrl+Shift+Y | Show account limits |
 | `reset_layout` | Ctrl+Shift+L | Restore the embedded layout |
 | `speech`, `speech_master` | Alt, Alt+Shift | Speak here or to Master |
-| `toggle_speech`, `toggle_speech_master` | unbound | Start or finish hands-free dictation |
 | `toggle_speech`, `toggle_speech_master` | Unbound | Start or finish hands-free dictation here or in Master |
 | `language`, `microphone` | Ctrl+Shift+G, I | Switch language or choose input |
 

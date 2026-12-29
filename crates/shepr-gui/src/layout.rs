@@ -30,6 +30,14 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn has_usable_master(&self) -> bool {
+        self.widgets.iter().any(|(widget, bounds)| {
+            *widget == Widget::Master
+                && bounds.size.width >= px(80.)
+                && bounds.size.height >= px(28.)
+        })
+    }
+
     pub(super) fn new(layout: &Layout, viewport: Viewport, usage: bool, notices: bool) -> Self {
         Self::for_view(layout, viewport, usage, notices, false)
     }

@@ -888,4 +888,25 @@ fn model_input(
 }
 
 #[cfg(test)]
+impl super::App {
+    /// Puts the test in the place of the conversation worker. Dropping a
+    /// received order is what a worker does that stops on a failed write.
+    pub(crate) fn test_vanishing_master(&mut self) -> mpsc::Receiver<Request> {
+        let (requests, orders) = mpsc::channel(1);
+        self.master_session = Some(shepr_config::ValidatedSessionConfig {
+            master_session_ttl_minutes: 1,
+            master_approve_all: false,
+            master_model: None,
+            master_effort: None,
+        });
+        self.master = Some(Worker {
+            requests,
+            stop: None,
+            thread: None,
+        });
+        orders
+    }
+}
+
+#[cfg(test)]
 mod tests;

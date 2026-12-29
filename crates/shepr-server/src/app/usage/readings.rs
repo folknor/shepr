@@ -51,11 +51,16 @@ fn provider(value: shepr_usage::Provider) -> Provider {
     clippy::cast_sign_loss,
     reason = "rounded remaining percentage is bounded to 0..=100"
 )]
+fn rounded_remaining(left: f64) -> Option<u8> {
+    (0.0..=100.0).contains(&left).then(|| left.round() as u8)
+}
+
 fn remaining(used: Option<f64>) -> Option<u8> {
     let used = used?;
-    (0.0..=100.0)
-        .contains(&used)
-        .then(|| (100.0 - used).round() as u8)
+    if !(0.0..=100.0).contains(&used) {
+        return None;
+    }
+    rounded_remaining(100.0 - used)
 }
 
 /// In-memory only. At most two windows per launch generation, including
@@ -362,7 +367,9 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
                 },
                 seconds: b.seconds,
                 reset_at,
-                remaining_percent: remaining(Some(100. - b.remaining))
+                remaining_percent: b
+                    .remaining
+                    .and_then(rounded_remaining)
                     .filter(|_| reset_at.is_none_or(|at| at > seconds)),
             }
         })
@@ -414,7 +421,22 @@ pub(super) fn project(
         })
         .collect();
     for source in &snapshot.sources {
-        if source.account.is_some() {
+        if let Some(key) = &source.account {
+            // A verified host sample comes first. Further rows for that
+            // fingerprint carry only distinct problems with other logins.
+            let health = source_health(source);
+            if health != Health::Pending
+                && let Some(identity) = key.fingerprint()
+                && !readings.iter().any(|r| {
+                    r.provider == provider(key.provider())
+                        && r.identity == Some(identity)
+                        && r.health == health
+                })
+            {
+                let mut problem = unavailable(provider(key.provider()), health, minute);
+                problem.identity = Some(identity);
+                readings.push(problem);
+            }
             continue;
         }
         // An unused default directory beside a configured login is not
@@ -645,6 +667,39 @@ mod tests {
         let r = account(&a, 600, &[]);
         assert!(r.identity.is_some());
         assert!(!format!("{r:?}").contains(private));
+        let login = |dir: &str, availability| SourceView {
+            locator: shepr_usage::SourceLocator {
+                provider: shepr_usage::Provider::Codex,
+                directory: dir.into(),
+            },
+            origin: shepr_usage::SourceOrigin::Agent,
+            availability,
+            identity_health: None,
+            account: Some(a.key.clone()),
+        };
+        let mut snapshot = UsageSnapshot {
+            sources: vec![
+                login("/good", Availability::Usable { expires_at: None }),
+                login("/bad", Availability::Rejected),
+                login("/also-bad", Availability::Rejected),
+            ],
+            accounts: vec![a.clone()],
+            ..Default::default()
+        };
+        snapshot.accounts[0].sources = snapshot.sources.iter().map(|s| s.locator.clone()).collect();
+        for _ in 0..2 {
+            let rows: Vec<_> = project(&snapshot, at, None)
+                .into_iter()
+                .filter(|row| row.provider == Provider::Codex)
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0], r);
+            assert_eq!(rows[1].identity, r.identity);
+            assert_eq!(rows[1].health, Health::Rejected);
+            assert!(rows[1].windows.is_empty());
+            assert!(!format!("{rows:?}").contains("/bad"));
+            snapshot.sources.reverse();
+        }
         assert_eq!(r.windows[0].remaining_percent, Some(81));
         assert_eq!(r.windows[0].seconds, Some(604800));
         assert_eq!(r.windows[0].reset_at, Some(720));
@@ -696,6 +751,8 @@ mod tests {
             account_id: "another".into(),
         };
         assert_ne!(account(&a, 600, &[]).identity, r.identity);
+        assert_eq!(rounded_remaining(10.49), Some(10));
+        assert_eq!(rounded_remaining(10.5), Some(11));
         assert_eq!(remaining(None), None);
         assert_eq!(remaining(Some(-1.0)), None);
         assert_eq!(remaining(Some(101.0)), None);

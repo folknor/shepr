@@ -3,8 +3,6 @@ use super::selection::{Document, Selection};
 use gpui::{ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, div, prelude::*, px, rgb};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
-pub(super) use shepr_chat::web;
-
 fn render_text(
     text: &shepr_chat::Text,
     doc: &mut Document,

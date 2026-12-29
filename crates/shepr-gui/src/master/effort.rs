@@ -23,7 +23,12 @@ pub(super) fn fallback(
     )
     .ok()?
     .into_iter();
-    let environment = values.next()?.map(String::from_utf8).transpose().ok()?;
+    let environment = values
+        .next()?
+        .filter(|v| !v.is_empty())
+        .map(String::from_utf8)
+        .transpose()
+        .ok()?;
     let config = values
         .next()?
         .filter(|v| !v.is_empty())
@@ -67,7 +72,8 @@ impl Settings {
         let env = self
             .environment
             .as_deref()
-            .or_else(|| self.user["env"]["CLAUDE_CODE_EFFORT_LEVEL"].as_str());
+            .or_else(|| self.user["env"]["CLAUDE_CODE_EFFORT_LEVEL"].as_str())
+            .filter(|v| !v.is_empty());
         let modern = canonical
             .strip_prefix("claude-")
             .and_then(|name| name.split_once('-'))
@@ -87,24 +93,42 @@ impl Settings {
         };
         let levels = ["low", "medium", "high", "xhigh", "max"];
         let rank = |value: &str| levels.iter().position(|&v| v == value);
-        let index = rank(level)?;
+        // A launch request is evidence even when we cannot order it
+        // against a cap. Never infer an effective rank for ultracode.
         if let Some(maximum) = entry["maxEffortLevel"]
             .as_str()
             .or_else(|| self.user["maxEffortLevel"].as_str())
-            && rank(maximum)? < index
+            && let (Some(cap), Some(index)) = (rank(maximum), rank(level))
+            && cap < index
         {
             return Some((
                 maximum.into(),
                 "Claude Code settings.json, maxEffortLevel".into(),
             ));
         }
-        Some((level.into(), source.into()))
+        (rank(level).is_some() || flag == Some(level)).then(|| (level.into(), source.into()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn requests_survive_unknown_cap_ordering() {
+        let settings = Settings {
+            environment: Some(String::new()),
+            user: serde_json::json!({"maxEffortLevel":"low"}),
+        };
+        let report = ProcessReport::default();
+        for level in ["low", "medium", "high", "xhigh", "max", "ultracode"] {
+            let request = Settings::default().resolve(&report, Some(level));
+            assert_eq!(request.as_ref().map(|v| v.0.as_str()), Some(level));
+        }
+        let capped = |level| settings.resolve(&report, Some(level)).expect("request").0;
+        assert_eq!(capped("ultracode"), "ultracode");
+        assert_eq!(capped("high"), "low");
+    }
+
     #[test]
     fn effort_precedence() {
         assert_eq!(name("claude-opus-5-6"), "opus 5.6");

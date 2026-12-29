@@ -373,6 +373,11 @@ impl Monitor {
         self.fresh_frames = 0;
     }
 
+    pub(super) fn pause(&mut self) {
+        self.checks.invalidate_room();
+        self.room.clear();
+    }
+
     pub(super) fn reset(&mut self, recording: Option<Arc<Control>>) {
         if recording.is_some() {
             self.checks.invalidate_room();
@@ -658,6 +663,28 @@ fn decode_peak(decoder: &Decoder, audio: &[f32], cancel: Cancel<'_>) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_discards_running_and_queued_room_matches() {
+        let mut checks = Checks::default();
+        let submit = |checks: &mut Checks, id| {
+            checks.submit(Check {
+                recording: None,
+                decode: Box::new(move |_| Ok(Some((id, None)))),
+            });
+        };
+        submit(&mut checks, 1);
+        submit(&mut checks, 2);
+        checks.invalidate_room();
+        submit(&mut checks, 3);
+        let mut ids = Vec::new();
+        checks.poll(true, &mut |event| {
+            if let Event::Phrase { id, .. } = event {
+                ids.push(id);
+            }
+        });
+        assert_eq!(ids, [3]);
+    }
 
     #[test]
     fn work_changes_preserve_recording_checks_and_reject_old_interrupts() {

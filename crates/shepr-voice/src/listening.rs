@@ -8,6 +8,8 @@ use std::sync::mpsc::{Receiver, Sender};
 
 pub enum Command {
     Busy(bool),
+    /// None suspends room actions until the window supplies a new context.
+    Room(Option<u64>),
     WakePrompt(String),
     Hold(Arc<Control>),
     /// A private held trial. No phrase, preview or text events.
@@ -21,7 +23,8 @@ pub enum Event {
         fallback: bool,
     },
     Level(f32),
-    Wake(Arc<Control>),
+    RoomPaused,
+    Wake(Arc<Control>, u64),
     Phrase {
         id: u64,
         recording: Option<Arc<Control>>,
@@ -64,6 +67,7 @@ impl Drop for Final {
 // decoder state. Reserve a final slot before taking the first sample.
 
 pub struct Listening {
+    context: Option<u64>,
     prompt: String,
     ending: VecDeque<Final>,
     voice: Voice,
@@ -88,6 +92,7 @@ impl Listening {
         let mut monitor = Monitor::new(Arc::clone(&voice.engine), language, phrases)?;
         monitor.busy = busy;
         Ok(Self {
+            context: None,
             prompt: String::new(),
             ending: VecDeque::new(),
             vad: voice.vad.stream(),
@@ -124,12 +129,21 @@ impl Listening {
             publish(Event::Ready { fallback });
             microphone::receive(&mut recording, lifetime, limits::STALL, |samples| {
                 if lifetime.active() {
+                    let previous = self.context;
                     for command in commands.try_iter() {
                         self.command(command, &mut publish)?;
                     }
+                    // A buffered block predates the new display. Keep any
+                    // pinned capture, but do not start a wake for the new one.
+                    if previous != self.context
+                        && self.context.is_some()
+                        && self.active.as_ref().is_none_or(|a| !a.control.active())
+                    {
+                        return Ok(microphone::Packet::DiscardRest);
+                    }
                     self.push(samples, &mut publish)?;
                 }
-                Ok(())
+                Ok(microphone::Packet::Continue)
             })
         });
         if !lifetime.active() {
@@ -158,6 +172,29 @@ impl Listening {
 
     fn command(&mut self, command: Command, publish: &mut impl FnMut(Event)) -> Result<()> {
         let (control, trial) = match command {
+            Command::Room(context) => {
+                self.context = context;
+                if context.is_none() {
+                    if let Some(wake) = &mut self.wake {
+                        // The detector keeps its absolute sample position.
+                        wake.words.reset();
+                    }
+                    if let Some(a) = &self.active
+                        && a.trial.is_none()
+                    {
+                        a.control.cancel();
+                    }
+                    for ending in &self.ending {
+                        if ending.trial.is_none() {
+                            ending.control.cancel();
+                        }
+                    }
+                    self.monitor.pause();
+                    self.reset(None);
+                    publish(Event::RoomPaused);
+                }
+                return Ok(());
+            }
             Command::WakePrompt(p) => {
                 self.prompt = p;
                 return Ok(());
@@ -184,7 +221,11 @@ impl Listening {
         // Key up and the next key down can land between the same two blocks.
         self.settle_release(publish)?;
         self.complete(false, publish)?;
-        if self.active.is_some() || self.ending.len() >= MAX_RECORDINGS || !control.active() {
+        if (self.context.is_none() && trial.is_none())
+            || self.active.is_some()
+            || self.ending.len() >= MAX_RECORDINGS
+            || !control.active()
+        {
             if let Some(reply) = trial {
                 drop(reply.send(Outcome::Cancelled));
             } else {
@@ -208,7 +249,8 @@ impl Listening {
         )?;
         self.reset(Some(Arc::clone(&control)));
         if wake {
-            publish(Event::Wake(Arc::clone(&control)));
+            let revision = self.context.context("room paused")?;
+            publish(Event::Wake(Arc::clone(&control), revision));
         }
         if trial.is_none() {
             publish(Event::Progress(
@@ -326,7 +368,11 @@ impl Listening {
 
     fn push(&mut self, mut audio: &[f32], publish: &mut impl FnMut(Event)) -> Result<()> {
         publish(Event::Level(microphone::level(audio)));
-        let edge = self.wake_edge(audio)?;
+        let edge = if self.context.is_some() {
+            self.wake_edge(audio)?
+        } else {
+            None
+        };
         self.settle_release(publish)?;
         self.complete(false, publish)?;
         if self.active.is_none()
@@ -359,8 +405,9 @@ impl Listening {
                 return Ok(());
             }
         }
-        let check =
-            self.monitor.enabled() && self.active.as_ref().is_none_or(|a| a.trial.is_none());
+        let check = self.context.is_some()
+            && self.monitor.enabled()
+            && self.active.as_ref().is_none_or(|a| a.trial.is_none());
         let mut endpoint = self.active.as_mut().and_then(|a| a.endpoint.as_mut());
         if !check && endpoint.is_none() {
             return Ok(());
@@ -420,6 +467,7 @@ mod tests {
     #[ignore = "requires local models and NPSC"]
     fn replay_listener() -> Result<()> {
         let mut l = listener(Scope::Dictating, false)?;
+        l.command(Command::Room(Some(7)), &mut |_| {})?;
         let speech = clip("short-east")?;
         let room = clip("window")?;
         let quiet = &room[47680..55680];
@@ -439,6 +487,10 @@ mod tests {
         }
         l.complete(true, &mut publish)?;
         assert!(done);
+        l.command(Command::Room(None), &mut |e| {
+            assert!(matches!(e, Event::RoomPaused));
+        })?;
+        let position = l.position;
         let (tx, rx) = std::sync::mpsc::channel();
         let control = Arc::new(Control::default());
         let mut trial = |e| assert!(matches!(e, Event::Level(_)));
@@ -449,6 +501,7 @@ mod tests {
         control.finish();
         l.push(&quiet[..320], &mut trial)?;
         l.complete(true, &mut trial)?;
+        assert_eq!(l.position, position);
         let Outcome::Text(text) = rx.recv()? else {
             bail!("no private trial result");
         };
@@ -462,6 +515,7 @@ mod tests {
             vec![Phrase::new(17, Scope::Busy, &text)?],
             true,
         )?;
+        scoped.command(Command::Room(Some(7)), &mut |_| {})?;
         let control = Arc::new(Control::default());
         let mut reject = |event| assert!(!matches!(event, Event::Phrase { .. }));
         scoped.command(Command::Hold(Arc::clone(&control)), &mut reject)?;
@@ -483,6 +537,7 @@ mod tests {
             vec![Phrase::new(17, Scope::Dictating, &text)?],
             false,
         )?;
+        held.command(Command::Room(Some(7)), &mut |_| {})?;
         let key = Arc::new(Control::default());
         let mut matches = 0;
         let mut cancelled = false;
@@ -522,6 +577,15 @@ mod tests {
             Err(std::io::Error::other("unexpected sidecar"))
         })?;
         let mut listener = Listening::new(voice, Language::NORWEGIAN, Some(wake), vec![], false)?;
+        let speech = clip("short-east")?;
+        for block in speech.chunks(320) {
+            listener.push(block, &mut |e| assert!(matches!(e, Event::Level(_))))?;
+        }
+        assert_eq!(listener.position, 0);
+        listener.command(Command::Room(Some(6)), &mut |_| {})?;
+        listener.push(&speech[..320], &mut |_| {})?;
+        listener.command(Command::Room(None), &mut |_| {})?;
+        listener.command(Command::Room(Some(7)), &mut |_| {})?;
         let (send, receive) = std::sync::mpsc::channel();
         listener.ending.push_back(Final {
             control: Arc::default(),
@@ -532,9 +596,9 @@ mod tests {
             })),
         });
         let mut calls = 0;
-        for block in clip("short-east")?.chunks(320) {
+        for block in speech.chunks(320) {
             listener.push(block, &mut |event| {
-                if let Event::Wake(control) = event {
+                if let Event::Wake(control, 7) = event {
                     calls += 1;
                     control.cancel();
                 }
@@ -557,6 +621,7 @@ mod tests {
     #[ignore = "requires local models and NPSC"]
     fn replay_scope_change() -> Result<()> {
         let mut listener = listener(Scope::Busy, true)?;
+        listener.command(Command::Room(Some(7)), &mut |_| {})?;
         let control = Arc::new(Control::default());
         listener.command(Command::Hold(Arc::clone(&control)), &mut |_| {})?;
         let room = clip("window")?;
@@ -588,6 +653,7 @@ mod tests {
     #[ignore = "requires local models and NPSC"]
     fn replay_overlapping_holds() -> Result<()> {
         let mut l = listener(Scope::Busy, false)?;
+        l.command(Command::Room(Some(7)), &mut |_| {})?;
         let speech = clip("short-east")?;
         let controls = [Arc::new(Control::default()), Arc::default(), Arc::default()];
         let (send, receive) = std::sync::mpsc::channel();
@@ -642,6 +708,7 @@ mod tests {
     #[ignore = "requires local models and NPSC"]
     fn replay_empty_wake() -> Result<()> {
         let mut l = listener(Scope::Always, false)?;
+        l.command(Command::Room(Some(7)), &mut |_| {})?;
         let room = clip("window")?;
         let quiet = &room[47680..55680];
         let key = Arc::new(Control::default());
@@ -651,7 +718,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&control, &key));
                 closed += 1;
             }
-            Event::Wake(_) | Event::Progress(_, Progress::Recording { .. }) | Event::Level(_) => {}
+            Event::Wake(..) | Event::Progress(_, Progress::Recording { .. }) | Event::Level(_) => {}
             _ => panic!("unexpected event for a silent wake"),
         };
         l.start(Arc::clone(&key), None, true, &mut publish)?;

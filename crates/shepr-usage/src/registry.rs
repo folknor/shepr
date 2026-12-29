@@ -7,11 +7,12 @@
 //! serialized and coalesced: the thread always writes the newest set it has
 //! been given, so an older write cannot land after a newer one.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 
 use crate::limits::{MAX_REGISTRY_FILE_BYTES, MAX_REMEMBERED_SOURCES};
 use crate::source::{Provider, SourceLocator};
@@ -41,55 +42,131 @@ pub(crate) fn load(path: &Path) -> std::io::Result<Vec<SourceLocator>> {
             "remembered usage sources file is too large",
         ));
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "remembered usage sources file is not JSON",
-        )
-    })?;
-    if value.get("version").and_then(Value::as_u64) != Some(FORMAT_VERSION) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "remembered usage sources file has an unknown version",
-        ));
+    let document: Document<serde_json::Value> = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid("invalid remembered usage sources document"))?;
+    if document.version != FORMAT_VERSION {
+        return Err(invalid("unsupported remembered usage sources version"));
     }
-    let sources = value
-        .get("sources")
-        .and_then(Value::as_array)
-        .map_or_else(Vec::new, |entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let provider = Provider::from_tag(entry.get("provider")?.as_str()?)?;
-                    let directory = PathBuf::from(entry.get("directory")?.as_str()?);
-                    directory.is_absolute().then_some(SourceLocator {
-                        provider,
-                        directory,
-                    })
-                })
-                .take(MAX_REMEMBERED_SOURCES)
-                .collect()
-        });
+    // This build can never use a row with an unknown provider or a relative
+    // directory. Failing the load for it would forget every other source and
+    // suspend saving on each run until someone edits the file, so drop only
+    // the row. The next save writes the list without it.
+    let rows = document.sources.len();
+    let sources: Vec<_> = document
+        .sources
+        .into_iter()
+        .filter_map(|row| {
+            let entry: Entry = serde_json::from_value(row).ok()?;
+            let provider = Provider::from_tag(&entry.provider)?;
+            entry.directory.is_absolute().then_some(SourceLocator {
+                provider,
+                directory: entry.directory,
+            })
+        })
+        .collect();
+    if sources.len() < rows {
+        shepr_platform::structured_log!(
+            WARN,
+            event = usage.registry_read,
+            outcome = Partial,
+            dropped = rows - sources.len(),
+            path = %path.display(),
+            "dropped unusable remembered usage sources"
+        );
+    }
     Ok(sources)
 }
 
-fn encode(sources: &[SourceLocator]) -> Vec<u8> {
-    let entries: Vec<Value> = sources
-        .iter()
-        // A path that is not UTF-8 cannot be written as JSON text; it is
-        // remembered for this run only.
-        .filter_map(|source| {
-            Some(serde_json::json!({
-                "provider": source.provider.tag(),
-                "directory": source.directory.to_str()?,
-            }))
-        })
-        .take(MAX_REMEMBERED_SOURCES)
-        .collect();
-    let document = serde_json::json!({"version": FORMAT_VERSION, "sources": entries});
-    let mut bytes = serde_json::to_vec_pretty(&document).unwrap_or_default();
-    bytes.push(b'\n');
-    bytes
+#[derive(Serialize, Deserialize)]
+struct Document<T> {
+    version: u64,
+    sources: Vec<T>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    provider: String,
+    directory: PathBuf,
+}
+
+fn invalid(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+fn encode<'a>(sources: impl IntoIterator<Item = &'a SourceLocator>) -> std::io::Result<Vec<u8>> {
+    let mut entries = Vec::new();
+    for source in sources {
+        if entries.len() >= MAX_REMEMBERED_SOURCES || !source.directory.is_absolute() {
+            return Err(invalid(
+                "invalid remembered usage source count or directory",
+            ));
+        }
+        entries.push(Entry {
+            provider: source.provider.tag().into(),
+            directory: source.directory.clone(),
+        });
+    }
+    let bytes = serde_json::to_vec(&Document {
+        version: FORMAT_VERSION,
+        sources: entries,
+    })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_REGISTRY_FILE_BYTES {
+        return Err(invalid("remembered usage sources file is too large"));
+    }
+    Ok(bytes)
+}
+
+/// Live directories win over older entries. Within each tier the locator
+/// order breaks ties, regardless of whether discovery or loading ran first.
+pub(crate) fn merge(
+    remembered: &mut BTreeSet<SourceLocator>,
+    live: BTreeSet<SourceLocator>,
+) -> bool {
+    if live.is_subset(remembered) {
+        return false;
+    }
+    let mut next = BTreeSet::new();
+    remember(
+        &mut next,
+        live.into_iter().chain(remembered.iter().cloned()),
+    );
+    if next == *remembered {
+        return false;
+    }
+    *remembered = next;
+    true
+}
+
+/// Admit in discovery order before sorting for publication. Active agents
+/// remain in discovery even when their directories cannot be persisted.
+pub(crate) fn remember(
+    remembered: &mut BTreeSet<SourceLocator>,
+    candidates: impl IntoIterator<Item = SourceLocator>,
+) -> bool {
+    let mut changed = false;
+    let mut omitted = 0;
+    for candidate in candidates {
+        if remembered.contains(&candidate) {
+            continue;
+        }
+        if remembered.len() >= MAX_REMEMBERED_SOURCES
+            || encode(remembered.iter().chain([&candidate])).is_err()
+        {
+            omitted += 1;
+            continue;
+        }
+        changed |= remembered.insert(candidate);
+    }
+    if omitted > 0 {
+        shepr_platform::structured_log!(
+            WARN,
+            event = usage.registry_admission,
+            outcome = Error,
+            omitted = omitted,
+            "could not remember all usage sources"
+        );
+    }
+    changed
 }
 
 /// The newest set waiting to be written, and whether the handle is gone.
@@ -136,12 +213,14 @@ impl RegistryWriter {
                             pending = ready.wait(pending).unwrap_or_else(PoisonError::into_inner);
                         }
                     };
-                    let written = shepr_platform::publish_file::publish_private(
-                        &path,
-                        &mut encode(&newest).as_slice(),
-                        0o600,
-                        shepr_platform::publish_file::PublishTarget::ReplaceExisting,
-                    );
+                    let written = encode(&newest).and_then(|bytes| {
+                        shepr_platform::publish_file::publish_private(
+                            &path,
+                            &mut bytes.as_slice(),
+                            0o600,
+                            shepr_platform::publish_file::PublishTarget::ReplaceExisting,
+                        )
+                    });
                     if let Err(error) = &written {
                         shepr_platform::structured_log!(
                             WARN,
@@ -192,12 +271,52 @@ mod tests {
                 directory: PathBuf::from("/srv/codex-b"),
             },
         ];
-        std::fs::write(&path, encode(&sources)).expect("write");
+        std::fs::write(&path, encode(&sources).expect("encode")).expect("write");
         assert_eq!(load(&path).expect("load"), sources);
     }
 
     #[test]
-    fn a_foreign_version_or_shape_is_refused_and_relative_paths_dropped() {
+    fn admission_preserves_live_discoveries_and_fits_the_reader() {
+        use std::os::unix::ffi::OsStringExt;
+        let source = |directory: PathBuf| SourceLocator {
+            provider: Provider::Codex,
+            directory,
+        };
+        let mut set = BTreeSet::new();
+        let live = source("/z".into());
+        assert!(remember(&mut set, [live.clone()]));
+        let odd = std::ffi::OsString::from_vec(vec![b'/', 255]);
+        assert!(!remember(&mut set, [source(odd.into())]));
+        let disk: BTreeSet<_> = (0..MAX_REMEMBERED_SOURCES)
+            .map(|i| source(format!("/a{i}").into()))
+            .collect();
+        assert!(remember(&mut set, disk.iter().cloned()));
+        assert_eq!(set.len(), MAX_REMEMBERED_SOURCES);
+        assert!(set.contains(&live));
+
+        let mut disk_first = BTreeSet::new();
+        assert!(remember(&mut disk_first, disk));
+        assert!(merge(&mut disk_first, BTreeSet::from([live])));
+        assert_eq!(disk_first, set);
+
+        let escaped: Vec<_> = (0..MAX_REMEMBERED_SOURCES)
+            .map(|i| source(format!("/{i}{}", "\n".repeat(1024)).into()))
+            .collect();
+        assert!(encode(&escaped).is_err());
+        set.clear();
+        assert!(remember(&mut set, escaped));
+        assert!(set.len() < MAX_REMEMBERED_SOURCES);
+        let scratch = shepr_test_support::ScratchDir::new("usage-registry-size");
+        let path = scratch.join("usage-sources.json");
+        std::fs::write(&path, encode(&set).expect("bounded")).expect("write");
+        assert_eq!(
+            load(&path).expect("load"),
+            set.into_iter().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_foreign_version_or_shape_is_refused_and_an_invalid_row_dropped() {
         let scratch = shepr_test_support::ScratchDir::new("usage-registry-bad");
         let path = scratch.join("usage-sources.json");
         std::fs::write(&path, br#"{"version": 9, "sources": []}"#).expect("write");
@@ -205,10 +324,21 @@ mod tests {
         std::fs::write(
             &path,
             br#"{"version": 1, "sources": [{"provider": "codex", "directory": "rel"},
-                {"provider": "other", "directory": "/x"}]}"#,
+                {"provider": "other", "directory": "/x"}, 7,
+                {"provider": "codex", "directory": "/srv/kept"}]}"#,
         )
         .expect("write");
-        assert_eq!(load(&path).expect("load"), Vec::new());
+        assert_eq!(
+            load(&path).expect("load"),
+            [SourceLocator {
+                provider: Provider::Codex,
+                directory: PathBuf::from("/srv/kept"),
+            }]
+        );
+        for body in [r#"{"version":1}"#, r#"{"version":1,"sources":{}}"#] {
+            std::fs::write(&path, body).expect("write");
+            assert!(load(&path).is_err());
+        }
     }
 
     #[test]

@@ -96,6 +96,7 @@ fn split_drag_state(with_changed_pending_topology: bool) -> ClientShellState {
     }
     state.pointer.chrome_drag = Some(ClientChromeDrag::PaneSplit {
         hit: PaneSplitHit {
+            workspace_id: crate::tests::test_workspace_id("w1"),
             direction: shepr_protocol::PaneSurfaceSplitDirection::Horizontal,
             pos: 40,
             area: Rect::new(0, 0, 80, 19),
@@ -103,8 +104,6 @@ fn split_drag_state(with_changed_pending_topology: bool) -> ClientShellState {
             path: vec![SplitBranch::First],
             epoch,
         },
-        workspace_id: shepr_protocol::WorkspaceId::from_number(1)
-            .expect("one-based workspace number"),
         grab_offset: 0,
         last_sent_ratio: Some(shepr_core::layout::SplitRatio::clamped(0.5)),
         throttle: Throttle::new(MOUSE_DRAG_SEND_INTERVAL),
@@ -125,6 +124,42 @@ fn release_split_drag(state: &mut ClientShellState) -> ClientShellInput {
         &mut outcome,
     );
     outcome
+}
+
+#[test]
+fn old_divider_cannot_start_a_drag_for_another_workspace() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
+    let mut first = snapshot();
+    first.revision = shepr_test_fixtures::counter_at::<shepr_protocol::ProjectionRevision>(1);
+    let boot = first.boot_id.clone();
+    state.set_snapshot(Box::new(first));
+    let generation = state
+        .endpoints
+        .active
+        .generation()
+        .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST);
+    let epoch = shepr_core::layout::LayoutEpoch::default();
+    state.receive_pane_surface_from(split_surface(boot.clone(), 1, epoch), generation);
+    state.compose(106, 20).expect("first workspace");
+    let handle = state.drawn().pane_splits()[0].hit_rect;
+
+    let mut next = snapshot();
+    next.revision = shepr_test_fixtures::counter_at::<shepr_protocol::ProjectionRevision>(2);
+    next.focused_workspace_id = Some(crate::tests::test_workspace_id("w2"));
+    state.set_snapshot(Box::new(next));
+    for paired in [false, true] {
+        if paired {
+            state.receive_pane_surface_from(split_surface(boot.clone(), 2, epoch), generation);
+        }
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: handle.x,
+            row: handle.y + 2,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert!(state.pointer.chrome_drag.is_none());
+        assert!(release_split_drag(&mut state).actions.is_empty());
+    }
 }
 
 #[test]
@@ -2219,6 +2254,7 @@ fn current_split_drag_state(last_sent: f32) -> ClientShellState {
     );
     state.pointer.chrome_drag = Some(ClientChromeDrag::PaneSplit {
         hit: PaneSplitHit {
+            workspace_id: crate::tests::test_workspace_id("w1"),
             direction: shepr_protocol::PaneSurfaceSplitDirection::Horizontal,
             pos: 40,
             area: Rect::new(0, 0, 80, 19),
@@ -2226,8 +2262,6 @@ fn current_split_drag_state(last_sent: f32) -> ClientShellState {
             path: vec![SplitBranch::First],
             epoch,
         },
-        workspace_id: shepr_protocol::WorkspaceId::from_number(1)
-            .expect("one-based workspace number"),
         grab_offset: 0,
         last_sent_ratio: Some(shepr_core::layout::SplitRatio::clamped(last_sent)),
         throttle: Throttle::new(MOUSE_DRAG_SEND_INTERVAL),
@@ -2370,6 +2404,7 @@ fn junction_layout_splits(gaps: bool) -> Vec<PaneSplitHit> {
     let widen = u16::from(gaps);
     vec![
         PaneSplitHit {
+            workspace_id: crate::tests::test_workspace_id("w1"),
             direction: PaneSurfaceSplitDirection::Horizontal,
             pos: 50,
             area: Rect::new(0, 20, 100, 20),
@@ -2378,6 +2413,7 @@ fn junction_layout_splits(gaps: bool) -> Vec<PaneSplitHit> {
             epoch,
         },
         PaneSplitHit {
+            workspace_id: crate::tests::test_workspace_id("w1"),
             direction: PaneSurfaceSplitDirection::Vertical,
             pos: 20,
             area: Rect::new(0, 0, 100, 40),

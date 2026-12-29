@@ -82,6 +82,14 @@ pub(crate) fn merge<'a>(hosts: impl Iterator<Item = (&'a str, &'a [Reading])>) -
             });
             let source = (host.to_owned(), reading.health);
             if let Some(account) = found {
+                // The server sends the sample first, then any additional
+                // login problems for the same host and verified account.
+                if account.hosts.iter().any(|(name, _)| name == host) {
+                    if !account.hosts.contains(&source) {
+                        account.hosts.push(source);
+                    }
+                    continue;
+                }
                 // Origin clocks may disagree. Only use them to select a
                 // whole display sample, never to judge another host's limits.
                 let rank = |r: &Reading| (r.observed_at, r.health == Health::Current, r.minute);
@@ -123,8 +131,13 @@ fn name_accounts(group: &mut [Account]) {
     // Prefer a machine exclusive to this account. Break ties by name so
     // neither connection order nor which host supplied the sample matters.
     let mut counts = std::collections::BTreeMap::new();
-    for (host, _) in group.iter().flat_map(|a| &a.hosts) {
-        *counts.entry(host.as_str()).or_insert(0) += 1;
+    for account in group.iter() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (host, _) in &account.hosts {
+            if seen.insert(host) {
+                *counts.entry(host.as_str()).or_insert(0) += 1;
+            }
+        }
     }
     let names: Vec<_> = group
         .iter()
@@ -233,6 +246,22 @@ mod tests {
             minute: 0,
             windows: vec![],
         }
+    }
+
+    #[test]
+    fn login_problems_do_not_compete_with_samples() {
+        let mut good = claude(Some(1));
+        good.health = Health::Current;
+        let mut bad = good.clone();
+        bad.health = Health::Rejected;
+        let local = [good.clone(), bad.clone(), bad.clone()];
+        let rows = merge([("desk", local.as_slice())].into_iter());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reading, good);
+        assert_eq!(rows[0].hosts.len(), 2);
+        assert!(rows[0].other_samples.is_empty());
+        let peers = [("desk", &local[..1]), ("peer", &local[1..2])];
+        assert_eq!(merge(peers.into_iter())[0].hosts[1].1, Health::Rejected);
     }
 
     #[test]

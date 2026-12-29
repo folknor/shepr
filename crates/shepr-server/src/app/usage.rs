@@ -16,7 +16,8 @@
 //! (still hinted now), and the pane still runs the very shell incarnation
 //! the scan was scheduled against. Anything else is uncertain and retried
 //! with backoff. A scan that outlives its deadline keeps its slot until its
-//! thread ends. The worker remembers every agent directory it is given.
+//! thread ends. The worker tracks all live agent directories and
+//! remembers those that fit its registry, giving live agents priority.
 
 mod readings;
 pub(super) use readings::ReplyLimits;
@@ -342,7 +343,7 @@ impl App {
 impl UsageTracking {
     /// Follows the panes' hints: a new pane or a changed hint or shell is due
     /// at once; a pane no longer running a tracked agent is dropped (the
-    /// worker still remembers its directory).
+    /// worker may still remember its directory).
     fn refresh_panes(&mut self, hinted: &HashMap<PaneId, (Pid, Provider)>, now: Instant) {
         self.panes.retain(|pane, _| hinted.contains_key(pane));
         for (pane, (shell, provider)) in hinted {

@@ -13,11 +13,34 @@ pub struct Style {
     pub code: bool,
 }
 
+/// Where a link leads. Decide here whether it can be opened: the text to copy
+/// is normalized, so a client cannot tell from it.
+#[derive(Clone)]
+pub struct Link {
+    pub target: String,
+    /// An HTTP(S) address. Every other target is only text to copy.
+    pub web: bool,
+}
+
+impl Link {
+    fn new(destination: &str) -> Self {
+        let web = web(destination);
+        Self {
+            target: if web {
+                destination.to_owned()
+            } else {
+                target(destination)
+            },
+            web,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Text {
     pub body: String,
     runs: Vec<(Range<usize>, Style)>,
-    pub links: Vec<(Range<usize>, String)>,
+    pub links: Vec<(Range<usize>, Link)>,
     pub strikes: Vec<(Range<usize>, &'static str)>,
 }
 impl Text {
@@ -31,7 +54,7 @@ impl Text {
     }
 
     /// Each run lies wholly inside or outside a link.
-    pub fn spans(&self) -> impl Iterator<Item = (Range<usize>, Style, Option<&str>)> {
+    pub fn spans(&self) -> impl Iterator<Item = (Range<usize>, Style, Option<&Link>)> {
         let mut links = self.links.iter().peekable();
         self.runs.iter().map(move |(range, style)| {
             while links.peek().is_some_and(|(r, _)| r.end <= range.start) {
@@ -41,7 +64,7 @@ impl Text {
                 .peek()
                 .copied()
                 .filter(|(r, _)| r.contains(&range.start))
-                .map(|(_, url)| url.as_str());
+                .map(|(_, link)| link);
             (range.clone(), *style, target)
         })
     }
@@ -55,7 +78,7 @@ impl Text {
                     "italic": style.italic,
                     "strike": style.strike,
                     "code": style.code,
-                    "href": target.filter(|url| web(url)),
+                    "href": target.filter(|link| link.web).map(|link| &link.target),
                 })
             })
             .collect()
@@ -80,11 +103,11 @@ pub struct Answer {
 impl Text {
     fn plain(&self, out: &mut String) {
         let mut pos = 0;
-        for (range, target) in &self.links {
+        for (range, link) in &self.links {
             out.push_str(&self.body[pos..range.end]);
-            if self.body[range.clone()] != *target {
+            if self.body[range.clone()] != link.target {
                 out.push_str(" (");
-                out.push_str(target);
+                out.push_str(&link.target);
                 out.push(')');
             }
             pos = range.end;
@@ -132,19 +155,36 @@ impl Answer {
     }
 }
 
-pub fn web(s: &str) -> bool {
-    (s.starts_with("https://") || s.starts_with("http://"))
+// Enough to tell an address from words that only look like one. The browser
+// judges the rest, so this needs no URL parser: a malformed host opens an error
+// page and nothing else.
+fn web(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !host.is_empty()
+        && !host.starts_with(':')
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
+
+fn decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn target(s: &str) -> String {
     let path = s
         .strip_prefix("file://")
         .or_else(|| s.strip_prefix("file:"))
         .unwrap_or(s);
-    if !web(s)
-        && let Some((file, line)) = path.rsplit_once("#L")
-        && !line.is_empty()
-        && line.bytes().all(|b| b.is_ascii_digit())
+    // Without its scheme this file would read as a web address when copied.
+    if path.contains("://") {
+        return s.to_owned();
+    }
+    if let Some((file, line)) = path.rsplit_once("#L")
+        && decimal(line)
     {
         return format!("{file}:{line}");
     }
@@ -152,22 +192,26 @@ fn target(s: &str) -> String {
 }
 
 fn bare(word: &str) -> bool {
+    if word.starts_with("file:") {
+        return true;
+    }
+    if word.contains("://") {
+        return web(word);
+    }
     let path = word
         .rsplit_once(':')
-        .filter(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|(_, line)| decimal(line))
         .map_or(word, |(path, _)| path);
-    web(word)
-        || word.starts_with("file:")
-        || (path.len() > 1
-            && (path.starts_with('/')
-                || path.starts_with("~/")
-                || path.starts_with("./")
-                || path.starts_with("../")
-                || (path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.contains('.'))
-                    && (path.contains('/') || path != word))))
+    path.len() > 1
+        && (path.starts_with('/')
+            || path.starts_with("~/")
+            || path.starts_with("./")
+            || path.starts_with("../")
+            || (path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains('.'))
+                && (path.contains('/') || path != word)))
 }
 
 fn prose(text: &mut Text, s: &str, style: Style) {
@@ -176,13 +220,31 @@ fn prose(text: &mut Text, s: &str, style: Style) {
     let mut cursor = 0;
     let mut offset = 0;
     for part in s.split_inclusive(char::is_whitespace) {
-        let word = part.trim_end_matches(|c: char| c.is_whitespace() || ".,!?;:)".contains(c));
+        let candidate = part.trim_start_matches(['(', '[', '{']);
+        let mut word = candidate.trim_end();
+        let mut balance = [0isize; 3];
+        let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
+        for c in word.chars() {
+            for (depth, (open, close)) in balance.iter_mut().zip(pairs) {
+                *depth += isize::from(c == open) - isize::from(c == close);
+            }
+        }
+        word = word.trim_end_matches(|c: char| {
+            if let Some(i) = pairs.iter().position(|&(_, close)| c == close)
+                && balance[i] < 0
+            {
+                balance[i] += 1;
+                return true;
+            }
+            ".,!?;:".contains(c)
+        });
         if bare(word) {
-            text.append(&s[cursor..offset], style);
+            let begin = offset + part.len() - candidate.len();
+            text.append(&s[cursor..begin], style);
             let start = text.body.len();
             text.append(word, style);
-            text.links.push((start..text.body.len(), target(word)));
-            cursor = offset + word.len();
+            text.links.push((start..text.body.len(), Link::new(word)));
+            cursor = begin + word.len();
         }
         offset += part.len();
     }
@@ -208,8 +270,23 @@ pub fn parse(text: &str) -> Answer {
     };
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
-    let mut strike = None;
+    let mut strikes = Vec::new();
+    let mut bold = 0usize;
+    let mut italic = 0usize;
+    // Entities and escapes can split one destination across text events.
+    let mut pending = String::new();
     for (e, source) in Parser::new_ext(text, options).into_offset_iter() {
+        if let Event::Text(s) = &e
+            && !block.code
+            && link.is_none()
+        {
+            pending.push_str(s);
+            continue;
+        }
+        if !pending.is_empty() {
+            prose(&mut block.text, &pending, style);
+            pending.clear();
+        }
         match e {
             Event::Start(Tag::List(n)) => {
                 flush(&mut block, &mut answer);
@@ -263,22 +340,34 @@ pub fn parse(text: &str) -> Answer {
                 } else {
                     "~"
                 };
-                strike = Some((block.text.body.len(), marker));
+                strikes.push((block.text.body.len(), marker));
                 style.strike = true;
             }
             Event::End(TagEnd::Strikethrough) => {
-                if let Some((start, marker)) = strike.take() {
+                if let Some((start, marker)) = strikes.pop() {
                     block
                         .text
                         .strikes
                         .push((start..block.text.body.len(), marker));
                 }
-                style.strike = false;
+                style.strike = !strikes.is_empty();
             }
-            Event::Start(Tag::Strong) => style.bold = true,
-            Event::End(TagEnd::Strong) => style.bold = false,
-            Event::Start(Tag::Emphasis) => style.italic = true,
-            Event::End(TagEnd::Emphasis) => style.italic = false,
+            Event::Start(Tag::Strong) => {
+                bold += 1;
+                style.bold = true;
+            }
+            Event::End(TagEnd::Strong) => {
+                bold -= 1;
+                style.bold = bold > 0;
+            }
+            Event::Start(Tag::Emphasis) => {
+                italic += 1;
+                style.italic = true;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                italic -= 1;
+                style.italic = italic > 0;
+            }
             Event::Start(Tag::Link { dest_url, .. }) => {
                 link = Some((block.text.body.len(), dest_url.to_string()));
             }
@@ -290,7 +379,7 @@ pub fn parse(text: &str) -> Answer {
                     block
                         .text
                         .links
-                        .push((start..block.text.body.len(), target(&url)));
+                        .push((start..block.text.body.len(), Link::new(&url)));
                 }
             }
             Event::Code(s) => block.text.append(
@@ -300,7 +389,6 @@ pub fn parse(text: &str) -> Answer {
                     ..style
                 },
             ),
-            Event::Text(s) if !block.code && link.is_none() => prose(&mut block.text, &s, style),
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => block.text.append(&s, style),
             Event::SoftBreak | Event::HardBreak => block.text.append("\n", style),
             Event::Rule => {
@@ -318,6 +406,7 @@ pub fn parse(text: &str) -> Answer {
             _ => {}
         }
     }
+    prose(&mut block.text, &pending, style);
     flush(&mut block, &mut answer);
     answer
 }
@@ -362,6 +451,72 @@ pub fn render(text: &str) -> Value {
 mod tests {
     use super::*;
     #[test]
+    fn nested_styles_resume_after_inner_end() {
+        for (source, flag) in [
+            ("**outer __inner__ tail**", "bold"),
+            ("*outer _inner_ tail*", "italic"),
+            ("~~outer ~inner~ tail~~", "strike"),
+        ] {
+            let view = render(source);
+            let spans = view["blocks"][0]["text"].as_array().expect("spans");
+            assert_eq!(view["plain"], "outer inner tail");
+            assert!(spans.iter().all(|span| span[flag] == true));
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_balanced_groups_and_decoded_entities() {
+        let source = "(HTTPS://example.org/Foo_(bar)), https://example.org/?a=1&amp;b=2#L9 (src/ø.rs:7) [**file**](file:https://example.org) https://";
+        let answer = parse(source);
+        let text = &answer.blocks[0].text;
+        assert_eq!(text.links.len(), 4);
+        assert_eq!(
+            &text.body[text.links[0].0.clone()],
+            "HTTPS://example.org/Foo_(bar)"
+        );
+        assert_eq!(text.links[2].1.target, "src/ø.rs:7");
+        assert_eq!(text.links[3].1.target, "file:https://example.org");
+        assert_eq!(
+            text.links.iter().map(|l| l.1.web).collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
+        let hrefs = text
+            .spans()
+            .filter_map(|(_, _, link)| link.filter(|l| l.web).map(|l| l.target.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            hrefs,
+            [
+                "HTTPS://example.org/Foo_(bar)",
+                "https://example.org/?a=1&b=2#L9"
+            ]
+        );
+        assert_eq!(
+            render(source)["blocks"][0]["text"],
+            Value::Array(text.browser_spans())
+        );
+    }
+    #[test]
+    fn a_web_address_needs_a_host() {
+        for s in ["http://a", "https://u@a:8/x", "HTTPS://[::1]:8080/"] {
+            assert!(web(s), "{s}");
+        }
+        for s in [
+            "https://",
+            "https:///a",
+            "https://?a",
+            "https://:80",
+            "https://u@/",
+            "https:\\\\a",
+            "https://a b",
+            "ftp://a",
+            "file:https://a",
+        ] {
+            assert!(!web(s), "{s}");
+        }
+    }
+
+    #[test]
     fn preview_uses_rendered_words_and_link_labels() {
         assert_eq!(
             parse("## Answer 9\n\n**See** [guide](https://example.org) and `code`").preview(180),
@@ -393,7 +548,10 @@ mod tests {
         );
         let links = &reply.blocks.last().expect("paragraph").text.links;
         assert_eq!(
-            links.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            links
+                .iter()
+                .map(|(_, link)| link.target.as_str())
+                .collect::<Vec<_>>(),
             [
                 "https://example.org",
                 "https://example.org/b",

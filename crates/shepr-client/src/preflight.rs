@@ -1,5 +1,6 @@
 //! Shared admission and local restart policy. The host owns prompts and
 //! notices. Remote authentication uses shepr_remote's startup preflight.
+use shepr_launch::local_server::LaunchError;
 use shepr_launch::restart::{RestartDecision, RestartResult, StopOutcome};
 use shepr_launch::status::RuntimeStatus;
 use shepr_launch::stop::ServerStopError;
@@ -27,12 +28,11 @@ pub fn admitted_connectors(
 /// No decision callback means no consent. Every stop names the observed boot.
 pub fn offer_local_restart(
     paths: &shepr_paths::AppPaths,
-    report_unavailable: bool,
     mut notice: impl FnMut(&str),
     decide: Option<&mut dyn FnMut(&RuntimeStatus) -> RestartDecision>,
 ) -> RestartResult {
     restart_local(
-        || local_server_status(paths, report_unavailable, &mut notice),
+        || local_server_status(paths, &mut notice),
         |boot_id| shepr_launch::stop::stop_for_startup_restart(paths, boot_id),
         decide,
     )
@@ -41,42 +41,32 @@ pub fn offer_local_restart(
 /// The status of a running local server of any build, when this client can
 /// start its replacement. A socket override names an existing server but is
 /// not an address this client can launch for, so it gets no restart offer. A
-/// server that cannot be read is reported here when remote machines let the
-/// client continue; otherwise the later local launch prints its refusal.
+/// server that cannot be read is an error, which the host reports from the
+/// offer's result.
 fn local_server_status(
     paths: &shepr_paths::AppPaths,
-    report_unavailable: bool,
     notice: &mut impl FnMut(&str),
-) -> Option<RuntimeStatus> {
+) -> Result<Option<RuntimeStatus>, LaunchError> {
     if !paths.server_address().is_runtime_address() {
-        return None;
+        return Ok(None);
     }
     let announce_wait = || {
         notice("shepr: the local server is starting; waiting for it to be ready.");
     };
-    match shepr_launch::local_server::running_server_status(paths, announce_wait) {
-        Ok(status) => status,
-        Err(error) => {
-            shepr_platform::structured_log!(WARN, event = launch.restart_offer, outcome = Unavailable, socket = %paths.server_address().socket().display(), error_kind = ?error.kind(), %error, "no restart offer: cannot read the local server");
-            if report_unavailable {
-                notice(&format!(
-                    "shepr: cannot check the local server for a restart: {error}"
-                ));
-            }
-            None
-        }
-    }
+    shepr_launch::local_server::running_server_status(paths, announce_wait).inspect_err(|error| {
+        shepr_platform::structured_log!(WARN, event = launch.restart_offer, outcome = Unavailable, socket = %paths.server_address().socket().display(), error_kind = ?error.kind(), %error, "no restart offer: cannot read the local server");
+    })
 }
 
 /// Offers to restart the local server when it is a different build.
 ///
-/// `probe` reads the running server's status (`None` when nothing answers),
+/// `probe` reads the running server's status (`Ok(None)` when nothing answers),
 /// `stop` stops the instance with the given boot identity and no other, and
 /// `decide` is the operator's consent when present. A stop that
 /// finds a different boot has met a new occupant: the server is probed again,
 /// and a still-different one is offered again, up to the local offer limit.
 fn restart_local(
-    mut probe: impl FnMut() -> Option<RuntimeStatus>,
+    mut probe: impl FnMut() -> Result<Option<RuntimeStatus>, LaunchError>,
     mut stop: impl FnMut(&shepr_protocol::BootId) -> Result<(), ServerStopError>,
     decide: Option<&mut dyn FnMut(&RuntimeStatus) -> RestartDecision>,
 ) -> RestartResult {
@@ -103,7 +93,9 @@ mod tests {
         assert!(offer.contains("different build"), "{offer}");
         assert!(offer.contains("ends every pane process"), "{offer}");
         assert!(offer.contains("saved layout is restored"), "{offer}");
-        assert!(offer.contains("agents are resumed"), "{offer}");
+        for choice in ["fresh shells", "Resume", "New shell", "Close pane"] {
+            assert!(offer.contains(choice), "{offer}");
+        }
         assert!(offer.contains("[y/N]"), "the default is to keep: {offer}");
     }
 
@@ -151,7 +143,8 @@ mod tests {
             }
         });
 
-        let status = local_server_status(&paths, true, &mut |_| {})
+        let status = local_server_status(&paths, &mut |_| {})
+            .expect("the probe succeeds")
             .expect("starting server settles to a running status");
         server.join().expect("fake server thread");
         assert_eq!(status.build_id.to_string(), other_build());
@@ -224,11 +217,11 @@ mod tests {
                 restart_local(
                     || {
                         let mut probes = probes.borrow_mut();
-                        if probes.is_empty() {
+                        Ok(if probes.is_empty() {
                             None
                         } else {
                             probes.remove(0)
-                        }
+                        })
                     },
                     |boot| {
                         stopped.borrow_mut().push(boot.to_string());
@@ -318,6 +311,31 @@ mod tests {
             );
             assert_eq!(script.stopped, ["1-1"]);
         }
+    }
+
+    #[test]
+    fn a_probe_error_after_a_boot_change_claims_neither_a_stop_nor_a_start() {
+        let mut probes = vec![
+            Err(LaunchError::Unresponsive {
+                message: "the server does not answer".into(),
+            }),
+            Ok(Some(status(other_build(), "1-1"))),
+        ];
+        let result = restart_local(
+            || probes.pop().expect("two probes"),
+            |_| Err(boot_mismatch()),
+            Some(&mut |_| RestartDecision::Restart),
+        );
+        assert!(matches!(
+            result,
+            RestartResult::ObservationFailed(LaunchError::Unresponsive { .. })
+        ));
+        let notice = local_notice(&result).expect("a notice");
+        assert!(notice.contains("could not check"), "{notice}");
+        assert!(notice.contains("the server does not answer"), "{notice}");
+        assert!(!notice.contains("stopped"), "{notice}");
+        assert!(!notice.contains("starts now"), "{notice}");
+        assert!(probes.is_empty());
     }
 
     #[test]

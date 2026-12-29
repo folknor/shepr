@@ -504,28 +504,19 @@ impl Desktop {
                 } else if matches!(item, Item::Restore) {
                     v.names.words = shepr_protocol::names::triggers();
                 } else if let Page::Triggers(kind) = p.page {
-                    let words = p
-                        .query
-                        .split(|ch: char| ch == ',' || ch.is_whitespace())
-                        .filter(|w| !w.is_empty())
-                        .map(str::to_lowercase)
-                        .collect::<std::collections::BTreeSet<_>>();
-                    if v.names
-                        .words
-                        .iter()
-                        .any(|(w, k)| *k != kind && words.contains(w))
-                    {
-                        v.listener.error = "A trigger already belongs to another kind.".into();
+                    let mut words = v.names.words.clone();
+                    words.retain(|(_, k)| *k != kind);
+                    words.extend(
+                        p.query
+                            .split(|ch: char| ch == ',' || ch.is_whitespace())
+                            .filter(|w| !w.is_empty())
+                            .map(|w| (w.to_owned(), kind)),
+                    );
+                    if let Err(error) = shepr_protocol::names::TriggerSet::new(&words) {
+                        v.listener.error = error;
                         return;
                     }
-                    if words.len() + v.names.words.iter().filter(|(_, k)| *k != kind).count()
-                        > crate::limits::NAME_TRIGGERS
-                    {
-                        v.listener.error = "Use at most 64 triggers across all kinds.".into();
-                        return;
-                    }
-                    v.names.words.retain(|(_, k)| *k != kind);
-                    v.names.words.extend(words.into_iter().map(|w| (w, kind)));
+                    v.names.words = words;
                     p.go(Page::Names);
                 }
                 if let Err(e) = v.names.save() {

@@ -21,7 +21,6 @@ pub(super) struct Strip {
 struct Drag {
     target: WindowTarget,
     id: WorkspaceId,
-    index: usize,
     name: String,
     family: gpui::SharedString,
     size: gpui::Pixels,
@@ -77,8 +76,7 @@ impl Desktop {
                     self.strip.shown = Some(shown);
                 }
             }
-            let next = machine.spaces.get(i + 1).map(|s| s.id);
-            strip = strip.child(self.tab(target.clone(), w, i, next, cx));
+            strip = strip.child(self.tab(target.clone(), w, cx));
         }
         let target = target.clone();
         let add = target.clone();
@@ -140,20 +138,12 @@ impl Desktop {
             .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
     }
 
-    fn tab(
-        &self,
-        target: WindowTarget,
-        w: &Space,
-        index: usize,
-        next: Option<WorkspaceId>,
-        cx: &Context<'_, Self>,
-    ) -> impl IntoElement {
+    fn tab(&self, target: WindowTarget, w: &Space, cx: &Context<'_, Self>) -> impl IntoElement {
         let id = w.id;
         let selected = w.focused;
         let drag = Drag {
             target: target.clone(),
             id,
-            index,
             name: w.name.clone(),
             family: self.settings.body(),
             size: self.settings.ui(16.),
@@ -245,17 +235,59 @@ impl Desktop {
             .on_drag(drag, |info, _, _, cx| cx.new(|_| info.clone()))
             .drag_over::<Drag>(|s, _, _, _| s.bg(rgb(0x405369)))
             .on_drop(cx.listener(move |this, drag: &Drag, _, _| {
-                if target != drag.target || drag.id == id {
+                let Some(machine) = this.display.nav.machines.iter().find(|m| m.selected) else {
+                    return;
+                };
+                if machine.target.as_ref() != Some(&target) || target != drag.target {
                     return;
                 }
-                let params = WorkspaceMoveParams {
-                    workspace_id: drag.id,
-                    before_workspace_id: if drag.index < index { next } else { Some(id) },
+                let order = machine.spaces.iter().map(|space| space.id);
+                let Some(params) = tab_move(order, drag.id, id) else {
+                    return;
                 };
                 let _result = this.actions.send(Action::Dispatch(WindowAction::Command(
                     target.clone(),
                     EndpointAppCommand::WorkspaceMove(params),
                 )));
             }))
+    }
+}
+
+// Another client can reorder tabs without changing the connection during a drag.
+fn tab_move(
+    mut order: impl Iterator<Item = WorkspaceId> + Clone,
+    source: WorkspaceId,
+    destination: WorkspaceId,
+) -> Option<WorkspaceMoveParams> {
+    let from = order.clone().position(|id| id == source)?;
+    let to = order.position(|id| id == destination)?;
+    if from == to {
+        return None;
+    }
+    Some(WorkspaceMoveParams {
+        workspace_id: source,
+        before_workspace_id: if from < to {
+            order.next()
+        } else {
+            Some(destination)
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_uses_current_order_and_requires_both_tabs() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(|n| WorkspaceId::from_number(n).expect("positive"));
+        let before = |ids: [WorkspaceId; 4]| {
+            tab_move(ids.into_iter(), a, c).map(|params| params.before_workspace_id)
+        };
+        assert_eq!(before([a, b, c, d]), Some(Some(d)));
+        assert_eq!(before([b, c, d, a]), Some(Some(c)));
+        assert_eq!(before([a, b, d, c]), Some(None));
+        assert!(tab_move([b, c].into_iter(), a, c).is_none());
+        assert!(tab_move([a, b].into_iter(), a, c).is_none());
     }
 }

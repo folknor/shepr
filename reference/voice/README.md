@@ -54,10 +54,12 @@ Listening defaults off and is remembered across launches. A background
 window keeps monitoring. Losing keyboard focus cancels key recordings
 and private trials while wake recordings retain their pinned targets.
 The window supplies a cached prompt of up to 160 bytes per server connection
-and pane, or speilegg for Master. It refreshes asynchronously. Trials and
-phrase checks receive no prompt. Only complete dictation goes to the owning
-server for name matching. The window bounds that wait at 400 ms and keeps
-the original on timeout. Normal release and approval checks still apply.
+and pane, or speilegg for Master. It refreshes asynchronously.
+An Alt press starts with the prompt of the destination it was pressed on. If
+Shift then redirects it, the recording starts over with the new prompt.
+Trials and phrase checks receive no prompt. Only complete dictation goes to
+the owning server for name matching. The window bounds that wait at 400 ms
+and keeps the original on timeout. Normal release and approval checks still apply.
  An exclusive file lock beside speech.json
 keeps a second window from starting a continuous stream. Changing the word,
 microphone, language, model or phrases prepares a replacement. The listening

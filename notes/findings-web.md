@@ -18,15 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WEB-063 - The phone loses Master when the fleet observer cannot start
-
-shepr-web/src/main.rs closes the whole socket when the fleet observer ends. If
-observer setup fails every time, the page reconnects about every 1.5 seconds and
-Master is unusable, although it does not need the fleet. The error text is
-dropped as well, and the page only says that the fleet is unavailable. Report a
-lasting fleet failure on its own, with its reason, and keep Master working.
-Reconnecting is right for an observer that ran and then stopped.
-
 ## WEB-061 - Phone dictation safeguards lack browser coverage outside Master orders
 
 The phone decides a spoken approval from the uncorrected transcript, and a
@@ -35,80 +26,6 @@ loss for Master orders only. There is no scenario for a name correction that
 turns an answer into or out of a decision word (it needs a simulated recording
 and a name reply in scripts/web/browser.cjs), nor for capture loss during a pane
 dictation or an approval.
-
-## WEB-010 - Nested emphasis loses the outer style
-
-**Defect hunt, web-chat.**
-
-*Shared Markdown loses outer emphasis*
-
-High confidence in the state transition. I did not run the parser.
-
-crates/shepr-chat/src/lib.rs parse represents nested Strong and Emphasis
-with one boolean each. In **outer __inner__ tail**, the inner Strong end
-clears bold for the tail while the outer Strong remains open. The same
-applies to *outer _inner_ tail*. Both assets/chat.js and the GPUI Markdown
-adapter consume the damaged spans. The single strike start slot also cannot
-represent nested strike events if emitted. Restore the enclosing style on
-end and track open strike ranges separately.
-
-**Hygiene hunt, web-chat.**
-
-- parse stores emphasis and strong as booleans, strike as one start and
-  marker, and link as one pending destination. Ending an inner same-style
-  span clears the outer style for later text. For example nested strong
-  with different delimiters can produce that event sequence. Strike ranges
-  for GUI selection have the same single-slot assumption. Use a style stack
-  and explicit nesting policy, checking parser event fixtures for nested
-  delimiters, tables, code and links. Exact delimiter acceptance depends
-  on pulldown-cmark and was not executed.
-
-**Design hunt, web-chat.**
-
-Parser state also forgets nesting. Start Strong and Emphasis set booleans and their ends unconditionally clear them. An outer strong containing inner strong with different delimiters loses weight after the inner end. Strikethrough holds only one start and marker. Restore the enclosing inline state on end and test nested formatting across a link. I did not run pulldown-cmark to verify which nested strikes it emits.
-
-## WEB-011 - Link recognition changes and misclassifies destinations
-
-**Defect hunt, web-chat.**
-
-*Bare link recognition changes valid destinations*
-
-High confidence for the trailing parenthesis. Parser chunk boundaries are
-an additional risk I did not exercise.
-
-In crates/shepr-chat/src/lib.rs prose unconditionally strips all trailing
-right parentheses. The bare URL https://example.org/wiki/Foo_(bar) displays
-intact, but the closing parenthesis is outside the link. Both clients get
-the truncated target. Copy reply can look correct because the excluded
-punctuation remains literal. Conversely, (https://example.org/page) fails
-the prefix check. Balance delimiters around candidate links and use the
-same logical text for display and activation. prose also runs separately on
-each Text event, so a word split by an entity can produce a link to only
-the prefix. Check an ampersand entity inside a query.
-
-**Hygiene hunt, web-chat.**
-
-- Chat web tests lowercase prefixes and absence of controls/whitespace only.
-  It accepts a bare scheme with no host and misses uppercase schemes.
-  target strips file: before browser_spans tests web again. An explicit
-  destination such as file:https://example.org becomes a web href after
-  normalization. GUI reexports the same predicate. bare and target also
-  implement separate decimal line suffix checks for :N and #LN. prose
-  strips every trailing ')' including balanced URL parentheses and handles
-  only trailing punctuation. For example a bare https://example.org/a(b)
-  loses its closing parenthesis in the link. Classify original destinations
-  once into web, file and literal with independent display/copy text.
-  Test schemes, balanced punctuation, grouped prose, fragments and Unicode
-  paths across GUI and browser. Existing browser_never_activates_non_web_links
-  covers conventional local and javascript destinations.
-
-**Design hunt, web-chat.**
-
-*Destination classification changes after normalization*
-
-bare recognizes paths, file targets and web words. target strips file prefixes and rewrites a numeric #L suffix for non-web inputs. Text::browser_spans and shepr-gui/src/master/selection.rs Document::text then call the same web predicate on the transformed string. That is a shared predicate applied to two different values. For example a Markdown destination file:https://example.org becomes https://example.org and is now eligible for navigation in both viewers. The existing browser_never_activates_non_web_links test covers ordinary paths and a non-web scheme, but misses this conversion. web itself checks prefix and whitespace only, so even https:// passes its test.
-
-Classify the original once into a web destination or copy-only destination. Normalize paths only in the latter. Preserve the display/copy spelling separately from an optional navigable URL. GUI and web should consume that capability directly. Test scheme-like path contents, numeric line suffixes, punctuation and styled labels. In prose the unconditional trailing ')' trim also removes a balanced closing parenthesis from a bare URL such as https://example.org/a(b). That changes the destination while leaving the visible punctuation intact.
 
 ## WEB-012 - The deployment declaration accepts origins a browser never sends
 

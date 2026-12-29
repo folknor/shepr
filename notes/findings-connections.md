@@ -18,15 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## NET-070 - A stalled ssh with a full pipe can still hold the bridge join
-
-If ssh is alive but does not read, its stdin pipe is full and the local side
-ends through MachineSshConnection::ended, the upload in
-shepr-remote/src/bridge.rs waits only for pipe room or cancellation. It never
-sees the local end, so client_closed stays false and the shutdown grace never
-starts. An explicit close and an ssh exit are both handled. A fix must keep the
-useful SSH diagnostic. Found by reading, not observed.
-
 ## NET-069 - Warnings from a successful remote stop are discarded
 
 A stop that succeeds on another machine can still print a warning, for example
@@ -37,73 +28,6 @@ about a running deploy. shepr-remote/src/server_lifecycle.rs drops it, so
 
 A server started over SSH drops its ready notice. shepr-remote/src/host.rs
 cannot print it into the preamble, and there is no other channel to the client.
-
-## NET-011 - Another profile's invalid socket selector still refuses the launch
-
-**Defect hunt, client-remote.**
-
-*Other-profile socket selectors still fail path resolution*
-
-High confidence in behavior, lower severity. AGENTS.md says another profile ignores SHEPR_SOCKET_PATH. In shepr-paths/src/app_paths.rs, resolve_paths_from_env_with_marker validates that variable first and appends any refusal to target_env_problems. It clears the value on a profile mismatch but retains the error. A dev process with SHEPR_BUILD_PROFILE=release and an empty or relative selector fails instead of using the dev runtime socket. A normal pane exports a valid path. This edge needs a modified environment or script.
-
-The valid-path mismatch test and invalid-selector test cover each rule separately. Decide precedence explicitly and test their intersection. To follow the stated profile rule, skip reading the irrelevant selector after validating the owner marker. Keep rejecting invalid applicable selectors.
-
-**Hygiene hunt, client-remote.**
-
-- **A foreign profile's ignored selector can still refuse launch.** P/app_paths.rs
-  resolve_paths_from_env_with_marker reads SHEPR_SOCKET_PATH and accumulates errors before
-  discarding the value for another profile. shepr-core/env.rs SelectorPath rejects an empty,
-  relative, padded or non-UTF-8 value. The other-profile test covers a valid path. Decide
-  applicability from PaneMarker first and test the same invalid inputs for own, foreign and
-  missing markers. Collapse resolve_paths_from_env and resolve_paths_with_config_from_env, which
-  duplicate the marker read and differ only by a boolean.
-
-**Design hunt, client-remote.**
-
-- High confidence on behavior, medium on intended treatment. P/app_paths.rs resolve_paths_from_env_with_marker validates SHEPR_SOCKET_PATH before discarding it for a foreign profile. shepr-core/src/env.rs rejects empty or relative SelectorPath values. A malformed foreign override therefore prevents launch even though a valid foreign override is ignored. The existing other-profile test covers a valid path. Decide applicability from P/profile.rs PaneMarker first, then validate only applicable selectors if ignore is meant literally. Keep errors for unknown profile markers and malformed applicable selectors.
-
-## NET-012 - Restart questions promise that agents resume by themselves
-
-**Defect hunt, client-remote.**
-
-*Restart guidance describes automatic agent resume*
-
-High confidence. shepr-launch/src/guidance.rs, local_offer, and shepr-client/src/shell/overlays/confirm_restart.rs say agents are resumed where they can be. The local preflight test even requires that wording. docs/config.md says a restored agent pane starts no program until a client chooses Resume, New shell or Close pane. This is consequential at the point of consent to ending all pane processes. Describe the pending choices in both questions and update the wording test.
-
-**Defect hunt, tui-shell.**
-
-The restart question also says agents are resumed where possible.
-docs/config.md and the restore cards describe a choice for each agent.
-The question should explain that the owner must choose.
-
-**Hygiene hunt, tui-shell.**
-
-* The same dialog's lines say agents are resumed where possible. docs/config.md
-  under Machines and crates/shepr-server/src/ui/restore_card.rs give the user a
-  choice for each waiting agent. The window reuses the misleading lines. Give
-  the restart offer one consequence description and test the fresh shells,
-  Resume or New shell, and Close pane cases against both presentations.
-
-**Hygiene hunt, client-remote.**
-
-- **Restart text already disagrees with restore.** L/guidance.rs local_offer and
-  C/shell/overlays/confirm_restart.rs lines both say agents are resumed where possible.
-  docs/config.md Machines and the actual restore contract require a choice. C/preflight.rs test
-  the_local_offer_says_what_a_restart_ends_and_what_is_restored pins the misleading words.
-  G/login.rs has a third version. G/session.rs strips a literal "[y/N] " from the local prompt
-  and uses rendered text as the decision token. Share the consequences and typed offer identity,
-  let each renderer add controls, and assert the choice and boot in all presentations.
-
-## NET-014 - A failed local observation is reported as no server
-
-**Hygiene hunt, client-remote.**
-
-- **A failed observation can become a positive absence report.** C/preflight.rs
-  local_server_status logs a probe error and returns None. L/restart.rs offer treats this as
-  NotNeeded initially and NoServer after BootChanged. L/guidance.rs local_notice then says the
-  old server had already stopped and one starts now. A second observation could simply have
-  timed out. Return a fallible observation with distinct absent, unavailable and present cases.
-  Test BootChanged followed by an IO error and check the notice.
 
 ## NET-015 - A lost stop answer counts as an accepted stop
 

@@ -124,7 +124,47 @@ fn manifest(bytes: &[u8]) -> io::Result<Option<Probability>> {
         .transpose()
 }
 
+#[derive(Default)]
+struct Room {
+    revision: u64,
+    // Outer None means paused. Phrases also work without a wake destination.
+    displayed: Option<(Option<Target>, Option<names::Route>)>,
+    pauses_pending: usize,
+}
+
+impl Room {
+    fn pause(&mut self) -> bool {
+        if self.displayed.take().is_none() {
+            return false;
+        }
+        self.pauses_pending += 1;
+        true
+    }
+
+    fn show(&mut self, target: Option<Target>, route: Option<names::Route>) -> Option<u64> {
+        let displayed = (target, route);
+        if self.displayed.as_ref() == Some(&displayed) {
+            return None;
+        }
+        self.revision += 1;
+        self.displayed = Some(displayed);
+        Some(self.revision)
+    }
+
+    fn accepts_phrases(&self) -> bool {
+        self.displayed.is_some() && self.pauses_pending == 0
+    }
+
+    fn accepts(&self, revision: u64, target: &Target, route: Option<&names::Route>) -> bool {
+        self.revision == revision
+            && self.displayed.as_ref().is_some_and(|(shown, names)| {
+                shown.as_ref() == Some(target) && names.as_ref() == route
+            })
+    }
+}
+
 struct Run {
+    room: Room,
     id: u64,
     life: Arc<Control>,
     tx: mpsc::Sender<Command>,
@@ -190,6 +230,14 @@ impl Listener {
             self.error = "Cannot save listening choice. Check state directory.".into();
         }
     }
+    pub(super) fn pause_room(&mut self) {
+        if let Some(run) = &mut self.run
+            && run.room.pause()
+        {
+            drop(run.tx.send(Command::Room(None)));
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.run.is_some()
     }
@@ -273,8 +321,33 @@ impl Desktop {
         }
         cx.notify();
     }
+
+    pub(super) fn sync_room(&mut self) {
+        if self.settings.open {
+            self.voice.listener.pause_room();
+            return;
+        }
+        if !self.voice.listener.active() {
+            return;
+        }
+        let target = if self.voice.choices.word.is_empty() {
+            None
+        } else {
+            self.wake_destination()
+        };
+        let route = target.as_ref().and_then(|t| self.route(t));
+        if let Some(run) = &mut self.voice.listener.run
+            && let Some(revision) = run.room.show(target, route)
+        {
+            self.voice.listener.send(Command::Room(Some(revision)));
+        }
+    }
+
     pub(crate) fn listen_events(&mut self, w: &gpui::Window, cx: &mut Context<'_, Self>) {
+        // FIFO: install the route's prompt before enabling its revision.
+        // A later vocabulary refresh alone keeps that revision valid.
         self.sync_prompt(cx);
+        self.sync_room();
         let busy = self.work();
         let l = &mut self.voice.listener;
         if l.busy != busy {
@@ -410,6 +483,7 @@ impl Desktop {
             tx,
             thread: Some(thread),
             lease,
+            room: Room::default(),
             busy_pending: 0,
             choices,
         });
@@ -444,6 +518,14 @@ impl Desktop {
         w: &mut gpui::Window,
         cx: &mut Context<'_, Self>,
     ) {
+        // A covered or minimized window may not render for a long time, and a
+        // painted decision becomes a destination without another render. Follow
+        // both at the pace of the microphone, or every wake until the next
+        // render would be refused as meant for an earlier display.
+        if matches!(msg, Signal::Audio(Event::Level(_))) {
+            self.sync_prompt(cx);
+            self.sync_room();
+        }
         let work = self.work();
         let popup = self.popup_open();
         let v = &mut self.voice;
@@ -538,19 +620,17 @@ impl Desktop {
                 }
                 return;
             }
-            Event::Wake(control) => {
-                let master = !v.choices.pane;
-                if self.settings.open
-                    || (!master
-                        && (self.menus.open()
-                            || popup
-                            || self.usage_detail.is_some()
-                            || self.display.dialog.is_some()
-                            || self.display.question.is_some()
-                            || self.master.open))
-                    || !self.voice.can_start()
-                    || self.voice.picker.is_some()
-                {
+            Event::RoomPaused => {
+                // FIFO barrier. Even if Settings already closed, earlier
+                // phrase events belong to the room before the pause.
+                if let Some(run) = &mut v.listener.run {
+                    run.room.pauses_pending = run.room.pauses_pending.saturating_sub(1);
+                }
+                return;
+            }
+            Event::Wake(control, revision) => {
+                let master = !self.voice.choices.pane;
+                let Some(target) = self.wake_destination() else {
                     control.cancel();
                     self.voice.notify_briefly(
                         if self.settings.open {
@@ -558,14 +638,35 @@ impl Desktop {
                         } else if self.master.open && !master {
                             "Wake needs a visible pane"
                         } else {
-                            "Wake unavailable. Finish the open dialog or recording."
+                            "Wake unavailable. Finish the open dialog or choose a pane."
                         },
                         cx,
                     );
                     cx.notify();
                     return;
+                };
+                let route = self.route(&target);
+                if !self
+                    .voice
+                    .listener
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.room.accepts(revision, &target, route.as_ref()))
+                {
+                    control.cancel();
+                    self.voice
+                        .notify_briefly("Display changed. Say the wake word again.", cx);
+                    cx.notify();
+                    return;
                 }
-                self.begin_voice(master, false, Some(Arc::clone(&control)), cx);
+                if !self.voice.can_start() {
+                    control.cancel();
+                    self.voice
+                        .notify_briefly("Finish the current recording first.", cx);
+                    cx.notify();
+                    return;
+                }
+                self.begin_voice(master, false, Some((Arc::clone(&control), target)), cx);
                 if !self
                     .voice
                     .recording
@@ -613,6 +714,14 @@ impl Desktop {
                 }
             }
             Event::Phrase { id, recording } => {
+                if !v
+                    .listener
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.room.accepts_phrases())
+                {
+                    return;
+                }
                 let covered = self.settings.open
                     || popup
                     || self.menus.open()
@@ -686,6 +795,29 @@ impl Dictation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_wake_requires_the_same_display_even_after_returning() {
+        let mut room = Room::default();
+        let draft = || Target::Master(("chat".into(), None));
+        let decision = || Target::Master(("chat".into(), Some(4)));
+        assert!(!room.accepts(0, &draft(), None));
+        assert_eq!(room.show(Some(draft()), None), Some(1));
+        assert!(room.show(Some(draft()), None).is_none());
+        assert!(room.accepts(1, &draft(), None));
+        assert!(!room.accepts(1, &decision(), None));
+        assert_eq!(room.show(Some(decision()), None), Some(2));
+        assert_eq!(room.show(Some(draft()), None), Some(3));
+        assert!(!room.accepts(1, &draft(), None));
+        assert!(room.pause());
+        assert!(!room.accepts(3, &draft(), None));
+        assert_eq!(room.show(Some(draft()), None), Some(4));
+        assert!(!room.accepts(3, &draft(), None));
+        assert!(!room.accepts_phrases());
+        room.pauses_pending -= 1;
+        assert!(room.accepts_phrases());
+        assert!(room.accepts(4, &draft(), None));
+    }
 
     #[test]
     fn no_implicit_actions_or_ambiguous_words() {

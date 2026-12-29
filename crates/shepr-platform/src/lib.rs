@@ -72,8 +72,8 @@ pub use proc_tree::{
     foreground_job, foreground_process_group_id, process_cwd, process_facts,
 };
 pub use process::{
-    Pgid, Pid, ProcStat, ProcState, ProcessHandle, SessionId, Signal, limit_worker, reap_pidfd,
-    session_members, wait_for_process_exits,
+    Pgid, Pid, ProcStat, ProcState, ProcessHandle, SessionId, SessionScan, Signal, limit_worker,
+    reap_pidfd, session_members, wait_for_process_exits,
 };
 pub use random::unpredictable_token;
 pub use stderr_null::redirect_stderr_to_null;

@@ -1,5 +1,8 @@
 use super::*;
-use crate::limits::{NAME_INDEX_AGE, NAME_LOOKUP_TIMEOUT, NAME_MATCH_AGE};
+use crate::limits::{
+    NAME_CACHE_KEYS, NAME_INDEX_AGE, NAME_LOOKUP_LANES, NAME_LOOKUP_TIMEOUT, NAME_MATCH_AGE,
+    NAME_PAGE_ENTRIES, NAME_VOCABULARY_BYTES,
+};
 use shepr_api::error::{ApiError, ApiErrorCode};
 use shepr_config::projects::Catalog;
 use std::path::Path;
@@ -58,7 +61,8 @@ impl HeadlessServer {
 
 mod common;
 mod matching;
-pub(crate) use matching::named_profile;
+mod profile;
+pub(crate) use profile::named_profile;
 use shepr_config::projects::{Observation, Profiles};
 use shepr_protocol::names::*;
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -76,7 +80,7 @@ impl Service {
             return Some(lane);
         }
         lanes.retain(|_, v| v.strong_count() > 0);
-        if lanes.len() >= 8 {
+        if lanes.len() >= NAME_LOOKUP_LANES {
             return None;
         }
         let lane = Arc::new(tokio::sync::Mutex::new(()));
@@ -318,14 +322,14 @@ impl Index {
                 vocabulary_bytes,
             } => {
                 let start = offset as usize;
-                let end = (start + 256).min(self.entries.len());
+                let end = (start + NAME_PAGE_ENTRIES).min(self.entries.len());
                 ResultData::Index {
                     entries: self.entries.get(start..end).unwrap_or_default().to_vec(),
                     next: u32::try_from(end).ok().filter(|_| end < self.entries.len()),
                     vocabulary: matching::vocabulary(
                         &self.entries,
                         self.project.as_deref(),
-                        vocabulary_bytes.min(4096) as usize,
+                        vocabulary_bytes.min(NAME_VOCABULARY_BYTES) as usize,
                     ),
                 }
             }
@@ -416,7 +420,7 @@ impl HeadlessServer {
                     let index = Arc::new(Index::load(&home, &key));
                     index.aliases();
                     if let Ok(mut m) = cache.lock() {
-                        if m.len() >= 8 {
+                        if m.len() >= NAME_CACHE_KEYS {
                             m.clear();
                         }
                         m.insert(key.clone(), (now, Arc::clone(&index)));

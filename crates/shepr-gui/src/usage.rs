@@ -215,12 +215,33 @@ pub(super) fn shown(accounts: &[Account], reset: Option<CodexReset>) -> bool {
 }
 
 // Verified accounts survive label, host and sample changes. Without an
-// identity even two logins on the same host can trade places, so keep
-// those cards only while the account snapshot is unchanged.
+// identity, require a unique unidentified row on the same host in both
+// snapshots. Do not compare the figures: a Claude login known only from
+// replies gets new ones with every Master reply, and the card would close
+// while the owner reads it. If the machine changes logins meanwhile, the card
+// goes on with the new one. It names only a provider and a machine, so it
+// still says what is true.
 pub(super) fn relocate(index: usize, old: &[Account], new: &[Account]) -> Option<usize> {
-    let reading = &old.get(index)?.reading;
+    let account = old.get(index)?;
+    let reading = &account.reading;
     let Some(identity) = reading.identity else {
-        return (old == new).then_some(index);
+        if old == new {
+            return Some(index);
+        }
+        let [(host, _)] = account.hosts.as_slice() else {
+            return None;
+        };
+        let unique = |rows: &[Account]| {
+            let mut matches = rows.iter().enumerate().filter(|(_, row)| {
+                row.reading.provider == reading.provider
+                    && row.reading.identity.is_none()
+                    && row.hosts.iter().any(|(name, _)| name == host)
+            });
+            let (i, _) = matches.next()?;
+            matches.next().is_none().then_some(i)
+        };
+        unique(old)?;
+        return unique(new);
     };
     new.iter().position(|a| {
         a.reading.provider == reading.provider && a.reading.identity == Some(identity)
@@ -401,6 +422,20 @@ mod tests {
         a.reading.identity = None;
         let pending = [a.clone()];
         assert_eq!(relocate(0, &pending, &pending), Some(0));
+        a.reading.minute += 1;
+        a.label = "Claude".into();
+        let mut peer = a.clone();
+        peer.hosts[0].0 = "two".into();
+        assert_eq!(relocate(0, &pending, &[peer.clone(), a.clone()]), Some(1));
+        // A Master reply brings new figures for the same login.
+        let mut replied = a.clone();
+        replied.hosts[0].1 = Health::AwaitingReply;
+        replied.reading.health = Health::AwaitingReply;
+        replied.reading.observed_at = Some(60);
+        assert_eq!(relocate(0, &pending, &[peer, replied]), Some(1));
+        let ambiguous = [a.clone(), a.clone()];
+        assert_eq!(relocate(0, &pending, &ambiguous), None);
+        assert_eq!(relocate(0, &ambiguous, &pending), None);
         a.hosts.clear();
         assert_eq!(relocate(0, &pending, &[a]), None);
     }

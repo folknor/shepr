@@ -344,7 +344,7 @@ fn terminate_pane_session(
         let handles: Vec<&shepr_platform::ProcessHandle> = leader
             .as_deref()
             .into_iter()
-            .chain(members.iter())
+            .chain(members.handles.iter())
             .collect();
         for handle in &handles {
             if !handle.has_exited() {
@@ -355,7 +355,8 @@ fn terminate_pane_session(
             // A signalled member can fork before it exits. The newly forked
             // process was absent from `handles`, so confirm the whole session
             // is empty before ending the escalation.
-            if shepr_platform::session_members(session_id, leader_reaped).is_empty() {
+            let confirmation = shepr_platform::session_members(session_id, leader_reaped);
+            if confirmation.complete && confirmation.handles.is_empty() {
                 shepr_platform::structured_log!(
                     INFO, event = pane.session_terminate, outcome = Ok,
                     pane = %pane_id,
@@ -373,10 +374,28 @@ fn terminate_pane_session(
     let survivors: Vec<u32> = leader
         .as_deref()
         .into_iter()
-        .chain(members.iter())
+        .chain(members.handles.iter())
         .filter(|handle| !handle.has_exited())
         .map(|handle| handle.process_id().get())
         .collect();
+    if survivors.is_empty() {
+        if members.complete {
+            shepr_platform::structured_log!(
+                INFO, event = pane.session_terminate, outcome = Ok,
+                pane = %pane_id,
+                session = session_id.get(),
+                "pane session terminated at final scan"
+            );
+        } else {
+            shepr_platform::structured_log!(
+                WARN, event = pane.session_terminate, outcome = Partial,
+                pane = %pane_id,
+                session = session_id.get(),
+                "pane session termination unknown after incomplete scan"
+            );
+        }
+        return;
+    }
     shepr_platform::structured_log!(
         WARN, event = pane.session_terminate, outcome = Partial,
         pane = %pane_id,

@@ -626,7 +626,9 @@ impl ClientShellState {
         key: &shepr_term::key::TerminalKey,
         outcome: &mut ClientShellInput,
     ) -> Option<shepr_protocol::PublicPaneId> {
+        // A direct Master toggle owns its chord even when the editor accepts paste.
         if !self.config.native_window
+            && !(self.master_open() && self.config.keybinds.keybinds.master.matches_direct_key(key))
             && self.handle_modal_paste_shortcut_with(key, outcome, read_clipboard_text_bounded)
         {
             return None;
@@ -700,11 +702,6 @@ impl ClientShellState {
                     self.mode.set(return_mode);
                     outcome.repaint = true;
                     return self.focused_pane_id();
-                }
-                if key.code == KeyCode::Esc {
-                    self.mode.set(return_mode);
-                    outcome.repaint = true;
-                    return None;
                 }
                 if let Some(binding) =
                     shepr_termio::input::resolve_prefix_binding(&self.config.keybinds.keybinds, key)
@@ -1007,6 +1004,26 @@ mod tests {
     use shepr_protocol::MAX_INPUT_PAYLOAD;
     use shepr_term::key::TerminalKey;
     use shepr_termio::input::raw_input::RawInputEvent;
+
+    #[test]
+    fn configured_keys_take_priority_over_prefix_cancel_and_chat_paste() {
+        let config: ClientConfig = toml::from_str(
+            r#"[keys]
+help = "prefix+esc"
+master = "ctrl+v"
+"#,
+        )
+        .expect("valid shortcut settings");
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+        state.set_snapshot(Box::new(crate::shell::tests::snapshot()));
+        press(&mut state, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(state.master_open());
+        press(&mut state, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(!state.master_open());
+        press(&mut state, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut state, KeyCode::Esc, KeyModifiers::empty());
+        assert!(matches!(state.overlay, Some(Overlay::Help(_))));
+    }
 
     fn shell() -> ClientShellState {
         let mut state =

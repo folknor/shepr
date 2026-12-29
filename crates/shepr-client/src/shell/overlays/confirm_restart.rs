@@ -33,8 +33,8 @@ impl ConfirmRestartOverlay {
         [
             format!("The shepr server on {label} is a different build."),
             "Restarting stops it, which ends every pane process on that host.".to_owned(),
-            "The saved layout is restored with fresh shells,".to_owned(),
-            "and agents are resumed where they can be.".to_owned(),
+            shepr_launch::guidance::RESTART_RESTORE[0].to_owned(),
+            shepr_launch::guidance::RESTART_RESTORE[1].to_owned(),
         ]
     }
 

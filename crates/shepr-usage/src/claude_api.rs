@@ -153,7 +153,8 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
         });
     }
     // An explicit empty array withdraws the last reading.
-    if limits.is_empty() && !object.get("limits").is_some_and(Value::is_array) {
+    let withdrawn = matches!(object.get("limits"), Some(Value::Array(rows)) if rows.is_empty());
+    if limits.is_empty() && !withdrawn {
         return None;
     }
     Some(ClaudeMeasurement {
@@ -215,6 +216,11 @@ mod tests {
     fn an_unrecognizable_body_is_not_an_empty_measurement() {
         assert_eq!(parse_usage(&serde_json::json!({"other": 1}), at(0)), None);
         assert_eq!(parse_usage(&serde_json::json!([1, 2]), at(0)), None);
+    }
+
+    #[test]
+    fn malformed_entries_do_not_withdraw_limits() {
+        assert!(parse_usage(&serde_json::json!({"limits": [null, {}]}), at(3)).is_none());
     }
 
     #[test]

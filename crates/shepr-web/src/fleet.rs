@@ -339,7 +339,21 @@ pub(crate) async fn run(
     config: Arc<shepr_config::ValidatedClientConfig>,
     accounts: tokio::sync::watch::Sender<Vec<shepr_api::schema::master::Account>>,
 ) -> anyhow::Result<()> {
-    let mut session = WindowSession::observer(&config)?;
+    let mut session = match WindowSession::observer(&config) {
+        Ok(session) => session,
+        Err(error) => {
+            // Keep the command receiver alive for this socket. Master can
+            // still run and name lookups fall back on their usual deadline.
+            drop(accounts);
+            let failure = json!({
+                "type":"fleet", "op":"unavailable", "error":format!("Fleet unavailable. {error}")
+            });
+            if tx.send(failure).await.is_ok() {
+                while rx.recv().await.is_some() {}
+            }
+            return Ok(());
+        }
+    };
     let mut browser = Browser::default();
     let mut tick = tokio::time::interval(crate::limits::PANE_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -389,8 +403,11 @@ pub(crate) async fn run(
                     }
                 }
                 for answer in update.names{
-                    if let Some((n,id,view))=browser.lookup && answer.id==n && let names::ResultData::Match{text,..}=answer.result {
+                    if let Some((n,id,view))=browser.lookup && answer.id==n && let names::ResultData::Match{original,..}=&answer.result {
                         browser.lookup=None;
+                        let heard=original.clone();
+                        // Without a pane the words go to Master.
+                        let text=names::corrected(&heard,answer.result,view.is_none()).map_or(heard,|(text,_)|text);
                         let op=if view.is_some(){"pane-names"}else{"names"};
                         messages.push(json!({"type":"fleet","op":op,"id":id,"view":view,"text":text}));
                     }

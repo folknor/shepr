@@ -216,18 +216,21 @@ impl PaneRead<'_> {
             .collect_dirty_patch_snapshot(area_width, area_height)
     }
 
+    /// The cursor's row while everything from `column` on is blank or faint,
+    /// and the row that ends the filled block it stands in, if it has one.
     /// Only final dictation needs cell attributes. Keep them out of the
     /// detection loop and bind the cursor observation to the screen read.
     pub fn blank_or_faint_cursor_row(
         &self,
         revision: super::ContentRevision,
         column: usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Option<usize>)> {
         let core = self.terminal.core.lock().ok()?;
         if !core.unchanged_prompt(revision) {
             return None;
         }
-        core.terminal.blank_or_faint_cursor_row(column)
+        let row = core.terminal.blank_or_faint_cursor_row(column)?;
+        Some((row, core.terminal.cursor_fill_end()))
     }
 
     /// The render revision; `None` when the core is poisoned, which must
@@ -266,7 +269,7 @@ mod tests {
         let runtime = PaneRuntime::test_with_screen_bytes(30, 4, b"> \x1b[2mexample\x1b[0m\x1b[3G");
         let read = runtime.read();
         let revision = read.content_revision().expect("revision");
-        assert_eq!(read.blank_or_faint_cursor_row(revision, 2), Some(0));
+        assert_eq!(read.blank_or_faint_cursor_row(revision, 2), Some((0, None)));
         runtime.test_process_pty_bytes(b"\x1b[K");
         assert_eq!(read.blank_or_faint_cursor_row(revision, 2), None);
     }

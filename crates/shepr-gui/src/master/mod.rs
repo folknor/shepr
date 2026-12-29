@@ -327,18 +327,19 @@ async fn poll(
     if out.runtime != runtime {
         out.effort = if let Some(level) = &runtime.report.effort {
             Some((level.clone(), "Reported by Claude Code".into()))
-        } else if route.local {
-            effort::fallback(
-                boot.process_id(),
-                &runtime.directory,
-                &runtime.report,
-                runtime.requested_effort.as_deref(),
-            )
         } else {
-            runtime
-                .requested_effort
-                .clone()
-                .map(|level| (level, "Requested on the Master host".into()))
+            let requested = runtime.requested_effort.as_deref();
+            let local = route.local.then(|| {
+                effort::fallback(
+                    boot.process_id(),
+                    &runtime.directory,
+                    &runtime.report,
+                    requested,
+                )
+            });
+            local.flatten().or_else(|| {
+                requested.map(|level| (level.to_owned(), "Requested on the Master host".into()))
+            })
         };
     }
     out.runtime = runtime;

@@ -65,7 +65,6 @@ pub(in crate::shell) enum ClientChromeDrag {
     },
     PaneSplit {
         hit: PaneSplitHit,
-        workspace_id: shepr_protocol::WorkspaceId,
         grab_offset: i32,
         last_sent_ratio: Option<shepr_core::layout::SplitRatio>,
         throttle: Throttle,

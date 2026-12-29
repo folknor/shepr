@@ -26,43 +26,6 @@ per opening. The rename editor does not. Closing it and reopening it for the
 same target reuses the subject, so input queued for the earlier editor can
 still reach the new one. Found by reading, not observed.
 
-## TUI-008 - Fixed keys shadow accepted bindings
-
-**Defect hunt, tui-shell.**
-
-*Two accepted bindings are shadowed by fixed keys*
-
-High confidence. docs/config.md describes prefix actions and says a
-direct Master shortcut also closes the chat. The binding registry in
-crates/shepr-config/src/keybinds.rs accepts both of these configurations
-with the usual Ctrl+A prefix.
-
-- Set help = "prefix+esc". In shell/input/mod.rs the Prefix branch
-  unconditionally cancels on KeyCode::Esc before resolve_prefix_binding.
-  The configured help action cannot fire. Modified Esc chords with that
-  code have the same problem.
-- Set master = "ctrl+v". This opens Master from Terminal. In chat,
-  route_key_press calls handle_modal_paste_shortcut_with first. With a
-  normal Ctrl+V event it consumes the chord even when reading the clipboard
-  returns nothing. It can insert clipboard contents instead of closing.
-  The direct toggle check in master_key never sees it.
-
-Make precedence explicit and reject unreachable bindings or honor the
-configured actions. Test the complete route with a validated config.
-
-**Hygiene hunt, tui-shell.**
-
-* shell/master/input.rs tests a direct Master binding only after shell/input/
-  mod.rs route_key_press has consumed modal Ctrl+V (also Ctrl+Shift+V).
-  docs/config.md promises a direct Master shortcut closes it. If that chord
-  is bound directly, opening and closing have different precedence. Medium
-  confidence, I did not exercise config acceptance of this combination.
-  Define precedence in one key resolver and test the binding through config
-  and both modes, or reject reserved conflicts at validation. The fixed F-key
-  mappings in master/input.rs, view.rs hints, transcript.rs detail labels,
-  docs/drive.md and docs/clipboard.md also need a shared binding table or a
-  test like overlays/help.rs's footer routing test.
-
 ## TUI-009 - An older program copy can overwrite a newer manual copy
 
 **Defect hunt, tui-shell.**
@@ -698,20 +661,6 @@ shell/sidebar/preferences.rs persist_chrome_preferences performs create, encode,
   priority and workspace attention ordering in status.rs is explicitly
   intentional. I found no independent defect in conditional sidebar token
   evaluation, scroll-lane ticket handling or the list reveal calculations.
-
-## TUI-045 - A divider drag can move another workspace's split
-
-**Design hunt, tui-shell.**
-
-*A divider can move another workspace's split*
-
-High confidence in the code path. Actual incidence depends on message timing.
-
-- shell/view/resolve.rs split_hits builds a PaneSplitHit with geometry, path and epoch. shell/view/mod.rs stores no workspace on it. shell/transitions.rs apply_active_snapshot deliberately keeps the old view during a projection gap. PaneSurfaces::pair in shell/presentation/surfaces.rs can move Paired to Passed with no waiting baseline.
-- In shell/input/mouse.rs handle_mouse_with_accounting, a new press takes the hit from shown().pane_splits() and the workspace from the latest active snapshot. Those can be A and B respectively. pane_split_target_is_current pauses motion on a revision gap. Release goes through pane_split_topology_matches_hit, which permits a gap if the focused workspace matches the one recorded at press and the presented and any waiting surfaces pass surface_has_split_of. That helper compares only path and epoch.
-- Draw A, receive a snapshot focused on B, press A's divider, then release at a different column before B's surface arrives. The recorded workspace is B, the presented surface is A and there need be no waiting surface. This can send LayoutSetSplitRatio for B. Two workspaces with one split each can have the same root path and epoch. shepr-mux/src/workspace/pane_tree.rs starts each tree at LayoutEpoch::default(). shepr-server/src/app/api/layouts.rs handle_layout_set_split_ratio checks the epoch in the named tree. It cannot detect this substitution.
-
-Build a split identity containing workspace, epoch and path at resolution from the paired snapshot. Carry it unchanged in the hit, drag and command. Have one comparison return Current, AwaitingPairWithSameTree or Obsolete. Keep the intentional difference between motion and release during a same-workspace ratio update. Extend shell/input/mouse/tests.rs split_release_sends_final_ratio_during_projection_gap with a press *after* a workspace change, equal epochs and paths, both before and after B's surface arrives.
 
 ## TUI-046 - Sidebar and navigator clicks lack the evidence Master clicks carry
 

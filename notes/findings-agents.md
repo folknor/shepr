@@ -65,23 +65,6 @@ High confidence. docs/config.md applies the same modifier syntax including Hyper
 
 - High confidence. docs/config.md says uppercase letters denote Shift after allowing non-ASCII characters. shepr-config/keybinds.rs parse_key_chord and shepr-term/key/mod.rs CanonicalKey apply that rule only to ASCII. For example U+00C5 and Shift plus U+00E5 are distinct bindings. Document the ASCII restriction.
 
-## AGT-015 - The config guide lists two window shortcuts twice
-
-**Defect hunt, tui-shell.**
-
-- High confidence. The configuration table in docs/config.md lists
-  toggle_speech and toggle_speech_master twice with the same defaults.
-  This was incidental to checking the clipboard guidance.
-
-**Defect hunt, web-chat.**
-
-- docs/config.md lists toggle_speech and toggle_speech_master twice in the
-  window bindings table. High confidence, documentation only.
-
-**Defect hunt, window.**
-
-- docs/config.md lists toggle_speech and toggle_speech_master twice in the window shortcut table.
-
 ## AGT-017 - Agent config directories are resolved by several different rules
 
 **Hygiene hunt, agents-host.**

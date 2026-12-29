@@ -6,14 +6,7 @@ use std::{collections::VecDeque, time::Instant};
 use tokio::sync::oneshot;
 pub(super) type Route = (shepr_client::WindowTarget, names::Context);
 use crate::limits::{NAME_WAIT, PROMPTS, VOCABULARY_BYTES, VOICE_REPLY_WAIT};
-pub(super) const KINDS: [Kind; 6] = [
-    Kind::File,
-    Kind::Folder,
-    Kind::Project,
-    Kind::Program,
-    Kind::Machine,
-    Kind::Profile,
-];
+pub(super) use names::TRIGGER_KINDS as KINDS;
 type Words = Vec<(String, Kind)>;
 pub(super) struct Names {
     pub enabled: bool,
@@ -31,19 +24,36 @@ pub(super) struct Pending {
 }
 impl Names {
     pub(super) fn load(problems: &mut Vec<String>) -> Self {
+        // One bad row must not cost the owner the rest of the list. Name it,
+        // since the next save writes the list without it.
+        let mut ignored = Vec::new();
         let (enabled, words) = preferences::read(
             "names.json",
             |b| {
-                let (enabled, words): (bool, Words) = serde_json::from_slice(b).ok()?;
-                (words.len() <= crate::limits::NAME_TRIGGERS
-                    && words
-                        .iter()
-                        .all(|(w, k)| KINDS.contains(k) && !w.trim().is_empty()))
-                .then_some((enabled, words))
+                let (enabled, rows): (bool, Vec<serde_json::Value>) =
+                    serde_json::from_slice(b).ok()?;
+                let mut set = names::TriggerSet::default();
+                let mut words = Words::new();
+                for row in rows {
+                    let checked = serde_json::from_value::<(String, Kind)>(row.clone())
+                        .map_err(|_| "It needs a word and a known kind.".to_owned())
+                        .and_then(|(word, kind)| {
+                            set.insert(&word, kind)?;
+                            Ok((word, kind))
+                        });
+                    match checked {
+                        Ok(word) => words.push(word),
+                        Err(why) => {
+                            ignored.push(format!("Ignored the saved trigger {row}. {why}"));
+                        }
+                    }
+                }
+                Some((enabled, words))
             },
             problems,
         )
         .unwrap_or_else(|| (true, names::triggers()));
+        problems.extend(ignored);
         Self {
             enabled,
             words,
@@ -223,10 +233,10 @@ impl Desktop {
             let answer = p
                 .answer
                 .filter(|_| self.route(&p.recording.target) == p.recording.route);
-            let (text, changes) = correction(&p.original, answer);
+            let master = matches!(p.recording.target, Target::Master(_));
+            let (text, changes) = correction(&p.original, answer, master);
             let draft = std::mem::replace(&mut self.voice.text, text);
             let corrected = self.voice.text != p.original;
-            let master = matches!(p.recording.target, Target::Master(_));
             self.deliver_voice(
                 p.recording,
                 None,
@@ -249,47 +259,24 @@ impl Desktop {
     }
 }
 
-// A response must describe this exact utterance. Reconstruct the edit
-// from the accepted spans so an ambiguous span can never change the text.
-fn correction(heard: &str, answer: Option<ResultData>) -> (String, Vec<String>) {
-    let unchanged = || (heard.to_owned(), vec![]);
-    let Some(ResultData::Match {
-        original,
-        text,
-        spans,
-    }) = answer
-    else {
-        return unchanged();
-    };
-    if original != heard || text.is_empty() || single_line(&text) != text {
-        return unchanged();
-    }
-    let mut copied = 0;
-    let mut rebuilt = String::new();
-    let mut changes = vec![];
-    for span in spans {
-        let start = span.start as usize;
-        let end = span.end as usize;
-        let (Some(before), Some(from)) = (heard.get(copied..start), heard.get(start..end)) else {
-            return unchanged();
-        };
-        rebuilt.push_str(before);
-        if let Some(name) = span.replacement {
-            rebuilt.push_str(&name);
-            if name != from {
-                changes.push(format!("{from} -> {name}"));
-            }
-        } else {
-            rebuilt.push_str(from);
-        }
-        copied = end;
-    }
-    rebuilt.push_str(&heard[copied..]);
-    if rebuilt == text {
-        (text, changes)
-    } else {
-        unchanged()
-    }
+// The words to deliver, which are those heard unless the answer explains
+// every change and stays on one line.
+fn correction(heard: &str, answer: Option<ResultData>, master: bool) -> (String, Vec<String>) {
+    answer
+        .and_then(|answer| names::corrected(heard, answer, master))
+        .filter(|(text, _)| single_line(text) == *text)
+        .map_or_else(
+            || (heard.to_owned(), vec![]),
+            |(text, changes)| {
+                let changes = changes.into_iter();
+                (
+                    text,
+                    changes
+                        .map(|(from, to)| format!("{from} -> {to}"))
+                        .collect(),
+                )
+            },
+        )
 }
 
 #[cfg(test)]
@@ -333,6 +320,61 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_saved_trigger_costs_only_itself() -> std::io::Result<()> {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("XDG_STATE_HOME", env.path().join("state"));
+        let rows = serde_json::json!([
+            false,
+            [
+                ["fila", Kind::File],
+                ["Fi-la", Kind::Folder],
+                ["two words", Kind::File],
+                ["mappa", "unheard of"],
+                ["mappa", Kind::Folder],
+            ]
+        ]);
+        preferences::write("names.json", rows.to_string().as_bytes())?;
+        let mut problems = Vec::new();
+        let names = Names::load(&mut problems);
+        assert!(!names.enabled);
+        assert_eq!(
+            names.words,
+            [
+                ("fila".to_owned(), Kind::File),
+                ("mappa".to_owned(), Kind::Folder)
+            ]
+        );
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].contains("Fi-la"), "{problems:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn master_keeps_profile_evidence() {
+        let heard = "use profile write to";
+        let answer = ResultData::Match {
+            original: heard.into(),
+            text: "use write-2".into(),
+            spans: vec![names::Span {
+                start: 4,
+                end: 20,
+                replacement: Some("write-2".into()),
+                candidates: vec![names::Candidate {
+                    kind: Kind::Profile,
+                    name: "write-2".into(),
+                    project: None,
+                    reason: "trigger".into(),
+                }],
+            }],
+        };
+        assert_eq!(
+            correction(heard, Some(answer.clone()), false).0,
+            "use write-2"
+        );
+        assert_eq!(correction(heard, Some(answer), true).0, heard);
+    }
+
+    #[test]
     fn match_must_explain_every_change() {
         let reply = |replacement: Option<&str>| {
             Some(ResultData::Match {
@@ -348,7 +390,7 @@ mod tests {
         };
         let heard = "open file lib";
         assert_eq!(
-            correction(heard, reply(Some("lib.rs"))),
+            correction(heard, reply(Some("lib.rs")), false),
             ("open lib.rs".into(), vec!["file lib -> lib.rs".into()])
         );
         for answer in [
@@ -357,8 +399,8 @@ mod tests {
             reply(None),
             reply(Some("other")),
         ] {
-            assert_eq!(correction(heard, answer).0, heard);
+            assert_eq!(correction(heard, answer, false).0, heard);
         }
-        assert_eq!(correction("other", reply(Some("lib.rs"))).0, "other");
+        assert_eq!(correction("other", reply(Some("lib.rs")), false).0, "other");
     }
 }

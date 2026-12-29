@@ -250,7 +250,16 @@ pub(crate) const COMPLETIONS_PER_KIND: usize = 32;
 /// result without waiting.
 pub(crate) const COMPLETION_SLOTS: usize = 3 * COMPLETIONS_PER_KIND;
 pub(crate) const NAME_CANDIDATES: usize = 10;
+/// Consecutive spoken words that can together name one thing.
 pub(crate) const NAME_WORDS: usize = 16;
+/// Longest folded spelling that is compared by edit distance.
+pub(crate) const NAME_DISTANCE_BYTES: usize = 64;
+/// Name indexes kept, and lookups of different indexes running at once.
+pub(crate) const NAME_CACHE_KEYS: usize = 8;
+pub(crate) const NAME_LOOKUP_LANES: usize = 8;
+/// Entries in one page of an index, and the largest vocabulary it carries.
+pub(crate) const NAME_PAGE_ENTRIES: usize = 256;
+pub(crate) const NAME_VOCABULARY_BYTES: u32 = 4096;
 
 pub(crate) const MASTER_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 

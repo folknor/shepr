@@ -20,6 +20,7 @@ use shepr_voice::{Control, Language, Outcome, Progress};
 use std::sync::Arc;
 use worker::{Issue, Update, Worker};
 
+#[derive(PartialEq)]
 enum Target {
     Master((String, Option<usize>)),
     Pane(Option<WindowDestination>, String),
@@ -276,6 +277,7 @@ impl Dictation {
         }
     }
     pub(super) fn interrupted(&mut self) {
+        self.listener.pause_room();
         self.names.pending.clear();
         self.panel.cancel_trial();
         for r in self.finishing.drain(..) {
@@ -550,15 +552,45 @@ impl Desktop {
         }
     }
 
+    fn checked_destination(&self, master_key: bool) -> Option<Target> {
+        self.speech_destination(master_key)
+            .filter(|target| !matches!(target, Target::Pane(Some(d), _) if d.awaiting_restore))
+    }
+
+    fn wake_destination(&self) -> Option<Target> {
+        let master_key = !self.voice.choices.pane;
+        let covered = self.display.question.is_some()
+            || self.display.dialog.is_some()
+            || self.menus.open()
+            || self.popup_open()
+            || self.usage_detail.is_some();
+        if self.settings.open
+            || self.voice.picker.is_some()
+            || (!master_key && (covered || self.master.open))
+        {
+            return None;
+        }
+        let mut target = self.checked_destination(master_key)?;
+        if let Target::Master((_, revision)) = &mut target
+            && covered
+            && !self.master.idle_for_speech()
+        {
+            *revision = None;
+        }
+        Some(target)
+    }
+
     fn start_voice(&mut self, master_key: bool, held: bool, cx: &mut Context<'_, Self>) {
         self.begin_voice(master_key, held, None, cx);
     }
 
+    // A wake brings the control it started with and the destination that was
+    // checked for it.
     fn begin_voice(
         &mut self,
         master_key: bool,
         held: bool,
-        wake: Option<Arc<Control>>,
+        wake: Option<(Arc<Control>, Target)>,
         cx: &mut Context<'_, Self>,
     ) {
         if self.voice.picker.is_some() {
@@ -566,29 +598,21 @@ impl Desktop {
         }
         self.voice.notice = None;
         self.master.speaking();
-        let target = self.speech_destination(master_key);
+        let (wake, target) = match wake {
+            Some((control, target)) => (Some(control), Some(target)),
+            None => (None, self.checked_destination(master_key)),
+        };
+        let woke = wake.is_some();
         self.voice.scroll = Default::default();
-        let Some(mut target) = target else {
-            self.voice.notify_briefly("No draft or pane available", cx);
+        let Some(target) = target else {
+            if self.speech_destination(master_key).is_some() {
+                self.voice
+                    .notify_briefly("Choose Resume or New shell before dictating", cx);
+            } else {
+                self.voice.notify_briefly("No draft or pane available", cx);
+            }
             return;
         };
-        if matches!(&target, Target::Pane(Some(destination), _) if destination.awaiting_restore) {
-            self.voice
-                .notify_briefly("Choose Resume or New shell before dictating", cx);
-            return;
-        }
-        let woke = wake.is_some();
-        if woke
-            && let Target::Master((_, revision)) = &mut target
-            && (self.display.question.is_some()
-                || self.display.dialog.is_some()
-                || self.menus.open()
-                || self.popup_open()
-                || self.usage_detail.is_some())
-            && !self.master.idle_for_speech()
-        {
-            *revision = None;
-        }
         let route = self.route(&target);
         let prompt = self.refresh(route.as_ref(), cx);
         let control = wake.unwrap_or_else(|| Arc::new(Control::with_prompt(prompt)));
@@ -620,6 +644,12 @@ impl Desktop {
             ending: false,
         });
         if self.voice.listener.active() {
+            if !woke {
+                // A paused room refuses presses. Resume it first, or a press
+                // before the next render or level would be cancelled.
+                self.sync_prompt(cx);
+                self.sync_room();
+            }
             self.voice.listener.levels = Some(levels);
             if !woke && !self.voice.listener.send(shepr_voice::Command::Hold(token)) {
                 self.voice.recording = None;

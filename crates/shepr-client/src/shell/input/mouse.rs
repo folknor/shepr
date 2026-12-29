@@ -32,6 +32,12 @@ use crate::limits::{
 use crossterm::event::MouseEvent;
 use std::time::Instant;
 
+enum SplitTarget {
+    Current,
+    AwaitingPairWithSameTree,
+    Obsolete,
+}
+
 /// Whether the surface still publishes the split `hit` was read from: the same
 /// path at the same layout epoch. A topology change advances the epoch, so a
 /// path that now names another split is not found.
@@ -605,32 +611,12 @@ impl ClientShellState {
         outcome
     }
 
-    fn pane_split_target_is_current(
-        &self,
-        hit: &PaneSplitHit,
-        workspace_id: &shepr_protocol::WorkspaceId,
-    ) -> Option<bool> {
-        let snapshot = self.endpoints.active.snapshot()?;
-        let surface = self.pane_surface()?;
-        if snapshot.revision != surface.projection_revision {
-            return None;
-        }
-        Some(
-            snapshot.focused_workspace_id.as_ref() == Some(workspace_id)
-                && surface_has_split_of(surface, hit),
-        )
-    }
-
-    fn pane_split_topology_matches_hit(
-        &self,
-        hit: &PaneSplitHit,
-        workspace_id: &shepr_protocol::WorkspaceId,
-    ) -> bool {
+    fn split_target(&self, hit: &PaneSplitHit) -> SplitTarget {
         let Some(snapshot) = self.endpoints.active.snapshot() else {
-            return false;
+            return SplitTarget::Obsolete;
         };
-        if snapshot.focused_workspace_id.as_ref() != Some(workspace_id) {
-            return false;
+        if snapshot.focused_workspace_id != Some(hit.workspace_id) {
+            return SplitTarget::Obsolete;
         }
 
         // A split-ratio update advances the projection without changing the tree. During that
@@ -645,7 +631,16 @@ impl ClientShellState {
             .surfaces
             .waiting_baseline()
             .is_none_or(matches_hit);
-        current_matches && waiting_matches
+        if !current_matches || !waiting_matches {
+            SplitTarget::Obsolete
+        } else if self
+            .pane_surface()
+            .is_some_and(|surface| surface.projection_revision == snapshot.revision)
+        {
+            SplitTarget::Current
+        } else {
+            SplitTarget::AwaitingPairWithSameTree
+        }
     }
 
     fn pane_split_ratio(
@@ -919,23 +914,21 @@ impl ClientShellState {
                 }
                 Some(ClientChromeDrag::PaneSplit {
                     hit,
-                    workspace_id,
                     grab_offset,
                     last_sent_ratio,
                     throttle,
                 }) => {
                     let hit = hit.clone();
-                    let workspace_id = *workspace_id;
                     let grab_offset = *grab_offset;
                     let last_sent_ratio = *last_sent_ratio;
                     let mut next_throttle = *throttle;
-                    match self.pane_split_target_is_current(&hit, &workspace_id) {
-                        Some(true) => {}
-                        Some(false) => {
+                    match self.split_target(&hit) {
+                        SplitTarget::Current => {}
+                        SplitTarget::Obsolete => {
                             self.pointer.chrome_drag = None;
                             return;
                         }
-                        None => return,
+                        SplitTarget::AwaitingPairWithSameTree => return,
                     }
                     let ratio = Self::pane_split_ratio(&hit, grab_offset, point);
                     // The endpoint already has this ratio; resending it would cost a
@@ -958,7 +951,7 @@ impl ClientShellState {
                         self.push_endpoint_command(
                             shepr_protocol::command::EndpointCommand::LayoutSetSplitRatio(
                                 shepr_protocol::command::LayoutSetSplitRatioParams {
-                                    workspace_id,
+                                    workspace_id: hit.workspace_id,
                                     path: hit.path,
                                     epoch: hit.epoch,
                                     ratio,
@@ -1046,19 +1039,18 @@ impl ClientShellState {
                     }
                     ClientChromeDrag::PaneSplit {
                         hit,
-                        workspace_id,
                         grab_offset,
                         last_sent_ratio,
                         ..
                     } => {
                         let target_is_current =
-                            self.pane_split_topology_matches_hit(&hit, &workspace_id);
+                            !matches!(self.split_target(&hit), SplitTarget::Obsolete);
                         let ratio = Self::pane_split_ratio(&hit, grab_offset, point);
                         if target_is_current && last_sent_ratio.is_none_or(|sent| sent != ratio) {
                             self.push_endpoint_command(
                                 shepr_protocol::command::EndpointCommand::LayoutSetSplitRatio(
                                     shepr_protocol::command::LayoutSetSplitRatioParams {
-                                        workspace_id,
+                                        workspace_id: hit.workspace_id,
                                         path: hit.path,
                                         epoch: hit.epoch,
                                         ratio,
@@ -1489,14 +1481,9 @@ impl ClientShellState {
                 let split_hit =
                     split_hit_at(self.presentation.shown().pane_splits(), point).cloned();
                 if let Some(hit) = split_hit {
-                    let Some(workspace_id) = self
-                        .endpoints
-                        .active
-                        .snapshot()
-                        .and_then(|snapshot| snapshot.focused_workspace_id)
-                    else {
+                    if matches!(self.split_target(&hit), SplitTarget::Obsolete) {
                         return;
-                    };
+                    }
                     let pointer = match hit.direction {
                         shepr_protocol::PaneSurfaceSplitDirection::Horizontal => mouse.column,
                         shepr_protocol::PaneSurfaceSplitDirection::Vertical => mouse.row,
@@ -1506,7 +1493,6 @@ impl ClientShellState {
                         last_sent_ratio: None,
                         throttle: Throttle::new(MOUSE_DRAG_SEND_INTERVAL),
                         hit,
-                        workspace_id,
                     });
                     return;
                 }

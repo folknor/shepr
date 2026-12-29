@@ -70,6 +70,35 @@ impl PaneRuntime {
         self.try_send_bytes(self.paste_payload(text))
     }
 
+    /// Holds the screen still while `admit` queues a key that `revision`
+    /// authorized, and tells it whether that screen is still current. PTY
+    /// parsing runs concurrently with the server, so a check outside the hold
+    /// could be overtaken by a redraw.
+    fn with_screen_held<T>(&self, revision: ContentRevision, admit: impl FnOnce(bool) -> T) -> T {
+        let core = self.terminal.core.lock();
+        admit(core.as_ref().is_ok_and(|c| c.unchanged_prompt(revision)))
+    }
+
+    /// Queues Escape while the screen that authorized it is still current.
+    /// Unlike dictation this needs no prompt evidence: input queued earlier
+    /// can leave a draft, which Escape does not submit.
+    pub fn try_send_interrupt(
+        &self,
+        revision: ContentRevision,
+    ) -> Result<bool, shepr_pty::ChildIoSendError> {
+        let bytes = self.encode_terminal_key(shepr_term::key::TerminalKey::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        self.with_screen_held(revision, |current| {
+            if bytes.is_empty() || !current {
+                return Ok(false);
+            }
+            self.try_send_bytes(bytes.into())?;
+            Ok(true)
+        })
+    }
+
     /// One queue admission, with Enter outside the bracketed paste.
     pub fn try_send_dictation(
         &self,
@@ -85,14 +114,11 @@ impl PaneRuntime {
             crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
         )));
-        // PTY parsing runs concurrently with the server. A redraw during
-        // recognition of the prompt revokes Enter, even for the same agent.
-        let core = self.terminal.core.lock();
-        if core.as_ref().is_ok_and(|c| c.unchanged_prompt(revision)) {
-            self.admit_input(payload, Some(bytes.into()))
-        } else {
-            self.try_send_bytes(payload)
-        }
+        // A redraw during recognition of the prompt revokes Enter, even for
+        // the same agent.
+        self.with_screen_held(revision, |current| {
+            self.admit_input(payload, current.then(|| bytes.into()))
+        })
     }
 
     pub(super) fn paste_payload(&self, text: String) -> Bytes {

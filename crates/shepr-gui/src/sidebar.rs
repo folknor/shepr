@@ -61,19 +61,19 @@ fn collision_names(rows: &[shepr_protocol::ClientShellWorkspace]) -> HashMap<Wor
     }
     let mut names = HashMap::new();
     for group in groups.values().filter(|g| g.len() > 1) {
-        let first = &group[0].directory;
-        let skip = group
-            .iter()
-            .filter(|w| w.directory != *first)
-            .map(|w| {
-                first
-                    .rsplit('/')
-                    .zip(w.directory.rsplit('/'))
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            })
-            .min();
         for row in group {
+            // Skip the suffix shared with this row's closest neighbour.
+            let skip = group
+                .iter()
+                .filter(|w| w.directory != row.directory)
+                .map(|w| {
+                    row.directory
+                        .rsplit('/')
+                        .zip(w.directory.rsplit('/'))
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                })
+                .max();
             let mut name = format!("{} {}", row.workspace_id, row.label);
             if let Some(n) = skip
                 && let Some(part) = row
@@ -426,8 +426,7 @@ impl Desktop {
             return color;
         }
         self.display
-            .surface
-            .as_ref()
+            .chrome_surface()
             .map_or(0x80b8ff, |s| terminal::color(s.accent, 0x80b8ff))
     }
 
@@ -809,6 +808,14 @@ mod navigation_tests {
         assert_eq!(names.len(), 3);
         assert_eq!(names[&rows[0].workspace_id], "w1 app / a");
         assert_eq!(names[&rows[1].workspace_id], "w2 app / b");
+        let mut nested = rows.clone();
+        for (row, path) in nested.iter_mut().zip(["/a/x/app", "/b/x/app", "/c/y/app"]) {
+            row.directory = path.into();
+        }
+        let clues = collision_names(&nested);
+        assert_eq!(clues[&rows[0].workspace_id], "w1 app / a");
+        assert_eq!(clues[&rows[1].workspace_id], "w2 app / b");
+        assert_eq!(clues[&rows[2].workspace_id], "w3 app / y");
         rows[0].agent_status = AgentStatus::Working;
         rows[0].branch = Some("new".into());
         rows.reverse();

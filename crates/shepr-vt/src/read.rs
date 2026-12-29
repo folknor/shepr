@@ -54,6 +54,21 @@ impl Terminal {
         usize::try_from(point.line.0).ok()
     }
 
+    /// First live row (zero based) below the cursor outside the background
+    /// fill that the cursor's row starts with. `None` without such a fill.
+    pub fn cursor_fill_end(&self) -> Option<usize> {
+        let grid = self.emu.term.grid();
+        let cursor = grid.cursor.point.line.0;
+        let fill = |row: i32| grid[Line(row)][Column(0)].bg;
+        let own = fill(cursor);
+        if own == Color::Named(NamedColor::Background) {
+            return None;
+        }
+        let rows = i32::try_from(grid.screen_lines()).ok()?;
+        let end = (cursor + 1..rows).find(|&row| fill(row) != own);
+        usize::try_from(end.unwrap_or(rows)).ok()
+    }
+
     /// The wrap flags of screen row `y`, `None` when the row is not retained.
     pub fn screen_row_wrap(&self, y: ScreenRow) -> Option<RowWrap> {
         self.screen_line(y).map(|line| self.row_wrap(line))

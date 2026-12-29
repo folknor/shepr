@@ -219,8 +219,15 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
             // computed from the wrong extent; splits wait for a surface that fits.
             let splits = if surface_overflows || !state.config.mouse_capture || !hits_live {
                 Vec::new()
+            } else if let Some(workspace_id) = state
+                .endpoints
+                .active
+                .snapshot()
+                .and_then(|snapshot| snapshot.focused_workspace_id)
+            {
+                split_hits(surface, layout.pane_surface, workspace_id)
             } else {
-                split_hits(surface, layout.pane_surface)
+                Vec::new()
             };
             (panes, splits)
         }
@@ -302,11 +309,16 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
     }
 }
 
-fn split_hits(surface: &PaneSurfaceFrame, area: Rect) -> Vec<PaneSplitHit> {
+fn split_hits(
+    surface: &PaneSurfaceFrame,
+    area: Rect,
+    workspace_id: shepr_protocol::WorkspaceId,
+) -> Vec<PaneSplitHit> {
     surface
         .splits
         .iter()
         .map(|split| PaneSplitHit {
+            workspace_id,
             direction: split.direction,
             pos: match split.direction {
                 shepr_protocol::PaneSurfaceSplitDirection::Horizontal => {

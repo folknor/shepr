@@ -34,7 +34,8 @@
 //! holds an offset index. The log contains plaintext and has no automatic
 //! expiry. The server stops the worker before releasing the data lease.
 //! Recovery discards a torn final line. An interrupted turn ends with a fault
-//! on reopen. It never replays an action. Pending decisions expire with the checked routes.
+//! on reopen, except that a running Publish is observed for its outcome.
+//! Recovery never replays an action. Pending decisions expire with the checked routes.
 //!
 //! The worker runs Claude Code in that directory with tools, hooks, slash
 //! commands disabled and strict MCP configuration. Each call resumes the
@@ -207,7 +208,8 @@ pub enum Action {
         project: String,
         target: String,
     },
-    /// Constructed by the server from a successful survey. Never a model input.
+    /// Only the server may propose this after a successful survey.
+    /// Approval and running events can reach the model as history.
     Publish {
         project: String,
         target: String,
@@ -472,13 +474,6 @@ impl Conversation {
 impl Action {
     /// Target and literal task to display for either an attempt or approval.
     pub fn description(&self) -> (String, Option<&str>) {
-        let pane = |id: &PublicPaneId| {
-            format!(
-                "workspace {}, pane {}",
-                id.workspace_id().number(),
-                id.number().get()
-            )
-        };
         match self {
             Action::Bz { tool } => tool.description(),
             Action::Deployment {
@@ -578,15 +573,12 @@ impl Action {
                     None => "Send a follow-up to the agent",
                 };
                 (
-                    format!(
-                        "{send} on {machine}, {} ({directory}). Wait for its receipt.",
-                        pane(pane_id)
-                    ),
+                    format!("{send} on {machine}, {pane_id} ({directory}). Wait for its receipt."),
                     Some(text),
                 )
             }
             Action::Show { machine, pane_id } => (
-                format!("Open {} on {machine}. Nothing is sent.", pane(pane_id)),
+                format!("Open {pane_id} on {machine}. Nothing is sent."),
                 None,
             ),
             Action::List { machine, show } => (
@@ -609,8 +601,7 @@ impl Action {
             ),
             Action::Read { machine, pane_id } => (
                 format!(
-                    "Read the agent's status and last reply on {machine}, {}. Nothing changes.",
-                    pane(pane_id)
+                    "Read the agent's status and last reply on {machine}, {pane_id}. Nothing changes."
                 ),
                 None,
             ),
@@ -620,8 +611,7 @@ impl Action {
                 submission,
             } => (
                 format!(
-                    "Wait for the agent on {machine}, {} to acknowledge submission {submission}. Nothing is sent.",
-                    pane(pane_id)
+                    "Wait for the agent on {machine}, {pane_id} to acknowledge submission {submission}. Nothing is sent."
                 ),
                 None,
             ),
@@ -632,6 +622,20 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptions_distinguish_letter_and_multidigit_workspaces() {
+        for id in ["wB:p1", "w11:p1"] {
+            let action = Action::Show {
+                machine: "desk".into(),
+                pane_id: id.parse().expect("pane"),
+            };
+            assert_eq!(
+                action.description().0,
+                format!("Open {id} on desk. Nothing is sent.")
+            );
+        }
+    }
 
     #[test]
     fn review_includes_scope_and_literal_replacements() {

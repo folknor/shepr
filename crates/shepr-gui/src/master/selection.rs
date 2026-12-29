@@ -11,7 +11,7 @@ type Key = (usize, usize);
 type Position = (Key, usize);
 pub(super) type Runs = Vec<(Range<usize>, HighlightStyle)>;
 pub(super) type Strikes = Vec<(Range<usize>, &'static str)>;
-pub(super) type Links = Vec<(Range<usize>, String)>;
+pub(super) type Links = Vec<(Range<usize>, shepr_chat::Link)>;
 
 #[derive(Default)]
 pub(super) struct Selection {
@@ -101,19 +101,19 @@ impl Document {
         let labels = links
             .iter()
             .enumerate()
-            .map(|(i, (r, url))| {
+            .map(|(i, (r, link))| {
                 let shift = i * SLOT.len();
                 let label = self
                     .accessible
                     .then(|| target.text[r.start - shift..r.end - shift].to_owned());
-                (r.clone(), label, url.clone())
+                (r.clone(), label, link.target.clone())
             })
             .collect();
         let nodes = link_nodes(key, styled.layout().clone(), labels);
         self.targets.push(target);
-        links.retain(|(_, url)| super::markdown::web(url));
+        links.retain(|(_, link)| link.web);
         let ranges = links.iter().map(|(r, _)| r.clone()).collect();
-        let destinations: Vec<_> = links.iter().map(|(_, url)| url.clone()).collect();
+        let destinations: Vec<_> = links.iter().map(|(_, l)| l.target.clone()).collect();
         body.relative()
             .child(
                 InteractiveText::new(("link", self.targets.len()), styled)
@@ -123,8 +123,8 @@ impl Document {
                         }
                     })
                     .tooltip(move |i, _, cx| {
-                        let (_, url) = links.iter().find(|(r, _)| r.contains(&i))?;
-                        Some(cx.new(|_| crate::sidebar::Hint(url.clone())).into())
+                        let (_, link) = links.iter().find(|(r, _)| r.contains(&i))?;
+                        Some(cx.new(|_| crate::sidebar::Hint(link.target.clone())).into())
                     }),
             )
             .child(nodes)
@@ -244,7 +244,8 @@ impl Document {
                             .layout
                             .index_for_position(e.position)
                             .unwrap_or_else(|i| i);
-                        unit(&t.text, t.logical(i), e.click_count >= 3)
+                        let at = super::editor::grapheme_start(&t.text, t.logical(i));
+                        super::editor::unit(&t.text, at, e.click_count >= 3)
                     } else {
                         let i = t.caret(e.position);
                         i..i
@@ -256,14 +257,33 @@ impl Document {
             }),
         )
         .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
-            let s = &mut this.master.chat.selection;
+            let s = &this.master.chat.selection;
             let doc = doc.borrow();
             if s.dragging
                 && e.pressed_button == Some(MouseButton::Left)
                 && let Some((anchor, _)) = s.span
                 && let Some(t) = doc.nearest(e.position)
             {
-                s.set(anchor, (t.key, t.caret(e.position)), &doc.targets);
+                let end = (t.key, t.caret(e.position));
+                // A painted event registers all its parts together.
+                if (anchor.0).0 == (end.0).0 {
+                    this.master.chat.selection.set(anchor, end, &doc.targets);
+                    cx.notify();
+                    return;
+                }
+                let mut selection = Selection::default();
+                selection.set_rows(anchor, end, |row| {
+                    let chat = &this.master.chat;
+                    if row > chat.end || (row < chat.end && chat.event(row).is_none()) {
+                        return None;
+                    }
+                    // Use the same parts and separators as paint, including
+                    // hidden code terminators and expanded reports.
+                    let mut logical = Document::default();
+                    drop(this.message_row(row, &mut logical, cx));
+                    Some(logical.targets)
+                });
+                this.master.chat.selection = selection;
                 cx.notify();
             }
         }))
@@ -390,7 +410,7 @@ impl Target {
                 let i = line
                     .closest_index_for_position(p - origin, height)
                     .unwrap_or_else(|i| i);
-                return self.logical(offset + i).min(self.text.len());
+                return super::editor::grapheme_start(&self.text, self.logical(offset + i));
             }
             offset += line.len() + 1;
             origin.y = end;
@@ -412,14 +432,47 @@ impl Selection {
         let to = if key == end.0 { end.1 } else { text.len() };
         text.floor_char_boundary(from)..text.floor_char_boundary(to)
     }
+    fn set_rows(
+        &mut self,
+        a: Position,
+        b: Position,
+        mut row: impl FnMut(usize) -> Option<Vec<Target>>,
+    ) {
+        self.span = Some((a, b));
+        self.dragging = true;
+        self.text.clear();
+        let mut prev = None;
+        let (first, last) = (a.0.min(b.0), a.0.max(b.0));
+        for event in first.0..=last.0 {
+            let Some(targets) = row(event) else {
+                *self = Self::default();
+                return;
+            };
+            for (key, offset) in [a, b] {
+                if key.0 == event
+                    && targets
+                        .get(key.1)
+                        .is_none_or(|t| !t.text.is_char_boundary(offset))
+                {
+                    *self = Self::default();
+                    return;
+                }
+            }
+            self.append(&targets, &mut prev);
+        }
+    }
+
     fn set(&mut self, a: Position, b: Position, targets: &[Target]) {
         self.span = Some((a, b));
         self.text.clear();
-        let mut prev = None;
+        self.append(targets, &mut None);
+    }
+
+    fn append(&mut self, targets: &[Target], prev: &mut Option<usize>) {
         for t in targets {
             let r = self.range(t.key, &t.text);
             if !r.is_empty() {
-                if let Some(event) = prev {
+                if let Some(event) = *prev {
                     self.text.push_str(if event == t.key.0 {
                         t.separator
                     } else {
@@ -439,35 +492,10 @@ impl Selection {
                     }
                 }
                 self.text.push_str(&t.text[start..r.end]);
-                prev = Some(t.key.0);
+                *prev = Some(t.key.0);
             }
         }
     }
-}
-
-fn unit(text: &str, i: usize, line: bool) -> Range<usize> {
-    let i = text.floor_char_boundary(i);
-    let class = |c: char| {
-        if line {
-            u8::from(c == '\n')
-        } else if c.is_alphanumeric() || c == '_' {
-            0
-        } else if c.is_whitespace() {
-            1
-        } else {
-            2
-        }
-    };
-    let Some(ch) = text[i..].chars().next() else {
-        return i..i;
-    };
-    let other = |c: char| class(c) != class(ch);
-    let start = text[..i]
-        .rmatch_indices(other)
-        .next()
-        .map_or(0, |(p, c)| p + c.len());
-    let end = i + text[i..].find(other).unwrap_or(text.len() - i);
-    start..end
 }
 
 fn highlights(len: usize, mut runs: Runs, selected: Range<usize>) -> Runs {
@@ -512,9 +540,14 @@ mod tests {
     use super::*;
     #[test]
     fn word_and_line_use_written_boundaries() {
+        use super::super::editor::{grapheme_start, unit};
+        for cluster in ["a\u{301}", "\u{1f468}\u{200d}\u{1f469}"] {
+            assert_eq!(grapheme_start(cluster, cluster.len() - 1), 0);
+            assert_eq!(unit(cluster, 0, false), 0..cluster.len());
+        }
         let text = "one\nblå himmel\nend";
         assert_eq!(&text[unit(text, 6, false)], "blå");
-        assert_eq!(&text[unit(text, 6, true)], "blå himmel");
+        assert_eq!(&text[unit(text, 6, true)], "blå himmel\n");
     }
     #[test]
     fn markdown_keeps_strike_markers_and_code_terminator_for_copy() {
@@ -554,6 +587,23 @@ mod tests {
         let end = target.logical(target.text.len() + SLOT.len() * 2);
         s.set(((0, 0), 0), ((0, 0), end), &doc.targets);
         assert_eq!(s.text, "blå and https://example.org end");
+    }
+
+    #[test]
+    fn drag_across_unpainted_rows_requires_complete_history() {
+        let mut s = Selection::default();
+        let anchor = ((2, 0), 1);
+        let end = ((4, 0), 1);
+        let row = |i: usize| {
+            let mut doc = Document::default();
+            drop(doc.plain(i, format!("r{i}"), &Selection::default()));
+            Some(doc.targets)
+        };
+        s.set_rows(anchor, end, row);
+        assert_eq!(s.text, "2\n\nr3\n\nr");
+        s.set_rows(end, anchor, |i| if i == 3 { None } else { row(i) });
+        assert!(s.text.is_empty());
+        assert!(s.span.is_none());
     }
 
     #[test]

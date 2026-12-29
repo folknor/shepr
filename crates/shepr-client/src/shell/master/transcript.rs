@@ -289,10 +289,10 @@ impl Rows {
                 style = style.fg(p.accent).add_modifier(Modifier::UNDERLINED);
             }
             self.push(&text.body[range.clone()], style);
-            if let Some((link, url)) = links.next_if(|(r, _)| r.end == range.end)
-                && text.body[link.clone()] != *url
+            if let Some((label, link)) = links.next_if(|(r, _)| r.end == range.end)
+                && text.body[label.clone()] != link.target
             {
-                self.push(&format!(" ({url})"), base.fg(p.subtext0));
+                self.push(&format!(" ({})", link.target), base.fg(p.subtext0));
             }
         }
     }

@@ -18,15 +18,38 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-069 - Layout notices and reporting failures end up in the wrong place
+## WIN-073 - The Master composer ignores the machine accent and the sidebar key
 
-After a key reset that could not save an undo step, the window reports the
-notice as its status text instead of ok, so `shepr-gui layout status` should
-fail with it although the reset worked. A failure to report the layout status is
-shown only in the output of the tree command, while the window used to show it.
-Separately, docs/layout.md says to fix or reset a broken file before applying,
-but apply succeeds over an installed file with a syntax error. The last was seen
-in a private window, the rest found by reading.
+The border of the Master composer is a fixed blue in
+shepr-gui/src/master/view.rs, while the rest of the window follows the accent of
+the selected machine. Separately, Ctrl+Shift+B does nothing while Master is
+open. Find out whether that is meant: docs/config.md and docs/layout.md describe
+the key. Both seen in a private window.
+
+## WIN-074 - Two window scenarios of the harness cannot run as shipped
+
+scripts/window/program.py prints the login token fixture-external, which is
+shorter than `CLAUDE_TOKEN_MIN`, so a scenario with external = "enabled" ends in
+"Claude exited unsuccessfully" and usage shows a helper problem. And
+scripts/window/audio.toml names a clip below ../../research/rost, which is not
+where the speech fixtures are on this host. scripts/web.py finds them in the
+sibling checkout.
+
+## WIN-072 - Layout undo cannot step past a broken script in its history
+
+A reset over a broken layout keeps that script in the undo history. An undo that
+reaches it is refused and cannot step past it, so older steps are out of reach.
+Skip or remove an entry that no longer evaluates, and say so. Found by reading,
+not observed.
+
+## WIN-015 - The window infers Claude effort from the server's own settings
+
+shepr-gui/src/master/effort.rs reads the server process environment and Claude
+settings files to infer the effort level, with its own rules for paths, models
+and caps. Bounded observation belongs on the Master host near the launch, exposed
+as a level with its source (reported, requested or inferred). That touches
+shepr-server/src/app/master/process.rs, shepr-api/src/schema/master.rs and
+docs/config.md.
 
 ## WIN-071 - The window can stay offline for good after a local stall
 
@@ -57,109 +80,6 @@ prose, so a caller cannot tell saved, accepted and rejected apart.
 The session choice counts only once it has been painted. In a very small window
 that may never happen, and Ctrl+1 and Ctrl+2 then do nothing without a message.
 Say why the choice is not available. Found by reading, not observed.
-
-## WIN-004 - Selecting transcript text across a scroll drops the beginning
-
-**Defect hunt, window.**
-
-*Selecting transcript text across a scroll silently drops the beginning*
-
-master/selection.rs stores logical endpoints but Selection::set clears the entire copied string on each drag update and rebuilds it only from the supplied targets. Document::register adds targets during paint. master/navigation/mod.rs creates a fresh document each frame and virtualizes the rows.
-
-Start a selection in one message, scroll with the button held until that message leaves the painted list, then drag over a later message. The anchor still points at the original event. The next set can only collect rows still painted. On release Primary receives that suffix, and Ctrl+C in Master::key copies the same suffix. Scroll back and Selection::range can still highlight the omitted rows because it uses the original span. This breaks the selection's own logical-text contract. Confidence is high in the reconstruction error, medium in the exact drag sequence across desktop input backends.
-
-Use the logical transcript to materialize a range, including intervening events, with paint providing hit locations only. If part is unavailable, avoid advertising a complete selection.
-
-**Hygiene hunt, window.**
-
-- **Two selection vocabularies and a partial document.** master/editor.rs unit classifies grapheme clusters and includes the line terminator. master/selection.rs unit classifies Unicode scalar values and stops before the newline. A decomposed accent can split in the transcript but not the draft. Document::register collects just painted targets, Selection::set rebuilds text from those targets while retaining an event span. A drag across a scroll can therefore highlight a larger range than the copied text. Conditional on GPUI scroll during drag. Use shared grapheme boundaries, decide line terminator semantics, and obtain text by stable document range or limit the displayed selection to what was collected. Test combining marks, emoji and scrolling with earlier rows no longer painted. Keep shepr-chat's explicit copy formatting.
-
-**Design hunt, window.**
-
-*Written text and shaped text have different boundaries*
-
-High confidence. master/editor.rs class, word and unit group graphemes by identifier, whitespace or symbol. Triple-click includes the terminating newline. master/selection.rs unit groups individual chars and treats a newline as its own class on triple-click. Double-click on the base of a decomposed accented letter can leave its combining mark behind in the transcript. Use a shared written-text unit function with explicit line terminator behavior. Keep motion, hit testing and Markdown separators separate.
-
-Selection::Position is a nested tuple of event, part and byte. Document::text shifts link and highlight ranges into a string containing extra slots. Target::logical maps back. Selection::set rebuilds copy text from the current paint's targets while range can continue to cover earlier keys. If scrolling replaces rows during a drag, selected text outside the current document can be omitted. This last effect needs a GPUI test. Give logical and displayed offsets separate types and let a logical range walk retained document parts or explicitly constrain selection to available parts. Preserve the current strike delimiters, code terminator and link-button exclusion. The existing shepr-chat parser and master/markdown.rs adapter are a good boundary.
-
-## WIN-005 - The documented latest-page restriction is not enforced
-
-**Defect hunt, window.**
-
-*The documented latest-page restriction is ineffective*
-
-docs/drive.md describes Earlier messages and Back to latest and says only the latest page takes orders. master/navigation/mod.rs now uses a virtual list over a live page and cached history. Ctrl+Home can leave the reader at event zero with tail following stopped. Chat::latest in master/mod.rs only compares the live end with the summary revision. The Send button and send_at both accept that state, then nav.latest() moves the reader to the bottom. The actual control is Latest and there is no Earlier messages pager.
-
-This is a contract mismatch. The navigation module explicitly intends to keep the live page usable. Decide which behavior is intended and align the guide and both submission paths. Do not conflate being current with looking at the tail. The automatic jump code already distinguishes them.
-
-## WIN-009 - Recovery checks a layout that was not on screen
-
-**Defect hunt, window.**
-
-*Collapsing the sidebar defeats the recovery promise to open chat*
-
-In main.rs Render uses menus::compact_layout when destination.collapsed is true. That removes Master as well as the lists and usage. In live.rs Desktop::accept checks the old unpruned layout with Plan::new to decide whether reset must also open chat. On a normal-sized default window, collapse the sidebar then use Ctrl+Shift+L. The check finds the hidden 40 pixel Master slot, leaves chat closed and does not change the collapsed flag. The new layout is pruned again. docs/layout.md says recovery opens chat when the previous layout left no usable Master slot.
-
-Use the actual previous rendered slot or share the effective layout calculation. Plan::new also assumes tabs were visible, which matters if the view calculation changes.
-
-**Hygiene hunt, window.**
-
-- **Recovery predicts visibility from a different plan.** live.rs Desktop::accept checks Plan::new on the full old layout, with hard-coded 80 by 28 for a usable Master slot. main.rs render may first apply menus::compact_layout, and main.rs content has additional visibility rules. With sidebar toggled off, the old tree can contain a large Master slot that was never shown. Recovery then need not reveal chat as docs/layout.md promises. Use the actual displayed plan and a shared usability test. Cover hidden sidebar, omitted slot and tiny layouts.
-
-**Design hunt, window.**
-
-*Recovery and ordinary rendering disagree about the visible layout*
-
-High confidence. main.rs Desktop::render optionally calls menus/mod.rs compact_layout when the destination is collapsed, then Plan::for_view. compact_layout removes Master along with the lists and usage. live.rs Desktop::accept checks a fresh Plan::new over the unpruned previous layout to decide whether recovery must reveal chat. A collapsed default layout at normal width can therefore have no visible Master button while recovery concludes that it has one. The collapse state survives a layout reset. Desktop::content also rewrites the default sidebar and usage slots after planning and replaces the plan for startup prompts. The worker never sees these choices.
-
-Move compact filtering out of menus. Supply layout.rs with a named view description including collapse, content mode, usage, notices and layout origin. Resolve visibility in the existing present/place traversal. Represent the measured default rail as one placement with children. Let recovery query the effective previous plan for a usable Master entry. Preserve the small-pane fallback and Rust-owned recovery. Test a collapsed default, hidden rail, tiny Master slot and custom strip with and without usage. The three examples are useful inputs. shepr-layout/tests/layout.rs shipped_layouts_and_styles checks evaluation at several sizes. It never checks the resulting native placements.
-
-## WIN-013 - A tab drop mixes two workspace orders
-
-**Defect hunt, window.**
-
-*A tab drop mixes two different workspace orders*
-
-tabs.rs promises that dropping on a tab moves the dragged workspace to that tab's position. Drag stores the source index at drag start. Desktop::tab uses that old index against the destination index and successor from the current render. The target guard pins the connection, which survives reordering by another client.
-
-Start dragging A in A B C D. Another client moves A to the end, yielding B C D A. Drop on C after the refresh. The old source index 0 is less than the current C index 1, so the GUI asks to move A before D. The result is B C A D. Moving A to C's position should give B A C D. Resolve both indices by id in one current order or cancel on an intervening reorder. Confidence is medium because I did not drive a live GPUI drag across a refresh.
-
-**Hygiene hunt, window.**
-
-- **Sidebar and tabs rely on cached positional information.** tabs.rs Drag stores a source index at drag start, then tab uses that index with the destination index and successor from another render. A simultaneous reorder by another client can reverse the intended before/after choice while WindowTarget remains the same. Resolve both IDs against one current ordering or refuse a stale generation. Test reorder and removal during drag. sidebar.rs collision_names uses one minimum common suffix depth per label group. With /a/x/app, /b/x/app and /c/y/app it emits the same x clue twice. Public IDs still distinguish them. Test three-way groups and compute the shortest useful distinguishing components if unique clues are wanted.
-
-## WIN-014 - Opening Master drops the selected machine's accent
-
-**Defect hunt, window.**
-
-*Master loses the selected machine's default accent*
-
-docs/config.md and docs/layout.md say the selected machine supplies the default accent. sidebar.rs Desktop::accent reads only display.surface and falls back to blue. Opening Master moves that surface to display.parked in session.rs. The selected machine has not changed, but on the next update a red or green machine's native accents turn blue. Display::destination already knows to consult the parked surface. Carry the accent with the selected machine's chrome, independently of terminal visibility. An explicit Lua accent masks the issue.
-
-## WIN-015 - The window reads Claude effort settings itself and drops ultracode
-
-**Defect hunt, window.**
-
-*A valid local Master effort disappears*
-
-docs/config.md and crates/shepr-config/src/model.rs accept ultracode. If Claude omits its effort and the launch flag is ultracode, master/effort.rs Settings::resolve picks the flag then returns None at rank(level) because the list ends at max. This occurs even with no maximum configured. With no environment override and readable server settings, the local window omits a level that the remote branch in master/mod.rs displays as requested. Keep display of a known request separate from any ordering used to infer caps. I did not check provider behavior.
-
-**Hygiene hunt, window.**
-
-- **Effort resolution is a second host configuration reader.** master/effort.rs fallback takes a PID from BootId and independently obtains a ProcessInstance, reads raw CLAUDE_CODE_EFFORT_LEVEL, CLAUDE_CONFIG_DIR and HOME via shepr-platform/proc_environ.rs, joins relative paths to runtime.directory and reads settings.json without a cap or regular-file check. The platform checks live process and filesystem view during the read. It cannot prove a PID already reused before lookup was that boot. Missing proc access, HOME, bad UTF-8 or a failed parse can silently lose evidence. An empty effort variable masks the flag. Missing HOME without an override prevents even resolving an available flag. Empty HOME yields a relative .claude. Compare shepr-core/env.rs resolve (empty unset, whitespace and non-UTF-8 rejected for interpreted paths) and shepr-integration/env.rs claude_dir. The GUI accepts raw path bytes and uses a display string for the base directory. Reading a FIFO or stalled file can hold the whole poll.
-- **Effort vocabulary has already diverged.** shepr-config/model.rs accepts ultracode, master/effort.rs Settings::resolve ranks only low through max. With no reported level, the flag alone can show remotely via master/mod.rs poll and disappear locally. poll already handles a reported level before fallback, so the reported branch inside Settings::resolve is redundant in the current production path though directly tested. The model family/version heuristic and user settings precedence are unverified assumptions about Claude. Move bounded effort observation to the owning server at the launch boundary and expose only level, provenance and availability. Use one typed vocabulary, distinguish requested from inferred, and test all configured levels, empty overrides, missing files and denied proc access. Update docs/config.md if moving this responsibility.
-
-**Design hunt, window.**
-
-shepr-config/model.rs master_effort accepts ultracode. shepr-server/app/master/process.rs passes the flag and the server exposes requested_effort. GUI master/effort.rs Settings::resolve ranks only low through max and returns None on an unranked level. With no report or overriding environment, local fallback drops ultracode while master/mod.rs poll on a remote window displays the requested string. The GUI also interprets server process environment, settings paths, model naming and caps, with a cache keyed on Runtime changes. Move resolution to the Master host near launch. Expose an effort observation with source Reported, Requested or Inferred. Share the configured vocabulary and preserve an unranked request without guessing its rank. Keep user settings and environment values local to that host. I did not verify Claude's external precedence rules.
-
-## WIN-016 - A partly tiled window loses part of a resize edge
-
-**Defect hunt, window.**
-
-*A partially tiled window loses part of a free resize edge*
-
-docs/layout.md promises dragging an untiled edge to resize. In frame.rs handles always shortens each edge by `INSET` at both ends. A corner is installed only when both adjoining edges are untiled. With the left edge tiled and the top free, Frame::new reserves the top six pixels all the way to x = 0, but the top handle starts at x = 6 and there is no top-left handle. The first six pixels are dead. Extend each free edge to the end where the adjoining corner is absent. Confidence is high in the geometry, compositor-specific behavior was not exercised.
 
 ## WIN-017 - The retired voice widget is still accepted
 

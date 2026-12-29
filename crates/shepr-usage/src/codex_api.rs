@@ -81,7 +81,12 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Codex
         }
     }
     let plan_type = text(body, "plan_type");
-    if groups.is_empty() && plan_type.is_none() {
+    // A plan alone is recognizable, but cannot vouch for malformed limits.
+    let malformed = object.get("rate_limit").is_some_and(|v| !v.is_null())
+        || object
+            .get("additional_rate_limits")
+            .is_some_and(|v| !v.is_null() && !matches!(v, Value::Array(rows) if rows.is_empty()));
+    if groups.is_empty() && (plan_type.is_none() || malformed) {
         return None;
     }
     Some(CodexMeasurement {
@@ -149,6 +154,10 @@ mod tests {
 
     #[test]
     fn a_body_with_nothing_recognizable_is_a_failure() {
+        let mut plan = serde_json::json!({"plan_type": "pro"});
+        assert!(parse_usage(&plan, UNIX_EPOCH).is_some());
+        plan["additional_rate_limits"] = serde_json::json!([{}]);
+        assert!(parse_usage(&plan, UNIX_EPOCH).is_none());
         assert_eq!(parse_usage(&serde_json::json!({}), UNIX_EPOCH), None);
         assert_eq!(parse_usage(&serde_json::json!("x"), UNIX_EPOCH), None);
     }

@@ -137,7 +137,6 @@ fn connect(
     let mut closed = false;
     let restart = shepr_client::offer_local_restart(
         config.paths(),
-        !machines.is_empty(),
         |message| updates.send_modify(|d| d.status = message.to_owned()),
         Some(&mut |server| {
             let question = guidance::local_offer(server)
@@ -384,11 +383,12 @@ async fn drive(
 impl Display {
     // Chrome survives parking. Only an active surface can acknowledge
     // navigation, paint a receipt or receive terminal input.
+    pub(super) fn chrome_surface(&self) -> Option<&Surface> {
+        self.surface.as_deref().or(self.parked.as_deref())
+    }
+
     pub(super) fn destination(&self) -> Option<&WindowDestination> {
-        self.surface
-            .as_ref()
-            .or(self.parked.as_ref())
-            .map(|s| &s.destination)
+        self.chrome_surface().map(|s| &s.destination)
     }
 
     fn compose(&mut self, session: &WindowSession) -> bool {

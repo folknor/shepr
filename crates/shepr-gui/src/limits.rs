@@ -39,7 +39,6 @@ pub(crate) const MASTER_COPY_NOTICE: Duration = Duration::from_millis(1400);
 pub(crate) const NAME_WAIT: Duration = Duration::from_millis(400);
 pub(crate) const VOICE_REPLY_WAIT: Duration = Duration::from_secs(3);
 pub(crate) const VOCABULARY_BYTES: u32 = 160;
-pub(crate) const NAME_TRIGGERS: usize = 64;
 pub(crate) const PROMPTS: usize = 8;
 pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
 pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);

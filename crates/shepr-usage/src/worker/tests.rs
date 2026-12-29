@@ -928,6 +928,27 @@ fn isolated_scheduler() -> Worker {
 }
 
 #[test]
+fn a_remembered_directory_survives_one_missing_read() {
+    let mut worker = isolated_scheduler();
+    let now = worker.last_tick;
+    let locator = source(Provider::Codex, "/srv/login").locator;
+    worker.registry_loaded(Ok(vec![locator.clone()]));
+    for attempt in 1..=2 {
+        let state = worker.sources.get_mut(&locator).expect("remembered");
+        let incarnation = state.incarnation;
+        state.reading = Some(ReadAttempt {
+            id: attempt,
+            started: now,
+            epoch: worker.epoch,
+        });
+        worker.read_done(&locator, incarnation, attempt, ReadResult::Missing, now);
+        assert_eq!(worker.remembered.contains(&locator), attempt == 1);
+        worker.active_time += worker.timing.unreadable_grace;
+    }
+    assert!(!worker.sources.contains_key(&locator));
+}
+
+#[test]
 fn exhausted_slots_age_without_a_first_binding() {
     let mut worker = isolated_scheduler();
     let now = worker.last_tick;

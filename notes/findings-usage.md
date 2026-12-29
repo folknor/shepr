@@ -18,6 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## USE-050 - Limits from a Master reply can appear tens of seconds late
+
+After the first Master reply that carried limits, the Claude row did not appear
+at once and the usage view still said that figures would come with the next
+reply. They showed up some tens of seconds later. Seen once in a private window.
+Whether it is older than the recent usage changes is not known.
+
 ## USE-002 - Usage readings still carry a whole-minute clock
 
 The server withdraws expired and stale figures to the second, but the wire keeps
@@ -26,115 +33,6 @@ ages can round up early. Epoch seconds, epoch minutes, lengths and intervals all
 travel as bare u64. The browser branches on the display strings for an unknown
 and an elapsed reset (shepr-web/src/assets/app.js showUsage) instead of a typed
 state. Carry one typed reset state and age computed by the reporting host.
-
-## USE-007 - A working login can hide a broken one for the same account
-
-**Defect hunt, usage.**
-
-*Two directories for one account can hide a broken login*
-
-High confidence. In server app/usage/readings.rs, account looks at source failures only when no credential is usable. project skips every source with an account. For example, point the default and override Codex directories at distinct generations for the same verified principal and account. Let one expire while the other remains usable. The worker has both source statuses. The wire gets one Current reading and loses the expiry entirely.
-
-The host login advice in docs/config.md and docs/layout.md cannot identify this failure, even when the expired directory is the one used for launches. The client can show failures on another host, but no client can recover this one. Preserve distinct login problems alongside the one host measurement without exporting paths or duplicating the account.
-
-**Hygiene hunt, usage.**
-
-- server readings::account chooses one health, taking the first non-Pending source problem only
-  when no credential is usable. A working default can hide a rejected override for the same
-  identity on one machine. project then skips every source already tied to an account. client
-  merge can preserve only problems that reached the wire. Preserve a separate deduplicated host
-  problem set alongside the winning sample, without exporting paths. Test one good and one
-  refused source on the same host in both orders and compare with the two-host case.
-
-**Design hunt, usage.**
-
-The same split continues in server usage/readings.rs account and project. If any credential works, a rejected sibling for the same account disappears. If none work, the first non-pending source wins in locator order. project skips every bound source. An expired and a denied directory for one account can therefore change the operator's advice when renamed. Decide explicitly in the worker how to aggregate a host's sources into serviceability and separate actionable problems. Preserve the intended one account per host and suppress unused defaults. Do not expose paths to make this work. Whether a redundant bad login should be shown is a product choice. The current ordering dependency is definite.
-
-## USE-008 - Open account details close on clock updates
-
-**Defect hunt, usage.**
-
-*Native details close on ordinary clock updates*
-
-High confidence. crates/shepr-gui/src/main.rs calls usage::relocate when the account list is replaced. For an account without identity, relocate requires equality of the entire old and new lists. Reading equality includes minute. Even a missing login has that clock, and a change to an unrelated host also breaks equality.
-
-Open the details promised by docs/layout.md for a reply-only Claude account or a missing login just before a minute changes. The next clock update clears usage_detail without a close action. The same check can drop a click between rendering and dispatch. Preserve selection for an unambiguous host and provider when only time or unrelated rows changed. Keep refusing ambiguous replacements.
-
-**Hygiene hunt, usage.**
-
-- Account labels deliberately depend on connected membership. name_accounts counts even hidden
-  Missing and Pending rows, so a single visible account can acquire a host suffix or change
-  words when invisible peers appear. Verified and unidentified accounts can share that name
-  space. The 16-word table and repeated " ash" fallback can grow long for many same-host
-  unknowns. TUI fit truncates a provider by byte index 2, safe only for today's ASCII names, and
-  narrow rows may cut off the distinguishing suffix. GUI relocate keeps an unidentified details
-  card only while the entire account vector is equal, including unrelated minute ticks. A
-  reply-only login card can close on the next minute without any actual login change. Preserve
-  conservative identity checks, but separate presentation time from membership and consider a
-  host-local ephemeral selection id. Test hidden peers, more than 16 collisions, narrow widths
-  and an unrelated clock tick. A purely visual label must never become a merge key.
-
-## USE-010 - Invalid percentages are handled differently per provider
-
-**Defect hunt, usage.**
-
-*agy can turn an invalid fraction into a confident percentage*
-
-High confidence in the conversion. In crates/shepr-usage/src/agy.rs decode clamps remaining_fraction to 0 through 1. The quota_families_and_managed_accounts fixture even includes 1.2. That becomes 100% remaining. A negative value becomes a red or amber 0%. A bucket with a missing fraction disappears entirely, taking its known reset with it. With no other usable bucket the whole result becomes a probe error.
-
-This conflicts with the unknown percentage presentation in docs/web.md and the row per limit in docs/layout.md. Preserve valid bucket dimensions with an optional percentage and reject out-of-range values as unknown, as server remaining does for Claude and Codex. I did not verify which malformed values a live CLI can emit.
-
-**Hygiene hunt, usage.**
-
-- claude_api::percent and codex_api::window accept any finite percentage and server
-  readings::remaining rejects out-of-range values. ReplyLimits::record refuses fractions outside
-  0..1, while agy::decode clamps them into plausible full or empty readings, drops buckets with
-  no fraction, then server readings::agy converts left to used and back. The agy test includes
-  1.2. Choose explicit per-provider exception rules and convert once to a checked remaining
-  percentage. Test negative, over-full, missing, rounding at the low threshold and a bucket with
-  only reset data. An unsupported Claude limits array full of malformed entries currently counts
-  as a successful empty withdrawal, while a bad Codex group list without plan fails and a plan
-  alone succeeds. Distinguish explicit withdrawal from schema failure with fixtures for each.
-
-**Design hunt, usage.**
-
-*Percentages have direction, units and bounds*
-
-Claude direct percent and legacy utilization and Codex used_percent are finite f64 values. Server remaining rejects values outside 0 through 100, subtracts from 100 and rounds. Claude stream utilization is a used fraction checked against 0 through 1. agy remaining_fraction is clamped, multiplied by 100, then server agy subtracts from 100 just to call remaining which subtracts again. An agy value of 1.2 yields a confident 100 and a negative value yields zero. The agy quota_families_and_managed_accounts fixture includes 1.2 but checks family and time. Other adapters reject out-of-range evidence. Whether agy saturation is intended is uncertain.
-
-Use named constructors from used percent, used fraction and remaining fraction, with a bounded RemainingPercent and one rounding rule. Document and test saturation explicitly if agy requires it. Otherwise return unknown for invalid evidence. Preserve real zero. Carry the bounded value through shepr-protocol/src/usage.rs Window, shepr-client/src/usage/summary.rs Figure and shepr-api/src/schema/master.rs Limit with checked deserialization. GUI details currently clamps the bar to 100 while printing the raw number. Test half points, zero, absent and invalid inputs.
-
-## USE-011 - The remembered source list can write a file it later refuses
-
-**Defect hunt, usage.**
-
-*The remembered source writer can publish a file its reader refuses*
-
-High confidence, unusual input. In crates/shepr-usage/src/registry.rs encode caps the count at 64 but never checks the pretty JSON byte length. load rejects more than 65536 bytes. For instance, 64 absolute UTF-8 paths of 1024 bytes already reach the byte limit before keys, punctuation and whitespace. The writer can report success and the next launch lose every remembered source. A later discovery can replace the unreadable registry with a partial set. Enforce the same byte budget during encoding and report omissions.
-
-There is a second count race. Worker::registry_loaded extends any sources discovered during loading with the full disk set without applying the cap to the union, then saves the sorted prefix if discoveries were pending. A newly seen path sorting last can be dropped from disk immediately. Decide admission once for memory and disk.
-
-**Hygiene hunt, usage.**
-
-- registry.rs encode enforces 64 entries but no byte limit. Sixty-four paths of 1100 ASCII bytes
-  already exceed load's 64 KiB before JSON overhead. A successful write can be refused on
-  restart. Non-UTF-8 entries consume in-memory slots but disappear on disk. A version-1 document
-  with missing or non-array sources silently loads empty, malformed rows are discarded, and
-  serialization failure falls back to a newline. Use a bounded typed codec whose successful
-  output always reloads, propagate serialization errors and count omitted entries. Test escaped
-  paths, byte limits, non-UTF-8 and wrong shape. The existing foreign-version test does not
-  cover missing sources.
-- worker.rs apply_sources admits the first 64 remembered entries, with no replacement for old
-  but still existing ones. registry_loaded extends that set with up to another 64 after
-  asynchronous startup, then encode takes the first sorted 64. Which entries survive depends on
-  load timing. A missing remembered file removes it immediately, even during a transient
-  replacement. The server module says every agent directory is remembered. Define one bounded
-  merge and eviction rule with an explicit missing-file policy, and test both load orders with a
-  full registry.
-
-**Design hunt, usage.**
-
-Worker::apply_sources checks MAX_REMEMBERED_SOURCES on insert. registry_loaded extends with another independently capped set after discovery may already have inserted entries. registry::encode takes the first 64 in sorted order after filtering non-UTF-8, so the persisted winners can differ from memory. Worse, load rejects more than 64 KiB but encode has no byte bound. Enough long absolute paths produce a successful write that the same build will reject entirely next launch. Use one bounded collection with deterministic merge precedence and a serialized byte budget. Test a delayed load with overlapping and disjoint live discoveries and a round trip with long paths. Keep live discovery independent of persistence admission.
 
 ## USE-013 - The agy login copy assumes its grant does not rotate
 

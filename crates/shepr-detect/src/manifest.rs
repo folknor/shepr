@@ -1606,8 +1606,11 @@ fn current_codex_prompt_start(content: &str) -> Option<usize> {
 }
 
 /// Match the live cursor row to the current composer, never a transcript
-/// marker. The caller checks the cells from the input column to the margin.
-pub fn agent_prompt_row(agent: Agent, screen: &str) -> Option<usize> {
+/// marker. The caller checks that the cells from the input column to the
+/// margin are blank or faint. `fill_end` is the first row below the cursor
+/// outside the background fill its row has, if it has one.
+pub fn agent_prompt_row(agent: Agent, screen: &str, fill_end: Option<usize>) -> Option<usize> {
+    let row_at = |start: usize| screen[..start].bytes().filter(|&b| b == b'\n').count();
     let start = match agent {
         Agent::Claude => {
             let body = claude_prompt_box_body(screen)?;
@@ -1621,10 +1624,30 @@ pub fn agent_prompt_row(agent: Agent, screen: &str) -> Option<usize> {
         }
         Agent::Codex => {
             let start = current_codex_prompt_start(screen)?;
-            if screen[start..]
-                .lines()
-                .nth(1)
-                .is_some_and(|line| !line.trim().is_empty())
+            let mut below = screen[start..].lines();
+            let hint = below.next()?.trim_start_matches('\u{203a}').trim();
+            // Blank draft lines can precede more text, and nothing in the
+            // text tells a draft from the footer Codex keeps below its
+            // composer. The composer ends with its background fill or, where
+            // it has none, with a rule from the first column (draft lines are
+            // indented). Trust either end only beside the hint Codex draws in
+            // an empty composer: a clipped draft can hide its text. Without a
+            // visible end any later text could be a draft, which leaves Enter
+            // to the owner.
+            let ruled = below
+                .clone()
+                .next()
+                .is_some_and(|line| line.starts_with('\u{2500}') && is_horizontal_rule(line));
+            let composer = if hint.is_empty() {
+                None
+            } else if ruled {
+                Some(0)
+            } else {
+                fill_end.map(|end| end.saturating_sub(row_at(start) + 1))
+            };
+            if below
+                .take(composer.unwrap_or(usize::MAX))
+                .any(|line| !line.trim().is_empty())
             {
                 return None;
             }
@@ -1632,7 +1655,7 @@ pub fn agent_prompt_row(agent: Agent, screen: &str) -> Option<usize> {
         }
         _ => return None,
     };
-    Some(screen[..start].bytes().filter(|&b| b == b'\n').count())
+    Some(row_at(start))
 }
 
 fn codex_prompt_line(line: &str) -> bool {

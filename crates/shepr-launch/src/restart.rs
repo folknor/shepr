@@ -6,6 +6,7 @@
 //! client's Restart entry for it stops it by the same conditional stop.
 
 use crate::limits::MAX_RESTART_OFFERS;
+use crate::local_server::LaunchError;
 use crate::stop::ServerStopError;
 
 /// How a conditional stop ended when it did not fail.
@@ -24,6 +25,8 @@ pub enum StopOutcome {
 pub enum RestartResult {
     /// No server of another build was found.
     NotNeeded,
+    /// The initial probe or a probe after a boot change failed.
+    ObservationFailed(LaunchError),
     /// There was no terminal to ask on, so the server was left running.
     NoTerminal,
     /// The operator kept the server running.
@@ -48,16 +51,18 @@ impl RestartResult {
     /// most [`MAX_RESTART_OFFERS`] times in all.
     ///
     /// `decide` is absent when there is no terminal on which to ask. `observe`
-    /// returns `None` when no server answers; a present server that
+    /// returns `Ok(None)` for absence; a present server that
     /// `restartable` rejects is a replacement that does not need this offer.
     pub fn offer<S>(
         decide: Option<&mut dyn FnMut(&S) -> RestartDecision>,
-        mut observe: impl FnMut() -> Option<S>,
+        mut observe: impl FnMut() -> Result<Option<S>, LaunchError>,
         mut restartable: impl FnMut(&S) -> bool,
         mut stop: impl FnMut(&S) -> Result<StopOutcome, ServerStopError>,
     ) -> Self {
-        let Some(mut server) = observe().filter(|server| restartable(server)) else {
-            return Self::NotNeeded;
+        let mut server = match observe() {
+            Ok(Some(server)) if restartable(&server) => server,
+            Ok(_) => return Self::NotNeeded,
+            Err(error) => return Self::ObservationFailed(error),
         };
         let Some(decide) = decide else {
             return Self::NoTerminal;
@@ -72,8 +77,10 @@ impl RestartResult {
                 Ok(StopOutcome::NoServer) => return Self::NoServer,
                 Err(error) => return Self::Failed(error),
                 Ok(StopOutcome::BootChanged) => {
-                    let Some(next) = observe() else {
-                        return Self::NoServer;
+                    let next = match observe() {
+                        Ok(Some(next)) => next,
+                        Ok(None) => return Self::NoServer,
+                        Err(error) => return Self::ObservationFailed(error),
                     };
                     if !restartable(&next) || offer == MAX_RESTART_OFFERS {
                         return Self::OccupantChanged;
@@ -91,4 +98,36 @@ impl RestartResult {
 pub enum RestartDecision {
     Restart,
     Keep,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_observation_before_or_after_a_boot_change_preserves_the_error() {
+        for initial in [None, Some(1)] {
+            let mut first = initial;
+            let mut stops = 0;
+            let result = RestartResult::offer(
+                Some(&mut |_: &i32| RestartDecision::Restart),
+                || {
+                    first
+                        .take()
+                        .map(Some)
+                        .ok_or_else(|| LaunchError::Io(std::io::ErrorKind::TimedOut.into()))
+                },
+                |_| true,
+                |_| {
+                    stops += 1;
+                    Ok(StopOutcome::BootChanged)
+                },
+            );
+            assert_eq!(stops, usize::from(initial.is_some()));
+            assert!(matches!(
+                result,
+                RestartResult::ObservationFailed(error) if error.kind() == std::io::ErrorKind::TimedOut
+            ));
+        }
+    }
 }

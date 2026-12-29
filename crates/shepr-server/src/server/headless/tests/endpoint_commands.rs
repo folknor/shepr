@@ -500,6 +500,61 @@ async fn interrupt_refuses_a_changed_focus_or_a_pane_waiting_for_resume() {
     shutdown_test_runtimes(&mut server);
 }
 
+/// The worker may have recorded the order before it went away, so the answer
+/// must not read as proof that nothing was sent.
+#[tokio::test]
+async fn a_master_worker_that_vanishes_does_not_refuse_the_order() {
+    use shepr_protocol::command::{EndpointReply, MasterMessage};
+    let mut server = test_headless_server();
+    server
+        .app
+        .test_state_mut()
+        .test_set_workspaces(vec![shepr_mux::workspace::Workspace::test_new("endpoint")]);
+    let mut orders = server.app.test_vanishing_master();
+    let (control, _render) = connect_matching_test_shell(&mut server, 41);
+    let _snapshot = client_shell_snapshot(&control);
+    let order = shepr_api::schema::master::Command::Say {
+        id: "chat".into(),
+        revision: 0,
+        accounts: vec![],
+        text: "order".into(),
+    };
+    server.handle_client_shell_endpoint_request(
+        ClientId::test_new(41),
+        server.client_shell_boot_id.clone(),
+        shepr_protocol::RequestId::allocate(),
+        EndpointCommand::Master(MasterMessage {
+            id: 7,
+            body: serde_json::to_string(&order).expect("order"),
+        }),
+    );
+    drop(orders.try_recv().expect("the worker took the order"));
+    let done = tokio::time::timeout(Duration::from_secs(5), server.completions.1.recv())
+        .await
+        .expect("completion deadline")
+        .expect("completion");
+    server.finish_completion(done);
+    server.release_endpoint_replies(ReleaseMode::WithinBudget);
+    let ServerMessage::ClientShellEndpointResponse {
+        result: Ok(EndpointReply::Master(answer)),
+        ..
+    } = read_server_message(
+        control
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Master reply"),
+    )
+    else {
+        panic!("expected a Master reply");
+    };
+    assert_eq!(answer.id, 7);
+    let error: shepr_api::schema::ErrorResponse =
+        serde_json::from_str(&answer.body).expect("an error answer");
+    assert_eq!(
+        error.error.code,
+        shepr_api::error::ApiErrorCode::ServerUnavailable
+    );
+}
+
 #[tokio::test]
 async fn background_master_request_rejects_other_methods_without_selecting_a_pane() {
     use shepr_protocol::command::{EndpointReply, MasterMessage};

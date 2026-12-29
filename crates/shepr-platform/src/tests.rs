@@ -536,7 +536,8 @@ fn session_members_are_found_without_the_leader_and_signalled_by_handle() {
         let members = session_members(
             SessionId::of_leader(Pid::new(leader).expect("session leader")),
             || false,
-        );
+        )
+        .handles;
         if !members.is_empty() || Instant::now() >= deadline {
             break members;
         }
@@ -568,7 +569,8 @@ fn session_members_are_withheld_when_a_reaped_leaders_pid_is_held_again() {
         let members = session_members(
             SessionId::of_leader(Pid::new(leader).expect("session leader")),
             || false,
-        );
+        )
+        .handles;
         if !members.is_empty() || Instant::now() >= deadline {
             break members;
         }
@@ -582,6 +584,7 @@ fn session_members_are_withheld_when_a_reaped_leaders_pid_is_held_again() {
             SessionId::of_leader(Pid::new(leader).expect("session leader")),
             || true,
         )
+        .handles
         .is_empty()
     );
     child.kill().expect("kill session leader");

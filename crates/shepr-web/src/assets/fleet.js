@@ -2,6 +2,7 @@
 // selecting another pane, and hiding the page all release takeover.
 export function fleet(root, send, record, cancel, review) {
   let machines = [], visible = false, blocked = false, serial = 0;
+  let unavailable = "";
   let view = null, active = false, correction = null;
   const pending = new Map();
   const drafts = new Map();
@@ -36,7 +37,7 @@ export function fleet(root, send, record, cancel, review) {
   function renderList() {
     const panes = machines.flatMap(m => m.panes);
     const count = panes.filter(p => p.state === 'blocked').length;
-    totals.textContent = machines.length ? panes.length + (panes.length === 1 ? ' pane' : ' panes') : 'Connecting...';
+    totals.textContent = machines.length ? panes.length + (panes.length === 1 ? ' pane' : ' panes') : unavailable || 'Connecting...';
     filter.textContent = 'Blocked (' + count + ')';
     filter.setAttribute('aria-pressed', String(blocked));
     list.replaceChildren();
@@ -333,6 +334,11 @@ export function fleet(root, send, record, cancel, review) {
       if (visible) renderList();
       return;
     }
+    if (msg.op === 'unavailable') {
+      unavailable = msg.error;
+      renderList();
+      return;
+    }
     if (msg.op === 'error' && !msg.view) {
       warning.textContent = msg.error;
       return;
@@ -397,6 +403,6 @@ export function fleet(root, send, record, cancel, review) {
     connections: () => new Map(machines.map(m => [m.label, {boot:m.boot, connection:m.connection}])),
     show() { if (view && !view.verified) close(); visible = true; renderList(); },
     hide() { visible = false; close(); },
-    offline() { serial++; close(); machines = []; renderList(); }
+    offline() { unavailable = ""; serial++; close(); machines = []; renderList(); }
   };
 }

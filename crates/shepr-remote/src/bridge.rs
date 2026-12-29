@@ -403,7 +403,14 @@ fn bridge_connection(
             kill_child(&mut child, "ssh bridge");
             break (child.wait(), false);
         }
-        if upload.client_closed() || upload.failed() || download_done.load(Ordering::Acquire) {
+        // ended() signals before shutting down the socket. A full stdin
+        // pipe can prevent upload from ever reading that EOF. Give ssh the
+        // usual grace to exit with its own diagnostic before killing it.
+        if diagnose_end.load(Ordering::Acquire)
+            || upload.client_closed()
+            || upload.failed()
+            || download_done.load(Ordering::Acquire)
+        {
             upload_stop.cancel();
             // clock-io-ok: grace begins when client or pipe IO first stops.
             let stopped_at = stopped_at.get_or_insert_with(Instant::now);
@@ -451,6 +458,11 @@ fn bridge_connection(
             &stderr,
             established_session,
         ));
+    }
+    // A forced kill after the owner ended has no ssh exit diagnostic.
+    // Let ended() retain the protocol failure that prompted shutdown.
+    if !child_exited && diagnose_end.load(Ordering::Acquire) {
+        return Ok(());
     }
     if !stopping && !client_closed {
         upload_result.map_err(|err| {

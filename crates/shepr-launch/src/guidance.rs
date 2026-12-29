@@ -360,15 +360,21 @@ pub fn remote_install_not_ready(target: &impl std::fmt::Display, rejection: &str
     )
 }
 
+pub const RESTART_RESTORE: [&str; 2] = [
+    "The saved layout is restored with fresh shells for terminals.",
+    "For each agent, choose Resume (New shell if unknown) or Close pane.",
+];
+
 pub fn local_offer(status: &crate::status::RuntimeStatus) -> String {
     format!(
         "shepr: the local shepr server is a different build (server build {}, boot {}, this shepr build {}).\n\
          Restarting it stops that server, which ends every pane process it hosts.\n\
-         The saved layout is restored with fresh shells, and agents are resumed where they can be.\n\
+         {}\n\
          Restart it now? [y/N] ",
         status.build_id,
         status.boot_id,
-        shepr_protocol::BUILD_ID
+        shepr_protocol::BUILD_ID,
+        RESTART_RESTORE.join("\n")
     )
 }
 
@@ -378,6 +384,9 @@ pub fn local_offer(status: &crate::status::RuntimeStatus) -> String {
 pub fn local_notice(local: &crate::restart::RestartResult) -> Option<String> {
     match local {
         crate::restart::RestartResult::NotNeeded | crate::restart::RestartResult::NoTerminal | crate::restart::RestartResult::Declined => None,
+        crate::restart::RestartResult::ObservationFailed(error) => Some(format!(
+            "shepr: could not check the local server for a restart: {error}"
+        )),
         crate::restart::RestartResult::Stopped => Some(
             "shepr: stopped the local server of a different build; one of this build starts now."
                 .to_owned(),
