@@ -9,6 +9,7 @@ const originalEnvironment = {
   SHEPR_BUILD_PROFILE: process.env.SHEPR_BUILD_PROFILE,
   SHEPR_PANE_ID: process.env.SHEPR_PANE_ID,
   SHEPR_SOCKET_PATH: process.env.SHEPR_SOCKET_PATH,
+  HRAFNAR_WORKER_RUN: process.env.HRAFNAR_WORKER_RUN,
 };
 
 const originalArgv = process.argv;
@@ -54,6 +55,7 @@ beforeEach(() => {
   process.env.SHEPR_ENV = "1";
   process.env.SHEPR_SOCKET_PATH = "test.sock";
   process.env.SHEPR_PANE_ID = "test:p1";
+  delete process.env.HRAFNAR_WORKER_RUN;
 });
 
 afterEach(() => {
@@ -72,6 +74,13 @@ async function loadPlugin() {
   const { SheprAgentStatePlugin } = await import(`./shepr-agent-state.js?test=${importCounter}`);
   return SheprAgentStatePlugin();
 }
+
+test("stays passive in a hrafnar worker", async () => {
+  process.env.HRAFNAR_WORKER_RUN = "";
+  expect(await loadPlugin()).not.toEqual({});
+  process.env.HRAFNAR_WORKER_RUN = "997b4fcc-f9a3-438c-9efb-ae73263d7236";
+  expect(await loadPlugin()).toEqual({});
+});
 
 test("reports session IDs from info.id and sessionID payloads", async () => {
   const plugin = await loadPlugin();

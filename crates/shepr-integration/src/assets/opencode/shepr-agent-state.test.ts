@@ -5,6 +5,7 @@ import { restoreEnvironment, saveEnvironment } from "../../bun_test_support.ts";
 const originalArgv = process.argv;
 const originalEnvironment = saveEnvironment([
   "SHEPR_ENV", "SHEPR_BUILD_PROFILE", "SHEPR_SOCKET_PATH", "SHEPR_PANE_ID",
+  "HRAFNAR_WORKER_RUN",
 ]);
 afterEach(() => {
   process.argv = originalArgv;
@@ -59,6 +60,7 @@ beforeEach(() => {
   process.env.SHEPR_ENV = "1";
   process.env.SHEPR_SOCKET_PATH = "test.sock";
   process.env.SHEPR_PANE_ID = "test:p1";
+  delete process.env.HRAFNAR_WORKER_RUN;
 });
 
 async function loadPlugin() {
@@ -70,6 +72,13 @@ async function loadPlugin() {
 function waitForNextRequest(): Promise<void> {
   return new Promise((resolve) => requestWaiters.push(resolve));
 }
+
+test("stays passive in a hrafnar worker", async () => {
+  process.env.HRAFNAR_WORKER_RUN = "";
+  expect(await loadPlugin()).not.toEqual({});
+  process.env.HRAFNAR_WORKER_RUN = "997b4fcc-f9a3-438c-9efb-ae73263d7236";
+  expect(await loadPlugin()).toEqual({});
+});
 
 test("serializes lifecycle reports", async () => {
   autoAcknowledge = false;

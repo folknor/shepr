@@ -335,7 +335,7 @@ env_vocabulary! {
         /// `OMPCODE`: an outer omp session's marker, removed from panes.
         Ompcode => "OMPCODE", PaneEnvPolicy::AgentSession,
         /// `HRAFNAR_WORKER_RUN`: marks a harness run by hrafnar, removed from
-        /// panes because the Claude hooks report nothing under it. A server
+        /// panes because every shipped hook reports nothing under it. A server
         /// started from inside such a run must not silence its panes' agents.
         HrafnarWorkerRun => "HRAFNAR_WORKER_RUN", PaneEnvPolicy::Scrubbed,
     }

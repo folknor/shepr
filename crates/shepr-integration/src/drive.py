@@ -45,10 +45,7 @@ def receipt(event):
 
 def main():
     env = os.environ
-    # A hrafnar worker inherits the pane variables but is not the pane's agent.
-    # `claude -p` waits for this hook, so an accepted offer would hold its turn.
     if (env.get("SHEPR_BUILD_PROFILE") != sys.argv[1] or env.get("SHEPR_ENV") != "1"
-            or env.get("HRAFNAR_WORKER_RUN")
             or env.get("CLAUDE_JOB_DIR") or "CURSOR_VERSION" in env
             or env.get("CLAUDE_CODE_SESSION_KIND") in ("bg", "daemon", "daemon-worker")):
         return

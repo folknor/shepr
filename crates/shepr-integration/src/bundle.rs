@@ -1,7 +1,8 @@
 //! The generator of the bundled hook assets.
 //!
 //! Every asset reports to the server socket in one envelope: the pane gate
-//! (a release pane of a shepr server, with a socket and a pane id), one JSON
+//! (a release pane of a shepr server, with a socket and a pane id, and not a
+//! worker hrafnar runs inside it), one JSON
 //! request line whose `id` is `<source>:<seq>`, the method and parameter
 //! names, the action vocabulary, the descriptor's source, and a
 //! bounded wait on the socket. Those facts live here and in the agent
@@ -373,6 +374,7 @@ fn common_facts(spec: &AssetSpec) -> Vec<(&'static str, String)> {
         ("ENV_MARKER_VALUE", SHEPR_ENV_IN_PANE.to_owned()),
         ("ENV_SOCKET", EnvVar::SheprSocketPath.name().to_owned()),
         ("ENV_PANE", ChildEnv::SheprPaneId.name().to_owned()),
+        ("ENV_WORKER", ChildEnv::HrafnarWorkerRun.name().to_owned()),
         ("STATES_JS", format!("{{ {} }}", states.join(", "))),
         ("STATE_UNION", quoted(&state_names).join(" | ")),
         ("EVENTS_BY_ACTION", by_action),
@@ -569,6 +571,7 @@ fn hook_assets_share_one_envelope() {
         EnvVar::SheprBuildProfile.name(),
         EnvVar::SheprSocketPath.name(),
         ChildEnv::SheprPaneId.name(),
+        ChildEnv::HrafnarWorkerRun.name(),
         "createConnection",
         "net.connect",
         "socket.create_connection",

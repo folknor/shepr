@@ -6,6 +6,11 @@ import socket
 import sys
 import uuid
 
+# A hrafnar worker inherits the pane variables but is not the pane's agent.
+# `claude -p` waits for its Stop hook, so an accepted offer would hold its turn.
+if os.environ.get("HRAFNAR_WORKER_RUN"):
+    sys.exit(0)
+
 EVENT_BYTES = 4 * 1024 * 1024
 # The longest request line the server reads, MAX_INITIAL_REQUEST_BYTES.
 REQUEST_BYTES = 1024 * 1024

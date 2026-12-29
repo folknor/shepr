@@ -23,6 +23,9 @@ esac
 [ "${SHEPR_ENV:-}" = "1" ] || finish
 [ -n "${SHEPR_SOCKET_PATH:-}" ] || finish
 [ -n "${SHEPR_PANE_ID:-}" ] || finish
+# hrafnar sets this in every harness it runs. Such a worker inherits the pane
+# variables but is not the pane's agent, and must not report as it.
+[ -z "${HRAFNAR_WORKER_RUN:-}" ] || finish
 # A Claude background session (`/fork`, `/bg`, agent view) is its own process
 # under Claude's supervisor, never the pane's process, yet its environment is
 # built from the dispatching shell's and can carry the pane variables above.
@@ -33,10 +36,6 @@ esac
 case "${CLAUDE_CODE_SESSION_KIND:-}" in
   bg | daemon | daemon-worker) finish ;;
 esac
-# hrafnar sets this in every harness it runs. Such a worker inherits the pane
-# variables but is not the pane's agent, and each follow-up to it starts as
-# `resume`, which would replace the session of the pane's own agent.
-[ -z "${HRAFNAR_WORKER_RUN:-}" ] || finish
 command -v python3 >/dev/null 2>&1 || finish
 
 # A python failure must not fail the hook: under `set -eu` it would exit

@@ -8,7 +8,3 @@
 case "${CLAUDE_CODE_SESSION_KIND:-}" in
   bg | daemon | daemon-worker) finish ;;
 esac
-# hrafnar sets this in every harness it runs. Such a worker inherits the pane
-# variables but is not the pane's agent, and each follow-up to it starts as
-# `resume`, which would replace the session of the pane's own agent.
-[ -z "${HRAFNAR_WORKER_RUN:-}" ] || finish

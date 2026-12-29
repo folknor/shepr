@@ -28,6 +28,9 @@ esac
 [ "${SHEPR_ENV:-}" = "1" ] || finish
 [ -n "${SHEPR_SOCKET_PATH:-}" ] || finish
 [ -n "${SHEPR_PANE_ID:-}" ] || finish
+# hrafnar sets this in every harness it runs. Such a worker inherits the pane
+# variables but is not the pane's agent, and must not report as it.
+[ -z "${HRAFNAR_WORKER_RUN:-}" ] || finish
 command -v python3 >/dev/null 2>&1 || finish
 
 # A python failure must not fail the hook: under `set -eu` it would exit

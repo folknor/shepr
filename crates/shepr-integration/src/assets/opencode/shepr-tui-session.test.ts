@@ -22,6 +22,7 @@ const SOCKET_WAIT_MS = Number(assetTiming(TUI_SOURCE, "SOCKET_WAIT_MS"));
 const SELECTION_RETRY_DELAYS_MS: number[] = JSON.parse(assetTiming(TUI_SOURCE, "SELECTION_RETRY_DELAYS_MS"));
 const originalEnvironment = saveEnvironment([
   "SHEPR_ENV", "SHEPR_BUILD_PROFILE", "SHEPR_SOCKET_PATH", "SHEPR_PANE_ID",
+  "HRAFNAR_WORKER_RUN",
 ]);
 
 const requests: unknown[] = [];
@@ -82,6 +83,7 @@ beforeEach(() => {
   process.env.SHEPR_ENV = "1";
   process.env.SHEPR_SOCKET_PATH = "test.sock";
   process.env.SHEPR_PANE_ID = "test:p1";
+  delete process.env.HRAFNAR_WORKER_RUN;
 });
 
 afterEach(async () => {
@@ -237,6 +239,28 @@ async function settle<T>(report: Promise<T>, limitMs = 30_000): Promise<T> {
 async function flushReports(): Promise<void> {
   await flushMicrotasks(16);
 }
+
+test("stays passive in a hrafnar worker", async () => {
+  process.env.HRAFNAR_WORKER_RUN = "997b4fcc-f9a3-438c-9efb-ae73263d7236";
+  const plugin = await loadPlugin();
+  const tui = fakeApi();
+  tui.addSession({ id: "session-a" });
+  await plugin.tui(tui.api);
+  tui.select("session-a");
+  await advanceTimers(10 * ROUTE_POLL_INTERVAL_MS);
+  expect(await plugin.setup(v2Api().api)).toBeUndefined();
+  await flushReports();
+  expect(requests).toEqual([]);
+
+  // An empty marker is no marker.
+  process.env.HRAFNAR_WORKER_RUN = "";
+  const pane = fakeApi();
+  pane.addSession({ id: "session-b" });
+  await plugin.tui(pane.api);
+  const dispatched = waitForNextRequest();
+  pane.select("session-b");
+  expect(await settle(dispatched)).toHaveLength(1);
+});
 
 test("reports a root session when only the local route changes", async () => {
   const plugin = await loadPlugin();

@@ -24,6 +24,9 @@ trap 'finish' HUP INT TERM
 [ "${@ENV_MARKER@:-}" = "@ENV_MARKER_VALUE@" ] || finish
 [ -n "${@ENV_SOCKET@:-}" ] || finish
 [ -n "${@ENV_PANE@:-}" ] || finish
+# hrafnar sets this in every harness it runs. Such a worker inherits the pane
+# variables but is not the pane's agent, and must not report as it.
+[ -z "${@ENV_WORKER@:-}" ] || finish
 @SHELL_GATE@
 command -v python3 >/dev/null 2>&1 || finish
 

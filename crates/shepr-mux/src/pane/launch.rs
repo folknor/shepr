@@ -161,6 +161,7 @@ mod tests {
         let inherited = [
             ("SHEPR_TEST_UNREGISTERED".into(), "inherited".into()),
             ("SSH_AUTH_SOCK".into(), "/fixture/runtime/agent.sock".into()),
+            ("HRAFNAR_WORKER_RUN".into(), "inherited".into()),
         ]
         .into_iter()
         .collect();
@@ -196,6 +197,8 @@ mod tests {
                 ),
             }
         }
+        // Stated apart from the registry: every hook is silent under it.
+        assert!(command.get_env("HRAFNAR_WORKER_RUN").is_none());
         assert_eq!(
             command.get_env("SHEPR_TEST_UNREGISTERED"),
             Some(std::ffi::OsStr::new("inherited")),

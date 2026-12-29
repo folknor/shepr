@@ -15,10 +15,12 @@ const METHOD_STATE = "pane.report_agent";
 const START = { startup: "startup", resume: "resume", select: "select" };
 const SOCKET_WAIT_MS = 500;
 
-// Only a release pane of a shepr server has anything to report to, and the
+// Only a release pane of a shepr server has anything to report to. A worker
+// hrafnar runs inherits the pane variables but is not the pane's agent. The
 // agent's own decoder can stand the extension down further.
 function enabled() {
   return (
+    !process.env.HRAFNAR_WORKER_RUN &&
     process.env.SHEPR_BUILD_PROFILE === "release" &&
     SHEPR_ENV === "1" &&
     !!socketPath &&

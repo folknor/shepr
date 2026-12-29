@@ -21,6 +21,7 @@ const originalEnvironment = {
   SHEPR_PANE_ID: process.env.SHEPR_PANE_ID,
   SHEPR_SOCKET_PATH: process.env.SHEPR_SOCKET_PATH,
   OMPCODE: process.env.OMPCODE,
+  HRAFNAR_WORKER_RUN: process.env.HRAFNAR_WORKER_RUN,
 };
 
 let server: Server | undefined;
@@ -87,8 +88,10 @@ function createExtensionHarness() {
 }
 
 function configureIntegrationEnvironment(recordingSocketPath: string) {
-  // Tests may run inside an OMP shell; nested-session cases opt in explicitly.
+  // Tests may run inside an OMP shell or a hrafnar worker; the cases about
+  // those opt in explicitly.
   delete process.env.OMPCODE;
+  delete process.env.HRAFNAR_WORKER_RUN;
   process.env.SHEPR_BUILD_PROFILE = "release";
   process.env.SHEPR_ENV = "1";
   process.env.SHEPR_SOCKET_PATH = recordingSocketPath;
@@ -138,6 +141,22 @@ test("OpenCode stays disabled without the Shepr socket environment", async () =>
 });
 
 for (const integration of integrations) {
+  test(`${integration.name} stays passive in a hrafnar worker`, async () => {
+    await startRecordingServer(
+      `${integration.name.toLowerCase().replaceAll(" ", "-")}-worker`,
+    );
+    const { default: install } = await importFresh(integration.modulePath);
+    process.env.HRAFNAR_WORKER_RUN = "";
+    const pane = createExtensionHarness();
+    install(pane.pi);
+    expect(pane.handlers.size).toBeGreaterThan(0);
+
+    process.env.HRAFNAR_WORKER_RUN = "997b4fcc-f9a3-438c-9efb-ae73263d7236";
+    const worker = createExtensionHarness();
+    install(worker.pi);
+    expect(worker.handlers.size).toBe(0);
+  });
+
   test(`${integration.name} reload preserves working state without a new session report`, async () => {
     const requests = await startRecordingServer(
       integration.name.toLowerCase().replaceAll(" ", "-"),

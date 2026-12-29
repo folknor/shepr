@@ -457,14 +457,16 @@ impl App {
             session.codex_turn(report)?;
             return Ok(ResponseResult::Ok {});
         }
-        let claude = current
-            .as_ref()
-            .filter(|(agent, _)| *agent == Agent::Claude)
-            .map(|(_, id)| id);
-        let launched = known
-            .filter(|s| s.agent == Agent::Claude && s.launch != DriveLaunch::Existing)
-            .and_then(|s| s.id.as_ref());
-        if !report.valid_identity() || claude.or(launched) != Some(&report.session) {
+        // The launch names the session only while no agent has reported one,
+        // as in dev. Once another agent owns the pane, a late Stop from the
+        // launched Claude must not open a delivery.
+        let expected = match current.as_ref() {
+            Some((agent, id)) => (*agent == Agent::Claude).then_some(id),
+            None => known
+                .filter(|s| s.agent == Agent::Claude && s.launch != DriveLaunch::Existing)
+                .and_then(|s| s.id.as_ref()),
+        };
+        if !report.valid_identity() || expected != Some(&report.session) {
             return Err(invalid("unconfirmed Claude session"));
         }
         let session = self
@@ -1074,6 +1076,50 @@ exec(sys.argv.pop(1))
             panic!("expected drive status")
         };
         assert_eq!(status.offer.as_deref(), Some("offer"));
+    }
+
+    #[tokio::test]
+    async fn a_late_stop_from_a_launched_claude_is_refused_once_another_agent_owns_the_pane() {
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+        let pane = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        let public = app.state.pane(pane).expect("pane").public_id().to_string();
+        app.insert_test_runtime(
+            pane,
+            shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b""),
+        );
+        let mut session = Session::new(Agent::Claude, Some("launched".into()));
+        session.launch = DriveLaunch::Started;
+        app.drive.0.insert(pane, session);
+        let stop = |offer: char, seq| DriveObservation {
+            pane_id: public.clone(),
+            source: "shepr:claude".into(),
+            session: "launched".into(),
+            offer: offer.to_string().repeat(32),
+            seq,
+            reply: None,
+            reply_omitted: false,
+            receipt: None,
+        };
+        app.drive_observe(stop('a', 1)).expect("unreported launch");
+
+        app.state
+            .terminal_mut(pane)
+            .set_detected_state(Some(Agent::Codex), shepr_agent::AgentState::Idle);
+        let report = serde_json::from_value(serde_json::json!({
+            "pane_id": public, "source": "shepr:codex",
+            "agent_session_id": "01a2b2f9-731d-7382-af7c-6d9f0c9193c5",
+            "session_start_source": "startup", "seq": 1,
+        }))
+        .expect("hook report");
+        app.handle_pane_report_agent_session(report)
+            .expect("reported");
+        assert_eq!(
+            app.drive_identity(pane).map(|(agent, _)| agent),
+            Some(Agent::Codex)
+        );
+        assert!(app.drive_observe(stop('b', 2)).is_err());
     }
 
     #[test]

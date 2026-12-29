@@ -93,7 +93,7 @@ with socket.socket(socket.AF_UNIX) as server:
     transcript = Path("transcript")
     transcript.write_bytes(line(row))
     for marker in ({"CURSOR_VERSION": ""}, {"CURSOR_VERSION": "1"},
-                   {"CLAUDE_JOB_DIR": "job"}, {"HRAFNAR_WORKER_RUN": "run"},
+                   {"CLAUDE_JOB_DIR": "job"}, {"HRAFNAR_WORKER_RUN": turn},
                    {"SHEPR_BUILD_PROFILE": "dev"},
                    {"SHEPR_ENV": ""}, *({"CLAUDE_CODE_SESSION_KIND": kind}
                                         for kind in ("bg", "daemon", "daemon-worker"))):
@@ -102,6 +102,9 @@ with socket.socket(socket.AF_UNIX) as server:
     excluded(claude, dict(stop, agent_id="child"))
     excluded(claude, dict(stop, padding="x" * (4 * 1048576)))
     exchange(claude, stop, task, wake=True)
+    env["HRAFNAR_WORKER_RUN"] = ""
+    exchange(claude, stop, task, wake=True)
+    del env["HRAFNAR_WORKER_RUN"]
     for reply in ("x" * 1048577, "\u00f8" * 530000, "\x01" * 180000):
         exchange(claude, dict(stop, last_assistant_message=reply), task, wake=True)
     surrogate = dict(stop, last_assistant_message="a\ud800b")
@@ -147,6 +150,10 @@ with socket.socket(socket.AF_UNIX) as server:
             excluded(codex, dict(event, **{key: identifier}))
         excluded(codex, {k: v for k, v in event.items() if k != key})
     excluded(codex, dict(event, client="auxiliary"))
+    excluded(codex, event, HRAFNAR_WORKER_RUN=turn)
+    env["HRAFNAR_WORKER_RUN"] = ""
+    exchange(codex, event, task)
+    del env["HRAFNAR_WORKER_RUN"]
     exchange(codex, event, task)
     exchange(codex, event, task, response=line({"id": "codex-turn", "error": {}}))
     exchange(codex, event, task, response=b"")

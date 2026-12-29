@@ -2285,6 +2285,82 @@ fn claude_hook_stays_silent_outside_the_panes_own_agent() {
     }
 }
 
+/// A worker hrafnar runs inherits the variables of the pane it was started in.
+/// No shell hook reports for one, whichever agent it is, and an empty marker
+/// silences none of them.
+#[test]
+fn no_shell_hook_reports_for_a_hrafnar_worker() {
+    let env = IsolatedEnv::new();
+    require_python3();
+    let base = unique_base(&env);
+    // Copilot registers its hook without an action. A state action takes a
+    // payload that names no event.
+    for (name, asset, action, event) in [
+        ("claude", CLAUDE_HOOK_ASSET, "session", "SessionStart"),
+        ("codex", CODEX_HOOK_ASSET, "session", "SessionStart"),
+        ("codex", CODEX_HOOK_ASSET, "working", ""),
+        ("codex", CODEX_HOOK_ASSET, "idle", ""),
+        ("kimi", KIMI_HOOK_ASSET, "session", "SessionStart"),
+        ("kimi", KIMI_HOOK_ASSET, "working", ""),
+        ("kimi", KIMI_HOOK_ASSET, "idle", ""),
+        ("copilot", COPILOT_HOOK_ASSET, "", "sessionStart"),
+        ("devin", DEVIN_HOOK_ASSET, "session", "SessionStart"),
+        ("droid", DROID_HOOK_ASSET, "session", "SessionStart"),
+        ("cursor", CURSOR_HOOK_ASSET, "session", "sessionStart"),
+        (
+            "antigravity_cli",
+            ANTIGRAVITY_CLI_HOOK_ASSET,
+            "session",
+            "SessionStart",
+        ),
+        (
+            "mastracode",
+            MASTRACODE_HOOK_ASSET,
+            "session",
+            "SessionStart",
+        ),
+        ("mastracode", MASTRACODE_HOOK_ASSET, "working", ""),
+        ("mastracode", MASTRACODE_HOOK_ASSET, "idle", ""),
+        ("grok", GROK_HOOK_ASSET, "session", "SessionStart"),
+    ] {
+        let mut payload = serde_json::json!({
+            "source": "resume", "transcript_path": "/t",
+            "session_id": "abc", "sessionId": "abc", "conversationId": "abc",
+        });
+        if !event.is_empty() {
+            payload["hook_event_name"] = event.into();
+        }
+        let payload = payload.to_string();
+        let name = format!("{name}-{action}");
+        for (run, reports) in [("", true), ("997b4fcc-f9a3-438c-9efb-ae73263d7236", false)] {
+            let dir = base.join(format!("{name}-{reports}"));
+            fs::create_dir_all(&dir).expect("test precondition");
+            let hook = dir.join("hook.sh");
+            fs::write(&hook, asset).expect("test precondition");
+            // `capture_hook` removes the inherited marker, so `env` sets it.
+            // host-program-ok: the shipped hook asset is the subject, run as its agent runs it
+            let mut command = shepr_test_support::command_in_scratch("env", "hrafnar-worker-hook");
+            command
+                .arg(format!("HRAFNAR_WORKER_RUN={run}"))
+                .arg("sh")
+                .arg(&hook)
+                .args((!action.is_empty()).then_some(action))
+                .env(
+                    shepr_core::env::EnvVar::SheprBuildProfile.name(),
+                    shepr_paths::BuildProfile::Release.marker(),
+                );
+            let output = shepr_test_support::capture_hook(
+                command,
+                &dir.join("s.sock"),
+                "w1:p2",
+                payload.as_bytes(),
+            );
+            assert!(output.status.success(), "{name}: the hook failed");
+            assert_eq!(!output.requests.is_empty(), reports, "{name}");
+        }
+    }
+}
+
 /// A python exception the payload tests cannot provoke must still not fail the
 /// agent's hook or print a traceback: every shell hook runs its python with
 /// stderr discarded and its exit status ignored.

@@ -13,9 +13,11 @@ const STATE = { working: "working", blocked: "blocked", idle: "idle" };
 // The start source of the report that selects the pane's session.
 const SELECTION_START_SOURCE = START.select;
 
-// Only a release pane of a shepr server has anything to report to.
+// Only a release pane of a shepr server has anything to report to. A worker
+// hrafnar runs inherits the pane variables but is not the pane's agent.
 function reportingEnabled() {
   return (
+    !process.env.HRAFNAR_WORKER_RUN &&
     process.env.SHEPR_BUILD_PROFILE === "release" &&
     process.env.SHEPR_ENV === "1" &&
     !!process.env.SHEPR_SOCKET_PATH &&
