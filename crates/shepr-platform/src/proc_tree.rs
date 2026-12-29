@@ -54,9 +54,6 @@ impl ForegroundProcess {
 /// is gone or unreadable.
 pub fn process_facts(pid: Pid) -> Option<ForegroundProcess> {
     let (_, name, state, start_ticks) = process_pgrp_comm_and_state(pid)?;
-    if state.is_finished() {
-        return None;
-    }
     let argv = state
         .allows_remote_memory_read()
         .then(|| process_argv(pid))
@@ -408,7 +405,14 @@ pub fn foreground_process_group_id(child_pid: Pid) -> Option<Pgid> {
 }
 
 fn process_pgrp_comm_and_state(pid: Pid) -> Option<(Pgid, String, ProcState, u64)> {
-    let stat = ProcStat::read(pid).ok()?;
+    live_process_fields(ProcStat::read(pid).ok()?)
+}
+
+// Filter observations after traversal so a dead leader's children stay reachable.
+fn live_process_fields(stat: ProcStat) -> Option<(Pgid, String, ProcState, u64)> {
+    if stat.state.is_finished() {
+        return None;
+    }
     Some((stat.process_group, stat.comm, stat.state, stat.start_ticks))
 }
 
@@ -429,15 +433,17 @@ fn process_argv(pid: Pid) -> Option<Vec<String>> {
 }
 
 fn parse_process_argv(bytes: &[u8]) -> Option<Vec<String>> {
-    if bytes.is_empty() || bytes.len() > PROCESS_CMDLINE_BYTE_LIMIT {
+    if bytes.len() > PROCESS_CMDLINE_BYTE_LIMIT || bytes.iter().all(|&byte| byte == 0) {
         return None;
     }
-    let parts: Vec<String> = bytes
+    // Only the last NUL terminates the record. Empty arguments occupy slots.
+    let parts = bytes
+        .strip_suffix(&[0])
+        .unwrap_or(bytes)
         .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect();
-    (!parts.is_empty()).then_some(parts)
+    Some(parts)
 }
 
 /// Get the current working directory of a process.
@@ -449,8 +455,7 @@ pub fn process_cwd(pid: Pid) -> Option<PathBuf> {
 
 #[cfg(test)]
 fn process_pgrp_comm_and_state_from_stat(stat: &str) -> Option<(Pgid, String, ProcState, u64)> {
-    let stat = ProcStat::parse(stat)?;
-    Some((stat.process_group, stat.comm, stat.state, stat.start_ticks))
+    live_process_fields(ProcStat::parse(stat)?)
 }
 
 /// The production traversal driven by numeric test fixtures.

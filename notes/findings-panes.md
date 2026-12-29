@@ -18,37 +18,11 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## PAN-002 - The final save can undo a directory the checkpoint saved
+## PAN-065 - A test leaves sleep children behind
 
-**Defect hunt, panes-persist.**
-
-*The final save can undo a directory that the checkpoint actually saved*
-
-High confidence. CapturedLayout::recapture promises that a removed pane keeps its saved cwd. The implementation keeps a different snapshot.
-
-In shepr-mux/persist/capture.rs, SessionCapture::into_job_with_layout clones bundle.snapshot before the writer reads any probes. In persist/actor.rs, PersistState::run resolves PendingCwds only into the writer's copy. SaveCompletion returns unit on success. The copy retained by shepr-server/app/session.rs never learns the resolved paths.
-
-Suppose shell B changed from directory X to Y without OSC 7 since the last save. A dies by signal. Its checkpoint captures X for B, probes the still-live shell and writes Y. B then dies by signal before the removal autosave, with no other mutation. The existing checkpoint covers B as in exits_after_a_pane_exit_checkpoint_keep_its_layout. B's runtime and remembered Y go away. Stop before the debounce expires. capture_final_session_save_job recaptures the protected layout with no B probe and writes X over Y. The same loss is possible if the runtime remains but a fresh probe yields no usable answer.
-
-Keep the resolved snapshot that the writer successfully published, paired with the pane identities. Extend the two-exit test to check directories as well as pane counts.
-
-**Hygiene hunt, panes-persist.**
-
-1. **A checkpoint can go backwards on the final save.** In mux/persist/capture.rs, SessionCapture::into_job_with_layout clones the snapshot before PendingCwds::resolve. In persist/actor.rs, PersistState::run updates only the job copy. In app/session.rs, start_background_session_save keeps the earlier clone in ExitTicket, and finish_session_save promotes it on success. CapturedLayout::recapture skips removed runtimes. Suppose a second live shell changed from A to B without an OSC report. A checkpoint for the first pane captures A and writes B after probing. If the second pane also dies while that layout is protected, its runtime can be gone by the final save, which writes A back. See app/session/exit_checkpoint.rs and the test exits_after_a_saved_layout_with_an_unchanged_session_hold_nothing. The split between the two copies is definite. The precise two-exit timing is conditional. Return the resolved layout or resolved cwd patch with the successful completion and promote only that version. Test a successful probe followed by removal of its runtime and compare the checkpoint and final files.
-
-**Design hunt, panes-persist.**
-
-*Save the checkpoint that actually reached disk*
-
-High confidence. This can roll back the cwd of an unrelated pane during a clean stop.
-
-- In shepr-mux/persist/capture.rs, capture_workspace seeds each cwd from remembered evidence or TerminalState. SessionCapture::into_job_with_layout clones that snapshot for CapturedLayout **before** the worker resolves PendingCwds.
-- In persist/actor.rs, PersistState::run updates the worker's copy and SessionWriter saves it. PendingSave returns only Result<(), SaveError>. In shepr-server/app/session.rs, finish_session_save installs the other copy from ExitTicket on success.
-- CapturedLayout::recapture starts with that early copy and attaches probes only for runtimes still present. capture_final_session_save_job uses it while the preserved layout is authoritative. The missing-identity guard covers a missing map entry. A known pane with a removed runtime passes.
-
-For example, pane B changes from /a to /b without OSC 7. An interrupted exit of A checkpoints both, and the worker successfully reads /b for B. B then suffers a checkpointed exit with no intervening session edit. PaneExitCheckpoint::would_hold allows the saved layout to stand, and removal drops B's runtime. Stop before the debounced save. The final rewrite can put /a back for B. Remembering /b in the runtime helps only while that runtime survives.
-
-Have the worker return the resolved layout on successful checkpoint publication, including the captured pane identities, or return an ordered set of resolved changes to apply to the retained copy. Make that receipt the only way to mint a durable checkpoint. Refresh what can still be probed at final save. Preserve the existing mutation invalidation and the choice to keep the durable file if identities are inconsistent. Extend app/session.rs's multi-exit and final-rewrite tests with deliberately different pre-probe and published cwds, then remove the probed runtime and compare disk contents.
+After a green `brokkr check`, the next run reports killing orphaned sleep
+processes that outlived it. Some test starts a sleep that nothing reaps. Which
+one is not known.
 
 ## PAN-004 - Agent changes without a session id do not schedule a save
 
@@ -188,22 +162,6 @@ gate. Give App a single interactive-runtime lookup that distinguishes
 awaiting choice, launching, offline and ready. Use it for external input
 and keep the launcher's own command separate. Surface the refusal so words
 are recoverable. A plain new shell need not wait on an agent command.
-
-## PAN-008 - A failed directory sync is forgotten on the next save
-
-**Defect hunt, panes-persist.**
-
-*Directory durability is forgotten across save attempts*
-
-High confidence in the missing sync calls. Actual crash loss depends on the filesystem. shepr-mux/persist/files.rs explicitly requires syncing each newly created directory's parent before claiming durability.
-
-For a session symlink pointing into missing directories, save_to_path_with_size_limit computes missing_directory_chain anew each time. It creates the directories before publication. If publication fails, or a parent sync fails after rename, the next attempt sees the directories already present. It can report Durable after syncing only the target file and leaf directory, without ever successfully syncing the parent entry that makes the leaf reachable. The ordinary first boot has a similar gap. shepr-platform's DataDirectoryLease::acquire creates the data root recursively before any save, and create_private_directory_all only calls DirBuilder. The writer never sees that root as missing.
-
-Carry outstanding directory syncs through failures and include directories created during lease acquisition. A deterministic check can record sync calls across a failed first publish and a successful retry.
-
-**Hygiene hunt, panes-persist.**
-
-8. **Durability after a failed directory sync depends on call history.** mux/persist/files.rs save_to_path_with_size_limit syncs parents only for missing_directory_chain captured on that attempt. If creation succeeds and an ancestor sync fails, the retry sees existing directories and can declare Durable without retrying that sync. A failed first publication after mkdir has the same gap. Relevant to dangling links with new target directories. Contrast persist/recovery.rs copy_recovery which always syncs the recovery directory's parent. Carry outstanding sync work across attempts or establish and sync the owned directory chain before publishing. Fault-inject a first ancestor failure and record sync calls on retry. Crash consequences depend on filesystem behavior.
 
 ## PAN-009 - Teardown can report success after failing to look
 

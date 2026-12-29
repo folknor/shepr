@@ -17,6 +17,7 @@ use crate::shell::presentation::text::{display_width, put_text};
 
 #[derive(Debug)]
 pub(in crate::shell) struct ConfirmRestartOverlay {
+    pub(in crate::shell) boot: shepr_launch::RestartBoot,
     pub(in crate::shell) opening: super::Opening,
     pub(in crate::shell) endpoint_id: ClientEndpointId,
     /// The machine's name as the sidebar shows it.
@@ -118,7 +119,10 @@ impl ConfirmRestartOverlay {
     pub(super) fn on_key(&mut self, key: &TerminalKey) -> OverlayEffect {
         match key.code {
             KeyCode::Enter if key.kind == crossterm::event::KeyEventKind::Press => {
-                OverlayEffect::Command(OverlayCommand::RestartMachine(self.endpoint_id.clone()))
+                OverlayEffect::Command(OverlayCommand::RestartMachine(
+                    self.endpoint_id.clone(),
+                    self.boot,
+                ))
             }
             KeyCode::Esc => OverlayEffect::Command(OverlayCommand::CancelClose {
                 return_to_navigate: self.return_to_navigate,
@@ -138,7 +142,10 @@ impl ConfirmRestartOverlay {
             return OverlayEffect::Unchanged;
         }
         if view.is_some_and(|view| contains(view.primary, (mouse.column, mouse.row))) {
-            OverlayEffect::Command(OverlayCommand::RestartMachine(self.endpoint_id.clone()))
+            OverlayEffect::Command(OverlayCommand::RestartMachine(
+                self.endpoint_id.clone(),
+                self.boot,
+            ))
         } else {
             OverlayEffect::Close
         }

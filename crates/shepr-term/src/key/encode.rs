@@ -151,15 +151,13 @@ fn try_encode_csi_u(key: &TerminalKey, flags: KittyKeyboardFlags) -> Option<Vec<
         return None;
     }
 
-    // Special keys (arrows, F-keys, etc.) have well-established legacy
-    // xterm modified formats (\x1b[1;3A for Alt+Up, etc.) that are universally
-    // understood. Even Ghostty sends these in legacy format with kitty mode on.
-    // Use CSI u for character keys and keys without legacy forms. Super chords
-    // on functional keys also need it because xterm's modifier bits omit Super.
+    // Legacy functional forms lose extended modifiers, and modified
+    // F3 collides with a cursor position report under disambiguation.
     if (functional_key(key.code).is_some() || matches!(key.code, KeyCode::F(_)))
+        && !(disambiguate && key.code == KeyCode::F(3))
         && event_suffix.is_none()
         && !report_all_keys
-        && !mods.contains(KeyModifiers::SUPER)
+        && !mods.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
     {
         return None;
     }
@@ -588,6 +586,26 @@ mod tests {
 
     fn kitty_protocol(flags: u16) -> KeyboardProtocol {
         KeyboardProtocol::from_flags(KittyKeyboardFlags::from_bits_retain(flags))
+    }
+
+    #[test]
+    fn disambiguation_preserves_functional_chords() {
+        let modes = KeyEncodeModes {
+            kitty_flags: KittyKeyboardFlags::DISAMBIGUATE,
+            ..KeyEncodeModes::default()
+        };
+        for (code, modifiers, expected) in [
+            (
+                KeyCode::F(3),
+                KeyModifiers::CONTROL,
+                b"\x1b[13;5~".as_slice(),
+            ),
+            (KeyCode::Up, KeyModifiers::HYPER, b"\x1b[1;17A".as_slice()),
+            (KeyCode::Up, KeyModifiers::META, b"\x1b[1;33A".as_slice()),
+        ] {
+            let key = TerminalKey::new(code, modifiers);
+            assert_eq!(encode_terminal_key_with_modes(key, modes), expected);
+        }
     }
 
     #[test]

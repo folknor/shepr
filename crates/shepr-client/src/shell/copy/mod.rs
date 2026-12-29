@@ -1,5 +1,5 @@
 //! Client copy mode state: one `CopySession` per entered pane, owning its outstanding
-//! request and the keys queued behind it. Ending a session discards everything queued
+//! request and the input queued behind it. Ending a session discards everything queued
 //! against it.
 
 pub(in crate::shell) mod keys;
@@ -10,6 +10,7 @@ use crate::shell::input::selection::MouseSelection;
 use crate::shell::ledger::{Ledger, Ticket};
 use crate::shell::mode::ModeState;
 use crate::shell::state::{ClientShellMode, TypedText};
+pub(in crate::shell) use pipeline::CopyInput;
 use pipeline::CopyPipeline;
 use shepr_protocol::{ClientShellSnapshot, PaneSurfaceFrame};
 use shepr_termio::text_editor::TextEditor;

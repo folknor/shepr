@@ -727,8 +727,8 @@ impl EndpointHub {
                         repaint = shell::Repaint::Needed;
                     }
                 }
-                shell::ClientShellAction::RestartMachine(endpoint_id) => {
-                    let mode = shepr_remote::ConnectMode::Restart;
+                shell::ClientShellAction::RestartMachine(endpoint_id, boot) => {
+                    let mode = shepr_remote::ConnectMode::Restart(boot);
                     if self.supervisors.request(&endpoint_id, mode, now)
                         && shell.machine_request_accepted(&endpoint_id, mode)
                     {
@@ -1358,8 +1358,11 @@ mod tests {
                 shell::MachineState::Starting,
             ),
             (
-                shell::ClientShellAction::RestartMachine(id.clone()),
-                shepr_remote::ConnectMode::Restart,
+                shell::ClientShellAction::RestartMachine(
+                    id.clone(),
+                    shepr_launch::RestartBoot::fixture(),
+                ),
+                shepr_remote::ConnectMode::Restart(shepr_launch::RestartBoot::fixture()),
                 shell::MachineState::DifferentBuild,
                 shell::MachineState::Restarting,
             ),
@@ -1393,7 +1396,10 @@ mod tests {
                 shell::MachineState::NotRunning,
             ),
             (
-                shell::ClientShellAction::RestartMachine(id.clone()),
+                shell::ClientShellAction::RestartMachine(
+                    id.clone(),
+                    shepr_launch::RestartBoot::fixture(),
+                ),
                 shell::MachineState::DifferentBuild,
             ),
         ] {

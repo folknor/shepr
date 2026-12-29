@@ -117,9 +117,9 @@ fn print_full_status(
     // Only a running server of this build is asked for its counts: another
     // build may not know the method, and a starting one is still restoring.
     let summary = match &server {
-        ServerPresence::Running(status) if status.build_id.is_this_build() => {
-            Some(read_server_summary(address.socket()))
-        }
+        ServerPresence::Running(status) if status.build_id.is_this_build() => Some(
+            read_server_summary(address.socket(), status.boot_id.clone()),
+        ),
         _ => None,
     };
 
@@ -391,12 +391,15 @@ fn read_server_runtime_status(paths: &shepr_paths::AppPaths) -> super::CliResult
 
 /// The running server's counts, or why they could not be read. A failure
 /// only leaves the counts out of the report; the status still exits 0.
-fn read_server_summary(socket: &Path) -> Result<ServerSummary, String> {
+fn read_server_summary(
+    socket: &Path,
+    boot: shepr_protocol::BootId,
+) -> Result<ServerSummary, String> {
     let deadline = Instant::now()
         .checked_add(shepr_launch::limits::STATUS_SUMMARY_TIMEOUT)
         .ok_or_else(|| "status timeout is too large".to_owned())?;
     ApiClient::for_socket(socket)
-        .server_summary_until(deadline)
+        .server_summary_until(boot, deadline)
         .map_err(|error| error.to_string())
 }
 

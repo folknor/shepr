@@ -60,8 +60,9 @@ pub(crate) enum Launch {
     Client,
     /// The SSH bridge that only attaches to this host's running server.
     ClientBridge,
-    /// The SSH bridge that starts this host's server when none runs.
-    StartingClientBridge,
+    /// The SSH bridge that starts this host's server when none runs, for a
+    /// caller of the named build.
+    StartingClientBridge(shepr_protocol::BuildIdentity),
     WaitForServer,
     Cli(Box<CliCommand>),
 }
@@ -119,19 +120,15 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
                 None => Launch::Tui,
                 Some((COMMAND_CLIENT, _)) => Launch::Client,
                 Some((COMMAND_REMOTE_CLIENT_BRIDGE, bridge)) => {
-                    let start = matches::try_flag(bridge, option_name_from_flag(FLAG_START))
+                    let start = matches::try_value(bridge, option_name_from_flag(FLAG_START))
                         .map_err(|error| {
                             shepr_platform::begin_cli_output();
                             eprintln!(
-                                "error: remote bridge start flag does not match its parser: {error}"
+                                "error: remote bridge start option does not match its parser: {error}"
                             );
                             shepr_launch::process_status::ProcessStatus::Usage as i32
                         })?;
-                    if start {
-                        Launch::StartingClientBridge
-                    } else {
-                        Launch::ClientBridge
-                    }
+                    start.map_or(Launch::ClientBridge, Launch::StartingClientBridge)
                 }
                 Some((COMMAND_REMOTE_WAIT_FOR_SERVER, _)) => Launch::WaitForServer,
                 Some((name, matches)) => match CliCommand::from_matches(name, matches) {
@@ -320,9 +317,9 @@ pub(super) fn color_enabled(stream: &impl IsTerminal) -> CliResult<bool> {
 /// they asked for and never probe the JSON.
 fn send_request(paths: &shepr_paths::AppPaths, request: &Request) -> CliResult<ResponseResult> {
     let client = ApiClient::local(paths);
-    ensure_server_build_matches(paths, &client)?;
+    let boot = ensure_server_build_matches(paths, &client)?;
     client
-        .request(request)
+        .request(&request.clone().observed(boot))
         .map(|success| success.result)
         .map_err(|err| map_server_not_running_or_io(paths, err, &client))
 }
@@ -337,12 +334,15 @@ fn unexpected_result(result: &ResponseResult) -> CliError {
     .into()
 }
 
-fn ensure_server_build_matches(paths: &shepr_paths::AppPaths, client: &ApiClient) -> CliResult<()> {
+fn ensure_server_build_matches(
+    paths: &shepr_paths::AppPaths,
+    client: &ApiClient,
+) -> CliResult<shepr_protocol::BootId> {
     let pong = client
         .ping()
         .map_err(|err| map_server_not_running_or_io(paths, err, client))?;
     if pong.build_id.is_this_build() {
-        return Ok(());
+        return Ok(pong.boot_id);
     }
     Err(CliError::Message(
         shepr_launch::guidance::cli_build_mismatch(paths.server_address(), pong.build_id),
@@ -618,8 +618,8 @@ mod tests {
             Launch::ClientBridge
         ));
         assert!(matches!(
-            parse(&["remote-client-bridge", "--start"]),
-            Launch::StartingClientBridge
+            parse(&["remote-client-bridge", "--start", "0123456789abcdef"]),
+            Launch::StartingClientBridge(caller) if caller.to_string() == "0123456789abcdef"
         ));
         assert!(matches!(
             parse(&["remote-wait-for-server"]),

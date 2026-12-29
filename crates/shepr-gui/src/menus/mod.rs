@@ -17,6 +17,7 @@ enum Run {
     Shell(shepr_client::WindowCommand),
     Index(KeybindAction),
     Transcript(&'static str),
+    NewSession(Option<(String, usize)>),
     Navigation,
 }
 
@@ -28,6 +29,7 @@ impl Run {
             Self::Shell(command) => master_navigation(command.binding()),
             Self::Index(action) => master_navigation(*action),
             Self::Navigation => false,
+            Self::NewSession(_) => true,
         }
     }
 }
@@ -38,7 +40,7 @@ struct Command {
     action: Run,
 }
 impl Command {
-    fn list(keys: &shepr_config::LiveKeybindConfig) -> Vec<Self> {
+    fn list(keys: &shepr_config::LiveKeybindConfig, session: Option<(String, usize)>) -> Vec<Self> {
         let mut rows = crate::input::commands::LOCAL
             .iter()
             .map(|&(name, label, _)| Self {
@@ -95,6 +97,11 @@ impl Command {
             }
         }
         rows.sort_by_key(|r| r.keys.is_empty());
+        rows.push(Self {
+            label: "New session".into(),
+            keys: String::new(),
+            action: Run::NewSession(session),
+        });
         rows
     }
 }
@@ -129,7 +136,6 @@ impl Menus {
             .iter()
             .enumerate()
             .map(|(i, c)| (i, c.label.as_str(), c.keys.as_str()))
-            .chain([(self.commands.len(), "New session", "")])
             .filter(|(_, label, keys)| matches_query(label, keys, &self.query))
     }
 
@@ -203,7 +209,7 @@ impl Desktop {
             && let Some(keys) = &self.display.nav.bindings
         {
             self.menus = Menus {
-                commands: Command::list(keys),
+                commands: Command::list(keys, self.master.session_target()),
                 destination: Some(destination),
                 ..Default::default()
             };
@@ -221,15 +227,14 @@ impl Desktop {
         if self.disabled(index).is_some() {
             return;
         }
-        if index == self.menus.commands.len() {
-            self.show_master(true, cx);
-            self.master.new_session();
-            return;
-        }
         if let Some(destination) = self.menus.destination.take()
             && let Some(action) = self.menus.commands.get(index).map(|c| c.action.clone())
         {
             match action {
+                Run::NewSession(target) => {
+                    self.show_master(true, cx);
+                    self.master.new_session(target);
+                }
                 Run::Navigation => {}
                 Run::Transcript(name) => self.master.navigate_transcript(name, cx),
                 Run::Local(name) => self.local_command(name, window, cx),
@@ -731,10 +736,11 @@ mod tests {
             paths,
         )
         .expect("defaults");
-        for command in Command::list(&config.window_keys) {
+        for command in Command::list(&config.window_keys, None) {
             let expected = matches!(
                 command.label.as_str(),
-                "Commands and shortcuts"
+                "New session"
+                    | "Commands and shortcuts"
                     | "Interrupt what is working"
                     | "Interrupt Master"
                     | "Interrupt the focused agent"

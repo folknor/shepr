@@ -381,7 +381,7 @@ impl EndpointSupervisors {
             let shutdown = Arc::clone(&self.shutdown);
             let deadline = now
                 + match operation {
-                    Operation::Connect(ConnectMode::Restart) => RESTART_ATTEMPT_BUDGET,
+                    Operation::Connect(ConnectMode::Restart(_)) => RESTART_ATTEMPT_BUDGET,
                     Operation::Connect(ConnectMode::Start) => START_ATTEMPT_BUDGET,
                     _ => ATTEMPT_BUDGET,
                 };
@@ -1662,10 +1662,16 @@ mod tests {
         let now = Instant::now();
         let id = ClientEndpointId::Ssh(machine().label);
         let mut supervisors = supervisors_for(&env, &[machine()], now);
-        assert!(supervisors.request(&id, ConnectMode::Restart, now));
+        assert!(supervisors.request(
+            &id,
+            ConnectMode::Restart(shepr_launch::RestartBoot::fixture()),
+            now
+        ));
         assert_eq!(
             due(&mut supervisors, &id, now),
-            Some(Operation::Connect(ConnectMode::Restart))
+            Some(Operation::Connect(ConnectMode::Restart(
+                shepr_launch::RestartBoot::fixture()
+            )))
         );
     }
 

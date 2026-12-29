@@ -18,85 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## SRV-001 - Rendering can consume a screen flip without resizing the pane
+## SRV-002 - A profile start can run after its caller gave up
 
-**Defect hunt, server-core.**
-
-*Rendering can consume a screen flip without applying its PTY size*
-
-High confidence in the race. Persistence depends on subsequent output.
-
-server/headless/client_views.rs settle_workspace_geometry_before_plan
-relies on every screen flip raising a render signal. With scrollbars on,
-entering the alternate screen frees a column and leaving it reserves one.
-The child needs the corresponding resize.
-
-1. Start a due render with ordinary PTY damage pending. In
-   server/headless.rs run, render_plan(true) checks the flip flags.
-2. After the workspace has been checked, the PTY parser changes screens.
-   shepr-mux/src/render_signal.rs request_pty_coalesced can fold this
-   change into the already queued pane slot.
-3. run calls take(), clearing that slot and pending bit. Both pty_dirty
-   and the earlier render_signal_pending are true. With no title, epoch
-   change or refused viewer, the loop reuses the old plan.
-4. server/headless/retained_surface.rs can detect AlternateScreenGeometry
-   and promote to full rendering. Despite its comment, that runs the pure
-   renderer, never geometry settlement. The next render_plan(false)
-   skips the still-set flip flag.
-
-A quiet application can now wait at the wrong width indefinitely, with a
-clipped column or unused space. A timer-only full draw cannot fix this.
-Settle against the batch after taking it, with new damage able to schedule
-the next batch. Exercise a flip between planning and take with no further
-PTY output.
-
-## SRV-002 - Finished background work can starve while rendering keeps up
-
-**Defect hunt, server-core.**
-
-*Async completions can starve while rendering keeps up the load*
-
-High confidence in the scheduling hole. I did not benchmark the load
-needed to sustain it.
-
-server/headless.rs run drains app, API and client events each iteration.
-The only receive from completions.1 is in next_loop_event, below an
-unconditional continue after rendering. RenderCadence records the time
-sampled before rendering. With continuous visible damage and passes taking
-at least MIN_RENDER_INTERVAL (16 ms), each next pass can already be due.
-The loop can service new requests indefinitely without polling any ready
-completion. Tokio fairness inside select cannot help when select is skipped.
-
-This affects actual commands. server/headless/master.rs hands the reply to
-this queue, and server/headless/names.rs profile_start hands it the launch
-itself. A completed lookup can wait past the caller's timeout and start the
-agent when rendering finally quiets. The queue has 32 slots and additional
-senders await space. I did not trace caller cancellation through every
-frontend. The profile launch closure itself runs drive_start before trying
-to send its result.
-
-Drain a bounded number of ready completions on every running turn with the
-same stop gate as other requests. Test a prequeued closure under repeated
-over-budget render turns. This is a loop scheduling issue independent of
-the workers producing the results.
-
-**Hygiene hunt, server-core.**
-
-* The render branch in HeadlessServer::run ends with continue. Completion
-  closures are consumed only by next_loop_event, unlike app, API and client
-  events with drains on every pass. If each render takes at least the
-  16 ms cadence and PTY damage is continuous, the next pass can render
-  again without ever polling completions. This matters even for a single
-  command. The queue named NAME_COMPLETIONS in limits.rs also serves
-  profile_start and master_query (headless/names.rs and headless/master.rs).
-  Their spawned tasks await send with captured results. A bounded channel
-  leaves the number of waiting producers unbounded if a peer keeps issuing
-  requests. A selected Complete is also discarded by the stop branch and
-  queued closures have no shutdown refusal operation. Use bounded admission
-  before spawning, a typed completion with execute and cancel outcomes,
-  and a fair drain before rendering. Simulate continuously overdue renders,
-  blocked consumers and stop at dequeue. Verify bounded outstanding work
-  and that late starts are refused, never replayed.
+A drive start that waits for its profile lookup launches when the lookup
+completes, also when the caller has timed out or disconnected meanwhile. The
+reply sender in ApiRequestMessage (shepr-api/src/lib.rs) gives no advance signal
+of that, so this needs a deadline or cancellation carried with the request. The
+lookup timeout can also leave a filesystem thread running until its work
+returns.
 
 ## SRV-003 - Mouse coordinates are used after the pane size changed
 

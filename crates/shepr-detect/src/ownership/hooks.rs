@@ -77,16 +77,6 @@ impl AgentOwnership {
             session_ref: session_ref.clone(),
             received: sample,
         };
-        // A newer start from the source supersedes a held relaunch start,
-        // whatever becomes of it: it is either the relaunch's own start again
-        // or evidence that the held one was not the source's latest word.
-        if self
-            .replacement_start
-            .as_ref()
-            .is_some_and(|held| held.origin.source() == origin.source())
-        {
-            self.replacement_start = None;
-        }
         let outcome = self.transition_start(origin, session_ref, seq, session_start_source, sample);
         self.record_hook_outcome(report, &outcome);
         outcome

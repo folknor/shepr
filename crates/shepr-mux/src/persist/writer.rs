@@ -56,6 +56,7 @@ pub(super) struct SessionWriter {
     /// The session file's and the newest snapshot's layouts, which the
     /// snapshot cadence decides from.
     snapshot_fingerprints: SnapshotState,
+    synced_parents: files::SyncedParents,
 }
 
 impl SessionWriter {
@@ -69,6 +70,7 @@ impl SessionWriter {
             backup_policy,
             _lease: lease,
             snapshot_fingerprints: SnapshotState::default(),
+            synced_parents: files::SyncedParents::default(),
         }
     }
 
@@ -118,7 +120,7 @@ impl SessionWriter {
         }
         let snapshot_plan =
             recovery::plan_snapshot(&self.path, snapshot, now, &mut self.snapshot_fingerprints);
-        let result = files::save_to_path(&self.path, snapshot);
+        let result = files::save_with_parents(&self.path, snapshot, &mut self.synced_parents);
         self.finish_save(result, snapshot, snapshot_plan, now)
     }
 

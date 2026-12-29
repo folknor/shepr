@@ -74,6 +74,7 @@ fn status_probe_runs_under_posix_sh() {
 #[test]
 fn remote_server_commands_name_no_session() {
     let shepr = RemoteExecutable::parse("/usr/bin/shepr").expect("test precondition");
+    let start = format!("remote-client-bridge --start {}", shepr_protocol::BUILD_ID);
     for (command, line) in [
         (RemoteCliCommand::ServerStatus, "status server --json"),
         (
@@ -83,10 +84,7 @@ fn remote_server_commands_name_no_session() {
             "stop --expect-boot 4242-1700000000",
         ),
         (RemoteCliCommand::ClientBridge, "remote-client-bridge"),
-        (
-            RemoteCliCommand::StartingClientBridge,
-            "remote-client-bridge --start",
-        ),
+        (RemoteCliCommand::StartingClientBridge, start.as_str()),
         (RemoteCliCommand::WaitForServer, "remote-wait-for-server"),
     ] {
         assert_eq!(
@@ -126,11 +124,15 @@ fn remote_bridge_command_uses_installed_binary() {
             "/bin/sh -c 'echo; echo shepr-remote-output-ready; /usr/bin/shepr remote-client-bridge; shepr_exit_status=$?; if [ $shepr_exit_status -eq {SSH_OWN_FAILURE_EXIT_CODE} ]; then exit {REMAPPED_REMOTE_255_EXIT_CODE}; fi; exit $shepr_exit_status'"
         )
     );
+    let starting = crate::host::BridgeMode::Start(shepr_protocol::BuildIdentity::for_this_build());
     assert!(
         remote_shepr
-            .bridge_command(crate::host::BridgeMode::Start)
+            .bridge_command(starting)
             .as_str()
-            .contains("/usr/bin/shepr remote-client-bridge --start;")
+            .contains(&format!(
+                "/usr/bin/shepr remote-client-bridge --start {};",
+                shepr_protocol::BUILD_ID
+            ))
     );
     assert!(
         remote_shepr
@@ -145,7 +147,9 @@ fn remote_bridge_command_uses_installed_binary() {
 #[test]
 fn bridge_command_is_one_quoted_word_for_bin_sh_that_frames_its_output() {
     let remote = RemoteExecutable::parse("/usr/bin/shepr").expect("test precondition");
-    let command = remote.bridge_command(crate::host::BridgeMode::Start);
+    let command = remote.bridge_command(crate::host::BridgeMode::Start(
+        shepr_protocol::BuildIdentity::for_this_build(),
+    ));
     let script = command
         .as_str()
         .strip_prefix("/bin/sh -c '")

@@ -26,7 +26,12 @@ impl<Source> InputLeaseKey<Source> {
     pub fn new(source: Source, key: &TerminalKey) -> Self {
         Self {
             source,
-            code: key.code,
+            // Shift can change between Tab press and release. Keep the
+            // original chord in the lease for forwarding.
+            code: match key.code {
+                KeyCode::BackTab => KeyCode::Tab,
+                code => code,
+            },
         }
     }
 }
@@ -494,6 +499,21 @@ mod tests {
             leases.plan_repeat(lease_key, Some(&Context::Overlay)),
             RepeatPlan::Ignore
         );
+    }
+
+    #[test]
+    fn tab_lease_survives_shift_changes_in_either_direction() {
+        let plain = TerminalKey::new(KeyCode::Tab, KeyModifiers::empty());
+        let shifted = TerminalKey::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        for (press, release) in [(&plain, &shifted), (&shifted, &plain)] {
+            let mut leases = Leases::default();
+            let held = InputLeaseKey::new(7, press);
+            let changed = InputLeaseKey::new(7, release);
+            leases.insert_forwarded(held, 1, press.clone());
+            assert_eq!(leases.plan_repeat(changed, None), RepeatPlan::Forwarded(1));
+            assert_eq!(leases.remove_forwarded(&changed).expect("held").key, *press);
+            assert!(leases.remove_forwarded(&held).is_none());
+        }
     }
 
     #[test]

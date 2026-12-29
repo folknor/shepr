@@ -2138,7 +2138,10 @@ fn cancelled_copy_requests_discard_dependent_input_without_starting_work() {
                 let buffered = state.handle_input_bytes(queued);
                 assert!(buffered.actions.is_empty());
                 assert!(buffered.requests.is_empty());
-                assert!(!state.copy_keys_empty());
+                let count = state.copy_keys_len();
+                assert!(count > 0);
+                state.handle_raw_events(vec![RawInputEvent::Paste("dependent".into())]);
+                assert_eq!(state.copy_keys_len(), count + 1);
 
                 assert_eq!(
                     if unsent {
@@ -2292,6 +2295,9 @@ fn copy_operation_does_not_capture_input_after_focus_moves() {
         _ => unreachable!(),
     };
     state.handle_input_bytes(b"l");
+
+    state.handle_raw_events(vec![RawInputEvent::Paste("old pane".into())]);
+    assert_eq!(state.copy_keys_len(), 2);
 
     let mut unfocused = snapshot();
     unfocused.focused_pane_id = Some(test_pane_id("w1:p2"));
@@ -2946,4 +2952,72 @@ fn an_in_flight_search_answered_after_a_resize_finishes_without_applying() {
     assert_ne!(session.cursor, found.start);
     assert!(!s.copy_in_flight());
     assert!(s.copy_keys_empty());
+}
+
+#[test]
+fn queued_paste_follows_the_search_opener() {
+    let (mut state, motion) = shell_awaiting_copy_operation(b"");
+    state.handle_input_bytes(b"/");
+    state.handle_raw_events(vec![RawInputEvent::Paste("needle".into())]);
+    assert_eq!(state.copy_keys_len(), 2);
+    answer_motion_in_place(&mut state, &motion);
+    assert_eq!(
+        state
+            .copy
+            .as_ref()
+            .and_then(|mode| mode.search.as_ref())
+            .and_then(|search| search.prompt.as_ref())
+            .map(|prompt| prompt.query.as_str()),
+        Some("needle")
+    );
+}
+
+#[test]
+fn queued_paste_reaches_the_pane_between_exit_and_enter() {
+    let (mut state, motion) = shell_awaiting_copy_operation(b"");
+    let cursor = state.copy.as_ref().expect("copy mode").cursor;
+    state.handle_input_bytes(b"q");
+    state.handle_raw_events(vec![RawInputEvent::Paste("suffix".into())]);
+    state.handle_input_bytes(b"\r");
+    let replay = state.handle_endpoint_result(
+        &crate::tests::test_boot_id("boot-1"),
+        &motion,
+        Ok(EndpointReply::PaneCopyMotion {
+            pane_id: test_pane_id("w1:p1"),
+            cursor,
+        }),
+    );
+    let events = replay
+        .requests
+        .iter()
+        .filter_map(|request| match request {
+            ClientShellRequest::Shown(ClientMessage::ClientShellPaneInput { events, .. }) => {
+                Some(events.as_slice())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        &events[..],
+        [
+            ClientPaneInputEvent::Paste(text),
+            ClientPaneInputEvent::Key {
+                code: shepr_protocol::ClientKeyCode::Enter,
+                ..
+            }
+        ] if text == "suffix"
+    ));
+}
+
+#[test]
+fn copy_queue_rejects_the_suffix_after_text_overflow() {
+    let (mut state, _) = shell_awaiting_copy_operation(b"");
+    state.handle_input_bytes(b"q");
+    state.handle_raw_events(vec![RawInputEvent::Paste(
+        "x".repeat(shepr_protocol::MAX_INPUT_PAYLOAD + 1),
+    )]);
+    state.handle_input_bytes(b"\r");
+    assert_eq!(state.copy_keys_len(), 1);
+    assert!(state.endpoint_error.message().is_some());
 }

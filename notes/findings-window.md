@@ -18,43 +18,26 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-001 - Commands can release a waiting order without showing it
+## WIN-067 - Answering an approval too early gives the wrong warning
 
-**Defect hunt, window.**
+Type ja on page 1 of a multi-page approval and press Enter. The warning says
+"The proposal changed. Clear the draft and answer again." although nothing
+changed, and the draft stays unusable on the last page until it is cleared. The
+message "Review the final page before answering." exists but cannot appear on
+this path. Seen in a private window instance. The warning is also drawn across
+the top of the chat without a background, over transcript text.
 
-*Commands can send a waiting order without showing it*
+## WIN-066 - A very small window can make the session choice do nothing
 
-AGENTS.md binds a session choice to the displayed revision. Under Sessions in docs/drive.md, choosing a session releases the waiting message once, and the owner is told to check what is waiting first.
+The session choice counts only once it has been painted. In a very small window
+that may never happen, and Ctrl+1 and Ctrl+2 then do nothing without a message.
+Say why the choice is not available. Found by reading, not observed.
 
-Open Commands from a terminal and leave it open. On the phone submit a message to an expired Master session. The desktop polls Status even with Master closed. Master::update in master/mod.rs updates summary and runtime, then clears the closed chat's page. Nothing in the command list displays the incoming order.
+## WIN-065 - The chat warning touches the top edge
 
-In menus/mod.rs, Menus::matching appends New session after the actual command array. Desktop::disabled returns None at the array lookup for this index. The menu checks a terminal destination, which the phone submission has not changed. Desktop::run_command calls show_master(true) and master.new_session() in the same handler. In master/session.rs new_session takes the revision from the current summary. choose_session allows an idle conversation with runtime.held and does not require a displayed page. The queued refresh does not get a chance to show the user anything before the choice is made.
-
-In crates/shepr-server/src/app/master/mod.rs the Session branch records NewSession and advances an Owner event with the held text. The revision check succeeds precisely because the handler picked up the new revision. This can start work the owner never saw in this window. The same problem applies if the message was already waiting when Commands opened.
-
-Give New session an explicit conversation and revision captured with the presented choice. If an order is waiting, take the owner to the session review and require a choice there. Test both a menu left open across a phone submission and a menu opened afterwards.
-
-**Hygiene hunt, window.**
-
-- **New session from Commands can release an unseen order.** menus/mod.rs Menus::matching appends a synthetic row at commands.len(). disabled returns None because commands.get(index) fails, and run_command calls show_master(true) and master.new_session immediately, even from a pane. master/session.rs new_session reads the latest summary at invocation, not a captured displayed choice. choose_session allows new while idle with runtime.held set. shepr-server/app/master/mod.rs Command::Session records the choice then turns that held text into Owner. If another client submitted while the menu was open, the GUI can supply the newly polled revision before showing the waiting text. The server's stale-revision check cannot catch that. Make this a real command bound to a displayed conversation and revision, require the visible choice for a held order, and test a second client creating a held order while Commands is open. master/view.rs session buttons capture revision but not conversation ID, unlike approval buttons. Bind both in the same token.
-
-**Design hunt, window.**
-
-*The command menu can choose a session for a revision the owner never chose*
-
-High confidence. In menus/mod.rs, Menus::matching appends "New session" with index commands.len(). Desktop::disabled uses commands.get(index)?, so this row always gets no disabled reason. It bypasses Run::allowed_in_master and the master_only_allows_reviewed_commands test. Desktop::run_command checks the terminal destination, opens Master and calls Master::new_session. In master/session.rs that function takes the current summary revision at invocation. No conversation or revision was captured with the menu. An open menu can span a poll and a different client's new held order. The same pane can still be focused. Choosing the old row can now release that order into a new session. See shepr-server/app/master/mod.rs, Command::Session, which checks the supplied revision and appends Owner if there is held text. That server check passes for the newly sampled revision.
-
-The expiry buttons in master/view.rs capture end and recheck expired. Ctrl+1/2 in Master::key checks latest and takes end. Master::speech_with_original checks its captured target. choose_session checks summary revision, state, submission and error, but has no evidence of which conversation produced the supplied number. The menu is the outlier. Give every row a real action. Offer a SessionChoice bound to a displayed conversation id, revision and choice kind. If the menu opens outside chat, show the current choice before acting when there is waiting text. Invalidate the offer on change. Keep the server check. Exercise a held order arriving while the menu stays open, including replacement by another conversation at the same revision.
-
-## WIN-002 - The session choice hides the end of a long waiting order
-
-**Defect hunt, window.**
-
-*The ordinary session choice can hide the important part of the order*
-
-In master/view.rs, message_row discards every Event::Held. The only presentation of the waiting text in chat is the single truncated flex child after the cost and two buttons in Desktop::chat. There is no way to expand it or inspect the rest of a long message there. Two orders with identical opening paragraphs and different instructions at the end can have identical presentations. The controls and Ctrl+1/2 still release the complete text. Status supplies the full string, so the loss happens in the GUI.
-
-This defeats the instruction in docs/drive.md to check what is waiting, even without a race. Provide a readable, scrollable copy tied to the same conversation and revision as the buttons. Unlike the approval path, the keyboard choice in Master::key also takes the latest in-memory end without recording which session bar was painted. I did not measure the gap between polling and painting.
+The red notice "Answer yes, ja, no or nei." in Master chat sits flush against
+the top edge of the chat area with no padding. Seen in a private window
+instance.
 
 ## WIN-003 - A refused or uncertain typed approval loses its text
 
@@ -101,30 +84,6 @@ Selection::Position is a nested tuple of event, part and byte. Document::text sh
 docs/drive.md describes Earlier messages and Back to latest and says only the latest page takes orders. master/navigation/mod.rs now uses a virtual list over a live page and cached history. Ctrl+Home can leave the reader at event zero with tail following stopped. Chat::latest in master/mod.rs only compares the live end with the summary revision. The Send button and send_at both accept that state, then nav.latest() moves the reader to the bottom. The actual control is Latest and there is no Earlier messages pager.
 
 This is a contract mismatch. The navigation module explicitly intends to keep the live page usable. Decide which behavior is intended and align the guide and both submission paths. Do not conflate being current with looking at the tail. The automatic jump code already distinguishes them.
-
-## WIN-006 - Review paging and Send readiness disagree after a resize
-
-**Defect hunt, window.**
-
-*Resizing a review can make Back appear broken*
-
-In master/review.rs Desktop::review recomputes the last page for the current window, but clamps only the local page used for display. Chat::turn_page(false) decrements the old stored review_page. Reach page 10 of a long edit and enlarge the window until there are three pages. The display now reads 3 of 3. Back decrements stored index 9 to 8, still displayed as 3 of 3. Multiple clicks or Page Up presses do nothing visible. A resize in the other direction can also change which lines the same index covers. Settings reflow resets this state, ordinary viewport resizing does not.
-
-Clamp the stored position before stepping or track the first visible position in the proposal. The decision still checks the painted final page. I found no evidence of a server revision bypass in this path.
-
-**Hygiene hunt, window.**
-
-- **Visibility is represented several ways.** master/review.rs clears painted_approval and records a revision at canvas paint if the text bounds fit, the final page is selected and several overlays are absent. master/view.rs chat computes Send readiness separately using review_page >= review_last, while master/mod.rs send_at and decide check answer syntax, decision_revision and actual paint. The button always has a click handler even when aria_disabled. A too-small or clipped proposal can advertise a ready Send that does nothing. Conversely after a resize review displays min(review_page,last) but turn_page decrements the old unclamped index, so Back can take repeated clicks. Centralize eligibility with reasons and clamp or rebase the page when wrapping changes. Test shrink, expansion, overlay, non-answer and stale revision. I found no path through decide that omits the painted revision check.
-
-**Design hunt, window.**
-
-*Approval paint, draft intent and submission eligibility need one model*
-
-High confidence in the predicates. In master/view.rs Desktop::chat computes Send readiness from marked text, held state, error, review page number, submission, latest, working state and trimmed draft. It can advertise an oversized message, an invalid decision, a draft bound to an older proposal or a final page that did not fit. The click listener checks only marked text before calling send. Master::key also calls send. Master::send_at independently decides ordinary order, decision or refusal. Master::decide checks painted_approval, id, revision, latest, state and error. Master::speech_target and Chat::replace in master/editor.rs each reconstruct when a painted proposal can be used. The different empty-draft and closed-chat speech rules are real. Preserve those as inputs.
-
-master/review.rs Desktop::review clears the paint flag, computes the last page and installs a canvas that records the revision only after a mask check. This is good evidence. But Chat::turn_page, Chat::page, clear_page and Master::reflow each have pieces of its invalidation. Desktop::content in main.rs can return the login dialog without calling review at all. show_master changes open and schedules a refresh without immediately clearing the paint flag. I did not establish an unauthorized decision through these transitions. A stale value can survive until another path clears it.
-
-Make review own its pagination and a paint token carrying conversation, revision and view generation, revoked when covered, closed, changed or reflowed. Make the draft carry its initial proposal token through undo. A single prepare operation can return Order, Decision or a typed reason, including NeedsReview, StaleDraft and TooLong. Derive enabled state and feedback from it and run it again at dispatch. Keep the actual paint check independent. Test clipped and covered review, closing and reopening between polls, undo across a proposal change and an oversized paste.
 
 ## WIN-007 - Shift+Insert does not paste into the terminal
 

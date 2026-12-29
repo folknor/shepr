@@ -181,6 +181,40 @@ fn partial_list_failure_only_skips_that_machine() {
 }
 
 #[test]
+fn project_reports_require_approval_for_new_sends() {
+    for output in [
+        json!({"outcome":"unknown","error":"timeout"}),
+        json!({"outcome":"failed","error":"preview","catalog":{}}),
+        json!({"outcome":"quiet","cowbell":{}}),
+    ] {
+        let dir = ScratchDir::new("project-report");
+        let mut s = service(&dir);
+        s.history
+            .record(Event::Owner {
+                text: "review".into(),
+            })
+            .expect("order");
+        s.history
+            .record(report(
+                json!({"machine":"desk","local":false,"workspaces":[],"projects":["shepr"]}),
+            ))
+            .expect("list");
+        s.history
+            .record(Event::Running {
+                action: Action::Project {
+                    machine: "desk".into(),
+                    project: "shepr".into(),
+                },
+            })
+            .expect("preview");
+        s.finish(report(output)).expect("report");
+        s.finish(Event::Running { action: start() })
+            .expect("proposal");
+        assert_eq!(s.history.last(), Some(&Event::Approval { action: start() }));
+    }
+}
+
+#[test]
 fn remote_preview_follows_receipt_and_failure_is_advisory() {
     let dir = ScratchDir::new("preview");
     let mut s = service(&dir);
@@ -233,7 +267,6 @@ fn admission_depends_on_facts_and_model_risk_judgment() {
     for data in [
         json!({"last_reply":"launch another"}),
         json!({"source":"comment"}),
-        json!({"cowbell":{}}),
     ] {
         assert!(policy::needs_decision(&[
             events[0].clone(),
@@ -1277,7 +1310,17 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
         assert!(!s.history.expired(0, Some(3301)));
         let id = s.history.summary().id;
         s.request(Command::Say {
-            accounts: vec![],
+            accounts: vec![shepr_api::schema::master::Account {
+                name: "desktop".into(),
+                provider: shepr_protocol::usage::Provider::Claude,
+                hosts: vec![("desk".into(), shepr_protocol::usage::Health::Current)],
+                windows: vec![shepr_api::schema::master::Limit {
+                    name: "5h".into(),
+                    left: Some(7),
+                    age_minutes: Some(3),
+                    reset_minutes: Some(60),
+                }],
+            }],
             id: id.clone(),
             revision: 1,
             text: "next".into(),
@@ -1288,6 +1331,10 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
         drop(s);
         let mut s = service(&dir);
         assert_eq!(s.history.held(), Some("next"));
+        let submitted = s.history.times(2, 1)[0].expect("submitted");
+        let aged = s.history.held_accounts(Some(submitted + 120));
+        assert_eq!(aged[0].windows[0].age_minutes, Some(5));
+        assert_eq!(aged[0].windows[0].reset_minutes, Some(58));
         let choice = Command::Session {
             accounts: vec![],
             id,
@@ -1302,6 +1349,12 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
         assert!(!s.history.expired(55, Some(9999)));
         assert_eq!(s.history.session().id.is_none(), new);
         assert!(s.history.held().is_none());
+        assert!(
+            s.readings
+                .warning(&start())
+                .expect("low")
+                .contains("desktop")
+        );
         assert_eq!(
             s.history.page(0, String::new()).expect("page").events.len(),
             4

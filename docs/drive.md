@@ -235,9 +235,10 @@ Master resumes one Claude Code session across messages, window closes
 and server restarts. Its transcript uses Claude Code storage for the
 private Master working directory and follows Claude Code retention.
 Claude may compact long conversations. Master marks reported compactions
-in chat. If Claude explicitly refuses a resume, Master announces it and
-starts fresh with short recent excerpts and the current order and reports.
-An ambiguous failure stops the turn.
+in chat. If Claude reports that the saved conversation does not exist,
+Master announces it and starts fresh with short recent excerpts and the
+current order and reports. Any other failure to resume stops the turn and
+keeps the session. Choose New session if it persists.
 
 The window's model line shows the latest input tokens including cache reads and
 writes as a fraction of the reported model window. Hover for counts and
@@ -261,7 +262,8 @@ interval or set it to 0 to disable it.
 The default gives some warning before a one-hour cache would expire.
 Cache lifetime and reuse depend on Claude. Continuing may reload the
 full input shown, plus newer output. Commands also offers New session
-while idle. The timestamped line marks where Claude starts without the
+while idle. With a message waiting it only opens Master, so you can read
+the message and choose there. The timestamped line marks where Claude starts without the
 earlier conversation. You can still read it above the line.
 
 Ask Master how much usage is left. An order carries the issuing client's

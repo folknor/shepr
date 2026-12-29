@@ -132,7 +132,7 @@ impl ClientShellState {
         if let Err(reason) = self.presentation.surfaces.validate(patch, generation) {
             return ClientPaneSurfacePatchOutcome::Rejected(reason);
         }
-        if self.master_open() || !self.presentation.surfaces.is_paired() {
+        if !self.presentation.surfaces.is_paired() {
             return match self.presentation.surfaces.apply_validated(patch) {
                 Ok(()) => ClientPaneSurfacePatchOutcome::Applied(PatchPresentation::Held),
                 Err(reason) => ClientPaneSurfacePatchOutcome::Rejected(reason),
@@ -140,7 +140,8 @@ impl ClientShellState {
         }
         // Only a committed terminal composition can take the row fast path.
         // Windows commit hit geometry but consume the paired surface directly.
-        let fast_path_area = self.view().and_then(|view| {
+        let held = self.master_open();
+        let fast_path_area = self.view().filter(|_| !held).and_then(|view| {
             let (cols, rows) = view.size;
             let area = self.layout(cols, rows).pane_surface;
             (!fast_path_blocker(self, patch, area)).then_some(area)
@@ -150,9 +151,17 @@ impl ClientShellState {
         let composed_patch = fast_path_area
             .filter(|_| !self.config.native_window)
             .map(|area| self.compose_patch(patch, area));
+        let before = self
+            .mouse_selection
+            .facts_in(self.presentation.surfaces.paired());
+        if let Err(reason) = self.presentation.surfaces.apply_validated(patch) {
+            return ClientPaneSurfacePatchOutcome::Rejected(reason);
+        }
+        // Even an invisible anchor or pending word read depends on pane metadata.
+        // The row path excludes updates to the copy session's pane.
         if let Some(area) = fast_path_area {
-            if let Err(reason) = self.presentation.surfaces.apply_validated(patch) {
-                return ClientPaneSurfacePatchOutcome::Rejected(reason);
+            if let Some(surface) = self.presentation.surfaces.paired() {
+                self.mouse_selection.surface_presented(before, surface);
             }
             // The hits change here, before the rows are written to the host, and stay
             // changed if that write fails. That is deliberate, unlike a full frame's
@@ -169,28 +178,21 @@ impl ClientShellState {
             // build on them), and a failed write makes the next frame a full repaint,
             // which draws exactly this state.
             for updated in &patch.panes {
-                if !self.presentation.patch_pane_hit(updated, area) {
-                    continue;
-                }
+                self.presentation.patch_pane_hit(updated, area);
                 self.scroll_target_shown(&updated.pane_id, updated.scroll);
             }
-        } else {
-            let before = self
-                .mouse_selection
-                .facts_in(self.presentation.surfaces.paired());
-            if let Err(reason) = self.presentation.surfaces.apply_validated(patch) {
-                return ClientPaneSurfacePatchOutcome::Rejected(reason);
-            }
-            if let Some(surface) = self.presentation.surfaces.paired() {
-                crate::shell::transitions::surface_presented(
-                    &mut self.mouse_selection,
-                    &mut self.copy,
-                    &mut self.scroll_lanes,
-                    &mut self.ledger,
-                    before,
-                    surface,
-                );
-            }
+        } else if let Some(surface) = self.presentation.surfaces.paired() {
+            crate::shell::transitions::surface_presented(
+                &mut self.mouse_selection,
+                &mut self.copy,
+                &mut self.scroll_lanes,
+                &mut self.ledger,
+                before,
+                surface,
+            );
+        }
+        if held {
+            return ClientPaneSurfacePatchOutcome::Applied(PatchPresentation::Held);
         }
         ClientPaneSurfacePatchOutcome::Applied(match composed_patch {
             Some(c) => PatchPresentation::Rows(c),

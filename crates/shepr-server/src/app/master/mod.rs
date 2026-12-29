@@ -346,7 +346,6 @@ impl Service {
                 {
                     return Ok(invalid("Session changed or busy"));
                 }
-                self.readings.current = accounts;
                 if new {
                     self.readings.delivered = None;
                 }
@@ -356,9 +355,11 @@ impl Service {
                     Event::Continued
                 };
                 if let Some(text) = self.history.held().map(str::to_owned) {
+                    self.readings.current = self.history.held_accounts(history::now());
                     self.history.record(choice)?;
                     (revision, Event::Owner { text })
                 } else {
+                    self.readings.current = accounts;
                     (revision, choice)
                 }
             }
@@ -450,15 +451,14 @@ impl Service {
                 if revision != conversation.revision {
                     return Ok(invalid("stale conversation"));
                 }
+                if expired {
+                    self.history.hold(text, accounts)?;
+                    return Ok(Ok(ResponseResult::MasterPage(
+                        self.history.page(revision, String::new())?,
+                    )));
+                }
                 self.readings.current = accounts;
-                (
-                    revision,
-                    if expired {
-                        Event::Held { text }
-                    } else {
-                        Event::Owner { text }
-                    },
-                )
+                (revision, Event::Owner { text })
             }
             Command::Decide {
                 revision, approve, ..

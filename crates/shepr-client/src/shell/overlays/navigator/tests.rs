@@ -1014,6 +1014,28 @@ fn navigator_owns_search_mouse_selection_and_stable_target_focus() {
 }
 
 #[test]
+fn a_restart_answer_cannot_follow_a_replacement_of_the_same_build() {
+    let (mut state, endpoint_id) = state_with_remote();
+    state.set_endpoint_status(&endpoint_id, EndpointFailureStatus::Attention);
+    state.set_machine_state(&endpoint_id, crate::shell::MachineState::DifferentBuild);
+    state.open_confirm_restart_overlay(&endpoint_id);
+    assert!(matches!(state.overlay, Some(Overlay::ConfirmRestart(_))));
+
+    let replacement = shepr_launch::RestartBoot::observed(&"17-24".parse().expect("boot"));
+    state.set_machine_state(
+        &endpoint_id,
+        crate::shell::MachineState::Foreign(replacement),
+    );
+    let mut outcome = ClientShellInput::default();
+    state.confirm_machine_restart(
+        shepr_launch::RestartBoot::fixture(),
+        endpoint_id,
+        &mut outcome,
+    );
+    assert!(outcome.actions.is_empty());
+}
+
+#[test]
 fn enter_waits_for_the_machine_action_on_screen() {
     let (mut state, endpoint_id) = state_with_remote();
     state.set_endpoint_status(&endpoint_id, EndpointFailureStatus::Attention);

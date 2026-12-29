@@ -18,6 +18,16 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## TUI-006 - Visiting Master can lose a keyboard selection
+
+Select text in keyboard Copy, use the prefix and m, then Esc and immediately y
+on a quiet pane. Opening Master (shell/master/input.rs open_master) clears
+mouse_selection but keeps the CopySession, and leaving Master does not restore
+the projected range. exit_copy_mode in shell/copy/keys.rs copies from the
+visible mouse_selection, so without a snapshot or cursor move in between, y
+exits without copying or copies a current search match. Keep the keyboard range
+authoritative in CopySession and restore the projection on return.
+
 ## TUI-056 - A reopened rename editor can take input meant for the previous one
 
 Native window input in shepr-client/src/shell/window.rs checks the subject of
@@ -77,134 +87,6 @@ High confidence in the mismatch, medium in user impact.
 shell/restore_choice.rs route_restore_choices says it binds to the painted card. It runs from shell_runtime.rs finish_client_shell_input after input became wire events and consults ClientShellState::pane_surface in shell/state.rs. That returns PaneSurfaces::presented, which advances on pairing before terminal_output.rs present_frame knows whether the write succeeded. PaneHit::from_wire drops restore_buttons. A card still visible after a refused replacement frame can have its Enter routed as ordinary input if another viewer has already restored the runtime. A card press can also leave a pane mouse gesture behind because the generic mouse router ran first. The native focused_restore_card guard in shell/window.rs helps for a focused card only.
 
 Carry a painted PaneInputTarget with either a live pane or a restore choice and named primary/close rectangles. Today shepr-server/src/server/pane_surface.rs, shepr-protocol/src/surface.rs PaneSurfacePane and route_restore_choices agree by position on [SurfaceRect; 2]. Resolve the choice before acquiring a pane lease or constructing a wire batch. If painted and live ownership differ, consume the old card input. Keep the server's own check. Verify with a failed card-to-runtime write, a delayed native click on an unfocused card and a mouse release after restore. The existing test in restore_choice.rs uses one unchanged card.
-
-## TUI-003 - Ctrl+C can interrupt a pane instead of copying a double-clicked word
-
-**Defect hunt, tui-shell.**
-
-*Ctrl+C can interrupt a pane instead of copying a double-clicked word*
-
-High confidence. With copy_on_select false, docs/clipboard.md assigns
-Ctrl+C to copying and clearing the selection. On a quiet focused pane,
-double-click a word, release, then press Ctrl+C before the row read returns.
-
-shell/input/mouse.rs clears the old range on the second press.
-shell/input/word_selection.rs records a word_gesture and requests a row.
-finish_word_selection marks it released but update_word_selection returns
-until anchor_bounds exists. In shell/input/mod.rs, route_key_press drops
-word_gesture before testing for a visible retained selection. There is no
-range yet. With default bindings Ctrl+C goes to the pane and the eventual
-row reply fails its ticket check. A slow connection changes a copy into a
-possible SIGINT. With automatic copy enabled, ordinary typing immediately
-after release can similarly cancel the promised copy.
-
-Record the copy request on the released gesture until the matching read
-completes or is invalidated. Consume the copy chord there even on failure.
-Cover both orderings of the row reply and the key.
-
-## TUI-004 - Row patches skip the reactions a full surface runs
-
-**Defect hunt, tui-shell.**
-
-*A row patch can bypass word-selection invalidation*
-
-High confidence. shell/input/selection.rs::surface_presented explicitly
-invalidates a word gesture when the pane's content revision changes.
-The test double_click_release_ignores_reply_after_focus_or_content_changes
-checks a full surface. Repeat its content-change case with a paired,
-unobscured terminal and a retained row patch while the initial word read
-is outstanding. At this point word_gesture exists but selection is absent.
-
-shell/presentation/surface_patch.rs::fast_path_blocker checks only a visible
-selection and the copy session for this purpose. The fast path installs the
-new metadata and updates hits and scroll targets without calling the
-selection reaction. The original ticket survives. A reply can now select
-the replacement word or supply boundaries that no longer match the live
-buffer used for the final read. The server can send this metadata in
-server/headless/retained_surface.rs in shepr-server, where it applies the
-collected metadata and pushes the changed pane.
-
-Run the content-dependent invalidation for changed panes independently of
-how the pixels will be drawn. Ordinary live ranges deliberately survive
-output and should retain that behavior.
-
-**Design hunt, tui-shell.**
-
-*Separate patch bookkeeping from the decision to repaint*
-
-High confidence. This is a correctness issue even though the decoder and shell agree on legal patches.
-
-shell/transitions.rs surface_presented invalidates changed selections and word reads, settles scroll targets and refreshes CopySession. Full pairs and slow patches use it. shell/presentation/surface_patch.rs apply_pane_surface_patch_from has two more paths.
-
-- With Master open it applies the patch and returns Held even for a paired surface. In shell/presentation/surfaces.rs apply_validated mutates the paired surface in place. shell/master/input.rs open_master clears mouse selection and resets the pointer, but keeps copy state and scroll lanes. Leaving Master does not replay the skipped transitions. History can move, a target can be shown or an alternate screen can replace the old rows while the pane is hidden. A full pair during Master still runs the reactions.
-- fast_path_blocker checks a *visible* selection. shell/input/word_selection.rs request_word_selection creates a word gesture before there is a visible range. A content change on that pane can take the row path, which updates hits and scroll targets only. MouseSelection::surface_presented in shell/input/selection.rs would have cancelled the read by content revision. complete_word_selection_row checks the ticket and pane but cannot recover that missed invalidation. A plain anchor before the first drag has a similar exposure to screen changes. shepr-surface/src/decode.rs pane_geometry_matches permits screen changes with unchanged rects and focus.
-
-Make installation of a paired change produce the same feature reactions regardless of occlusion or output strategy. Capture only the old facts needed for affected panes before mutation. Use updated metadata to settle lanes and invalidate selections, then choose hidden, compose or rows. Keep unpaired baselines inert. Preserve the immediate mouse-mode update on a failed patch write. Compare state after identical full and patch sequences with a pending double click, an anchor, a parked copy search and Master open. The gutter-change test in presentation/surfaces.rs covers a geometry change promoted to full, a different case.
-
-## TUI-005 - A bracketed paste falls out of the copy-mode queue
-
-**Defect hunt, tui-shell.**
-
-*Bracketed paste falls out of the copy-mode input queue*
-
-High confidence. shell/input/mod.rs::handle_key promises to preserve
-input order through an outstanding read. shell/copy/pipeline.rs stores
-only TerminalKey. RawInputEvent::Paste instead goes directly through
-route_committed_text.
-
-Start a server-backed word motion in Copy, press q, paste from the terminal
-and press Enter before the reply. The queue holds q and Enter. The paste
-arrives while Copy is still active without a search prompt and is silently
-discarded. shell/copy/keys.rs::dispatch_queued_copy_input then exits Copy
-and delivers Enter to the pane. This can execute text already at the prompt
-without the intended pasted addition. Similarly, queue the search opener
-then paste and the search opens empty. Ctrl+V as a key takes a different
-path from a terminal paste.
-
-Queue ordered editor and pane input together, with a byte bound as well as
-an event bound. Replay through the normal routing rules and retain the
-existing cancellation when the owner pane changes.
-
-**Hygiene hunt, tui-shell.**
-
-* shell/input/mod.rs handle_key queues keys behind copy work, but RawInputEvent::
-  Paste goes to route_committed_text immediately. While a motion is outstanding,
-  typing the search opener then bracketed pasting the query queues the opener
-  and loses the text before the prompt exists. Ctrl+V as a key follows the
-  queue. Use an ordered bounded copy input enum for committed text and keys,
-  charging bytes as well as entries. Test both paste routes before a delayed
-  motion reply, abandonment and overflow. Keep the bound inside CopyPipeline
-  in shell/copy/pipeline.rs, whose push_key and put_keys currently trust callers.
-
-## TUI-006 - Visiting Master can lose a keyboard selection
-
-**Defect hunt, tui-shell.**
-
-*Visiting Master can lose a keyboard selection or leave copy state stale*
-
-High confidence for the selection loss. Medium confidence for the duration
-of stale scroll state, which depends on subsequent server traffic.
-
-Select text in keyboard Copy, use the prefix and m, then Esc and immediately
-y on a quiet pane. The prefix branch in shell/input/mod.rs restores Copy
-before opening Master. shell/master/input.rs::open_master clears
-mouse_selection but retains the CopySession and mode. Chat::leave does
-not restore the projected range. shell/copy/keys.rs::exit_copy_mode uses
-the visible mouse_selection as its copy source. Without an intervening
-snapshot or cursor move, y exits without copying, or copies a current
-search match instead. A later snapshot can make this appear intermittent
-because shell/copy/mod.rs::reconcile_snapshot reprojects the range.
-
-Also, apply_pane_surface_patch_from returns Held whenever Master is open,
-even for a paired surface. It mutates the baseline but skips the effects
-in shell/transitions.rs::surface_presented. Output scrolling history off
-the top can therefore leave the parked session's scroll metrics, cursor
-and matches unpruned. Closing chat composes the updated surface without
-running that reconciliation. A later full surface can repair this.
-
-Keep the keyboard range authoritative in CopySession. Reconcile the
-session as paired pane data advances, even while Master owns the display,
-and restore the projection on return.
 
 ## TUI-007 - The configured cwd token gets no columns
 

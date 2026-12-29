@@ -84,85 +84,6 @@ Even with a complete page, a slow open can outlive the work it was intended to a
 
 Give the submitting view a consumable follow ticket. Invalidate it on new work, including starting dictation, changing the draft, leaving the tail and submitting another order. Preserve the intended approval and held-choice path. Check the whole known tail or the turn index before committing navigation and recheck at frame arrival. A probe can start early. Use a delayed first frame, a split page with a later Owner, and a report split from its Running as distinct tests. scripts/web/test.py follow currently exercises success and reload.
 
-## WEB-003 - A submitted order stays editable and can be sent again
-
-**Defect hunt, web-chat.**
-
-*A submitted order can remain in the editable draft and be sent again*
-
-High confidence. docs/web.md says a held order stays on the server and must
-not be sent twice. docs/drive.md distinguishes unsent typing from that order.
-
-In assets/app.js, act snapshots the text but leaves it in an enabled
-textarea. Type A, send it at expiry, then type B at the end before accepted
-arrives. receive clears the editor only on string equality. The server holds
-A, while the page still holds AB. After the choice releases A and the turn
-finishes, Send offers AB. Conversely, replacing the editor with identical
-text during the wait discards that new draft. The pane paste acknowledgement
-in assets/fleet.js has the same equality problem.
-
-Separate the in-flight text from subsequent edits at submission. Keep an
-explicit recovery copy on uncertain delivery and restore definite refusals
-without losing new text. A simpler alternative is to freeze that particular
-editor until its acknowledgement.
-
-**Hygiene hunt, web-chat.**
-
-- app.js keeps only the editable draft and pending.text. Type over a submitted
-  order before a refusal, offline reply or socket close and pending is then
-  cleared without keeping that order. On success, equality alone clears even
-  an independently retyped identical draft. Compare shepr-gui master/mod.rs
-  Chat::recover and refused_and_ambiguous_messages_keep_subsequent_typing.
-  Keep an immutable submitted copy with the edit generation until resolved,
-  separately retrievable on uncertainty. Exercise typing during all outcomes,
-  including identical edits. Never replay automatically.
-
-## WEB-004 - A failed read can consume a send's receipt
-
-**Defect hunt, web-chat.**
-
-*A read failure can consume a mutation's pending state*
-
-High confidence. The failure requires overlapping requests and a transient
-failure of the first one.
-
-In assets/app.js, locked excludes reading. Send can run while Poll or Earlier
-is outstanding. main.rs serializes the two requests. If the read returns
-offline, unavailable clears pending and puts up the unknown-delivery warning.
-The worker can then successfully process Say. Its accepted reply finds no
-pending Say, so it neither clears the submitted draft nor arms the requested
-follow. This occurs even with both replies delivered in order. A definite
-preflight ping failure on the mutation itself also reports unknown despite
-master.rs returning before issuing the command.
-
-Correlate replies with request identity and operation. A failed read should
-invalidate freshness while leaving the mutation to resolve independently.
-Distinguish pre-dispatch refusal from a lost mutation response. Preserve the
-existing no-retry behavior.
-
-**Hygiene hunt, web-chat.**
-
-- app.js uses one untagged reply stream for a read and a mutation. locked()
-  omits reading, so a poll or Earlier can be outstanding when act() installs
-  pending. main.rs serializes those requests but master.rs returns the same
-  offline envelope for either. If the read fails first, unavailable() clears
-  pending, flags unknown and can unlock a later poll. A successful Say behind
-  it now has no submitted text or navigation to match. The draft stays and the
-  jump is lost. A read error can also classify a definitively refused command
-  as uncertain. Give every request a socket-local serial echoed on all paths,
-  keep read and send outcomes separate and test offline-read followed by
-  accepted, refused and dropped Say. Serial execution alone does not solve it.
-
-**Design hunt, web-chat.**
-
-*A failed read can consume a send's receipt*
-
-High confidence. In app.js, schedule and the Earlier button set reading. Neither locked nor act excludes reading. That is reasonable for responsiveness. main.rs connection serializes the requests through one worker, but master.rs handle and poll return the same uncorrelated offline object for failed reads and preflight failures on changes.
-
-Consider a poll in flight, then Send. The poll fails and app.js receive calls unavailable. It marks the send uncertain and deletes pending. The queued Say can still succeed. Its accepted reply now finds no pending say, so it cannot clear the submitted draft or arm the requested follow. Even a perfectly received acceptance leaves the owner checking for a duplicate. Conversely a failed ping for Say itself sets uncertainty even though handle never issued the command. request also collapses ApiClientDeadlineError::Connect into unknown despite shepr-api/src/client.rs explicitly distinguishing failure to connect from failure after connecting.
-
-Give each read and mutation a request id and preserve the operation through the reply. Separate read availability from delivery. Model mutation outcomes as accepted, rejected, definitely not sent, and unknown after possible dispatch. Preserve the invalid-request explanation and distinguish a request that never connected. Only the corresponding receipt or loss of the transport should settle a pending mutation. Keep unknown delivery latched for manual checking. A read failure should schedule another read. Put scheduling, cursor advancement and pending changes in a small state machine independent of DOM rendering. Exercise both read failures followed by acceptance and the definitely-unsent cases alongside the existing dropped-acceptance scenario.
-
 ## WEB-005 - A rejected pane dictation can disappear
 
 **Defect hunt, web-chat.**
@@ -294,37 +215,6 @@ close the socket so the existing reconnect path does it.
 **Design hunt, web-chat.**
 
 - A dropped or unavailable take has no response deadline. A manual open can remain at Loading pane with an outstanding read forever if the observer stops producing replies. In run, next_update ending sends empty usage then exits without retiring the browser's listed machines or active pane. The socket and Master worker can remain healthy. The initial setup error uses view zero and subsequent failed try_send in main.rs uses a possibly absent view. Neither is a durable fleet status. Send an explicit fleet-unavailable transition that releases control, marks pending inputs uncertain, clears stale listings and says whether a reconnect is needed. Reserve request-specific rejection for failures of individual operations. Distinguish an unavailable names lookup from a failed pane. Today a full actions queue while sending pane names can turn into a fatal view error instead of the usual words-as-heard fallback.
-
-## WEB-009 - Loading earlier messages can stop all updates
-
-**Defect hunt, web-chat.**
-
-*Earlier messages can stop Master updates indefinitely*
-
-High confidence, conditional on local socket backpressure.
-
-assets/app.js older.onclick cancels the poll timer and assigns reading from
-master('earlier', ...). If bufferedAmount exceeds 128 KiB, send returns
-false without sending a request. No reply will reschedule polling. Unlike
-the normal poll path this branch neither closes the socket nor schedules
-another read. Pings can keep the page connected with stale status, transcript
-and approval title until another action such as hiding and restoring the
-page. This can follow a burst of input on a slow connection. Use a common
-read dispatcher that always leaves either a pending read or a retry.
-
-**Hygiene hunt, web-chat.**
-
-- The Earlier handler clears the poll timer before checking send success.
-  With an open but backed up socket, send() returns false, reading becomes
-  false and no poll is scheduled. A schema error on a read goes through the
-  generic error arm of receive(), which leaves reading true, also stopping
-  polling. schedule() itself closes on send failure. Route both reads through
-  one completion and recovery function. Test a full browser buffer and bad
-  read reply without a close.
-
-**Design hunt, web-chat.**
-
-There is a second scheduling hole. Earlier clears the timer and assigns reading from send. If the open socket is over the bufferedAmount threshold, send returns false, nothing schedules a replacement poll, and the periodic ping can keep the socket alive.
 
 ## WEB-010 - Nested emphasis loses the outer style
 

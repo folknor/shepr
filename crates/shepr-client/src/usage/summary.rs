@@ -1,6 +1,7 @@
 //! What a sidebar says about an account. The terminal and the native window share these
 //! rules, so an account means the same in both.
-use super::{Account, limit, remaining_minutes, reply_age};
+use super::master::{distinguish, duration};
+use super::{Account, reply_age};
 use shepr_protocol::usage::{Health, Scope, Window};
 
 /// One limit of an account with current figures.
@@ -60,7 +61,7 @@ fn tag(window: &Window) -> String {
     };
     let period = match window.seconds {
         Some(604_800) => "week".to_owned(),
-        Some(s) if s >= 3600 => format!("{}h", s / 3600),
+        Some(s) => duration(s),
         _ => String::new(),
     };
     format!("{scope} {period}").trim().to_owned()
@@ -78,13 +79,18 @@ impl Account {
                 reading
                     .windows
                     .iter()
-                    .map(|window| {
+                    .enumerate()
+                    .map(|(index, window)| {
                         let several = reading.windows.len() > 1 || window.scope != Scope::Main;
                         Figure {
-                            left: limit(window, reading.minute).1,
-                            tag: if several { tag(window) } else { String::new() },
+                            left: window.left(reading.minute),
+                            tag: if several {
+                                distinguish(reading, index, tag(window))
+                            } else {
+                                String::new()
+                            },
                             age: reply_age(window, reading.minute),
-                            reset: match remaining_minutes(window, reading.minute) {
+                            reset: match window.remaining_minutes(reading.minute) {
                                 None => "?".to_owned(),
                                 Some(0) => "due".to_owned(),
                                 Some(m) if m < 60 => format!("{m}m"),

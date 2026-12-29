@@ -1266,8 +1266,8 @@ message = "initial hook authority is only for malformed persistence fixtures; pr
 # Declarations remain available without a test feature; calls stay in tests.
 [[textlint]]
 name = "public-fixture-seams-stay-in-tests"
-pattern = '\b(?:test_from_pane|plan_agent_resume|with_child_io|output_writer|try_begin|seed_at|into_snapshot)\s*\(|\bPaneId::from_raw\s*\(|\bPendingSave::channel\s*\('
-except = ['^\s*pub\s+fn\s+(?:test_from_pane|plan_agent_resume|with_child_io|output_writer|try_begin|seed_at|into_snapshot)\s*\(']
+pattern = '\b(?:test_from_pane|plan_agent_resume|with_child_io|output_writer|try_begin|seed_at|test_seed_cwd_state|into_snapshot)\s*\(|\bPaneId::from_raw\s*\(|\bPendingSave::channel\s*\('
+except = ['^\s*pub\s+fn\s+(?:test_from_pane|plan_agent_resume|with_child_io|output_writer|try_begin|seed_at|test_seed_cwd_state|into_snapshot)\s*\(']
 paths = ["crates/**/*.rs", "src/**/*.rs", "tests/**/*.rs"]
 exclude = ["**/tests.rs", "**/tests/**", "**/*_tests.rs", "**/test_support.rs", "**/*_test_support.rs", "crates/shepr-test-fixtures/src/**"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'

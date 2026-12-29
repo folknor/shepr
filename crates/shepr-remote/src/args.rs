@@ -18,7 +18,8 @@ pub enum RemoteCliCommand<'a> {
     /// The stdio bridge that only attaches to the host's running server.
     ClientBridge,
     /// The stdio bridge that starts the host's server when none runs: only
-    /// for the operator's Connect or Restart.
+    /// for the operator's Connect or Restart. It names this build, so an
+    /// install replaced after it was verified starts nothing.
     StartingClientBridge,
     /// Blocks until a server answers on the host, then exits. It starts
     /// nothing.
@@ -37,7 +38,7 @@ impl<'a> RemoteCliCommand<'a> {
     pub fn client_bridge(mode: BridgeMode) -> Self {
         match mode {
             BridgeMode::Attach => Self::ClientBridge,
-            BridgeMode::Start => Self::StartingClientBridge,
+            BridgeMode::Start(_) => Self::StartingClientBridge,
         }
     }
 
@@ -54,7 +55,11 @@ impl<'a> RemoteCliCommand<'a> {
             }
             Self::ClientBridge => args.push(COMMAND_REMOTE_CLIENT_BRIDGE),
             Self::StartingClientBridge => {
-                args.extend([COMMAND_REMOTE_CLIENT_BRIDGE, FLAG_START]);
+                args.extend([
+                    COMMAND_REMOTE_CLIENT_BRIDGE,
+                    FLAG_START,
+                    shepr_protocol::BUILD_ID,
+                ]);
             }
             Self::WaitForServer => args.push(COMMAND_REMOTE_WAIT_FOR_SERVER),
             Self::ServerStop { expected_boot } => {

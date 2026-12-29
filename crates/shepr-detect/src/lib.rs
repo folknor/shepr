@@ -1485,6 +1485,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_arguments_keep_agent_names_in_positional_slots() {
+        for (name, argv) in [
+            ("ordinary", &["", "claude"][..]),
+            ("sh", &["sh", "-c", "", "codex"]),
+        ] {
+            let job = ForegroundJob {
+                process_group_id: pgid(123),
+                processes: vec![foreground_process(1, name, argv)],
+            };
+            assert_eq!(identify_agent_in_job(&job), None);
+        }
+    }
+
+    #[test]
     fn identify_agent_in_job_ignores_shell_c_argument_named_codex() {
         let job = ForegroundJob {
             process_group_id: pgid(123),

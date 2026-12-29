@@ -10,6 +10,46 @@ impl AgentOwnership {
         sample: impl Into<HookClockSample>,
     ) -> HookOutcome {
         let sample = sample.into();
+        // A held start orders competing starts without advancing authority.
+        // Session-only reports also enter here. An unsequenced selection
+        // competes by admission alone, since it has no comparable stamp.
+        let held = self
+            .replacement_start
+            .as_ref()
+            .filter(|held| held.origin.source() == origin.source());
+        if let Some(held) = held
+            && let (Some(value), Some(incoming)) = (held.seq, seq)
+        {
+            let previous = HookSequence {
+                value,
+                accepted_at: held.received.monotonic,
+                accepted_wall_clock: held.received.wall,
+            };
+            if previous.supersedes(incoming, sample.monotonic, sample.wall) {
+                return HookOutcome::Rejected(HookRejection::OutOfOrder);
+            }
+        }
+        let previous = if held.is_some() {
+            self.replacement_start.take()
+        } else {
+            None
+        };
+        let outcome =
+            self.admit_ordered_start(origin, session_ref, seq, session_start_source, sample);
+        if previous.is_some() && matches!(outcome, HookOutcome::Rejected(_)) {
+            self.replacement_start = previous;
+        }
+        outcome
+    }
+
+    fn admit_ordered_start(
+        &mut self,
+        origin: &ReportOrigin,
+        session_ref: Option<shepr_agent::resume::AgentSessionRef>,
+        seq: Option<u64>,
+        session_start_source: ReportedSessionStart,
+        sample: HookClockSample,
+    ) -> HookOutcome {
         let now = sample.monotonic;
         let Some(session_ref) = session_ref else {
             return HookOutcome::Rejected(HookRejection::MissingSession);

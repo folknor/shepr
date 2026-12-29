@@ -83,21 +83,17 @@ impl Presentation {
     }
 
     /// Replaces the hit of the pane `updated` describes after a patch changed it in place.
-    /// Returns whether the frame on screen has that pane. It runs when the patch is
-    /// received, before its rows are written; the caller in `surface_patch` says why
-    /// that is sound.
-    fn patch_pane_hit(&mut self, updated: &shepr_protocol::PaneSurfacePane, area: Rect) -> bool {
-        let Some(hit) = self
+    /// It runs when the patch is received, before its rows are written; the caller in
+    /// `surface_patch` says why that is sound, and only patches panes the frame has.
+    fn patch_pane_hit(&mut self, updated: &shepr_protocol::PaneSurfacePane, area: Rect) {
+        if let Some(hit) = self
             .view
             .as_mut()
             .and_then(|view| view.pane_hit_mut(&updated.pane_id))
-        else {
-            return false;
-        };
-        if let Some(updated_hit) = PaneHit::from_wire(updated, (area.x, area.y), area) {
+            && let Some(updated_hit) = PaneHit::from_wire(updated, (area.x, area.y), area)
+        {
             *hit = updated_hit;
         }
-        true
     }
 }
 

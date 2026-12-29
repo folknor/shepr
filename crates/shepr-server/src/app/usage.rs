@@ -258,20 +258,10 @@ impl App {
                     self.clock.wall_now,
                     self.master_session.as_ref().map(|_| &usage.limits),
                 );
-                // A reply has no scheduled refresh. Withdraw it at reset
-                // even when the next regular projection would be later.
-                for window in readings.iter().flat_map(|r| &r.windows) {
-                    if window.reply_at.is_some()
-                        && let Some(reset) = window.reset_at
-                        && let Some(at) =
-                            std::time::UNIX_EPOCH.checked_add(Duration::from_secs(reset))
-                        && let Ok(delay) = at.duration_since(self.clock.wall_now)
-                        && delay < USAGE_SNAPSHOT_READ_INTERVAL
-                    {
-                        usage.next_snapshot_read = usage.next_snapshot_read.min(now + delay);
-                    }
-                }
                 readings.push(readings::agy(usage.agy.as_mut(), self.clock.wall_now));
+                if let Some(delay) = readings::project_clocks(&mut readings, self.clock.wall_now) {
+                    usage.next_snapshot_read = usage.next_snapshot_read.min(now + delay);
+                }
                 if usage.readings != readings || usage.codex_reset != reset {
                     usage.readings = readings;
                     usage.codex_reset = reset;

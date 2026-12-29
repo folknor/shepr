@@ -77,7 +77,7 @@ struct ExitTicket {
     generation: CheckpointGeneration,
     /// The captured layout; `None` when it could not be paired with terminal
     /// identities, or a session mutation was observed after the capture.
-    layout: Option<Box<CapturedLayout>>,
+    layout: Option<tokio::sync::oneshot::Receiver<CapturedLayout>>,
 }
 
 /// The save `start_background_session_save` should start now.
@@ -514,7 +514,10 @@ impl App {
                                 exit.generation,
                                 // This catches a mutation not yet consumed by
                                 // the loop's save-scheduling pass.
-                                exit.layout.filter(|_| !self.state.session_dirty()),
+                                exit.layout
+                                    .filter(|_| !self.state.session_dirty())
+                                    .and_then(|mut receipt| receipt.try_recv().ok())
+                                    .map(Box::new),
                             );
                         } else {
                             self.session_saver.exit.discard_layout();
@@ -652,10 +655,7 @@ impl App {
                 let (job, exit) = match exit_generation {
                     Some(generation) => {
                         let (job, layout) = capture.into_job_with_layout();
-                        let exit = ExitTicket {
-                            generation,
-                            layout: layout.map(Box::new),
-                        };
+                        let exit = ExitTicket { generation, layout };
                         (job, Some(exit))
                     }
                     None => (capture.into_job(), None),
@@ -1056,7 +1056,10 @@ mod tests {
             }),
             disk_full(),
         );
-        assert!(app.session_saver.host.finished_unsaved());
+        assert_eq!(
+            app.session_saver.host.take_result(),
+            Some(HostCheckpointOutcome::Unsaved)
+        );
     }
 
     #[test]
@@ -1291,19 +1294,59 @@ mod tests {
         assert!(app.pane_exit_checkpoint_generation_settled(generation));
     }
 
-    #[test]
-    fn exits_after_a_pane_exit_checkpoint_keep_its_layout() {
-        let (app, exiting, staying) = two_pane_app("burst");
-        let mut server = crate::server::headless::tests::test_headless_server();
-        server.install_test_app(app);
-
-        server.handle_test_runtime_exit_and_replay(interrupted_exit(&server.app, exiting));
-        assert_eq!(saved_pane_counts(&server.app), vec![2]);
-        let death = interrupted_death(&server.app, staying);
-        assert!(
-            server.app.prepare_pane_exit(death).prepared.is_settled(),
-            "the checkpoint on disk already holds the second pane"
+    #[tokio::test]
+    async fn exits_after_a_pane_exit_checkpoint_keep_its_layout() {
+        let (mut app, exiting, staying) = two_pane_app("burst");
+        let death = interrupted_death(&app, exiting);
+        let first = app.prepare_pane_exit(death).prepared;
+        let generation = first.held_generation().expect("held exit");
+        app.sync_session_save_schedule();
+        let (job, layout) = app
+            .capture_session_save()
+            .expect("capture")
+            .into_job_with_layout();
+        // The worker sees a newer directory than the event loop captured.
+        let published = app.paths.data_dir().to_path_buf();
+        app.terminal_runtimes
+            .get(&staying)
+            .expect("second runtime")
+            .test_seed_cwd_state(None, Some(published.clone()));
+        app.spawn_session_save(
+            job,
+            SaveKind::Checkpoint(CheckpointTicket {
+                exit: Some(ExitTicket { generation, layout }),
+                host: false,
+            }),
         );
+        app.wait_for_session_save();
+        assert!(app.handle_prepared_pane_exit(&first));
+        let read_layout = |app: &App| {
+            let bytes =
+                std::fs::read_to_string(shepr_mux::persist::session_path(app.paths.data_dir()))
+                    .expect("read saved session");
+            shepr_mux::persist::schema::parse_session_file(&bytes)
+                .expect("session")
+                .workspaces[0]
+                .layout
+                .panes()
+                .into_iter()
+                .map(|pane| pane.cwd.clone())
+                .collect::<Vec<_>>()
+        };
+        let checkpoint = read_layout(&app);
+        assert_eq!(checkpoint.len(), 2);
+        let expected = shepr_core::absolute_path::AbsolutePath::new(published).expect("absolute");
+        assert!(checkpoint.contains(&expected));
+        let death = interrupted_death(&app, staying);
+        let second = app.prepare_pane_exit(death).prepared;
+        assert!(second.is_settled());
+        assert!(app.handle_prepared_pane_exit(&second));
+        assert!(app.terminal_runtimes.get(&staying).is_none());
+        app.save_session_before_teardown_async()
+            .await
+            .expect("final save");
+        assert_eq!(read_layout(&app), checkpoint);
+        app.retire_session_writer();
     }
 
     #[tokio::test]
@@ -1619,15 +1662,7 @@ mod tests {
     fn a_mutation_after_the_capture_voids_the_in_flight_layout() {
         let mut app = test_app();
         let generation = app.session_saver.exit.request(false).expect("held");
-        let layout = Box::new(CapturedLayout::new(
-            shepr_mux::persist::schema::SessionSnapshot {
-                version: shepr_mux::persist::schema::SNAPSHOT_VERSION,
-                host_theme: Default::default(),
-                workspaces: vec![],
-                active: None,
-            },
-            std::collections::HashMap::new(),
-        ));
+        let (_sender, layout) = tokio::sync::oneshot::channel();
         let completion = app
             .session_saver
             .hold_test_kind(SaveKind::Checkpoint(CheckpointTicket {

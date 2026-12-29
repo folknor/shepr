@@ -73,15 +73,24 @@ fn running(build_id: &str, boot_id: &str) -> RemoteServerStatus {
 /// status named.
 #[test]
 fn a_restart_stops_the_observed_boot_of_another_build_only() {
+    let expected = shepr_launch::RestartBoot::observed(&"17-23".parse().expect("boot"));
+    stop_for_restart(
+        expected,
+        running(shepr_test_fixtures::other_build_id(), "17-24"),
+        |_| panic!("replacement after install verification"),
+    )
+    .expect_err("replacement requires fresh consent");
+
     for status in [
         RemoteServerStatus::NotRunning,
         running(shepr_protocol::BUILD_ID, "17-23"),
     ] {
-        stop_for_restart(status, |_| panic!("nothing to stop")).expect("no stop needed");
+        stop_for_restart(expected, status, |_| panic!("nothing to stop")).expect("no stop needed");
     }
 
     let mut stopped = Vec::new();
     stop_for_restart(
+        expected,
         running(shepr_test_fixtures::other_build_id(), "17-23"),
         |boot| {
             stopped.push(boot.to_string());
@@ -92,12 +101,14 @@ fn a_restart_stops_the_observed_boot_of_another_build_only() {
     assert_eq!(stopped, ["17-23"]);
 
     stop_for_restart(
+        expected,
         running(shepr_test_fixtures::other_build_id(), "17-23"),
         |_| Ok(StopOutcome::NoServer),
     )
     .expect("a server already gone needs no stop");
 
     let error = stop_for_restart(
+        expected,
         running(shepr_test_fixtures::other_build_id(), "17-23"),
         |_| Ok(StopOutcome::BootChanged),
     )

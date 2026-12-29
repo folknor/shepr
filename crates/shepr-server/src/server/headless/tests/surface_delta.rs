@@ -178,6 +178,23 @@ async fn a_pty_change_reaches_every_client_that_can_take_it_as_a_patch() {
     assert_eq!(report.surface_renders, 0);
 }
 
+/// The loop plans before it takes the signal, with no patches in that plan.
+#[tokio::test]
+async fn a_taken_batch_of_pty_damage_is_patched_to_its_viewers() {
+    let mut pair = Pair::new();
+    let preliminary = pair.server.render_plan(false);
+    assert!(!preliminary.has_full());
+    pair.damage(b"\rPATCH");
+    let mut request = shepr_mux::render_signal::RenderRequest::default();
+    request.pty_sources.insert(pair.pane);
+    let plan = pair.server.plan_taken_batch(preliminary, &request);
+    let report = pair.server.render_pass(&plan, &request.pty_sources);
+    assert_eq!(
+        report.patched,
+        vec![ClientId::test_new(7), ClientId::test_new(8)]
+    );
+}
+
 #[tokio::test]
 async fn a_view_change_owes_every_presenting_client_one_pass_and_settles_them() {
     let mut pair = Pair::new();

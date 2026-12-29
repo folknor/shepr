@@ -535,7 +535,7 @@ async fn background_master_request_rejects_other_methods_without_selecting_a_pan
         .await
         .expect("completion deadline")
         .expect("completion");
-    done(&mut server);
+    server.finish_completion(done);
     server.release_endpoint_replies(ReleaseMode::WithinBudget);
     let ServerMessage::ClientShellEndpointResponse {
         request_id,

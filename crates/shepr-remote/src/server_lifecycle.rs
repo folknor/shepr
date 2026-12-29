@@ -99,10 +99,13 @@ pub(crate) fn remote_display_value(value: Option<&str>) -> RemoteText {
 pub(crate) fn stop_server_of_another_build(
     ssh: &RemoteSsh,
     executable: &RemoteExecutable,
+    expected: shepr_launch::RestartBoot,
 ) -> io::Result<()> {
-    stop_for_restart(remote_server_status(ssh, executable)?, |boot_id| {
-        stop_remote_server_with_ssh(ssh, executable, boot_id)
-    })
+    stop_for_restart(
+        expected,
+        remote_server_status(ssh, executable)?,
+        |boot_id| stop_remote_server_with_ssh(ssh, executable, boot_id),
+    )
 }
 
 /// What a Restart does with the status it read: `stop` runs only for a
@@ -111,6 +114,7 @@ pub(crate) fn stop_server_of_another_build(
 /// the Restart and leaves that server running; the client's next attempt
 /// reads whatever runs there now.
 fn stop_for_restart(
+    expected: shepr_launch::RestartBoot,
     status: RemoteServerStatus,
     stop: impl FnOnce(&shepr_protocol::BootId) -> io::Result<StopOutcome>,
 ) -> io::Result<()> {
@@ -119,6 +123,11 @@ fn stop_for_restart(
     };
     if build_id.is_this_build() {
         return Ok(());
+    }
+    if shepr_launch::RestartBoot::observed(&boot_id) != expected {
+        return Err(io::Error::other(EndpointFailure::retry(
+            "the server changed since confirmation was offered; the new one was left running",
+        )));
     }
     match stop(&boot_id)? {
         StopOutcome::Stopped | StopOutcome::NoServer => Ok(()),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::handler::KeyboardStackDepth;
+use crate::handler::KeyboardStacks;
 use crate::limits::{
     KEYBOARD_MODE_STACK_MAX_DEPTH, MAX_CLIPBOARD_BYTES, MAX_OSC_BYTES, MAX_OSC_RAW_BYTES,
     MAX_TITLE_BYTES,
@@ -1330,16 +1330,20 @@ fn kitty_keyboard_push_flood_is_bounded_without_panicking() {
         terminal.write(prefix);
         terminal.write(&flood);
         terminal.write(suffix);
-        assert_eq!(terminal.emu.keyboard_depth.primary, max, "{prefix:?}");
+        assert_eq!(
+            terminal.emu.keyboards.primary.saved.len(),
+            max,
+            "{prefix:?}"
+        );
         assert_eq!(
             terminal.kitty_keyboard_flags(),
             KittyKeyboardFlags::DISAMBIGUATE
         );
 
-        // At the cap a push replaces the top entry, so the new mode is active
-        // and one pop returns to the entry beneath it.
-        terminal.write(b"\x1b[>3u");
-        assert_eq!(terminal.emu.keyboard_depth.primary, max);
+        // At the cap a push evicts the oldest entry, so one pop still returns
+        // to the mode that was active before the last push.
+        terminal.write(b"\x1b[>2u\x1b[>3u");
+        assert_eq!(terminal.emu.keyboards.primary.saved.len(), max);
         assert_eq!(
             terminal.kitty_keyboard_flags(),
             KittyKeyboardFlags::DISAMBIGUATE | KittyKeyboardFlags::REPORT_EVENT_TYPES
@@ -1347,18 +1351,16 @@ fn kitty_keyboard_push_flood_is_bounded_without_panicking() {
         terminal.write(b"\x1b[<u");
         assert_eq!(
             terminal.kitty_keyboard_flags(),
-            KittyKeyboardFlags::DISAMBIGUATE
+            KittyKeyboardFlags::REPORT_EVENT_TYPES
         );
 
-        // alacritty's real stack is bounded too: popping the mirrored depth
-        // empties it.
         terminal.write(format!("\x1b[<{}u", max - 2).as_bytes());
         assert_eq!(
             terminal.kitty_keyboard_flags(),
             KittyKeyboardFlags::DISAMBIGUATE
         );
         terminal.write(b"\x1b[<u");
-        assert_eq!(terminal.emu.keyboard_depth.primary, 0);
+        assert_eq!(terminal.emu.keyboards.primary.saved.len(), 0);
         assert!(terminal.kitty_keyboard_flags().is_empty());
     }
 }
@@ -1374,16 +1376,16 @@ fn kitty_keyboard_depth_follows_screen_swaps_and_ris() {
     terminal.write(&b"\x1b[>2u".repeat(7));
     assert_eq!(
         (
-            terminal.emu.keyboard_depth.primary,
-            terminal.emu.keyboard_depth.alternate
+            terminal.emu.keyboards.primary.saved.len(),
+            terminal.emu.keyboards.alternate.saved.len()
         ),
         (5, 7)
     );
     terminal.write(b"\x1b[?1049l\x1b[<2u");
     assert_eq!(
         (
-            terminal.emu.keyboard_depth.primary,
-            terminal.emu.keyboard_depth.alternate
+            terminal.emu.keyboards.primary.saved.len(),
+            terminal.emu.keyboards.alternate.saved.len()
         ),
         (3, 7)
     );
@@ -1392,9 +1394,9 @@ fn kitty_keyboard_depth_follows_screen_swaps_and_ris() {
         KittyKeyboardFlags::DISAMBIGUATE
     );
     terminal.write(b"\x1b[<9u");
-    assert_eq!(terminal.emu.keyboard_depth.primary, 0);
+    assert_eq!(terminal.emu.keyboards.primary.saved.len(), 0);
     terminal.write(b"\x1b[?1049h\x1bc");
-    assert_eq!(terminal.emu.keyboard_depth, KeyboardStackDepth::default());
+    assert_eq!(terminal.emu.keyboards, KeyboardStacks::default());
     assert!(terminal.kitty_keyboard_flags().is_empty());
 }
 
@@ -2406,4 +2408,42 @@ fn explicit_equal_colours_preserve_child_provenance_until_reset() {
     assert_eq!(colors.foreground_source, ColorSource::Host);
     assert_eq!(colors.background_source, ColorSource::Host);
     assert_eq!(colors.palette_overrides()[18], None);
+}
+
+#[test]
+fn kitty_queries_follow_sets_saved_modes_and_screen_changes() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(20, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(0),
+    );
+    for (sequence, expected) in [
+        ("=1u", 1),
+        (">2u", 2),
+        ("=3u", 3),
+        ("=4;2u", 7),
+        ("=2;3u", 5),
+        (">8u", 8),
+        ("<1u", 5),
+        ("=0u", 0),
+        ("?1049h", 0),
+        ("=2u", 2),
+        ("?1049l", 0),
+        ("<1u", 1),
+        ("?1049h", 2),
+        ("<1u", 0),
+        ("=1u", 1),
+        (">2u", 2),
+        ("<5u", 0),
+    ] {
+        terminal.write(format!("\x1b[{sequence}\x1b[?u").as_bytes());
+        let replies = terminal.take_pty_responses();
+        let report = format!("\x1b[?{expected}u");
+        assert!(
+            matches!(replies.as_slice(), [PtyResponse::Bytes(bytes)] if bytes == report.as_bytes())
+        );
+        assert_eq!(
+            terminal.input_modes().kitty_keyboard_flags().bits(),
+            expected
+        );
+    }
 }

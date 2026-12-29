@@ -151,6 +151,9 @@ if __name__ == "__main__":
     run("tap:Record", "text:Microphone unavailable", "turns:0")
     run("--scenario", "long", "until:heading=Review of fern", "until:heading=Results",
         "until:columnheader=Outcome", "until:cell=Waiting", "turns:1")
+    for mode in ("buffer", "error"):
+        run("fill:Hello", f"read-race:{mode}", "turns:0")
+    run("fill:Hello", "read-race:send", "text:Ready.", "turns:1")
     tree = run("fill:Hello", "drop:accepted", "tap:Send", "dropped", "text:Ready.",
                "text:Delivery unknown", "until:Checked", "turns:1", "tree")
     assert 'button "Send" [disabled]' in tree and 'button "Record" [disabled]' in tree, tree

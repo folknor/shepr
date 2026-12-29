@@ -23,7 +23,10 @@ snapshots according to `SNAPSHOT_INTERVAL`, `SNAPSHOT_LIMIT`, and
 `BACKUP_LIMIT` in `crates/shepr-mux/src/limits.rs`. A write error before
 publication leaves the previous session file available. A directory-sync error
 after publication is reported as not confirmed durable even though the new file
-has already replaced the old one. If the required backup of an unreadable
+has already replaced the old one. The first save of a boot also syncs every
+directory above the session file that it can open, since an earlier start may
+have created some of them. Later saves sync only the file's own directory. If
+the required backup of an unreadable
 existing session cannot be made, the server blocks persistence for the rest of
 that boot; a non-retryable persistence failure stops it for that boot.
 

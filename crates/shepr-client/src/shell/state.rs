@@ -101,8 +101,8 @@ pub(crate) enum ClientShellAction {
     /// its server and attach.
     ConnectMachine(ClientEndpointId),
     /// The operator's confirmed Restart of a configured machine running
-    /// another build: stop that server, start this build's and attach.
-    RestartMachine(ClientEndpointId),
+    /// another build: stop the approved boot, start this build's and attach.
+    RestartMachine(ClientEndpointId, shepr_launch::RestartBoot),
     /// The operator's Retry on a configured machine whose SSH refused the
     /// client's credentials: attach again, once.
     RetryMachine(ClientEndpointId),

@@ -115,7 +115,8 @@ export function fleet(root, send, record, cancel, review) {
     key(event.key, {shift:event.shiftKey, ctrl:event.ctrlKey, alt:event.altKey});
   };
   editor.oninput = () => {
-    paste.disabled = !editor.value || [...pending.values()].some(x => x.kind === 'paste');
+    editor.readOnly = [...pending.values()].some(x => x.kind === 'paste');
+    paste.disabled = !editor.value || editor.readOnly;
     if (view) {
       if (editor.value) drafts.set(view.draft, editor.value);
       else drafts.delete(view.draft);
@@ -139,7 +140,7 @@ export function fleet(root, send, record, cancel, review) {
       return;
     }
     pending.set(id, {kind, text:fields.text});
-    if (kind === 'paste') paste.disabled = true;
+    if (kind === 'paste') editor.oninput();
     setTimeout(() => {
       if (!pending.has(id)) return;
       release();
@@ -156,7 +157,7 @@ export function fleet(root, send, record, cancel, review) {
       if (correction?.id !== id) return;
       correction = null;
       microphone.disabled = false;
-      if (pinned !== target() || document.hidden) return review(words);
+      if (editor.readOnly || pinned !== target() || document.hidden) return review(words);
       if (editor.value) {
         editor.value += ' ' + words;
         editor.oninput();
@@ -185,6 +186,7 @@ export function fleet(root, send, record, cancel, review) {
     if (view) post('close');
     if (pending.size) warning.textContent = 'Pane input delivery unknown. Check before repeating.';
     pending.clear();
+    editor.readOnly = false;
     view = null;
     pane.hidden = true;
     browser.hidden = false;
@@ -321,7 +323,7 @@ export function fleet(root, send, record, cancel, review) {
         if (msg.error) {
           notice.textContent = msg.error;
           if (sent.kind === 'dictation' && !editor.value) editor.value = sent.text;
-        } else if (sent.kind === 'paste' && editor.value === sent.text) editor.value = '';
+        } else if (sent.kind === 'paste') editor.value = '';
         editor.oninput();
         break;
       }

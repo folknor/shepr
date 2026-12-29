@@ -49,7 +49,7 @@ pub enum MachineState {
     /// Its server is stopping.
     Stopping,
     /// Its server is another shepr build: the entry offers Restart.
-    DifferentBuild,
+    Foreign(shepr_launch::RestartBoot),
     /// The operator's Restart is stopping that server and starting this
     /// build's.
     Restarting,
@@ -69,7 +69,7 @@ pub enum MachineAction {
     /// Start the machine's server and attach.
     Connect,
     /// Ask, then stop the server of another build and start this build's.
-    Restart,
+    Restart(shepr_launch::RestartBoot),
     /// Try to attach again, for a machine whose SSH refused the client's
     /// credentials: a refusal is not retried by itself, since repeated refused
     /// logins can get the client's address banned (fail2ban, `MaxAuthTries`).
@@ -85,7 +85,9 @@ impl MachineState {
             FailureCause::NoServer => Self::NotRunning,
             FailureCause::ServerStarting => Self::Starting,
             FailureCause::ServerStopping | FailureCause::Shutdown(_) => Self::Stopping,
-            FailureCause::DifferentBuild => Self::DifferentBuild,
+            FailureCause::DifferentBuild => failure
+                .restart_boot()
+                .map_or(Self::Unavailable, Self::Foreign),
             _ => match failure.disposition() {
                 FailureDisposition::Authentication => Self::NeedsLogin,
                 // Only startup can test an ambiguous timeout interactively.
@@ -103,7 +105,7 @@ impl MachineState {
     pub fn action(self) -> Option<MachineAction> {
         match self {
             Self::NotRunning => Some(MachineAction::Connect),
-            Self::DifferentBuild => Some(MachineAction::Restart),
+            Self::Foreign(boot) => Some(MachineAction::Restart(boot)),
             Self::NeedsLogin | Self::HostKey => Some(MachineAction::Retry),
             Self::Connecting
             | Self::Starting
@@ -121,7 +123,7 @@ impl MachineState {
             Self::NotRunning => "Connect",
             Self::Starting => "Starting...",
             Self::Stopping => "Stopping...",
-            Self::DifferentBuild => "Restart (other build)",
+            Self::Foreign(_) => "Restart (other build)",
             Self::Restarting => "Restarting...",
             Self::Offline => "Offline",
             Self::NeedsLogin => "Needs SSH login",
@@ -140,7 +142,7 @@ impl MachineState {
                 ("◐", palette.yellow)
             }
             Self::NotRunning => ("○", palette.accent),
-            Self::DifferentBuild => ("↻", palette.accent),
+            Self::Foreign(_) => ("↻", palette.accent),
             Self::Offline => ("×", palette.overlay0),
             Self::NeedsLogin | Self::HostKey | Self::Unavailable => ("!", palette.red),
         }
@@ -581,7 +583,7 @@ impl ClientShellState {
     ) -> bool {
         let state = match mode {
             shepr_remote::ConnectMode::Start => MachineState::Starting,
-            shepr_remote::ConnectMode::Restart => MachineState::Restarting,
+            shepr_remote::ConnectMode::Restart(_) => MachineState::Restarting,
             shepr_remote::ConnectMode::Attach => MachineState::Connecting,
         };
         if self.machine_state(endpoint_id).is_none() {
@@ -1097,6 +1099,15 @@ impl ClientShellState {
 }
 
 #[cfg(test)]
+impl MachineState {
+    #[expect(
+        non_upper_case_globals,
+        reason = "unit-style fixture for sidebar tests"
+    )]
+    pub(crate) const DifferentBuild: Self = Self::Foreign(shepr_launch::RestartBoot::fixture());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::test_generation as generation_at;
@@ -1292,10 +1303,11 @@ mod tests {
                 None,
             ),
             (
-                EndpointFailure::different_build("the server is another build"),
+                EndpointFailure::different_build("the server is another build")
+                    .with_restart_boot(&"17-23".parse().expect("boot")),
                 MachineState::DifferentBuild,
                 "Restart (other build)",
-                Some(MachineAction::Restart),
+                Some(MachineAction::Restart(shepr_launch::RestartBoot::fixture())),
             ),
             (
                 EndpointFailure::ssh(

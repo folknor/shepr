@@ -202,8 +202,8 @@ async fn fetch(
 impl super::Master {
     pub(crate) fn reflow(&mut self) {
         self.chat.nav.width.set(px(-1.));
-        self.chat.review_page = 0;
-        self.chat.painted_approval.set(None);
+        self.chat.review_page.set(0);
+        self.chat.invalidate_choices();
     }
     pub(crate) fn navigate_transcript(&mut self, action: &str, cx: &mut Context<'_, Desktop>) {
         let nav = &mut self.chat.nav;

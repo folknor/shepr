@@ -1429,6 +1429,9 @@ fn complete_escape_sequence_len(buffer: &[u8]) -> Option<usize> {
     }
 
     if buffer.starts_with(b"\x1bO") {
+        if buffer.get(2) == Some(&ESC) {
+            return Some(2);
+        }
         return (buffer.len() >= 3).then_some(3);
     }
 
@@ -1676,6 +1679,10 @@ fn control_string_terminator_for_family(
 
 fn find_csi_final(buffer: &[u8], finals: &[u8]) -> Option<usize> {
     for (idx, byte) in buffer.iter().enumerate().skip(2) {
+        // A new escape cancels this CSI. Leave its introducer for the next event.
+        if *byte == ESC {
+            return Some(idx);
+        }
         if finals.contains(byte) {
             return Some(idx + 1);
         }
@@ -1927,6 +1934,26 @@ mod tests {
             panic!("expected one key");
         };
         assert_eq!(esc, &TerminalKey::new(KeyCode::Esc, KeyModifiers::empty()));
+    }
+
+    #[test]
+    fn interrupted_escapes_preserve_paste_across_every_read_split() {
+        let paste = b"\x1b[200~hello\r\x1b[201~";
+        for prefix in [b"\x1b[".as_slice(), b"\x1b[12;", b"\x1bO", b"\x1b[<0;"] {
+            let input = [prefix, paste].concat();
+            for split in 0..=input.len() {
+                let mut framer = RawInputFramer::for_host_input();
+                let mut events = framer.push_framed(&input[..split]);
+                events.extend(framer.push_framed(&input[split..]));
+                // An incomplete numeric prefix can be dropped during decoding.
+                events.retain(|event| event.raw != prefix);
+                assert_eq!(events.len(), 1, "{prefix:?} split at {split}");
+                assert!(matches!(
+                    &events[0].event,
+                    RawInputEvent::Paste(text) if text == "hello\r"
+                ));
+            }
+        }
     }
 
     #[test]

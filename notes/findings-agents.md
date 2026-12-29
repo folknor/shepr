@@ -18,6 +18,15 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## AGT-004 - An oversized command line reads like an unreadable one
+
+shepr-platform/src/proc_tree.rs refuses a command line over
+`PROCESS_CMDLINE_BYTE_LIMIT` as a whole and reports it exactly like one it could
+not read, so a long prompt can hide an otherwise recognisable wrapper and the
+probe evidence does not say why. Arguments are also converted to text lossily,
+so distinct path bytes can become the same path before canonicalization.
+Telling these apart touches the probe evidence and its consumers.
+
 ## AGT-074 - Kimi hook status hides why a config cannot be edited
 
 In shepr-integration/src/config_edit.rs the Kimi status check compares the file
@@ -25,58 +34,6 @@ with what the writer would produce and maps every writer error to not current.
 That includes a parse error in the content left after the managed block is
 removed, so the reason is lost at that point. The registry validates the
 original TOML separately. Found by reading, not observed.
-
-## AGT-001 - An older startup can replace the relaunch waiting for evidence
-
-**Defect hunt, agents-host.**
-
-*An older startup can replace the relaunch waiting for process evidence*
-
-High confidence. This can save the wrong conversation for Resume.
-
-The Claude policy in shepr-agent/lib.rs says a nested startup cannot replace the live session, and that an early relaunch startup survives until the detector confirms exit and presence. In shepr-detect/ownership/hooks.rs, admit_session_start drops replacement_start for the same source before transition_start even validates the incoming report. In ownership/source/start.rs, refuse_replaced_session_start checks the last committed source sequence. Parking the relaunch never advances that sequence.
-
-Take a live Claude A with sequence 5. A nested startup B gets sequence 10 and is delayed. The real relaunch C with sequence 11 arrives first, while the detector still sees A. It is parked. Now deliver B before the process probe. This erases C, and 10 still passes against 5. The timely exit and presence in ownership/source/detection.rs now promote B. Even a report too old to pass against 5 can erase C before being rejected. No backwards clock step is involved.
-
-Reverse delivery in a_later_start_from_the_source_supersedes_a_held_one in ownership/tests.rs while keeping receipt times increasing. Also try a rejected older start between parking and exit. Keep pending ordering evidence with the source and validate supersession before mutating it. Binding starts to a process incarnation would also resolve the separate ambiguity when unrelated startups occur within the same window.
-
-**Hygiene hunt, agents-host.**
-
-- **Two readings of effective state.** detect/ownership/effective.rs state returns a stored copy updated by recompute_effective_state while state_owner and lifecycle.rs effective_agent derive live from effective_row. Correctness relies on every mutating transition recomputing. hooks.rs admit_session_start also clears a held replacement from that source before transition_start checks the incoming start, regardless of its sequence. A stale duplicate can therefore remove the hold even if rejected. This order is explicit, but arrival need not mean newer evidence. Derive the state live, snapshot the old row only for change events, and test every transition against the row. Add a held replacement followed by a lower-sequence rejected start then exit and presence. Confirm intended cancellation semantics before changing them.
-
-**Design hunt, agents-host.**
-
-*A held relaunch uses arrival order where other reports use source order. High confidence on behavior, medium on desired precedence*
-
-In shepr-detect/src/ownership/hooks.rs admit_session_start clears replacement_start for the same source before transition_start checks even the presence of a session. In source/start.rs refuse_replaced_session_start compares a candidate to the accepted sequence, without recording that candidate as accepted. In source/detection.rs advance_replacement_start can subsequently admit whichever candidate survived. Compare source.rs park_report, which orders against the pending report too, using HookSequence::supersedes with clock evidence.
-
-With a live Claude session and accepted seq 5, deliver conflicting startup B at 11, then delayed startup A at 10, without a clock step. Both clear the lower accepted floor. A replaces B and can be selected by exit then presence within the windows. Even a start below the accepted floor can erase B before being rejected. ownership/tests.rs a_later_start_from_the_source_supersedes_a_held_one covers 10 then 11. Reverse the order and add a rejected second start. The code explicitly treats later arrival as supersession. The risk is that a delayed older report can now select a different conversation. The assets cannot prove which process sent either start.
-
-Give the held candidate an explicit supersession operation comparing source stamps, including the existing clock reversal rule. Keep admission and supersession distinct. When the evidence cannot order two candidates, choose explicitly whether to drop the hold. Do not advance accepted authority just to reserve a candidate. Carry a reporter sequence type from shepr-api/src/schema/panes.rs via shepr-server/src/app/events.rs to ownership and back to schema/detection.rs. It is an opaque per-source order, with different units across templates/seq_units.txt reporters. Bind it to a source and HookClockSample before comparing. Keep OpenCode's unsequenced selection distinct from a missing required sequence.
-
-## AGT-002 - An exited process still counts as the foreground agent
-
-**Defect hunt, agents-host.**
-
-*An exited process still qualifies as the foreground agent*
-
-High confidence in the classification, conditional downstream impact.
-
-shepr-platform/process.rs defines zombies and dead processes as finished. proc_tree.rs checks this in process_facts and is_background_of. Both foreground_group_leader_job and live_process_group_member instead accept a matching process group and only suppress the argv read. The result still has the old comm. shepr-detect/lib.rs process_identity recognizes a comm such as codex by itself. shepr-mux/pane/process_probe.rs takes a recognized leader without consulting the other members.
-
-An unreaped group leader can remain visible while another pipeline member runs in the foreground group. The dead leader can keep winning identification. This also reaches shepr-server/server/pane_input.rs foreground_agent, which supplies the live check for interrupt and dictation. With a surviving prompt or interrupt hint, the server can authorize a key when the identified agent has already exited. The final revision check in shepr-mux/pane/runtime/input.rs only proves the screen did not change. I did not measure how long shells leave this window open.
-
-Exclude finished processes from both foreground paths before building a ForegroundProcess. Test a finished recognized leader with a live unrelated member and a finished recognized nonleader.
-
-**Design hunt, agents-host.**
-
-*A zombie can win foreground selection. High confidence*
-
-In shepr-platform/src/process.rs, ProcState::is_finished includes Zombie and Dead. In proc_tree.rs, process_facts and is_background_of exclude these states. In the foreground paths, live_process_group_member and foreground_group_leader_job check group membership alone. The latter and foreground_job_from_members use allows_remote_memory_read to skip argv, then still emit the process with its comm and no state. In shepr-detect/src/lib.rs, process_identity accepts a recognized comm without argv. select_agent_process_in_job prefers the leader over every other member.
-
-Consider an unreaped leader called codex with a surviving member in the foreground group. Both the fast probe and the full scan can select that leader. This can prolong presence or mask a replacement. In contrast, shepr-server/src/app/usage.rs scan will fail to confirm the same incarnation as live. I did not measure how long a real shell leaves that group in front.
-
-Give platform one constructor for a live process observation from ProcStat. Use it for the leader, group members, background candidates and refresh by pid. Keep the tree walk able to visit a dead leader's descendants. Keep uninterruptible tasks as live with argv unavailable, and stopped tasks as live. Test a finished leader with a live sibling, a group containing only finished tasks and a sleeping task for which argv must be skipped.
 
 ## AGT-003 - A shell wrapper can keep an agent's identity after it exits
 
@@ -93,28 +50,6 @@ The claim at issue is recognizing the agent currently running in the foreground 
 **Hygiene hunt, agents-host.**
 
 - **Packaging and shell grammar are part of recognition.** detect/lib.rs agent_from_known_package_path hardcodes npm suffixes, script_arg_index knows selected value flags and shell_command_agent splits whitespace even inside quotes. A quoted path with spaces can be missed, and a command beginning with codex followed by a separate command can keep an agent-looking shell leader ahead of a real child in select_agent_process_in_job. Keep direct recognition conservative, label inference in evidence and test captured argv fixtures for supported wrappers. Constructed path tests cannot detect an upstream move. No live packaging verified.
-
-## AGT-004 - Empty arguments shift what the detector thinks was run
-
-**Defect hunt, agents-host.**
-
-*Empty argv fields change what the detector thinks was executed*
-
-High confidence. shepr-platform/proc_tree.rs parse_process_argv filters out every empty slice of the NUL-delimited command line. Empty arguments occupy positions. For example, an ordinary process with empty argv[0] and argv[1] equal to claude is presented with claude as its executable. A shell with arguments `sh -c '' codex` is presented as `sh -c codex`. The latter case is short lived, but demonstrates the same shift inside a wrapper. shepr-detect/lib.rs argv0_agent and shell_agent_from_runtime_argv both rely on these positions.
-
-Remove only the terminal delimiter. The existing all-empty refusal can remain. Add cases with an empty first argument and an empty option value.
-
-**Hygiene hunt, agents-host.**
-
-- **Empty argv entries change classification.** platform/proc_tree.rs parse_process_argv filters every empty component. With argv `["sh", "-c", "", "codex"]`, detect/lib.rs shell_agent_from_runtime_argv now sees codex as the command instead of the shell's positional name. Preserve interior empties and remove only the record terminator. Test raw NUL-separated argv through selection, including empty interpreter option values. The 16 KiB PROCESS_CMDLINE_BYTE_LIMIT also discards the entire argv, so a long prompt can hide an otherwise recognizable wrapper. Expose truncation separately from unreadability in probe evidence.
-
-**Design hunt, agents-host.**
-
-*The proc reader changes the meaning of argv. High confidence*
-
-shepr-platform/src/proc_tree.rs parse_process_argv drops every empty component. An empty argument occupies an argv slot. For example, the bytes for the words ["sh", "-c", "", "claude"] become ["sh", "-c", "claude"]. shepr-detect/src/lib.rs shell_agent_from_runtime_argv now reads the shell's positional name as its command. Likewise script_arg_index skips the wrong word after an option taking an empty value. This affects recognition even with a completely accurate proc read.
-
-Remove only the record terminator, preserve internal and final empty arguments, and decide separately what an empty argv0 means. Keep Linux argument bytes as OsString until a consumer needs text. The current lossy conversion also lets distinct path bytes become the same path before canonicalization. Test the raw NUL-separated bytes through selection, including an empty final argument, a missing final terminator and the existing size bound.
 
 ## AGT-007 - Two agents can share a directory the installer refuses to share
 

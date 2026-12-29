@@ -75,7 +75,7 @@ pub(super) async fn request(
     };
     let machine = config.machines().iter().find(|m| m.label == *label)?;
     let approved = match action {
-        MachineAction::Restart => ask(updates, &format!("Restart shepr on {label}?"),
+        MachineAction::Restart(_) => ask(updates, &format!("Restart shepr on {label}?"),
             "This server runs another build. Restarting stops its panes and their processes, then starts the installed build.".into(),
             Kind::Restart).await.ok().flatten().is_some(),
         MachineAction::Retry => {

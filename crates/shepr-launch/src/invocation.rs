@@ -88,7 +88,8 @@ pub const FLAG_EXPECT_BOOT: &str = "--expect-boot";
 
 /// The hidden `remote-client-bridge` option that lets the bridge start the
 /// host's server when none runs. Without it the bridge only attaches. Only an
-/// explicit operator action in the client (Connect or Restart) passes it.
+/// explicit operator action in the client (Connect or Restart) passes it. Its
+/// value is the caller's build: the bridge of another build starts nothing.
 pub const FLAG_START: &str = "--start";
 
 /// The `status` and `stop` option that takes in every configured machine as

@@ -13,8 +13,14 @@ pub(super) struct Service {
 }
 
 impl HeadlessServer {
-    pub(super) fn profile_start(&self, msg: shepr_api::ApiRequestMessage) {
+    pub(super) fn profile_start(&mut self, msg: shepr_api::ApiRequestMessage) {
         let shepr_api::schema::AppMethod::DriveStart(p) = msg.request.method else {
+            return;
+        };
+        let Some(slot) = self.admit_completion(
+            BackgroundWork::Start,
+            PendingReply::Start(msg.respond_to.clone()),
+        ) else {
             return;
         };
         let home = self.app.home_dir().map(|h| h.as_path().to_owned());
@@ -29,28 +35,23 @@ impl HeadlessServer {
                 (p, result)
             })
             .await;
-            match result {
-                Some((p, Ok(profile))) => {
-                    let _sent = tx
-                        .send(Box::new(move |server| {
-                            let result = server.app.drive_start(p, Some(profile));
-                            if result.is_ok() {
-                                server.mark_view_changed();
-                            }
-                            let _sent = reply.send(result);
-                        }))
-                        .await;
+            let done = Completion::new(slot, move |server| {
+                let result = match result {
+                    Some((p, Ok(profile))) => server.app.drive_start(p, Some(profile)),
+                    Some((_, Err(reason))) => {
+                        Err(ApiError::new(ApiErrorCode::InvalidRequest, reason))
+                    }
+                    None => Err(ApiError::new(
+                        ApiErrorCode::InvalidRequest,
+                        "Profile lookup unavailable",
+                    )),
+                };
+                if result.is_ok() {
+                    server.mark_view_changed();
                 }
-                other => {
-                    let message = if let Some((_, Err(reason))) = other {
-                        reason
-                    } else {
-                        "Profile lookup unavailable".into()
-                    };
-                    let _sent =
-                        reply.send(Err(ApiError::new(ApiErrorCode::InvalidRequest, message)));
-                }
-            }
+                let _sent = reply.send(result);
+            });
+            let _sent = tx.send(done).await;
         });
     }
 }
@@ -356,12 +357,18 @@ fn known(
 }
 impl HeadlessServer {
     pub(super) fn name_query(
-        &self,
+        &mut self,
         client: ClientId,
         boot: shepr_protocol::BootId,
         request: shepr_protocol::RequestId,
         q: Query,
     ) {
+        let Some(slot) = self.admit_completion(
+            BackgroundWork::Names,
+            PendingReply::Endpoint(client, boot.clone(), request.clone()),
+        ) else {
+            return;
+        };
         let key = match &q.context {
             Context::Host => Some(Key::Host),
             Context::Pane(p) => self
@@ -416,7 +423,7 @@ impl HeadlessServer {
                 result: ResultData::Unavailable,
             });
             let _sent = tx
-                .send(Box::new(move |server| {
+                .send(Completion::new(slot, move |server| {
                     let message = crate::server::client_commands::response_message(
                         boot,
                         request,

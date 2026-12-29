@@ -176,10 +176,21 @@ impl PersistState {
     fn run(&mut self, job: PersistJob, now: SystemTime) -> Result<(), SaveError> {
         match job {
             PersistJob::Clear => self.writer.clear(now),
-            PersistJob::Save(SessionBundle { mut snapshot, cwds }) => {
+            PersistJob::Save(SessionBundle {
+                mut snapshot,
+                mut cwds,
+            }) => {
                 // The /proc reads the event loop left for here.
+                let checkpoint = cwds.checkpoint.take();
                 cwds.resolve(&mut snapshot);
-                self.writer.save(&snapshot, now)
+                self.writer.save(&snapshot, now)?;
+                if let Some((ids, sender)) = checkpoint {
+                    // A mutation can already have discarded the receiver.
+                    sender
+                        .send(super::capture::CapturedLayout::new(snapshot, ids))
+                        .ok();
+                }
+                Ok(())
             }
         }
     }

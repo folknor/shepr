@@ -104,7 +104,10 @@ pub struct Window {
     pub scope: Scope,
     pub seconds: Option<u64>,
     pub remaining_percent: Option<u8>,
-    /// Unix seconds. An elapsed window says nothing about its successor.
+    /// The server projects this deadline onto the whole-minute clock.
+    /// Subtract Reading.minute * 60 to get the time left at projection,
+    /// rounded up to whole minutes.
+    /// An elapsed window says nothing about its successor.
     pub reset_at: Option<u64>,
 }
 
@@ -121,16 +124,28 @@ pub struct Reading {
     pub windows: Vec<Window>,
 }
 
+impl Window {
+    pub fn remaining_minutes(&self, minute: u64) -> Option<u64> {
+        self.reset_at
+            .map(|at| at.saturating_sub(minute.saturating_mul(60)).div_ceil(60))
+    }
+
+    pub fn left(&self, minute: u64) -> Option<u8> {
+        self.remaining_percent
+            .filter(|_| self.remaining_minutes(minute) != Some(0))
+    }
+}
+
 impl Reading {
     pub fn missing_percent_reason(&self) -> Option<&'static str> {
         if self.windows.is_empty() {
             Some("no limits reported")
-        } else if self.windows.iter().any(|w| w.remaining_percent.is_some()) {
+        } else if self.windows.iter().any(|w| w.left(self.minute).is_some()) {
             None
         } else if self
             .windows
             .iter()
-            .all(|w| w.reset_at.is_some_and(|at| at.div_ceil(60) <= self.minute))
+            .all(|w| w.remaining_minutes(self.minute) == Some(0))
         {
             Some("reset - awaiting update")
         } else {

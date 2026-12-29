@@ -2,7 +2,7 @@
 //! current snapshots so a disconnect or login change removes membership.
 mod master;
 mod summary;
-pub use master::{limit, master_accounts};
+pub use master::{Limit, limit, master_accounts};
 use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
 pub use summary::{Figure, Standing, login_problem};
 
@@ -177,12 +177,6 @@ pub fn reply_age(window: &Window, minute: u64) -> Option<String> {
     })
 }
 
-pub fn remaining_minutes(window: &Window, minute: u64) -> Option<u64> {
-    window
-        .reset_at
-        .map(|reset| reset.div_ceil(60).saturating_sub(minute))
-}
-
 pub fn scope_label(scope: Scope) -> &'static str {
     match scope {
         Scope::Main => "",
@@ -289,5 +283,110 @@ mod tests {
             );
             assert!(rows[..i].iter().all(|a| a.label != row.label));
         }
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use shepr_protocol::usage::{Provider, Reading, Scope, Window};
+
+    #[test]
+    fn distinct_periods_and_repeated_scopes_have_distinct_labels() {
+        let reading = Reading {
+            provider: Provider::Codex,
+            identity: None,
+            health: Health::Current,
+            observed_at: None,
+            minute: 0,
+            windows: [1800, 2700, 5400, 18000, 18000]
+                .into_iter()
+                .map(|seconds| Window {
+                    scope: if seconds == 18000 {
+                        Scope::Other
+                    } else {
+                        Scope::Main
+                    },
+                    seconds: Some(seconds),
+                    remaining_percent: Some(1),
+                    reset_at: None,
+                    reply_at: None,
+                })
+                .collect(),
+        };
+        let account = Account {
+            reading,
+            hosts: vec![],
+            label: "Codex".into(),
+        };
+        let Standing::Figures(rows) = account.standing() else {
+            panic!("expected figures");
+        };
+        let tags: Vec<_> = rows.iter().map(|row| row.tag.as_str()).collect();
+        assert_eq!(tags, ["30m", "45m", "90m", "other 5h #1", "other 5h #2"]);
+        let accounts = master_accounts(&[account]);
+        assert_eq!(accounts[0].windows[3].name, "Other 5h #1");
+        assert_eq!(accounts[0].windows[4].name, "Other 5h #2");
+    }
+
+    #[test]
+    fn scoped_budget_expires_without_claiming_a_refill() {
+        let w = Window {
+            reply_at: None,
+            scope: shepr_protocol::usage::Scope::Sonnet,
+            seconds: Some(604800),
+            remaining_percent: Some(0),
+            reset_at: Some(90000),
+        };
+        let mut reading = Reading {
+            provider: Provider::Claude,
+            identity: None,
+            health: Health::Current,
+            observed_at: None,
+            minute: 59,
+            windows: vec![w],
+        };
+        assert_eq!(limit(&reading, 0).name, "Sonnet 7d");
+        assert_eq!(limit(&reading, 0).left, Some(0));
+        assert_eq!(limit(&reading, 0).reset, "1d 0h");
+        reading.minute = 1440;
+        assert_eq!(limit(&reading, 0).reset, "1h 0m");
+        reading.minute = 1499;
+        assert_eq!(limit(&reading, 0).reset, "1m");
+        reading.minute = 1500;
+        assert_eq!(limit(&reading, 0).left, None);
+    }
+    #[test]
+    fn master_receives_the_sidebar_name_and_each_window_clock_without_identities() {
+        let mut a = Account {
+            label: "Claude desk ash".into(),
+            hosts: vec![
+                ("desk".into(), Health::Current),
+                ("remote".into(), Health::LoggedOut),
+            ],
+            reading: Reading {
+                provider: Provider::Claude,
+                identity: Some([123; 32]),
+                health: Health::Current,
+                observed_at: Some(60),
+                minute: 10,
+                windows: vec![Window {
+                    reply_at: Some(300),
+                    scope: Scope::Main,
+                    seconds: Some(18000),
+                    remaining_percent: Some(8),
+                    reset_at: Some(660),
+                }],
+            },
+        };
+        let snapshot = master_accounts(std::slice::from_ref(&a));
+        let item = &snapshot[0];
+        assert_eq!(item.name, a.label);
+        assert_eq!(item.hosts, a.hosts);
+        assert_eq!(item.windows[0].left, Some(8));
+        assert_eq!(item.windows[0].age_minutes, Some(5));
+        assert_eq!(item.windows[0].reset_minutes, Some(1));
+        a.reading.minute = 11;
+        assert_eq!(master_accounts(&[a])[0].windows[0].left, None);
     }
 }

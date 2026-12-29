@@ -24,6 +24,8 @@ pub(in crate::shell) struct ClientWordSelection {
     pending: Option<Ticket>,
     pub(super) dragged: bool,
     pub(super) released: bool,
+    pub(super) copy_requested: bool,
+    pub(super) dismissed: bool,
 }
 
 impl MouseSelection {
@@ -69,6 +71,8 @@ impl ClientShellState {
             pending: None,
             dragged: false,
             released: false,
+            copy_requested: false,
+            dismissed: false,
         });
         self.request_word_selection_row(row, outcome);
     }
@@ -137,6 +141,7 @@ impl ClientShellState {
         self.stop_selection_autoscroll();
         if let Some(gesture) = self.mouse_selection.word_gesture.as_mut() {
             gesture.released = true;
+            gesture.copy_requested |= self.config.copy_on_select;
         }
         // A pending row reply will finish the selection if its bounds are not ready yet.
         self.update_word_selection(outcome, now);
@@ -169,14 +174,16 @@ impl ClientShellState {
             end,
         ));
         if gesture.released {
-            let dragged = gesture.dragged;
+            let clear_after_copy =
+                gesture.dragged || gesture.dismissed || !self.config.copy_on_select;
+            let copy_requested = gesture.copy_requested;
             if let Some(selection) = self.mouse_selection.selection.as_mut() {
                 selection.finish();
             }
             self.mouse_selection.word_gesture = None;
-            if self.config.copy_on_select {
+            if copy_requested {
                 self.request_selection_copy(outcome);
-                if dragged {
+                if clear_after_copy {
                     self.mouse_selection.clear_range();
                 } else {
                     self.mouse_selection.highlight_clear_deadline = Some(

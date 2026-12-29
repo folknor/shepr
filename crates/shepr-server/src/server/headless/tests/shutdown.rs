@@ -717,3 +717,45 @@ fn an_exit_before_the_final_save_answers_a_waiting_stop_with_an_error() {
     );
     shutdown_test_runtimes(&mut server);
 }
+
+#[test]
+fn completion_slots_cover_workers_and_ready_results_until_the_running_turn() {
+    let mut server = test_headless_server();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let admit = |server: &mut HeadlessServer, work| {
+        server.admit_completion(work, PendingReply::Start(tx.clone()))
+    };
+    for _ in 0..crate::limits::COMPLETIONS_PER_KIND {
+        assert!(admit(&mut server, BackgroundWork::Names).is_some());
+    }
+    assert!(admit(&mut server, BackgroundWork::Names).is_none());
+    assert_eq!(
+        rx.try_recv().expect("busy reply").expect_err("busy").code,
+        shepr_api::error::ApiErrorCode::EndpointBusy
+    );
+
+    // A full kind leaves the others open.
+    assert!(admit(&mut server, BackgroundWork::Master).is_some());
+
+    let done = Completion::new((BackgroundWork::Names, 0), |server| {
+        server.mark_view_changed();
+    });
+    assert!(server.completions.0.try_send(done).is_ok());
+    let before = server.view_epoch;
+    server.drain_completions();
+    assert_ne!(before, server.view_epoch);
+
+    let slot = admit(&mut server, BackgroundWork::Names).expect("rearmed");
+    let done = Completion::new(slot, |_| panic!("late launch"));
+    server
+        .lifecycle
+        .stop_signal()
+        .request(shepr_api::StopReason::EventLoopExit);
+    server.finish_completion(done);
+    server.initiate_shutdown();
+    assert_eq!(
+        rx.try_iter().count(),
+        crate::limits::COMPLETIONS_PER_KIND + 1
+    );
+    shutdown_test_runtimes(&mut server);
+}

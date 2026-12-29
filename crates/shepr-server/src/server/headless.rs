@@ -44,7 +44,40 @@ mod api_dispatcher;
 mod master;
 mod names;
 pub(crate) use names::named_profile;
-type Completion = Box<dyn FnOnce(&mut HeadlessServer) + Send>;
+type Finish = Box<dyn FnOnce(&mut HeadlessServer) + Send>;
+
+/// What an admitted background worker does. Each kind has its own slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BackgroundWork {
+    Start,
+    Names,
+    Master,
+}
+
+type CompletionSlot = (BackgroundWork, usize);
+
+struct Completion {
+    slot: CompletionSlot,
+    finish: Finish,
+}
+
+impl Completion {
+    fn new(
+        slot: CompletionSlot,
+        finish: impl FnOnce(&mut HeadlessServer) + Send + 'static,
+    ) -> Self {
+        Self {
+            slot,
+            finish: Box::new(finish),
+        }
+    }
+}
+
+enum PendingReply {
+    Start(std::sync::mpsc::Sender<shepr_api::error::ApiResult>),
+    Endpoint(ClientId, shepr_protocol::BootId, shepr_protocol::RequestId),
+}
+
 mod bootstrap;
 mod client_views;
 mod endpoint_requests;
@@ -110,6 +143,7 @@ struct ClientViewKey {
 /// render coordination settles each connection's location, baseline and outbox
 /// against the same app revision, rather than owning a second client registry.
 pub(crate) struct HeadlessServer {
+    pending_replies: HashMap<CompletionSlot, PendingReply>,
     completions: (mpsc::Sender<Completion>, mpsc::Receiver<Completion>),
     names: names::Service,
     interrupted: HashMap<shepr_core::layout::PaneId, shepr_agent::StateChangeSeq>,
@@ -248,7 +282,8 @@ impl HeadlessServer {
             clients: ClientRegistry::default(),
             client_view_keys: HashMap::new(),
             client_shell_boot_id: boot_id,
-            completions: mpsc::channel(crate::limits::NAME_COMPLETIONS),
+            pending_replies: HashMap::new(),
+            completions: mpsc::channel(crate::limits::COMPLETION_SLOTS),
             names: Default::default(),
             interrupted: HashMap::new(),
             shell_session_cache: None,
@@ -343,6 +378,33 @@ impl HeadlessServer {
             if let Some(client) = self.clients.get_mut(&id) {
                 client.render_state.invalidate();
             }
+        }
+    }
+
+    /// The plan for a batch just taken from the render signal. `plan` was made
+    /// before the take and holds no patches. It stands only when the batch has
+    /// no PTY damage and changed nothing the plan read.
+    fn plan_taken_batch(
+        &mut self,
+        plan: render::RenderPlan,
+        request: &shepr_mux::render_signal::RenderRequest,
+    ) -> render::RenderPlan {
+        let planned_at = self.view_epoch;
+        if self.sync_terminal_title_sources(&request.terminal_title_sources) {
+            self.mark_view_changed();
+        }
+        if !request.pty_sources.is_empty() {
+            self.host_input_modes_dirty = true;
+            self.retry_refused_viewers(&request.pty_sources);
+            // A flip can join an already queued pane until take rearms it, so
+            // only a plan made after the take settles this batch's geometry.
+            // It is also the one that names the clients owed a patch.
+            return self.render_plan(true);
+        }
+        if self.view_epoch != planned_at {
+            self.render_plan(false)
+        } else {
+            plan
         }
     }
 
@@ -454,6 +516,12 @@ impl HeadlessServer {
                 continue;
             }
 
+            // Overdue renders can skip the idle select on every turn.
+            self.drain_completions();
+            if self.lifecycle.stop_requested() {
+                continue;
+            }
+
             // 5. Handle scheduled tasks.
             let now = self.refresh_app_clock();
             if self.handle_scheduled_tasks_headless(now) {
@@ -480,31 +548,16 @@ impl HeadlessServer {
 
             // Derive each connection's work from its view, baseline and slot.
             let render_signal_pending = self.outputs.render().is_pending();
-            let plan = self.render_plan(render_signal_pending);
+            let plan = self.render_plan(false);
             let render_cadence_due = self.schedule.cadence.can_render(now);
             if (plan.has_full() || render_signal_pending)
                 && (render_cadence_due
                     || (self.schedule.cadence.can_present(now)
                         && (plan.has_full() || self.outputs.render().has_immediate_work())))
             {
-                let planned_at = self.view_epoch;
                 let request = self.outputs.render().take();
                 let pty_dirty = !request.pty_sources.is_empty();
-                if pty_dirty {
-                    self.host_input_modes_dirty = true;
-                }
-                if self.sync_terminal_title_sources(&request.terminal_title_sources) {
-                    self.mark_view_changed();
-                }
-                let retried = pty_dirty && self.retry_refused_viewers(&request.pty_sources);
-                let plan = if self.view_epoch != planned_at
-                    || retried
-                    || pty_dirty != render_signal_pending
-                {
-                    self.render_plan(pty_dirty)
-                } else {
-                    plan
-                };
+                let plan = self.plan_taken_batch(plan, &request);
                 if !plan.has_full() && !pty_dirty {
                     continue;
                 }
@@ -583,7 +636,7 @@ impl HeadlessServer {
 
             match event {
                 LoopEvent::Timer => {}
-                LoopEvent::Complete(done) => done(self),
+                LoopEvent::Complete(done) => self.finish_completion(done),
                 LoopEvent::Internal(ev) => {
                     self.lifecycle.sync_host_shutdown_freeze(&mut self.app);
                     if self.handle_internal_event_with_forwarding(ev) {
@@ -953,6 +1006,71 @@ impl HeadlessServer {
         }
         self.apply_client_departures(departures);
         true
+    }
+
+    // Each admitted worker owns one slot until its result runs. Keep the
+    // reply here so shutdown can refuse even a worker still awaiting IO.
+    fn admit_completion(
+        &mut self,
+        work: BackgroundWork,
+        reply: PendingReply,
+    ) -> Option<CompletionSlot> {
+        let Some(slot) = (0..crate::limits::COMPLETIONS_PER_KIND)
+            .map(|index| (work, index))
+            .find(|slot| !self.pending_replies.contains_key(slot))
+        else {
+            match reply {
+                PendingReply::Start(tx) => {
+                    let _sent = tx.send(Err(shepr_api::error::ApiError::new(
+                        shepr_api::error::ApiErrorCode::EndpointBusy,
+                        "Server busy",
+                    )));
+                }
+                PendingReply::Endpoint(client, boot, request) => self.queue_endpoint_reply(
+                    client,
+                    &crate::server::client_commands::error_message(
+                        boot,
+                        request,
+                        shepr_protocol::command::EndpointError::Busy("Server busy".into()),
+                    ),
+                ),
+            }
+            return None;
+        };
+        self.pending_replies.insert(slot, reply);
+        Some(slot)
+    }
+
+    fn finish_completion(&mut self, done: Completion) {
+        if !self.lifecycle.stop_requested() && self.pending_replies.remove(&done.slot).is_some() {
+            (done.finish)(self);
+        }
+    }
+
+    fn drain_completions(&mut self) {
+        for _ in 0..crate::limits::COMPLETION_SLOTS {
+            if self.lifecycle.stop_requested() {
+                break;
+            }
+            let Ok(done) = self.completions.1.try_recv() else {
+                break;
+            };
+            self.finish_completion(done);
+        }
+    }
+
+    fn cancel_completions(&mut self) {
+        self.completions.1.close();
+        for reply in std::mem::take(&mut self.pending_replies).into_values() {
+            match reply {
+                PendingReply::Start(tx) => {
+                    let _sent = tx.send(Err(self.lifecycle.shutdown_error()));
+                }
+                PendingReply::Endpoint(client, boot, request) => {
+                    self.reject_endpoint_request_for_shutdown(client, boot, request);
+                }
+            }
+        }
     }
 
     /// Drains server events from the dedicated channel.

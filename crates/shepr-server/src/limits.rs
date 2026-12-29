@@ -218,7 +218,7 @@ pub(crate) const DRIVE_PROMPT_BYTES: usize = 4096;
 pub(crate) const DRIVE_IO: Duration = Duration::from_secs(3);
 
 /// Mark cached usage stale after two missed polling cycles.
-pub(crate) const USAGE_STALE_MINUTES: u64 = 12;
+pub(crate) const USAGE_STALE_SECONDS: u64 = 12 * 60;
 
 // Master sessions. Limit a single model or drive call and the chain of
 // automatic observations it may trigger before returning to the owner.
@@ -243,7 +243,13 @@ pub(crate) const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const NAME_INDEX_AGE: Duration = Duration::from_secs(15);
 /// A match accepts an older index than a refresh does.
 pub(crate) const NAME_MATCH_AGE: Duration = Duration::from_secs(600);
-pub(crate) const NAME_COMPLETIONS: usize = 32;
+/// Admitted background requests of one kind (`BackgroundWork`) whose result has
+/// not run yet. The kinds are counted apart, so a stuck filesystem read or a
+/// stalled Master history cannot refuse the others.
+pub(crate) const COMPLETIONS_PER_KIND: usize = 32;
+/// Every slot of the three kinds: a channel this long takes each admitted
+/// result without waiting.
+pub(crate) const COMPLETION_SLOTS: usize = 3 * COMPLETIONS_PER_KIND;
 pub(crate) const NAME_CANDIDATES: usize = 10;
 pub(crate) const NAME_WORDS: usize = 16;
 

@@ -1144,7 +1144,8 @@ fn a_restart_entry_asks_before_it_restarts() {
         crate::shell::tests::press_overlay_key(&mut state, crossterm::event::KeyCode::Enter);
     assert!(matches!(
         confirmed.actions.as_slice(),
-        [ClientShellAction::RestartMachine(restarted)] if *restarted == endpoint_id
+        [ClientShellAction::RestartMachine(restarted, boot)]
+            if *restarted == endpoint_id && *boot == shepr_launch::RestartBoot::fixture()
     ));
     assert!(state.overlay.is_none());
     assert_eq!(

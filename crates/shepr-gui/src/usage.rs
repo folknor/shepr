@@ -111,8 +111,8 @@ fn details(a: &Account, style: Style, reset: Option<CodexReset>) -> Div {
     if !sample.windows.is_empty() {
         body = body.child(muted(style).text_right().child("LEFT    RESET"));
     }
-    for w in &sample.windows {
-        let (name, left, reset) = limit(w, sample.minute);
+    for (index, w) in sample.windows.iter().enumerate() {
+        let shepr_client::usage::Limit { name, left, reset } = limit(sample, index);
         let color = if left.is_some_and(|p| p <= 10) {
             style.blocked
         } else {
@@ -434,59 +434,5 @@ mod tests {
         assert_eq!(notice(&a), Some(("Check host", false)));
         a.hosts[0].1 = Health::Expired;
         assert_eq!(notice(&a), Some(("! Expired", true)));
-    }
-
-    #[test]
-    fn scoped_budget_expires_without_claiming_a_refill() {
-        let w = Window {
-            reply_at: None,
-            scope: shepr_protocol::usage::Scope::Sonnet,
-            seconds: Some(604800),
-            remaining_percent: Some(0),
-            reset_at: Some(90000),
-        };
-        assert_eq!(limit(&w, 59), ("Sonnet 7d".into(), Some(0), "1d 0h".into()));
-        assert_eq!(limit(&w, 1440).2, "1h 0m");
-        assert_eq!(limit(&w, 1499).2, "1m");
-        assert_eq!(limit(&w, 1500).1, None);
-    }
-}
-#[cfg(test)]
-mod master_tests {
-    use super::*;
-    use shepr_protocol::usage::{Provider, Reading, Scope, Window};
-
-    #[test]
-    fn master_receives_the_sidebar_name_and_each_window_clock_without_identities() {
-        let mut a = Account {
-            label: "Claude desk ash".into(),
-            hosts: vec![
-                ("desk".into(), Health::Current),
-                ("remote".into(), Health::LoggedOut),
-            ],
-            reading: Reading {
-                provider: Provider::Claude,
-                identity: Some([123; 32]),
-                health: Health::Current,
-                observed_at: Some(60),
-                minute: 10,
-                windows: vec![Window {
-                    reply_at: Some(300),
-                    scope: Scope::Main,
-                    seconds: Some(18000),
-                    remaining_percent: Some(8),
-                    reset_at: Some(660),
-                }],
-            },
-        };
-        let snapshot = master_accounts(std::slice::from_ref(&a));
-        let item = &snapshot[0];
-        assert_eq!(item.name, a.label);
-        assert_eq!(item.hosts, a.hosts);
-        assert_eq!(item.windows[0].left, Some(8));
-        assert_eq!(item.windows[0].age_minutes, Some(5));
-        assert_eq!(item.windows[0].reset_minutes, Some(1));
-        a.reading.minute = 11;
-        assert_eq!(master_accounts(&[a])[0].windows[0].left, None);
     }
 }

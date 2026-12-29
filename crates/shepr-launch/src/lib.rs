@@ -33,6 +33,7 @@ pub mod stop;
 mod text;
 
 pub use failure::{
-    EndpointFailure, FailureCause, FailureDisposition, RemoteFailureClass, SshFailureClass,
+    EndpointFailure, FailureCause, FailureDisposition, RemoteFailureClass, RestartBoot,
+    SshFailureClass,
 };
 pub use text::RemoteText;

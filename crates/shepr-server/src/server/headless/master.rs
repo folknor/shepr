@@ -1,6 +1,6 @@
 //! Master uses the existing fleet connection even while viewing another host.
 //! Never wait on the conversation worker in the headless loop.
-use super::{ClientId, HeadlessServer};
+use super::{BackgroundWork, ClientId, Completion, HeadlessServer, PendingReply};
 use shepr_api::error::{ApiError, ApiErrorCode, encode_result};
 use shepr_protocol::command::{EndpointReply, MasterMessage};
 use shepr_protocol::{BootId, RequestId};
@@ -13,6 +13,12 @@ impl HeadlessServer {
         request: RequestId,
         query: &MasterMessage,
     ) {
+        let Some(slot) = self.admit_completion(
+            BackgroundWork::Master,
+            PendingReply::Endpoint(client, boot.clone(), request.clone()),
+        ) else {
+            return;
+        };
         let id = query.id;
         let (reply, answer) = tokio::sync::oneshot::channel();
         match serde_json::from_str(&query.body) {
@@ -26,7 +32,14 @@ impl HeadlessServer {
         }
         let tx = self.completions.0.clone();
         tokio::spawn(async move {
-            let Ok(result) = answer.await else { return };
+            let result = answer.await.unwrap_or_else(|_| {
+                // The worker may have recorded the order before it went away.
+                // Clients read InvalidRequest as proof that nothing was sent.
+                Err(ApiError::new(
+                    ApiErrorCode::ServerUnavailable,
+                    "Master unavailable",
+                ))
+            });
             let body = encode_result("master".into(), result);
             let message = crate::server::client_commands::response_message(
                 boot,
@@ -34,7 +47,7 @@ impl HeadlessServer {
                 Ok(EndpointReply::Master(MasterMessage { id, body })),
             );
             let _sent = tx
-                .send(Box::new(move |server| {
+                .send(Completion::new(slot, move |server| {
                     server.queue_endpoint_reply(client, &message);
                 }))
                 .await;

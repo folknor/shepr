@@ -1,6 +1,5 @@
 //! The emulator proper: alacritty's `Term`, the vte parser that drives it, and
-//! the adapter state that must track both exactly (keyboard-mode stack depths
-//! and the modes alacritty does not model).
+//! the modes the adapter owns, including the per-screen kitty keyboard stacks.
 
 use std::cell::Cell as ClockCell;
 use std::time::Instant;
@@ -9,7 +8,7 @@ use alacritty_terminal::term::Term;
 use vte::ansi::{Processor, Timeout};
 
 use crate::effects::Listener;
-use crate::handler::KeyboardStackDepth;
+use crate::handler::KeyboardStacks;
 use crate::{ModifyOtherKeysLevel, TermSize, term_config};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,9 +76,7 @@ impl Timeout for SyncUpdateTimeout {
 pub(super) struct Emulator {
     pub(super) term: Term<Listener>,
     pub(super) parser: Processor<SyncUpdateTimeout>,
-    /// Mirror of alacritty's keyboard-mode stack depths; the parser must only
-    /// ever drive `term` through a `CoreHandler` so it stays exact.
-    pub(super) keyboard_depth: KeyboardStackDepth,
+    pub(super) keyboards: KeyboardStacks,
     pub(super) modes: ExtraModes,
 }
 
@@ -104,7 +101,7 @@ impl Emulator {
         Self {
             term,
             parser: Processor::new(),
-            keyboard_depth: KeyboardStackDepth::default(),
+            keyboards: KeyboardStacks::default(),
             modes: ExtraModes::default(),
         }
     }

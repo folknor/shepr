@@ -93,6 +93,8 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
 
 #[derive(Serialize, Deserialize)]
 enum Report {
+    #[serde(skip)]
+    Expired,
     Directory {
         host: String,
         present: bool,
@@ -140,6 +142,7 @@ impl Report {
 
     fn render(self, label: &str, local: bool) -> (Value, bool) {
         let (mut row, outcome, error) = match self {
+            Self::Expired => return Self::failed("wait expired").render(label, local),
             Self::Read(status, boot) => {
                 let (mut row, failed) = Self::Status(status).render(label, local);
                 row["boot_id"] = json!(boot);
@@ -207,10 +210,26 @@ impl Report {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Delivery {
+    build: shepr_protocol::BuildIdentity,
+    action: Action,
+}
+
+impl Delivery {
+    fn checked(self) -> CliResult<Action> {
+        if !self.build.is_this_build() {
+            return Err(std::io::Error::other("drive receiver build mismatch").into());
+        }
+        Ok(self.action)
+    }
+}
+
 pub(super) fn run(command: &Command, pinned: Option<fleet::Fleet>) -> CliResult<i32> {
     let Command::Call { machine, action } = command else {
-        let action =
-            serde_json::from_reader(std::io::stdin().lock()).map_err(std::io::Error::from)?;
+        let action = serde_json::from_reader::<_, Delivery>(std::io::stdin().lock())
+            .map_err(std::io::Error::from)?
+            .checked()?;
         let result = local(&AppPaths::resolve()?, &action);
         println!("{}", json!(result));
         return Ok(0);
@@ -265,7 +284,11 @@ fn remote(paths: &AppPaths, machine: &shepr_config::MachineConfig, action: &Acti
         Ok(receiver) => receiver,
         Err(error) => return Report::remote_error(&error, None),
     };
-    match receiver.send(&json!(action).to_string(), action.budget()) {
+    let delivery = json!({
+        "build": shepr_protocol::BuildIdentity::for_this_build(),
+        "action": action,
+    });
+    match receiver.send(&delivery.to_string(), action.budget()) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Report::lost(action, "invalid remote drive response")),
         Err(error) => Report::remote_error(&error, Some(action)),
@@ -338,66 +361,139 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
         method,
     };
     let client = ApiClient::local(paths);
-    let deadline = Instant::now() + action.budget();
-    loop {
-        let boot = match client.ping() {
-            Ok(pong) if !pong.build_id.is_this_build() => {
-                return Report::failed("server build mismatch");
-            }
-            Ok(pong) if pong.stopping || pong.starting => {
-                return Report::failed("server is stopping or starting");
-            }
-            Ok(pong) => pong.boot_id,
-            Err(error) => return Report::failed(format!("no answering server: {error}")),
-        };
-        let result = match client.request(&request) {
-            Ok(response) => response.result,
-            Err(ApiClientError::ErrorResponse(response))
-                if matches!(
-                    response.error.code,
-                    ApiErrorCode::InvalidRequest
-                        | ApiErrorCode::InvalidPaneId
-                        | ApiErrorCode::PaneNotFound
-                        | ApiErrorCode::EndpointBusy
-                ) && !matches!(action, Action::Wait { .. }) =>
-            {
-                return Report::failed(response.error.message);
-            }
-            Err(error) => return Report::lost(action, error.to_string()),
-        };
-        match result {
-            ResponseResult::DriveList { workspaces } => {
-                return Report::List(
-                    workspaces,
-                    paths.home_dir().map_or_else(
-                        || Catalog {
-                            unknown: vec!["home".into()],
-                            ..Catalog::default()
-                        },
-                        |home| Catalog::inventory(home.as_path()),
-                    ),
-                );
-            }
-            ResponseResult::Drive(status) => {
-                if matches!(action, Action::Read(_)) {
-                    return match client.ping() {
-                        Ok(pong) if pong.boot_id == boot && !pong.stopping => {
-                            Report::Read(status, boot)
-                        }
-                        _ => Report::failed("server changed during read"),
-                    };
-                }
-                let Action::Wait { submission, .. } = action else {
-                    return Report::Status(status);
-                };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if let Some(report) = check(status, submission, remaining.is_zero()) {
+    if let Action::Wait { submission, .. } = action {
+        return wait(
+            action.budget(),
+            submission,
+            Instant::now,
+            std::thread::sleep,
+            |deadline| poll(paths, &client, &request, action, Some(deadline)),
+        );
+    }
+    poll(paths, &client, &request, action, None)
+}
+
+fn wait(
+    budget: Duration,
+    submission: &str,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+    mut poll: impl FnMut(Instant) -> Report,
+) -> Report {
+    let deadline = now() + budget;
+    let mut pending = None;
+    while now() < deadline {
+        match poll(deadline) {
+            Report::Status(status) => {
+                if let Some(report) = check(status.clone(), submission, false) {
                     return report;
                 }
-                std::thread::sleep(DRIVE_POLL.min(remaining));
+                pending = Some(Report::Status(status));
             }
-            _ => return Report::lost(action, "unexpected server response"),
+            Report::Expired => break,
+            error => return error,
         }
+        let remaining = deadline.saturating_duration_since(now());
+        if !remaining.is_zero() {
+            sleep(DRIVE_POLL.min(remaining));
+        }
+    }
+    pending.unwrap_or_else(|| Report::Error {
+        login_refused: false,
+        unknown: true,
+        message: "wait expired before observation".into(),
+    })
+}
+
+fn poll(
+    paths: &AppPaths,
+    client: &ApiClient,
+    request: &Request,
+    action: &Action,
+    deadline: Option<Instant>,
+) -> Report {
+    let ping = match deadline {
+        Some(end) => client
+            .ping_until(end.min(Instant::now() + shepr_api::client::STATUS_REQUEST_TIMEOUT))
+            .map_err(shepr_api::client::ApiClientDeadlineError::into_client_error),
+        None => client.ping(),
+    };
+    let boot = match ping {
+        Ok(pong) if !pong.build_id.is_this_build() => {
+            return Report::failed("server build mismatch");
+        }
+        Ok(pong) if pong.stopping || pong.starting => {
+            return Report::failed("server is stopping or starting");
+        }
+        Ok(pong) => pong.boot_id,
+        Err(error) => return poll_error(action, deadline, &error, true),
+    };
+    let observed = request.clone().observed(boot.clone());
+    let response = match deadline {
+        Some(end) => client.poll_until(&observed, end),
+        None => client.request(&observed),
+    };
+    let result = match response {
+        Ok(response) => response.result,
+        Err(ApiClientError::ErrorResponse(response))
+            if matches!(
+                response.error.code,
+                ApiErrorCode::InvalidRequest
+                    | ApiErrorCode::InvalidPaneId
+                    | ApiErrorCode::PaneNotFound
+                    | ApiErrorCode::EndpointBusy
+            ) && !matches!(action, Action::Wait { .. }) =>
+        {
+            return Report::failed(response.error.message);
+        }
+        Err(error) => return poll_error(action, deadline, &error, false),
+    };
+    match result {
+        ResponseResult::DriveList { workspaces } => Report::List(
+            workspaces,
+            paths.home_dir().map_or_else(
+                || Catalog {
+                    unknown: vec!["home".into()],
+                    ..Catalog::default()
+                },
+                |home| Catalog::inventory(home.as_path()),
+            ),
+        ),
+        ResponseResult::Drive(status) => {
+            if matches!(action, Action::Read(_)) {
+                return match client.ping() {
+                    Ok(pong)
+                        if pong.boot_id == boot
+                            && pong.build_id.is_this_build()
+                            && !pong.stopping =>
+                    {
+                        Report::Read(status, boot)
+                    }
+                    Err(error) => Report::failed(format!("read verification failed: {error}")),
+                    _ => Report::failed("server changed during read"),
+                };
+            }
+            Report::Status(status)
+        }
+        _ => Report::lost(action, "unexpected server response"),
+    }
+}
+
+fn poll_error(
+    action: &Action,
+    deadline: Option<Instant>,
+    error: &ApiClientError,
+    probing: bool,
+) -> Report {
+    if matches!(error,ApiClientError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+        && deadline.is_some_and(|end| Instant::now() >= end)
+    {
+        return Report::Expired;
+    }
+    if probing {
+        Report::failed(format!("no answering server: {error}"))
+    } else {
+        Report::lost(action, error.to_string())
     }
 }
 
@@ -416,6 +512,46 @@ fn check(status: DriveStatus, submission: &str, expired: bool) -> Option<Report>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_receiver_refuses_the_initiating_build() {
+        let wire = json!({
+            "build": shepr_protocol::BuildIdentity::Unidentifiable,
+            "action": Action::Project("oak".into()),
+        });
+        assert!(serde_json::from_value::<Action>(wire.clone()).is_err());
+        let delivery: Delivery = serde_json::from_value(wire).expect("delivery");
+        assert!(delivery.checked().is_err());
+    }
+
+    #[test]
+    fn wait_keeps_only_observed_pending_status_at_expiry() {
+        use std::cell::Cell;
+
+        let start = Instant::now();
+        for stall in [false, true] {
+            let time = Cell::new(start);
+            let mut calls = 0;
+            let result = wait(
+                DRIVE_POLL * 2,
+                "current",
+                || time.get(),
+                |delay| time.set(time.get() + delay),
+                |deadline| {
+                    calls += 1;
+                    if stall && calls == 2 {
+                        time.set(deadline);
+                        return Report::Expired;
+                    }
+                    Report::Status(observation())
+                },
+            );
+            assert_eq!(calls, 2);
+            assert!(matches!(result, Report::Status(_)));
+        }
+        let missing = wait(DRIVE_POLL, "current", || start, |_| {}, |_| Report::Expired);
+        assert!(matches!(missing, Report::Error { unknown: true, .. }));
+    }
 
     #[test]
     fn names_profile_survives_the_target_hop() {

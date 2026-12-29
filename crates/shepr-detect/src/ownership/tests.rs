@@ -4661,6 +4661,18 @@ fn a_later_start_from_the_source_supersedes_a_held_one() {
             HookOutcome::Parked
         );
     }
+    for (seq, id) in [(10, "delayed"), (11, "duplicate"), (12, "")] {
+        assert!(matches!(
+            terminal.report_session_start_outcome_at(
+                &origin,
+                shepr_agent::resume::AgentSessionRef::id(id),
+                Some(seq),
+                startup_source(),
+                now + Duration::from_millis(20 + seq),
+            ),
+            HookOutcome::Rejected(_)
+        ));
+    }
     terminal.set_detected_state_with_screen_signals_at(
         Some(Agent::Claude),
         AgentState::Idle,

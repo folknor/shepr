@@ -283,7 +283,8 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         .as_ref()
         .and_then(|claims| claims.get("exp"))
         .and_then(Value::as_i64)
-        .and_then(crate::time::from_epoch_seconds);
+        // A pre-epoch claim is already expired.
+        .and_then(|seconds| crate::time::from_epoch_seconds(seconds.max(0)));
     let plan =
         auth(&access_claims, "chatgpt_plan_type").or_else(|| auth(&id_claims, "chatgpt_plan_type"));
     let routing = Routing {
@@ -443,6 +444,19 @@ mod tests {
             credential.expires_at,
             Some(UNIX_EPOCH + Duration::from_secs(1_791_378_000))
         );
+    }
+
+    #[test]
+    fn negative_expiry_is_elapsed() {
+        let access = jwt(&serde_json::json!({"exp": -1}));
+        let file = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": access, "account_id": "acct"}
+        });
+        let credential = usable(
+            parse(Provider::Codex, &serde_json::to_vec(&file).expect("json")).expect("parse"),
+        );
+        assert_eq!(credential.expires_at, Some(UNIX_EPOCH));
     }
 
     #[test]

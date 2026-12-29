@@ -43,12 +43,19 @@ enum Input {
     },
 }
 
-fn request(api: &ApiClient, cmd: Command) -> Result<ResponseResult, ApiClientDeadlineError> {
+// The build was checked by an earlier ping. Naming its boot keeps a server that
+// was replaced in between from taking the command.
+fn request(
+    api: &ApiClient,
+    boot: &shepr_protocol::BootId,
+    cmd: Command,
+) -> Result<ResponseResult, ApiClientDeadlineError> {
     api.request_until(
         &Request {
             id: "web".into(),
             method: Method::Master(cmd),
-        },
+        }
+        .observed(boot.clone()),
         Instant::now() + limits::WRITE,
     )
     .map(|r| r.result)
@@ -77,11 +84,11 @@ fn render(events: &[Event]) -> Vec<Value> {
         .collect()
 }
 
-fn poll(api: &ApiClient, id: &str, after: usize) -> Option<Value> {
+fn poll(api: &ApiClient, boot: &shepr_protocol::BootId, id: &str, after: usize) -> Option<Value> {
     let ResponseResult::MasterStatus {
         conversation,
         runtime,
-    } = request(api, Command::Status).ok()?
+    } = request(api, boot, Command::Status).ok()?
     else {
         return None;
     };
@@ -100,7 +107,7 @@ fn poll(api: &ApiClient, id: &str, after: usize) -> Option<Value> {
                 after,
             }
         };
-        let ResponseResult::MasterPage(page) = request(api, cmd).ok()? else {
+        let ResponseResult::MasterPage(page) = request(api, boot, cmd).ok()? else {
             return None;
         };
         if page.conversation.revision != end {
@@ -118,21 +125,31 @@ fn poll(api: &ApiClient, id: &str, after: usize) -> Option<Value> {
     Some(result)
 }
 
-pub(crate) fn handle(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
+pub(crate) fn handle(api: &ApiClient, mut msg: Value, accounts: Vec<Account>) -> Value {
+    let serial = msg["serial"].take();
+    let op = msg["op"].clone();
+    if let Some(fields) = msg.as_object_mut() {
+        fields.remove("serial");
+    }
+    let mut reply = dispatch(api, msg, accounts);
+    reply["serial"] = serial;
+    reply["op"] = op;
+    reply
+}
+
+fn dispatch(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
     let offline = || json!({"type":"offline","error":"Master unavailable on speilegg. Check the server and build."});
     let Ok(input) = serde_json::from_value::<Input>(msg) else {
         return json!({"type":"error","error":"Invalid request"});
     };
-    if !api
-        .ping()
-        .is_ok_and(|s| s.build_id.is_this_build() && !s.starting && !s.stopping)
-    {
-        return offline();
-    }
+    let boot = match api.ping() {
+        Ok(s) if s.build_id.is_this_build() && !s.starting && !s.stopping => s.boot_id,
+        _ => return offline(),
+    };
     let cmd = match input {
-        Input::Poll { id, after } => return poll(api, &id, after).unwrap_or_else(offline),
+        Input::Poll { id, after } => return poll(api, &boot, &id, after).unwrap_or_else(offline),
         Input::Earlier { id, before } => {
-            return match request(api, Command::Recent { id, before }) {
+            return match request(api, &boot, Command::Recent { id, before }) {
                 Ok(ResponseResult::MasterPage(page)) => {
                     json!({"type":"earlier","before":before,"page":{"conversation":page.conversation,"events":render(&page.events),"times":page.times}})
                 }
@@ -167,7 +184,7 @@ pub(crate) fn handle(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Val
     } else {
         None
     };
-    match request(api, cmd) {
+    match request(api, &boot, cmd) {
         Ok(ResponseResult::MasterPage(page)) => {
             let follow = order.and_then(|index| match page.events.first() {
                 Some(Event::Owner { .. }) => Some(index),
@@ -176,6 +193,7 @@ pub(crate) fn handle(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Val
             });
             json!({"type":"accepted","follow":follow})
         }
+        Err(ApiClientDeadlineError::Connect(_)) => offline(),
         Err(ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(r)))
             if r.error.code == shepr_api::error::ApiErrorCode::InvalidRequest =>
         {

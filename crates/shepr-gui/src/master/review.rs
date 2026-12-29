@@ -49,13 +49,20 @@ fn observed_agent<'a>(action: &Action, events: &'a [Event]) -> Option<&'a str> {
 }
 
 impl Chat {
+    fn fit_review(&self, last: usize) -> usize {
+        self.review_last.set(last);
+        let page = self.review_page.get().min(last);
+        self.review_page.set(page);
+        page
+    }
+
     pub(super) fn turn_page(&mut self, forward: bool) {
         self.painted_approval.set(None);
-        self.review_page = if forward {
-            (self.review_page + 1).min(self.review_last.get())
+        self.review_page.set(if forward {
+            (self.review_page.get() + 1).min(self.review_last.get())
         } else {
-            self.review_page.saturating_sub(1)
-        };
+            self.review_page.get().saturating_sub(1)
+        });
     }
 }
 
@@ -65,13 +72,29 @@ impl Desktop {
         t: &Chat,
         action: &Action,
         size: crate::layout::Viewport,
+        uncovered: bool,
         cx: &Context<'_, Self>,
     ) -> Div {
-        t.painted_approval.set(None);
+        // Send reflects the completed paint. Refresh once when clipping,
+        // paging or an overlay changes the result of the mask check.
+        let previous = t.painted_approval.take();
         let reserve = self.settings.ui(292.).max(px(260.));
         if size.width < px(300.) || size.height < reserve + self.settings.ui(28.) {
             return div()
                 .flex_none()
+                .relative()
+                .when(previous.is_some(), |d| {
+                    d.child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            |_, (), window, _| {
+                                window.on_next_frame(|window, _| window.refresh());
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                })
                 .child("Enlarge the window to review this proposal.");
         }
         let width = (size.width - px(64.)).min(px(960.));
@@ -114,8 +137,7 @@ impl Desktop {
         let (title, content) = lines.split_at(heading);
         let rows = rows - heading;
         let last = content.len().saturating_sub(1) / rows;
-        t.review_last.set(last);
-        let page = t.review_page.min(last);
+        let page = t.fit_review(last);
         let visible = &content[page * rows..content.len().min((page + 1) * rows)];
         let text = [title, visible].concat().join("\n");
         let revision = t.end;
@@ -147,13 +169,7 @@ impl Desktop {
                 }
             }
         }
-        let ready = !self.settings.open
-            && !self.menus.open()
-            && self.usage_detail.is_none()
-            && !self.popup_open()
-            && page == last
-            && !t.pending
-            && self.master.error.is_empty();
+        let ready = uncovered && page == last && !t.pending && self.master.error.is_empty();
         if ready {
             for (name, approve) in [("Approve", true), ("Deny", false)] {
                 let id = t.id.clone();
@@ -200,6 +216,9 @@ impl Desktop {
                                 {
                                     painted.set(Some(revision));
                                 }
+                                if previous != painted.get() {
+                                    window.on_next_frame(|window, _| window.refresh());
+                                }
                             },
                         )
                         .absolute()
@@ -216,6 +235,22 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_steps_from_the_page_visible_after_resize() {
+        let mut t = Chat::default();
+        t.review_page.set(9);
+        assert_eq!(t.fit_review(2), 2);
+        t.painted_approval.set(Some(7));
+        t.turn_page(false);
+        assert_eq!(t.painted_approval.get(), None);
+        assert_eq!(t.fit_review(9), 1);
+        t.turn_page(true);
+        assert_eq!(t.review_page.get(), 2);
+        assert_eq!(t.fit_review(0), 0);
+        t.turn_page(false);
+        assert_eq!(t.review_page.get(), 0);
+    }
 
     #[test]
     fn only_current_turn_evidence_identifies_a_pane() {

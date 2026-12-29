@@ -515,10 +515,18 @@ impl Desktop {
             );
         }
         root = root.child(self.transcript(t, accessible, cx));
+        let uncovered = !self.settings.open
+            && !self.menus.open()
+            && self.usage_detail.is_none()
+            && !self.popup_open()
+            && self.display.question.is_none()
+            && self.display.dialog.is_none();
+        let ready = self.marked.is_empty() && uncovered && m.prepare(None).is_ok();
+        t.painted_session.set(None);
         if let Some(Event::Approval { action }) = t.events.last()
             && t.latest()
         {
-            root = root.child(self.review(t, action, size, cx));
+            root = root.child(self.review(t, action, size, uncovered, cx));
         }
         if m.runtime.expired && !t.pending && t.latest() {
             let revision = t.end;
@@ -535,6 +543,7 @@ impl Desktop {
                 ("continue-session", false, "Continue  Ctrl+1"),
                 ("new-session", true, "New session  Ctrl+2"),
             ] {
+                let conversation = t.id.clone();
                 bar = bar.child(
                     div()
                         .id(id)
@@ -548,22 +557,43 @@ impl Desktop {
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.master.runtime.expired {
-                                this.master.choose_session(revision, new);
+                                this.master.choose_session(&conversation, revision, new);
                             }
                             cx.notify();
                         })),
                 );
             }
+            let mut choice = div().relative().flex_none().flex().flex_col();
             if let Some(text) = &m.runtime.held {
-                bar = bar.child(
-                    muted(style)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
+                choice = choice.child(
+                    div()
+                        .id(("waiting-order", revision))
+                        .flex_none()
+                        .max_h(size.height * 0.3)
+                        .px_5()
+                        .overflow_y_scroll()
                         .child(format!("Waiting to send: {text}")),
                 );
             }
-            root = root.child(bar);
+            let painted = std::rc::Rc::clone(&t.painted_session);
+            root = root.child(
+                choice.child(bar).child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            if uncovered
+                                && window.content_mask().bounds.intersect(&bounds) == bounds
+                            {
+                                painted.set(Some(revision));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                ),
+            );
         }
         if let Some(notice) = self.voice.chat_notice() {
             root = root.child(
@@ -578,14 +608,6 @@ impl Desktop {
             );
         }
         let editor = self.draft_box(style, cx);
-        let ready = self.marked.is_empty()
-            && m.runtime.held.is_none()
-            && m.error.is_empty()
-            && (!self.reviewing() || t.review_page >= t.review_last.get())
-            && t.submitted.is_none()
-            && t.latest()
-            && t.state() != State::Working
-            && !t.draft.trim().is_empty();
         if t.submitted.is_some() && !t.pending {
             root = root.child(
                 div()
@@ -709,8 +731,8 @@ impl Desktop {
                                         .hover(|s| s.bg(rgb(0x4071ae)))
                                 })
                                 .child("Send")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.marked.is_empty() { this.master.send(); }
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if ready && this.marked.is_empty() { this.master.send(); }
                                     cx.notify();
                                 })),
                         ),

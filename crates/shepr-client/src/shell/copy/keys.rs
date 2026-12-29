@@ -2,7 +2,7 @@
 //! raw input; input content must stay out of logs and error messages here
 //! (log lengths or content-free kinds instead).
 
-use crate::shell::copy::pipeline::CopyPipeline;
+use crate::shell::copy::pipeline::{CopyInput, CopyPipeline};
 use crate::shell::copy::{
     ClientCopyOperation, ClientCopySearch, ClientCopySearchPrompt, ClientCopySearchResult,
     ClientCopySelection, CopyEntry, CopySession,
@@ -606,7 +606,7 @@ impl ClientShellState {
         true
     }
 
-    /// Ends the outstanding request, applied or not, and replays the keys queued behind
+    /// Ends the outstanding request, applied or not, and replays the input queued behind
     /// it. A failed request still releases them, which keeps local copy actions and later
     /// remote motions in order.
     fn finish_copy_operation(&mut self, outcome: &mut ClientShellInput) {
@@ -617,7 +617,7 @@ impl ClientShellState {
             let mut accounting = PaneInputBatchAccounting::default();
             self.dispatch_queued_copy_input(outcome, &mut accounting);
         } else if let Some(pipeline) = self.copy_pipeline_mut() {
-            // These keys belonged to the copy pane. Do not send them into a pane that
+            // These events belonged to the copy pane. Do not send them into a pane that
             // gained focus while the request was outstanding.
             pipeline.clear_keys();
         }
@@ -632,27 +632,32 @@ impl ClientShellState {
             return;
         };
         // A replayed `q`, `y` or Enter leaves copy mode, and ending the session discards
-        // its pipeline. The keys behind it were typed after that exit and belong to the
+        // its pipeline. The events behind it arrived after that exit and belong to the
         // pane, so the replay holds them here, outside the session, and they route in
         // whatever mode the key left. Keys the handler queues behind a request it starts
         // go after them.
-        let mut held = pipeline.take_keys();
+        let mut held = pipeline.take_queue();
         loop {
             if let Some(session) = self.copy.as_mut()
                 && session.pipeline().in_flight()
             {
-                let queued = session.pipeline_mut().take_keys();
-                held.extend(queued);
-                session.pipeline_mut().put_keys(held);
+                let queued = session.pipeline_mut().take_queue();
+                held.append(queued);
+                session.pipeline_mut().resume_queue(held);
                 return;
             }
-            let Some(key) = held.pop_front() else {
+            let Some(input) = held.pop() else {
                 return;
             };
-            self.handle_key(key, outcome, accounting);
+            match input {
+                CopyInput::Key(key) => self.handle_key(key, outcome, accounting),
+                CopyInput::Text(text, event) => {
+                    self.route_committed_text(text, event, outcome, accounting);
+                }
+            }
             if let Some(pipeline) = self.copy_pipeline_mut() {
-                let queued = pipeline.take_keys();
-                held.extend(queued);
+                let queued = pipeline.take_queue();
+                held.append(queued);
             }
         }
     }

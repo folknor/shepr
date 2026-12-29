@@ -134,7 +134,7 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
     let api = shepr_api::client::ApiClient::local(app.config.paths());
     let replies = tx.clone();
     let (readings, accounts) = tokio::sync::watch::channel(Vec::new());
-    tokio::spawn(async move {
+    let mut master = tokio::spawn(async move {
         let api = Arc::new(api);
         while let Some(input) = inputs.recv().await {
             if replies.is_closed() {
@@ -177,6 +177,10 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
     loop {
         tokio::select! {
             _ = sleep_until(deadline) => break,
+            // The page locks its editor until a request settles. A worker
+            // that failed has one it will never answer, so end the socket:
+            // the page then reports that delivery as unknown and reconnects.
+            _ = &mut master => break,
             Some(value) = output.recv() => {
                 let frame = Message::Text(value.to_string().into());
                 if !matches!(timeout(limits::WRITE, socket.send(frame)).await, Ok(Ok(()))) {

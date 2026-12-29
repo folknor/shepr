@@ -132,7 +132,9 @@ fn launch_with_args(raw_args: &[String]) -> CliResult<ProcessExit> {
             Ok(ProcessExit::Success)
         }
         cli::Launch::ClientBridge => launch_bridge(shepr_remote::BridgeMode::Attach),
-        cli::Launch::StartingClientBridge => launch_bridge(shepr_remote::BridgeMode::Start),
+        cli::Launch::StartingClientBridge(caller) => {
+            launch_bridge(shepr_remote::BridgeMode::Start(caller))
+        }
         cli::Launch::WaitForServer => {
             let paths = resolve_bridge_paths().map_err(|error| remote_setup_failure(&error))?;
             init_client_logging(&paths).map_err(|error| remote_setup_failure(&error))?;

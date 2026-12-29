@@ -45,21 +45,17 @@ fn civil_to_epoch(
         || day > days_in_month(year, month)
         || hour > 23
         || minute > 59
-        || second > 60
+        // Unix time cannot represent a distinct leap second.
+        || second > 59
     {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    Some(
-        days * 86_400
-            + i64::from(hour) * 3_600
-            + i64::from(minute) * 60
-            + i64::from(second.min(59)),
-    )
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
 }
 
-fn digits(text: &str) -> Option<u32> {
-    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+fn digits(text: &str, width: usize) -> Option<u32> {
+    (text.len() == width && text.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| text.parse().ok())
         .flatten()
 }
@@ -69,9 +65,9 @@ fn digits(text: &str) -> Option<u32> {
 pub(crate) fn parse_rfc3339(text: &str) -> Option<SystemTime> {
     let (date, rest) = text.split_once(['T', 't', ' '])?;
     let mut date_parts = date.split('-');
-    let year: i64 = i64::from(digits(date_parts.next()?)?);
-    let month = digits(date_parts.next()?)?;
-    let day = digits(date_parts.next()?)?;
+    let year: i64 = i64::from(digits(date_parts.next()?, 4)?);
+    let month = digits(date_parts.next()?, 2)?;
+    let day = digits(date_parts.next()?, 2)?;
     if date_parts.next().is_some() {
         return None;
     }
@@ -82,7 +78,7 @@ pub(crate) fn parse_rfc3339(text: &str) -> Option<SystemTime> {
         let (clock, offset) = rest.split_at(split);
         let sign = if offset.starts_with('-') { -1 } else { 1 };
         let (hours, minutes) = offset[1..].split_once(':')?;
-        let (hours, minutes) = (digits(hours)?, digits(minutes)?);
+        let (hours, minutes) = (digits(hours, 2)?, digits(minutes, 2)?);
         if hours > 23 || minutes > 59 {
             return None;
         }
@@ -96,9 +92,9 @@ pub(crate) fn parse_rfc3339(text: &str) -> Option<SystemTime> {
         None => (clock, None),
     };
     let mut clock_parts = whole.split(':');
-    let hour = digits(clock_parts.next()?)?;
-    let minute = digits(clock_parts.next()?)?;
-    let second = digits(clock_parts.next()?)?;
+    let hour = digits(clock_parts.next()?, 2)?;
+    let minute = digits(clock_parts.next()?, 2)?;
+    let second = digits(clock_parts.next()?, 2)?;
     if clock_parts.next().is_some() {
         return None;
     }
@@ -126,20 +122,26 @@ const MONTHS: [&str; 12] = [
 /// An IMF-fixdate HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`). The obsolete
 /// forms are not accepted; a Retry-After in them is ignored.
 pub(crate) fn parse_http_date(text: &str) -> Option<SystemTime> {
-    let (_, rest) = text.split_once(", ")?;
+    let (weekday, rest) = text.split_once(", ")?;
     let mut parts = rest.split(' ');
-    let day = digits(parts.next()?)?;
+    let day = digits(parts.next()?, 2)?;
     let month_name = parts.next()?;
     let month = u32::try_from(MONTHS.iter().position(|name| *name == month_name)? + 1).ok()?;
-    let year = i64::from(digits(parts.next()?)?);
+    let year = i64::from(digits(parts.next()?, 4)?);
     let mut clock = parts.next()?.split(':');
-    let hour = digits(clock.next()?)?;
-    let minute = digits(clock.next()?)?;
-    let second = digits(clock.next()?)?;
+    let hour = digits(clock.next()?, 2)?;
+    let minute = digits(clock.next()?, 2)?;
+    let second = digits(clock.next()?, 2)?;
     if parts.next()? != "GMT" || parts.next().is_some() || clock.next().is_some() {
         return None;
     }
-    from_epoch_seconds(civil_to_epoch(year, month, day, hour, minute, second)?)
+    let seconds = civil_to_epoch(year, month, day, hour, minute, second)?;
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let index = usize::try_from(seconds.div_euclid(86_400).rem_euclid(7)).ok()?;
+    if weekdays[index] != weekday {
+        return None;
+    }
+    from_epoch_seconds(seconds)
 }
 
 #[cfg(test)]
@@ -172,6 +174,9 @@ mod tests {
             "2026-02-30T00:00:00Z",
             "2026-10-07T25:00:00Z",
             "2026-10-07T13:00:00.Z",
+            "2027-1-2T3:4:5Z",
+            "2027-01-02T03:04:05+1:00",
+            "2027-01-02T03:04:60Z",
             "yesterday",
         ] {
             assert_eq!(parse_rfc3339(text), None, "{text:?}");
@@ -184,6 +189,14 @@ mod tests {
             parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
             Some(epoch(784_111_777))
         );
+        for date in [
+            "Foo, 06 Nov 1994 08:49:37 GMT",
+            "Mon, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:60 GMT",
+        ] {
+            assert_eq!(parse_http_date(date), None);
+        }
         assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
         assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 PST"), None);
     }

@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use shepr_api::schema::master::{Conversation, Event, Page, State};
+use shepr_api::schema::master::{Account, Conversation, Event, Page, State};
 
 use crate::limits::MASTER_CONTEXT;
 
@@ -32,10 +32,20 @@ struct Thread {
     recovering: bool,
     continued: Option<u64>,
     held: Option<String>,
+    snapshot: Vec<Account>,
+    submitted: Option<u64>,
     owners: Vec<usize>,
     times: Vec<Option<u64>>,
     last: Option<Event>,
     attempts: usize,
+}
+
+// Older held orders have no snapshot. Treat their readings as unknown.
+fn decode(line: &[u8]) -> io::Result<(Option<u64>, Event, Vec<Account>)> {
+    #[derive(serde::Deserialize)]
+    struct Row(Option<u64>, Event, #[serde(default)] Vec<Account>);
+    let Row(time, event, accounts) = serde_json::from_slice(line)?;
+    Ok((time, event, accounts))
 }
 
 impl Thread {
@@ -51,9 +61,13 @@ impl Thread {
                 self.continued = None;
                 self.owners.push(self.offsets.len());
                 self.held = None;
+                self.snapshot.clear();
                 self.attempts = 0;
             }
-            Event::Held { ref text } => self.held = Some(text.clone()),
+            Event::Held { ref text } => {
+                self.held = Some(text.clone());
+                self.submitted = time;
+            }
             Event::NewSession => {
                 self.start = self.offsets.len() + 1;
                 self.checkpoint(Session {
@@ -114,7 +128,10 @@ impl History {
             } else if line.starts_with(b"{") {
                 thread.checkpoint(serde_json::from_slice(&line)?);
             } else {
-                let (time, event) = serde_json::from_slice(&line)?;
+                let (time, event, accounts) = decode(&line)?;
+                if matches!(event, Event::Held { .. }) {
+                    thread.snapshot = accounts;
+                }
                 thread.push(offset, time, event);
             }
             offset += size as u64;
@@ -178,6 +195,34 @@ impl History {
         self.thread.push(offset, time, event);
         Ok(())
     }
+    pub(super) fn hold(&mut self, text: String, accounts: Vec<Account>) -> io::Result<()> {
+        let time = now();
+        let event = Event::Held { text };
+        let offset = self.append(serde_json::to_vec(&(time, &event, &accounts))?)?;
+        self.thread.snapshot = accounts;
+        self.thread.push(offset, time, event);
+        Ok(())
+    }
+
+    pub(super) fn held_accounts(&self, at: Option<u64>) -> Vec<Account> {
+        let minutes = at
+            .zip(self.thread.submitted)
+            .and_then(|(end, start)| end.checked_sub(start))
+            .map(|seconds| seconds / 60);
+        let mut accounts = self.thread.snapshot.clone();
+        for window in accounts.iter_mut().flat_map(|account| &mut account.windows) {
+            window.age_minutes = window
+                .age_minutes
+                .zip(minutes)
+                .map(|(age, n)| age.saturating_add(n));
+            window.reset_minutes = window
+                .reset_minutes
+                .zip(minutes)
+                .map(|(reset, n)| reset.saturating_sub(n));
+        }
+        accounts
+    }
+
     fn append(&mut self, mut line: Vec<u8>) -> io::Result<u64> {
         line.push(b'\n');
         let offset = self.file.seek(SeekFrom::End(0))?;
@@ -190,7 +235,7 @@ impl History {
         file.seek(SeekFrom::Start(offset))?;
         let mut line = Vec::new();
         let size = BufReader::new(file).read_until(b'\n', &mut line)?;
-        let (_, event): (Option<u64>, Event) = serde_json::from_slice(&line)?;
+        let (_, event, _) = decode(&line)?;
         Ok((event, size))
     }
 

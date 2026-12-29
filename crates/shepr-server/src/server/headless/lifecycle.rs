@@ -374,6 +374,8 @@ impl HeadlessServer {
             "server shutdown initiated"
         );
 
+        self.cancel_completions();
+
         // Hand every held reply to its client's FIFO control lane before
         // shutdown cleanup queues the notice. The flush barrier must cover the
         // notice without making earlier replies unreachable to clients that

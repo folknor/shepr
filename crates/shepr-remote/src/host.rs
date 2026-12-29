@@ -24,8 +24,10 @@ pub enum BridgeMode {
     /// stopping, the bridge fails with a [`RemoteFailureClass::NoServer`] or
     /// [`RemoteFailureClass::Stopping`] record and starts nothing.
     Attach,
-    /// Start the server when none is listening, then relay to it.
-    Start,
+    /// Start the server when none is listening, then relay to it. Carries the
+    /// caller's build. The caller verified the installation in an earlier SSH
+    /// command, so only this process can tell that it was replaced since.
+    Start(shepr_protocol::BuildIdentity),
 }
 
 /// A failure of the bridge on this host, led by its classification record so
@@ -68,7 +70,21 @@ fn run_remote_client_bridge_with_answer(
     answer(&shepr_protocol::preamble::local_preamble())?;
     let status = match mode {
         BridgeMode::Attach => attached_server_status(paths)?,
-        BridgeMode::Start => ensure_remote_server_running(paths)?,
+        BridgeMode::Start(caller) => {
+            // The preamble above already tells the caller about the mismatch.
+            // This refusal is what keeps the replaced install from starting.
+            if !caller.is_this_build() {
+                return Err(classified_bridge_failure(
+                    RemoteFailureClass::Repair,
+                    io::ErrorKind::InvalidData,
+                    &format!(
+                        "the client is build {caller}, and the shepr installed here is build {}; no server was started",
+                        shepr_protocol::BuildIdentity::for_this_build()
+                    ),
+                ));
+            }
+            ensure_remote_server_running(paths)?
+        }
     };
     // A server of another build is answered here, never connected to: its
     // socket may not speak this build's client protocol at all, and the
@@ -158,22 +174,21 @@ fn ensure_remote_server_running(paths: &shepr_paths::AppPaths) -> io::Result<Run
 mod tests {
     use super::*;
 
-    /// An attach-only bridge on a host with no server reports that distinctly
-    /// and leaves the host as it found it: no socket, and no launch lock or
-    /// boot log, which any launch attempt creates first.
-    #[test]
-    fn an_attach_only_bridge_starts_no_server_and_reports_none() {
-        let scratch = shepr_test_support::ScratchDir::new("bridge-attach-only");
+    /// A bridge that may not start a server leaves the host as it found it: no
+    /// socket, and no launch lock or boot log, which any launch attempt creates
+    /// first. It answers with its own preamble before it refuses.
+    fn assert_starts_nothing(mode: BridgeMode, class: RemoteFailureClass) {
+        let scratch = shepr_test_support::ScratchDir::new("bridge-starts-nothing");
         let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
             .expect("scratch roots fit a socket");
         let runtime_before = std::fs::read_dir(paths.runtime_dir()).map_or(0, Iterator::count);
 
         let mut stdout = Vec::new();
-        let error = run_remote_client_bridge_with_answer(&paths, BridgeMode::Attach, |bytes| {
+        let error = run_remote_client_bridge_with_answer(&paths, mode, |bytes| {
             stdout.extend_from_slice(bytes);
             Ok(())
         })
-        .expect_err("no server runs, and an attach-only bridge starts none");
+        .expect_err("no server runs, and this bridge starts none");
         assert_eq!(
             stdout.as_slice(),
             shepr_protocol::preamble::local_preamble().as_slice()
@@ -181,10 +196,7 @@ mod tests {
 
         let message = error.to_string();
         assert!(
-            message.starts_with(&format!(
-                "{BRIDGE_FAILURE_MARKER}{}\n",
-                RemoteFailureClass::NoServer.token()
-            )),
+            message.starts_with(&format!("{BRIDGE_FAILURE_MARKER}{}\n", class.token())),
             "{message}"
         );
         assert!(
@@ -196,5 +208,18 @@ mod tests {
         );
         let runtime_after = std::fs::read_dir(paths.runtime_dir()).map_or(0, Iterator::count);
         assert_eq!(runtime_after, runtime_before, "nothing was launched");
+    }
+
+    #[test]
+    fn an_attach_only_bridge_starts_no_server_and_reports_none() {
+        assert_starts_nothing(BridgeMode::Attach, RemoteFailureClass::NoServer);
+    }
+
+    #[test]
+    fn a_starting_bridge_refuses_a_caller_of_another_build() {
+        assert_starts_nothing(
+            BridgeMode::Start(shepr_protocol::BuildIdentity::Unidentifiable),
+            RemoteFailureClass::Repair,
+        );
     }
 }

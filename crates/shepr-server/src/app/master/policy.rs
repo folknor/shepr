@@ -37,12 +37,11 @@ pub(super) fn needs_decision(context: &[Event]) -> bool {
             Event::Report { output, .. } => {
                 output.get("bz").is_some()
                     || output["last_reply"].is_string()
-                    || output.get("cowbell").is_some()
                     || output.get("source").is_some()
                     || output.get("status").is_some()
             }
             Event::Running {
-                action: Action::Start { .. } | Action::Prompt { .. },
+                action: Action::Start { .. } | Action::Prompt { .. } | Action::Project { .. },
             } => true,
             _ => false,
         })

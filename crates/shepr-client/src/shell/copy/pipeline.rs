@@ -1,18 +1,71 @@
-//! The one outstanding request of a copy session and the keys queued behind it.
+//! The one outstanding request of a copy session and the input queued behind it.
 
 use crate::shell::ledger::Ticket;
+use shepr_protocol::ClientPaneInputEvent;
+use shepr_term::key::TerminalKey;
 use std::collections::VecDeque;
 
-/// A copy session runs one server request (a motion or a search) at a time. Every key
-/// typed while it is outstanding queues here, so no copy operation starts behind it;
-/// the keys replay, in order, once it completes. Keys also exist while a completed
-/// request's input is replayed.
+pub(in crate::shell) enum CopyInput {
+    Key(TerminalKey),
+    Text(String, fn(String) -> ClientPaneInputEvent),
+}
+
+#[derive(Default)]
+pub(super) struct CopyQueue {
+    items: VecDeque<CopyInput>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl CopyInput {
+    fn bytes(&self) -> usize {
+        match self {
+            CopyInput::Key(key) => key.generated_text.as_ref().map_or(0, String::len),
+            CopyInput::Text(text, _) => text.len(),
+        }
+    }
+}
+
+impl CopyQueue {
+    fn push(&mut self, input: CopyInput) -> Result<(), CopyInput> {
+        let bytes = input.bytes();
+        // Keep a prefix. Accepting Enter after losing a paste could run a partial command,
+        // so later input is refused even when it would fit again. The refusal is shown, and
+        // it lasts only until the queue replays or an interrupt key abandons the request.
+        if self.overflowed
+            || self.items.len() >= crate::limits::MAX_COPY_INPUT_QUEUE
+            || bytes > shepr_protocol::MAX_INPUT_PAYLOAD - self.bytes
+        {
+            self.overflowed = true;
+            return Err(input);
+        }
+        self.bytes += bytes;
+        self.items.push_back(input);
+        Ok(())
+    }
+
+    pub(super) fn append(&mut self, other: Self) {
+        for input in other.items {
+            if self.push(input).is_err() {
+                break;
+            }
+        }
+        self.overflowed |= other.overflowed;
+    }
+
+    pub(super) fn pop(&mut self) -> Option<CopyInput> {
+        let input = self.items.pop_front()?;
+        self.bytes -= input.bytes();
+        Some(input)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::shell) struct CopyPipeline {
     /// The one outstanding copy request. Only an answer carrying its ticket applies;
     /// a reset discards it, which is what makes a late answer stale.
     flight: Option<Ticket>,
-    keys: VecDeque<shepr_term::key::TerminalKey>,
+    queue: CopyQueue,
 }
 impl CopyPipeline {
     pub(in crate::shell) fn in_flight(&self) -> bool {
@@ -29,49 +82,52 @@ impl CopyPipeline {
     }
     pub(super) fn reset(&mut self) {
         self.flight = None;
-        self.keys.clear();
+        self.clear_keys();
     }
-    pub(in crate::shell) fn push_key(&mut self, key: shepr_term::key::TerminalKey) {
-        self.keys.push_back(key);
+
+    pub(in crate::shell) fn enqueue(&mut self, input: CopyInput) -> Result<(), CopyInput> {
+        self.queue.push(input)
     }
-    pub(in crate::shell) fn keys_len(&self) -> usize {
-        self.keys.len()
+
+    pub(super) fn take_queue(&mut self) -> CopyQueue {
+        std::mem::take(&mut self.queue)
     }
-    pub(super) fn take_keys(&mut self) -> VecDeque<shepr_term::key::TerminalKey> {
-        std::mem::take(&mut self.keys)
+
+    pub(super) fn resume_queue(&mut self, queue: CopyQueue) {
+        self.queue = queue;
     }
-    pub(super) fn put_keys(&mut self, keys: VecDeque<shepr_term::key::TerminalKey>) {
-        self.keys = keys;
-    }
+
     pub(in crate::shell) fn clear_keys(&mut self) {
-        self.keys.clear();
+        self.queue = CopyQueue::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn keys_len(&self) -> usize {
+        self.queue.items.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn keys_is_empty(&self) -> bool {
+        self.queue.items.is_empty()
     }
 }
 
-#[cfg(test)]
-impl CopyPipeline {
-    pub(super) fn pop_key(&mut self) -> Option<shepr_term::key::TerminalKey> {
-        self.keys.pop_front()
-    }
-    pub(super) fn keys_is_empty(&self) -> bool {
-        self.keys.is_empty()
-    }
-}
 #[cfg(test)]
 mod pipeline_tests {
     use crossterm::event::KeyCode;
 
-    use crate::shell::copy::pipeline::CopyPipeline;
+    use super::{CopyInput, CopyPipeline};
     use crate::shell::ledger::Ticket;
 
     #[test]
     fn reset_clears_the_request_and_everything_queued() {
         let mut p = CopyPipeline::default();
         p.begin(Ticket::fixture(1));
-        p.push_key(shepr_term::key::TerminalKey::new(
+        let key = shepr_term::key::TerminalKey::new(
             KeyCode::Char('j'),
             crossterm::event::KeyModifiers::empty(),
-        ));
+        );
+        assert!(p.enqueue(CopyInput::Key(key)).is_ok());
         p.reset();
         assert!(!p.in_flight());
         assert!(p.keys_is_empty());
@@ -84,9 +140,9 @@ mod pipeline_tests {
             KeyCode::Char('j'),
             crossterm::event::KeyModifiers::empty(),
         );
-        p.push_key(key.clone());
+        assert!(p.enqueue(CopyInput::Key(key.clone())).is_ok());
         p.finish();
         assert!(!p.in_flight());
-        assert_eq!(p.pop_key(), Some(key));
+        assert!(matches!(p.take_queue().pop(), Some(CopyInput::Key(k)) if k == key));
     }
 }

@@ -78,19 +78,24 @@ impl SessionCapture {
         self.job
     }
 
-    /// The job and, when it writes a layout rather than clearing the saved
-    /// session, that layout with its pane identities, so the same layout can
-    /// be written again later ([`CapturedLayout::recapture`]).
-    pub fn into_job_with_layout(self) -> (PersistJob, Option<CapturedLayout>) {
-        let Self { job, pane_ids } = self;
-        let layout = match &job {
-            PersistJob::Save(bundle) => Some(CapturedLayout {
-                snapshot: bundle.snapshot.clone(),
-                pane_ids,
-            }),
+    /// Only a checkpoint needs the resolved layout back. The writer sends
+    /// it before signalling success, so the event loop never waits for it.
+    pub fn into_job_with_layout(
+        self,
+    ) -> (
+        PersistJob,
+        Option<tokio::sync::oneshot::Receiver<CapturedLayout>>,
+    ) {
+        let Self { mut job, pane_ids } = self;
+        let receipt = match &mut job {
+            PersistJob::Save(bundle) => {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                bundle.cwds.checkpoint = Some((pane_ids, sender));
+                Some(receiver)
+            }
             PersistJob::Clear => None,
         };
-        (job, layout)
+        (job, receipt)
     }
 }
 
@@ -151,6 +156,10 @@ pub struct SavedPaneRef {
 /// [`resolve`]: Self::resolve
 #[derive(Default)]
 pub struct PendingCwds {
+    pub(super) checkpoint: Option<(
+        HashMap<SavedPaneRef, PaneId>,
+        tokio::sync::oneshot::Sender<CapturedLayout>,
+    )>,
     probes: Vec<(SavedPaneRef, crate::pane::PaneCwdProbe)>,
 }
 
@@ -403,22 +412,37 @@ mod tests {
         let PersistJob::Save(saved) = job else {
             panic!("a session with a workspace is saved");
         };
-        let layout = layout.expect("a save keeps its layout");
-        assert_eq!(json(layout.snapshot()), json(&saved.snapshot));
+        let mut receipt = layout.expect("a save keeps its layout");
+        let (ids, sender) = saved.cwds.checkpoint.expect("checkpoint");
+        let mut resolved = saved.snapshot.clone();
+        let saved_pane = ids.keys().next().expect("saved pane");
+        let pane = resolved.workspaces[saved_pane.workspace]
+            .layout
+            .pane_mut(saved_pane.pane)
+            .expect("pane");
+        pane.cwd = AbsolutePath::new(std::path::PathBuf::from("/published")).expect("absolute");
+        assert!(
+            sender
+                .send(CapturedLayout::new(resolved.clone(), ids))
+                .is_ok()
+        );
+        let layout = receipt.try_recv().expect("published layout");
+        assert_eq!(json(layout.snapshot()), json(&resolved));
 
         let Some(PersistJob::Save(again)) = layout.recapture(&PaneRuntimeRegistry::default())
         else {
             panic!("every saved pane has its identity");
         };
-        assert_eq!(json(&again.snapshot), json(&saved.snapshot));
+        assert_eq!(json(&again.snapshot), json(&resolved));
     }
 
     #[test]
     fn a_layout_missing_a_pane_identity_recaptures_nothing() {
         let workspaces = set_of(Workspace::test_new("unpaired"));
-        let (_, layout) = capture_of(&workspaces).into_job_with_layout();
-        let layout = layout.expect("a save keeps its layout");
-        let unpaired = CapturedLayout::new(layout.snapshot().clone(), HashMap::new());
+        let PersistJob::Save(bundle) = capture_of(&workspaces).into_job() else {
+            panic!("expected saved workspace");
+        };
+        let unpaired = CapturedLayout::new(bundle.snapshot, HashMap::new());
         assert!(
             unpaired
                 .recapture(&PaneRuntimeRegistry::default())

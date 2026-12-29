@@ -464,8 +464,10 @@ impl ClientShellState {
                 return Some(());
             }
             (Overlay::ConfirmRestart(dialog), Choice::Key(KeyCode::Enter, _)) => {
-                let command =
-                    super::overlays::OverlayCommand::RestartMachine(dialog.endpoint_id.clone());
+                let command = super::overlays::OverlayCommand::RestartMachine(
+                    dialog.endpoint_id.clone(),
+                    dialog.boot,
+                );
                 self.apply_overlay_command(command, outcome);
                 return Some(());
             }
@@ -924,8 +926,8 @@ impl ClientShellState {
                 );
             }
             WindowAction::Machine(id, action) if self.machine_entry_action(&id) == Some(action) => {
-                if action == MachineAction::Restart {
-                    self.confirm_machine_restart(id, &mut outcome);
+                if let MachineAction::Restart(boot) = action {
+                    self.confirm_machine_restart(boot, id, &mut outcome);
                 } else {
                     self.activate_machine_entry(&id, &mut outcome);
                 }

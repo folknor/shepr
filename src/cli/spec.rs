@@ -49,8 +49,9 @@ pub(super) fn command() -> Command {
                 .hide(true)
                 .about("Relay a remote client connection over stdio")
                 .arg(
-                    flag(option_name_from_flag(FLAG_START))
-                        .help("Start this host's server when none is running"),
+                    option(option_name_from_flag(FLAG_START), "BUILD")
+                        .value_parser(build_id)
+                        .help("Start this host's server when none is running, for a caller of this build"),
                 ),
         )
         .subcommand(
@@ -322,6 +323,12 @@ fn expect_boot_option() -> Arg {
         .help("Stop only the server process with this boot identity")
 }
 
+fn build_id(value: &str) -> Result<shepr_protocol::BuildIdentity, String> {
+    value
+        .parse::<shepr_protocol::BuildIdentity>()
+        .map_err(|_| format!("{value:?} is not a build identity"))
+}
+
 fn boot_id(value: &str) -> Result<shepr_protocol::BootId, String> {
     value
         .parse::<shepr_protocol::BootId>()
@@ -559,9 +566,12 @@ mod tests {
         assert!(matches!(invocation, Launch::ClientBridge));
 
         let invocation = parse(RemoteCliCommand::client_bridge(
-            shepr_remote::BridgeMode::Start,
+            shepr_remote::BridgeMode::Start(shepr_protocol::BuildIdentity::for_this_build()),
         ));
-        assert!(matches!(invocation, Launch::StartingClientBridge));
+        assert!(matches!(
+            invocation,
+            Launch::StartingClientBridge(caller) if caller.is_this_build()
+        ));
 
         let invocation = parse(RemoteCliCommand::WaitForServer);
         assert!(matches!(invocation, Launch::WaitForServer));

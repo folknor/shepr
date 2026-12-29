@@ -210,7 +210,7 @@ pub(super) fn terminal_collect_dirty_patch(
             );
             let symbol = CompactString::new(terminal_buffer_symbol_into(
                 &cell_view,
-                basic.wide,
+                &basic,
                 &mut symbol_scratch,
             ));
             patch_cells.push(paint.into_cell(symbol, terminal_grid_width(basic.wide)));
@@ -376,9 +376,14 @@ pub(super) fn terminal_blank_symbol_for_width(wide: shepr_vt::CellWide) -> &'sta
 
 pub(super) fn terminal_buffer_symbol_into<'a>(
     cells: &shepr_vt::CellView<'_>,
-    wide: shepr_vt::CellWide,
+    basic: &shepr_vt::CellBasicData,
     symbol_scratch: &'a mut String,
 ) -> &'a str {
+    let wide = basic.wide;
+    // Default foreground and background reset to distinct host colours.
+    if basic.style.invisible {
+        return terminal_blank_symbol_for_width(wide);
+    }
     symbol_scratch.clear();
     match wide {
         shepr_vt::CellWide::SpacerTail => {}
@@ -495,9 +500,6 @@ pub(super) fn terminal_cell_paint(
         .bg_color
         .map(|color| terminal_cell_color(color, palette_overrides))
         .or(default_bg);
-    if basic.style.invisible {
-        fg = bg.or(default_bg);
-    }
     if basic.style.inverse {
         // When the background is transparent (None), resolve it to the
         // actual terminal background color before swapping.  Otherwise

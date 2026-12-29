@@ -9,8 +9,8 @@
 //!   title pushed that panics ("removal index 0 < len 0"); with titles pushed
 //!   the keyboard stack grows without bound. A child writing about 20 KB of
 //!   `CSI > 1 u` would otherwise kill the pane's reader thread while it holds
-//!   the core locks. The handler mirrors the stack depths and never lets a push
-//!   reach alacritty's broken branch.
+//!   the core locks. Also, set changes only TermMode while queries and
+//!   screen swaps reload the stale stack top. Own both screens' flags here.
 //! * Private modes 9 (X10 mouse), 1016 (SGR-pixel mouse), 2031 (colour-scheme
 //!   reports) and 2048 (in-band resize), which alacritty ignores: set, reset
 //!   and DECRQM-reported here, plus the mouse modes that cancel 9 and 1016.
@@ -111,27 +111,24 @@ pub(super) fn geometry_for_terminal(
     )
 }
 
-/// Depths of alacritty's two keyboard-mode stacks, mirrored from the parser
-/// actions that change them.
-///
-/// alacritty keeps one stack per screen and swaps them together with the
-/// `ALT_SCREEN` mode bit (`Term::swap_alt`), so the stack in use is always
-/// the one belonging to the screen that bit names. Keying the counters by that
-/// bit therefore stays exact however the swap was triggered. `RIS` clears
-/// both. The counts assume `kitty_keyboard` is on, which `term_config`
-/// always sets; with it off alacritty ignores pushes and pops entirely.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct KeyboardStackDepth {
-    pub(super) primary: usize,
-    pub(super) alternate: usize,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct KeyboardStack {
+    pub(super) current: KeyboardModes,
+    pub(super) saved: Vec<KeyboardModes>,
 }
 
-impl KeyboardStackDepth {
-    fn active(&mut self, alternate_screen: bool) -> &mut usize {
-        if alternate_screen {
-            &mut self.alternate
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct KeyboardStacks {
+    pub(super) primary: KeyboardStack,
+    pub(super) alternate: KeyboardStack,
+}
+
+impl KeyboardStacks {
+    pub(super) fn active(&self, primary: bool) -> KeyboardModes {
+        if primary {
+            self.primary.current
         } else {
-            &mut self.primary
+            self.alternate.current
         }
     }
 }
@@ -141,7 +138,7 @@ impl KeyboardStackDepth {
 /// same value the terminal itself uses.
 pub(super) struct CoreHandler<'a, T: EventListener> {
     pub(super) term: &'a mut Term<T>,
-    pub(super) keyboard_depth: &'a mut KeyboardStackDepth,
+    pub(super) keyboards: &'a mut KeyboardStacks,
     pub(super) modes: &'a mut ExtraModes,
     /// Cell pitch and the host's colour defaults.
     pub(super) host: &'a HostDefaults,
@@ -188,9 +185,12 @@ impl<T: EventListener> CoreHandler<'_, T> {
         self.history.restore_after_purge(self.term, self.effects);
     }
 
-    fn active_keyboard_depth(&mut self) -> &mut usize {
-        let alternate_screen = !super::primary_screen_active(self.term);
-        self.keyboard_depth.active(alternate_screen)
+    fn active_keyboard(&mut self) -> &mut KeyboardStack {
+        if super::primary_screen_active(self.term) {
+            &mut self.keyboards.primary
+        } else {
+            &mut self.keyboards.alternate
+        }
     }
 
     fn reply(&self, text: String) {
@@ -468,8 +468,7 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
                 Handler::reset_color(self.term, index);
             }
         }
-        // alacritty's RIS empties both keyboard-mode stacks.
-        *self.keyboard_depth = KeyboardStackDepth::default();
+        *self.keyboards = KeyboardStacks::default();
         // A synchronized update belongs to vte's parser, which RIS does not
         // end, so the DECRQM ?2026 state survives it.
         *self.modes = ExtraModes {
@@ -686,33 +685,44 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
     }
 
     fn report_keyboard_mode(&mut self) {
-        Handler::report_keyboard_mode(self.term);
+        let flags = self.active_keyboard().current.bits();
+        self.reply(format!("\x1b[?{flags}u"));
     }
 
-    /// At the cap, replaces the top entry instead of pushing. The kitty spec
-    /// asks for the oldest entry to be evicted, but alacritty offers no way to
-    /// drop the bottom of its stack; its own attempt is the broken branch this
-    /// avoids. Replacing the top keeps the newly requested mode active and the
-    /// stack bounded, and only differs once a program has popped its way back
-    /// down through thousands of entries.
     fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
-        if *self.active_keyboard_depth() >= KEYBOARD_MODE_STACK_MAX_DEPTH {
-            Handler::pop_keyboard_modes(self.term, 1);
-            let depth = self.active_keyboard_depth();
-            *depth = depth.saturating_sub(1);
+        let stack = self.active_keyboard();
+        // The kitty protocol evicts the oldest entry of a full stack, so a
+        // program that pushes and later pops still hands its parent the
+        // parent's own mode. The bottom one is the screen's mode from before
+        // any push, not an entry: keeping it lets the last pop return there.
+        if stack.saved.len() >= KEYBOARD_MODE_STACK_MAX_DEPTH {
+            stack.saved.remove(1);
         }
-        Handler::push_keyboard_mode(self.term, mode);
-        *self.active_keyboard_depth() += 1;
+        stack.saved.push(stack.current);
+        stack.current = mode;
     }
 
     fn pop_keyboard_modes(&mut self, to_pop: u16) {
-        Handler::pop_keyboard_modes(self.term, to_pop);
-        let depth = self.active_keyboard_depth();
-        *depth = depth.saturating_sub(usize::from(to_pop));
+        let stack = self.active_keyboard();
+        let Some(depth) = stack.saved.len().checked_sub(usize::from(to_pop)) else {
+            // Popping past the last push empties the stack, which the kitty
+            // protocol defines as resetting every flag, even one set without a push.
+            *stack = KeyboardStack::default();
+            return;
+        };
+        if let Some(&previous) = stack.saved.get(depth) {
+            stack.current = previous;
+            stack.saved.truncate(depth);
+        }
     }
 
     fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
-        Handler::set_keyboard_mode(self.term, mode, behavior);
+        let current = &mut self.active_keyboard().current;
+        match behavior {
+            KeyboardModesApplyBehavior::Replace => *current = mode,
+            KeyboardModesApplyBehavior::Union => current.insert(mode),
+            KeyboardModesApplyBehavior::Difference => current.remove(mode),
+        }
     }
 
     /// vte dispatches `CSI > 4 ; Pv m` for Pv 0..=2 (missing means 0). The

@@ -22,9 +22,9 @@ use shepr_termio::input::fixed_keys::{self, FixedKey, KeyBinding, ModifierMatch}
 use shepr_termio::input::raw_input::RawInputEvent;
 
 use crate::limits::{
-    CLIPBOARD_RESULT_QUEUE_CAPACITY, MAX_COPY_INPUT_QUEUE, MODAL_PASTE_CLIPBOARD_TIMEOUT,
-    MOUSE_WHEEL_SCROLL_LINES,
+    CLIPBOARD_RESULT_QUEUE_CAPACITY, MODAL_PASTE_CLIPBOARD_TIMEOUT, MOUSE_WHEEL_SCROLL_LINES,
 };
+use crate::shell::copy::CopyInput;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResizeCommand {
@@ -438,13 +438,58 @@ impl ClientShellState {
             outcome.repaint = true;
             return true;
         }
+        self.dismiss_selection_for_input(outcome);
+        false
+    }
+
+    fn dismiss_selection_for_input(&mut self, outcome: &mut ClientShellInput) {
+        // Typing can dismiss the highlight while a released copy still needs its row.
+        if let Some(gesture) = self.mouse_selection.word_gesture.as_mut()
+            && gesture.copy_requested
+        {
+            gesture.dismissed = true;
+            outcome.repaint |= self.mouse_selection.selection.take().is_some();
+            return;
+        }
         self.mouse_selection.word_gesture = None;
         if self.copy_or_terminal_mode() != ClientShellMode::Copy {
             let had_selection = self.mouse_selection.selection.is_some();
             self.mouse_selection.clear_range();
             outcome.repaint |= had_selection;
         }
-        false
+    }
+
+    // Replay resolves the target after preceding input has changed modes.
+    fn queue_copy_input(
+        &mut self,
+        input: CopyInput,
+        outcome: &mut ClientShellInput,
+    ) -> Option<CopyInput> {
+        if !self.copy_mode_owns_input() {
+            return Some(input);
+        }
+        let Some(session) = self.copy.as_mut().filter(|s| s.pipeline().in_flight()) else {
+            return Some(input);
+        };
+        let Err(input) = session.pipeline_mut().enqueue(input) else {
+            return None;
+        };
+        outcome.repaint = true;
+        if let CopyInput::Key(key) = &input
+            && self.copy_mode_interrupt_key(key)
+        {
+            self.abandon_copy_operation();
+            self.set_endpoint_error(
+                "copy-mode input queue was full; queued input was discarded",
+                self.now,
+            );
+            return Some(input);
+        }
+        self.set_endpoint_error(
+            "copy-mode input queue is full; later input was ignored",
+            self.now,
+        );
+        None
     }
 
     pub(in crate::shell) fn handle_key(
@@ -453,38 +498,9 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
     ) {
-        // Preserve input order through the outstanding read, including keys that interrupt copy
-        // mode. Replaying the whole stream keeps Esc and the prefix behind the keys they follow.
-        if self
-            .copy
-            .as_ref()
-            .is_some_and(|session| session.pipeline().in_flight())
-            && self.copy_mode_owns_input()
-        {
-            if let Some(session) = self.copy.as_mut()
-                && session.pipeline().keys_len() < MAX_COPY_INPUT_QUEUE
-            {
-                session.pipeline_mut().push_key(key);
-                return;
-            }
-            if !self.copy_mode_interrupt_key(&key) {
-                self.set_endpoint_error(
-                    "copy-mode input queue is full; later keys were ignored",
-                    self.now,
-                );
-                outcome.repaint = true;
-                return;
-            }
-            // A full queue means the outstanding read has stopped answering. Copy mode must
-            // stay possible to leave, so an interrupt key abandons that read and the keys
-            // queued behind it, then routes as if nothing were in flight.
-            self.abandon_copy_operation();
-            self.set_endpoint_error(
-                "copy-mode input queue was full; queued keys were discarded",
-                self.now,
-            );
-            outcome.repaint = true;
-        }
+        let Some(CopyInput::Key(key)) = self.queue_copy_input(CopyInput::Key(key), outcome) else {
+            return;
+        };
         let lease_key = shepr_termio::input::InputLeaseKey::new(LOCAL_INPUT_SOURCE, &key);
         let host_keyboard_mode = self.host_keyboard_mode;
         self.input_leases.prepare_press(&lease_key, &key);
@@ -632,27 +648,30 @@ impl ClientShellState {
             self.route_navigate_key(key, outcome);
             return None;
         }
-        self.mouse_selection.word_gesture = None;
         if self.copy_or_terminal_mode() != ClientShellMode::Copy
             && !self.config.native_window
             && !self.config.copy_on_select
             && is_retained_selection_copy_key(key)
-            && self
+        {
+            if let Some(gesture) = self.mouse_selection.word_gesture.as_mut()
+                && gesture.released
+            {
+                gesture.copy_requested = true;
+                return None;
+            }
+            if self
                 .mouse_selection
                 .selection
                 .as_ref()
                 .is_some_and(shepr_term::selection::Selection::is_visible)
-        {
-            self.request_selection_copy(outcome);
-            self.mouse_selection.clear_range();
-            outcome.repaint = true;
-            return None;
+            {
+                self.request_selection_copy(outcome);
+                self.mouse_selection.clear_range();
+                outcome.repaint = true;
+                return None;
+            }
         }
-        if self.copy_or_terminal_mode() != ClientShellMode::Copy {
-            let had_selection = self.mouse_selection.selection.is_some();
-            self.mouse_selection.clear_range();
-            outcome.repaint |= had_selection;
-        }
+        self.dismiss_selection_for_input(outcome);
 
         match self.mode.kind() {
             ClientShellMode::Terminal => {
@@ -839,6 +858,11 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
         accounting: &mut PaneInputBatchAccounting,
     ) {
+        let Some(CopyInput::Text(text, event)) =
+            self.queue_copy_input(CopyInput::Text(text, event), outcome)
+        else {
+            return;
+        };
         if self.master_paste(&text) {
             outcome.repaint = true;
             return;

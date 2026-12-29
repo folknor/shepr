@@ -18,44 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## USE-002 - Expired percentages survive a reset
+## USE-002 - Usage readings still carry a whole-minute clock
 
-**Defect hunt, usage.**
-
-*Expired percentages survive a reset and can trigger a false Master warning*
-
-High confidence. docs/web.md says the percentage is unknown after reset. The protocol Window says the elapsed window says nothing about its successor. In crates/shepr-server/src/app/usage/readings.rs, account and agy compare reset seconds to the start of the current minute. In crates/shepr-client/src/usage.rs, remaining_minutes rounds the absolute reset up and uses that same floored minute.
-
-At 12:00:40 with a 12:00:05 reset, a current reading with 3% left still says 3% and one minute remaining. This happens even on a fresh projection after reset. A successful replacement poll can shorten the error. agy has no reset follow-up. The ten second server projection interval can add further delay. The TUI, native window, web and master_accounts all consume the result. Readings::warning can warn on that expired 3%.
-
-Use actual server time for expiry and round only the difference for display. Schedule the next projection at the boundary for all windows. service_usage currently does that only for reply windows, whose cache correctly tests seconds. The separate codex_reset announcement already calculates the difference before rounding.
-
-**Hygiene hunt, usage.**
-
-- server app/usage/readings.rs account and agy independently calculate stale age and compare
-  reset seconds to minute * 60. protocol usage.rs missing_percent_reason and client usage.rs
-  remaining_minutes repeat the rule by rounding reset up and flooring now. At 12:00:50 a window
-  reset at 12:00:10 can still show the old percentage and 1m left. Sampling can add up to
-  another snapshot interval. The public notice instead rounds the actual difference and
-  schedules its next boundary. ReplyLimits uses exact seconds. Compute elapsed status and
-  remaining duration once at the origin, schedule the earliest visible change and pass typed
-  values through. Test sub-minute resets, equality, stale boundaries and wall-clock jumps for
-  every source. The same flooring can age a sample almost a minute early.
-
-**Design hunt, usage.**
-
-*One clock evaluation for each reading*
-
-High confidence. Four different quantities travel as u64 in protocol usage.rs Reading and Window. These are epoch seconds, epoch minutes, window length and elapsed or remaining intervals. shepr-api/src/schema/master.rs Limit has two swappable optional minute counts that advance in opposite directions. The caller can pass any minute to client limit, reply_age or remaining_minutes.
-
-- Server usage/readings.rs account and agy each implement the same 12-minute freshness test and erase elapsed percentages at the start of the reporting minute. ReplyLimits::windows expires at the actual second, and app/usage.rs service_usage inspects wire windows to schedule an extra wake for those replies.
-- Client usage.rs remaining_minutes and usage/master.rs limit recognize elapsed windows again. Protocol Reading::missing_percent_reason checks raw percentages before testing elapsed times. For the exact input in shepr-web/src/usage.rs only_current_unexpired_limits_reach_the_browser after moving minute to 25, limit hides the zero and returns due, while missing_percent_reason returns None. GUI notice/details and web account use that helper. This is a disagreement inside both detail views. Normal server erasure masks it. The test checks the row and never checks the reason.
-- Client usage.rs reply_age and usage/master.rs master_accounts both floor the observation to minutes and subtract with saturation. summary.rs standing and master.rs limit each decode missing, zero and positive reset minutes and choose different display precision. The browser in assets/app.js showUsage branches on the English strings '?' and 'due'.
-- For a polled reset at second 601 and a projection at second 650, the minute is 10. Both server and client still permit the old percentage and show one minute remaining. A new sample can supersede it sooner. The minute approximation plus the normal ten-second snapshot interval is different from reply expiry. Treat the precision as an explicit choice.
-
-Have the reporting host compute a typed state once from the actual observation and wall clock. Carry a sample timestamp for fleet ranking, separate age and reset intervals, and a reset state of unknown, due or remaining positive minutes. Define whether exact withdrawal applies to all sources before changing the displayed rounding. Return the next transition with the projection so the event loop does not reverse engineer timers from wire fields. Derive missing reasons from effective figures. Never infer a refill. Do not compute ages from the viewer's clock.
-
-In shepr-client make Account yield a typed evaluated view. Standing, GUI details, web account and master_accounts currently each gate figures on Health::Current. They agree on hiding non-current percentages but Master deliberately retains names and timings, while details omit those rows. Preserve those output choices. Replace limit's (String, Option<u8>, String) with named fields. standing currently allocates a long name and countdown just to take tuple field 1, then constructs its own strings. listed runs standing again, including during GUI visibility checks. Move scoped_budget_expires_without_claiming_a_refill and master_receives_the_sidebar_name_and_each_window_clock_without_identities from shepr-gui/src/usage.rs to shepr-client beside the policy they exercise. Test browser serialization against the typed state.
+The server withdraws expired and stale figures to the second, but the wire keeps
+Reading.minute (shepr-protocol/src/usage.rs), so reply ages and Master sample
+ages can round up early. Epoch seconds, epoch minutes, lengths and intervals all
+travel as bare u64. The browser branches on the display strings for an unknown
+and an elapsed reset (shepr-web/src/assets/app.js showUsage) instead of a typed
+state. Carry one typed reset state and age computed by the reporting host.
 
 ## USE-003 - Merging can hide a low limit on the machine being started
 
@@ -174,28 +144,6 @@ Open the details promised by docs/layout.md for a reply-only Claude account or a
   host-local ephemeral selection id. Test hidden peers, more than 16 collisions, narrow widths
   and an unrelated clock tick. A purely visual label must never become a merge key.
 
-## USE-009 - Different limits can carry the same or a wrong tag
-
-**Defect hunt, usage.**
-
-*Different limits can have identical or incorrect tags*
-
-High confidence in rendering, unknown frequency in provider data. docs/layout.md and docs/config.md say tags distinguish multiple limits. shepr-client/src/usage/summary.rs tag drops periods shorter than an hour and truncates other periods to whole hours. Codex accepts arbitrary limit_window_seconds. Main windows of 1800 and 2700 seconds both have empty tags, and 5400 seconds says 1h. The detailed limit formatter already handles minutes.
-
-Separately, server app/usage/readings.rs windows reduces every additional Codex group to Other. Two additional five-hour limits become indistinguishable even in web details and Master warnings. Preserve the allowlist in the protocol. A local ordinal for duplicate labels and accurate compact durations would distinguish the rows without forwarding provider strings.
-
-**Hygiene hunt, usage.**
-
-- client usage/master.rs limit returns a formatted reset string used as a control protocol by
-  web assets/app.js ("?" and "due"). usage/summary.rs redoes countdown, duration and scope
-  formatting. A 90-minute period becomes 1h in the summary and 90m in details. Sub-hour periods
-  lose the compact period, so multiple main windows can be indistinguishable. Multiple
-  additional Codex groups all become Other, as do unmatched agy groups, and equal durations can
-  yield identical labels in Master warnings. Share typed reset states and exact period
-  conversion with explicit compact/full formatting. Give repeated safe scopes a non-identifying
-  ordinal where needed. Test equal durations, sub-hour and fractional-hour periods and a changed
-  reset label without JS logic changes.
-
 ## USE-010 - Invalid percentages are handled differently per provider
 
 **Defect hunt, usage.**
@@ -257,28 +205,6 @@ There is a second count race. Worker::registry_loaded extends any sources discov
 **Design hunt, usage.**
 
 Worker::apply_sources checks MAX_REMEMBERED_SOURCES on insert. registry_loaded extends with another independently capped set after discovery may already have inserted entries. registry::encode takes the first 64 in sorted order after filtering non-UTF-8, so the persisted winners can differ from memory. Worse, load rejects more than 64 KiB but encode has no byte bound. Enough long absolute paths produce a successful write that the same build will reject entirely next launch. Use one bounded collection with deterministic merge precedence and a serialized byte budget. Test a delayed load with overlapping and disjoint live discoveries and a round trip with long paths. Keep live discovery independent of persistence admission.
-
-## USE-012 - The strict time parser accepts malformed dates
-
-**Defect hunt, usage.**
-
-*The strict time parser guesses malformed dates*
-
-High confidence, low impact with well-formed providers. crates/shepr-usage/src/time.rs promises strict parsing. digits accepts any nonempty width, parse_rfc3339 accepts e.g. 2027-1-2T3:4:5Z, and parse_http_date discards everything before the first comma and space without checking a weekday. civil_to_epoch maps second 60 to 59 in any minute. A malformed scheduled_for can therefore produce a real Codex announcement countdown instead of failing the check. Validate the supported formats before conversion and make the leap-second policy explicit.
-
-**Hygiene hunt, usage.**
-
-- Usage time.rs says parsing is strict. parse_http_date accepts any weekday text before
-  comma-space, digits allows variable widths in both parsers, and civil_to_epoch maps second 60
-  to 59 on any date. A negative epoch is unknown, including a negative Codex exp, so an already
-  expired claim can become no known expiry. transport::retry_after discards numeric overflow
-  while clamping representable large values. Define and test the accepted grammar and separate
-  invalid or elapsed expiry from missing. Tests should cover bogus weekdays, field widths, leap
-  seconds, pre-epoch expiry and decimal overflow.
-
-**Design hunt, usage.**
-
-- shepr-usage/src/time.rs describes strict timestamp formats but digits accepts variable widths, civil_to_epoch clamps second 60 to 59, and parse_http_date ignores the weekday prefix. For example a one-digit month and hour are accepted for scheduled_for. This is a smaller parser contract mismatch. Decide the accepted grammar once in time.rs and test it there. I did not check what malformed inputs providers actually emit.
 
 ## USE-013 - The agy login copy assumes its grant does not rotate
 

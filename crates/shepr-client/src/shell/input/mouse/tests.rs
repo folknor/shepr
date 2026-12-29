@@ -2412,3 +2412,38 @@ fn a_press_in_a_gap_beside_the_junction_grabs_the_border_whose_line_it_is_on() {
         Some(PaneSurfaceSplitDirection::Horizontal)
     );
 }
+
+#[test]
+fn released_word_copy_survives_input_before_the_row_reply() {
+    for automatic in [false, true] {
+        let mut state = word_drag_state(automatic);
+        let initial = start_word_drag(&mut state);
+        word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 8);
+        if !automatic {
+            let copy = state.handle_input_bytes(b"\x03");
+            assert!(copy.requests.is_empty());
+            assert!(copy.actions.is_empty());
+        }
+        state.handle_input_bytes(b"x");
+        let actions = word_row_reply(&mut state, &initial, "alpha bravo charlie");
+        assert!(
+            matches!(&actions[..], [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.command, EndpointCommand::PaneSelectionRead(params)
+                if params.anchor.col == 6 && params.cursor.col == 10))
+        );
+        assert!(state.mouse_selection.selection.is_none());
+    }
+}
+
+#[test]
+fn retained_word_copies_when_the_row_arrives_before_ctrl_c() {
+    let mut state = word_drag_state(false);
+    let initial = start_word_drag(&mut state);
+    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 8);
+    assert!(word_row_reply(&mut state, &initial, "alpha bravo charlie").is_empty());
+    let copy = state.handle_input_bytes(b"\x03");
+    assert!(copy.requests.is_empty());
+    let copied = word_row_reply(&mut state, &word_read_id(&copy.actions), "bravo");
+    assert!(matches!(&copied[..], [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"bravo"));
+    assert!(state.mouse_selection.selection.is_none());
+}

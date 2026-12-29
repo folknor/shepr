@@ -115,12 +115,18 @@ async fn first_shell_surface_resizes_a_pane_that_entered_alternate_screen() {
     let mut render = PaneSurfaceReceiver::new(render);
     let initial_size = server.app.test_runtime(pane_id).current_size();
 
+    let mut request = shepr_mux::render_signal::RenderRequest::default();
+    request.pty_sources.insert(pane_id);
+    let preliminary = server.render_plan(false);
+    // The pane already has damage queued. A flip before collection joins
+    // that same batch without a second wake or a change to the view epoch.
     write_shared_test_pane(&mut server, pane_id, b"\x1b[?1049hALT");
-    // Output that flips the screen also raises the render signal, and the flip
-    // flag is only read on a plan made with that signal pending.
-    server.mark_view_changed();
-    let plan = server.render_plan(true);
-    server.render_pass(&plan, &HashSet::new());
+    let plan = server.plan_taken_batch(preliminary, &request);
+    assert_eq!(
+        server.app.test_runtime(pane_id).current_size(),
+        (initial_size.0, initial_size.1 + 1)
+    );
+    server.render_pass(&plan, &request.pty_sources);
 
     let surface = recv_pane_surface(&mut render, "first alternate-screen surface");
     assert!(surface.panes[0].alternate_screen_active);

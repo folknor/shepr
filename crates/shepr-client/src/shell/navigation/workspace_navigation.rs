@@ -250,15 +250,16 @@ impl ClientShellState {
 
     pub(in crate::shell) fn confirm_machine_restart(
         &self,
+        boot: shepr_launch::RestartBoot,
         endpoint_id: ClientEndpointId,
         outcome: &mut ClientShellInput,
     ) {
         // The question was asked for this state; a machine that left it while
         // the question was open restarts nothing.
-        if self.machine_entry_action(&endpoint_id) == Some(MachineAction::Restart) {
+        if self.machine_entry_action(&endpoint_id) == Some(MachineAction::Restart(boot)) {
             outcome
                 .actions
-                .push(ClientShellAction::RestartMachine(endpoint_id));
+                .push(ClientShellAction::RestartMachine(endpoint_id, boot));
         }
     }
 
@@ -277,7 +278,7 @@ impl ClientShellState {
                     .actions
                     .push(ClientShellAction::ConnectMachine(endpoint_id.clone()));
             }
-            Some(MachineAction::Restart) => self.open_confirm_restart_overlay(endpoint_id),
+            Some(MachineAction::Restart(_)) => self.open_confirm_restart_overlay(endpoint_id),
             Some(MachineAction::Retry) => {
                 outcome
                     .actions

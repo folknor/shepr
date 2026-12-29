@@ -808,8 +808,7 @@ impl PaneTerminal {
                     resolved_bg,
                     palette_overrides.as_ref(),
                 );
-                let symbol =
-                    terminal_buffer_symbol_into(&cell_view, basic.wide, &mut symbol_scratch);
+                let symbol = terminal_buffer_symbol_into(&cell_view, &basic, &mut symbol_scratch);
                 // A link that cannot be read (or a full link table) leaves the
                 // cell unlinked rather than failing the frame.
                 let hyperlink = if basic.has_hyperlink {

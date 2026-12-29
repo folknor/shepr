@@ -1,6 +1,6 @@
 //! The JSON API connection service: one request line per connection, answered
-//! on the connection thread for socket controls (`ping` and the stops) and by
-//! the app loop for everything else. The listener classifies a connection and
+//! on the connection thread for socket controls (`ping`, the stops and the
+//! check of an observed server) and by the app loop for everything else. The listener classifies a connection and
 //! hands it here with its admission slot; this module owns the request
 //! semantics, including the protocol-correct refusal of a connection over the
 //! limit.
@@ -147,7 +147,11 @@ pub(super) fn handle_connection(
     };
 
     let request_id = request.id.clone();
-    let method_traits = request.method.traits();
+    // The log names the operation, not the guard around it.
+    let method_traits = match &request.method {
+        crate::schema::Method::Observed(guarded) => guarded.operation.traits(),
+        method => method.traits(),
+    };
     crate::logging::api_request_started(&request_id, method_traits);
 
     let peer = || shepr_platform::ipc::peer_description(&stream);
@@ -262,6 +266,24 @@ fn route_request(
                 server_stop,
                 peer,
             );
+        }
+        MethodRoute::Socket(SocketMethod::Observed(expected)) => {
+            if expected.boot_id != *boot_id || !expected.build_id.is_this_build() || !gate.is_open()
+            {
+                return Route::Immediate(error_response_json(
+                    &id,
+                    crate::error::ApiErrorCode::InvalidRequest,
+                    "server changed or is starting".to_owned(),
+                ));
+            }
+            let MethodRoute::App(operation) = expected.operation.into_route() else {
+                return Route::Immediate(error_response_json(
+                    &id,
+                    crate::error::ApiErrorCode::InvalidRequest,
+                    "expected an app operation".to_owned(),
+                ));
+            };
+            operation
         }
         MethodRoute::App(method) => method,
     };
@@ -828,6 +850,40 @@ mod tests {
             app_requests.active_count(),
             crate::limits::MAX_APP_REQUESTS_IN_FLIGHT
         );
+    }
+
+    #[test]
+    fn replacement_rejects_observed_operation_before_dispatch() {
+        let wire = serde_json::to_string(&Request::server_summary().observed(this_boot()))
+            .expect("serialize guarded summary");
+        let mut request: Request = serde_json::from_str(&wire).expect("decode guarded summary");
+        let replacement = shepr_protocol::BootId::from_process_clock(
+            this_boot().process_id().wrapping_add(1),
+            Ok(Duration::ZERO),
+        );
+        let stop = running();
+        struct Ready;
+        impl super::super::client_protocol::ClientProtocolHandler for Ready {
+            fn serve(&self, _: LocalStream, _: ConnectionSlot, _: Instant) {
+                unreachable!()
+            }
+        }
+        let gate = ClientGate::default();
+        gate.open(Arc::new(Ready));
+        let route = |request| route_request(request, &stop, &replacement, &gate, &|| None);
+        assert!(matches!(route(request.clone()), Route::Immediate(_)));
+        let Method::Observed(params) = &mut request.method else {
+            panic!("expected observed request");
+        };
+        params.boot_id = replacement.clone();
+        if params.build_id.is_this_build() {
+            assert!(matches!(route(request.clone()), Route::App(_)));
+        }
+        let Method::Observed(params) = &mut request.method else {
+            panic!("expected observed request");
+        };
+        params.build_id = shepr_protocol::BuildIdentity::Unidentifiable;
+        assert!(matches!(route(request), Route::Immediate(_)));
     }
 
     #[test]

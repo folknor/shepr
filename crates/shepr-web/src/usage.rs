@@ -24,10 +24,11 @@ fn account(a: &Account) -> Value {
     let mut reason = None;
     if r.health == Health::Current {
         reason = r.missing_percent_reason();
-        for w in &r.windows {
-            let (label, left, reset) = limit(w, r.minute);
+        for (index, w) in r.windows.iter().enumerate() {
+            let detail = limit(r, index);
             windows.push(json!({
-                "label":label, "left":left, "reset":reset, "age":reply_age(w, r.minute)
+                "label":detail.name, "left":detail.left, "reset":detail.reset,
+                "age":reply_age(w, r.minute)
             }));
         }
     }
@@ -87,6 +88,7 @@ mod tests {
         assert!(row.get("identity").is_none());
         a.reading.minute = 25;
         let due = account(&a);
+        assert_eq!(due["reason"], "reset - awaiting update");
         assert!(due["windows"][0]["left"].is_null());
         assert_eq!(due["windows"][0]["reset"], "due");
         a.reading.health = Health::Stale;

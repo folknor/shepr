@@ -2304,12 +2304,29 @@ fn render_cells_to_symbols(terminal: &mut shepr_vt::Terminal) -> Vec<(shepr_vt::
     if let Some(row) = render_state.iter_rows().next() {
         for cells in row.cells() {
             let wide = cells.wide();
-            let symbol = terminal_buffer_symbol_into(&cells, wide, &mut symbol_scratch).to_string();
+            let symbol =
+                terminal_buffer_symbol_into(&cells, &cells.basic_data(), &mut symbol_scratch)
+                    .to_string();
             out.push((wide, symbol));
         }
     }
 
     out
+}
+
+#[test]
+fn conceal_blanks_display_symbols_at_their_grid_width() {
+    use shepr_vt::CellWide;
+    let mut terminal = shepr_vt::Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(10, 1),
+        shepr_core::scrollback::ScrollbackBudget::new(0),
+    );
+    terminal.write("\x1b[8ma\x1b[7m界\x1b[0mb".as_bytes());
+    let cells = render_cells_to_symbols(&mut terminal);
+    assert_eq!(cells[0], (CellWide::Narrow, " ".to_owned()));
+    assert_eq!(cells[1], (CellWide::Wide, "  ".to_owned()));
+    assert_eq!(cells[2], (CellWide::SpacerTail, String::new()));
+    assert_eq!(cells[3], (CellWide::Narrow, "b".to_owned()));
 }
 
 // The core lays out one codepoint per cell group (no grapheme clustering):

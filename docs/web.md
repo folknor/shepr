@@ -22,8 +22,8 @@ stale. When a session expires, Continue or New session releases a held
 order once. Leave that order on the server. Do not send it again.
 
 The browser keeps drafts in the open page. A reload discards them.
-After a lost response, check the transcript before acknowledging the
-warning. Never repeat an order with unknown delivery.
+The message box is locked from Send until the server answers. After a
+lost response, check the transcript before acknowledging the warning. Never repeat an order with unknown delivery.
 
 ## Dictation
 

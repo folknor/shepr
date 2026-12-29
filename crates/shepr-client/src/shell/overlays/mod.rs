@@ -187,7 +187,7 @@ pub(in crate::shell) enum OverlayCommand {
         return_to_navigate: bool,
     },
     /// The Restart question was answered yes; the overlay closes.
-    RestartMachine(ClientEndpointId),
+    RestartMachine(ClientEndpointId, shepr_launch::RestartBoot),
     GlobalMenu(GlobalMenuAction),
     ContextMenu {
         target: ContextMenuTarget,
@@ -607,9 +607,9 @@ impl ClientShellState {
                 }
                 outcome.repaint = true;
             }
-            OverlayCommand::RestartMachine(endpoint_id) => {
+            OverlayCommand::RestartMachine(endpoint_id, boot) => {
                 self.overlay = None;
-                self.confirm_machine_restart(endpoint_id, outcome);
+                self.confirm_machine_restart(boot, endpoint_id, outcome);
                 outcome.repaint = true;
             }
             OverlayCommand::GlobalMenu(action) => {
@@ -732,7 +732,12 @@ impl ClientShellState {
         &mut self,
         endpoint_id: &ClientEndpointId,
     ) {
+        let Some(super::MachineAction::Restart(boot)) = self.machine_entry_action(endpoint_id)
+        else {
+            return;
+        };
         self.overlay = Some(Overlay::ConfirmRestart(ConfirmRestartOverlay {
+            boot,
             opening: Opening::default(),
             endpoint_id: endpoint_id.clone(),
             label: endpoint_id
@@ -823,6 +828,7 @@ mod tests {
                 Overlay::ConfirmRestart(super::confirm_restart::ConfirmRestartOverlay {
                     opening: super::Opening::default(),
                     endpoint_id: crate::endpoint::ClientEndpointId::Local,
+                    boot: shepr_launch::RestartBoot::fixture(),
                     label: "build".to_owned(),
                     return_to_navigate: false,
                 }),

@@ -37,7 +37,8 @@ struct Chat {
     stream: String,
     draft: String,
     decision_revision: Option<usize>,
-    review_page: usize,
+    painted_session: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    review_page: std::cell::Cell<usize>,
     review_last: std::cell::Cell<usize>,
     painted_approval: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     caret: usize,
@@ -61,9 +62,16 @@ impl Chat {
     fn latest(&self) -> bool {
         self.end == self.summary.as_ref().map_or(0, |c| c.revision)
     }
+    fn invalidate_choices(&mut self) {
+        // Retire both canvas handles so an old frame cannot restore consent
+        // after reopening chat or replacing a conversation at the same revision.
+        self.painted_session = Default::default();
+        self.painted_approval = Default::default();
+    }
+
     fn clear_page(&mut self) {
         self.private_output = None;
-        self.painted_approval.set(None);
+        self.invalidate_choices();
         self.nav = navigation::Navigation::default();
         self.events.clear();
         self.times.clear();
@@ -103,8 +111,8 @@ impl Chat {
         }
         if self.end != end {
             self.private_output = None;
-            self.review_page = 0;
-            self.painted_approval.set(None);
+            self.review_page.set(0);
+            self.invalidate_choices();
             if self.end - self.events.len() != start {
                 self.expanded.clear();
             }
@@ -342,6 +350,10 @@ impl Master {
         }
         self.error = out.error;
         if self.runtime != out.runtime {
+            if self.runtime.expired != out.runtime.expired || self.runtime.held != out.runtime.held
+            {
+                t.painted_session.set(None);
+            }
             self.runtime = out.runtime;
             self.effort = out.effort;
             changed = true;
@@ -530,7 +542,7 @@ impl Master {
         text: &str,
         original: Option<&str>,
     ) -> bool {
-        let send = revision.is_some()
+        let mut send = revision.is_some()
             && self
                 .speech_target()
                 .is_some_and(|(current, rev)| current == id && rev == revision);
@@ -542,7 +554,11 @@ impl Master {
             && self.runtime.expired
             && let Some(new) = session::choice(heard)
         {
-            return self.choose_session(self.chat.end, new);
+            if self.choose_session(id, self.chat.end, new) {
+                return true;
+            }
+            // The choice was not on screen. Keep the words in the draft.
+            send = false;
         }
         // The draft becomes the decision, so it holds the words as heard.
         let (text, original) = if send && self.chat.state() == State::Blocked {
@@ -592,7 +608,8 @@ impl Master {
     }
     fn decide(&mut self, id: &str, revision: usize, approve: bool) -> bool {
         let t = &mut self.chat;
-        if t.id != id
+        if !self.open
+            || t.id != id
             || !t.latest()
             || t.end != revision
             || t.painted_approval.get() != Some(revision)
@@ -612,8 +629,8 @@ impl Master {
         self.send_at(None);
     }
 
-    fn send_at(&mut self, speech: Option<usize>) -> bool {
-        let chat = &mut self.chat;
+    fn prepare(&self, speech: Option<usize>) -> Result<Option<bool>, &'static str> {
+        let chat = &self.chat;
         if chat.summary.is_none()
             || (speech.is_none() && !chat.latest())
             || chat.submitted.is_some()
@@ -621,17 +638,40 @@ impl Master {
             || chat.draft.trim().is_empty()
             || !self.error.is_empty()
         {
-            return false;
+            return Err("");
         }
         if chat.state() == State::Blocked {
-            let Some(approve) = shepr_api::schema::master::decision(&chat.draft) else {
-                chat.warning = "Answer yes, ja, no or nei.".into();
-                return false;
-            };
+            let approve = shepr_api::schema::master::decision(&chat.draft)
+                .ok_or("Answer yes, ja, no or nei.")?;
             if chat.decision_revision != Some(chat.end) {
-                chat.warning = "The proposal changed. Clear the draft and answer again.".into();
+                return Err("The proposal changed. Clear the draft and answer again.");
+            }
+            if !self.open || !chat.latest() || chat.painted_approval.get() != Some(chat.end) {
+                return Err("Review the final page before answering.");
+            }
+            return Ok(Some(approve));
+        }
+        if self.runtime.held.is_some() {
+            return Err("Choose a session for the waiting message first.");
+        }
+        if chat.draft.len() > 16384 {
+            return Err("Shorten the message to 16384 bytes");
+        }
+        Ok(None)
+    }
+
+    fn send_at(&mut self, speech: Option<usize>) -> bool {
+        let decision = match self.prepare(speech) {
+            Ok(decision) => decision,
+            Err(reason) => {
+                if !reason.is_empty() {
+                    self.chat.warning = reason.into();
+                }
                 return false;
             }
+        };
+        let chat = &mut self.chat;
+        if let Some(approve) = decision {
             let id = chat.id.clone();
             let revision = chat.end;
             if !self.decide(&id, revision, approve) {
@@ -643,14 +683,6 @@ impl Master {
             chat.caret = 0;
             chat.reset_editor();
             return true;
-        }
-        if self.runtime.held.is_some() {
-            chat.warning = "Choose a session for the waiting message first.".into();
-            return false;
-        }
-        if chat.draft.len() > 16384 {
-            chat.warning = "Shorten the message to 16384 bytes".into();
-            return false;
         }
         let revision = speech.unwrap_or(chat.end);
         if self
@@ -689,8 +721,9 @@ impl Master {
                     && self.runtime.expired
                     && chat.latest() =>
             {
+                let id = chat.id.clone();
                 let revision = chat.end;
-                self.choose_session(revision, k.key == "2");
+                self.choose_session(&id, revision, k.key == "2");
             }
             "pageup" | "pagedown" if chat.state() == State::Blocked => {
                 chat.turn_page(k.key == "pagedown");
@@ -744,6 +777,7 @@ impl Desktop {
             self.voice.leave_pane();
             self.menus = Default::default();
         }
+        self.master.chat.invalidate_choices();
         self.master.open = open;
         self.master.refresh();
         self.marked.clear();
@@ -1042,6 +1076,37 @@ mod tests {
     }
 
     #[test]
+    fn old_canvas_cannot_authorize_a_reopened_view() {
+        let mut chat = Chat::default();
+        let session = std::rc::Rc::clone(&chat.painted_session);
+        let review = std::rc::Rc::clone(&chat.painted_approval);
+        chat.invalidate_choices();
+        session.set(Some(0));
+        review.set(Some(0));
+        assert_eq!(chat.painted_session.get(), None);
+        assert_eq!(chat.painted_approval.get(), None);
+    }
+
+    #[test]
+    fn send_readiness_requires_a_current_answer_and_visible_review() {
+        let mut m = master();
+        m.chat.summary.as_mut().expect("summary").state = State::Blocked;
+        m.chat.painted_approval.set(Some(0));
+        m.chat.insert("maybe");
+        assert!(m.prepare(None).is_err());
+        m.chat.draft = "ja".into();
+        assert_eq!(m.prepare(None), Ok(Some(true)));
+        m.chat.painted_approval.set(None);
+        assert!(m.prepare(None).is_err());
+        m.chat.painted_approval.set(Some(0));
+        m.chat.decision_revision = Some(1);
+        assert!(m.prepare(None).is_err());
+        m.chat.summary.as_mut().expect("summary").state = State::Idle;
+        m.chat.draft = "x".repeat(16385);
+        assert!(m.prepare(None).is_err());
+    }
+
+    #[test]
     fn decision_needs_the_same_generation_and_current_revision() {
         let mut m = master();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1128,6 +1193,18 @@ mod expiry_tests {
     }
 
     #[test]
+    fn a_spoken_choice_that_was_not_on_screen_stays_in_the_draft() {
+        let mut m = super::tests::master();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        m.tx = tx;
+        m.runtime.expired = true;
+        let (id, rev) = m.speech_target().expect("target");
+        assert!(!m.speech(&id, rev, "continue"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(m.chat.draft, "continue");
+    }
+
+    #[test]
     fn expiry_during_typing_or_speech_keeps_the_message_and_sends_one_choice() {
         for speech in [true, false] {
             let mut m = super::tests::master();
@@ -1147,8 +1224,9 @@ mod expiry_tests {
             m.chat.pending = false;
             m.chat.submitted = None;
             m.runtime.held = Some("hello".into());
+            m.chat.painted_session.set(rev);
             assert!(m.speech_with_original(&id, rev, "new session", Some("Fortsett.")));
-            assert!(!m.choose_session(0, false));
+            assert!(!m.choose_session(&id, 0, false));
             assert!(matches!(
                 rx.try_recv(),
                 Ok(Command::Session { new: false, .. })

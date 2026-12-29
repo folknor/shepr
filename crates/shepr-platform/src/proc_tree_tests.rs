@@ -344,6 +344,18 @@ fn stat_record(pid: u32, state: char, pgrp: u32, session: u32, tpgid: u32) -> Pr
 }
 
 #[test]
+fn finished_leader_and_members_leave_only_live_group_members() {
+    let members = [(30, 'Z'), (31, 'S'), (32, 'X')]
+        .into_iter()
+        .filter_map(|(pid, state)| {
+            live_process_fields(stat_record(pid, state, 30, 10, 30))?;
+            Some(pid)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(members, vec![31]);
+}
+
+#[test]
 fn background_means_same_session_outside_the_shell_and_foreground_groups() {
     // The shell leads group 10 in session 10; the terminal's foreground is 30.
     let shell = stat_record(10, 'S', 10, 10, 30);
@@ -416,6 +428,25 @@ fn remote_memory_reads_reject_dead_and_uninterruptible_states() {
 
 #[test]
 fn process_argv_refuses_empty_and_oversized_input() {
+    assert_eq!(
+        parse_process_argv(b"\0claude\0"),
+        Some(vec![String::new(), "claude".to_owned()])
+    );
+    for bytes in [b"sh\0-c\0\0codex\0".as_slice(), b"sh\0-c\0\0codex"] {
+        assert_eq!(
+            parse_process_argv(bytes),
+            Some(vec![
+                "sh".into(),
+                "-c".into(),
+                String::new(),
+                "codex".into()
+            ])
+        );
+    }
+    assert_eq!(
+        parse_process_argv(b"node\0\0"),
+        Some(vec!["node".to_owned(), String::new()])
+    );
     assert_eq!(parse_process_argv(&[]), None);
     assert_eq!(parse_process_argv(&[0, 0]), None);
     let oversized = vec![b'a'; PROCESS_CMDLINE_BYTE_LIMIT + 1];

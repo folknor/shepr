@@ -463,3 +463,53 @@ fn pairing_a_waiting_baseline_runs_the_selection_and_copy_mode_effects() {
         shepr_term::AbsRow(0)
     );
 }
+
+#[test]
+fn row_patch_invalidates_a_pending_word_read_before_any_highlight() {
+    let mut s = state();
+    s.compose(106, 20).expect("terminal frame");
+    let hit = s.pane_hits()[0].clone();
+    let mut input = ClientShellInput::default();
+    s.request_word_selection(&hit, hit.scroll.expect("scroll"), 0, 0, &mut input);
+    assert!(s.mouse_selection.word_gesture.is_some());
+    assert!(s.mouse_selection.selection.is_none());
+    let mut p = changed_patch(s.pane_surface().expect("paired"), "X");
+    p.panes[0].content_revision.advance();
+    let generation = s
+        .endpoints
+        .active
+        .generation()
+        .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST);
+    assert!(matches!(
+        s.apply_pane_surface_patch_from(&p, generation),
+        ClientPaneSurfacePatchOutcome::Applied(PatchPresentation::Rows(_))
+    ));
+    assert!(s.mouse_selection.word_gesture.is_none());
+}
+
+#[test]
+fn held_patch_refreshes_copy_history_while_master_is_open() {
+    let mut s = state();
+    s.compose(106, 20).expect("terminal frame");
+    let mut input = ClientShellInput::default();
+    assert!(s.enter_copy_mode(&mut input));
+    s.open_master(&mut input);
+    let mut p = changed_patch(s.pane_surface().expect("paired"), "X");
+    let scroll = p.panes[0].scroll.expect("scroll");
+    p.panes[0].scroll = Some(shepr_term::ScrollMetrics::new(
+        scroll.offset_from_bottom,
+        scroll.max_offset_from_bottom,
+        scroll.viewport_rows,
+        shepr_term::AbsRow(100),
+    ));
+    let generation = s
+        .endpoints
+        .active
+        .generation()
+        .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST);
+    assert!(matches!(
+        s.apply_pane_surface_patch_from(&p, generation),
+        ClientPaneSurfacePatchOutcome::Applied(PatchPresentation::Held)
+    ));
+    assert!(s.copy.as_ref().expect("copy").cursor.row >= shepr_term::AbsRow(100));
+}

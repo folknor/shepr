@@ -117,6 +117,28 @@ impl Request {
     }
 }
 
+/// A distinct method keeps an older server from ignoring the observation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedApp {
+    pub build_id: shepr_protocol::BuildIdentity,
+    pub boot_id: shepr_protocol::BootId,
+    pub operation: Method,
+}
+
+impl Request {
+    pub fn observed(self, boot_id: shepr_protocol::BootId) -> Self {
+        Self {
+            id: self.id,
+            method: Method::Observed(Box::new(ObservedApp {
+                build_id: shepr_protocol::BuildIdentity::for_this_build(),
+                boot_id,
+                operation: self.method,
+            })),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for Request {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -249,8 +271,8 @@ pub struct MethodTraits {
 }
 
 /// A request the app loop answers: the socket thread answers `ping`,
-/// `server.stop` and `server.stop_if_boot` itself and hands every other method
-/// to the app as this.
+/// `server.stop` and `server.stop_if_boot` itself and checks any observation
+/// before handing the inner operation to the app.
 /// Not a wire type; the socket thread builds it from a decoded [`Request`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppRequest {
@@ -397,6 +419,10 @@ macro_rules! define_methods {
 // the strict routes covered together in `schema/tests.rs`.
 define_methods! {
     socket {
+        Observed(Box<ObservedApp>) => "server.observed" {
+            mutates_ui: false,
+            routine: false,
+        };
         Ping(PingParams) => "ping" {
             mutates_ui: false,
             routine: false,

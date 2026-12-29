@@ -111,11 +111,6 @@ impl HostShutdownCheckpoint {
         *self = Self::Idle;
     }
 
-    #[cfg(test)]
-    pub(super) fn finished_unsaved(&self) -> bool {
-        matches!(self, Self::Unsaved)
-    }
-
     /// [`Self::failed_with_config`] under the default save policy.
     #[cfg(test)]
     pub(super) fn failed(&mut self, now: Instant) -> bool {
@@ -136,7 +131,7 @@ mod tests {
         host.saved();
         assert!(!host.request());
         assert!(host.is_finished());
-        assert!(!host.finished_unsaved());
+        assert_eq!(host.take_result(), Some(HostCheckpointOutcome::Saved));
     }
     #[test]
     fn the_failure_limit_finishes_unsaved_after_retries() {
@@ -151,9 +146,10 @@ mod tests {
             );
         }
         assert!(host.failed(now));
-        assert!(host.finished_unsaved());
+        assert!(host.is_finished());
         assert_eq!(host.retry_at(), None);
         assert!(!host.request());
+        assert_eq!(host.take_result(), Some(HostCheckpointOutcome::Unsaved));
     }
     #[test]
     fn a_result_is_taken_once() {

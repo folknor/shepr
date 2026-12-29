@@ -104,6 +104,15 @@ impl ApiClient {
         request: &Request,
         deadline: Instant,
     ) -> Result<serde_json::Value, ApiClientDeadlineError> {
+        self.request_value_bounded(request, deadline, None)
+    }
+
+    fn request_value_bounded(
+        &self,
+        request: &Request,
+        deadline: Instant,
+        response_cap: Option<Duration>,
+    ) -> Result<serde_json::Value, ApiClientDeadlineError> {
         // clock-io-ok: the connect is bounded by what is left of the deadline.
         let connect_timeout = deadline
             .saturating_duration_since(Instant::now())
@@ -117,7 +126,13 @@ impl ApiClient {
         let stream = self
             .connect(connect_timeout)
             .map_err(ApiClientDeadlineError::Connect)?;
-        request_value_on_stream_until(request, stream, deadline)
+        let end = match response_cap {
+            Some(cap) => {
+                deadline.min(deadline_after(cap).map_err(ApiClientDeadlineError::Connect)?)
+            }
+            None => deadline,
+        };
+        request_value_on_stream_until(request, stream, end)
     }
 
     /// [`Self::request_value_until`], decoded into a success or the server's
@@ -129,6 +144,18 @@ impl ApiClient {
     ) -> Result<SuccessResponse, ApiClientDeadlineError> {
         let value = self.request_value_until(request, deadline)?;
         parse_response_value(value).map_err(ApiClientDeadlineError::Request)
+    }
+
+    /// A poll shares the wait deadline and keeps the ordinary response cap.
+    pub fn poll_until(
+        &self,
+        request: &Request,
+        deadline: Instant,
+    ) -> Result<SuccessResponse, ApiClientError> {
+        let value = self
+            .request_value_bounded(request, deadline, Some(ORDINARY_RESPONSE_TIMEOUT))
+            .map_err(ApiClientDeadlineError::into_client_error)?;
+        parse_response_value(value)
     }
 
     /// Asks the server for its identity and readiness within one status window.
@@ -147,9 +174,10 @@ impl ApiClient {
     /// Only a server of this build knows the method.
     pub fn server_summary_until(
         &self,
+        boot_id: shepr_protocol::BootId,
         deadline: Instant,
     ) -> Result<ServerSummary, ApiClientDeadlineError> {
-        let request = Request::server_summary();
+        let request = Request::server_summary().observed(boot_id);
         let response = self.request_until(&request, deadline)?;
         match response.result {
             ResponseResult::ServerSummary {
@@ -277,7 +305,8 @@ pub enum ApiClientDeadlineError {
 }
 
 impl ApiClientDeadlineError {
-    fn into_client_error(self) -> ApiClientError {
+    /// Collapse connection and response failures for callers with one error path.
+    pub fn into_client_error(self) -> ApiClientError {
         match self {
             Self::Connect(error) => ApiClientError::Io(error),
             Self::Request(error) => error,

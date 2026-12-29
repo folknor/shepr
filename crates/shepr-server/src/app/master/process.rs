@@ -185,6 +185,9 @@ pub(super) fn prepare(
     let mut command = child(location, shepr_platform::launch_executable()?);
     command.arg(crate::claude::MASTER);
     if let Some(id) = resume {
+        if !valid_session(id) {
+            return Err(io::Error::other("Invalid Claude session id"));
+        }
         command.arg("--resume").arg(id);
     }
     if let Some(model) = &location.model {
@@ -226,23 +229,40 @@ pub(super) struct Call {
     pub id: Option<String>,
     pub compacted: bool,
     pub refused: bool,
+    pub missing_result: bool,
     pub replayed: bool,
     pub finished: bool,
 }
 
-fn refused(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    [
-        "no conversation found",
-        "session not found",
-        "failed to resume",
-        "could not resume",
-        "cannot resume",
-        "unable to resume",
-        "no session found",
-    ]
-    .iter()
-    .any(|msg| error.contains(msg))
+// Claude Code has one fixed sentence for a conversation it does not hold.
+// Its other resume failures ("Failed to resume session" and the like) can be
+// a passing read fault, so they stop the turn. Starting fresh on one of them
+// would abandon a conversation that still exists. A reworded sentence stops
+// the turn too, and the owner can then choose New session.
+fn missing_session(message: &str, id: &str) -> bool {
+    let text = message.trim();
+    text.strip_prefix("Error: ").unwrap_or(text)
+        == format!("No conversation found with session ID: {id}")
+}
+
+// With stream-json output Claude writes a startup failure as a zeroed result
+// whose errors hold the sentence. The row can carry the id of the process
+// instead of the requested one, so the sentence itself has to name the request.
+fn refused_resume(row: &Value, id: &str) -> bool {
+    let names = |text: &Value| text.as_str().is_some_and(|text| missing_session(text, id));
+    row["type"] == "result"
+        && row["is_error"] == true
+        && match row["errors"].as_array() {
+            Some(errors) if !errors.is_empty() => errors.iter().all(names),
+            _ => names(&row["result"]),
+        }
+}
+
+fn valid_session(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
 pub(super) async fn claude(
@@ -313,11 +333,16 @@ async fn exchange(
             .await?;
         tokio::io::copy(&mut stream, &mut tokio::io::sink()).await
     };
-    let (result, _) = tokio::join!(
+    let mut empty = false;
+    let (result, drained) = tokio::join!(
         async {
-            stdin.write_all(format!("{input}\n").as_bytes()).await?;
-            response(
-                stdout,
+            // Claude can refuse a resume and exit before it reads the order.
+            // Read its answer even when the write fails, or that is lost.
+            let written = stdin.write_all(format!("{input}\n").as_bytes()).await;
+            let mut stream = BufReader::new(stdout);
+            empty = stream.fill_buf().await?.is_empty();
+            let reply = response(
+                stream,
                 &context,
                 draft,
                 report.clone(),
@@ -331,12 +356,22 @@ async fn exchange(
                     }
                 },
             )
-            .await
+            .await;
+            written?;
+            reply
         },
         read_errors
     );
-    let success = child.wait().await?.success();
-    if resume.is_some() && !success && refused(&String::from_utf8_lossy(&errors)) {
+    let status = child.wait().await?;
+    let success = status.success();
+    drained?;
+    let diagnostic = String::from_utf8_lossy(&errors);
+    let missing = report.borrow().missing_result;
+    if let Some(id) = resume
+        && status.code().is_some()
+        && (missing
+            || (empty && !success && diagnostic.lines().any(|line| missing_session(line, id))))
+    {
         report.send_modify(|r| r.refused = true);
     }
     if !success {
@@ -394,6 +429,7 @@ async fn response(
     let mut line = String::new();
     let mut answer = None;
     let mut replayed = false;
+    let requested = report.borrow().id.clone();
     loop {
         line.clear();
         if (&mut reader)
@@ -409,17 +445,21 @@ async fn response(
         }
         let row: Value =
             serde_json::from_str(&line).map_err(|_| io::Error::other("invalid model event"))?;
-        if row["type"] == "result"
-            && row["is_error"] == true
+        if let Some(id) = &requested
             && !replayed
-            && (row["errors"]
-                .as_array()
-                .is_some_and(|items| items.iter().filter_map(Value::as_str).any(refused))
-                || row["result"].as_str().is_some_and(refused))
+            && refused_resume(&row, id)
         {
-            report.send_modify(|r| r.refused = true);
+            drop(stdin.take());
+            // Claude exits after this row. Anything more makes it ambiguous.
+            if reader.fill_buf().await?.is_empty() {
+                report.send_modify(|r| r.missing_result = true);
+            }
+            return Err(io::Error::other("Claude refused resume"));
         }
         if let Some(id) = row["session_id"].as_str().filter(|id| !id.is_empty()) {
+            if !valid_session(id) {
+                return Err(io::Error::other("Invalid Claude session id"));
+            }
             if report
                 .borrow()
                 .id
@@ -834,6 +874,58 @@ mod tests {
         assert!(INSTRUCTIONS.contains("Always respond in English"));
         assert!(INSTRUCTIONS.contains("task in their language"));
         assert!(INSTRUCTIONS.contains("Never substitute another machine"));
+    }
+
+    #[tokio::test]
+    async fn refusal_requires_the_requested_conversation_before_replay() {
+        assert!(!valid_session("--help"));
+        let missing = "No conversation found with session ID: native";
+        let zeroed = |errors: Value| {
+            json!({"type":"result","subtype":"error_during_execution","session_id":"fresh",
+                "is_error":true,"num_turns":0,"errors":errors})
+        };
+        let flat = |message: &str| json!({"type":"result","session_id":"native","is_error":true,"result":message});
+        let replay = json!({"type":"user","isReplay":true,"message":{"content":"order"}});
+        for (rows, expected) in [
+            (vec![zeroed(json!([missing]))], true),
+            (vec![flat(missing)], true),
+            (
+                vec![zeroed(json!([missing, "Failed to resume session"]))],
+                false,
+            ),
+            (
+                vec![zeroed(json!([
+                    "No conversation found with session ID: other"
+                ]))],
+                false,
+            ),
+            (
+                vec![zeroed(json!([
+                    "Failed to resume session: temporary I/O error"
+                ]))],
+                false,
+            ),
+            (vec![flat("session not found")], false),
+            (vec![flat("Samtalen finnes ikke")], false),
+            (vec![replay.clone(), zeroed(json!([missing]))], false),
+            (vec![zeroed(json!([missing])), replay], false),
+        ] {
+            let stream = rows
+                .iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>();
+            let (draft, _) = watch::channel(String::new());
+            let (report, status) = watch::channel(Call {
+                id: Some("native".into()),
+                ..Default::default()
+            });
+            assert!(
+                response(stream.as_bytes(), "order", draft, report, None, |_| {})
+                    .await
+                    .is_err()
+            );
+            assert_eq!(status.borrow().missing_result, expected);
+        }
     }
 
     #[tokio::test]

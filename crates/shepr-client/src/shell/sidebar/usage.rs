@@ -500,7 +500,7 @@ mod tests {
         codex.windows[0].remaining_percent = None;
         assert_eq!(
             planned(&[("a", &[checking, codex])], 24, 3),
-            ["Codex||+1", "81%|week|2h", "+1 accounts||"]
+            ["Codex||+1", "81%|week #2|2h", "+1 accounts||"]
         );
     }
 

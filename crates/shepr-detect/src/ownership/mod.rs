@@ -212,8 +212,8 @@ pub use crate::limits::{REPLACEMENT_START_EXIT_WINDOW, REPLACEMENT_START_PRESENC
 /// as it would have been had it arrived after the exit. A nested run leaves
 /// the foreground process alone, so no exit follows and it is never admitted.
 ///
-/// Anything else discards it: another start from its source (which supersedes
-/// it, held or not), a detector observation of another agent, a second exit,
+/// Anything else discards it: a newer admitted start from its source
+/// (held or not), a detector observation of another agent, a second exit,
 /// a window running out, a restored identity, or the pane's ending.
 ///
 /// Two outcomes remain. A nested start followed, within the windows, by the

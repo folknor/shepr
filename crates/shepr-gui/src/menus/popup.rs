@@ -67,7 +67,7 @@ impl Desktop {
         if let Some(action) = state.and_then(MachineState::action) {
             let label = match state {
                 Some(MachineState::NeedsLogin) => "Log in",
-                Some(MachineState::DifferentBuild) => "Restart server",
+                Some(MachineState::Foreign(_)) => "Restart server",
                 Some(MachineState::HostKey) => "Check host key",
                 _ => "Connect",
             };

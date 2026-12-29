@@ -158,6 +158,48 @@ async function step(spec) {
                     setTimeout(() => source.connect(node), 150);
                 }
             }, arg);
+        case "read-race":
+            await page.waitForFunction(() => !document.getElementById("send").disabled);
+            await page.evaluate(mode => {
+                const draft = document.getElementById("draft");
+                const original = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(data) {
+                    const msg = JSON.parse(data);
+                    if (msg.op === "poll") {
+                        window.resumed = true;
+                        WebSocket.prototype.send = original;
+                    }
+                    if (msg.op === "earlier") {
+                        // A socket never replies from inside send(): the page
+                        // must first record that the read is outstanding.
+                        const reply = fields => this.dispatchEvent(new MessageEvent("message", {
+                            data: JSON.stringify({...msg, ...fields})
+                        }));
+                        setTimeout(() => {
+                            if (mode === "error") return reply({type:"error", error:"Bad read"});
+                            document.getElementById("send").click();
+                            reply({type:"offline", error:"Read failed"});
+                            window.frozen = draft.readOnly;
+                        }, 0);
+                        return;
+                    }
+                    original.call(this, data);
+                };
+                const older = document.getElementById("older");
+                if (mode === "buffer") {
+                    Object.defineProperty(WebSocket.prototype, "bufferedAmount",
+                        {configurable:true, value:200000});
+                    older.click();
+                    delete WebSocket.prototype.bufferedAmount;
+                } else older.click();
+            }, arg);
+            await page.waitForFunction(() => window.resumed);
+            if (arg === "send") {
+                await page.waitForFunction(() => window.frozen && !document.getElementById("draft").value);
+            } else {
+                await page.waitForFunction(() => !document.getElementById("send").disabled);
+            }
+            return;
         case "drop":
             return page.evaluate(type => { window.dropReply = type; }, arg);
         case "dropped":

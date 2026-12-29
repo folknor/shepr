@@ -551,7 +551,7 @@ impl Desktop {
                             })
                             .child(match m.state {
                                 Some(MachineState::NeedsLogin) => "Log in",
-                                Some(MachineState::DifferentBuild) => "Restart",
+                                Some(MachineState::Foreign(_)) => "Restart",
                                 Some(state) => state.label(),
                                 None if m.target.is_some() => "Online",
                                 None => "Offline",

@@ -1,5 +1,6 @@
 //! Only allowlisted dimensions leave the worker's host. In particular,
 //! provider labels, raw ids, generations and credential paths stay private.
+use crate::limits::USAGE_STALE_SECONDS;
 use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
 use shepr_usage::{
     AccountView, Availability, CodexGroupId, EndpointHealth, FailureClass, Measurement,
@@ -220,7 +221,57 @@ fn source_health(source: &SourceView) -> Health {
     }
 }
 
-fn account(a: &AccountView, minute: u64, sources: &[SourceView]) -> Reading {
+/// Keep the wire clock in whole minutes. Anchor each countdown to that
+/// clock only after subtracting the actual time. The cache keeps absolute
+/// deadlines so each projection can start afresh after a wall-clock jump.
+pub(super) fn project_clocks(readings: &mut [Reading], now: SystemTime) -> Option<Duration> {
+    let seconds = epoch(now)?;
+    let mut next = None;
+    let mut wake = |at: u64| {
+        if let Some(time) = UNIX_EPOCH.checked_add(Duration::from_secs(at))
+            && let Ok(delay) = time.duration_since(now)
+            && !delay.is_zero()
+        {
+            next = Some(next.map_or(delay, |old: Duration| old.min(delay)));
+        }
+    };
+    for reading in readings {
+        if reading.health == Health::Current
+            && let Some(at) = reading.observed_at
+            && reading.windows.iter().all(|w| w.reply_at.is_none())
+        {
+            wake(at.saturating_add(USAGE_STALE_SECONDS));
+        }
+        for window in &mut reading.windows {
+            let Some(reset) = window.reset_at else {
+                continue;
+            };
+            let left = reset.saturating_sub(seconds);
+            // Whole minutes keep the reading equal until its text changes.
+            // Anything finer would republish the shell on every poll.
+            window.reset_at = Some(
+                (seconds / 60)
+                    .saturating_add(left.div_ceil(60))
+                    .saturating_mul(60),
+            );
+            if left == 0 {
+                window.remaining_percent = None;
+            } else {
+                // Count backwards from reset in whole minutes to
+                // find the first boundary strictly after now.
+                let until_change = (left - 1) % 60 + 1;
+                wake(seconds + until_change);
+            }
+        }
+    }
+    next
+}
+
+fn stale(observed: Option<u64>, now: u64) -> bool {
+    observed.is_none_or(|at| now.saturating_sub(at) >= USAGE_STALE_SECONDS)
+}
+
+fn account(a: &AccountView, now: u64, sources: &[SourceView]) -> Reading {
     let observed_at = a.measurement.as_ref().and_then(|m| epoch(m.observed_at()));
     let health = match a.usage {
         _ if !a.has_usable_credential => sources
@@ -232,19 +283,13 @@ fn account(a: &AccountView, minute: u64, sources: &[SourceView]) -> Reading {
         EndpointHealth::Pending => Health::Pending,
         EndpointHealth::Failing { failure, .. } => failure_health(failure),
         EndpointHealth::Throttled { .. } => Health::Throttled,
-        EndpointHealth::Ok { .. }
-            if observed_at.is_none_or(|at| {
-                minute.saturating_sub(at / 60) >= crate::limits::USAGE_STALE_MINUTES
-            }) =>
-        {
-            Health::Stale
-        }
+        EndpointHealth::Ok { .. } if stale(observed_at, now) => Health::Stale,
         EndpointHealth::Ok { .. } => Health::Current,
     };
     let mut windows = a.measurement.as_ref().map_or_else(Vec::new, windows);
     windows.sort_by_key(|w| (w.scope != Scope::Main, w.seconds));
     for window in &mut windows {
-        if window.reset_at.is_some_and(|at| at <= minute * 60) {
+        if window.reset_at.is_some_and(|at| at <= now) {
             window.remaining_percent = None;
         }
     }
@@ -253,7 +298,7 @@ fn account(a: &AccountView, minute: u64, sources: &[SourceView]) -> Reading {
         identity: a.key.fingerprint(),
         health,
         observed_at,
-        minute,
+        minute: now / 60,
         windows,
     }
 }
@@ -277,7 +322,8 @@ pub(super) static WORKER_FAILED: [Reading; 3] = [
 
 pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime) -> Reading {
     use shepr_usage::agy::{Family, Problem};
-    let minute = epoch(now).unwrap_or_default() / 60;
+    let seconds = epoch(now).unwrap_or_default();
+    let minute = seconds / 60;
     let Some(worker) = worker else {
         return unavailable(Provider::Agy, Health::WorkerFailed, minute);
     };
@@ -302,8 +348,6 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
         }
     };
     let observed_at = epoch(sample.at);
-    let stale = observed_at
-        .is_none_or(|at| minute.saturating_sub(at / 60) >= crate::limits::USAGE_STALE_MINUTES);
     let windows = sample
         .buckets
         .iter()
@@ -319,14 +363,14 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
                 seconds: b.seconds,
                 reset_at,
                 remaining_percent: remaining(Some(100. - b.remaining))
-                    .filter(|_| reset_at.is_none_or(|at| at > minute * 60)),
+                    .filter(|_| reset_at.is_none_or(|at| at > seconds)),
             }
         })
         .collect();
     Reading {
         provider: Provider::Agy,
         identity: sample.identity,
-        health: if stale {
+        health: if stale(observed_at, seconds) {
             Health::Stale
         } else {
             Health::Current
@@ -342,14 +386,15 @@ pub(super) fn project(
     now: SystemTime,
     replies: Option<&ReplyLimits>,
 ) -> Vec<Reading> {
-    let minute = epoch(now).unwrap_or_default() / 60;
+    let seconds = epoch(now).unwrap_or_default();
+    let minute = seconds / 60;
     // A previous login's cached sample no longer describes this host.
     let mut readings: Vec<_> = snapshot
         .accounts
         .iter()
         .filter(|a| !a.sources.is_empty())
         .map(|a| {
-            let mut reading = account(a, minute, &snapshot.sources);
+            let mut reading = account(a, seconds, &snapshot.sources);
             if a.has_usable_credential
                 && a.identity_problem == Some(shepr_usage::IdentityProblem::ExternalToken)
                 && let shepr_usage::AccountKey::Unresolved { generation, .. } = a.key
@@ -357,8 +402,7 @@ pub(super) fn project(
                 let Some(replies) = replies else {
                     return unavailable(reading.provider, Health::NoReplySource, minute);
                 };
-                reading.windows =
-                    replies.windows(generation.local_digest(), epoch(now).unwrap_or_default());
+                reading.windows = replies.windows(generation.local_digest(), seconds);
                 reading.observed_at = reading.windows.iter().filter_map(|w| w.reply_at).max();
                 reading.health = if reading.windows.is_empty() {
                     Health::AwaitingReply
@@ -598,24 +642,60 @@ mod tests {
             sources: vec![],
             identity_problem: None,
         };
-        let r = account(&a, 10, &[]);
+        let r = account(&a, 600, &[]);
         assert!(r.identity.is_some());
         assert!(!format!("{r:?}").contains(private));
         assert_eq!(r.windows[0].remaining_percent, Some(81));
         assert_eq!(r.windows[0].seconds, Some(604800));
         assert_eq!(r.windows[0].reset_at, Some(720));
-        let reset = account(&a, 12, &[]);
+        assert_eq!(account(&a, 719, &[]).windows[0].remaining_percent, Some(81));
+        assert_eq!(account(&a, 720, &[]).windows[0].remaining_percent, None);
+        assert!(!stale(Some(659), 659 + USAGE_STALE_SECONDS - 1));
+        assert!(stale(Some(659), 659 + USAGE_STALE_SECONDS));
+        assert!(!stale(Some(659), 500));
+        let mut early = account(&a, 650, &[]);
+        early.windows[0].reset_at = Some(651);
+        let delay = project_clocks(
+            std::slice::from_mut(&mut early),
+            UNIX_EPOCH + Duration::from_secs(650),
+        );
+        assert_eq!(delay, Some(Duration::from_secs(1)));
+        assert_eq!(early.windows[0].remaining_minutes(early.minute), Some(1));
+        assert_eq!(early.windows[0].left(early.minute), Some(81));
+        let projected = |now: u64| {
+            let mut reading = account(&a, now, &[]);
+            reading.windows[0].reset_at = Some(1000);
+            project_clocks(
+                std::slice::from_mut(&mut reading),
+                UNIX_EPOCH + Duration::from_secs(now),
+            );
+            reading
+        };
+        // 1000 is 40 seconds past a minute, so the text changes at 640 and 700.
+        assert_eq!(projected(641), projected(655));
+        assert_ne!(projected(639), projected(640));
+        let mut reset = account(&a, 750, &[]);
+        reset.windows[0].reset_at = Some(721);
+        reset.windows[0].remaining_percent = Some(3);
+        let next = project_clocks(
+            std::slice::from_mut(&mut reset),
+            UNIX_EPOCH + Duration::from_secs(750),
+        );
+        assert_eq!(
+            next,
+            Some(Duration::from_secs(600 + USAGE_STALE_SECONDS - 750))
+        );
         assert_eq!(reset.windows[0].remaining_percent, None);
         assert_eq!(
             reset.missing_percent_reason(),
             Some("reset - awaiting update")
         );
-        assert_eq!(account(&a, 30, &[]).health, Health::Stale);
+        assert_eq!(account(&a, 1800, &[]).health, Health::Stale);
         a.key = AccountKey::Codex {
             principal: private.into(),
             account_id: "another".into(),
         };
-        assert_ne!(account(&a, 10, &[]).identity, r.identity);
+        assert_ne!(account(&a, 600, &[]).identity, r.identity);
         assert_eq!(remaining(None), None);
         assert_eq!(remaining(Some(-1.0)), None);
         assert_eq!(remaining(Some(101.0)), None);

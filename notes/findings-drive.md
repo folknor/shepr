@@ -18,59 +18,11 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## DRV-001 - A build or boot check can pass against a different server than the one that acts
+## DRV-061 - A receiver of another build is reported as unknown delivery
 
-**Defect hunt, drive-api.**
-
-*The build check can succeed against a different server than the one executing the command*
-
-High impact, high confidence in the race. Execution requires a replacement that understands the request shape.
-
-`docs/drive.md` requires matching builds. In `src/cli/drive.rs::local`, ping checks the build and startup flags. `ApiClient::request` then opens a new connection to the socket path. Suspend the caller after ping, replace the server with a different build, then resume. A compatible-looking drive.start can launch on the replacement. The observed boot and build are absent from the request. In `crates/shepr-api/src/server/api_service.rs::route_request`, ordinary methods check stopping only. Even a replacement still restoring can queue the request. Only read checks the boot afterwards, too late for a mutation. A fresh offer normally protects prompt against replacement, but start has no equivalent guard.
-
-The same split occurs in `src/cli.rs::send_request` for live detection and `src/cli/status.rs::print_full_status` for summary. Status can combine boot A's identity with boot B's counts. Keep the small cross-build controls unchanged. Bind ordinary requests to the expected boot and build at admission, using a request form older builds reject. Test replacement between probe and request.
-
-**Defect hunt, client-remote.**
-
-*Drive checks the build of an earlier process*
-
-High confidence in the missing binding, conditional on replacement and compatible request shapes. docs/drive.md requires matching builds. Both boundaries that enforce this have a gap.
-
-- shepr-remote/src/fleet.rs, DriveReceiver::discover verifies a candidate and sibling, then retains a pathname. DriveReceiver::send runs that path in another SSH command. Replace the install between commands. The hidden receiver in src/cli/drive.rs deserializes just Action and runs local. A replacement CLI and its matching replacement server can run a start for a caller of a different build. Project needs no server to demonstrate this.
-- In src/cli/drive.rs, local checks a ping, then ApiClient::request opens a fresh connection in shepr-api/src/client.rs. A successor can take the socket between them. The DriveStart request has neither the observed boot nor the caller build. A replacement that understands the request can create the workspace. The extra ping for Read cannot protect a mutation. The same split in src/cli/status.rs, print_full_status, can combine A's identity with B's counts in one fleet row.
-
-Carry the initiating build in the receiver envelope and validate it in the process consuming the action. Bind the API operation to the observed server at dispatch, using a method that cannot silently ignore the guard. For a summary, omit counts if identity changed. Test by swapping the receiver after discovery and the socket after ping independently. Never resend a mutation to resolve uncertainty. I found no replay loop in DriveReceiver::send.
-
-**Hygiene hunt, drive-api.**
-
-- Ping and request are separate connections. drive::local checks build and lifecycle first, checks boot again only for read, and turns any second ping failure into "server changed during read". src/cli.rs send_request checks only build, status.rs reads summary from a fresh connection. A replacement between calls can receive a request intended for the observed build, or mix one boot's identity with another's counts. A failed probe alone cannot establish replacement. Put an observed boot/build guard on matching-build operations and enforce it at dispatch, or return identity with observations. Test socket replacement between calls and preserve the actual second-probe error. Leave the small cross-build ping and conditional stop surface intact.
-
-**Hygiene hunt, client-remote.**
-
-- **Verification and execution are separate SSH invocations.** R/fleet.rs
-  DriveReceiver::discover verifies a pair, then send runs the remembered pathname with only the
-  action. src/cli/drive.rs Receive deserializes it and calls local with no caller build. A
-  reinstall at that path between calls can execute a command of a compatible shape on a
-  different build. R/machine_ssh.rs connect and attempt have a related gap for Start. R/host.rs
-  writes its preamble and immediately calls ensure_remote_server_running. By the time the client
-  rejects that preamble, a replaced installation can already be starting a daemon. Conditional
-  stop independently protects a boot, not the installation. Conditional on an install race.
-  Require the executing receiver to check the requested build before any effect, including
-  Start, with a typed request or versioned invocation. Preserve the two raw preambles and the
-  deliberately cross-build fleet status and stop. Script a fixture swap after verification.
-  Never replay a drive request to recover.
-
-**Design hunt, drive-api.**
-
-*Bind operations to the observation that admitted them*
-
-High confidence for the race window, unmeasured incidence. src/cli/drive.rs local pings for build, readiness and boot, then ApiClient::request connects again. api/server/api_service.rs route_request checks stopping for app requests but receives no expected build or boot. A replacement can answer the actual start between the two connections. Read alone pings again and compares boot. That check cannot protect a mutation already sent. src/cli.rs send_request and ensure_server_build_matches do the same two-connection build check for detect. src/cli/status.rs print_full_status can pair counts from a successor with the previous boot's identity through read_server_summary.
-
-Use a typed observed server identity on same-build app calls that depend on a probe. Verify the expectation on the receiving socket before enqueueing and carry the answering boot in the result. Use an operation or envelope that an older receiver will refuse if it cannot honor the guard. The existing separate server.stop_if_boot method is a good precedent. Keep direct hook calls, cross-build ping and both stop methods distinct. A wait still needs its submission id even on the right boot. Never retry an ambiguous mutation.
-
-**Design hunt, client-remote.**
-
-An adjacent reporting race is visible in src/cli/status.rs print_full_status. read_server_summary opens a fresh connection after the status probe. Neither ServerSummary nor ServerSummaryJson carries a boot. A replacement's counts can be printed under the previous PID. Bind the internal summary answer to the observed boot and omit mismatched counts, keeping the external status shape intact. The same-build summary method can change independently of ping.
+The drive receiver refuses an action from another build before running anything,
+but the caller reports the outcome as unknown instead of failed. Safe, but less
+precise than the evidence allows. Found by reading, not observed.
 
 ## DRV-002 - A previous Codex thread can lend its offer to the pane's new conversation
 
@@ -133,26 +85,6 @@ The manual calls last_reply the most recent completion and offers current. Missi
 **Hygiene hunt, agents-host.**
 
 - **Codex ordering loses information.** codex_notify.py derives seq by shifting the turn UUID right 80 bits. Two distinct version 7 turns in the same millisecond yield equal seq. server/app/drive.rs Session::codex_turn rejects the second with <= even if the offer and receipt differ. valid_thread checks hexadecimal shape only while Python requires version 7 and normalizes via UUID. drive_observe also accepts only strictly increasing Claude wall-clock nanoseconds, with no hook clock reanchor. A backward step can suppress new offers. Use a shared validated identity grammar, separate deduplication from ordering, and require evidence of order when ambiguous. Test two distinct same-time turns, duplicates, reversal and a late earlier observation. Frequency unverified.
-
-## DRV-005 - A drive wait can start a fresh poll after its budget expires
-
-**Defect hunt, drive-api.**
-
-*Wait can start a fresh poll after its budget expires*
-
-Medium impact, high confidence. `docs/drive.md` specifies polling on the target for up to the requested seconds plus transport time.
-
-In `src/cli/drive.rs::local`, remaining time is checked only after ping and read. When less than the 500 ms poll interval remains, the thread sleeps the entire remainder, then starts another ping and ordinary request unconditionally. A one-second wait can begin its final read after the second has elapsed. A stalled app can hold that read for the 15-second request timeout, turning an expired pending wait into a CLI error. This is additional target-side work even on a local socket. The client also gives each request its full independent connect and response allowances.
-
-Keep the last matching pending status, check the deadline before each new operation and use the existing deadline-aware ping and request functions. Test expiry in the sleep and a stall on the last read. Preserve the difference between a matching pending observation and no observation.
-
-**Hygiene hunt, drive-api.**
-
-- cli/drive.rs local uses Instant::now and thread::sleep. The deadline is checked after ping and request, and a sleep that consumes the remaining budget is followed by a new poll. A last poll can add a 2-second ping, 5-second connect and 20-second response wait. DriveReceiver::send in crates/shepr-remote/src/fleet.rs adds SSH_COMMAND_TIMEOUT derived from status, not the drive stages. docs/drive.md does allow transport time. Define exactly which stages may run past the polling deadline, derive the outer allowance and pass a deadline into the existing request_until and ping_until methods. Inject clock and sleeper, as the API clock text rule encourages. Test an expiry during sleep and a stalled last poll without real waits. src/cli/drive/project.rs also directly samples Instant for supervised work.
-
-**Design hunt, drive-api.**
-
-The wait deadline is also weaker than its name. Action::budget caps seconds and local computes a deadline, but only check and sleep use the remaining time. A sleep can reach the deadline and then start another ping and request. api/limits.rs allows 2 seconds for ping, 5 for ordinary connect and 20 for ordinary response. A one-second wait can spend much longer in a single iteration. api/client.rs already has ping_until and request_until. Pass the common deadline capped by the normal per-call limits, check it before starting another poll, and distinguish exhausted wait from transport failure. Test expiry during connect, response and the last sleep.
 
 ## DRV-006 - Incomplete cowbell reports can produce a quiet result
 

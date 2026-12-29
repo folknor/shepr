@@ -282,14 +282,16 @@ pub enum ConnectMode {
     Start,
     /// The operator's Restart: stop the running server of another build (only
     /// the boot that was observed), then start this build's and attach.
-    Restart,
+    Restart(shepr_launch::RestartBoot),
 }
 
 impl ConnectMode {
     fn bridge_mode(self) -> BridgeMode {
         match self {
             Self::Attach => BridgeMode::Attach,
-            Self::Start | Self::Restart => BridgeMode::Start,
+            Self::Start | Self::Restart(_) => {
+                BridgeMode::Start(shepr_protocol::BuildIdentity::for_this_build())
+            }
         }
     }
 }
@@ -500,18 +502,15 @@ impl MachineSshConnector {
         if mode != ConnectMode::Attach {
             // The installed pair can change while the client is running. Verify
             // it before a start or a destructive stop, even if its path is
-            // unchanged: a Start-mode bridge launches the host's server before
-            // the client reads its build, so a replaced install would otherwise
-            // start a server of another build. A reinstall between this check
-            // and the bridge can still do so. That window is accepted: what
-            // starts is the build installed on that host, the one its own
-            // `shepr` would start, nothing is stopped, and the bridge's
-            // preamble then reports the install mismatch.
+            // unchanged, so a Restart never stops a server it cannot replace.
+            // A reinstall between this check and the bridge is caught on the
+            // host: a Start-mode bridge is given this build and starts nothing
+            // when it is another one. Its preamble then reports the mismatch.
             probe.recheck_executable();
         }
         let remote = probe.resolve_remote(ssh, &metadata_cache)?;
-        if mode == ConnectMode::Restart {
-            stop_server_of_another_build(ssh, &remote).inspect_err(|error| {
+        if let ConnectMode::Restart(expected) = mode {
+            stop_server_of_another_build(ssh, &remote, expected).inspect_err(|error| {
                 probe.observe_failure(&metadata_cache, error);
             })?;
         }
@@ -669,7 +668,24 @@ impl MachineSshConnector {
             };
             return Err(connection.ended(fallback));
         }
-        establish(connection)
+        establish(connection).or_else(|error| {
+            // The preamble identifies the build only. Resolve the stop target
+            // before publishing a question, over the same bounded transport.
+            let failure = EndpointFailure::from_error(&error);
+            if failure.cause() != FailureCause::DifferentBuild {
+                return Err(error);
+            }
+            match remote_server_status(ssh, remote_shepr)? {
+                crate::server_lifecycle::RemoteServerStatus::Running { build_id, boot_id }
+                    if !build_id.is_this_build() =>
+                {
+                    Err(io::Error::other(failure.with_restart_boot(&boot_id)))
+                }
+                _ => Err(io::Error::other(EndpointFailure::retry(
+                    "server changed during the build check",
+                ))),
+            }
+        })
     }
 }
 
@@ -697,6 +713,10 @@ mod tests {
         SSH_OWN_FAILURE_EXIT_CODE, SshFailureDiagnostic, remote_candidate_mismatch_error,
         remote_compatibility_error,
     };
+
+    fn test_restart_boot() -> shepr_launch::RestartBoot {
+        shepr_launch::RestartBoot::observed(&"17-23".parse().expect("boot"))
+    }
 
     fn remote_executable_must_be_rediscovered(error: &io::Error) -> bool {
         failure_evidence(error).invalidates_executable()
@@ -1026,7 +1046,10 @@ mod tests {
     /// was verified before, and runs nothing more on a replaced install.
     #[test]
     fn start_and_restart_reverify_the_install_before_acting_on_the_server() {
-        for mode in [ConnectMode::Start, ConnectMode::Restart] {
+        for mode in [
+            ConnectMode::Start,
+            ConnectMode::Restart(test_restart_boot()),
+        ] {
             operator_mode_reverifies_the_install(mode);
         }
     }
@@ -1747,8 +1770,12 @@ mod tests {
     #[test]
     fn only_the_operator_modes_start_a_server() {
         assert_eq!(ConnectMode::Attach.bridge_mode(), BridgeMode::Attach);
-        assert_eq!(ConnectMode::Start.bridge_mode(), BridgeMode::Start);
-        assert_eq!(ConnectMode::Restart.bridge_mode(), BridgeMode::Start);
+        let starting = BridgeMode::Start(shepr_protocol::BuildIdentity::for_this_build());
+        assert_eq!(ConnectMode::Start.bridge_mode(), starting);
+        assert_eq!(
+            ConnectMode::Restart(test_restart_boot()).bridge_mode(),
+            starting
+        );
     }
 
     #[test]

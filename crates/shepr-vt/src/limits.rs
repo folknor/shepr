@@ -53,8 +53,5 @@ pub(crate) const MAX_OSC_RAW_BYTES: usize = 2 * 4 * MAX_CLIPBOARD_BYTES.div_ceil
 /// in `shepr_term::title` and its callers.
 pub(crate) const MAX_TITLE_BYTES: usize = 4 * KIBIBYTE_BYTES;
 
-/// Maximum active keyboard-mode stack depth accepted by the adapter. The
-/// pinned alacritty parser has a fixed cap with a broken overflow branch;
-/// matching that depth lets shepr reject the next push before it reaches that
-/// branch.
+/// Keep the historical per-screen limit, counting the mode saved by each push.
 pub(crate) const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 4096;

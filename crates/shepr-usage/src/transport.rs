@@ -67,8 +67,10 @@ pub(super) fn retry_after(value: Option<&str>, now: SystemTime) -> RetryAfter {
     let Some(value) = value else {
         return RetryAfter::None;
     };
-    let delay = if value.bytes().all(|byte| byte.is_ascii_digit()) {
-        value.parse::<u64>().ok().map(Duration::from_secs)
+    let delay = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(Duration::from_secs(
+            value.parse::<u64>().unwrap_or(u64::MAX),
+        ))
     } else {
         crate::time::parse_http_date(value).and_then(|at| at.duration_since(now).ok())
     };
@@ -194,7 +196,7 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH;
         assert_eq!(retry_after(Some("0"), now), RetryAfter::None);
         assert_eq!(
-            retry_after(Some("999999"), now),
+            retry_after(Some("999999999999999999999999"), now),
             RetryAfter::Delay(RETRY_AFTER_MAX)
         );
         assert_eq!(

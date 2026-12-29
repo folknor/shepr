@@ -22,13 +22,21 @@ function send(message) {
   socket.send(message instanceof ArrayBuffer ? message : JSON.stringify(message));
   return true;
 }
-function master(op, data) { return send({type:'master', op, ...data}); }
+function master(op, data) {
+  const serial = ++sequence;
+  return send({type:'master', serial, op, ...data}) ? {serial, op} : null;
+}
+function read(op, data) {
+  if (reading || pending) return;
+  clearTimeout(timer);
+  reading = master(op, data);
+  if (!reading && socket?.readyState === WebSocket.OPEN) schedule(500);
+}
 function schedule(delay = 0) {
   clearTimeout(timer);
   timer = setTimeout(() => {
     if (reading || pending || document.hidden) return;
-    reading = master('poll', {id:summary?.id ?? '', after:end});
-    if (!reading) socket?.close();
+    read('poll', {id:summary?.id ?? '', after:end});
   }, delay);
 }
 function controls() {
@@ -44,18 +52,21 @@ function controls() {
   if (!voice.busy()) $('record').disabled = !!locked() || held || working;
   $('older').hidden = !first;
   $('older').disabled = !!pending || !online;
+  draft.readOnly = pending?.op === 'say';
+  $('keep').disabled = draft.readOnly;
   for (const button of events.querySelectorAll('button[data-revision]')) {
     button.disabled = !!busy || !reviewed || button.dataset.revision !== String(end) || summary.state !== 'blocked';
   }
 }
 function act(op, data = {}) {
   if (locked() || !visible() || voice.busy()) return false;
-  if (!master(op, {...bound(),...data})) {
+  const request = master(op, {...bound(),...data});
+  if (!request) {
     warn('Disconnected. Nothing sent.');
     return false;
   }
   warn('');
-  pending = {op, ...data, navigation};
+  pending = {...request, navigation};
   clearTimeout(timer);
   controls();
   return true;
@@ -218,35 +229,39 @@ function receive(msg) {
   }
   if (msg.type === 'pong') return;
   if (['ready','preview','final','voice_error'].includes(msg.type)) return voice.receive(msg);
-  if (msg.type === 'poll' || msg.type === 'retry') {
-    reading = false;
-    if (msg.type === 'poll') update(msg);
-    else schedule();
-    return;
-  }
-  if (msg.type === 'earlier') {
-    reading = false;
-    if (msg.page.conversation.id === summary?.id && msg.before === first) {
+  if (reading && msg.serial === reading.serial && msg.op === reading.op) {
+    reading = null;
+    if (msg.type === 'poll' && msg.op === 'poll') return update(msg);
+    if (msg.type === 'earlier' && msg.op === 'earlier' && msg.page?.conversation?.id === summary?.id
+        && msg.before === first) {
       const height = history.scrollHeight;
       first -= msg.page.events.length;
       events.prepend(...msg.page.events.map((event,i) => entry(event,msg.page.times[i],first+i+1)));
-      controls();
       history.scrollTop += history.scrollHeight - height;
+    } else if (msg.type !== 'retry') {
+      unavailable(msg.error || 'Master read failed.');
+      return schedule(2000);
     }
-  } else if (msg.type === 'offline') {
-    unavailable(msg.error);
-  } else {
-    if (msg.type === 'accepted' && pending?.op === 'say') {
-      if (pending.navigation === navigation) follow = msg.follow;
-      if (draft.value === pending.text) draft.value = '';
-    }
-    if (msg.type === 'error') {
-      if (msg.unknown) $('uncertain').hidden = false;
-      else warn(msg.error);
-    }
-    pending = null;
-    online = false;
+    controls();
+    return schedule();
   }
+  if (!pending || msg.serial !== pending.serial || msg.op !== pending.op) return;
+  if (msg.type === 'accepted') {
+    if (pending.op === 'say') {
+      if (pending.navigation === navigation) follow = msg.follow;
+      draft.value = '';
+    }
+    warn('');
+  } else if (msg.type === 'offline') {
+    unavailable(msg.error + ' Nothing sent.');
+  } else if (msg.type === 'error' && !msg.unknown) {
+    $('status').dataset.state = '';
+    warn(msg.error);
+  } else {
+    $('uncertain').hidden = false;
+  }
+  pending = null;
+  online = false;
   controls();
   schedule(msg.type === 'offline' ? 2000 : 0);
 }
@@ -260,13 +275,11 @@ function abort(reason) {
   }
 }
 function unavailable(reason) {
-  online = reading = false;
-  if (!$('master').hidden) abort(reason);
+  online = false;
+  if (!pending && !$('master').hidden) abort(reason);
   $('status').textContent = 'speilegg / Offline';
   $('status').dataset.state = 'offline';
-  if (pending) $('uncertain').hidden = false;
   warn(reason);
-  pending = null;
   controls();
 }
 function connect() {
@@ -276,6 +289,9 @@ function connect() {
   ws.onclose = () => {
     if (ws !== socket) return;
     socket = null;
+    reading = null;
+    if (pending) $('uncertain').hidden = false;
+    pending = null;
     if ($('master').hidden) voice.cancel('Disconnected. Nothing sent.');
     unavailable('Disconnected from speilegg. Reconnecting...');
     panes.offline();
@@ -316,9 +332,7 @@ onTurn('continue', () => act('session',{new:false}));
 onTurn('interrupt', () => act('interrupt'));
 onTurn('send', () => act('say',{text:draft.value}));
 $('older').onclick = () => {
-  if (reading || pending) return;
-  clearTimeout(timer);
-  reading = master('earlier',{id:summary.id,before:first});
+  read('earlier',{id:summary.id,before:first});
 };
 draft.oninput = () => { navigation++; follow = null; voice.check(); controls(); };
 $('discard').onclick = () => { $('heard').value = ''; $('review').hidden = true; };

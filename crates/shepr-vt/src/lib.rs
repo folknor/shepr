@@ -217,7 +217,6 @@ pub enum ScrollTowards {
 fn term_config(scrolling_history: usize) -> Config {
     Config {
         scrolling_history,
-        kitty_keyboard: true,
         osc52: Osc52::OnlyCopy,
         ..Config::default()
     }
@@ -396,7 +395,7 @@ impl Terminal {
         let Emulator {
             term,
             parser,
-            keyboard_depth,
+            keyboards,
             modes,
         } = emu;
 
@@ -404,7 +403,7 @@ impl Terminal {
         let result = {
             let mut handler = CoreHandler {
                 term,
-                keyboard_depth,
+                keyboards,
                 modes,
                 host,
                 effects,
@@ -630,35 +629,11 @@ impl Terminal {
 
     /// Active kitty keyboard flags (bit 0 disambiguate through bit 4 associated text).
     pub fn kitty_keyboard_flags(&self) -> KittyKeyboardFlags {
-        let mode = *self.emu.term.mode();
-        let mut flags = KittyKeyboardFlags::NONE;
-        for (term_mode, flag) in [
-            (
-                TermMode::DISAMBIGUATE_ESC_CODES,
-                KittyKeyboardFlags::DISAMBIGUATE,
-            ),
-            (
-                TermMode::REPORT_EVENT_TYPES,
-                KittyKeyboardFlags::REPORT_EVENT_TYPES,
-            ),
-            (
-                TermMode::REPORT_ALTERNATE_KEYS,
-                KittyKeyboardFlags::REPORT_ALTERNATE_KEYS,
-            ),
-            (
-                TermMode::REPORT_ALL_KEYS_AS_ESC,
-                KittyKeyboardFlags::REPORT_ALL_KEYS,
-            ),
-            (
-                TermMode::REPORT_ASSOCIATED_TEXT,
-                KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT,
-            ),
-        ] {
-            if mode.contains(term_mode) {
-                flags.insert(flag);
-            }
-        }
-        flags
+        let mode = self
+            .emu
+            .keyboards
+            .active(primary_screen_active(&self.emu.term));
+        KittyKeyboardFlags::from_bits_retain(u16::from(mode.bits()))
     }
 
     pub fn mouse_tracking_enabled(&self) -> bool {

@@ -308,26 +308,29 @@ pub(super) fn containing_directory(path: &Path) -> &Path {
     }
 }
 
-/// Directories `create_dir_all` will add, from the requested leaf toward its
-/// nearest existing ancestor. Each new directory's parent needs a sync for
-/// that directory entry to be durable. A stat error other than `NotFound` is
-/// returned: read as absence it would add an existing directory to the chain,
-/// or stop short of a missing one, and the durability walk would be wrong.
-fn missing_directory_chain(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut missing = Vec::new();
-    let mut current = directory;
-    while !current.as_os_str().is_empty() && !current.try_exists()? {
-        missing.push(current.to_path_buf());
-        let Some(parent) = current.parent() else {
+/// Publication syncs the leaf. This syncs what holds each directory above it.
+/// Even an existing directory may have been created by lease acquisition or a
+/// failed save, including in a previous boot, so nothing on disk says where
+/// the created ones end: walk to the root.
+///
+/// An ancestor that may be traversed but not opened is passed over. Everything
+/// shepr creates is readable by its owner, so that directory was there before,
+/// and no retry could ever open it. Failing there would report every save as
+/// not durable and hold each pane exit through its whole retry schedule.
+fn sync_session_parents(
+    directory: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for ancestor in directory.ancestors() {
+        if ancestor.parent().is_none() || ancestor == Path::new(".") {
             break;
-        };
-        current = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
+        }
+        match sync(containing_directory(ancestor)) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            result => result?,
+        }
     }
-    Ok(missing)
+    Ok(())
 }
 
 /// A save whose new content is in place at the target path.
@@ -421,14 +424,25 @@ impl Write for CappedBuf {
     }
 }
 
-pub(super) fn save_to_path(path: &Path, snapshot: &SessionSnapshot) -> std::io::Result<Published> {
-    save_to_path_with_size_limit(path, snapshot, MAX_SESSION_FILE_BYTES)
+/// The directory whose parents one writer has synced. They need it once: later
+/// saves change only the leaf, which publication syncs. A failed walk leaves
+/// this empty, so the next save tries again.
+#[derive(Default)]
+pub(super) struct SyncedParents(Option<PathBuf>);
+
+pub(super) fn save_with_parents(
+    path: &Path,
+    snapshot: &SessionSnapshot,
+    parents: &mut SyncedParents,
+) -> std::io::Result<Published> {
+    save_to_path_with_size_limit(path, snapshot, MAX_SESSION_FILE_BYTES, parents)
 }
 
 fn save_to_path_with_size_limit(
     path: &Path,
     snapshot: &SessionSnapshot,
     size_limit_bytes: usize,
+    parents: &mut SyncedParents,
 ) -> std::io::Result<Published> {
     let mut json = CappedBuf::new(size_limit_bytes);
     serde_json::to_writer_pretty(&mut json, snapshot)?;
@@ -439,22 +453,21 @@ fn save_to_path_with_size_limit(
     resolved.ensure_replaceable()?;
     let target = resolved.target();
     let directory = containing_directory(target);
-    let missing_directories = missing_directory_chain(directory)?;
+    // A symlinked session file can change target, and a removed directory is
+    // created again below. Both need their parents synced again.
+    if parents.0.as_deref() != Some(directory) || !directory.try_exists()? {
+        parents.0 = None;
+    }
     // The session root may already have been created by DataDirLease before
     // this save runs; that earlier creator must apply the same private mode.
     shepr_platform::create_private_directory_all(directory)?;
     let mut source = json.bytes.as_slice();
     let published = publish_private_file(&mut source, target, PublishTarget::ReplaceExisting)?;
-    if matches!(published, Published::Durable) {
-        // Publishing synced the leaf directory. Sync each parent that records
-        // a newly created directory, stopping at the existing ancestor.
-        for created_directory in missing_directories {
-            if let Err(err) =
-                shepr_platform::sync_directory(containing_directory(&created_directory))
-            {
-                return Ok(Published::NotDurable(err));
-            }
+    if matches!(published, Published::Durable) && parents.0.is_none() {
+        if let Err(err) = sync_session_parents(directory, shepr_platform::sync_directory) {
+            return Ok(Published::NotDurable(err));
         }
+        parents.0 = Some(directory.to_path_buf());
     }
     Ok(published)
 }
@@ -575,6 +588,11 @@ pub fn load(lease: &DataDirLease) -> SessionLoad {
 }
 
 #[cfg(test)]
+pub(super) fn save_to_path(path: &Path, snapshot: &SessionSnapshot) -> std::io::Result<Published> {
+    save_with_parents(path, snapshot, &mut SyncedParents::default())
+}
+
+#[cfg(test)]
 fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
     Ok(SessionPath::resolve(path)?.target)
 }
@@ -626,8 +644,13 @@ mod tests {
     fn saving_an_oversized_session_returns_the_same_typed_limit_error() {
         let path = temp_session_path("oversized-save");
 
-        let error = save_to_path_with_size_limit(&path, &empty_snapshot(), 1)
-            .expect_err("an oversized save is refused");
+        let error = save_to_path_with_size_limit(
+            &path,
+            &empty_snapshot(),
+            1,
+            &mut SyncedParents::default(),
+        )
+        .expect_err("an oversized save is refused");
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(too_large_limit(&error), Some(1));
@@ -780,6 +803,51 @@ mod tests {
             parse_session_file(&std::fs::read_to_string(&target).expect("test precondition"))
                 .expect("test precondition");
         assert_eq!(parsed.active, Some(7));
+    }
+
+    #[test]
+    fn retry_syncs_existing_parents_after_an_ancestor_failure() {
+        let scratch = shepr_test_support::ScratchDir::new("session-sync-retry");
+        let leaf = scratch.path().join("data/target");
+        std::fs::create_dir_all(&leaf).expect("created before publication");
+        let mut calls = Vec::new();
+        let mut record = |path: &Path| {
+            calls.push(path.to_owned());
+            if calls.len() == 2 {
+                return Err(std::io::Error::other("ancestor sync failed"));
+            }
+            Ok(())
+        };
+        assert!(sync_session_parents(&leaf, &mut record).is_err());
+        sync_session_parents(&leaf, record).expect("retry");
+        assert_eq!(&calls[..2], &calls[2..4]);
+        assert_eq!(calls[1], scratch.path());
+    }
+
+    #[test]
+    fn an_ancestor_that_cannot_be_opened_does_not_fail_the_walk() {
+        let mut calls = 0;
+        sync_session_parents(Path::new("/a/b/c"), |path| {
+            calls += 1;
+            if path == Path::new("/a") {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        })
+        .expect("nothing shepr created is unreadable");
+        assert_eq!(calls, 3, "the walk goes on above it");
+    }
+
+    #[test]
+    fn the_synced_parents_belong_to_one_directory() {
+        let path = temp_session_path("parents-once");
+        let mut parents = SyncedParents::default();
+        save_with_parents(&path, &empty_snapshot(), &mut parents).expect("save");
+        assert_eq!(parents.0.as_deref(), path.parent());
+
+        let other = temp_session_path("parents-other");
+        save_with_parents(&other, &empty_snapshot(), &mut parents).expect("save elsewhere");
+        assert_eq!(parents.0.as_deref(), other.parent());
     }
 
     #[test]

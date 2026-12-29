@@ -150,13 +150,45 @@ impl RemoteFailureClass {
 #[derive(Clone, Debug)]
 pub struct EndpointFailure {
     cause: FailureCause,
+    restart_boot: Option<RestartBoot>,
     message: RemoteText,
+}
+
+/// The boot an operator was asked about, which is the only one a Restart may
+/// stop. It is a [`shepr_protocol::BootId`] without its owned text, so machine
+/// entries and pending requests stay `Copy`. It never crosses the wire: the
+/// stop itself sends the `BootId` that compared equal to this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestartBoot {
+    pid: u32,
+    before_epoch: bool,
+    nanos: [u8; 16],
+}
+
+impl RestartBoot {
+    pub const fn fixture() -> Self {
+        Self {
+            pid: 17,
+            before_epoch: false,
+            nanos: 23_u128.to_le_bytes(),
+        }
+    }
+
+    pub fn observed(boot: &shepr_protocol::BootId) -> Self {
+        let nanos = boot.clock_nanos().to_le_bytes();
+        Self {
+            pid: boot.process_id(),
+            before_epoch: boot.is_before_epoch(),
+            nanos,
+        }
+    }
 }
 
 impl EndpointFailure {
     fn new(cause: FailureCause, message: &str) -> Self {
         Self {
             cause,
+            restart_boot: None,
             message: RemoteText::from_untrusted(message),
         }
     }
@@ -224,6 +256,15 @@ impl EndpointFailure {
 
     pub fn different_build(message: impl Into<String>) -> Self {
         Self::new(FailureCause::DifferentBuild, &message.into())
+    }
+
+    pub fn with_restart_boot(mut self, boot: &shepr_protocol::BootId) -> Self {
+        self.restart_boot = Some(RestartBoot::observed(boot));
+        self
+    }
+
+    pub fn restart_boot(&self) -> Option<RestartBoot> {
+        self.restart_boot
     }
 
     pub fn cause(&self) -> FailureCause {

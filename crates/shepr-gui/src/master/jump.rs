@@ -92,6 +92,10 @@ impl Master {
 
 impl Desktop {
     pub(crate) fn check_jump_connection(&mut self, next: &crate::session::Display) {
+        // A login dialog can replace chat entirely, skipping its paint reset.
+        if next.dialog.is_some() && self.display.dialog.is_none() {
+            self.master.chat.invalidate_choices();
+        }
         if self.master.chat.follow.is_none() {
             return;
         }

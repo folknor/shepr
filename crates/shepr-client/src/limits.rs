@@ -374,8 +374,10 @@ pub(crate) const NOTICE_CARD_RIGHT_MARGIN: u16 = 2;
 
 // Copy mode.
 
-/// Keys held for copy mode while one of its requests is in flight.
+/// Input events (keys, and pasted or committed text) held for copy mode while one of its
+/// requests is in flight.
 ///
-/// Copy-mode keys wait for the request ahead of them so motions stay in order; past this many,
-/// later keys are dropped with a notice instead of growing the queue without bound.
+/// They wait for the request ahead of them so motions stay in order. Their text together is
+/// bounded by `MAX_INPUT_PAYLOAD`. The first event past either bound, and everything after it
+/// until the queue replays or is abandoned, is dropped with a notice.
 pub(crate) const MAX_COPY_INPUT_QUEUE: usize = 256;
