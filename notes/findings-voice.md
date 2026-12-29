@@ -18,12 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## VOX-055 - A work-scoped Cancel is dropped when work changes mid-phrase
-
-A Cancel phrase set to apply while something can be stopped is not checked if
-the displayed work changes while it is being spoken. Phrases scoped to a
-recording are not affected. Found by reading, not observed.
-
 ## VOX-004 - A work change between two renders escapes the voice listener
 
 The window tells the audio listener about changed work from its render callback
@@ -71,28 +65,6 @@ In GUI/names.rs, sync_prompt sends Command::WakePrompt(String) to audio/listenin
 Consider a rise with pane A shown, then focus and paint B before the window consumes Wake. If B is now consistently painted and current, every check in pane_destination can pass for B. The later checks confirm B faithfully. The same gap exists for Master revisions, including a newly painted approval. The run id only changes on setup changes. A route alone would also miss changes of revision on the same host. Presses have a real advantage here because they resolve a target synchronously.
 
 Have the GUI publish an opaque generation for the eligible displayed destination, including the Master send permission, together with the vocabulary. Publish an unavailable state too. Snapshot that generation at the rise and echo it in Wake. Bind it to the GUI's pinned target or refuse a stale rise. Keep GPUI and fleet types out of audio. Separate vocabulary refresh from target identity so an improved prompt alone does not revoke a valid recording. Drive an event test with A, rise, B, delayed Wake, including a transition from an empty draft to a visible decision. Also test an inactive window whose destination stays valid.
-
-## VOX-005 - Escape can leave an older dictation able to send
-
-**Defect hunt, voice.**
-
-*Escape can leave an older dictation able to send*
-
-High confidence. docs/drive.md promises Escape even while finishing. With continuous listening, release A, start B before A finishes, then tap out of B with a quick Alt release or chord. begin_voice moved A into finishing. hold.rs abandon_hold removes B. A is now the sole outstanding recording. Dictation::idle, dismiss, cancel and voice/bar.rs dictation_feedback all overlook finishing. Escape can go to the pane while the listener_event branch for earlier finals still accepts A and calls complete_voice. The same state occurs if the newer hold is abandoned while A is decoding.
-
-Track the latest uncancelled outstanding operation across capture, final decode and name matching. Show it and cancel that control on Escape. Also check the name wait. The bar disappears once the recording is moved to names.pending, and dismiss clears the entire queue, including unrelated finals. With a menu or usage detail open, voice_key can bypass cancellation of that wait entirely.
-
-**Hygiene hunt, voice.**
-
-- **Cancellation has two writers.** G/mod.rs Recording.cancelled mirrors V/lib.rs Control.cancelled. G/listener.rs checks the bool for the front control but finds earlier recordings by pointer alone. G/mod.rs dismiss/idle omit finishing. A released A moved to finishing by B, followed by abandon_hold of B, can leave A eligible with no visible recording to cancel. Escape can go to the pane while A awaits decode. Conversely dismiss with only names.pending clears every outstanding match. Use one ordered set keyed by control with explicit phases and one cancellation operation for the indicated result. Test Escape with A ending, B abandoned, and two overlapping name waits. The existing after_join check is valuable but cannot settle GUI events already queued.
-
-## VOX-006 - Escaping a login can be followed by a Master send
-
-**Defect hunt, voice.**
-
-*Login Escape can be followed by a Master send*
-
-High confidence in dispatch. docs/config.md says login dialogs own input and also promises Escape cancels wake dictation. main.rs content returns dialog before installing with_voice. login.rs consumes Escape to reject the login. voice/mod.rs dialog_changed deliberately preserves a wake to an idle Master, and deliver_voice allows it even during the dialog. Thus pressing Escape during that wake can dismiss the login and still send speech. Resolve the conflicting controls explicitly. A cancel gesture while a wake is live must revoke delivery, including the name wait.
 
 ## VOX-008 - A blank second row can hide a Codex draft
 

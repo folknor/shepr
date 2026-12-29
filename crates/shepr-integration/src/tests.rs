@@ -241,6 +241,101 @@ fn install_omp_refuses_a_config_directory_shared_with_pi() {
 }
 
 #[test]
+fn extension_aliases_block_both_installers_even_before_extensions_exist() {
+    let env = IsolatedEnv::new();
+    let home = unique_base(&env).join("home");
+    env.set("HOME", &home);
+    let pi = home.join(".pi/agent");
+    let omp = home.join(".omp/agent");
+    fs::create_dir_all(&pi).expect("create Pi");
+    fs::create_dir_all(home.join(".omp")).expect("create OMP root");
+    std::os::unix::fs::symlink(&pi, &omp).expect("alias agent");
+    for target in [Target::Pi, Target::Omp] {
+        install_target_for_test(target).expect_err("shared agent");
+    }
+    assert!(!pi.join("extensions").try_exists().expect("stat extensions"));
+    fs::remove_file(&omp).expect("unlink agent");
+    fs::create_dir(&omp).expect("create separate agent");
+    let extensions = pi.join("extensions");
+    fs::create_dir(&extensions).expect("create extensions");
+    std::os::unix::fs::symlink(&extensions, omp.join("extensions")).expect("alias extensions");
+    for target in [Target::Pi, Target::Omp] {
+        install_target_for_test(target).expect_err("shared extensions");
+    }
+    assert_eq!(fs::read_dir(extensions).expect("extensions").count(), 0);
+}
+
+#[test]
+fn aliased_hook_directories_refuse_both_reporters() {
+    let env = IsolatedEnv::new();
+    let base = unique_base(&env);
+    let claude = base.join("claude");
+    let copilot = base.join("copilot");
+    env.set(EnvVar::ClaudeConfigDir, &claude);
+    env.set(EnvVar::CopilotHome, &copilot);
+    fs::create_dir_all(claude.join("hooks")).expect("create hooks");
+    fs::create_dir_all(&copilot).expect("create Copilot");
+    std::os::unix::fs::symlink(claude.join("hooks"), copilot.join("hooks")).expect("alias hooks");
+    for target in [Target::Claude, Target::Copilot] {
+        let error = install_target_for_test(target)
+            .expect_err("shared reporter")
+            .to_string();
+        assert!(
+            error.contains("claude") && error.contains("copilot"),
+            "{error}"
+        );
+    }
+    assert!(
+        !claude
+            .join("hooks")
+            .join(CLAUDE_HOOK_INSTALL_NAME)
+            .try_exists()
+            .expect("stat hook")
+    );
+}
+
+#[test]
+fn an_unusable_peer_directory_does_not_block_an_agent() {
+    let env = IsolatedEnv::new();
+    let base = unique_base(&env);
+    let claude = base.join("claude");
+    let copilot = base.join("copilot");
+    env.set(EnvVar::ClaudeConfigDir, &claude);
+    env.set(EnvVar::CopilotHome, &copilot);
+    fs::create_dir_all(&claude).expect("create Claude");
+    fs::write(&copilot, "").expect("file in place of Copilot");
+    install_target_for_test(Target::Claude).expect("Claude has its own directory");
+    assert!(
+        claude
+            .join("hooks")
+            .join(CLAUDE_HOOK_INSTALL_NAME)
+            .try_exists()
+            .expect("stat hook")
+    );
+}
+
+#[test]
+fn growing_a_limit_sized_config_fails_before_hook_publication() {
+    let env = IsolatedEnv::new();
+    let dir = unique_base(&env).join("claude");
+    env.set(EnvVar::ClaudeConfigDir, &dir);
+    fs::create_dir_all(&dir).expect("create Claude");
+    let path = dir.join(CLAUDE_SETTINGS_NAME);
+    let limit = usize::try_from(crate::limits::MAX_INTEGRATION_FILE_BYTES).expect("file limit");
+    let original = format!("{{}}{}", " ".repeat(limit - 2));
+    fs::write(&path, &original).expect("write settings");
+    let error = install_target_for_test(Target::Claude).expect_err("registration exceeds limit");
+    assert!(error.to_string().contains("integration file limit"));
+    assert_eq!(fs::read(path).expect("settings"), original.as_bytes());
+    assert!(
+        !dir.join("hooks")
+            .join(CLAUDE_HOOK_INSTALL_NAME)
+            .try_exists()
+            .expect("stat hook")
+    );
+}
+
+#[test]
 fn install_omp_creates_extensions_dir_when_agent_dir_exists() {
     let env = IsolatedEnv::new();
     let base = unique_base(&env);

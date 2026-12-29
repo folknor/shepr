@@ -932,7 +932,15 @@ impl HeadlessServer {
             let Some(runtime) = self.app.pane_runtime(runtime_pane_id) else {
                 continue;
             };
+            if runtime.generation() != held.generation {
+                continue;
+            }
             // The client is gone, so there is nobody to show a failure to.
+            // Its host cell went too, so a held button is released at its last
+            // cell and not its last pixel. Accepted: a mode 1016 child can see
+            // the pointer move within that cell. The exact pixel would need
+            // the geometry of a client that can no longer correct it, and is
+            // wrong after a resize. The release itself is what matters.
             let result = apply_client_pane_input_events(runtime, &[held.release]);
             if let Err(err) = result {
                 shepr_platform::structured_log!(WARN, event = connection.teardown_release, outcome = Error, ?client_id, error = %err, "client shell teardown release failed");
@@ -1491,7 +1499,6 @@ impl HeadlessServer {
                 else {
                     return;
                 };
-                let mut events = events;
                 let Some((workspace_id, runtime_pane_id)) = self
                     .app
                     .state()
@@ -1528,14 +1535,9 @@ impl HeadlessServer {
                     }
                     return;
                 }
-                let Some(runtime) = self.app.pane_runtime(runtime_pane_id) else {
+                if self.app.pane_runtime(runtime_pane_id).is_none() {
                     return;
-                };
-                super::pane_input::admit_pixel_reports(
-                    &mut events,
-                    host_cell,
-                    runtime.read().pixel_mouse(),
-                );
+                }
                 if !self.shell_client_views_pane(client_id, &workspace_id, runtime_pane_id) {
                     let Some(runtime) = self.app.pane_runtime(runtime_pane_id) else {
                         return;
@@ -1548,9 +1550,11 @@ impl HeadlessServer {
                         return;
                     }
                     if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.track_shell_input(&pane_id, &releases);
+                        client.track_shell_input(&pane_id, runtime.generation(), &releases);
                     }
-                    let result = apply_client_pane_input_events(runtime, &releases);
+                    let result = super::pane_input::apply_host_pane_input_events(
+                        runtime, &releases, host_cell,
+                    );
                     let scrolled = match &result {
                         Ok(change) => change.is_changed(),
                         Err(failures) => failures.surface_change().is_changed(),
@@ -1564,9 +1568,6 @@ impl HeadlessServer {
                     return;
                 }
                 let interaction = client_pane_input_has_interaction(&events);
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.track_shell_input(&pane_id, &events);
-                }
                 if interaction {
                     self.promote_client_to_foreground(client_id);
                     // Geometry settlement queues recomputes for this
@@ -1579,6 +1580,9 @@ impl HeadlessServer {
                 let Some(runtime) = self.app.pane_runtime(runtime_pane_id) else {
                     return;
                 };
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.track_shell_input(&pane_id, runtime.generation(), &events);
+                }
                 let result = if let [shepr_protocol::ClientPaneInputEvent::Dictation(text)] =
                     events.as_slice()
                 {
@@ -1593,7 +1597,7 @@ impl HeadlessServer {
                         owner.state(),
                     )
                 } else {
-                    apply_client_pane_input_events(runtime, &events)
+                    super::pane_input::apply_host_pane_input_events(runtime, &events, host_cell)
                 };
                 let scrolled = match &result {
                     Ok(change) => change.is_changed(),

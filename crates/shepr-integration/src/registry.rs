@@ -25,7 +25,6 @@ struct IntegrationSpec {
     primary_asset: ManagedAsset,
     additional_assets: &'static [ManagedAsset],
     presence_directory: PresenceDirectory,
-    different_directory_from: Option<Target>,
     registration: Registration,
 }
 
@@ -55,7 +54,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::ParentDirectory,
-            different_directory_from: None,
         },
         Target::Omp => &IntegrationSpec {
             target: Target::Omp,
@@ -69,7 +67,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::ParentDirectory,
-            different_directory_from: Some(Target::Pi),
         },
         Target::Claude => &IntegrationSpec {
             target: Target::Claude,
@@ -91,7 +88,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Codex => &IntegrationSpec {
             target: Target::Codex,
@@ -114,7 +110,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Copilot => &IntegrationSpec {
             target: Target::Copilot,
@@ -136,7 +131,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Devin => &IntegrationSpec {
             target: Target::Devin,
@@ -158,7 +152,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Droid => &IntegrationSpec {
             target: Target::Droid,
@@ -180,7 +173,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Kimi => &IntegrationSpec {
             target: Target::Kimi,
@@ -197,7 +189,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Opencode => &IntegrationSpec {
             target: Target::Opencode,
@@ -224,7 +215,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 },
             ],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Kilo => &IntegrationSpec {
             target: Target::Kilo,
@@ -238,7 +228,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Cursor => &IntegrationSpec {
             target: Target::Cursor,
@@ -260,7 +249,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Mastracode => &IntegrationSpec {
             target: Target::Mastracode,
@@ -282,7 +270,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::AntigravityCli => &IntegrationSpec {
             target: Target::AntigravityCli,
@@ -299,7 +286,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
         Target::Grok => &IntegrationSpec {
             target: Target::Grok,
@@ -316,7 +302,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
-            different_directory_from: None,
         },
     }
 }
@@ -341,10 +326,6 @@ pub(super) fn target_directory(
 
 pub(super) fn target_path(paths: &AgentIntegrationPaths, target: Target) -> InstallResult<PathBuf> {
     installed_path(paths, spec_for(target))
-}
-
-pub(super) fn directory_must_differ_from(target: Target) -> Option<Target> {
-    spec_for(target).different_directory_from
 }
 
 /// The path, under the agent directory, of the file `target`'s registered

@@ -144,7 +144,8 @@ folders, projects, programs, machines and profiles, or restore the defaults.
 The owning server supplies vocabulary and checks final words. Master uses
 speilegg and panes use their own working directory. The window
 waits up to 400 ms for corrections before normal delivery. Ties keep the
-spoken wording. Ctrl+Z in a corrected Master draft restores that wording.
+spoken wording. So do file and folder names while some of the project's
+files cannot be listed. Ctrl+Z in a corrected Master draft restores that wording.
 
 No phrase is preset. The Add stopp button selects While something can be
 stopped and Interrupt what is working. This interrupts Master in Master
@@ -231,7 +232,8 @@ speech = "f8"
 Only the two hold actions accept `alt` and `alt+shift` alone. Hold Alt
 to speak, or double tap to start and tap once to finish. Escape cancels.
 Read `shepr man drive` before speaking. A release can submit a prompt.
-Login dialogs own input. A desktop shortcut can intercept a key before
+Login dialogs own input. Escape there refuses the login and also stops any
+dictation still on its way. A desktop shortcut can intercept a key before
 it reaches the window.
 
 ## Errors fail the launch

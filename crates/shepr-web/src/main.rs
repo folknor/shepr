@@ -160,7 +160,7 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
         }
     });
     let (actions, requests) = mpsc::channel(limits::OUTBOX);
-    tokio::spawn(fleet::run(
+    let mut fleet = tokio::spawn(fleet::run(
         requests,
         tx.clone(),
         Arc::clone(&app.config),
@@ -181,6 +181,19 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
             // that failed has one it will never answer, so end the socket:
             // the page then reports that delivery as unknown and reconnects.
             _ = &mut master => break,
+            // Reconnect with a fresh observer even when its outbox is full.
+            result = &mut fleet => {
+                let reason = match result {
+                    Ok(Err(_)) => "Fleet unavailable",
+                    _ => "Fleet observer stopped",
+                };
+                let close = Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 1011,
+                    reason: reason.into(),
+                }));
+                let _closed = timeout(limits::WRITE, socket.send(close)).await;
+                break;
+            }
             Some(value) = output.recv() => {
                 let frame = Message::Text(value.to_string().into());
                 if !matches!(timeout(limits::WRITE, socket.send(frame)).await, Ok(Ok(()))) {
@@ -226,7 +239,15 @@ impl Browser {
             }
             Some("fleet") => {
                 if let Err(error) = self.actions.try_send(msg) {
-                    let view = error.into_inner()["view"].as_u64();
+                    if matches!(error, mpsc::error::TrySendError::Closed(_)) {
+                        bail!("Fleet observer stopped");
+                    }
+                    let rejected = error.into_inner();
+                    if rejected["op"] == "names" {
+                        // Both editors fall back to the original words on timeout.
+                        return Ok(());
+                    }
+                    let view = rejected["view"].as_u64();
                     self.tx.try_send(json!({"type":"fleet","op":"error","view":view,"error":"Fleet unavailable."}))?;
                 }
             }

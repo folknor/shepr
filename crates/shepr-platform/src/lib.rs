@@ -64,7 +64,9 @@ pub use private_file::{
     NotRegularFile, PrivateDirError, create_private_file, open_regular_file,
     require_private_directory, sync_directory,
 };
-pub use proc_environ::{EnvironRefusal, ProcessInstance, read_allowlisted_environ};
+pub use proc_environ::{
+    EnvironRefusal, ProcessInstance, ProcessPresence, read_allowlisted_environ,
+};
 pub use proc_tree::{
     ForegroundJob, ForegroundProcess, background_processes, foreground_group_leader_job,
     foreground_job, foreground_process_group_id, process_cwd, process_facts,

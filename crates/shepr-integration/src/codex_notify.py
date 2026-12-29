@@ -1,5 +1,6 @@
 # Codex runs notify for auxiliary threads too. Only the server can bind
 # a thread to the launch by comparing its exact tagged prompt.
+import time
 
 
 def main():
@@ -17,8 +18,10 @@ def main():
         return
     # Inputs include prior turns. Never search backwards for a match.
     text = messages[-1]
+    # Turn ids carry the wall clock, which can step back and leave every
+    # later turn looking old. The server orders by this clock instead.
     params = dict(pane_id=env["SHEPR_PANE_ID"], source="shepr:codex",
-                  session=str(thread), offer=turn.hex, seq=turn.int >> 80,
+                  session=str(thread), offer=turn.hex, seq=time.monotonic_ns(),
                   reply=event["last-assistant-message"],
                   receipt=submission(text))
     # Notification is best effort. Never retry a missing or refused reply.

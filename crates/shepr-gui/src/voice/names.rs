@@ -70,6 +70,16 @@ impl Names {
             .collect::<Vec<_>>()
             .join(", ")
     }
+    // Finals leave in capture order, each once its match is answered. One
+    // cancelled while it waited is dropped here and never delivered.
+    fn settled(&mut self) -> Option<Pending> {
+        while let Some(p) = self.pending.pop_front_if(|p| p.answer.is_some()) {
+            if !p.recording.control.cancelled() {
+                return Some(p);
+            }
+        }
+        None
+    }
     fn prompt(&self, route: &Route) -> String {
         self.cache
             .iter()
@@ -209,15 +219,7 @@ impl Desktop {
         self.drain_matches(cx);
     }
     fn drain_matches(&mut self, cx: &mut Context<'_, Self>) {
-        while let Some(p) = self
-            .voice
-            .names
-            .pending
-            .pop_front_if(|p| p.answer.is_some())
-        {
-            if p.recording.cancelled {
-                continue;
-            }
+        while let Some(p) = self.voice.names.settled() {
             let answer = p
                 .answer
                 .filter(|_| self.route(&p.recording.target) == p.recording.route);
@@ -293,6 +295,43 @@ fn correction(heard: &str, answer: Option<ResultData>) -> (String, Vec<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_stops_overlapping_dictations_newest_first() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let mut voice = Dictation::new(&mut Vec::new());
+        let wait = |voice: &mut Dictation, id, text: &str| {
+            let recording = voice.recording.take().expect("recording");
+            voice.names.pending.push_back(Pending {
+                recording,
+                id,
+                original: text.into(),
+                answer: None,
+            });
+        };
+        // The first waits for its names, the second decodes, the third speaks.
+        let first = voice.test_wake();
+        wait(&mut voice, 1, "first");
+        let second = voice.test_wake();
+        let third = voice.test_wake();
+        assert_eq!(voice.finishing.len(), 1);
+        for stopped in 1..=3 {
+            voice.cancel();
+            let live = [&third, &second, &first].map(|control| !control.cancelled());
+            assert_eq!(live, [false, stopped < 2, stopped < 3]);
+        }
+        assert!(voice.idle());
+
+        // A late answer cannot revive stopped words or hold back newer ones.
+        voice.test_wake();
+        wait(&mut voice, 2, "next");
+        for p in &mut voice.names.pending {
+            p.answer = Some(ResultData::Unavailable);
+        }
+        assert_eq!(voice.names.settled().expect("live").original, "next");
+        assert!(voice.names.settled().is_none());
+    }
+
     #[test]
     fn match_must_explain_every_change() {
         let reply = |replacement: Option<&str>| {

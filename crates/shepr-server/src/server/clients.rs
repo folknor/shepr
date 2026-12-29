@@ -534,6 +534,7 @@ enum ClientShellPressId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClientShellHeldInput {
+    pub(crate) generation: shepr_mux::events::RuntimeGeneration,
     pub(crate) target: shepr_protocol::PublicPaneId,
     pub(crate) release: ClientPaneInputEvent,
 }
@@ -691,6 +692,7 @@ impl ClientConnection {
     pub(crate) fn track_shell_input(
         &mut self,
         target: &shepr_protocol::PublicPaneId,
+        generation: shepr_mux::events::RuntimeGeneration,
         events: &[ClientPaneInputEvent],
     ) {
         let shell = self.shell_state_mut();
@@ -709,6 +711,7 @@ impl ClientConnection {
                     shell.held_inputs.insert(
                         (*target, ClientShellPressId::Key(code.clone())),
                         ClientShellHeldInput {
+                            generation,
                             target: *target,
                             release: ClientPaneInputEvent::Key {
                                 code: code.clone(),
@@ -748,11 +751,15 @@ impl ClientConnection {
                             kind: ClientMouseKind::Down(_),
                             ..
                         }
-                    ) || shell.held_inputs.contains_key(&id)
+                    ) || shell
+                        .held_inputs
+                        .get(&id)
+                        .is_some_and(|held| held.generation == generation)
                     {
                         shell.held_inputs.insert(
                             id,
                             ClientShellHeldInput {
+                                generation,
                                 target: *target,
                                 release: ClientPaneInputEvent::Mouse {
                                     kind: ClientMouseKind::Up(*button),
@@ -1044,6 +1051,7 @@ mod tests {
                 &crate::test_support::test_workspace_id("w1"),
                 shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),
             ),
+            shepr_mux::events::RuntimeGeneration::alloc(),
             &[ClientPaneInputEvent::Key {
                 code: shepr_protocol::ClientKeyCode::Char('x'),
                 modifiers: shepr_protocol::WireModifiers::NONE,
@@ -1071,6 +1079,7 @@ mod tests {
                 &crate::test_support::test_workspace_id("w1"),
                 shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),
             ),
+            shepr_mux::events::RuntimeGeneration::alloc(),
             &[
                 key(shepr_protocol::ClientKeyCode::Enter, ClientKeyKind::Press),
                 key(shepr_protocol::ClientKeyCode::Enter, ClientKeyKind::Press),

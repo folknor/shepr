@@ -119,7 +119,7 @@ pub(super) struct Menus {
 
 impl Menus {
     pub(super) fn open(&self) -> bool {
-        self.destination.is_some()
+        !self.commands.is_empty()
     }
 
     pub(super) fn insert(&mut self, text: &str) {
@@ -205,12 +205,15 @@ impl Desktop {
     }
 
     pub(crate) fn open_commands(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(destination) = self.command_destination().cloned()
-            && let Some(keys) = &self.display.nav.bindings
-        {
+        if let Some(keys) = &self.display.nav.bindings {
+            let destination = self.command_destination().cloned();
+            let mut commands = Command::list(keys, self.master.session_target());
+            if destination.is_none() {
+                commands.retain(|c| matches!(&c.action, Run::Local("reset_layout")));
+            }
             self.menus = Menus {
-                commands: Command::list(keys, self.master.session_target()),
-                destination: Some(destination),
+                commands,
+                destination,
                 ..Default::default()
             };
             self.voice.leave_pane();
@@ -227,9 +230,15 @@ impl Desktop {
         if self.disabled(index).is_some() {
             return;
         }
-        if let Some(destination) = self.menus.destination.take()
-            && let Some(action) = self.menus.commands.get(index).map(|c| c.action.clone())
-        {
+        let menu = std::mem::take(&mut self.menus);
+        if let Some(action) = menu.commands.get(index).map(|c| c.action.clone()) {
+            let Some(destination) = menu.destination else {
+                if let Run::Local(name) = action {
+                    self.local_command(name, window, cx);
+                }
+                cx.notify();
+                return;
+            };
             match action {
                 Run::NewSession(target) => {
                     self.show_master(true, cx);
@@ -304,7 +313,7 @@ impl Desktop {
                 self.menus.query.pop();
                 self.menus.selected = 0;
             }
-            "v" if m.control => {
+            _ if crate::input::paste_shortcut(k, true) => {
                 if let Some(text) = cx
                     .read_clipboard(gpui::ClipboardKind::Standard)
                     .and_then(|i| i.text())
@@ -332,7 +341,7 @@ impl Desktop {
             .px_2()
             .child("Commands")
             .when_else(
-                self.command_destination().is_some(),
+                self.display.nav.bindings.is_some(),
                 |d| {
                     d.cursor_pointer()
                         .hover(move |s| s.text_color(rgb(accent)))
@@ -375,9 +384,7 @@ impl Desktop {
                     ),
             );
         }
-        let Some(destination) = self.display.destination() else {
-            return root;
-        };
+        let destination = self.display.destination();
         let style = self.layout.style;
         let accent = self.accent();
         let card = || {
@@ -397,6 +404,7 @@ impl Desktop {
                 .max_w_full()
         };
         if !self.master.open
+            && let Some(destination) = destination
             && let Some((title, body)) = destination.notice.as_deref()
         {
             let dismiss = destination.clone();
@@ -431,14 +439,15 @@ impl Desktop {
                     ),
             );
         }
-        if !self.menus.open() && destination.panel.is_none() {
+        if !self.menus.open() && destination.is_none_or(|d| d.panel.is_none()) {
             self.menus.revealed = None;
             return root;
         }
         if self.context_destination().is_some() {
             return root;
         }
-        let dialog = destination.panel.as_ref().is_some_and(|p| p.is_dialog());
+        let model = destination.and_then(|d| d.panel.as_ref());
+        let dialog = model.is_some_and(|p| p.is_dialog());
         let mut panel = card()
             .w(self.settings.ui(if dialog { 340. } else { 560. }))
             .max_h_full()
@@ -484,7 +493,7 @@ impl Desktop {
                 )
         };
         let empty;
-        if let Some(model) = &destination.panel {
+        if let (Some(model), Some(destination)) = (model, destination) {
             self.menus.reveal(model.selected);
             panel = panel.child(heading(model.title.clone()));
             if !model.body.is_empty() {
@@ -599,21 +608,19 @@ impl Desktop {
             list = list.child("No matches");
         }
         panel = panel.child(list).child(buttons);
-        let cancel = destination
-            .panel
-            .as_ref()
+        let cancel = model
             .and_then(|p| p.buttons.first())
-            .cloned();
-        let destination = destination.clone();
+            .zip(destination)
+            .map(|(button, d)| (button.clone(), d.clone()));
         let overlay = div()
             .absolute()
             .inset_0()
             .occlude()
             .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                if let Some(cancel) = &cancel {
+                if let Some((button, destination)) = &cancel {
                     let _result = this
                         .actions
-                        .send(Action::Dispatch(cancel.press(destination.clone())));
+                        .send(Action::Dispatch(button.press(destination.clone())));
                 } else {
                     this.menus = Menus::default();
                     cx.notify();

@@ -90,7 +90,7 @@ impl Desktop {
         cx: &mut Context<'_, Self>,
     ) {
         match name {
-            "commands" if self.display.destination().is_some_and(|d| d.terminal) => {
+            "commands" if self.display.destination().is_none_or(|d| d.terminal) => {
                 self.open_commands(cx);
             }
             "interrupt" | "interrupt_master" | "interrupt_agent" => self.interrupt_work(name, cx),

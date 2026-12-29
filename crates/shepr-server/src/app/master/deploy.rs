@@ -45,7 +45,7 @@ async fn collect(mut task: tokio::process::Child) -> io::Result<Output> {
         .stderr
         .take()
         .ok_or_else(|| problem("Missing diagnostics"))?;
-    let (code, out, err) = tokio::try_join!(task.wait(), drain(stdout), drain(stderr))?;
+    let (code, out, err) = tokio::try_join!(task.wait(), drain_text(stdout), drain_text(stderr))?;
     Ok(Output {
         code: code.code(),
         out,
@@ -54,7 +54,11 @@ async fn collect(mut task: tokio::process::Child) -> io::Result<Output> {
 }
 
 // Drain even after the limit. Closing a pipe can interrupt a real deploy.
-async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<String> {
+async fn drain_text(pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&drain(pipe).await?).into_owned())
+}
+
+async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0; crate::limits::DEPLOY_CHUNK];
     loop {
@@ -67,7 +71,7 @@ async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<String
             bytes.drain(..MASTER_OUTPUT);
         }
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 fn line_id(value: &str) -> bool {
@@ -203,171 +207,189 @@ fn plan(output: &Output, project: &str, entry: &Deployment) -> io::Result<(Strin
     Ok((steps.join(", "), hash.finish()))
 }
 
-fn outcome(output: &Output) -> &'static str {
-    let errors = format!("{}\n{}", output.err, output.out).to_ascii_lowercase();
-    match output.code {
-        Some(0) => "succeeded",
-        Some(2) => "failed",
-        Some(1)
-            if ![
-                "connection",
-                "disconnect",
-                "cut short",
-                "completion",
-                "exit code 255",
-                "interrupt",
-                "signal",
-                "unconfirmed",
-                "may still",
-                "ssh",
-                "transport",
-                "timeout",
-                "timed out",
-                "broken pipe",
-                "unknown",
-                "lost",
-            ]
-            .iter()
-            .any(|s| errors.contains(s))
-                && (errors.contains("error: refus")
-                    || errors.contains("nothing was changed")
-                    || errors.contains("script for ") && errors.contains("(exit code 1)")
-                    || errors.contains("build failed")) =>
-        {
-            "failed"
+// Deploy documents 2 as invalid arguments and 130 as an interrupt between
+// steps, before the deploy script. Exit 1 covers a refusal, a failed build
+// and a lost connection alike, so it stays unknown here even when the build
+// clearly failed. Its log cannot settle it, since remote output shares the
+// stream. The status query reads the attempt record that does.
+fn outcome(code: Option<i32>) -> &'static str {
+    match code {
+        Some(0) => "succeeded.",
+        Some(2) => "failed. Deploy rejected its arguments and changed nothing.",
+        Some(130) => "was stopped before its deploy script ran. Production was not changed.",
+        Some(_) => {
+            "ended with an error. The remote outcome is unknown.\nCheck deploy status before any further order."
         }
-        _ => "unknown",
+        None => {
+            "left no result, so its outcome is unknown.\nCheck deploy status before any further order."
+        }
     }
 }
 
-// A journal line can contain a complete credential, as can status_command
-// and build output. Retain known states and progress, never arbitrary values.
-fn tail(output: &Output) -> String {
-    let mut lines = Vec::new();
-    for line in output.err.lines().chain(output.out.lines()) {
-        let text = line.trim();
-        if let Some(sha) = text
-            .strip_prefix("==> Deploying ")
-            .and_then(|s| s.split_once(" at "))
-            .map(|(_, sha)| sha)
-            .filter(|s| commit(s))
-        {
-            lines.push(format!("Deploying commit {sha}"));
-        } else if let Some(id) = text
-            .strip_prefix("commit:")
-            .and_then(|s| s.split_whitespace().next())
-            .filter(|id| id.len() == 7 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            let behind = text
-                .split_once(" - ")
-                .and_then(|(_, s)| s.split_whitespace().next()?.parse::<usize>().ok());
-            let detail = behind.map_or_else(
-                || {
-                    if text.ends_with("up to date") {
-                        " (up to date)".to_owned()
-                    } else {
-                        String::new()
-                    }
-                },
-                |n| format!(" ({n} behind)"),
-            );
-            lines.push(format!("Last completed commit {id}{detail}"));
-        } else if let Some(state) = [
-            "clear (no lock held)",
-            "deploy.lock is held",
-            "activity.lock is held",
-            "stale lock-owner",
-            "recovery-required is set",
-            "recovery-required flag could not be read",
-            "failed before",
-            "FAILED before",
-            "FAILED during",
-            "failed during",
-            "cancelled after",
-            "in progress",
-            "interrupted",
-            "not yet deployed",
-            "status is unknown",
-            "outcome unknown",
-            "commits behind",
-            "service:  inactive",
-            "service:  active",
-            "service:  failed",
-            "Provisioning...",
-            "Running deploy script...",
-            "Installing dependencies",
-            "Writing systemd service",
-            "Deploy FAILED during activation",
-            "Build failed",
-            "Connection lost",
-            "did not report completion",
-            "==> Done!",
-        ]
-        .into_iter()
-        .find(|s| text.contains(s))
-        {
-            lines.push(state.to_string());
-        } else {
-            let words = text
-                .split_whitespace()
-                .map(|s| s.trim_matches(&[':', ',', '[', ']', '.'][..]))
-                .filter(|s| {
-                    matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "error"
-                            | "failed"
-                            | "warn"
-                            | "warning"
-                            | "info"
-                            | "started"
-                            | "stopped"
-                            | "starting"
-                            | "stopping"
-                            | "ready"
-                            | "running"
-                            | "listening"
-                            | "timeout"
-                            | "panic"
-                            | "refused"
-                            | "build"
-                            | "succeeded"
-                            | "complete"
-                            | "completed"
-                            | "disconnected"
-                            | "interrupted"
-                            | "unavailable"
-                            | "restarted"
-                            | "connection"
-                            | "lost"
-                            | "denied"
-                            | "crashed"
-                            | "busy"
-                    )
-                })
-                .collect::<Vec<_>>();
-            if !words.is_empty() {
-                let time = text.split_whitespace().find(|s| {
-                    s.len() == 8
-                        && s.as_bytes()[2] == b':'
-                        && s.as_bytes()[5] == b':'
-                        && s.bytes().all(|b| b.is_ascii_digit() || b == b':')
-                });
-                let summary = words.join(" ");
-                lines.push(match time {
-                    Some(t) => format!("{t} {summary}"),
-                    None => summary,
-                });
+// Fixed phrases for the records deploy itself prints between its heading and
+// the service line. Everything after that line is status_command output or
+// config detail. A static project has no service line, so its status_command
+// could imitate a record, but only ever select one of these phrases. Values
+// such as the failed command, branch and backup paths never leave here.
+fn status_summary(out: &str, heading: &str) -> Option<String> {
+    let mut lines = out.lines();
+    if lines.next() != Some(heading) {
+        return None;
+    }
+    let mut report = Vec::new();
+    for line in lines {
+        let Some(text) = line.strip_prefix("  ") else {
+            continue;
+        };
+        if let Some(value) = text.strip_prefix("commit:   ") {
+            let id = value.split(' ').next().unwrap_or_default();
+            if id.len() != 7 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
             }
+            let age = value.rsplit_once(" - ").map(|(_, age)| age);
+            let behind = age
+                .and_then(|age| age.split_once(" commit"))
+                .filter(|(_, rest)| matches!(*rest, " behind" | "s behind"))
+                .and_then(|(count, _)| count.parse::<u64>().ok());
+            report.push(match (age, behind) {
+                (_, Some(n)) => format!("Last completed deploy {id}, {n} behind."),
+                (Some("up to date"), _) => format!("Last completed deploy {id}, up to date."),
+                _ => format!("Last completed deploy {id}."),
+            });
+        } else if text == "not yet deployed" {
+            report.push("Not yet deployed.".into());
+        } else if let Some(value) = text.strip_prefix("lock:     ") {
+            report.push(
+                phrase(
+                    value,
+                    &[
+                        ("clear (", "No deploy is running."),
+                        (
+                            "deploy.lock is held",
+                            "A deploy or service operation is in progress.",
+                        ),
+                        (
+                            "activity.lock is held",
+                            "A deploy phase may still be running.",
+                        ),
+                        (
+                            "stale lock-owner",
+                            "No deploy is running. A stale lock owner remains.",
+                        ),
+                    ],
+                )
+                .unwrap_or("Lock state unknown.")
+                .into(),
+            );
+        } else if let Some(value) = text.strip_prefix("WARNING: ") {
+            report.push(warning(value).into());
+        } else if text.starts_with("  recovery start FAILED") {
+            report.push("The previous service was not started again.".into());
+        } else if let Some(value) = text.strip_prefix("service:  ") {
+            let state = value.split(' ').next().unwrap_or_default();
+            let state = ["running", "stopped", "failed", "starting", "stopping"]
+                .into_iter()
+                .find(|known| *known == state)
+                .unwrap_or("unknown");
+            report.push(format!("Service {state}."));
+            break;
         }
     }
-    let start = lines.len().saturating_sub(crate::limits::DEPLOY_LINES);
-    let mut tail = lines[start..].join("\n");
-    tail.truncate(tail.floor_char_boundary(MASTER_OUTPUT));
-    if tail.is_empty() {
-        "No shareable lines.".into()
+    report.dedup();
+    (!report.is_empty()).then(|| report.join("\n"))
+}
+
+fn phrase(value: &str, known: &[(&str, &'static str)]) -> Option<&'static str> {
+    known
+        .iter()
+        .find(|(prefix, _)| value.starts_with(prefix))
+        .map(|(_, text)| *text)
+}
+
+fn warning(value: &str) -> &'static str {
+    let attempt = value
+        .strip_prefix("last attempt (")
+        .and_then(|rest| rest.split_once(") "))
+        .map(|(_, ending)| ending);
+    let known = if let Some(ending) = attempt {
+        phrase(
+            ending,
+            &[
+                (
+                    "FAILED before the deploy script ran",
+                    "The last attempt failed while uploading. Production was not changed.",
+                ),
+                (
+                    "was CANCELLED by Ctrl-C before",
+                    "The last attempt was cancelled. Production was not changed.",
+                ),
+                (
+                    "FAILED before changing production",
+                    "The last attempt failed to build. Production was not changed.",
+                ),
+                (
+                    "was REFUSED",
+                    "The last attempt was refused over a changed server config file. Production was not changed.",
+                ),
+                (
+                    "FAILED before replacing",
+                    "The last attempt failed before replacing anything. Check the service.",
+                ),
+                (
+                    "FAILED during activation",
+                    "The last attempt failed during activation and needs recovery.",
+                ),
+                (
+                    "updated the site but failed to finish",
+                    "The last attempt updated the site but did not finish.",
+                ),
+                (
+                    "started the service but failed to finish",
+                    "The last attempt started the service but did not finish.",
+                ),
+            ],
+        )
+    } else if value.starts_with("deploy ") && value.contains(" is in progress, or was ") {
+        Some("An attempt is in progress or was interrupted. Its outcome is unknown.")
     } else {
-        tail
-    }
+        phrase(
+            value,
+            &[
+                ("recovery-required is set", "Recovery is required."),
+                (
+                    "the recovery-required flag could not be read",
+                    "Whether recovery is required is unknown.",
+                ),
+                (
+                    "could not check the latest commit",
+                    "How far behind it is could not be checked.",
+                ),
+            ],
+        )
+    };
+    known.unwrap_or("Deploy reported another warning. Run deploy status in a terminal.")
+}
+
+// Merge at the child so the private suffix preserves write order and bytes.
+async fn service_logs(
+    loc: &Location,
+    project: &str,
+    home: &Path,
+    record: &Path,
+) -> io::Result<Option<i32>> {
+    let (reader, writer) = std::io::pipe()?;
+    let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
+    let mut task = child(loc, "deploy")
+        .current_dir(home)
+        .args(["logs", project])
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn()?;
+    let (status, bytes) = tokio::try_join!(task.wait(), drain(reader))?;
+    use std::io::Write;
+    let mut private = shepr_platform::create_private_file(&record.with_extension("out"))?;
+    private.write_all(&bytes)?;
+    Ok(status.code())
 }
 
 pub(super) async fn inspect(
@@ -416,31 +438,34 @@ pub(super) async fn inspect(
             "Installed deploy list unavailable or disagrees with checkout",
         ));
     }
-    if operation != DeployOperation::Preview {
-        let command = if operation == DeployOperation::Status {
-            "status"
-        } else if entry.kind == "static" {
+    if operation == DeployOperation::Status {
+        let output = run(loc, "deploy", &["status", project], &home).await?;
+        let heading = format!(
+            "{project} ({}) on {}",
+            entry.kind,
+            entry.destination().unwrap_or_default()
+        );
+        let report = (output.code == Some(0))
+            .then(|| status_summary(&output.out, &heading))
+            .flatten()
+            .unwrap_or_else(|| "The status query returned no reliable result.".into());
+        return Ok(Event::Answer {
+            text: format!("{project} on {target}.\n{report}"),
+        });
+    }
+    if operation == DeployOperation::Logs {
+        if entry.kind == "static" {
             return Err(problem("Static projects have no service journal"));
-        } else {
-            "logs"
-        };
-        let output = run(loc, "deploy", &[command, project], &home).await?;
-        if operation == DeployOperation::Logs {
-            use std::io::Write;
-            let mut private = shepr_platform::create_private_file(&record.with_extension("out"))?;
-            private.write_all(output.out.as_bytes())?;
-            private.write_all(output.err.as_bytes())?;
         }
-        let state = if output.code == Some(0) {
-            "succeeded"
+        // Journal lines are arbitrary text. Even a single familiar word
+        // misreads "not ready" or "failed over", so chat gets only the result.
+        let state = if service_logs(loc, project, &home, record).await? == Some(0) {
+            "succeeded. Read it with Show private output in a window on this host"
         } else {
             "returned no reliable result"
         };
         return Ok(Event::Answer {
-            text: format!(
-                "{project} on {target}. The {command} query {state}. Filtered tail\n{}",
-                tail(&output)
-            ),
+            text: format!("{project} on {target}. The logs query {state}."),
         });
     }
     let output = run(loc, "deploy", &["deploy", project, "--dry-run"], &home).await?;
@@ -528,23 +553,8 @@ pub(super) async fn observe(
     let code = std::fs::read_to_string(record.with_extension("exit"))
         .ok()
         .and_then(|s| s.trim().parse().ok());
-    let out = shepr_paths::deploy_tail(record, MASTER_OUTPUT).unwrap_or_default();
-    let result = Output {
-        code,
-        out,
-        err: String::new(),
-    };
-    let state = outcome(&result);
     Event::Answer {
-        text: format!(
-            "Deploy of {project} to {target} {state}. Filtered tail\n{}{}",
-            tail(&result),
-            if state == "unknown" {
-                "\nCheck deploy status before any further order."
-            } else {
-                ""
-            }
-        ),
+        text: format!("Deploy of {project} to {target} {}", outcome(code)),
     }
 }
 
@@ -581,22 +591,54 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_attempts_and_filtered_output() {
-        for (code, err) in [
-            (Some(1), "Build failed. Connection lost"),
-            (None, ""),
-            (Some(130), "Build failed"),
-            (Some(1), "did not report completion"),
-        ] {
-            let output = Output {
-                code,
-                out: "sample 12:34:56 event started".into(),
-                err: err.into(),
-            };
-            assert_eq!(outcome(&output), "unknown");
-            let visible = tail(&output);
-            assert!(visible.contains("12:34:56 started"));
-            assert!(!visible.contains("sample"));
+    fn only_documented_exits_settle_the_outcome() {
+        assert_eq!(outcome(Some(0)), "succeeded.");
+        for code in [None, Some(1), Some(75), Some(-9)] {
+            assert!(outcome(code).contains("unknown"), "{code:?}");
         }
+        for code in [Some(2), Some(130)] {
+            let text = outcome(code);
+            assert!(
+                !text.contains("unknown") && !text.contains("succeeded"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_reports_only_known_records_in_fixed_words() {
+        let heading = "fern (rust) on green";
+        let report = "fern (rust) on green\n  last completed deploy:\n  commit:   abcdef1 (sample) - 3 commits behind\n  deployed: sample\n  lock:     clear (no lock held)\n  WARNING: last attempt (deploy A1 from sample) FAILED before changing production: the clone, install or build failed, and the service was not touched.\n    failed at: sample --token sample\n  WARNING: sample\n  service:  running (enabled)\n  service:  failed\n  WARNING: recovery-required is set by attempt sample.\n  sample\n  config:   sample\n";
+        assert_eq!(
+            status_summary(report, heading).as_deref(),
+            Some(
+                "Last completed deploy abcdef1, 3 behind.\nNo deploy is running.\nThe last attempt failed to build. Production was not changed.\nDeploy reported another warning. Run deploy status in a terminal.\nService running."
+            )
+        );
+        // A cut head or another project proves nothing.
+        assert!(status_summary(report, "fern (rust) on blue").is_none());
+        assert!(status_summary("  service:  running (enabled)\n", heading).is_none());
+        assert!(status_summary("fern (rust) on green\n", heading).is_none());
+    }
+
+    #[tokio::test]
+    async fn private_tail_cannot_supply_completion_or_progress() {
+        let dir = shepr_test_support::ScratchDir::new("deploy-tail");
+        let record = dir.path().join("attempt");
+        let (tx, _) = tokio::sync::watch::channel(String::new());
+        std::fs::write(record.with_extension("exit"), "1").expect("exit");
+        let noise = "x".repeat(MASTER_OUTPUT + 1);
+        std::fs::write(
+            record.with_extension("out"),
+            format!("Connection lost\n{noise}\nBuild failed\nnot ready\nnot running\nno deploy.lock is held"),
+        )
+        .expect("output");
+        let event = observe(&record, "fern", "green", &tx).await;
+        assert_eq!(
+            event,
+            Event::Answer {
+                text: "Deploy of fern to green ended with an error. The remote outcome is unknown.\nCheck deploy status before any further order.".into(),
+            }
+        );
     }
 }

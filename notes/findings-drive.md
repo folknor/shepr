@@ -31,46 +31,6 @@ reading a partial manifest grammar. Custom install roots (`CARGO_HOME`) and the
 full build selection are not covered. Either the build tool publishes an install
 inventory, or shepr keeps a documented subset and says unknown outside it.
 
-## DRV-003 - Claude offers are advertised before the feedback connection exists
-
-**Defect hunt, drive-api.**
-
-*Claude offers are advertised before the feedback connection exists*
-
-Medium impact, high confidence. This breaks the live Stop hook condition in `docs/drive.md`. Acceptance correctly stays unknown.
-
-In `app/drive.rs::drive_observe`, the server stores a sender and spawns `deliver` before it has connected or checked the peer. `Session::offer` tests only whether the receiver has closed. In `crates/shepr-integration/src/drive.py` and `drive_common.py` the hook gives the API four seconds and abandons the listener on an unacknowledged observation. The API allows 15 seconds for app dispatch. After a five-second app stall, a queued observation can therefore install an offer for an already dead hook. A read and prompt drained before the delivery task runs can successfully consume it, replace the submission and lose the message without any possibility of delivery. Even a successful connect can precede the hook receiving the API acknowledgement.
-
-Record the completion independently and publish a sendable offer only after the hook confirms readiness on the connected socket. Correlate readiness with that exact session and offer so a late connection cannot replace a newer turn. Keep disconnects after handoff uncertain and never retry.
-
-**Hygiene hunt, drive-api.**
-
-- drive_observe installs a Claude offer and spawns deliver before connecting or checking credentials. Session::offer tests only whether the oneshot receiver is open. A read can advertise it and drive_prompt consume it before a connection failure. hooks/drive.py also waits for the API acknowledgement before accepting, so even a connected stream can precede a hook abandoning the request. Publish a ready offer only after a handshake and recheck the same pane/session/offer generation. Test connect failure, late acknowledgement, replacement and disconnect. A ready offer still cannot prove receipt.
-
-**Design hunt, drive-api.**
-
-Separate the pure transition from the transport. Session::codex_turn and drive_observe currently spawn tasks directly. A Codex offer allocates a waiting task just to hold a thread string. Store the bound thread as the destination and spawn queue_codex only at consumption. Claude needs the live socket. Its sender is visible before deliver has connected or checked the peer, so !tx.is_closed() can briefly advertise a channel that will never work. Publish readiness after connection with a generation check against replacement or pane removal. Keep transport completion distinct from receipt. A queue can outlive the pane.
-
-## DRV-004 - Clock order can discard the only receipt
-
-**Defect hunt, drive-api.**
-
-*Wall clock order can discard the only receipt and leave an obsolete offer*
-
-Medium impact, high confidence in the comparisons. I did not measure clock corrections or hook scheduling.
-
-`crates/shepr-integration/src/drive.py` assigns sequence with `time.time_ns()` when the async hook runs. `codex_notify.py` uses only the top 48 timestamp bits of the turn UUID, at millisecond resolution. Both Rust admission paths discard every observation with seq less than or equal to the last before checking the receipt. After a backward wall clock adjustment a later Claude turn can carry the exact pending text and still be discarded, including its new reply and offer. A delayed earlier Claude hook can also start later, receive a larger sequence and replace a newer reply. For Codex, two distinct turn ids at one timestamp compare equal. A dropped queue receipt leaves expected set, which suppresses all subsequent offers even when unrelated owner turns complete.
-
-The manual calls last_reply the most recent completion and offers current. Missing evidence can legitimately leave delivery unknown. Here the server received evidence and threw it away. Separate duplicate event identity, exact receipt matching and ordering of the current offer. Test a later matching receipt with a lower clock reading and a delayed earlier notification. Verify the agent's ordering guarantees before relying on any other part of its UUID.
-
-**Hygiene hunt, drive-api.**
-
-- Claude seq is time.time_ns() sampled after starting the hook. Codex seq is the high 48 bits of a UUIDv7 turn, only millisecond resolution. Session rejects <= for both. Clock rollback can reject fresh observations, same-millisecond Codex turns collide, and a delayed Claude process can sample later for older work. The hook event and the clock are different sources of ordering. Prefer agent-supplied causal identifiers where available, track duplicates separately and leave uncertain ordering unknown. Inject equal times, rollback and delayed callbacks. No test can establish upstream ordering without an upstream contract.
-
-**Hygiene hunt, agents-host.**
-
-- **Codex ordering loses information.** codex_notify.py derives seq by shifting the turn UUID right 80 bits. Two distinct version 7 turns in the same millisecond yield equal seq. server/app/drive.rs Session::codex_turn rejects the second with <= even if the offer and receipt differ. valid_thread checks hexadecimal shape only while Python requires version 7 and normalizes via UUID. drive_observe also accepts only strictly increasing Claude wall-clock nanoseconds, with no hook clock reanchor. A backward step can suppress new offers. Use a shared validated identity grammar, separate deduplication from ordering, and require evidence of order when ambiguous. Test two distinct same-time turns, duplicates, reversal and a late earlier observation. Frequency unverified.
-
 ## DRV-008 - The first accepted stop can miss the final save error
 
 **Defect hunt, drive-api.**

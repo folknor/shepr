@@ -5,7 +5,7 @@
 use crate::UsableCwd;
 use shepr_agent::Agent;
 use shepr_detect::BackgroundAgent;
-use shepr_platform::{Pgid, Pid, ProcessInstance};
+use shepr_platform::{Pgid, Pid, ProcessInstance, ProcessPresence};
 
 /// Event-loop reads never stat: a hung mount must not stall other panes.
 pub(super) fn readlink_process_cwd(pid: Pid) -> Option<std::path::PathBuf> {
@@ -72,6 +72,9 @@ pub(super) struct ProcessProbeResult {
     /// terminal's foreground (stopped or running in the background). Only
     /// looked for when an agent was identified before and none is now.
     pub(super) background_agents: Vec<BackgroundAgent>,
+    /// What became of the held process. Looked up only when a different
+    /// foreground incarnation was selected, `None` otherwise.
+    pub(super) previous_process: Option<ProcessPresence>,
     pub(super) identity: ProcessProbeIdentity,
 }
 
@@ -137,6 +140,7 @@ fn process_probe_result(
     ProcessProbeResult {
         process_group_id: Some(job.process_group_id),
         foreground_is_pane_shell: Foreground::from_job(Some(job), pid).is_shell(),
+        previous_process: None,
         background_agents: Vec::new(),
         identity,
     }
@@ -163,6 +167,7 @@ pub(super) fn probe_foreground_process_from_jobs(
     ProcessProbeResult {
         process_group_id: foreground_pgid,
         foreground_is_pane_shell: false,
+        previous_process: None,
         background_agents: Vec::new(),
         identity: ProcessProbeIdentity::Unidentified,
     }
@@ -186,10 +191,12 @@ pub(super) fn probe_foreground_process(
             .as_ref(),
         || shepr_platform::foreground_job(pid),
     );
-    if let Some(held) = held
-        && probe.agent().is_none()
-    {
-        probe.background_agents = shepr_detect::background_agent_processes(pid, held);
+    if let Some(held) = held {
+        match probe.agent_process() {
+            None => probe.background_agents = shepr_detect::background_agent_processes(pid, held),
+            Some(current) if current != held => probe.previous_process = Some(held.presence()),
+            Some(_) => {}
+        }
     }
     probe
 }
@@ -271,6 +278,7 @@ mod tests {
         let result = ProcessProbeResult {
             process_group_id: Pgid::new(17),
             foreground_is_pane_shell: false,
+            previous_process: None,
             background_agents: Vec::new(),
             identity: ProcessProbeIdentity::Unidentified,
         };

@@ -6,13 +6,25 @@ use std::io::Read as _;
 use std::time::Duration;
 
 impl BridgeUpload {
-    /// Stop copying. Bytes already read are still written.
+    /// Stop copying, including a pending pipe write.
     fn cancel(&self) {
         self.stop.cancel();
     }
 
     fn is_finished(&self) -> bool {
         self.worker.is_finished()
+    }
+}
+
+impl UploadWriter for Vec<u8> {
+    fn wait_for_room(&self, _wake: &shepr_platform::StreamWake) -> io::Result<()> {
+        panic!("a vector is never full")
+    }
+}
+
+impl UploadWriter for io::PipeWriter {
+    fn wait_for_room(&self, wake: &shepr_platform::StreamWake) -> io::Result<()> {
+        wake.wait_writable(self)
     }
 }
 
@@ -38,6 +50,12 @@ fn upload_cancellation_preserves_pending_endpoint_download() {
 
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    impl UploadWriter for ForwardedInput {
+        fn wait_for_room(&self, _wake: &shepr_platform::StreamWake) -> io::Result<()> {
+            panic!("a channel is never full")
         }
     }
 
@@ -141,6 +159,56 @@ fn bridge_download_drain_timeout_does_not_join_and_shuts_down_the_stream() {
         .send(())
         .expect("download worker is still waiting");
     assert_eq!(client.read(&mut byte).expect("shutdown reaches peer"), 0);
+}
+
+#[test]
+fn cancellation_joins_upload_while_an_idle_reader_holds_the_pipe() {
+    use std::os::fd::AsRawFd;
+
+    let (mut client, stream) = upload_test_streams();
+    let (_holder, mut pipe) = std::io::pipe().expect("pipe");
+    shepr_platform::set_nonblocking(pipe.as_raw_fd()).expect("nonblocking pipe");
+    loop {
+        match pipe.write(&[0; 4096]) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("fill pipe: {error}"),
+        }
+    }
+    client.write_all(&[1; 4096]).expect("paste");
+    let upload =
+        BridgeUpload::spawn(stream, pipe, Arc::new(AtomicBool::new(false))).expect("upload");
+    thread::sleep(BRIDGE_CHILD_POLL * 2);
+    assert!(!upload.is_finished());
+    upload.cancel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(upload.join()).expect("join receiver"));
+    let end = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("bounded join")
+        .expect("upload worker");
+    assert_eq!(end.result.expect("cancelled"), 0);
+}
+
+#[test]
+fn an_upload_past_a_full_pipe_resumes_as_the_reader_drains() {
+    use std::os::fd::AsRawFd;
+
+    let (mut client, stream) = upload_test_streams();
+    let (mut reader, pipe) = std::io::pipe().expect("pipe");
+    shepr_platform::set_nonblocking(pipe.as_raw_fd()).expect("nonblocking pipe");
+    let upload =
+        BridgeUpload::spawn(stream, pipe, Arc::new(AtomicBool::new(false))).expect("upload");
+    let paste = vec![7_u8; 1024 * 1024];
+    let sent = paste.clone();
+    let writer = thread::spawn(move || client.write_all(&sent).expect("paste"));
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).expect("drained");
+    assert_eq!(output, paste);
+    writer.join().expect("client");
+    let end = upload.join().expect("upload worker");
+    assert_eq!(end.result.expect("copied"), paste.len() as u64);
+    assert!(end.client_closed);
 }
 
 #[test]

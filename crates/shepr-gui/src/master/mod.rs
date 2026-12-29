@@ -122,13 +122,19 @@ impl Chat {
         }
         let start = end - page.events.len();
         if let Some(saved) = &self.submitted
-            && !saved.decision
             && saved.id == page.conversation.id
             && saved.revision
                 .checked_sub(start)
                 .and_then(|i| page.events.get(i))
                 .is_some_and(|e| {
-                    matches!(e, Event::Owner { text } | Event::Held { text } if text == &saved.text)
+                    if saved.decision {
+                        matches!(
+                            (shepr_api::schema::master::decision(&saved.text), e),
+                            (Some(true), Event::Running { .. }) | (Some(false), Event::Denied)
+                        )
+                    } else {
+                        matches!(e, Event::Owner { text } | Event::Held { text } if text == &saved.text)
+                    }
                 })
         {
             self.submitted = None;
@@ -806,7 +812,7 @@ impl Master {
                     );
                 }
             }
-            "v" if m.control && !m.alt => {
+            _ if crate::input::paste_shortcut(k, true) => {
                 if let Some(text) = cx
                     .read_clipboard(gpui::ClipboardKind::Standard)
                     .and_then(|i| i.text())
@@ -995,6 +1001,44 @@ mod tests {
             assert_eq!(m.chat.draft, "Ja\nlater");
             assert_eq!(m.chat.decision_revision, Some(0));
         }
+    }
+
+    #[test]
+    fn uncertain_refusal_needs_the_exact_decision_event() {
+        let mut m = master();
+        let t = &mut m.chat;
+        t.draft = "nei".into();
+        t.submit_editor(0, true);
+        t.draft = "later".into();
+        let mut page = Page {
+            conversation: Conversation {
+                id: t.id.clone(),
+                revision: 2,
+                state: State::Idle,
+            },
+            times: vec![None, None],
+            events: vec![Event::Recovered, Event::Denied],
+            draft: String::new(),
+        };
+        assert!(t.page(2, page.clone()));
+        assert!(t.submitted.is_some());
+        page.events[0] = Event::Running {
+            action: shepr_api::schema::master::Action::List {
+                show: false,
+                machine: None,
+            },
+        };
+        t.page(2, page.clone());
+        assert!(t.submitted.is_some());
+        page.events.swap(0, 1);
+        t.page(2, page.clone());
+        assert!(t.submitted.is_none());
+        assert_eq!(t.draft, "later");
+
+        t.draft = "yes".into();
+        t.submit_editor(1, true);
+        t.page(2, page);
+        assert!(t.submitted.is_none());
     }
 
     #[test]

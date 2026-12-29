@@ -229,7 +229,7 @@ impl Desktop {
                         self.set_font(role, Change::Family(name), cx);
                     }
                 }
-                "v" if k.modifiers.control => {
+                _ if crate::input::paste_shortcut(k, true) => {
                     if let Some(text) = cx
                         .read_clipboard(gpui::ClipboardKind::Standard)
                         .and_then(|i| i.text())

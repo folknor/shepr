@@ -5,7 +5,8 @@ export function fleet(root, send, record, cancel, review) {
   let view = null, active = false, correction = null;
   const pending = new Map();
   const drafts = new Map();
-  const post = (op, fields = {}) => send({ type: 'fleet', op, view: view?.id, ...fields });
+  const post = (op, fields = {}, reject) =>
+    send({ type: 'fleet', op, view: view?.id, ...fields }, reject);
   const el = (tag, text = '', cls = '') => {
     const node = document.createElement(tag);
     node.textContent = text;
@@ -68,7 +69,10 @@ export function fleet(root, send, record, cancel, review) {
   const caption = el('div');
   const take = button('Take over', () => {
     if (active) release();
-    else post('take', {on: true});
+    else if (post('take', {on:true})) {
+      take.disabled = true;
+      view.takeTimer = deadline('Takeover');
+    } else notice.textContent = 'Takeover request not sent.';
   });
   bar.append(button('Back', close), caption, take);
   const screen = el('pre', '', 'fleet-screen');
@@ -166,10 +170,11 @@ export function fleet(root, send, record, cancel, review) {
       return;
     }
     const id = ++serial;
-    if (!active || !view || !post('input', {id, kind, ...fields})) {
+    let failure = 'Pane unavailable. Input not sent.';
+    if (!active || !view || !post('input', {id, kind, ...fields}, reason => { failure = reason; })) {
       if (kind === 'paste' && view) view.pasteFailed = true;
       if (kind === 'dictation') review(fields.text);
-      notice.textContent = 'Pane unavailable. Input not sent.';
+      notice.textContent = failure;
       return;
     }
     const sent = {kind, text:fields.text, take:view.take, held:[]};
@@ -203,6 +208,7 @@ export function fleet(root, send, record, cancel, review) {
     setTimeout(() => deliver(text), 1000);
   }
   function release() {
+    clearTimeout(view?.takeTimer);
     if (view && active) {
       post('take', {on:false});
       cancel('Pane released. Nothing sent.');
@@ -216,7 +222,16 @@ export function fleet(root, send, record, cancel, review) {
     controls.hidden = true;
     take.textContent = 'Take over';
   }
+  function deadline(request) {
+    const id = view.id;
+    return setTimeout(() => {
+      if (view?.id !== id || view.failed) return;
+      post('close');
+      receive({op:'error', view:id, error:request + ' unanswered. Open the pane again.'});
+    }, 10000);
+  }
   function close() {
+    clearTimeout(view?.openTimer);
     release();
     if (view) post('close');
     if (abandonInputs()) warning.textContent = 'Pane input delivery unknown. Check before repeating.';
@@ -274,6 +289,7 @@ export function fleet(root, send, record, cancel, review) {
     editor.value = drafts.get(view.draft) || '';
     editor.oninput();
     atEnd = true;
+    view.openTimer = deadline('Pane request');
     screen.textContent = 'Loading pane...';
     take.disabled = true;
     notice.textContent = '';
@@ -324,12 +340,17 @@ export function fleet(root, send, record, cancel, review) {
     if (!view || msg.view !== view.id || view.failed) return;
     switch (msg.op) {
       case 'error':
+        clearTimeout(view.openTimer);
         view.failed = true;
         release();
         take.disabled = true;
         notice.textContent = msg.error + (abandonInputs() ? ' Input delivery unknown.' : '');
         break;
       case 'take':
+        if (!msg.on && view.takeTimer) return;
+        clearTimeout(view.takeTimer);
+        view.takeTimer = null;
+        take.disabled = false;
         if (!msg.on || !visible || document.hidden) {
           release();
           return;
@@ -341,8 +362,9 @@ export function fleet(root, send, record, cancel, review) {
         screen.scrollTop = screen.scrollHeight;
         break;
       case 'text': {
+        clearTimeout(view.openTimer);
         displayText(msg.text);
-        take.disabled = false;
+        if (!view.takeTimer) take.disabled = false;
         break;
       }
       case 'pane-names':

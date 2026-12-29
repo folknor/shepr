@@ -36,6 +36,9 @@ pub(crate) enum PaneResizeTiming {
     /// arriving or taking over a workspace, a screen flip), after which
     /// nothing follows at once.
     Immediate,
+    /// A global sweep may discover a changed layout or source. Leave a
+    /// gesture alone when it still targets exactly the same pane sizes.
+    Reconcile,
     /// Once the geometry has held for `PANE_RESIZE_SETTLE`: a change that may
     /// be one step of a continuous gesture (a client's surface resize, a split
     /// ratio or pane resize command). A workspace laid out for the first time
@@ -125,7 +128,14 @@ impl App {
         };
         let previous = workspace.spawn_geometry();
         self.state.record_workspace_geometry(workspace_id, geometry);
-        if timing == PaneResizeTiming::Immediate || previous.is_none() {
+        if timing == PaneResizeTiming::Reconcile
+            && previous == Some(geometry)
+            && let Some(pending) = self.pending_pane_resizes.workspaces.get(workspace_id)
+            && pending.target == self.laid_out_pane_sizes(workspace_id)
+        {
+            return false;
+        }
+        if timing != PaneResizeTiming::Settled || previous.is_none() {
             self.resize_workspace_panes(workspace_id);
             self.pending_pane_resizes.settle(workspace_id);
         } else {

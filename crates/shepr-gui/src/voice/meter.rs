@@ -105,14 +105,13 @@ impl Render for Root {
             .voice
             .recording
             .as_ref()
-            .filter(|r| !r.cancelled && desktop.display.dialog.is_none())
-            .map(|r| {
+            .filter(|r| !r.control.cancelled() && desktop.display.dialog.is_none())
+            .and_then(|_| desktop.voice.meter.clone())
+            .map(|meter| {
                 if desktop.master.open {
-                    gpui::deferred(r.meter.clone())
-                        .with_priority(2)
-                        .into_any_element()
+                    gpui::deferred(meter).with_priority(2).into_any_element()
                 } else {
-                    r.meter.clone().into_any_element()
+                    meter.into_any_element()
                 }
             });
         div()

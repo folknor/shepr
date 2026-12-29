@@ -192,13 +192,15 @@ async fn repeated_layout_action_reapplies_controller_geometry() {
 async fn a_zoom_resizes_the_zoomed_pane_at_once() {
     let mut server = test_headless_server();
     let mut workspace = shepr_mux::workspace::Workspace::test_new("zoom-geometry");
+    let other = shepr_mux::workspace::Workspace::test_new("drag");
+    let drag_pane = other.tree().root();
     let first_pane = workspace.tree().root();
     let second_pane = workspace.test_split(shepr_core::layout::Direction::Horizontal);
     server
         .app
         .test_state_mut()
-        .test_set_workspaces(vec![workspace]);
-    for pane in [first_pane, second_pane] {
+        .test_set_workspaces(vec![workspace, other]);
+    for pane in [first_pane, second_pane, drag_pane] {
         server.app.insert_test_runtime(
             pane,
             shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b""),
@@ -207,6 +209,22 @@ async fn a_zoom_resizes_the_zoomed_pane_at_once() {
     server.app.test_state_mut().seed_bookmark_index(Some(0));
     let (control, _) = connect_test_shell(&mut server, 66, 100, 30);
     let _ = control.recv().expect("snapshot");
+    let (other_control, _) = connect_test_shell(&mut server, 67, 90, 25);
+    let _ = other_control.recv().expect("second snapshot");
+    let other_id = server.app.state().ws(1).id();
+    let client = ClientId::test_new(67);
+    assert!(server.place_test_client_on_workspace(client, &other_id));
+    server.claim_shell_workspace_geometry(client);
+    let original = server.app.test_runtime(drag_pane).current_size();
+    assert!(server.test_handle_server_event(ServerEvent::ShellResize {
+        client_id: client,
+        geometry: shepr_core::geometry::HostGeometry::new(
+            shepr_core::geometry::GridSize::clamped(72, 20),
+            shepr_core::geometry::HostCell::Unknown,
+        ),
+    }));
+    let deadline = server.app.pane_resize_deadline().expect("drag pending");
+    advance_clock(&mut server, crate::limits::PANE_RESIZE_SETTLE / 2);
     let before = server.app.test_runtime(first_pane).current_size();
     let pane_id = server
         .app
@@ -225,7 +243,50 @@ async fn a_zoom_resizes_the_zoomed_pane_at_once() {
     assert!(result.is_ok());
     // A zoom is one discrete change, not a step of a drag: no settle wait.
     assert_ne!(server.app.test_runtime(first_pane).current_size(), before);
-    assert_eq!(server.app.pane_resize_deadline(), None);
+    assert_eq!(server.app.pane_resize_deadline(), Some(deadline));
+    assert_eq!(server.app.test_runtime(drag_pane).current_size(), original);
+    assert!(settle_pane_resizes(&mut server));
+    assert_ne!(server.app.test_runtime(drag_pane).current_size(), original);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn a_window_drag_settles_the_workspaces_it_does_not_show_too() {
+    let mut server = test_headless_server();
+    let shown = shepr_mux::workspace::Workspace::test_new("drag-shown");
+    let hidden = shepr_mux::workspace::Workspace::test_new("drag-hidden");
+    let panes = [shown.tree().root(), hidden.tree().root()];
+    server
+        .app
+        .test_state_mut()
+        .test_set_workspaces(vec![shown, hidden]);
+    for pane in panes {
+        server.app.insert_test_runtime(
+            pane,
+            shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b""),
+        );
+    }
+    server.app.test_state_mut().seed_bookmark_index(Some(0));
+    // The sole presenter sizes both workspaces.
+    let (control, _render) = connect_test_shell(&mut server, 68, 100, 30);
+    let _ = control.recv().expect("snapshot");
+    let before = panes.map(|pane| server.app.test_runtime(pane).current_size());
+    for (cols, rows) in [(90, 28), (80, 26)] {
+        assert!(server.test_handle_server_event(ServerEvent::ShellResize {
+            client_id: ClientId::test_new(68),
+            geometry: shepr_core::geometry::HostGeometry::new(
+                shepr_core::geometry::GridSize::clamped(cols, rows),
+                shepr_core::geometry::HostCell::Unknown,
+            ),
+        }));
+        for (pane, size) in panes.into_iter().zip(before) {
+            assert_eq!(server.app.test_runtime(pane).current_size(), size);
+        }
+    }
+    assert!(settle_pane_resizes(&mut server));
+    for (pane, size) in panes.into_iter().zip(before) {
+        assert_ne!(server.app.test_runtime(pane).current_size(), size);
+    }
     shutdown_test_runtimes(&mut server);
 }
 

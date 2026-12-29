@@ -18,6 +18,15 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## NET-070 - A stalled ssh with a full pipe can still hold the bridge join
+
+If ssh is alive but does not read, its stdin pipe is full and the local side
+ends through MachineSshConnection::ended, the upload in
+shepr-remote/src/bridge.rs waits only for pipe room or cancellation. It never
+sees the local end, so client_closed stays false and the shutdown grace never
+starts. An explicit close and an ssh exit are both handled. A fix must keep the
+useful SSH diagnostic. Found by reading, not observed.
+
 ## NET-069 - Warnings from a successful remote stop are discarded
 
 A stop that succeeds on another machine can still print a warning, for example
@@ -28,68 +37,6 @@ about a running deploy. shepr-remote/src/server_lifecycle.rs drops it, so
 
 A server started over SSH drops its ready notice. shepr-remote/src/host.rs
 cannot print it into the preamble, and there is no other channel to the client.
-
-## NET-005 - The bridge's bounded join has an unbounded upload half
-
-**Defect hunt, client-remote.**
-
-*The bridge's bounded join has an unbounded upload half*
-
-High confidence in the blocking operation, medium confidence in incidence with real SSH configurations. shepr-remote/src/machine_ssh.rs documents MachineSshConnection::ended as bounded. In bridge.rs, copy_upload_stream_to_writer uses blocking write_all on ChildStdin. BridgeUploadStop wakes a wait for local socket input only. bridge_connection calls upload.join() without a deadline before the bounded download and stderr drains.
-
-If a second process holds the read end of the stdin pipe open without draining it, a large paste can fill the pipe. Killing or reaping the direct ssh child then does not release the write. Even after the download ends, the bridge worker retains download_shutdown and cannot complete the join. Explicit close can leave detached workers behind. The analogous inherited output descriptors already have special handling in BridgeDownload::finish and PipeCapture. I did not verify which installed SSH helpers retain stdin. An isolated child that forks a nonreading holder and exits can exercise this without SSH.
-
-Make pipe writes nonblocking and wait for writability or cancellation. Test cancellation while the holder is still alive, including the reader's diagnostic join.
-
-**Hygiene hunt, client-remote.**
-
-- **The other bridge direction can block the join itself.** R/bridge.rs
-  copy_upload_stream_to_writer uses blocking write_all to child stdin. BridgeUploadStop wakes
-  only the local stream read. If ssh stops reading, the uploader cannot observe local EOF, so
-  client_closed can stay false. MachineSshConnection::ended in R/machine_ssh.rs shuts down the
-  local stream, ignores errors and holds the end mutex through reported_failure and the bridge
-  join. The worker can still be waiting for client_closed or child exit. Even after killing ssh,
-  upload.join has no bound if another reader holds the pipe. R/process.rs kill_and_reap and the
-  bridge's child.wait also wait even after kill failed. Use explicit cancellation of both pipe
-  directions, a bounded diagnostic collection phase and a single completion result published
-  outside the mutex. Test stalled stdin plus a failed handshake or disconnect, including a
-  retained read descriptor. Keep shutdown errors as secondary evidence.
-
-## NET-008 - A verified but broken executable blocks discovery of a working one
-
-**Defect hunt, client-remote.**
-
-*A verified but broken executable can prevent discovery of a working install indefinitely*
-
-High confidence for the stated exit. In shepr-remote/src/machine_ssh.rs, MachineProbe::resolve immediately returns a Verified path. After a successful attach, replace that path with a broken executable shim that exits 1 without a preamble, and leave a matching installation in another known location. The shell wrapper still prints its output marker. bridge.rs reports the nonzero remote exit, which wins over the missing preamble in MachineSshConnection::ended. failure.rs and failure/evidence.rs classify ordinary exit 1 as RemoteFault. It neither invalidates the executable nor produces Incompatible, so observe_failure leaves Verified intact.
-
-Every automatic attach keeps invoking the broken path. The machine has no Connect or Restart action in this failure state. Fresh discovery would skip that failing candidate and try the working one. This also contradicts the MachineProbe comment that an unreadable bridge opening demotes the path to a hint. Distinguish failure before bridge identity from a server-side error after identity. Reverify on the next attach after an unclassified remote failure before identity. Do not repeat a start or stop. Test exit 1 separately from the handled 125, 126 and 127 cases.
-
-## NET-009 - A stalled server watch can hide a running server
-
-**Defect hunt, client-remote.**
-
-*A stalled server watch can hide a running server indefinitely*
-
-High confidence in the missing local bound. shepr-remote/src/server_wait.rs limits an executing wait to one hour. MachineSshConnector::wait_for_server in machine_ssh.rs applies its deadline only to discovery. After spawning the watch it polls try_wait and cancellation forever. There is no startup acknowledgement or local expiry. A remote account startup file or wrapper stalled before executing the wait, with a responsive SSH transport, never starts the one-hour timer. SSH keepalives can succeed throughout.
-
-The supervisor holds the connector in flight and never attaches even if another client starts a server. The operator can still cancel via Connect. This breaks the automatic pickup described in docs/config.md. Bound the local lifetime by the remote maximum plus setup and exit allowance, then return to attach-only recovery. This requires no periodic SSH status polling. Check with a watch child that stays alive without entering the remote wait.
-
-**Hygiene hunt, client-remote.**
-
-- **The server watch has no client-side completion bound.** R/machine_ssh.rs wait_for_server
-  bounds only resolution, then polls until cancellation or ssh exit. R/server_wait.rs
-  SERVER_WAIT_MAX starts only inside the remote helper. A shell hanging before the helper or a
-  live SSH transport with a stuck command can park the supervisor indefinitely. Control
-  keepalives test the connection only. Cancellation is first checked after resolution and spawn,
-  so even an already cancelled watch can initiate SSH. Give the opening its own marker deadline,
-  cap the whole watch by the remote lifetime plus transport allowance, and propagate
-  cancellation through resolution. Test a live silent child and cancellation before spawn.
-  Preserve the single long wait on an absent server.
-
-**Design hunt, client-remote.**
-
-- R/machine_ssh.rs wait_for_server passes a deadline to transport and resolution, then polls the child until exit or cancellation. R/server_wait.rs enforces the hour limit only once the remote helper runs. A live SSH session stalled before the helper starts or inside a check has no equivalent local bound. Distinguish setup deadline from the long watch lifetime. Add a local outer bound with grace and keep cancellation immediate. An ordinary idle wait should keep using the remote directory watch.
 
 ## NET-011 - Another profile's invalid socket selector still refuses the launch
 

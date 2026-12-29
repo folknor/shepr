@@ -1032,7 +1032,7 @@ impl Desktop {
         } else if obscured {
             v.recording
                 .as_ref()
-                .filter(|r| r.wake && !r.cancelled)
+                .filter(|r| r.wake && !r.control.cancelled())
                 .map(|r| format!("Wake word / {}", r.target.label()))
                 .or_else(|| v.notice.as_ref().map(|n| n.0.clone()))
         } else {

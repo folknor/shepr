@@ -175,9 +175,20 @@ fn partial_list_failure_only_skips_that_machine() {
     if let Action::Start { machine, .. } = &mut away {
         *machine = "away".into();
     }
-    s.complete(Event::Running { action: away }, vec![start()])
+    s.complete(Event::Running { action: start() }, vec![start(), away])
         .expect("batch");
+    s.finish(report(
+        json!({"machine":"desk","pane_id":"w2:p1","submission":"1","outcome":"unknown"}),
+    ))
+    .expect("send");
+    s.finish(report(
+        json!({"machine":"desk","pane_id":"w2:p1","submission":"1","outcome":"accepted"}),
+    ))
+    .expect("receipt");
     assert_eq!(s.history.last(), Some(&Event::Running { action: start() }));
+    assert!(s.history.context().expect("context").iter().any(
+        |e| matches!(e, Event::Advisory { text } if text.contains("offline") && text.contains("away"))
+    ));
 }
 
 #[test]
@@ -396,6 +407,71 @@ fn discovery_can_correct_a_misheard_project_before_freezing_a_batch() {
         .expect("corrected batch");
     assert_eq!(s.history.last(), Some(&event));
     assert_eq!(s.turn.orders, Some(vec![event]));
+}
+
+#[test]
+fn unlisted_project_releases_the_model_with_every_unsent_order_recorded() {
+    for delivered in [false, true] {
+        let dir = ScratchDir::new("missing-batch-project");
+        let mut s = service(&dir);
+        s.history
+            .record(Event::Owner {
+                text: "start reviewers".into(),
+            })
+            .expect("owner");
+        let mut missing = start();
+        if let Action::Start {
+            machine, project, ..
+        } = &mut missing
+        {
+            *machine = "away".into();
+            *project = "shepherd".into();
+        }
+        let mut last = start();
+        if let Action::Start { text, .. } = &mut last {
+            *text = "review tests".into();
+        }
+        if delivered {
+            s.complete(Event::Running { action: start() }, vec![last, missing])
+                .expect("batch");
+            s.finish(report(
+                json!({"machine":"desk","local":true,"workspaces":[],"projects":["shepr"]}),
+            ))
+            .expect("desk");
+            for outcome in ["unknown", "accepted"] {
+                s.finish(report(json!({"outcome":outcome,"machine":"desk","pane_id":"w2:p1","submission":"exact"}))).expect("delivery");
+            }
+        } else {
+            s.complete(Event::Running { action: missing }, vec![last])
+                .expect("batch");
+        }
+        s.finish(report(
+            json!({"machine":"away","workspaces":[],"projects":["shepr"]}),
+        ))
+        .expect("away");
+        assert!(s.turn.orders.is_none());
+        let context = s.history.context().expect("context");
+        let notices = context
+            .iter()
+            .filter_map(|e| match e {
+                Event::Advisory { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            notices
+                .iter()
+                .any(|t| t.contains("shepherd") && t.contains("away"))
+        );
+        assert!(notices.iter().any(|t| t.contains("review tests")));
+        let mut corrected = start();
+        if let Action::Start { machine, .. } = &mut corrected {
+            *machine = "away".into();
+        }
+        s.finish(Event::Running { action: corrected })
+            .expect("single");
+        assert!(s.turn.orders.is_none());
+    }
 }
 
 #[test]
@@ -1094,7 +1170,9 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
                 when(
                     &["status", "fern"],
                     vec![
-                        Step::Print("  service:  active (enabled)".into()),
+                        Step::Print(
+                            "fern (rust) on green\n  service:  running (enabled)\n  sample".into(),
+                        ),
                         Step::Exit(0),
                     ],
                 ),
@@ -1157,7 +1235,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         .expect("approved");
     assert!(s.request(next.decide(true)).expect("response").is_err());
     let (event, _) = s.run_job().await.expect("attempt");
-    assert!(matches!(&event,Event::Answer{text} if text.contains("failed")));
+    assert!(matches!(&event,Event::Answer{text} if text.contains("unknown")));
     finish(&mut s, event);
     assert_eq!(
         fs::read_to_string(home.join("attempts")).expect("attempt"),
@@ -1182,8 +1260,8 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     }
     assert!(rx.borrow().contains("is running"));
     for (operation, expected) in [
-        (DeployOperation::Status, "active"),
-        (DeployOperation::Logs, "started"),
+        (DeployOperation::Status, "Service running."),
+        (DeployOperation::Logs, "succeeded"),
     ] {
         let read = Action::Deployment {
             operation,
@@ -1193,8 +1271,14 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         let result = process::execute(&s.location, read, &routes, &progress, &dir.join("probe"))
             .await
             .expect("query");
-        assert!(matches!(result,Event::Answer{text} if text.contains(expected)));
+        assert!(
+            matches!(result,Event::Answer{text} if text.contains(expected) && !text.contains("sample"))
+        );
     }
+    assert_eq!(
+        shepr_paths::deploy_tail(&dir.join("probe"), 1024).expect("private"),
+        "sample started"
+    );
 }
 
 #[test]

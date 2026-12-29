@@ -56,6 +56,7 @@ fn snapshot(cx: &mut gpui::AsyncApp, this: &gpui::WeakEntity<Desktop>) -> io::Re
             let desktop = root.read(app);
             tree["meters"]=json!(desktop.figures());
             tree["startup"] = json!(desktop.display.startup);
+            tree["layout_report_error"] = json!(desktop.live.report_error);
             tree["layout_error"] = json!(desktop.live.error);
             tree["status"] = json!(desktop.display.status);
             // Only the composited grid that made it through paint. Never fetch a

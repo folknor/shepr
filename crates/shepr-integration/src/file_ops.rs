@@ -46,7 +46,12 @@ pub(super) fn read_config_bytes(path: &Path) -> InstallResult<Option<Vec<u8>>> {
     // refused on what was read, not on a stat taken earlier.
     file.take(MAX_INTEGRATION_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut contents)?;
-    if u64::try_from(contents.len()).unwrap_or(u64::MAX) > MAX_INTEGRATION_FILE_BYTES {
+    check_file_size(path, contents.len())?;
+    Ok(Some(contents))
+}
+
+pub(super) fn check_file_size(path: &Path, length: usize) -> InstallResult<()> {
+    if u64::try_from(length).unwrap_or(u64::MAX) > MAX_INTEGRATION_FILE_BYTES {
         return Err(InstallError::from(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -55,7 +60,7 @@ pub(super) fn read_config_bytes(path: &Path) -> InstallResult<Option<Vec<u8>>> {
             ),
         )));
     }
-    Ok(Some(contents))
+    Ok(())
 }
 
 pub(crate) fn read_if_file(path: &Path) -> InstallResult<Option<String>> {

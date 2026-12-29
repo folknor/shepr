@@ -95,7 +95,9 @@ pub(super) fn start(
         shepr_remote::release_ssh_resources_before_exit(crate::limits::SSH_CLEANUP);
         updates.send_modify(|d| {
             d.dialog = None;
-            d.nav = Default::default();
+            d.nav = Arc::new(crate::sidebar::Navigation::disconnected(
+                d.nav.bindings.clone(),
+            ));
             d.surface = None;
             d.question = None;
 
@@ -122,6 +124,12 @@ fn connect(
             .collect::<Vec<_>>()
             .join("\n")
     })?;
+    // Layout recovery is local even while the first attach is waiting.
+    updates.send_modify(|d| {
+        d.nav = Arc::new(crate::sidebar::Navigation::disconnected(Some(Arc::new(
+            config.window_keys.clone(),
+        ))));
+    });
     // The first background attach doubles as the login check. A refusal
     // parks that supervisor until the operator chooses Log in.
     let machines = config.machines();

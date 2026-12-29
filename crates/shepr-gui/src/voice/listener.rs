@@ -529,7 +529,7 @@ impl Desktop {
         let same = |control: &Arc<Control>| {
             v.recording
                 .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(&r.control, control) && !r.cancelled)
+                .is_some_and(|r| Arc::ptr_eq(&r.control, control) && !r.control.cancelled())
         };
         match e {
             Event::BusyApplied => {

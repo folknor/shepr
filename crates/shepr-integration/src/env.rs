@@ -1,7 +1,7 @@
 use crate::types::{InstallError, InstallResult};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::{collections::HashMap, io::ErrorKind};
 
 use shepr_agent::{Agent, IntegrationTarget};
@@ -173,11 +173,11 @@ fn omp_config_root(environment: &IntegrationEnvironment) -> InstallResult<PathBu
     // Keep the shell command's tilde convenience while treating every other
     // PI_CONFIG_DIR value as a component beneath home. OMP joins this setting
     // to home even when it begins with `/`.
-    if bytes == b"~" {
-        return Ok(home);
-    }
-    if let Some(relative) = bytes.strip_prefix(b"~/") {
-        return Ok(home.join(Path::new(std::ffi::OsStr::from_bytes(relative))));
+    if bytes == b"~" || bytes.starts_with(b"~/") {
+        return Ok(shepr_core::pathutil::expand_tilde_path_with_home(
+            config_dir,
+            Some(&home),
+        )?);
     }
 
     let config_dir = if config_dir.is_absolute() {
@@ -413,6 +413,8 @@ mod tests {
                 "/test/home/relative/omp-work/agent/extensions",
             ),
             ("/tmp/omp-work", "/test/home/tmp/omp-work/agent/extensions"),
+            ("~//work", "/test/home/work/agent/extensions"),
+            ("~///", "/test/home/agent/extensions"),
             ("", "/test/home/.omp/agent/extensions"),
         ] {
             let env = paths_with(&[(EnvVar::Home, "/test/home"), (EnvVar::PiConfigDir, value)]);

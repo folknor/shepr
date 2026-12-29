@@ -96,9 +96,12 @@ impl Files {
         Ok(())
     }
 
-    // Keep older backups behind previous.lua. Only rotate after a successful
-    // publish so a failed edit cannot consume an undo step.
-    fn remember(&self, saved: &Path) -> io::Result<()> {
+    // Keep older backups behind previous.lua. Rotate under the edit lock
+    // while the transaction still holds every original slot.
+    fn remember(&self, directory: &Path, saved: Option<&Path>) -> io::Result<()> {
+        let Some(saved) = saved else { return Ok(()) };
+        let rotating = directory.join("rotate");
+        fs::hard_link(saved, &rotating)?;
         let older = |n| self.0.join(format!("undo-{n}.lua"));
         for n in (1..7).rev() {
             if let Err(error) = fs::rename(older(n), older(n + 1))
@@ -107,7 +110,7 @@ impl Files {
                 return Err(error);
             }
         }
-        fs::rename(saved, older(1))
+        fs::rename(rotating, older(1))
     }
 
     fn pop_backup(&self) -> io::Result<()> {
@@ -128,30 +131,39 @@ impl Files {
         Ok(())
     }
 
-    fn reset(&self, expected: Option<&str>) -> io::Result<()> {
+    // Reset is the way out of a broken layout, so a damaged history cannot
+    // hold it back. The script then moves aside outside the undo steps, and
+    // the notice returned says where. Edits still refuse, since they would
+    // replace a working layout without a way back.
+    fn reset(&self, expected: Option<&str>) -> io::Result<Option<String>> {
         let _guard = acquire_flock_lock(&self.0.join("edit.lock"), LockWait::FailIfHeld)?;
         if let Some(expected) = expected {
             self.guard_revision(expected)?;
         }
-        if fs::symlink_metadata(self.path()).is_ok_and(|m| m.is_dir()) {
-            return Err(io::Error::other("layout.lua is a directory. Move it aside"));
-        }
-        let previous = self.0.join("previous.lua");
-        let saved = self
-            .0
-            .join(format!("retain-{}", shepr_platform::unpredictable_token()?));
-        let retained = fs::hard_link(&previous, &saved).is_ok();
-        let result = fs::rename(self.path(), previous);
-        if retained {
-            if result.is_ok() {
-                self.remember(&saved)?;
+        match fs::symlink_metadata(self.path()) {
+            Ok(m) if m.is_dir() => {
+                return Err(io::Error::other("layout.lua is a directory. Move it aside"));
             }
-            let _cleanup = fs::remove_file(saved);
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         }
-        match result {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+        let Err(history) = self.transaction(|directory, saved| {
+            self.remember(directory, saved)?;
+            fs::rename(self.path(), self.0.join("previous.lua"))
+        }) else {
+            return Ok(None);
+        };
+        let aside = self.0.join(format!(
+            "reset-{}.lua",
+            shepr_platform::unpredictable_token()?
+        ));
+        fs::rename(self.path(), &aside)
+            .map_err(|e| io::Error::other(format!("{e}. No undo step either ({history})")))?;
+        Ok(Some(format!(
+            "Layout reset without an undo step ({history}). The old script is {}",
+            aside.display()
+        )))
     }
 
     fn change(
@@ -194,17 +206,16 @@ impl Files {
         }
         // Returning to the shipped source must follow future upgrades.
         if undo {
-            let restored = if next == DEFAULT {
-                if old.is_some() {
+            self.transaction(|_, _| {
+                self.pop_backup()?;
+                if next != DEFAULT {
+                    replace(&self.path(), &next)?;
+                } else if old.is_some() {
                     fs::remove_file(self.path())?;
                 }
-                None
-            } else {
-                replace(&self.path(), &next)?;
-                Some(next)
-            };
-            self.pop_backup()?;
-            return Ok(restored);
+                Ok(())
+            })?;
+            return Ok((next != DEFAULT).then_some(next));
         }
         if old.as_deref() == Some(&next) {
             return Ok(old);
@@ -218,8 +229,7 @@ impl Files {
         Ok(Some(next))
     }
 
-    // Stage both files under the edit lock. Keep the original inode
-    // until the active rename succeeds, preserving the prior backup on failure.
+    // Stage both files before rotating history.
     fn publish_pair(
         &self,
         old: &str,
@@ -227,45 +237,67 @@ impl Files {
         stage: impl Fn(&Path, &str) -> io::Result<()>,
         rename: impl Fn(&Path, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        let previous = self.0.join("previous.lua");
+        self.transaction(|directory, saved| {
+            let backup = directory.join("backup");
+            let active = directory.join("active");
+            stage(&backup, old)?;
+            stage(&active, next)?;
+            self.remember(directory, saved)?;
+            rename(&backup, &self.0.join("previous.lua"))?;
+            rename(&active, &self.path())
+        })
+    }
+
+    // Snapshot every slot before rotating. The active file is the final
+    // commit point. This provides atomic active visibility, not crash durability.
+    fn transaction(
+        &self,
+        publish: impl FnOnce(&Path, Option<&Path>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let directory = self
             .0
             .join(format!("edit-{}", shepr_platform::unpredictable_token()?));
         fs::create_dir(&directory)?;
-        let backup = directory.join("backup");
-        let active = directory.join("active");
-        let saved = directory.join("saved");
-        let mut rollback_failed = false;
+        let mut slots = Vec::new();
+        let mut preserve = false;
         let result = (|| {
-            stage(&backup, old)?;
-            stage(&active, next)?;
-            let had_backup = match fs::hard_link(&previous, &saved) {
-                Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
-            rename(&backup, &previous)?;
-            if let Err(e) = rename(&active, &self.path()) {
-                let restore = if had_backup {
-                    fs::rename(&saved, &previous)
+            for n in 0..=7 {
+                let name = if n == 0 {
+                    "previous.lua".to_owned()
                 } else {
-                    fs::remove_file(&previous)
+                    format!("undo-{n}.lua")
                 };
-                if let Err(rollback) = restore {
-                    rollback_failed = true;
-                    return Err(io::Error::other(format!(
-                        "{e}. Restore failed ({rollback}), inspect {}",
-                        directory.display()
-                    )));
-                }
-                return Err(e);
+                let path = self.0.join(&name);
+                let saved = directory.join(name);
+                let snapshot = match fs::hard_link(&path, &saved) {
+                    Ok(()) => Some(saved),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                slots.push((path, snapshot));
             }
-            if had_backup {
-                self.remember(&saved)?;
+            if let Err(error) = publish(&directory, slots[0].1.as_deref()) {
+                for (path, snapshot) in slots {
+                    let restore = match snapshot {
+                        Some(saved) => fs::rename(saved, path),
+                        None => match fs::remove_file(path) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                            result => result,
+                        },
+                    };
+                    if let Err(rollback) = restore {
+                        preserve = true;
+                        return Err(io::Error::other(format!(
+                            "{error}. History restore failed ({rollback}), inspect {}",
+                            directory.display()
+                        )));
+                    }
+                }
+                return Err(error);
             }
             Ok(())
         })();
-        if !rollback_failed {
+        if !preserve {
             let _cleanup = fs::remove_dir_all(&directory);
         }
         result
@@ -333,6 +365,21 @@ impl Files {
         Ok(result)
     }
 
+    fn publish(
+        &self,
+        report: &mut Option<Report>,
+        viewport: Viewport,
+        source: &Source,
+        active: &str,
+        error: Option<&str>,
+    ) -> io::Result<()> {
+        let writer = match report {
+            Some(writer) => writer,
+            None => report.insert(self.report()?),
+        };
+        writer.publish(viewport, source, active, error)
+    }
+
     fn report(&self) -> io::Result<Report> {
         let path = self.0.join(format!("{}.window", std::process::id()));
         let guard = acquire_flock_lock(&path.with_extension("lock"), LockWait::FailIfHeld)?;
@@ -377,6 +424,9 @@ impl Drop for Report {
 pub(super) struct Live {
     pub(super) viewport: Viewport,
     pub(super) error: Option<String>,
+    /// `error` says why a layout was rejected, not what a reset did.
+    pub(super) rejected: bool,
+    report_error: Option<String>,
     shot: Option<String>,
     saving: bool,
     active: String,
@@ -409,8 +459,10 @@ pub(super) fn initial() -> (Layout, Live, Source) {
         layout,
         Live {
             viewport,
+            rejected: error.is_some(),
             error,
             active,
+            report_error: None,
             shot: None,
             saving: false,
             reset: false,
@@ -422,7 +474,8 @@ pub(super) fn initial() -> (Layout, Live, Source) {
 struct Update {
     source: Source,
     result: Result<Layout, String>,
-    reset_error: Option<io::Error>,
+    /// Why the reset did not go as usual.
+    reset_notice: Option<String>,
 }
 
 impl Files {
@@ -435,7 +488,15 @@ impl Files {
         viewport: Viewport,
         reset: bool,
     ) -> Option<Update> {
-        let reset_error = if reset { self.reset(None).err() } else { None };
+        let reset_notice = if reset {
+            self.reset(None).unwrap_or_else(|e| {
+                Some(format!(
+                    "Default only in this window. Cannot reset layout.lua: {e}"
+                ))
+            })
+        } else {
+            None
+        };
         let source = self.read();
         if !reset && &source == previous && !resized {
             return None;
@@ -457,7 +518,7 @@ impl Files {
         Some(Update {
             source,
             result,
-            reset_error,
+            reset_notice,
         })
     }
 }
@@ -501,11 +562,13 @@ impl Desktop {
                 } else {
                     revision(&update.source)
                 };
-                self.live.error = update
-                    .reset_error
-                    .map(|e| format!("Default only in this window. Cannot reset layout.lua: {e}"));
+                self.live.error = update.reset_notice;
+                self.live.rejected = false;
             }
-            Err(error) => self.live.error = Some(error),
+            Err(error) => {
+                self.live.error = Some(error);
+                self.live.rejected = true;
+            }
         }
         cx.notify();
         update.source
@@ -515,12 +578,21 @@ impl Desktop {
         tree::listen(cx);
         cx.spawn(async move |this, cx| {
             let mut last = opening_size();
-            let Ok(files) = Files::local() else { return };
-            let writer = files.clone();
-            let mut report = cx
-                .background_executor()
-                .spawn(async move { writer.report() })
-                .await;
+            let files = loop {
+                match Files::local() {
+                    Ok(files) => break files,
+                    Err(error) => {
+                        if this
+                            .update(cx, |this, _| this.live.report_error = Some(error))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        cx.background_executor().timer(limits::LAYOUT_POLL).await;
+                    }
+                }
+            };
+            let mut report = None;
             let mut publish = true;
             loop {
                 let Ok((viewport, reset, active, error)) = this.update(cx, |this, _| {
@@ -536,22 +608,24 @@ impl Desktop {
                 };
                 if publish {
                     let source = previous.clone();
-                    report = cx
+                    let writer = files.clone();
+                    let (guard, failure) = cx
                         .background_executor()
                         .spawn(async move {
-                            report.and_then(|r| {
-                                r.publish(last, &source, &active, error.as_deref())?;
-                                Ok(r)
-                            })
+                            let result = writer.publish(
+                                &mut report,
+                                last,
+                                &source,
+                                &active,
+                                error.as_deref(),
+                            );
+                            (report, result.err().map(|e| e.to_string()))
                         })
                         .await;
-                    if let Err(e) = &report {
-                        let _result = this.update(cx, |this, cx| {
-                            this.live.error = Some(format!("Cannot report layout status: {e}"));
-                            cx.notify();
-                        });
-                    }
-                    publish = false;
+                    report = guard;
+                    // Retry at the normal poll interval even without another edit.
+                    publish = failure.is_some();
+                    let _result = this.update(cx, |this, _| this.live.report_error = failure);
                 }
                 let reader = files.clone();
                 let (prior, update) = cx
@@ -669,6 +743,65 @@ mod tests {
         );
         fs::write(files.path(), [0xff]).expect("write");
         assert!(files.read().is_err());
+    }
+
+    #[test]
+    fn reporting_retries_acquisition_and_keeps_the_last_readable_status() {
+        let root = ScratchDir::new("layout-retry");
+        let files = Files(root.path().to_owned());
+        let held = files.report().expect("held");
+        let temp = held
+            .path
+            .with_extension(format!("new-{}", std::process::id()));
+        let mut report = None;
+        let mut send = |width| {
+            files.publish(
+                &mut report,
+                size(px(width), px(240.)),
+                &Ok(None),
+                "default",
+                None,
+            )
+        };
+        assert!(send(320.).is_err());
+        drop(held);
+        send(320.).expect("retry lock");
+        fs::create_dir(&temp).expect("block write");
+        assert!(send(400.).is_err());
+        assert!(files.windows().expect("list")[0].1.starts_with("320 "));
+        fs::remove_dir(temp).expect("recover");
+        send(400.).expect("retry write");
+        assert_eq!(
+            files.windows().expect("list")[0].1,
+            "400 240 requested=default active=default ok"
+        );
+    }
+
+    #[test]
+    fn failed_rotation_leaves_active_and_history_intact() {
+        let root = ScratchDir::new("layout-rotation");
+        let files = Files(root.path().to_owned());
+        fs::write(files.path(), "active").expect("active");
+        fs::write(root.join("previous.lua"), "prior").expect("prior");
+        fs::write(root.join("undo-6.lua"), "older").expect("older");
+        fs::create_dir(root.join("undo-7.lua")).expect("obstruction");
+        let kept = || {
+            assert_eq!(read(&root.join("previous.lua")), Ok(Some("prior".into())));
+            assert_eq!(read(&root.join("undo-6.lua")), Ok(Some("older".into())));
+        };
+        assert!(
+            files
+                .publish_pair("active", "new", stage_file, |a, b| fs::rename(a, b))
+                .is_err()
+        );
+        assert_eq!(files.read(), Ok(Some("active".into())));
+        kept();
+        // Reset still gets the script out of the way, and says where it went.
+        let notice = files.reset(None).expect("reset").expect("no undo step");
+        assert_eq!(files.read(), Ok(None));
+        let aside = notice.rsplit(' ').next().expect("path");
+        assert_eq!(read(Path::new(aside)), Ok(Some("active".into())));
+        kept();
     }
 
     #[test]

@@ -40,14 +40,24 @@ fn command(args: &[std::ffi::OsString]) -> io::Result<String> {
         }
         (Some("undo"), []) => Ok(files.change(None, None)?),
         (Some("reset"), []) => {
-            files.reset(None)?;
-            Ok(None)
+            let notice = files.reset(None)?;
+            return with_notice(notice, status(&files, &revision(&Ok(None)), false));
         }
         (Some("status"), []) => files.read(),
         _ => return Err(io::Error::other(usage)),
     };
     let requested = revision(&source);
     status(&files, &requested, cmd == "status")
+}
+
+// The windows can reject or time out after the reset happened. Say where the
+// script went either way.
+fn with_notice(notice: Option<String>, result: io::Result<String>) -> io::Result<String> {
+    let Some(notice) = notice else { return result };
+    match result {
+        Ok(text) => Ok(format!("{notice}\n{text}")),
+        Err(error) => Err(io::Error::other(format!("{notice}\n{error}"))),
+    }
 }
 
 fn status(files: &Files, requested: &str, query: bool) -> io::Result<String> {
@@ -136,7 +146,11 @@ fn edit(source: &str, edits: Vec<Edit>) -> io::Result<String> {
 }
 
 fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
-    let source = files.read().map_err(io::Error::other)?;
+    let source = files.read();
+    if let LayoutTool::Status = &tool {
+        return status(files, &revision(&source), true);
+    }
+    let source = source.map_err(io::Error::other)?;
     let current = revision(&Ok(source.clone()));
     let text = source.as_deref().unwrap_or(DEFAULT);
     let checked = |expected: &str| {
@@ -148,18 +162,23 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
     };
     let changed = match tool {
         LayoutTool::Inspect => {
-            let previous = read(&files.0.join("previous.lua")).map_err(io::Error::other)?;
+            let (previous, previous_error) = match read(&files.0.join("previous.lua")) {
+                Ok(Some(text)) => (Some(revision(&Ok(Some(text)))), None),
+                Ok(None) => (None, None),
+                Err(error) => (None, Some(error)),
+            };
             return Ok(serde_json::json!({
                 "source":text,"revision":current,"guide":crate::layout::GUIDE,
-                "previous":previous.map(|p|revision(&Ok(Some(p)))),
+                "previous":previous,
+                "previous_error":previous_error,
                 "windows":files.windows()?,
             })
             .to_string());
         }
         LayoutTool::Reset { revision } => {
             checked(&revision)?;
-            files.reset(Some(&current))?;
-            None
+            let notice = files.reset(Some(&current))?;
+            return with_notice(notice, status(files, &super::revision(&Ok(None)), false));
         }
         LayoutTool::Status => return status(files, &current, true),
         LayoutTool::Check { revision, edits } => {
@@ -184,6 +203,30 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
 mod tests {
     use super::*;
     use shepr_test_support::ScratchDir;
+    #[test]
+    fn unreadable_backup_only_withholds_undo() {
+        let dir = ScratchDir::new("layout-inspect");
+        let files = Files(dir.path().to_owned());
+        std::fs::write(files.path(), [0xff]).expect("bad override");
+        assert_eq!(
+            master(&files, LayoutTool::Status)
+                .expect_err("closed")
+                .to_string(),
+            "no live window"
+        );
+        files.reset(None).expect("reset");
+        let output = master(&files, LayoutTool::Inspect).expect("inspect");
+        let data: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(data["revision"], "default");
+        assert_eq!(data["source"], DEFAULT);
+        assert!(data["previous"].is_null());
+        assert!(data["previous_error"].is_string());
+        assert_eq!(
+            std::fs::read(dir.join("previous.lua")).expect("original"),
+            [0xff]
+        );
+    }
+
     #[test]
     fn edits_preserve_surrounding_source_and_require_one_match() {
         let change = || {

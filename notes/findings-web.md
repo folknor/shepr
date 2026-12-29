@@ -18,11 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WEB-062 - A closed pane keeps its read against the request cap
+## WEB-063 - The phone loses Master when the fleet observer cannot start
 
-When the phone closes a pane with a read outstanding, the request keeps counting
-against the per-machine cap until it is answered or times out after 60 seconds.
-Found by reading, not observed.
+shepr-web/src/main.rs closes the whole socket when the fleet observer ends. If
+observer setup fails every time, the page reconnects about every 1.5 seconds and
+Master is unusable, although it does not need the fleet. The error text is
+dropped as well, and the page only says that the fleet is unavailable. Report a
+lasting fleet failure on its own, with its reason, and keep Master working.
+Reconnecting is right for an observer that ran and then stopped.
 
 ## WEB-061 - Phone dictation safeguards lack browser coverage outside Master orders
 
@@ -32,80 +35,6 @@ loss for Master orders only. There is no scenario for a name correction that
 turns an answer into or out of a decision word (it needs a simulated recording
 and a name reply in scripts/web/browser.cjs), nor for capture loss during a pane
 dictation or an approval.
-
-## WEB-007 - A large paste disconnects the whole page
-
-**Defect hunt, web-chat.**
-
-*A large paste disconnects the entire page*
-
-High confidence. The limits disagree before any pane code runs.
-
-The Fleet textarea has no size limit. assets/app.js send checks only the
-existing bufferedAmount. main.rs caps incoming WebSocket frames and messages
-at 128 KiB and terminates the connection on a receive error. A 130 KiB ASCII
-paste, or a smaller string expanded by JSON escaping, disconnects Master,
-Fleet and audio and produces an unknown input warning. fleet.rs accepts up
-to MAX_INPUT_PAYLOAD, currently 1 MiB, but cannot see this paste. The same
-editor contents can reproduce the disconnect on every attempt.
-
-Check encoded message size before sending, explain the effective limit and
-retain the draft. Separately, index.html counts 16384 UTF-16 units for
-Master whereas the server counts UTF-8 bytes. For example 9000 Norwegian
-letter a characters with a ring fit the browser and exceed the server limit.
-That case gets an invalid order response, not a disconnect.
-
-**Hygiene hunt, web-chat.**
-
-- The pane editor has no payload check. app.js send compares the existing
-  bufferedAmount to 128 KiB, ignoring the new serialized frame. main.rs
-  caps incoming frames and messages at 128 KiB. fleet.rs input checks
-  MAX_INPUT_PAYLOAD (1 MiB in shepr-protocol limits.rs), unreachable for
-  this transport. Even a shorter string can exceed the frame cap after JSON
-  escaping. Oversize paste can drop the whole socket and create unrelated
-  delivery uncertainty. Publish separate payload, frame and backlog limits,
-  check encoded sizes before sending and test escaping and non-ASCII edges.
-
-**Design hunt, web-chat.**
-
-- The decoded pane payload limit is 1 MiB in shepr-protocol/src/limits.rs. The web socket accepts 128 KiB in limits.rs `MESSAGE`. app.js send measures already buffered bytes only. A single 150 KiB paste from the unbounded pane editor can therefore take down the socket before fleet.rs input evaluates it. JSON escaping can do this with smaller text. These limits measure different things. Advertise the web frame budget and check actual encoded size before enqueue, preserving the draft with a local error. Do not silently split a logical paste or dictation.
-
-## WEB-008 - The fleet task can die while the page looks live
-
-**Defect hunt, web-chat.**
-
-*The fleet task can die while the page still shows a live takeover*
-
-High confidence in the exit path. I did not induce a fatal WindowSession
-error. Ordinary endpoint reconnection is a separate path.
-
-In fleet.rs run, an error or None from next_update sends an empty usage
-snapshot and exits. It sends no fleet invalidation. The Master worker and
-socket continue, so assets/fleet.js offline never runs. Last machines, text
-and Take over or Release state remain on screen. Even a user following the
-instruction to reopen the pane cannot recover the dead receiver on this
-socket. main.rs maps a closed action channel to a generic fleet error.
-Setup failure similarly leaves the browser without a working observer.
-
-Make observer termination an explicit connection state. Clear live views,
-cancel pane capture, preserve unknown input and recreate the observer or
-close the socket so the existing reconnect path does it.
-
-**Hygiene hunt, web-chat.**
-
-- fleet.rs run can exit on next_update error or end after sending only empty
-  usage. main.rs keeps serving Master and pong. Old machines, pane text and
-  takeover can look live indefinitely. Initialization failure sends error
-  view 0 and empty usage, which reads like a successful empty survey.
-  tx.send failure returns before the explicit session.detach() at loop end.
-  I did not establish a leaked connection on drop. Give observer termination
-  one cleanup path that clears readings and invalidates views, then reconnect
-  or report a terminal failure. Test worker exit with an active view and
-  closed/full outbox. Preserve the reason separately from empty accounts.
-
-**Design hunt, web-chat.**
-
-- A dropped or unavailable take has no response deadline. A manual open can remain at Loading pane with an outstanding read forever if the observer stops producing replies. In run, next_update ending sends empty usage then exits without retiring the browser's listed machines or active pane. The socket and Master worker can remain healthy. The initial setup error uses view zero and subsequent failed try_send in main.rs uses a possibly absent view. Neither is a durable fleet status. Send an explicit fleet-unavailable transition that releases control, marks pending inputs uncertain, clears stale listings and says whether a reconnect is needed. Reserve request-specific rejection for failures of individual operations. Distinguish an unavailable names lookup from a failed pane. Today a full actions queue while sending pane names can turn into a fatal view error instead of the usual words-as-heard fallback.
 
 ## WEB-010 - Nested emphasis loses the outer style
 

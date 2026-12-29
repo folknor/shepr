@@ -1548,6 +1548,40 @@ fn row_cell_basic_data_reports_palette_style() {
 }
 
 #[test]
+fn clear_screen_recovers_wrapped_history_and_prioritizes_the_cursor() {
+    for (input, expected) in [
+        (b"ABCDEFGHI\x1b[1;1H".as_slice(), ('A', 'E')),
+        (b"ABCDEFGHI", ('E', 'I')),
+    ] {
+        let mut terminal = Terminal::new(
+            shepr_core::geometry::PaneGeometry::cells_only(4, 2),
+            ScrollbackBudget::new(100_000),
+        );
+        terminal.write(input);
+        assert_eq!(terminal.clear_screen(), ClearScreenOutcome::Cleared);
+        assert_eq!(terminal.scrollback_rows(), 0);
+        assert_eq!(terminal.cursor_screen_row(), ScreenRow(1));
+        let grid = terminal.emu.term.grid();
+        assert_eq!(
+            (grid[Line(0)][Column(0)].c, grid[Line(1)][Column(0)].c),
+            expected
+        );
+        assert!(!grid[Line(1)][Column(3)].flags.contains(Flags::WRAPLINE));
+    }
+}
+
+#[test]
+fn alternate_resize_releases_unused_primary_capacity_on_return() {
+    let budget = ScrollbackBudget::new(2_000_000);
+    let mut terminal = Terminal::new(shepr_core::geometry::PaneGeometry::cells_only(4, 3), budget);
+    terminal.write(b"\x1b[?1049h");
+    terminal.resize(shepr_core::geometry::PaneGeometry::cells_only(200, 3));
+    terminal.write(b"\x1b[?1049l");
+    terminal.write("x\r\n".repeat(1_500).as_bytes());
+    assert_eq!(terminal.scrollback_rows(), budget.lines_at(200).get());
+}
+
+#[test]
 fn clear_screen_keeps_the_cursor_line_and_drops_history() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(10, 4),

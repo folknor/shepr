@@ -221,13 +221,6 @@ pub(crate) fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     std::fs::File::open(resolve(path.as_ref(), true)?)
 }
 
-pub(crate) fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut result = String::new();
-    open(path)?.read_to_string(&mut result)?;
-    Ok(result)
-}
-
 pub(crate) fn start_job() {
     DENIED.with(|denied| *denied.borrow_mut() = None);
 }

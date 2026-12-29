@@ -40,6 +40,10 @@ pub(crate) const MAX_GIT_REF_FILE_BYTES: usize = 64 * 1024;
 /// this many into a 256-byte buffer; a valid symref or object ID fits.
 pub(crate) const MAX_GIT_HEAD_VALIDATION_BYTES: u64 = 255;
 
+/// Directory entries read when listing the names of a project outside Git.
+/// Past it the listing is returned marked incomplete.
+pub(crate) const WALK_ENTRIES: usize = 50_000;
+
 /// Retry delay after Git status refresh fails, avoiding repeated filesystem
 /// and subprocess work for a broken or unavailable checkout. It is also how
 /// long a branch config whose dependencies cannot be tracked (`ConfigCtx` with

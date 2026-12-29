@@ -269,6 +269,7 @@ struct Sample {
     energy: f32,
     power: f32,
     voiced: bool,
+    busy: bool,
 }
 
 // Leave room for 256 ms of onset and 384 ms of trailing quiet. An
@@ -386,10 +387,13 @@ impl Monitor {
     }
 
     pub(super) fn enabled(&self) -> bool {
+        // Keep recording audio across Busy(false), including the tail
+        // of a possible Cancel. Room checks can restart immediately.
+        let dictating = self.recording.is_some();
         self.decoder
             .phrases
             .iter()
-            .any(|p| p.scope.active(self.busy, self.recording.is_some()))
+            .any(|p| p.scope.active(self.busy || dictating, dictating))
     }
 
     fn threshold(&self) -> Option<f32> {
@@ -423,6 +427,7 @@ impl Monitor {
             energy,
             power,
             voiced,
+            busy: self.busy,
         });
         if self.room.len() == 1875 {
             self.room.pop_front();
@@ -449,8 +454,13 @@ impl Monitor {
         let dictating = self.recording.is_some();
         let work = self.checks.work_revision;
         let fresh = self.fresh_frames >= len.min(self.frames.len());
-        let eligible =
-            move |p: &Phrase| p.scope.active(busy, dictating) && (!p.work_bound || fresh);
+        // Decode across a work change only for review. A stale revision
+        // makes poll withhold a matching recording without firing the action.
+        let review = dictating && !fresh && window.clone().any(|frame| frame.busy);
+        let eligible = move |p: &Phrase| {
+            p.scope.active(busy, dictating) && (!p.work_bound || fresh)
+                || (review && p.scope == Scope::Busy)
+        };
         if !self.decoder.phrases.iter().any(eligible) {
             return;
         }
@@ -465,7 +475,7 @@ impl Monitor {
         }
         let audio: Vec<_> = window.flat_map(|f| f.samples).collect();
         let decoder = Arc::clone(&self.decoder);
-        let peak = if busy
+        let peak = if (busy || review)
             && decoder
                 .phrases
                 .iter()
@@ -486,7 +496,8 @@ impl Monitor {
                     .map_err(|_| anyhow::anyhow!("phrase decode failed"))?;
                 let words = normalize(&text);
                 let active = || decoder.phrases.iter().filter(|p| eligible(p));
-                let matched = |p: &Phrase| (p.id, p.work_bound.then_some(work));
+                let revision = if fresh { work } else { work.saturating_sub(1) };
+                let matched = |p: &Phrase| (p.id, p.work_bound.then_some(revision));
                 if let Some(p) = active().find(|p| p.accepts(&words)) {
                     return Ok(Some(matched(p)));
                 }

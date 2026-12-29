@@ -18,11 +18,39 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-068 - An uncertain approval blocks later answers after it took effect
+## WIN-069 - Layout notices and reporting failures end up in the wrong place
 
-A typed approval whose delivery is unknown is kept as a saved copy. It stays
-even when the transcript shows that the approval took effect, and it blocks
-further answers until Restore is used. Found by reading, not observed.
+After a key reset that could not save an undo step, the window reports the
+notice as its status text instead of ok, so `shepr-gui layout status` should
+fail with it although the reset worked. A failure to report the layout status is
+shown only in the output of the tree command, while the window used to show it.
+Separately, docs/layout.md says to fix or reset a broken file before applying,
+but apply succeeds over an installed file with a syntax error. The last was seen
+in a private window, the rest found by reading.
+
+## WIN-071 - The window can stay offline for good after a local stall
+
+With no machines configured, a local server that stalls past the health check
+leaves the window showing Offline with no reattach and nothing to press, also
+after the server answers again. Losing the local server ends the terminal
+client, but the window stays open. Offer a way back or say what to do. Seen in a
+private window with a frozen server.
+
+## WIN-070 - A held Escape can refuse a login that appeared later
+
+An Escape press that began before a login question appeared can still refuse that
+question while the key is held. Act only on a press that started after the
+question was drawn. Found by reading, not observed.
+
+## WIN-012 - A layout history step is not crash safe, and results are prose
+
+Apply, reset and undo (shepr-gui/src/live.rs) snapshot the history, rotate it and
+commit the active file last, with rollback on failure. A crash during rotation
+can leave the history partly advanced, and failed cleanup can leave staging
+directories behind. Partial undo rotation and failed rollback have no fault
+tests. Separately, live/command.rs and shepr-server/src/app/master/process.rs
+report whether windows accepted a saved layout through the exit status and
+prose, so a caller cannot tell saved, accepted and rejected apart.
 
 ## WIN-066 - A very small window can make the session choice do nothing
 
@@ -64,34 +92,6 @@ docs/drive.md describes Earlier messages and Back to latest and says only the la
 
 This is a contract mismatch. The navigation module explicitly intends to keep the live page usable. Decide which behavior is intended and align the guide and both submission paths. Do not conflate being current with looking at the tail. The automatic jump code already distinguishes them.
 
-## WIN-007 - Shift+Insert does not paste into the terminal
-
-**Defect hunt, window.**
-
-*Shift+Insert does not paste into the terminal*
-
-docs/clipboard.md names Shift+Insert alongside Ctrl+Shift+V. The default paste binding in crates/shepr-config/src/keybinds/window.rs is only Ctrl+Shift+V. The pinned Linux GPUI platform maps Keysym::Insert to "insert" and XF86_Paste to "paste". In input.rs Desktop::keyboard the fallback paste branch recognizes only the latter and modal Ctrl+V. Shift+Insert becomes Code::Insert, goes through WindowInput::Key in crates/shepr-client/src/shell/window.rs and never reads the desktop clipboard. The shared modal shortcut also only recognizes V. This is observable with default bindings and a nonempty clipboard.
-
-Add the advertised fallback after configured shortcuts, preserving their priority. Verify both a terminal and a prompt, plus an explicit binding of Shift+Insert to a different action.
-
-**Hygiene hunt, window.**
-
-- **Paste documentation has drifted.** docs/clipboard.md promises Shift+Insert. shepr-config/keybinds/window.rs defaults paste only to ctrl+shift+v. input.rs key translates insert to Code::Insert and keyboard special-cases modal Ctrl+V and the named paste key. I found no Shift+Insert conversion in the shared Rust path. GPUI or a desktop could intercept it first, which I did not verify. Bind and test it explicitly or qualify that guarantee. The same paragraph says successful pane dictation never presses Enter, conflicting with docs/drive.md and docs/web.md on conditional server submission. Cross-check examples against the default resolver and keep delivery policy in one guide.
-
-## WIN-008 - Layout recovery keys can be swallowed or missing before attach
-
-**Defect hunt, window.**
-
-*A configurable recovery shortcut can be swallowed in Master*
-
-docs/layout.md promises recovery in chat and terminal view. The window key syntax allows special keys. In input.rs Desktop::keys intercepts every Tab without Control while Master is open and returns before keyboard checks reset_layout. For example, a direct reset_layout = "alt+tab" received by GPUI, or a prefix followed by Tab, never reaches the recovery check in chat. The latter avoids any desktop Alt+Tab reservation and also leaves the prefix armed for the following key. The same interception affects other window actions bound this way. Check reserved recovery before the focus workaround.
-
-There is a separate availability problem before the first frame. The comment in main.rs Desktop::panes says recovery must work then. It installs the handlers, but window_binding requires display.nav.bindings. session.rs starts with a default Navigation and populates bindings only in Navigation::read on a session redraw. If attachment stalls before that, even the default shortcut has no binding. Publish validated client keys independently of the first server presentation.
-
-**Hygiene hunt, window.**
-
-- **Recovery keys depend on a connected shell.** input.rs window_binding and shortcut_label read Display.nav.bindings. Only sidebar.rs Navigation::read supplies them, after a session redraw. session.rs starts with empty navigation and clears it on exit. main.rs panes explicitly installs keys before the first frame, but no binding can match then. with_layout_error suggests Commands when the label is empty, yet input/commands.rs and menus/mod.rs open_commands need a terminal destination and focus. A broken layout during slow or failed attach has neither route. Give Desktop the validated keys independently of Navigation and separate local commands from commands needing a destination. Test default and remapped recovery, including prefix recovery, with no snapshot, after loss and during the intentionally modal login.
-
 ## WIN-009 - Recovery checks a layout that was not on screen
 
 **Defect hunt, window.**
@@ -113,61 +113,6 @@ Use the actual previous rendered slot or share the effective layout calculation.
 High confidence. main.rs Desktop::render optionally calls menus/mod.rs compact_layout when the destination is collapsed, then Plan::for_view. compact_layout removes Master along with the lists and usage. live.rs Desktop::accept checks a fresh Plan::new over the unpruned previous layout to decide whether recovery must reveal chat. A collapsed default layout at normal width can therefore have no visible Master button while recovery concludes that it has one. The collapse state survives a layout reset. Desktop::content also rewrites the default sidebar and usage slots after planning and replaces the plan for startup prompts. The worker never sees these choices.
 
 Move compact filtering out of menus. Supply layout.rs with a named view description including collapse, content mode, usage, notices and layout origin. Resolve visibility in the existing present/place traversal. Represent the measured default rail as one placement with children. Let recovery query the effective previous plan for a usable Master entry. Preserve the small-pane fallback and Rust-owned recovery. Test a collapsed default, hidden rail, tiny Master slot and custom strip with and without usage. The three examples are useful inputs. shepr-layout/tests/layout.rs shipped_layouts_and_styles checks evaluation at several sizes. It never checks the resulting native placements.
-
-## WIN-010 - One failed status write removes a live window from discovery
-
-**Defect hunt, window.**
-
-*A single failed layout status write permanently removes a live window*
-
-live.rs Desktop::watch_layout stores a Result from writer.report() outside the loop. Each publish consumes it with and_then. If Report::publish fails once, the question mark drops the Report, removing the window file and lock. All later iterations run and_then on the same Err. Even successful layout changes after the filesystem recovers cannot recreate the report. Initial acquisition failure is equally permanent.
-
-As a result Files::windows omits a still-running GUI. Check skips its size, apply can claim success with no live window, and shot and meters cannot select it. These all use the live window list documented in docs/layout.md and docs/config.md. A transient write failure followed by a resize suffices. Retain the live guard through publication errors, retry failed acquisition and publication, and republish the current state on recovery.
-
-**Hygiene hunt, window.**
-
-- **One failed status write retires a live window.** watch_layout stores report.and_then(...publish...?). On error the Report drops, removes its files and the Err persists forever. New edits still run but never register again. Another process can now report "saved ..., no live window". The same live.error is used for worker rejection and status transport failure, so main.rs with_layout_error recommends layout reset for a reporting failure. Reacquire and republish with bounded backoff, retain distinct health and evaluation outcomes, and test failure then recovery without another edit. Files::local failure in watch_layout also returns silently.
-
-## WIN-011 - An unreadable backup blocks every layout edit through Master
-
-**Defect hunt, window.**
-
-*A reset of unreadable source can disable all subsequent Master edits*
-
-docs/layout.md explicitly suggests reset for a broken file. Files::reset in live.rs renames the original to previous.lua even when oversized or invalid UTF-8. The test bad_edits_are_bounded_and_reset_keeps_the_original confirms this. The GUI can now be running the valid default. In live/command.rs, however, LayoutTool::Inspect propagates any error reading previous.lua and returns no current source or revision. In crates/shepr-server/src/app/master/policy.rs layout_order requires a successful inspection in this order for Check, Apply, Reset and Undo. Even a new edit of the valid default is impossible through Master. Status alone cannot satisfy that check.
-
-Report the bad backup separately and withhold Undo while still returning the valid source and revision. Preserve the original for manual recovery.
-
-**Hygiene hunt, window.**
-
-- **A bad backup blocks unrelated inspection.** reset deliberately preserves invalid bytes in previous.lua, covered by bad_edits_are_bounded_and_reset_keeps_the_original. live/command.rs master Inspect propagates read(previous.lua) failure, so after resetting an oversized or invalid UTF-8 override even the valid active layout and guide cannot be inspected by Master. master also reads active source before matching Status or Reset, whereas CLI status uses the unreadable revision and CLI reset can move the file aside. Return independent active and backup results, preserving refusal of unchecked revisions. Test inspect, status and available recovery following that existing reset fixture.
-
-## WIN-012 - Layout undo history can be lost while the change succeeds
-
-**Defect hunt, window.**
-
-*Undo history can be lost or left inconsistent after a partial failure*
-
-The shared undo steps in docs/layout.md span apply and reset. In live.rs Files::reset treats every hard_link failure as absence of a previous backup. If a previous.lua exists and the link fails, for example at the filesystem link limit, a successful rename over it discards the prior step and returns success. Files::publish_pair distinguishes NotFound correctly at this stage.
-
-There is a second failure point after publication. publish_pair replaces both active and previous before remember rotates undo files. If a rotation fails, the cleanup still removes the staging directory containing saved, the old previous. The caller receives a generic error even though the new layout is installed. For example, an existing undo-6.lua file and a directory at undo-7.lua cause the first rotation rename to fail. Similarly an undo installs its target before pop_backup can fail. The existing rollback test covers staging and active rename failures only.
-
-Treat history and active source as one recoverable change. Distinguish a committed change with damaged history from a rejected edit and preserve recovery files if rotation fails. I did not inject filesystem failures.
-
-**Hygiene hunt, window.**
-
-- **Reset and apply have different backup guarantees.** live.rs Files::reset uses hard_link(...).is_ok() to retain previous.lua. Any failure, including permission, filesystem or link-count failure, looks like no backup and rename can overwrite the only prior step. publish_pair only treats NotFound as absence. reset also collapses symlink_metadata errors into "not a directory". Both assume hard links and rename work in the state directory. Share a staged history transaction, distinguish absence, and explicitly choose whether emergency reset can continue with a reported loss of history. Inject link and metadata failures. Existing failed_second_publish_preserves_both_scripts covers staging and the second rename only.
-- **An error can mean the change already happened.** publish_pair calls remember after replacing both scripts, then removes the staging directory even if rotation failed, potentially deleting saved. reset can leave retain-* on remember failure. change restores or removes the active script before pop_backup can fail. Rotation itself is several renames with no recovery marker. A failed undo can leave the restored script at the top again. Return committed state and history outcome separately or publish a single generation with an atomic pointer. Exercise failure at every rename, cleanup and restart boundary. replace and stage_file also skip sync, unlike the shared publish_private used for preferences. Atomic visibility is documented, crash durability is not. Decide that guarantee explicitly.
-
-**Design hunt, window.**
-
-*Saved, acknowledged and rolled back are different outcomes*
-
-High confidence. In live.rs Files::publish_pair stages two files and rolls back previous.lua if the active rename fails. That is valuable. After the active rename succeeds, remember can fail rotating older entries. The method returns Err and cleanup can delete saved. Undo calls pop_backup after modifying the active file. Reset ignores every hard_link failure via is_ok and can replace the previous backup even if retention failed for a reason other than absence. A caller sees an ordinary failure after a real mutation or no indication of lost history.
-
-live/command.rs status also returns Err on a window timeout or rejection after publication, and success for a save with no windows. shepr-server/app/master/process.rs layout parses JSON only for successful Inspect. All other operations reduce to exit status and prose. A caller cannot reliably answer whether the file changed, whether undo advanced, or whether any window applied it.
-
-Make the file store own a commit result with the resulting revision, backup disposition and any recovery path. Preserve staged evidence on a post-commit rotation failure. Represent window acknowledgement separately, including no windows, pending, rejected and accepted per window. Return a typed JSON result on the private Master path and format it at the human CLI. Exercise faults at each rename and after commit, including a failed undo pop. Existing failed_second_publish_preserves_both_scripts covers the earlier failure window.
 
 ## WIN-013 - A tab drop mixes two workspace orders
 

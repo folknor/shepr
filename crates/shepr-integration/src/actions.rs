@@ -75,6 +75,7 @@ fn install_if_present(
             crate::logging::missing_hook_interpreter(target.label());
         }
     }
+    super::targets::check_destinations(paths, target)?;
     match integration_status(paths, target) {
         Ok(status) if status.state == IntegrationStatusKind::Current => {
             tracing::debug!(integration = target.label(), "integration is current");

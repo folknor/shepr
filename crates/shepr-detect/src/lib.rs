@@ -348,7 +348,9 @@ fn wrapped_agent_from_runtime_argv(
     Some(identified)
 }
 
-/// Inspect only a direct command word from shell `-c` input; do not parse shell grammar.
+/// A script operand names the script being interpreted. Shell command text
+/// survives child exits, even with a leading exec in a conditional. Wait for
+/// the child or the post-exec process to identify itself.
 fn shell_agent_from_runtime_argv(argv: &[String], cwd_pid: Option<Pid>) -> Option<Identified> {
     let mut args = argv.iter().skip(1);
     while let Some(arg) = args.next() {
@@ -363,9 +365,7 @@ fn shell_agent_from_runtime_argv(argv: &[String], cwd_pid: Option<Pid>) -> Optio
             .strip_prefix('-')
             .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
         {
-            return args
-                .next()
-                .and_then(|command| shell_command_agent(command, cwd_pid));
+            return None;
         }
 
         if shell_option_takes_value(arg) {
@@ -381,18 +381,6 @@ fn shell_agent_from_runtime_argv(argv: &[String], cwd_pid: Option<Pid>) -> Optio
     }
 
     None
-}
-
-fn shell_command_agent(command: &str, cwd_pid: Option<Pid>) -> Option<Identified> {
-    let mut words = command.split_whitespace();
-    let first = words.next()?;
-    let executable = if first == "exec" {
-        let next = words.next()?;
-        if next == "--" { words.next()? } else { next }
-    } else {
-        first
-    };
-    agent_from_path_token(executable, cwd_pid)
 }
 
 fn script_arg_agent(
@@ -1513,9 +1501,10 @@ mod tests {
     }
 
     #[test]
-    fn identify_agent_in_job_unwraps_an_agent_run_through_shell_dash_c() {
+    fn identify_agent_in_job_ignores_shell_command_text() {
         for argv in [
             &["dash", "-c", "codex --model gpt-5"][..],
+            &["sh", "-c", "codex --version && sleep 60"][..],
             &["nu", "-c", "codex"][..],
             &["/usr/bin/ksh", "-lc", "exec -- /usr/local/bin/codex"][..],
             &["xonsh", "-c", "exec codex"][..],
@@ -1525,12 +1514,22 @@ mod tests {
                 processes: vec![foreground_process(1, argv[0], argv)],
             };
 
-            assert_eq!(
-                identify_agent_in_job(&job),
-                Some((Agent::Codex, "codex".to_string())),
-                "{argv:?}"
-            );
+            assert_eq!(identify_agent_in_job(&job), None, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn shell_leader_yields_identity_to_the_current_child() {
+        let job = ForegroundJob {
+            process_group_id: pgid(123),
+            processes: vec![
+                foreground_process(123, "bash", &["bash", "-lc", "codex && claude"]),
+                foreground_process(124, "claude", &["claude"]),
+            ],
+        };
+        let selected = select_agent_process_in_job(&job).expect("live child");
+        assert_eq!(selected.agent, Agent::Claude);
+        assert_eq!(selected.process.instance(), job.processes[1].instance());
     }
 
     #[test]

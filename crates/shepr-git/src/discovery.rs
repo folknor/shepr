@@ -72,23 +72,24 @@ pub(super) fn canonicalize_best_effort_path(path: &Path) -> PathBuf {
 /// would read linked-worktree refs from the wrong directory.
 fn git_common_dir_for_git_dir(git_dir: &Path) -> io::Result<PathBuf> {
     let commondir = git_dir.join("commondir");
-    let contents = match crate::access::read_to_string(&commondir) {
-        Ok(contents) => contents,
-        Err(error) if is_absence(&error) => return Ok(git_dir.to_path_buf()),
-        Err(error) => return Err(error),
-    };
-    // setup.c removes line endings from commondir, not surrounding path
-    // whitespace. Leading or trailing spaces and tabs can be path bytes.
-    let mut end = contents.len();
-    while end > 0 && matches!(contents.as_bytes()[end - 1], b'\r' | b'\n') {
-        end -= 1;
+    match read_path_line(&commondir) {
+        // An absolute path replaces the base.
+        Ok(path) => Ok(git_dir.join(OsStr::from_bytes(&path))),
+        Err(error) if is_absence(&error) => Ok(git_dir.to_path_buf()),
+        Err(error) => Err(error),
     }
-    let path = Path::new(&contents[..end]);
-    Ok(if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        git_dir.join(path)
-    })
+}
+
+/// The bytes of a file holding one path (`commondir`, or a `.git` file with
+/// its prefix). setup.c removes line endings, not surrounding whitespace:
+/// spaces, tabs and bytes that are not UTF-8 can all belong to the path.
+fn read_path_line(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    crate::access::open(path)?.read_to_end(&mut bytes)?;
+    while matches!(bytes.last(), Some(b'\r' | b'\n')) {
+        bytes.pop();
+    }
+    Ok(bytes)
 }
 
 fn git_config_info(repo_root: &Path, git_dir: &Path) -> io::Result<GitWorktreeInfo> {
@@ -167,7 +168,7 @@ pub(super) fn read_git_ref_file(path: &Path, errors: &mut Vec<GitReadError>) -> 
 
 /// Whether an error from a stat or open means "nothing is there": `NotFound`,
 /// or `NotADirectory` for a path through a file.
-fn is_absence(error: &std::io::Error) -> bool {
+pub(super) fn is_absence(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
@@ -205,12 +206,10 @@ fn locate_git_dir(repo_root: &Path) -> Result<Option<LocatedGitDir>, GitReadErro
         Some(kind) if kind.is_file() => {
             // A regular `.git` file claims to be a gitfile. Any failure to
             // read its target is an invalid marker, not a reason to ascend.
-            let gitdir = crate::access::read_to_string(&git_path)
-                .map_err(|error| file_read_error(&git_path, &error))?;
+            let gitdir =
+                read_path_line(&git_path).map_err(|error| file_read_error(&git_path, &error))?;
             let Some(relative) = gitdir
-                .trim()
-                .strip_prefix("gitdir:")
-                .map(str::trim)
+                .strip_prefix(b"gitdir: ")
                 .filter(|relative| !relative.is_empty())
             else {
                 return Err(GitReadError::FileRead {
@@ -218,13 +217,8 @@ fn locate_git_dir(repo_root: &Path) -> Result<Option<LocatedGitDir>, GitReadErro
                     reason: FileReadReason::InvalidGitfile,
                 });
             };
-            let resolved = Path::new(relative);
             return Ok(Some(LocatedGitDir {
-                path: if resolved.is_absolute() {
-                    resolved.to_path_buf()
-                } else {
-                    repo_root.join(resolved)
-                },
+                path: repo_root.join(OsStr::from_bytes(relative)),
                 from_gitfile: true,
             }));
         }
@@ -303,13 +297,11 @@ fn validate_git_head(path: &Path) -> io::Result<bool> {
         Err(error) => return Err(error),
     };
     if metadata.file_type().is_symlink() {
-        let target = match crate::access::read_link(path) {
-            Ok(target) => target,
+        match head_link(path) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
             Err(error) if is_absence(&error) => return Ok(false),
             Err(error) => return Err(error),
-        };
-        if target.as_os_str().as_bytes().starts_with(b"refs/") {
-            return Ok(true);
         }
     }
     let metadata = if metadata.file_type().is_symlink() {
@@ -337,17 +329,68 @@ fn validate_git_head(path: &Path) -> io::Result<bool> {
         .read_to_end(&mut contents)?;
 
     let contents = contents.split(|byte| *byte == 0).next().unwrap_or_default();
+    if let Some(reference) = symbolic_target(contents) {
+        return Ok(reference.starts_with(b"refs/"));
+    }
+    Ok([40, 64].into_iter().any(|length| {
+        contents.len() >= length && contents[..length].iter().all(u8::is_ascii_hexdigit)
+    }))
+}
+
+fn head_link(path: &Path) -> io::Result<Option<PathBuf>> {
+    let target = crate::access::read_link(path)?;
+    Ok(target
+        .as_os_str()
+        .as_bytes()
+        .starts_with(b"refs/")
+        .then_some(target))
+}
+
+fn symbolic_target(contents: &[u8]) -> Option<&[u8]> {
     if let Some(reference) = contents.strip_prefix(b"ref:") {
         // Git's own isspace: space, tab, LF and CR.
         let start = reference
             .iter()
             .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
             .unwrap_or(reference.len());
-        return Ok(reference[start..].starts_with(b"refs/"));
+        return Some(&reference[start..]);
     }
-    Ok([40, 64].into_iter().any(|length| {
-        contents.len() >= length && contents[..length].iter().all(u8::is_ascii_hexdigit)
-    }))
+    None
+}
+
+pub(super) fn read_head(path: &Path, errors: &mut Vec<GitReadError>) -> Option<(bool, String)> {
+    let link = crate::access::symlink_metadata(path).and_then(|meta| {
+        if meta.is_symlink() {
+            head_link(path)
+        } else {
+            Ok(None)
+        }
+    });
+    match link {
+        Ok(Some(target)) => match target.into_os_string().into_string() {
+            Ok(name) => return Some((true, name)),
+            Err(_) => {
+                errors.push(GitReadError::FileRead {
+                    path: path.to_owned(),
+                    reason: FileReadReason::InvalidRefName,
+                });
+                return None;
+            }
+        },
+        // Absent is no error, as for every other ref file.
+        Err(error) if is_absence(&error) => return None,
+        Err(error) => {
+            errors.push(file_read_error(path, &error));
+            return None;
+        }
+        Ok(None) => {}
+    }
+    let contents = read_git_ref_file(path, errors)?;
+    let head = contents.trim_ascii_end();
+    match symbolic_target(head.as_bytes()) {
+        Some(name) => Some((true, std::str::from_utf8(name).ok()?.to_owned())),
+        None => Some((false, head.to_owned())),
+    }
 }
 
 /// A plain marker does not claim a specific repository target. Keep Git's
@@ -484,7 +527,7 @@ pub(super) fn git_trimmed_stdout(
             return None;
         }
     };
-    let stdout = stdout.trim();
+    let stdout = stdout.trim_ascii();
     if stdout.is_empty() {
         errors.push(GitReadError::InvalidOutput {
             cwd: repo_root.to_path_buf(),
@@ -665,7 +708,7 @@ pub(super) fn read_ref_oid_for_full_ref(
     let loose_ref = common_dir.join(full_ref.as_str());
     match read_git_ref_file_state(&loose_ref) {
         RefFileRead::Content(contents) => {
-            let Some(oid) = Oid::parse(contents.trim()) else {
+            let Some(oid) = Oid::parse(contents.trim_ascii()) else {
                 errors.push(GitReadError::FileRead {
                     path: loose_ref,
                     reason: FileReadReason::InvalidObjectId,
@@ -729,14 +772,11 @@ pub(super) fn read_ref_oid_for_full_ref(
         let Ok(line) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let mut parts = line.split_whitespace();
-        let (Some(oid), Some(name)) = (parts.next(), parts.next()) else {
+        let Some((oid, name)) = line.trim_end_matches(['\r', '\n']).split_once(' ') else {
             continue;
         };
         if name == full_ref.as_str() {
-            if let Some(oid) = Oid::parse(oid)
-                && parts.next().is_none()
-            {
+            if let Some(oid) = Oid::parse(oid) {
                 return Some(oid);
             }
             errors.push(GitReadError::FileRead {
@@ -1220,18 +1260,47 @@ mod tests {
     }
 
     #[test]
-    fn commondir_strips_line_endings_but_preserves_path_whitespace() {
+    fn commondir_strips_line_endings_but_preserves_path_bytes() {
         let _env = shepr_test_support::IsolatedEnv::new();
-        let base = temp_test_dir("commondir-whitespace");
+        let base = temp_test_dir("commondir-bytes");
         let git_dir = base.join("admin");
-        let common_dir = git_dir.join(" common \t ");
         std::fs::create_dir_all(&git_dir).expect("test precondition");
-        std::fs::write(git_dir.join("commondir"), " common \t \r\n").expect("test precondition");
+        for raw in [b" common \t ".as_slice(), b"raw\xff", b"/absolute\xff"] {
+            std::fs::write(git_dir.join("commondir"), [raw, b"\r\n"].concat())
+                .expect("test precondition");
+            assert_eq!(
+                git_common_dir_for_git_dir(&git_dir).expect("commondir"),
+                git_dir.join(OsStr::from_bytes(raw))
+            );
+        }
+    }
 
-        assert_eq!(
-            git_common_dir_for_git_dir(&git_dir).expect("commondir"),
-            common_dir
-        );
+    #[test]
+    fn gitfile_preserves_path_bytes_and_requires_separator() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let root = temp_test_dir("marker-bytes");
+        let marker = root.join(".git");
+        for raw in [b"metadata ".as_slice(), b"raw\xff"] {
+            let dir = root.join(OsStr::from_bytes(raw));
+            std::fs::create_dir_all(dir.join("objects")).expect("objects");
+            std::fs::create_dir_all(dir.join("refs")).expect("refs");
+            std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").expect("head");
+            std::fs::write(&marker, [b"gitdir: ".as_slice(), raw, b"\r\n"].concat())
+                .expect("marker");
+            assert_eq!(git_worktree_info(&root).expect("checkout").git_dir, dir);
+            let answer = run_git_output(&root, &["rev-parse", "--absolute-git-dir"]).expect("git");
+            assert!(answer.status.success());
+            assert_eq!(
+                answer.stdout.strip_suffix(b"\n"),
+                Some(dir.as_os_str().as_bytes())
+            );
+        }
+        for bad in ["gitdir:metadata ", " gitdir: metadata "] {
+            std::fs::write(&marker, bad).expect("marker");
+            assert!(git_worktree_info(&root).is_none());
+            let answer = run_git_output(&root, &["rev-parse", "--git-dir"]).expect("git");
+            assert!(!answer.status.success());
+        }
     }
 
     #[test]

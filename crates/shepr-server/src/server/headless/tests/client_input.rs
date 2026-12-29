@@ -520,7 +520,7 @@ fn client_pane_pixel_mouse_uses_runtime_pixel_encoding() {
         shepr_core::geometry::CellPx::new(10, 20),
     ));
 
-    apply_client_pane_input_events(
+    crate::server::pane_input::apply_host_pane_input_events(
         &runtime,
         &[shepr_protocol::ClientPaneInputEvent::Mouse {
             kind: shepr_protocol::ClientMouseKind::Moved,
@@ -536,6 +536,9 @@ fn client_pane_pixel_mouse_uses_runtime_pixel_encoding() {
             modifiers: shepr_protocol::WireModifiers::NONE,
             lines: 3,
         }],
+        shepr_core::geometry::HostCell::Exact(
+            shepr_core::geometry::CellPx::new(10, 20).expect("cell"),
+        ),
     )
     .expect("pixel mouse input");
     assert_eq!(
@@ -568,7 +571,7 @@ fn client_pane_pixel_mouse_stays_pixel_scaled_when_sgr_is_reasserted() {
         shepr_core::geometry::CellPx::new(10, 20),
     ));
 
-    apply_client_pane_input_events(
+    crate::server::pane_input::apply_host_pane_input_events(
         &runtime,
         &[shepr_protocol::ClientPaneInputEvent::Mouse {
             kind: shepr_protocol::ClientMouseKind::Down(shepr_protocol::ClientMouseButton::Left),
@@ -584,6 +587,9 @@ fn client_pane_pixel_mouse_stays_pixel_scaled_when_sgr_is_reasserted() {
             modifiers: shepr_protocol::WireModifiers::NONE,
             lines: 1,
         }],
+        shepr_core::geometry::HostCell::Exact(
+            shepr_core::geometry::CellPx::new(10, 20).expect("cell"),
+        ),
     )
     .expect("pixel mouse input");
     assert_eq!(

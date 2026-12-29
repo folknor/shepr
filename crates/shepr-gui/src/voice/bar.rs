@@ -102,11 +102,11 @@ impl Desktop {
         cx: &Context<'_, Self>,
     ) -> Option<Div> {
         let v = &self.voice;
-        if let Some(r) = &v.recording {
+        if let Some(meter) = &v.meter {
             // A resize can leave too little room for the panel.
-            r.meter.read(cx).clear();
+            meter.read(cx).clear();
         }
-        let recording = v.recording.as_ref().filter(|r| !r.cancelled && !r.hidden);
+        let recording = v.latest().filter(|r| !r.hidden);
         if self.master.open && v.chat_notice().is_some() {
             return None;
         }
@@ -363,7 +363,11 @@ impl Desktop {
             .h(bounds.size.height)
             .p_2()
             .gap_1()
-            .child(div().flex_1().child(r.meter.read(cx).space()))
+            .child(
+                div()
+                    .flex_1()
+                    .children(self.voice.meter.as_ref().map(|m| m.read(cx).space())),
+            )
             .when(r.wake, |d| {
                 d.child(
                     div()

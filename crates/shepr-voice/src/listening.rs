@@ -455,6 +455,27 @@ mod tests {
 
         // Use the private trial reading as the owner's exact phrase. The
         // callback gets only its id. Cancellation remains a caller choice.
+        let mut scoped = Listening::new(
+            l.voice.clone(),
+            Language::NORWEGIAN,
+            None,
+            vec![Phrase::new(17, Scope::Busy, &text)?],
+            true,
+        )?;
+        let control = Arc::new(Control::default());
+        let mut reject = |event| assert!(!matches!(event, Event::Phrase { .. }));
+        scoped.command(Command::Hold(Arc::clone(&control)), &mut reject)?;
+        for (index, block) in speech.chunks(320).enumerate() {
+            if index == speech.len() / 640 {
+                scoped.command(Command::Busy(false), &mut reject)?;
+            }
+            scoped.push(block, &mut reject)?;
+        }
+        control.finish();
+        scoped.push(&quiet[..320], &mut reject)?;
+        scoped.complete(true, &mut reject)?;
+        assert!(control.unchecked());
+
         let mut held = Listening::new(
             l.voice,
             Language::NORWEGIAN,
@@ -557,6 +578,8 @@ mod tests {
         listener.monitor.checks.poll(true, &mut |event| {
             assert!(!matches!(event, Event::Phrase { .. }));
         });
+        assert!(listener.monitor.enabled());
+        listener.monitor.reset(None);
         assert!(!listener.monitor.enabled());
         Ok(())
     }

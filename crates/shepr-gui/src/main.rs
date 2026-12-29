@@ -578,7 +578,7 @@ impl Desktop {
                             .id("layout-error")
                             .max_h(viewport.height * 0.45)
                             .overflow_y_scroll()
-                            .child({
+                            .children(self.live.rejected.then(|| {
                                 let key = self.shortcut_label("reset_layout");
                                 if key.is_empty() {
                                     "Layout rejected. Use Restore default layout in Commands."
@@ -586,7 +586,7 @@ impl Desktop {
                                 } else {
                                     format!("Layout rejected. {key} restores the default.")
                                 }
-                            })
+                            }))
                             .child(div().child(error.clone())),
                     ),
             );

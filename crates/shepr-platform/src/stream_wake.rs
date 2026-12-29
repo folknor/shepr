@@ -1,8 +1,8 @@
-//! Cancellable readiness waits for a local stream.
+//! Cancellable readiness waits for a local stream or pipe.
 
-use std::os::fd::{AsFd as _, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd};
 
-/// Wakes a thread blocked until a local stream is readable, from another
+/// Wakes a thread blocked until a stream or pipe is ready, from another
 /// thread, without touching the stream itself.
 pub struct StreamWake {
     reader: std::os::unix::net::UnixStream,
@@ -26,15 +26,11 @@ impl StreamWake {
     }
 
     /// Blocks until `stream` is writable (or closed) or cancellation ran.
-    pub fn wait_writable(&self, stream: &crate::ipc::LocalStream) -> std::io::Result<()> {
+    pub fn wait_writable(&self, stream: &impl AsFd) -> std::io::Result<()> {
         self.wait_for(stream, libc::POLLOUT)
     }
 
-    fn wait_for(
-        &self,
-        stream: &crate::ipc::LocalStream,
-        events: libc::c_short,
-    ) -> std::io::Result<()> {
+    fn wait_for(&self, stream: &impl AsFd, events: libc::c_short) -> std::io::Result<()> {
         let mut descriptors = [
             libc::pollfd {
                 fd: stream.as_fd().as_raw_fd(),

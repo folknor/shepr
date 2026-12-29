@@ -17,14 +17,23 @@ function warn(message) {
   $('warning').textContent = message;
   $('warning').hidden = !message;
 }
-function send(message) {
-  if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 128 * 1024) return false;
-  socket.send(message instanceof ArrayBuffer ? message : JSON.stringify(message));
+const encoder = new TextEncoder();
+const messageBytes = 128 * 1024; // matches the service's message limit, including JSON escaping
+const backlogBytes = 128 * 1024;
+function send(message, reject = () => {}) {
+  const frame = message instanceof ArrayBuffer ? message : JSON.stringify(message);
+  const bytes = typeof frame === 'string' ? encoder.encode(frame).length : frame.byteLength;
+  if (bytes > messageBytes) {
+    reject('Shorten the message. The limit is 128 KiB including JSON and escaping.');
+    return false;
+  }
+  if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount + bytes > backlogBytes) return false;
+  socket.send(frame);
   return true;
 }
-function master(op, data) {
+function master(op, data, reject) {
   const serial = ++sequence;
-  return send({type:'master', serial, op, ...data}) ? {serial, op} : null;
+  return send({type:'master', serial, op, ...data}, reject) ? {serial, op} : null;
 }
 function read(op, data) {
   if (reading || pending) return;
@@ -65,9 +74,14 @@ function revokeFollow() {
 function act(op, data = {}) {
   if (locked() || !visible() || voice.busy()) return false;
   if (op === 'say' || op === 'interrupt' || (op === 'session' && !held)) revokeFollow();
-  const request = master(op, {...bound(),...data});
+  if (op === 'say' && encoder.encode(data.text).length > 16384) {
+    warn('Shorten the message to 16384 UTF-8 bytes.');
+    return false;
+  }
+  let failure = 'Disconnected. Nothing sent.';
+  const request = master(op, {...bound(),...data}, reason => { failure = reason; });
   if (!request) {
-    warn('Disconnected. Nothing sent.');
+    warn(failure);
     return false;
   }
   warn('');
@@ -306,14 +320,15 @@ function connect() {
   const ws = socket = new WebSocket(new URL('/ws',location.href).href.replace(/^http/,'ws'));
   ws.onopen = () => schedule();
   ws.onmessage = e => { if (ws === socket) receive(JSON.parse(e.data)); };
-  ws.onclose = () => {
+  ws.onclose = event => {
     if (ws !== socket) return;
     socket = null;
     reading = null;
     if (pending) $('uncertain').hidden = false;
     pending = null;
     if ($('master').hidden) voice.cancel('Disconnected. Nothing sent.');
-    unavailable('Disconnected from speilegg. Reconnecting...');
+    unavailable(event.code === 1011 ? 'Fleet unavailable. Reconnecting...' :
+      'Disconnected from speilegg. Reconnecting...');
     panes.offline();
     $('codex-reset').hidden = true;
     $('accounts').textContent = 'Waiting for readings...';

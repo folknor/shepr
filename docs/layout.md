@@ -39,7 +39,9 @@ have no automatic backup. Save atomically to avoid intermediate changes.
 The shortcuts here are the defaults in `[window_keys]` (see `shepr man config`).
 Windows poll for edits about every 160 ms. Removing the file or pressing
 **Ctrl+Shift+L** in chat or the terminal view restores the embedded default.
-The key and reset command move the file aside even if it cannot run.
+The key and reset command move the file aside even if it cannot run. If
+the undo history cannot be saved, reset keeps the script in a separate
+`reset-*.lua` file beside it and shows the path. Apply refuses instead.
 Fix a broken file in place or reset before applying a new candidate.
 
 On failure the last accepted tree stays in memory. A fresh launch falls

@@ -18,58 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TRM-008 - Clearing the screen can cut a wrapped prompt
-
-**Defect hunt, terminal.**
-
-*Host clear cuts off a wrapped prompt even when the whole line fits*
-
-High confidence against Terminal::clear_screen's contract in
-shepr-vt/src/lib.rs. It promises to keep the cursor's soft-wrapped
-line. In a four-column, two-row pane with history, print `ABCDEFGHI`.
-ABCD is in history, EFGH and I are live. Send CSI 1;1H to return to
-the middle of the logical line, then CSI K to erase EFGH and its wrap
-flag. The cursor's logical line now spans ABCD and the cleared first
-live row, and fits in two rows. The backward walk stops at Line(0)
-without inspecting grid[Line(-1)]'s `WRAPLINE`. clear_history discards
-ABCD. A simpler case without erasing anything is to print `ABCDE`,
-then CSI S to scroll ABCD into history with E at the top and move the
-cursor to E with CSI 1;1H. Clear retains only E.
-
-Determine the logical range across retained rows before purging. Define
-which portion to retain when it exceeds the screen height. The existing
-clear_screen_keeps_the_cursor_line_and_drops_history test has a prompt
-entirely on the live screen.
-
-## TRM-009 - Resizing can leave far more history than the budget
-
-**Defect hunt, terminal.**
-
-*Alternate-screen resize can leave the wrong history budget indefinitely*
-
-High confidence in the capacity calculation. Memory figures are estimates.
-
-docs/config.md describes scrollback_limit_bytes as an approximate budget
-converted for the pane width. Terminal::resize deliberately preserves
-already held content, but it also preserves unused capacity while the
-primary is hidden. Start at 4 columns with empty history, enter 1049,
-widen to 200, then leave 1049. No content needs preserving. With the
-default 10000000 bytes and estimated 24 bytes per cell, the old capacity
-is 104166 rows versus 2083 at the new width. The columns_changed &&
-!alternate settlement never runs. CoreHandler::unset_private_mode
-resumes row tracking without settling capacity. Future hard lines can
-therefore fill roughly 500 MB of cells before eviction. This persists
-until a primary width change or purge. It does not require a large
-history before widening.
-
-Remember deferred settlement and apply the existing held-content floor
-when the primary becomes inspectable again. This preserves the documented
-zoom behavior without granting the old capacity to new output.
-
-**Hygiene hunt, terminal.**
-
-- **History lines can cost orders of magnitude more after widening.** shepr-core/src/scrollback.rs lines_at, src/limits.rs ESTIMATED_CELL_BYTES (24), MIN_HISTORY_LINES (1000) and MAX_HISTORY_LINES (1000000), shepr-vt/src/lib.rs Terminal::resize and src/history.rs HistoryCapacity own pieces of the effective budget. With the documented 10000000 bytes, four columns buy 104166 history lines. Fill with short hard-ended lines and widen to 4096 columns. alacritty_terminal src/grid/resize.rs grow_columns grows each surviving row to the full width before shepr settles capacity, which then preserves the held rows. About 10.24 GB of cell storage alone is possible by the formula. Even a fresh 4096-column pane's minimum history costs about 98 MB when filled. Alternate-screen widening also skips the downward settlement. This is bounded and the preservation is deliberate, pinned by terminal_regression_history_purge_restores_the_wide_panes_scrollback_budget. docs/config.md calls the budget approximate but gives no idea of this amplification. Decide a hard total cell ceiling before reflow or keep old hard lines compact outside the rectangular grid. Test peak allocated cells with scaled-down limits, both screens and repeated width changes. Preserve the existing size_of::<Cell>() test. Actual peak and reachable layout combinations were not measured.
-
 ## TRM-010 - The palette preview can report the opposite polarity
 
 **Defect hunt, terminal.**

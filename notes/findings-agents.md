@@ -18,6 +18,16 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## AGT-007 - Several agents still install a hook of the same file name
+
+Claude and Copilot both install hooks/shepr-agent-state.sh with different bytes.
+The installer (shepr-integration/src/targets.rs) now refuses a target whose
+managed asset resolves to another agent's destination, so nothing is
+overwritten, but one of the two then has no hook. A distinct file name per agent
+would remove the clash. It needs a decision on registrations that already exist
+and on configs shared across hosts. The check runs per target and skips peers
+whose config path does not resolve.
+
 ## AGT-004 - An oversized command line reads like an unreadable one
 
 shepr-platform/src/proc_tree.rs refuses a command line over
@@ -34,70 +44,6 @@ with what the writer would produce and maps every writer error to not current.
 That includes a parse error in the content left after the managed block is
 removed, so the reason is lost at that point. The registry validates the
 original TOML separately. Found by reading, not observed.
-
-## AGT-003 - A shell wrapper can keep an agent's identity after it exits
-
-**Defect hunt, agents-host.**
-
-*A shell wrapper can retain agent identity after the agent exits*
-
-High confidence. This needs no zombie or PID reuse.
-
-In shepr-detect/lib.rs shell_command_agent takes the first whitespace-delimited word of a shell command. For a foreground shell running `sh -c 'codex --version && sleep 60'`, the word is codex for the entire minute. The shell must stay to evaluate the conditional. Its argv does not change when the version command exits. The same applies to an interactive agent followed by another command. The leader shortcut in shepr-mux/pane/process_probe.rs then never inspects the live child. A second, different agent can run under the first one's identity.
-
-The claim at issue is recognizing the agent currently running in the foreground and releasing it on exit. The wrapper's command text is useful for discovery but does not establish current presence. Prefer the living agent child and use its incarnation for ownership. Keep shell command guesses out of the live input authorization path. I did not verify shell-specific process group behavior in a PTY.
-
-**Hygiene hunt, agents-host.**
-
-- **Packaging and shell grammar are part of recognition.** detect/lib.rs agent_from_known_package_path hardcodes npm suffixes, script_arg_index knows selected value flags and shell_command_agent splits whitespace even inside quotes. A quoted path with spaces can be missed, and a command beginning with codex followed by a separate command can keep an agent-looking shell leader ahead of a real child in select_agent_process_in_job. Keep direct recognition conservative, label inference in evidence and test captured argv fixtures for supported wrappers. Constructed path tests cannot detect an upstream move. No live packaging verified.
-
-## AGT-007 - Two agents can share a directory the installer refuses to share
-
-**Defect hunt, agents-host.**
-
-*Pi and OMP can share the directory the installer refuses to share*
-
-High confidence. shepr-integration/tests.rs install_omp_refuses_a_config_directory_shared_with_pi covers equal path strings. targets.rs install compares PathBuf values. With the usual .pi/agent present and .omp/agent a symlink to it, env.rs returns two different spellings of the same extensions directory. Both installs succeed and deposit shepr-agent-state.ts and shepr-omp-agent-state.ts together. Both are directory-loaded integrations with different source identities. I did not exercise the loaders.
-
-Check filesystem identity of existing extension directories and of the agent parents when extensions has yet to be created. Cover an alias at either level. Also, omp_config_root strips exactly one slash from `~//work` by removing the `~/` prefix. Joining the remaining /work discards HOME. The shared shepr-core/pathutil.rs tilde helper already handles repeated slashes correctly.
-
-**Hygiene hunt, agents-host.**
-
-- **Destination ownership is checked pairwise and lexically.** registry.rs spec_for sets different_directory_from on OMP against Pi. targets.rs install compares PathBufs, after actions.rs can already have returned Current. Symlink aliases evade the check. Claude and Copilot both write hooks/shepr-agent-state.sh with different bytes, so pointing their overrides at the same directory or alias lets one replace the other's reporter. Preflight a map of physical parent plus basename to asset owner before any writes, including current targets. Refuse collisions and name both agents. Test real aliases in ScratchDir. Give each reporter a distinct shepr-owned filename in its agent's hook directory where the agent permits it.
-
-## AGT-009 - Installation can write a config too large to read back
-
-**Defect hunt, agents-host.**
-
-*Installation can create a config too large for the next launch to read*
-
-High confidence. shepr-integration/file_ops.rs read_config_bytes accepts exactly 8 MiB. Use a valid empty Claude settings object padded to this size with JSON whitespace. targets.rs ConfigEdit::prepare adds the registrations, including the inline Python Stop hook, while json_edit.rs preserves trailing whitespace. config_file.rs write_config_for_update checks the old snapshot and publishes the larger result without checking its size. Subsequent reads, including update snapshots, reject it. The next launch cannot repair or upgrade the hooks. Validate the generated size while preparing edits, before asset publication, and test the boundary with a growing edit.
-
-**Hygiene hunt, agents-host.**
-
-- **A legal input can become an unreadable output.** integration/file_ops.rs read_config_bytes refuses over MAX_INTEGRATION_FILE_BYTES (8 MiB). config_file.rs write_config_for_update and atomic_replace.rs prepare_with_policy publish the enlarged result with no equivalent size check. A near-limit config plus a registration can defeat every later status check and repair. Require bounded encoded contents before publishing any asset of the target. Test exactly-at-limit input plus a nonempty edit and verify original bytes remain.
-
-## AGT-010 - Git discovery and status read repository files differently
-
-**Defect hunt, agents-host.**
-
-*Git discovery and status disagree about valid HEAD representations*
-
-High confidence. shepr-git/discovery.rs validate_git_head explicitly accepts a symlink to refs/heads/main and a regular file with `ref:` followed by variable ASCII whitespace. status.rs read_head_identity_from_files follows a symlink, reads the branch OID and classifies it as detached. It also requires the literal prefix `ref: `, so a tab after the colon falls through to invalid OID. Both lose the branch and upstream information promised in docs/config.md. Use one symbolic HEAD parser for discovery and status, including the link target. Test the same checkout under each spelling.
-
-The gitfile path has a related independent error. discovery.rs locate_git_dir trims both ends of the entire file and then of the path. A gitfile pointing at a directory named `metadata ` with a final literal space selects `metadata` instead. It can therefore select a different checkout or report an unreadable one. The nearby commondir reader and its whitespace test already distinguish line endings from pathname bytes.
-
-**Hygiene hunt, agents-host.**
-
-- **Gitfile grammar diverges inside discovery.** locate_git_dir trims the entire text and target and accepts gitdir: without a separating space. git_common_dir_for_git_dir explicitly preserves whitespace except line endings. A real directory ending in a space can be redirected to a different name. Parse marker syntax on bytes, remove exactly the format delimiter and line endings and compare fixtures with Git's answer including trailing spaces, non-UTF-8 and malformed prefixes.
-
-## AGT-011 - Unusual whitespace changes which Git ref is read
-
-**Defect hunt, agents-host.**
-
-*Unicode whitespace changes Git ref identity*
-
-High confidence. shepr-git/identity.rs FullRefName admits U+00A0 in branch names. status.rs trims HEAD with Unicode trim, so a branch ending in U+00A0 is looked up as its shorter sibling. discovery.rs read_ref_oid_for_full_ref splits packed-refs on Unicode whitespace. An internal U+00A0 in a name such as feature<U+00A0>one breaks the name into two fields and the exact ref disappears after packing. A trailing U+00A0 can instead make a different ref match. This affects the branch and ahead/behind tokens. Preserve the ref bytes after removing only format delimiters. Compare loose and packed results with both sibling names present.
 
 ## AGT-012 - A window shortcut can be accepted but impossible to press
 
@@ -135,16 +81,6 @@ High confidence. docs/config.md applies the same modifier syntax including Hyper
 **Defect hunt, window.**
 
 - docs/config.md lists toggle_speech and toggle_speech_master twice in the window shortcut table.
-
-## AGT-016 - The OMP directory can resolve to the filesystem root
-
-**Hygiene hunt, agents-host.**
-
-- **OMP can install at the filesystem root.** In integration/env.rs, omp_config_root strips exactly two bytes from a value starting with `~/`, then calls home.join. With PI_CONFIG_DIR set to `~//lab`, the remainder is `/lab`, so the candidate becomes `/lab/agent/extensions`. A preexisting /lab/agent meets the parent presence check in integration/registry.rs. A writable one can get shepr-omp-agent-state.ts, an unwritable one fails installation, and an absent one silently loses the hook. The intended owner is the OMP extension directory under HOME/lab/agent. core/pathutil.rs already consumes all leading slashes after the tilde. Use its expansion for this branch and test repeated slashes with a pure path table. Separately, joining a value with parent components does not guarantee containment. Match OMP's actual semantics for those before promising containment.
-
-**Design hunt, agents-host.**
-
-There is a concrete path error in env.rs omp_config_root. For PI_CONFIG_DIR set to "~//work", stripping exactly "~/" leaves "/work". Path::join discards home. shepr-core/src/pathutil.rs tilde_expansion already strips repeated separators. Use it for the tilde case, retaining OMP's special rule for other absolute-looking values. Test against an isolated home with a repeated slash.
 
 ## AGT-017 - Agent config directories are resolved by several different rules
 
@@ -385,27 +321,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 **Hygiene hunt, agents-host.**
 
 - **Validated bounds can lose their type.** config/validated.rs converts BoundedGridSize to GridSize immediately after checking headless dimensions and repeats the error policy in prose. core/geometry.rs deliberately allows a raw host GridSize outside those limits. Retain BoundedGridSize until a raw grid is required and format its error once. Existing exact-limit tests are useful. I found no separate incorrect grid arithmetic or sidebar numeric rule acceptance in the inspected code.
-
-## AGT-044 - Project file listings mix path bases and lose partial results
-
-**Hygiene hunt, agents-host.**
-
-- **Different coordinate systems in voice names.** git/names.rs listing runs ls-files from the supplied directory, then compares those relative names to status --porcelain=v1 -z paths rooted at the repository. Discovery::Checkout's root is discarded. For a registered project at repo/sub, a modified sub/a can be looked up as a against sub/a and reported unchanged with changes_unknown false. server/server/headless/names.rs Index::load passes the catalog path. Normalize both results to the same checkout-relative base and strip the project prefix once. Extend names_git_and_walk with a nested project, changed tracked and new files. The current fixture only queries the checkout root.
-- **Unknown paths lose the cause.** names.rs converts both Git streams wholesale to UTF-8. One non-UTF-8 filename can discard the whole listing or the entire change set. In walk, one unreadable directory, bad name or exhausted 50000-entry budget drops everything through Option. The Git branch tests existence following links, while walk ignores symlinks. Return a typed partial inventory with omissions and unknown change evidence. Split bytes before decoding, decide link treatment once, name the budget and excluded directory set in git/limits.rs or a listing policy. Test valid siblings beside bad names, symlinks and budget exhaustion. The current caller does preserve a general unknown indication.
-
-**Hygiene hunt, voice.**
-
-- **Listing assumptions change ranking.** shepr-git/src/names.rs rejects an entire Git listing on one non-UTF-8 filename or failed existence probe, and walk similarly propagates individual metadata failures. status --porcelain=v1 paths are repository-root relative while ls-files from a nested project directory defaults to cwd-relative paths. Risk of missing the changed-file tie breaker for a project below a Git root. Filesystem walk skips any .git, target and node_modules and excludes symlinks, Git uses ignore rules and tracked files. N turns failures into unknown strings ignored by callers. Define the supported path universe and partial-index policy, normalize to a common root and test nested checkout, unreadable entry, non-UTF-8, symlink and unknown changes. Avoid deciding a tie from incomplete evidence.
-
-**Design hunt, agents-host.**
-
-*Project filenames need a common base and change evidence. High confidence on representation, medium on reachability*
-
-shepr-git/src/names.rs listing joins ls-files output to porcelain v1 status by literal string. runner.rs git_command uses -C with the supplied directory. From a checkout subdirectory, ls-files normally gives paths relative to that directory and porcelain v1 gives repository-relative paths even with the "." pathspec. A changed src/a.rs can therefore be looked up as a.rs. The existing names_git_and_walk test uses the checkout root. I did not verify whether every configured project is necessarily a checkout root.
-
-Listing.paths is a BTreeMap<String, bool> with a trailing slash encoding directory and a parallel changes_unknown flag. Failed status gives every file false. walk emits explicit folders, Git emits entries whose kind is inferred from spelling. shepr-server/src/server/headless/names.rs reconstructs folders and forwards changed into Details::Path. names/matching.rs uses true to break ties. One non-UTF-8 path also discards the entire Git listing through String::from_utf8.
-
-Choose one base using the checkout discovered by listing. Compare repo-relative bytes, then strip the selected prefix for display. Decode NUL-separated paths individually. Return typed file and folder entries with change evidence or a separate known set of changed paths. Preserve the global unknown diagnostic and positive-only ranking. Test a nested project, similarly named files at both levels, a failed status and one unrepresentable name beside a valid one.
 
 ## AGT-045 - Git metadata files are read without limits
 

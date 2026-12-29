@@ -298,6 +298,27 @@ mod tests {
         assert_eq!(keys.modifier_speech(false), None);
     }
     #[test]
+    fn recovery_and_paste_alternatives_are_remappable() {
+        let mut config = ClientConfig::default();
+        let mut errors = vec![];
+        let defaults = config.validate_window_keys(&mut errors);
+        assert_eq!(defaults.window_label("reset_layout"), "ctrl+shift+l");
+        for (name, chord) in [
+            ("prefix", "ctrl+a"),
+            ("reset_layout", "prefix+tab"),
+            ("master", "shift+insert"),
+        ] {
+            config
+                .window_keys
+                .insert(name.into(), BindingConfig::one(chord));
+        }
+        let keys = config.validate_window_keys(&mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(keys.window_label("reset_layout"), "ctrl+a tab");
+        assert_eq!(keys.window_label("master"), "shift+insert");
+    }
+
+    #[test]
     fn invalid_window_shortcuts() {
         for (name, key) in [
             ("bogus", "f5"),

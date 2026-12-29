@@ -258,6 +258,12 @@ struct Browser {
 }
 
 impl Browser {
+    fn close(&mut self, session: &mut WindowSession) {
+        if let Some(read) = self.view.take().and_then(|v| v.read) {
+            session.forget_reply(CommandKind::Observe, read);
+        }
+    }
+
     fn command(&mut self, session: &mut WindowSession, msg: &Value) -> Option<Value> {
         let op = msg["op"].as_str()?;
         let id = msg["view"].as_u64().unwrap_or_default();
@@ -268,6 +274,7 @@ impl Browser {
                 return None;
             }
             "open" => {
+                self.close(session);
                 self.view = open(session, msg);
                 return self
                     .view
@@ -275,7 +282,7 @@ impl Browser {
                     .then(|| error(id, "Pane unavailable. Refresh the fleet."));
             }
             "close" => {
-                self.view = None;
+                self.close(session);
                 return None;
             }
             _ => {}
@@ -318,7 +325,7 @@ impl Browser {
                 ))
         {
             let id = v.id;
-            self.view = None;
+            self.close(session);
             return Some(error(id, "Pane disconnected. Open it again."));
         }
         v.read.get_or_insert(self.sequence);
@@ -331,37 +338,31 @@ pub(crate) async fn run(
     tx: mpsc::Sender<Value>,
     config: Arc<shepr_config::ValidatedClientConfig>,
     accounts: tokio::sync::watch::Sender<Vec<shepr_api::schema::master::Account>>,
-) {
-    let mut session = match WindowSession::observer(&config) {
-        Ok(session) => session,
-        Err(e) => {
-            let _sent = tx.send(error(0, &e.to_string())).await;
-            let _sent = tx.send(crate::usage::snapshot(&[], None)).await;
-            return;
-        }
-    };
+) -> anyhow::Result<()> {
+    let mut session = WindowSession::observer(&config)?;
     let mut browser = Browser::default();
     let mut tick = tokio::time::interval(crate::limits::PANE_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous = Value::Null;
     let mut previous_usage = None;
-    loop {
+    let result = 'observe: loop {
         browser.sequence = browser.sequence.wrapping_add(1);
         let mut messages = Vec::new();
         tokio::select! {
-            ()=tx.closed()=>break,
+            ()=tx.closed()=>break Ok(()),
             command=rx.recv()=>{
-                let Some(msg)=command else {break};
-                if rx.is_closed() || tx.is_closed() {break;}
+                let Some(msg)=command else {break Ok(())};
+                if rx.is_closed() || tx.is_closed() {break Ok(());}
                 messages.extend(browser.command(&mut session,&msg));
             }
             _=tick.tick(), if browser.view.is_some()=>{
                 messages.extend(browser.poll(&mut session));
             }
             update=session.next_update()=>{
-                let Ok(Some(update))=update else {
-                    let _sent = tx.send(crate::usage::snapshot(&[], None)).await;
-                    break;
+                let update = match update {
+                    Ok(Some(update)) => update,
+                    Ok(None) => break Err(anyhow::anyhow!("Fleet observer ended")),
+                    Err(error) => break Err(error.into()),
                 };
                 if update.redraw {
                     let current = (session.usage(), session.codex_reset());
@@ -379,7 +380,7 @@ pub(crate) async fn run(
                 for (kind,id) in update.lost_replies {
                     match kind {
                         CommandKind::Observe => if let Some(message)=browser.view.as_mut().and_then(|v|v.lose(id)) {
-                            browser.view=None;
+                            browser.close(&mut session);
                             messages.push(message);
                         },
                         // The page delivers the words as heard on its own deadline.
@@ -396,7 +397,7 @@ pub(crate) async fn run(
                 }
                 for answer in update.observed {
                     if let Some(v)=&mut browser.view && let Some(message)=v.reply(answer.id,answer.result){
-                        if message["op"]=="error" {browser.view=None;}
+                        if message["op"]=="error" {browser.close(&mut session);}
                         messages.push(message);
                     }
                 }
@@ -404,11 +405,12 @@ pub(crate) async fn run(
         }
         for message in messages {
             if tx.send(message).await.is_err() {
-                return;
+                break 'observe Ok(());
             }
         }
-    }
+    };
     session.detach();
+    result
 }
 
 #[cfg(test)]

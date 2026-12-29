@@ -12,12 +12,14 @@ pub(super) struct HistoryCapacity {
     /// a primary-screen width change (never below the content held) or an
     /// explicit primary-history purge, and never on a height change.
     lines: HistoryLines,
+    pending_width: bool,
 }
 
 impl HistoryCapacity {
     pub(super) fn new(budget: ScrollbackBudget, columns: usize) -> Self {
         Self {
             budget,
+            pending_width: false,
             lines: budget.lines_at(columns),
         }
     }
@@ -49,6 +51,32 @@ impl HistoryCapacity {
         self.lines = lines;
     }
 
+    // Reflow grows every surviving hard row to full width before we can
+    // inspect the result. A pre-reflow cell cap would discard retained rows
+    // during zoom and cannot inspect the private inactive grid.
+    pub(super) fn settle_width<T: EventListener>(&mut self, term: &mut Term<T>, effects: &Effects) {
+        self.pending_width = !primary_screen_active(term);
+        if self.pending_width {
+            return;
+        }
+        let held = term.history_size().saturating_add(term.screen_lines());
+        let settled = self
+            .budget_lines(term.columns())
+            .at_least(held)
+            .min(self.lines);
+        self.set(term, effects, settled);
+    }
+
+    pub(super) fn resume_primary<T: EventListener>(
+        &mut self,
+        term: &mut Term<T>,
+        effects: &Effects,
+    ) {
+        if self.pending_width {
+            self.settle_width(term, effects);
+        }
+    }
+
     /// A purge leaves no retained history whose old capacity must be
     /// preserved, so restore the byte-budget limit at the current width.
     pub(super) fn restore_after_purge<T: EventListener>(
@@ -59,6 +87,7 @@ impl HistoryCapacity {
         if !primary_screen_active(term) || term.history_size() != 0 {
             return;
         }
+        self.pending_width = false;
         let lines = self.budget_lines(term.columns());
         self.set(term, effects, lines);
     }

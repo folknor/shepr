@@ -240,11 +240,17 @@ impl Navigation {
         focused
     }
 
-    pub(super) fn read(session: &WindowSession) -> Self {
-        let mut nav = Self {
-            bindings: Some(session.bindings()),
+    pub(super) fn disconnected(
+        bindings: Option<std::sync::Arc<shepr_config::LiveKeybindConfig>>,
+    ) -> Self {
+        Self {
+            bindings,
             ..Self::default()
-        };
+        }
+    }
+
+    pub(super) fn read(session: &WindowSession) -> Self {
+        let mut nav = Self::disconnected(Some(session.bindings()));
         let mut agents = HashMap::new();
         let presented = session.view().presented;
         for endpoint in session.endpoints() {

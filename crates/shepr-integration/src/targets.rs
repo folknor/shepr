@@ -2,6 +2,7 @@ use crate::types::{InstallError, InstallResult};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -21,8 +22,7 @@ use super::opencode_config::{
 };
 use super::registration::{HookEventPolicy, HooksRoot, JsonShape, Registration, RequiredJsonField};
 use super::registry::{
-    agent_directory, agent_present, directory_must_differ_from, managed_assets, registration,
-    target_directory, target_path,
+    agent_directory, agent_present, managed_assets, registration, target_directory, target_path,
 };
 use super::types::{ArtifactRole, InstallOutcome};
 
@@ -43,6 +43,7 @@ impl ConfigEdit {
         let lock = lock_config_for_update(&path, paths)?;
         let original = read_if_file(&path)?.unwrap_or_else(|| default.to_string());
         let contents = edit(&original, &path)?;
+        super::file_ops::check_file_size(&path, contents.len())?;
         let changed = contents != original;
         Ok(Self {
             path,
@@ -58,6 +59,72 @@ impl ConfigEdit {
         }
         Ok(())
     }
+}
+
+// An absent hooks or extensions directory still has an identity through
+// its existing parent and the name install will create there.
+fn destination(path: &Path) -> io::Result<(u64, u64, PathBuf)> {
+    let mut ancestor = path;
+    loop {
+        match fs::metadata(ancestor) {
+            Ok(metadata) => {
+                let suffix = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+                return Ok((metadata.dev(), metadata.ino(), suffix.to_owned()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(super) fn check_destinations(
+    paths: &AgentIntegrationPaths,
+    target: Target,
+) -> InstallResult<()> {
+    let dir = target_directory(paths, target)?;
+    for peer in Target::all().filter(|&peer| peer != target) {
+        let Ok(other) = target_directory(paths, peer) else {
+            continue;
+        };
+        // A peer path that cannot be read must not cost this agent its hook.
+        // Nothing can be installed through it, and an alias that is broken
+        // for both fails on this agent's own path.
+        let shares = |own: &Path, peer: &Path| -> io::Result<bool> {
+            let own = destination(own)?;
+            Ok(destination(peer).is_ok_and(|peer| peer == own))
+        };
+        // Pi and OMP load every extension, even with distinct filenames.
+        if matches!(
+            (target, peer),
+            (Target::Pi, Target::Omp) | (Target::Omp, Target::Pi)
+        ) && shares(&dir, &other)?
+        {
+            return Err(InstallError::config_shape(format!(
+                "pi and omp share integration directory {}; set separate agent directories",
+                dir.display(),
+            )));
+        }
+        for asset in managed_assets(target) {
+            let path = dir.join(asset.path.iter().collect::<PathBuf>());
+            for candidate in managed_assets(peer) {
+                if asset.path.last() != candidate.path.last() {
+                    continue;
+                }
+                let alternate = other.join(candidate.path.iter().collect::<PathBuf>());
+                if shares(&path, &alternate)? {
+                    return Err(InstallError::config_shape(format!(
+                        "{} and {} share integration asset {}",
+                        target.label(),
+                        peer.label(),
+                        path.display(),
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One publication sequence for every integration: presence and target checks,
@@ -80,16 +147,7 @@ pub(super) fn install(
             &agent_directory(paths, target)?,
         ));
     }
-    if let Some(peer) = directory_must_differ_from(target)
-        && dir == target_directory(paths, peer)?
-    {
-        return Err(InstallError::config_shape(format!(
-            "{} and {} share integration directory {}; set separate agent directories",
-            peer.label(),
-            target.label(),
-            dir.display(),
-        )));
-    }
+    check_destinations(paths, target)?;
     let hook_path = target_path(paths, target)?;
     let mut outcome = InstallOutcome::default();
     let mut edits = Vec::new();

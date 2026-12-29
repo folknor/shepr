@@ -35,7 +35,37 @@ impl ProcessInstance {
 
     /// Whether `pid` is still held by this incarnation.
     pub fn is_live(self) -> bool {
-        Self::current(self.pid).is_ok_and(|current| current == self)
+        self.presence() == ProcessPresence::Live
+    }
+
+    /// As [`Self::is_live`], keeping a failed read apart from an exit.
+    pub fn presence(self) -> ProcessPresence {
+        match Self::current(self.pid) {
+            Ok(current) if current == self => ProcessPresence::Live,
+            Ok(_) => ProcessPresence::Gone,
+            Err(error) => ProcessPresence::from_read_error(&error),
+        }
+    }
+}
+
+/// What a look at one process incarnation established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessPresence {
+    Live,
+    /// It exited, or its pid names another process now.
+    Gone,
+    /// `/proc` could not be read, for example out of descriptors.
+    Unknown,
+}
+
+impl ProcessPresence {
+    fn from_read_error(error: &io::Error) -> Self {
+        // A process that exits between the open and the read gives ESRCH.
+        if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) {
+            Self::Gone
+        } else {
+            Self::Unknown
+        }
     }
 }
 
@@ -263,13 +293,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_absent_process_reads_as_gone() {
+        for (error, expected) in [
+            (libc::ENOENT, ProcessPresence::Gone),
+            (libc::ESRCH, ProcessPresence::Gone),
+            (libc::EMFILE, ProcessPresence::Unknown),
+            (libc::EACCES, ProcessPresence::Unknown),
+        ] {
+            let error = io::Error::from_raw_os_error(error);
+            assert_eq!(
+                ProcessPresence::from_read_error(&error),
+                expected,
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_stale_incarnation_is_refused() {
         let pid = Pid::new(std::process::id()).expect("own pid");
         let current = ProcessInstance::current(pid).expect("own instance");
+        assert_eq!(current.presence(), ProcessPresence::Live);
         let stale = ProcessInstance {
             pid,
             start_ticks: current.start_ticks.wrapping_add(1),
         };
+        assert_eq!(stale.presence(), ProcessPresence::Gone);
         assert_eq!(
             read_allowlisted_environ(stale, &[b"PATH"]),
             Err(EnvironRefusal::NotLive)

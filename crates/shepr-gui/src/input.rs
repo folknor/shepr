@@ -30,6 +30,16 @@ fn modifiers(m: Modifiers) -> Mods {
     flags
 }
 
+/// The paste keys every surface shares. `prompt` is a text field of the
+/// window's own, where Ctrl+V (with or without Shift) pastes too. In a pane
+/// it belongs to the child.
+pub(crate) fn paste_shortcut(k: &Keystroke, prompt: bool) -> bool {
+    let m = modifiers(k.modifiers);
+    k.key == "paste"
+        || (k.key == "insert" && m == Mods::SHIFT)
+        || (prompt && k.key == "v" && (m == Mods::CONTROL || m == (Mods::CONTROL | Mods::SHIFT)))
+}
+
 fn single(text: &str) -> Option<char> {
     let mut chars = text.chars();
     let ch = chars.next()?;
@@ -189,7 +199,7 @@ impl Desktop {
             .bindings
             .as_ref()
             .is_some_and(|keys| key(k, kind).is_some_and(|k| keys.prefix.matches(&k)));
-        if prefix && (self.master.open || terminal) {
+        if prefix && (self.master.open || terminal || self.display.destination().is_none()) {
             if kind == Kind::Press {
                 if self.prefix
                     && !self.master.open
@@ -271,6 +281,12 @@ impl Desktop {
                 if kind == Kind::Press {
                     self.consumed_keys.insert(k.key.clone(), false);
                 }
+            } else if k.key == "tab" && !k.modifiers.control && kind != Kind::Release {
+                window.focus(&self.focus, cx);
+            } else if paste_shortcut(k, false) {
+                if kind == Kind::Press {
+                    self.local_command("paste", window, cx);
+                }
             } else if !self.marked.is_empty() && kind != Kind::Release {
                 if let Some(text) = &k.key_char {
                     self.commit(text, cx);
@@ -303,7 +319,12 @@ impl Desktop {
             .borrow()
             .as_ref()
             .is_some_and(|s| s.modal_paste);
-        let paste = (k.key == "v" && modal && m == Mods::CONTROL) || k.key == "paste";
+        let paste = paste_shortcut(k, modal)
+            && !self.display.nav.bindings.as_ref().is_some_and(|keys| {
+                key(k, Kind::Press).is_some_and(|key| {
+                    shepr_termio::input::resolve_direct_binding(&keys.keybinds, &key).is_some()
+                })
+            });
         if paste {
             if kind == Kind::Press
                 && let Some(text) = cx
@@ -361,11 +382,6 @@ impl Desktop {
     pub(super) fn keys(&self, root: Div, cx: &Context<'_, Self>) -> Div {
         root.track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
-                if this.master.open && e.keystroke.key == "tab" && !e.keystroke.modifiers.control {
-                    window.focus(&this.focus, cx);
-                    cx.stop_propagation();
-                    return;
-                }
                 this.keyboard(
                     &e.keystroke,
                     if e.is_held { Kind::Repeat } else { Kind::Press },
@@ -588,6 +604,29 @@ mod tests {
         assert_eq!(shortcut.code, Code::Char('a').to_host());
         assert_eq!(shortcut.modifiers, Mods::CONTROL.to_host());
         assert!(shortcut.generated_text.is_none());
+    }
+
+    #[test]
+    fn shift_insert_pastes_in_panes_and_prompts() {
+        let mut k = Keystroke {
+            key: "insert".into(),
+            key_char: None,
+            modifiers: Modifiers::shift(),
+        };
+        assert!(paste_shortcut(&k, false));
+        assert!(paste_shortcut(&k, true));
+        k.modifiers.alt = true;
+        assert!(!paste_shortcut(&k, true));
+        k.key = "v".into();
+        for shift in [false, true] {
+            k.modifiers = Modifiers {
+                control: true,
+                shift,
+                ..Default::default()
+            };
+            assert!(paste_shortcut(&k, true));
+            assert!(!paste_shortcut(&k, false));
+        }
     }
 
     #[test]

@@ -116,6 +116,8 @@ struct Index {
     unknown: Vec<String>,
     entries: Vec<Entry>,
     root: Option<PathBuf>,
+    /// The project has files or folders `entries` lacks.
+    paths_incomplete: bool,
 }
 fn profiles(entries: &mut Vec<Entry>, items: &Profiles, project: Option<&str>) {
     for (name, p) in items {
@@ -258,10 +260,15 @@ impl Index {
         if global {
             profiles(&mut entries, &c.profiles, None);
         }
+        let mut paths_incomplete = false;
         if let Some(dir) = &root {
             if let Some(list) = shepr_git::names::listing(dir) {
                 if list.changes_unknown {
                     c.unknown.push("git changes".into());
+                }
+                if list.paths_incomplete {
+                    paths_incomplete = true;
+                    c.unknown.push("some project files".into());
                 }
                 let mut folders = std::collections::BTreeSet::new();
                 for (name, changed) in list.paths {
@@ -294,6 +301,7 @@ impl Index {
             entries,
             project,
             root,
+            paths_incomplete,
             host: c.host,
             unknown: c.unknown,
         }
@@ -327,12 +335,16 @@ impl Index {
                 self.project.as_deref(),
                 text,
                 &triggers,
+                // A file missing from the list could fit the words as well as
+                // the one found, so no path is a sure match. It is still
+                // offered as a candidate.
                 |e| {
                     !matches!(e.kind, Kind::File | Kind::Folder)
-                        || self
-                            .root
-                            .as_ref()
-                            .is_some_and(|r| r.join(&e.name).try_exists().unwrap_or(false))
+                        || !self.paths_incomplete
+                            && self
+                                .root
+                                .as_ref()
+                                .is_some_and(|r| r.join(&e.name).try_exists().unwrap_or(false))
                 },
             ),
         };
@@ -478,6 +490,21 @@ mod tests {
             panic!("match")
         };
         assert_eq!(text, "paper/todo.md");
+        use std::os::unix::ffi::OsStrExt;
+        let unlisted = programs.join(std::ffi::OsStr::from_bytes(b"fern/todo\xff.md"));
+        std::fs::write(&unlisted, "").expect("raw name");
+        let partial = Index::load(&home, &Key::Pane(programs.join("fern/paper"))).answer(query());
+        assert!(partial.unknown.iter().any(|s| s == "some project files"));
+        let ResultData::Match {
+            text,
+            original,
+            spans,
+        } = partial.result
+        else {
+            panic!("match")
+        };
+        assert_eq!(text, original);
+        assert_eq!(spans[0].candidates[0].name, "paper/todo.md");
         std::fs::remove_file(path).expect("delete");
         let ResultData::Match { text, original, .. } = index.answer(query()).result else {
             panic!("match")

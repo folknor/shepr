@@ -11,7 +11,7 @@ use crate::limits::{
 use crate::pane::process_probe::ProcessProbeResult;
 use shepr_agent::Agent;
 use shepr_detect::Detection;
-use shepr_platform::{Pgid, ProcessInstance};
+use shepr_platform::{Pgid, ProcessInstance, ProcessPresence};
 
 // A relaunch's session start can reach the server before the probe that sees
 // the new process group. Ownership holds such a start until this module
@@ -239,12 +239,19 @@ impl DetectorState {
         // foreground group: a suspended job yields the terminal to its shell
         // and resumes in its original group. A new group naming the same agent
         // is a new process even when the shell ran between probes unseen.
+        // A wrapper can launch successive agents in one group, and one agent
+        // can run several matching members. Only the end of the identified
+        // process tells them apart, so an exit needs evidence of that end.
+        // After a failed read the identity stays with the old process, and
+        // the next probe asks about it again.
+        let same_agent = identified_agent.is_some() && identified_agent == previous_agent;
+        let member_gone = probe.previous_process == Some(ProcessPresence::Gone);
+        let member_unknown = same_agent && probe.previous_process == Some(ProcessPresence::Unknown);
         if action == ForegroundShellAgentAction::ObserveProbe
-            && identified_agent.is_some()
-            && identified_agent == previous_agent
+            && same_agent
             && self.agent_presence.identified_group.is_some()
             && process_group_id.is_some()
-            && self.agent_presence.identified_group != process_group_id
+            && (self.agent_presence.identified_group != process_group_id || member_gone)
         {
             action = ForegroundShellAgentAction::ReportProcessExit;
         }
@@ -306,7 +313,9 @@ impl DetectorState {
             && (process_group_id.is_some() || agent_changed)
         {
             self.agent_presence.identified_group = process_group_id;
-            self.agent_presence.identified_process = probe.agent_process();
+            if !(member_unknown && action == ForegroundShellAgentAction::ObserveProbe) {
+                self.agent_presence.identified_process = probe.agent_process();
+            }
         }
         let agent = self.current_agent();
         self.scheduler.probe_completed(
@@ -373,6 +382,7 @@ mod tests {
         ProcessProbeResult {
             process_group_id: Pgid::new(group),
             foreground_is_pane_shell: is_shell,
+            previous_process: None,
             background_agents: background,
             identity,
         }
@@ -606,6 +616,47 @@ mod tests {
         assert!(cleared.agent_changed);
         assert_eq!(cleared.agent, None);
         assert!(!detector.process_exited());
+    }
+
+    #[test]
+    fn same_group_replacement_requires_the_previous_member_to_be_gone() {
+        for next in [instance(501, 8), instance(500, 8)] {
+            let now = Instant::now();
+            let mut detector = detector_with_identified_claude(now);
+            let mut probe = probe_result(27, false, Vec::new(), identified(Agent::Claude));
+            if let ProcessProbeIdentity::Agent { process, .. } = &mut probe.identity {
+                *process = next;
+            }
+            for (seen, identified) in [
+                (ProcessPresence::Live, next),
+                (ProcessPresence::Unknown, agent_process()),
+            ] {
+                probe.previous_process = Some(seen);
+                let mut members = detector_with_identified_claude(now);
+                let change =
+                    members.observe_process_probe(&tick(now, 27), &probe, probe_decision(false));
+                assert!(!change.agent_changed);
+                assert!(!members.process_exited());
+                assert_eq!(members.identified_process(), Some(identified));
+            }
+            // An exit nobody could read is still reported once it can be.
+            detector.observe_process_probe(&tick(now, 27), &probe, probe_decision(false));
+            assert!(!detector.process_exited());
+            probe.previous_process = Some(ProcessPresence::Gone);
+            detector.observe_process_probe(&tick(now, 27), &probe, probe_decision(false));
+            let exit = detector
+                .complete_screen(&tick(now, 27), &Default::default())
+                .expect("exit before replacement");
+            assert!(exit.process_exited);
+            let change = detector.observe_process_probe(
+                &tick(now + Duration::from_millis(1), 27),
+                &probe,
+                probe_decision(false),
+            );
+            assert_eq!(change.process_detected, Some(Agent::Claude));
+            assert!(change.should_clear_osc_evidence);
+            assert_eq!(detector.identified_process(), Some(next));
+        }
     }
 
     #[test]

@@ -247,6 +247,25 @@ async function step(spec) {
                 const order = sent.map(msg => msg.key ?? msg.kind).join();
                 if (order !== "paste,Enter,Tab") throw Error("Wrong input order: " + order);
                 client.offline();
+                if (!root.textContent.includes("delivery unknown") || !root.querySelector(".fleet-pane").hidden ||
+                    root.querySelector(".fleet-row")) throw Error("Offline pane still live or pending keys lost");
+
+                client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
+                root.querySelector(".fleet-row").click();
+                client.receive({op:"text", view:sent.at(-1).view, text:"ready"});
+                const take = [...root.querySelectorAll("button")].find(b => b.textContent === "Take over");
+                const original = window.setTimeout;
+                try {
+                    let expire;
+                    window.setTimeout = callback => { expire = callback; };
+                    take.click();
+                    expire();
+                    if (!take.disabled || !root.textContent.includes("Takeover unanswered"))
+                        throw Error("Missing takeover reply left the pane live");
+                } finally {
+                    window.setTimeout = original;
+                }
+                client.offline();
             });
         case "reject-paste":
             return page.evaluate(() => {
@@ -263,6 +282,29 @@ async function step(spec) {
                         if (window.earlyKey) throw Error("Enter preceded paste acknowledgement");
                     };
                 };
+            });
+        case "large-paste":
+            return page.evaluate(() => {
+                const editor = document.querySelector('[aria-label="Pane draft"]');
+                const send = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(data) {
+                    if (JSON.parse(data).op === "input") window.unexpectedInput = true;
+                    else send.call(this, data);
+                };
+                try {
+                    for (const text of ["a".repeat(133120), '"'.repeat(66000), "å".repeat(66000)]) {
+                        editor.value = text;
+                        editor.dispatchEvent(new Event("input"));
+                        document.querySelector(".fleet-paste").click();
+                        if (window.unexpectedInput || editor.value !== text || editor.readOnly ||
+                            !document.querySelector("div.fleet-warning").textContent.includes("128 KiB"))
+                            throw Error("Oversize paste escaped or lost its draft");
+                    }
+                } finally {
+                    WebSocket.prototype.send = send;
+                    editor.value = "";
+                    editor.dispatchEvent(new Event("input"));
+                }
             });
         case "reject-now":
             return page.evaluate(() => window.rejectPaste());

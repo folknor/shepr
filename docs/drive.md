@@ -336,6 +336,8 @@ agents started by hand. A missing offer stops the attempt.
 Starts need a configured machine and a listed project. A failed machine
 in a list leaves the other machines available. The next send in a batch
 waits for the exact accepted receipt. Missing evidence stops the batch.
+Master records skipped sends. An unlisted project during discovery stops
+the batch and records the remaining entries as unsent.
 A later batch in the same turn that repeats an earlier send is refused
 whole. Order the rest again. Each turn allows up
 to 12 actions including checks and receipt waits. A change to the pinned
@@ -403,11 +405,15 @@ Master never launches again on recovery.
 A detached supervisor uses `/usr/bin/python3` and keeps the output and
 exit status in private files beside Master history. The next server
 checks the live lock and the saved result. Success requires a successful
-exit. A lost connection or missing result can leave the outcome unknown
-even if work continues remotely. Check status and recovery warnings
-before giving any further order.
+exit. Deploy gives a refusal, a failed build and a lost connection the
+same exit, so any of them leaves the remote outcome unknown, even if work
+continues remotely. Ask for the deploy status before any further order.
+It reports how the last attempt ended.
 
-Chat and model input contain only filtered progress and journal summaries.
+A status query reports the last completed commit, lock, last attempt,
+recovery warnings and service state in fixed words. Service logs, failed
+commands and the output of a project's own status command stay out of chat
+and model input. A log query only says whether it succeeded.
 After a service log query or a deploy, a native window running on speilegg
 can read the last 32 KiB with Show private output. This control is only
 available on that host. Hide private output

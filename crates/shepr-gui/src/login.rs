@@ -237,6 +237,18 @@ impl Dialog {
         }
     }
 
+    // One Escape both refuses the login and stops every live dictation. The
+    // prompt is what the owner sees, so Escape has to answer it. It closes
+    // with this press, so a second one could not reach words still on their
+    // way to Master. Log in can be chosen again, sent words cannot return.
+    fn key_with(&self, key: &str, held: bool, voice: &mut crate::voice::Dictation) -> Option<bool> {
+        let accept = self.key(key, held)?;
+        if key == "escape" && !held {
+            voice.interrupted();
+        }
+        Some(accept)
+    }
+
     fn masked(&self, secret: &str) -> String {
         format!("{}|", "*".repeat(secret.chars().count().min(40)))
     }
@@ -283,7 +295,7 @@ impl Desktop {
             .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
                 cx.stop_propagation();
                 let k = &e.keystroke;
-                if let Some(accept) = prompt.key(&k.key, e.is_held) {
+                if let Some(accept) = prompt.key_with(&k.key, e.is_held, &mut this.voice) {
                     this.answer(&prompt, accept);
                     cx.notify();
                     return;
@@ -293,7 +305,7 @@ impl Desktop {
                         this.secret.pop();
                     }
                     _ if secret => {
-                        let text = if k.key == "v" && k.modifiers.control {
+                        let text = if crate::input::paste_shortcut(k, true) {
                             cx.read_clipboard(gpui::ClipboardKind::Standard)
                                 .and_then(|i| i.text())
                         } else {
@@ -416,6 +428,26 @@ mod tests {
         let cancel = trust.key("escape", false).expect("cancel");
         trust.answer(Some(&trust), &mut secret, cancel);
         assert_eq!(approval.try_recv().expect("cancelled"), None);
+    }
+
+    #[test]
+    fn escape_refuses_the_login_and_stops_every_dictation() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let (tx, _rx) = watch::channel(Display::default());
+        let mut answer = ask(&tx, "SSH", String::new(), Kind::Secret);
+        let prompt = tx.borrow().dialog.clone().expect("prompt");
+        let mut voice = crate::voice::Dictation::new(&mut Vec::new());
+        let live = [voice.test_wake(), voice.test_wake()];
+        assert_eq!(prompt.key_with("a", false, &mut voice), None);
+        // The repeat of an Escape pressed before the prompt appeared.
+        assert_eq!(prompt.key_with("escape", true, &mut voice), Some(false));
+        assert!(live.iter().all(|control| !control.cancelled()));
+        let accept = prompt
+            .key_with("escape", false, &mut voice)
+            .expect("refusal");
+        assert!(live.iter().all(|control| control.cancelled()));
+        prompt.answer(Some(&prompt), &mut "partial".into(), accept);
+        assert_eq!(answer.try_recv().expect("answered"), None);
     }
 
     #[tokio::test]

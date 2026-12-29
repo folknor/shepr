@@ -164,9 +164,11 @@ fn prepare_plugin(
         }
     }
 
+    let contents = root.to_string();
+    super::file_ops::check_file_size(&config_path, contents.len())?;
     Ok(PluginConfigEdit {
         path: config_path,
-        update: Some((root.to_string(), update_lock)),
+        update: Some((contents, update_lock)),
     })
 }
 

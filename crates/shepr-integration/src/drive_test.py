@@ -5,6 +5,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import time
 
 claude = ["sh", "-c", sys.argv[1]]
 codex = json.loads(sys.argv[2])
@@ -23,6 +24,7 @@ def exchange(command, event, receipt, *, response=None, delivery=task, wake=Fals
     stop = command == claude
     request_id = "claude-stop" if stop else "codex-turn"
     argv = command if stop else command + [json.dumps(event)]
+    started = time.monotonic_ns()
     with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         if stop:
@@ -36,13 +38,18 @@ def exchange(command, event, receipt, *, response=None, delivery=task, wake=Fals
             params = request["params"]
             assert params["receipt"] == receipt
             assert params["pane_id"] == "w1:p1"
+            # Both agents order their turns by one clock that never steps back.
+            assert started <= params["seq"] <= time.monotonic_ns()
             if stop:
                 feedback.connect("\0shepr-drive-" + params["offer"])
-                feedback.sendall(line(delivery))
+                feedback.settimeout(3)
             else:
                 assert params["session"] == turn
             api.sendall(response if response is not None else
                         line({"id": request_id, "result": {"type": "ok"}}))
+            if stop and response is None:
+                assert feedback.recv(1) == b"R"
+                feedback.sendall(line(delivery))
         assert child.wait(timeout=3) == (2 if wake else 0)
         assert not child.stdout.read()
         assert child.stderr.read() == ((delivery + "\n").encode() if wake else b"")

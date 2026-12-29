@@ -392,6 +392,7 @@ mod tests {
         ProcessProbeResult {
             process_group_id: Pgid::new(25),
             foreground_is_pane_shell: false,
+            previous_process: None,
             background_agents: Vec::new(),
             identity: agent.map_or(ProcessProbeIdentity::Unidentified, |agent| {
                 ProcessProbeIdentity::Agent {

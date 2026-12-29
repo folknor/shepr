@@ -148,7 +148,7 @@ async fn surfaces_publish_the_pty_extent_not_the_viewers_cell() {
 }
 
 #[tokio::test]
-async fn non_source_client_with_matching_grid_captures_and_delivers_pixels() {
+async fn matching_grid_with_new_pitch_falls_back_after_taking_control() {
     let (mut server, pane_id, mut input_rx) = pixel_server();
     let (control_7, _render_7) = connect_exact(&mut server, 7, (80, 23), (8, 16));
     let (control_8, _render_8) = connect_exact(&mut server, 8, (80, 23), (10, 20));
@@ -166,14 +166,63 @@ async fn non_source_client_with_matching_grid_captures_and_delivers_pixels() {
         "a non-source client presenting the PTY's grid captures pixels"
     );
 
-    // The report is in the geometry the child was told, whatever the cell of
-    // the client that sent it.
+    // Taking control changes the pitch before this move reaches the child.
     let (x, y) = (21, 22);
     assert!(extent.contains(x, y));
     send_pane_input(&mut server, 8, vec![pixel_report_event(2, 1, x, y, extent)]);
+    let told = pane_pixel_mouse(&server, pane_id)
+        .extent()
+        .expect("new extent");
+    assert_ne!(told, extent);
+    let (x, y) = told.cell_origin(2, 1);
     assert_eq!(
         input_rx.try_recv().expect("pixel report reached the PTY"),
         Bytes::from(format!("\x1b[<35;{x};{y}M"))
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn disconnect_after_resize_releases_at_the_current_cell_origin() {
+    let (mut server, pane_id, mut input_rx) = pixel_server();
+    let (_control, _render) = connect_exact(&mut server, 7, (80, 23), (8, 16));
+    let extent = pane_pixel_mouse(&server, pane_id).extent().expect("extent");
+    let mut press = pixel_report_event(2, 1, 21, 22, extent);
+    if let shepr_protocol::ClientPaneInputEvent::Mouse { kind, .. } = &mut press {
+        *kind = shepr_protocol::ClientMouseKind::Down(shepr_protocol::ClientMouseButton::Left);
+    }
+    send_pane_input(&mut server, 7, vec![press.clone()]);
+    assert_eq!(
+        input_rx.try_recv().expect("press"),
+        Bytes::from_static(b"\x1b[<0;21;22M")
+    );
+    // A previous runtime's release must never reach the current child.
+    if let shepr_protocol::ClientPaneInputEvent::Mouse { kind, .. } = &mut press {
+        *kind = shepr_protocol::ClientMouseKind::Up(shepr_protocol::ClientMouseButton::Left);
+    }
+    let stale = crate::server::clients::ClientShellHeldInput {
+        generation: shepr_mux::events::RuntimeGeneration::alloc(),
+        target: focused_test_pane(&server),
+        release: press,
+    };
+    server.release_client_shell_inputs(ClientId::test_new(7), vec![stale]);
+    assert!(input_rx.try_recv().is_err());
+    // Only the cell pitch changes, which moves no view until the PTY follows.
+    server.test_handle_server_event(ServerEvent::ShellResize {
+        client_id: ClientId::test_new(7),
+        geometry: HostGeometry::new(GridSize::clamped(80, 23), HostCell::from_host(10, 20, true)),
+    });
+    settle_pane_resizes(&mut server);
+    let resized = pane_pixel_mouse(&server, pane_id)
+        .extent()
+        .expect("new extent");
+    assert_ne!(resized, extent);
+    server.test_handle_server_event(ServerEvent::Disconnected {
+        client_id: ClientId::test_new(7),
+    });
+    assert_eq!(
+        input_rx.try_recv().expect("release"),
+        Bytes::from_static(b"\x1b[<0;21;21m")
     );
     shutdown_test_runtimes(&mut server);
 }

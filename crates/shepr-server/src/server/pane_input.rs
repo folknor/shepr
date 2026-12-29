@@ -142,31 +142,6 @@ fn send_error(err: &shepr_pty::ChildIoSendError, kind: InputKind) -> PaneInputEr
     }
 }
 
-/// Rewrites every pixel report that may not reach the pane as pixels into its
-/// cell position. The decision is `shepr_term::mouse::admit_pixel_report`.
-pub(super) fn admit_pixel_reports(
-    events: &mut [ClientPaneInputEvent],
-    host: shepr_core::geometry::HostCell,
-    pane: shepr_term::mouse::PanePixelMouse,
-) {
-    for event in events {
-        let ClientPaneInputEvent::Mouse { position, .. } = event else {
-            continue;
-        };
-        let shepr_protocol::ClientMousePosition::Pixels {
-            column,
-            row,
-            report,
-        } = *position
-        else {
-            continue;
-        };
-        if !shepr_term::mouse::admit_pixel_report(host, pane, report) {
-            *position = shepr_protocol::ClientMousePosition::Cell { column, row };
-        }
-    }
-}
-
 /// Which way a wheel event scrolls.
 #[derive(Clone, Copy)]
 enum ScrollDirection {
@@ -234,9 +209,19 @@ pub(super) fn apply_client_pane_input_events(
     runtime: &shepr_mux::pane::PaneRuntime,
     events: &[ClientPaneInputEvent],
 ) -> Result<SurfaceChange, PaneInputFailures> {
+    apply_host_pane_input_events(runtime, events, shepr_core::geometry::HostCell::Unknown)
+}
+
+pub(super) fn apply_host_pane_input_events(
+    runtime: &shepr_mux::pane::PaneRuntime,
+    events: &[ClientPaneInputEvent],
+    host: shepr_core::geometry::HostCell,
+) -> Result<SurfaceChange, PaneInputFailures> {
     let mut failures = PaneInputFailures::default();
     for event in events {
-        if let Err(error) = apply_client_pane_input_event(runtime, event, &mut failures.changed) {
+        if let Err(error) =
+            apply_client_pane_input_event(runtime, event, host, &mut failures.changed)
+        {
             failures.errors.push(error);
         }
     }
@@ -397,6 +382,7 @@ pub(super) fn dictate(
 fn apply_client_pane_input_event(
     runtime: &shepr_mux::pane::PaneRuntime,
     event: &ClientPaneInputEvent,
+    host: shepr_core::geometry::HostCell,
     changed: &mut bool,
 ) -> Result<(), PaneInputError> {
     match event {
@@ -435,6 +421,7 @@ fn apply_client_pane_input_event(
             *position,
             modifiers.to_host(),
             *lines,
+            host,
             changed,
         ),
         ClientPaneInputEvent::Dictation(_) => {
@@ -490,6 +477,7 @@ fn apply_mouse(
     position: shepr_protocol::ClientMousePosition,
     modifiers: KeyModifiers,
     lines: u16,
+    host: shepr_core::geometry::HostCell,
     changed: &mut bool,
 ) -> Result<(), PaneInputError> {
     let input_modes = runtime.read().input_modes();
@@ -501,11 +489,11 @@ fn apply_mouse(
             column,
             row,
             report,
-        } => shepr_term::mouse::Position::Pixels {
-            column,
-            row,
-            x: report.x(),
-            y: report.y(),
+        } => match input_modes {
+            Some(modes) => {
+                shepr_term::mouse::admit_position(host, modes.pixel_mouse(), column, row, report)
+            }
+            None => shepr_term::mouse::Position::Cell { column, row },
         },
     };
     let bytes = match kind {
@@ -882,77 +870,25 @@ mod tests {
     }
 
     #[test]
-    fn ineligible_shell_pixel_mouse_uses_its_canonical_cell_position() {
-        let mut events = vec![ClientPaneInputEvent::Mouse {
-            kind: shepr_protocol::ClientMouseKind::Down(shepr_protocol::ClientMouseButton::Left),
-            position: pixels_at(121, 81, 12, 4, extent(200, 100, 20, 5)),
-            modifiers: shepr_protocol::WireModifiers::NONE,
-            lines: 1,
-        }];
-
-        // The pane never asked for 1016.
-        admit_pixel_reports(
-            &mut events,
-            exact_host(),
-            PanePixelMouse::new(false, extent(200, 100, 20, 5)),
-        );
-
-        assert!(matches!(
-            events.as_slice(),
-            [ClientPaneInputEvent::Mouse {
-                position: shepr_protocol::ClientMousePosition::Cell { column: 12, row: 4 },
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn eligible_shell_pixel_mouse_remains_exact() {
+    fn stale_shell_pixel_geometry_uses_the_original_cell() {
         let position = pixels_at(121, 81, 12, 4, extent(200, 100, 20, 5));
-        let mut events = vec![ClientPaneInputEvent::Mouse {
-            kind: shepr_protocol::ClientMouseKind::Moved,
-            position,
-            modifiers: shepr_protocol::WireModifiers::NONE,
-            lines: 1,
-        }];
-
-        admit_pixel_reports(
-            &mut events,
-            exact_host(),
-            PanePixelMouse::new(true, extent(200, 100, 20, 5)),
+        let shepr_protocol::ClientMousePosition::Pixels {
+            column,
+            row,
+            report,
+        } = position
+        else {
+            panic!("expected pixels");
+        };
+        assert_eq!(
+            shepr_term::mouse::admit_position(
+                exact_host(),
+                PanePixelMouse::new(true, extent(200, 120, 20, 6)),
+                column,
+                row,
+                report,
+            ),
+            shepr_term::mouse::Position::Cell { column: 12, row: 4 }
         );
-
-        assert!(matches!(
-            events.as_slice(),
-            [ClientPaneInputEvent::Mouse {
-                position: current,
-                ..
-            }] if *current == position
-        ));
-    }
-
-    #[test]
-    fn stale_shell_pixel_geometry_downgrades_to_its_canonical_cell() {
-        let mut events = vec![ClientPaneInputEvent::Mouse {
-            kind: shepr_protocol::ClientMouseKind::Moved,
-            position: pixels_at(121, 81, 12, 4, extent(200, 100, 20, 5)),
-            modifiers: shepr_protocol::WireModifiers::NONE,
-            lines: 1,
-        }];
-
-        // The pane was resized to 20x6 after the client mapped against 20x5.
-        admit_pixel_reports(
-            &mut events,
-            exact_host(),
-            PanePixelMouse::new(true, extent(200, 120, 20, 6)),
-        );
-
-        assert!(matches!(
-            events.as_slice(),
-            [ClientPaneInputEvent::Mouse {
-                position: shepr_protocol::ClientMousePosition::Cell { column: 12, row: 4 },
-                ..
-            }]
-        ));
     }
 }

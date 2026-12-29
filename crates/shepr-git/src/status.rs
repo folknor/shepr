@@ -16,8 +16,7 @@ use super::{
     discovery::{
         GitWorktreeInfo, SymbolicHeadProbe, canonicalize_best_effort_path,
         git_ref_storage_is_reftable, git_rev_parse_verify_with_errors, git_symbolic_head_full,
-        git_trimmed_stdout, git_worktree_info_with_errors, read_git_ref_file,
-        read_ref_oid_for_full_ref,
+        git_trimmed_stdout, git_worktree_info_with_errors, read_head, read_ref_oid_for_full_ref,
     },
 };
 
@@ -530,10 +529,9 @@ fn read_head_identity_from_files(
     info: &GitWorktreeInfo,
     read_errors: &mut Vec<GitReadError>,
 ) -> Option<GitHeadIdentity> {
-    let head = read_git_ref_file(&info.git_dir.join("HEAD"), read_errors)?;
-    let head = head.trim();
-    if let Some(full_ref) = head.strip_prefix("ref: ") {
-        let Some(full_ref) = FullRefName::parse(full_ref) else {
+    let (symbolic, head) = read_head(&info.git_dir.join("HEAD"), read_errors)?;
+    if symbolic {
+        let Some(full_ref) = FullRefName::parse(&head) else {
             read_errors.push(GitReadError::FileRead {
                 path: info.git_dir.join("HEAD"),
                 reason: FileReadReason::InvalidRefName,
@@ -549,7 +547,7 @@ fn read_head_identity_from_files(
         });
     }
 
-    let Some(oid) = Oid::parse(head) else {
+    let Some(oid) = Oid::parse(&head) else {
         read_errors.push(GitReadError::FileRead {
             path: info.git_dir.join("HEAD"),
             reason: FileReadReason::InvalidObjectId,
@@ -825,6 +823,50 @@ mod tests {
         let (snapshot, _) = git_status_snapshot_for_cwd(&root, None);
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn symbolic_head_preserves_branch_and_oid_across_storage_forms() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let root = temp_test_dir("symbolic-head");
+        let dir = root.join(".git");
+        std::fs::create_dir_all(dir.join("objects")).expect("objects");
+        std::fs::create_dir_all(dir.join("refs/heads")).expect("refs");
+        let head = dir.join("HEAD");
+        let oid = "a".repeat(40);
+        let sibling = "b".repeat(40);
+        for branch in ["standard", "main\u{a0}", "feature\u{a0}one"] {
+            let name = format!("refs/heads/{branch}");
+            let loose = dir.join(&name);
+            std::fs::write(&loose, &oid).expect("loose");
+            std::fs::write(&head, format!("ref:\t{name}\n")).expect("head");
+            let check = || {
+                let info = git_worktree_info_with_errors(&root, &mut Vec::new()).expect("repo");
+                let Some(GitHeadIdentity::Branch {
+                    short_name,
+                    oid: Some(actual),
+                    ..
+                }) = read_head_identity_from_files(&info, &mut Vec::new())
+                else {
+                    panic!("missing branch");
+                };
+                assert_eq!(short_name.as_str(), branch);
+                assert_eq!(actual.as_str(), oid);
+            };
+            check();
+            std::fs::remove_file(&head).expect("unlink");
+            std::os::unix::fs::symlink(&name, &head).expect("link");
+            check();
+            std::fs::remove_file(&head).expect("unlink");
+            std::fs::remove_file(loose).expect("pack");
+            std::fs::write(&head, format!("ref: {name}\n")).expect("head");
+            std::fs::write(
+                dir.join("packed-refs"),
+                format!("{oid} {name}\n{sibling} refs/heads/feature\n{sibling} refs/heads/main\n"),
+            )
+            .expect("packed");
+            check();
+        }
     }
 
     #[test]

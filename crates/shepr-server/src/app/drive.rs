@@ -1,6 +1,8 @@
 //! Prompt transport never borrows the pane input stream. Fresh agents get argv.
 //! Follow-ups use Claude Stop feedback or the bound Codex thread queue.
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use shepr_agent::Agent;
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
@@ -29,7 +31,9 @@ struct Session {
     agent: Agent,
     id: Option<String>,
     launch: DriveLaunch,
-    seq: u64,
+    /// The newest completion: its hook clock and offer id.
+    latest: Option<(u64, String)>,
+    ready: Arc<AtomicBool>,
     conflicting_notify: bool,
     offer: Option<(String, oneshot::Sender<String>)>,
     submission: Option<Submission>,
@@ -79,7 +83,8 @@ impl Session {
             id,
             launch: DriveLaunch::Existing,
             origin: None,
-            seq: 0,
+            latest: None,
+            ready: Arc::new(AtomicBool::new(true)),
             conflicting_notify: false,
             offer: None,
             submission: None,
@@ -87,15 +92,50 @@ impl Session {
         }
     }
 
+    // Both hooks stamp the host's monotonic clock when they start, which is
+    // after their turn ended. Turns in one conversation are serial and last
+    // seconds, a hook starts in a fraction of one, so an earlier stamp is an
+    // older turn that was reported late. It acknowledges its submission and
+    // leaves the newer reply and offer alone. Equal stamps need two hooks in
+    // one nanosecond. They prove no order, so neither reply nor offer stays.
+    // Accepted: a hook delayed past the whole of the next turn is taken for
+    // the newer one, and shows a stale reply until the turn after.
+    //
+    // Only the newest id is kept to refuse a replay. A replayed older report
+    // carries its older stamp and changes nothing.
+    fn completion(
+        &mut self,
+        offer: &str,
+        seq: u64,
+        receipt: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        if let Some(submission) = self.submission.as_mut() {
+            submission.observe(receipt);
+        }
+        let last = self.latest.as_ref();
+        if last.is_some_and(|(_, id)| id == offer) {
+            return Err(invalid("duplicate completion"));
+        }
+        let last = last.map(|(stamp, _)| *stamp);
+        if last.is_some_and(|last| seq < last) {
+            return Ok(false);
+        }
+        self.offer = None;
+        self.reply = None;
+        self.latest = Some((seq, offer.to_owned()));
+        Ok(last != Some(seq))
+    }
+
     fn codex_turn(&mut self, report: DriveObservation) -> Result<(), ApiError> {
-        if self.agent != Agent::Codex || report.seq <= self.seq || !valid_thread(&report.session) {
+        if self.agent != Agent::Codex || !valid_thread(&report.session) {
             return Err(invalid("unexpected Codex turn"));
         }
         // Auxiliary turns can notify too. Retire the old queue capability
         // without rebinding or discarding exact historical receipts.
-        self.conflicting_notify = self.id.as_ref().is_some_and(|id| id != &report.session);
-        if self.conflicting_notify {
-            self.seq = report.seq;
+        if self.id.as_ref().is_some_and(|id| id != &report.session) {
+            self.conflicting_notify = true;
+            let (last, id) = self.latest.take().unwrap_or_default();
+            self.latest = Some((last.max(report.seq), id));
             self.offer = None;
             return Err(invalid("different Codex thread"));
         }
@@ -103,14 +143,18 @@ impl Session {
             .submission
             .as_mut()
             .ok_or_else(|| invalid("no submission"))?;
-        submission.observe(report.receipt.as_deref());
         if self.id.is_none() {
+            submission.observe(report.receipt.as_deref());
             if submission.expected.is_some() {
                 return Err(invalid("unconfirmed Codex launch"));
             }
             self.id = Some(report.session.clone());
         }
-        self.seq = report.seq;
+        if !self.completion(&report.offer, report.seq, report.receipt.as_deref())? {
+            return Ok(());
+        }
+        self.conflicting_notify = false;
+        let submission = self.submission.as_ref().expect("checked above");
         self.reply = report.reply;
         // An owner turn can finish before queue pickup. Its reply is
         // current, but the outstanding send still has no receipt.
@@ -147,7 +191,7 @@ impl Session {
     fn offer(&self) -> Option<&String> {
         self.offer
             .as_ref()
-            .filter(|(_, tx)| !tx.is_closed())
+            .filter(|(_, tx)| self.ready.load(Ordering::Acquire) && !tx.is_closed())
             .map(|(id, _)| id)
     }
 }
@@ -420,18 +464,17 @@ impl App {
         if session.agent != Agent::Claude || session.id.as_ref() != Some(&report.session) {
             *session = Session::new(Agent::Claude, Some(report.session));
         }
-        if report.seq <= session.seq {
-            return Err(invalid("stale Claude offer"));
-        }
-        session.seq = report.seq;
-        if let Some(submission) = session.submission.as_mut() {
-            submission.observe(report.receipt.as_deref());
+        if !session.completion(&report.offer, report.seq, report.receipt.as_deref())? {
+            return Ok(ResponseResult::Ok {});
         }
         session.reply = report.reply;
         let (tx, rx) = oneshot::channel();
         let address = format!("\0shepr-drive-{}", report.offer);
         session.offer = Some((report.offer, tx));
-        tokio::spawn(deliver(address, rx));
+        // Each generation owns its flag and channel. A late handshake
+        // cannot publish into a replacement session or revive an old offer.
+        session.ready = Arc::new(AtomicBool::new(false));
+        tokio::spawn(deliver(address, rx, Arc::clone(&session.ready)));
         Ok(ResponseResult::Ok {})
     }
 }
@@ -464,7 +507,7 @@ async fn queue_codex(thread: String, rx: oneshot::Receiver<String>) {
 // The hook binds before reporting. Connect once, check both peer uids and
 // hold the connection until one submission, replacement, expiry or pane exit.
 // A failed write can never turn into acceptance or trigger a retry.
-async fn deliver(address: String, rx: oneshot::Receiver<String>) {
+async fn deliver(address: String, rx: oneshot::Receiver<String>, ready: Arc<AtomicBool>) {
     let Ok(Ok(mut stream)) = timeout(DRIVE_IO, UnixStream::connect(address)).await else {
         return;
     };
@@ -474,6 +517,11 @@ async fn deliver(address: String, rx: oneshot::Receiver<String>) {
     {
         return;
     }
+    // The hook accepts only after drive.observe has been acknowledged.
+    if !matches!(timeout(DRIVE_IO, stream.read_u8()).await, Ok(Ok(b'R'))) {
+        return;
+    }
+    ready.store(true, Ordering::Release);
     tokio::select! {
         _ = stream.read_u8() => {}
         result = rx => {
@@ -706,6 +754,46 @@ mod tests {
         ));
         assert!(rx.try_recv().expect("one prompt").ends_with("] second"));
         assert!(app.drive_prompt(&prompt).is_err());
+    }
+
+    #[test]
+    fn readiness_belongs_to_one_connection() {
+        let mut session = Session::new(Agent::Claude, None);
+        let (tx, rx) = oneshot::channel();
+        session.offer = Some(("new".into(), tx));
+        let old = Arc::clone(&session.ready);
+        session.ready = Arc::new(AtomicBool::new(false));
+        old.store(true, Ordering::Release);
+        assert!(session.offer().is_none());
+        session.ready.store(true, Ordering::Release);
+        assert!(session.offer().is_some());
+        drop(rx);
+        assert!(session.offer().is_none());
+    }
+
+    #[test]
+    fn a_late_older_completion_leaves_the_newer_one_and_a_tie_clears_it() {
+        for (seq, older) in [(9, true), (10, false)] {
+            let mut session = Session::new(Agent::Claude, None);
+            let pending = Submission::new("next").expect("submission");
+            let message = pending.message();
+            session.submission = Some(pending);
+            assert!(session.completion("a", 10, None).expect("first"));
+            let (tx, _rx) = oneshot::channel();
+            session.offer = Some(("a".into(), tx));
+            session.reply = Some("previous".into());
+            assert!(session.completion("a", 11, None).is_err());
+            assert!(session.offer().is_some());
+            assert!(
+                !session
+                    .completion("b", seq, Some(&message))
+                    .expect("receipt")
+            );
+            assert_eq!(session.offer().is_some(), older);
+            assert_eq!(session.reply.is_some(), older);
+            assert!(session.completion("c", 11, None).expect("next turn"));
+            assert!(session.submission.expect("send").expected.is_none());
+        }
     }
 
     #[tokio::test]

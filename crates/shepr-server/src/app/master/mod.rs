@@ -192,6 +192,19 @@ fn invalid(reason: &str) -> ApiResult {
     Err(ApiError::new(ApiErrorCode::InvalidRequest, reason))
 }
 
+fn skipped(order: &Event, reason: &str) -> Event {
+    let (Event::Running { action } | Event::Approval { action }) = order else {
+        unreachable!("only sends are frozen in a batch");
+    };
+    let (description, task) = action.description();
+    let mut text = format!("Skipped batch entry. {reason}\n{description}");
+    if let Some(task) = task {
+        text.push('\n');
+        text.push_str(task);
+    }
+    Event::Advisory { text }
+}
+
 impl Service {
     async fn run_job(&mut self) -> Option<(Event, Vec<Action>)> {
         let result = self.job.as_mut()?.await;
@@ -581,6 +594,15 @@ impl Service {
                 && let Some(names) = output["projects"].as_array()
                 && !names.iter().any(|name| name == project)
             {
+                if let Some(rest) = turn.orders.take() {
+                    self.history.record(event)?;
+                    for order in rest.iter().rev() {
+                        self.history
+                            .record(skipped(order, "The batch stopped at an unlisted project."))?;
+                    }
+                    return self
+                        .advance(skipped(&plan, "The project isn't listed on this machine."));
+                }
                 return self.advance(event);
             }
             self.history.record(event)?;
@@ -635,6 +657,11 @@ impl Service {
                 }
             }
             while let Some(explanation) = policy::unavailable(&event, &context, &turn.routes) {
+                if turn.orders.is_some()
+                    && let Event::Answer { text } = &explanation
+                {
+                    self.history.record(skipped(&event, text))?;
+                }
                 let Some(next) = turn.orders.as_mut().and_then(Vec::pop) else {
                     return self.advance(explanation);
                 };

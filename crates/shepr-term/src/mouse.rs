@@ -133,6 +133,26 @@ pub fn admit_pixel_report(host: HostCell, pane: PanePixelMouse, report: PixelRep
         .is_some_and(|extent| extent == report.extent() && extent.contains(report.x(), report.y()))
 }
 
+/// Resolve wire pixels against the same snapshot the encoder will use.
+pub fn admit_position(
+    host: HostCell,
+    pane: PanePixelMouse,
+    column: u16,
+    row: u16,
+    report: PixelReport,
+) -> Position {
+    if admit_pixel_report(host, pane, report) {
+        Position::Pixels {
+            column,
+            row,
+            x: report.x(),
+            y: report.y(),
+        }
+    } else {
+        Position::Cell { column, row }
+    }
+}
+
 /// Encodes a pointer event for a pane's child, reading the 1016 bit and the
 /// extent from the same `PanePixelMouse`:
 /// - 1016 and `Pixels`: SGR-pixels at `(x, y)`.

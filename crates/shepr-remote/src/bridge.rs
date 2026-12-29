@@ -256,7 +256,7 @@ impl BridgeDownload {
 impl BridgeUpload {
     fn spawn(
         stream: shepr_platform::ipc::LocalStream,
-        mut writer: impl io::Write + Send + 'static,
+        mut writer: impl UploadWriter + Send + 'static,
         bridge_stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let stop = Arc::new(BridgeUploadStop::new()?);
@@ -336,6 +336,7 @@ fn bridge_connection(
         .stdin
         .take()
         .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "ssh bridge stdin missing"))?;
+    shepr_platform::set_nonblocking(std::os::fd::AsRawFd::as_raw_fd(&child_stdin))?;
     let child_stdout =
         child.child()?.stdout.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "ssh bridge stdout missing")
@@ -698,7 +699,7 @@ fn copy_reader_to_local_stream<R: io::Read>(
 /// The upload half of the SSH bridge: everything the client types or pastes passes through
 /// here on its way to the remote host. Like the download half above, it never logs the
 /// bytes it copies; bridge diagnostics carry errors and ssh's own stderr only.
-fn copy_local_stream_to_writer<W: io::Write>(
+fn copy_local_stream_to_writer<W: UploadWriter>(
     stream: shepr_platform::ipc::LocalStream,
     writer: &mut W,
     connection_stop: &BridgeUploadStop,
@@ -730,7 +731,18 @@ impl UploadReadStream for shepr_platform::ipc::LocalStream {
     }
 }
 
-fn copy_upload_stream_to_writer<S: UploadReadStream, W: io::Write>(
+/// A nonblocking upload destination that can wait for room.
+trait UploadWriter: io::Write {
+    fn wait_for_room(&self, wake: &shepr_platform::StreamWake) -> io::Result<()>;
+}
+
+impl UploadWriter for std::process::ChildStdin {
+    fn wait_for_room(&self, wake: &shepr_platform::StreamWake) -> io::Result<()> {
+        wake.wait_writable(self)
+    }
+}
+
+fn copy_upload_stream_to_writer<S: UploadReadStream, W: UploadWriter>(
     mut stream: S,
     writer: &mut W,
     connection_stop: &BridgeUploadStop,
@@ -743,9 +755,27 @@ fn copy_upload_stream_to_writer<S: UploadReadStream, W: io::Write>(
     while !connection_stop.is_stopped() && !bridge_stop.load(Ordering::Acquire) {
         match stream.poll_read_count(&mut buffer)? {
             shepr_platform::ipc::LocalStreamReadCount::Data(read) => {
-                writer.write_all(&buffer[..read])?;
+                // A helper can retain ssh's stdin after ssh exits, so a full
+                // pipe may never drain. Cancellation ends the wait too.
+                let mut pending = &buffer[..read];
+                while !pending.is_empty() {
+                    if connection_stop.is_stopped() || bridge_stop.load(Ordering::Acquire) {
+                        return Ok(total);
+                    }
+                    match writer.write(pending) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(count) => {
+                            total += count as u64;
+                            pending = &pending[count..];
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            writer.wait_for_room(&connection_stop.wake)?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 writer.flush()?;
-                total += read as u64;
             }
             shepr_platform::ipc::LocalStreamReadCount::Pending => {
                 stream.wait_for_input(&connection_stop.wake)?;

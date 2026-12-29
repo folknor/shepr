@@ -577,6 +577,7 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
             PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
                 self.settle_rows();
                 Handler::unset_private_mode(self.term, mode);
+                self.history.resume_primary(self.term, self.effects);
                 self.resume_rows();
                 return;
             }

@@ -18,23 +18,18 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## PAN-066 - A shift between two live agent processes can end in a false exit
+
+In shepr-mux/src/pane/detect/probe.rs the recorded identity moves to a newly
+selected member of the foreground group while the old one is still alive. If the
+new member then ends and the selection moves back, that reads as an exit and a
+replacement of the agent. Found by reading, not observed.
+
 ## PAN-065 - A test leaves sleep children behind
 
 After a green `brokkr check`, the next run reports killing orphaned sleep
 processes that outlived it. Some test starts a sleep that nothing reaps. Which
 one is not known.
-
-## PAN-006 - A same-kind agent replacement in one group is missed
-
-**Defect hunt, panes-persist.**
-
-*A same-kind agent replacement in one foreground group is missed*
-
-High confidence in the detector transition, medium confidence in downstream impact because hook ordering varies. shepr-mux/pane/detect/probe.rs describes a new process of the same kind as a replacement. It records a ProcessInstance but checks only group changes for consecutive positive identifications.
-
-A shell wrapper running two successive instances of the same agent without job control inside the wrapper can keep one foreground group. Let the first agent exit and the second start between probes. Both probes identify the same kind and group, with different process IDs and start times. observe_process_probe takes ObserveProbe, the presence reducer returns unchanged, and identified_process is overwritten. There is no exit, replacement publication, startup grace reset or OSC evidence clear. shepr-detect/ownership/source/detection.rs advance_replacement_start requires the exit and subsequent presence to admit a parked replacement start. In that path the old session can remain selected for persistence.
-
-Exercise two probes with the same group and different incarnations, plus a parked startup. Distinguish actual replacement from a change in which member of a still-live multi-process agent was recognized.
 
 ## PAN-009 - Teardown can report success after failing to look
 

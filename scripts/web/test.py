@@ -62,6 +62,7 @@ def controls():
         call("do", name, "tap:Release", "size:844,390", "still", "shot:wide", "tap:Take over")
         second = call("do", name, *paste, "still", "tree")
         assert second.count(size.group()) == 2, second
+        call("do", name, "large-paste")
         # An Enter tapped behind a paste that is refused must never arrive.
         call("do", name, "reject-paste", "tap:textbox=Pane draft", "type:echo refused-$((40+2))",
              "tap:Paste", "tap:Enter", "reject-now", "text:Input not queued", "tap:Enter")

@@ -605,10 +605,17 @@ impl HeadlessServer {
     }
 
     /// Applies the PTY size rule to every workspace, resizing panes now or
-    /// once the geometry settles (`timing`). Pane runtimes ignore an unchanged
+    /// once the geometry settles (`timing`). A discrete change belongs to the
+    /// `local` workspace, so it leaves another's unchanged wait alone. A
+    /// gesture settles everywhere: a sole presenter's window drag also sizes
+    /// the workspaces it does not show. Pane runtimes ignore an unchanged
     /// pane size; the result reports whether any pane size or recorded
     /// workspace geometry changed.
-    pub(super) fn apply_all_workspace_geometry(&mut self, timing: PaneResizeTiming) -> bool {
+    pub(super) fn apply_all_workspace_geometry(
+        &mut self,
+        local: Option<shepr_protocol::WorkspaceId>,
+        timing: PaneResizeTiming,
+    ) -> bool {
         let mut changed = false;
         // By position, re-read each step: applying geometry neither adds nor
         // moves workspaces.
@@ -623,7 +630,13 @@ impl HeadlessServer {
         {
             index += 1;
             let sizes_before = self.visible_pane_grid_sizes(&workspace_id);
-            let area_changed = self.apply_workspace_geometry(&workspace_id, timing);
+            let workspace_timing =
+                if local == Some(workspace_id) || timing == PaneResizeTiming::Settled {
+                    timing
+                } else {
+                    PaneResizeTiming::Reconcile
+                };
+            let area_changed = self.apply_workspace_geometry(&workspace_id, workspace_timing);
             let resized =
                 area_changed || self.visible_pane_grid_sizes(&workspace_id) != sizes_before;
             if resized {
@@ -658,7 +671,7 @@ impl HeadlessServer {
                     .set_geometry_controller(workspace_id, client_id);
             }
         }
-        self.apply_all_workspace_geometry(PaneResizeTiming::Immediate)
+        self.apply_all_workspace_geometry(None, PaneResizeTiming::Reconcile)
     }
 
     /// Owns claim policy as well as the geometry settlement required by each reason.
@@ -730,7 +743,7 @@ impl HeadlessServer {
         if !self.clients.claim_geometry(workspace_id, client_id) {
             return false;
         }
-        self.apply_all_workspace_geometry(PaneResizeTiming::Immediate)
+        self.apply_all_workspace_geometry(Some(workspace_id), PaneResizeTiming::Immediate)
     }
 
     /// As `claim_shell_workspace_geometry`, for a workspace no client controls
@@ -742,7 +755,7 @@ impl HeadlessServer {
         if !self.clients.claim_unowned_geometry(workspace_id, client_id) {
             return false;
         }
-        self.apply_all_workspace_geometry(PaneResizeTiming::Immediate)
+        self.apply_all_workspace_geometry(Some(workspace_id), PaneResizeTiming::Immediate)
     }
 
     /// Re-applies the PTY size rule after `client_id`'s own geometry changed
@@ -756,7 +769,7 @@ impl HeadlessServer {
         if !self.is_geometry_source(client_id) {
             return false;
         }
-        self.apply_all_workspace_geometry(timing)
+        self.apply_all_workspace_geometry(self.shell_target_for_client(client_id), timing)
     }
 }
 

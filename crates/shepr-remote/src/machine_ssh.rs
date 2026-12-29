@@ -11,8 +11,8 @@ use crate::discovery::{
 use crate::failure::{attempt_deadline_passed, failure_evidence, local_setup_error};
 use crate::host::BridgeMode;
 use crate::limits::{
-    PIPE_DRAIN_GRACE, SERVER_WATCH_POLL_INTERVAL, SSH_STDERR_CAPTURE_LIMIT,
-    SSH_WAIT_STDOUT_CAPTURE_LIMIT,
+    PIPE_DRAIN_GRACE, SERVER_WAIT_MAX, SERVER_WATCH_POLL_INTERVAL, SSH_COMMAND_TIMEOUT,
+    SSH_STDERR_CAPTURE_LIMIT, SSH_WAIT_STDOUT_CAPTURE_LIMIT,
 };
 use crate::machine::{MachineLabel, RemoteExecutable, SshMetadataCache, SshTarget};
 use crate::process::{PipeCapture, kill_and_reap};
@@ -299,8 +299,9 @@ impl ConnectMode {
 /// How a wait for a machine's server ended without failing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerWatchEnd {
-    /// The remote wait exited: a server answers there now, or the wait ran
-    /// its longest life. Either way the next step is an attaching attempt.
+    /// The remote wait exited (a server answers there now, or the wait ran
+    /// its longest life), or it outlived the local bound and was killed.
+    /// Either way the next step is an attaching attempt.
     Ended,
     /// The client cancelled the wait.
     Cancelled,
@@ -515,13 +516,14 @@ impl MachineSshConnector {
             })?;
         }
         let bridge_mode = mode.bridge_mode();
-        match Self::attempt(ssh, &target, &remote, bridge_mode, deadline, &mut establish) {
+        match probe.attempt(ssh, &target, &remote, bridge_mode, deadline, &mut establish) {
             Ok(connected) => Ok(connected),
             Err(error) if probe.observe_failure(&metadata_cache, &error) => {
                 // The remote command proved the path stale after probing. Resolve
                 // once more within the same deadline, through the same state machine.
                 let remote = probe.resolve_remote(ssh, &metadata_cache)?;
-                Self::attempt(ssh, &target, &remote, bridge_mode, deadline, &mut establish)
+                probe
+                    .attempt(ssh, &target, &remote, bridge_mode, deadline, &mut establish)
                     .inspect_err(|error| {
                         probe.observe_failure(&metadata_cache, error);
                     })
@@ -533,13 +535,23 @@ impl MachineSshConnector {
     /// Runs the remote wait for a server over the machine's shared control
     /// connection and blocks until it exits or `cancel` is set. It starts
     /// nothing on the machine. `deadline` bounds only resolving the remote
-    /// executable; the wait itself runs as long as no server appears. The
+    /// executable. The local watch allows one remote lifetime plus setup
+    /// and exit time, even if the remote shell never starts the wait. The
     /// wait's ssh is kept on an open stdin, whose close is how the remote side
     /// learns this client went away.
     pub fn wait_for_server(
         &mut self,
         deadline: std::time::Instant,
         cancel: &AtomicBool,
+    ) -> io::Result<ServerWatchEnd> {
+        self.watch_with_budget(deadline, cancel, SERVER_WAIT_MAX + SSH_COMMAND_TIMEOUT)
+    }
+
+    fn watch_with_budget(
+        &mut self,
+        deadline: std::time::Instant,
+        cancel: &AtomicBool,
+        budget: std::time::Duration,
     ) -> io::Result<ServerWatchEnd> {
         let metadata_cache = SshMetadataCache::new(&self.paths, &self.target);
         let target = self.target.clone();
@@ -554,6 +566,8 @@ impl MachineSshConnector {
         let mut child = command
             .spawn()
             .map_err(|error| local_setup_error("could not start local ssh", error))?;
+        // clock-io-ok: bound even a shell stalled before remote execution.
+        let expires = std::time::Instant::now() + budget;
         let stdout = child
             .stdout
             .take()
@@ -571,6 +585,11 @@ impl MachineSshConnector {
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
+                // clock-io-ok: expiry returns the supervisor to attach-only recovery.
+                Ok(None) if std::time::Instant::now() >= expires => {
+                    kill_and_reap(&mut child, "ssh server wait");
+                    return Ok(ServerWatchEnd::Ended);
+                }
                 Ok(None) => std::thread::sleep(SERVER_WATCH_POLL_INTERVAL),
                 Err(error) => {
                     kill_and_reap(&mut child, "ssh server wait");
@@ -610,8 +629,14 @@ impl MachineSshConnector {
         probe.observe_failure(&metadata_cache, &error);
         Err(error)
     }
+}
 
+impl MachineProbe {
+    /// One bridge connection through a resolved executable. It borrows the
+    /// connector's transport, so it lives on the probe whose knowledge of
+    /// that executable it can revoke.
     fn attempt<T>(
+        &mut self,
         ssh: &RemoteSsh,
         target: &SshTarget,
         remote_shepr: &RemoteExecutable,
@@ -666,7 +691,13 @@ impl MachineSshConnector {
                     "remote executable build check failed: {error}"
                 )),
             };
-            return Err(connection.ended(fallback));
+            let error = connection.ended(fallback);
+            // An ordinary exit can mask a missing opening from a broken shim.
+            // Reverify on the next attach without replaying this command.
+            if failure_evidence(&error) == crate::failure::FailureEvidence::RemoteFault {
+                self.recheck_executable();
+            }
+            return Err(error);
         }
         establish(connection).or_else(|error| {
             // The preamble identifies the build only. Resolve the stop target
@@ -875,6 +906,14 @@ mod tests {
 
     fn fake_bridge_attempt<T>(
         steps: &[shepr_test_support::fixture::Step],
+        establish: impl FnMut(MachineSshConnection) -> io::Result<T>,
+    ) -> io::Result<T> {
+        attempt_with_probe(&mut MachineProbe::default(), steps, establish)
+    }
+
+    fn attempt_with_probe<T>(
+        probe: &mut MachineProbe,
+        steps: &[shepr_test_support::fixture::Step],
         mut establish: impl FnMut(MachineSshConnection) -> io::Result<T>,
     ) -> io::Result<T> {
         let env = shepr_test_support::IsolatedEnv::new();
@@ -887,7 +926,7 @@ mod tests {
         let target = SshTarget::parse("build.example").map_err(io::Error::other)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let ssh = RemoteSsh::for_test(target.clone(), &paths)?;
-        MachineSshConnector::attempt(
+        probe.attempt(
             &ssh,
             &target,
             &executable("/old/shepr"),
@@ -1319,6 +1358,56 @@ mod tests {
         probe
             .resolve(&cache, |_| panic!("no recheck"), |_| panic!("no discovery"))
             .expect("still verified");
+    }
+
+    #[test]
+    fn ordinary_exit_before_bridge_identity_requires_reverification() {
+        use shepr_test_support::fixture::Step;
+        let mut probe = MachineProbe {
+            executable: ProbeExecutable::Verified(executable("/old/shepr")),
+            ..MachineProbe::default()
+        };
+        attempt_with_probe::<()>(
+            &mut probe,
+            &[
+                Step::Print("shepr-remote-output-ready\n".into()),
+                Step::Exit(1),
+            ],
+            |_| panic!("no bridge opening"),
+        )
+        .expect_err("broken executable");
+        assert!(matches!(probe.executable, ProbeExecutable::Hint(_)));
+    }
+
+    #[test]
+    fn stalled_watch_expires_locally() {
+        use shepr_test_support::fixture::{self, Step};
+        use std::time::{Duration, Instant};
+
+        let env = shepr_test_support::IsolatedEnv::new();
+        let scratch = shepr_test_support::ScratchDir::new("stalled-watch");
+        let _ssh = fixture::stand_in(
+            scratch.path(),
+            "ssh",
+            &[Step::Sleep(Duration::from_secs(30))],
+        );
+        env.set("PATH", scratch.path());
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+            .expect("scratch roots");
+        let target = SshTarget::parse("build.example").expect("target");
+        let mut connector = test_connector(&paths, &target);
+        connector.state.probe.executable =
+            ProbeExecutable::Verified(executable("/installed/shepr"));
+        let start = Instant::now();
+        let end = connector
+            .watch_with_budget(
+                start + Duration::from_secs(5),
+                &AtomicBool::new(false),
+                Duration::from_millis(100),
+            )
+            .expect("watch expired");
+        assert!(matches!(end, ServerWatchEnd::Ended));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

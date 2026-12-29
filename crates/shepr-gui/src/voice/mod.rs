@@ -47,16 +47,13 @@ struct Recording {
     control: Arc<Control>,
     held: bool,
     master_key: bool,
-    meter: gpui::Entity<meter::Meter>,
     ending: bool,
-    cancelled: bool,
 }
 
 impl Recording {
     fn stop(&mut self, cancel: bool) {
         self.ending = true;
         if cancel {
-            self.cancelled = true;
             self.control.cancel();
         } else {
             self.control.finish();
@@ -125,6 +122,8 @@ pub(super) struct Dictation {
     scan: Option<gpui::Task<()>>,
     recording: Option<Recording>,
     finishing: Vec<Recording>,
+    /// The waveform of the newest press. Only the recording draws it.
+    meter: Option<gpui::Entity<meter::Meter>>,
     english: bool,
     missing: bool,
 
@@ -153,6 +152,7 @@ impl Dictation {
             scan: None,
             recording: None,
             finishing: vec![],
+            meter: None,
             english,
             missing: false,
 
@@ -167,7 +167,7 @@ impl Dictation {
         let r = self.recording.as_ref()?;
         match &r.target {
             Target::Master((target, _))
-                if !r.hidden && !r.cancelled && target == id && !self.text.is_empty() =>
+                if !r.hidden && !r.control.cancelled() && target == id && !self.text.is_empty() =>
             {
                 Some(&self.text)
             }
@@ -191,17 +191,27 @@ impl Dictation {
             || self.picker.is_some()
     }
     pub(super) fn idle(&self) -> bool {
-        self.recording.as_ref().is_none_or(|r| r.hidden)
-            && self.names.pending.is_empty()
-            && self.saved.is_empty()
-            && self.notice.is_none()
+        self.latest().is_none_or(|r| r.hidden) && self.saved.is_empty() && self.notice.is_none()
     }
 
-    pub(super) fn cancel(&mut self) {
-        if self.recording.is_none() {
-            self.names.pending.clear();
+    // Finals enter name matching in capture order. Keep cancelled slots
+    // until their workers answer, but expose the next live result immediately.
+    fn latest(&self) -> Option<&Recording> {
+        self.recording
+            .iter()
+            .chain(self.finishing.iter().rev())
+            .chain(self.names.pending.iter().rev().map(|p| &p.recording))
+            .find(|r| !r.control.cancelled())
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        if let Some(r) = &mut self.recording
+            && !r.control.cancelled()
+        {
+            r.stop(true);
+        } else if let Some(r) = self.latest() {
+            r.control.cancel();
         }
-        self.stop(true);
     }
 
     // Final decoding can outlive both opening and closing an overlay.
@@ -272,7 +282,7 @@ impl Dictation {
             r.control.cancel();
         }
         self.gesture = Default::default();
-        self.cancel();
+        self.stop(true);
     }
 
     fn stop(&mut self, cancel: bool) {
@@ -324,10 +334,8 @@ impl Dictation {
     fn dismiss(&mut self) {
         if self.picker.take().is_some() {
             self.scan = None;
-        } else if self.recording.is_some() {
-            self.stop(true);
-        } else if !self.names.pending.is_empty() {
-            self.names.pending.clear();
+        } else if self.latest().is_some() {
+            self.cancel();
         } else if self.notice.take().is_none() {
             self.scroll = Default::default();
             self.saved.pop();
@@ -335,7 +343,7 @@ impl Dictation {
     }
 
     pub(crate) fn chat_notice(&self) -> Option<&str> {
-        if self.recording.is_some() {
+        if self.latest().is_some() {
             return None;
         }
         self.notice.as_ref().map(|n| n.0.as_str())
@@ -434,11 +442,20 @@ impl Desktop {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         if kind != Kind::Release {
-            let escape = k.key == "escape" && self.voice.recording.is_some();
-            self.chord(false, cx);
-            if escape {
+            let escape = k.key == "escape" && self.voice.latest().is_some();
+            // A chord may remove a short hold and expose an older final.
+            // Revoke the displayed result before that transition.
+            if escape && kind == Kind::Press {
                 self.voice.cancel();
                 cx.notify();
+            }
+            self.chord(false, cx);
+            if escape {
+                // The cancelled result no longer claims Escape. Keep the rest
+                // of this press, or its repeats would reach the pane's agent.
+                if kind == Kind::Press {
+                    self.consumed_keys.insert(k.key.clone(), false);
+                }
                 return true;
             }
         }
@@ -588,6 +605,7 @@ impl Desktop {
             self.voice.finishing.push(earlier);
             self.voice.text.clear();
         }
+        self.voice.meter = Some(meter);
         self.voice.recording = Some(Recording {
             route,
             wake: woke,
@@ -598,10 +616,8 @@ impl Desktop {
             target,
             control,
             held,
-            meter,
             master_key,
             ending: false,
-            cancelled: false,
         });
         if self.voice.listener.active() {
             self.voice.listener.levels = Some(levels);
@@ -701,7 +717,7 @@ impl Desktop {
         cx: &mut Context<'_, Self>,
     ) {
         let v = &mut self.voice;
-        if r.cancelled || matches!(result, Ok(Outcome::Cancelled)) {
+        if r.control.cancelled() || matches!(result, Ok(Outcome::Cancelled)) {
             self.master.interrupt_jump();
             v.text.clear();
             v.scroll = Default::default();
@@ -870,6 +886,29 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Dictation {
+        /// Begin a wake dictation to Master as the listener does, moving a
+        /// live one to finishing.
+        pub(crate) fn test_wake(&mut self) -> Arc<Control> {
+            let control = Arc::new(Control::default());
+            let recording = Recording {
+                route: None,
+                wake: true,
+                interrupted_jump: false,
+                can_submit: false,
+                hidden: false,
+                hold_key: None,
+                target: Target::Master(("chat".into(), Some(1))),
+                control: Arc::clone(&control),
+                held: false,
+                master_key: true,
+                ending: false,
+            };
+            self.finishing.extend(self.recording.replace(recording));
+            control
+        }
+    }
 
     #[test]
     fn errors_and_review_text_survive_picker_and_newer_results() {

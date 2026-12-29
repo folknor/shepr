@@ -581,18 +581,9 @@ impl Terminal {
         // screen lines must still fit when a later shrink pushes them back.
         // A widened pane can thus hold more than its byte budget, bounded by
         // the content it already had, until it narrows or its history is
-        // cleared. The alternate screen hides the primary history size, so
-        // the capacity is left alone there.
-        if columns_changed && !alternate {
-            let held = self
-                .emu
-                .term
-                .history_size()
-                .saturating_add(self.emu.term.screen_lines());
-            let settled = budget_lines.at_least(held).min(self.history.lines());
-            if settled < self.history.lines() {
-                self.history.set(&mut self.emu.term, &self.effects, settled);
-            }
+        // cleared.
+        if columns_changed {
+            self.history.settle_width(&mut self.emu.term, &self.effects);
         }
         if rewraps {
             self.rows.observe(&self.emu.term);
@@ -759,7 +750,9 @@ impl Terminal {
 
     /// Clears the screen and scrollback but keeps the cursor's (possibly
     /// soft-wrapped) line, moved to the top of the screen together with any
-    /// DECSC-saved cursor position. Cleared rows are blank in default colours,
+    /// DECSC-saved cursor position. For an overlong line, keep the cursor
+    /// row and as many preceding rows as fit, then any trailing rows that fit.
+    /// Cleared rows are blank in default colours,
     /// whatever SGR the child has active. A no-op returning
     /// `AlternateScreenActive` while the alternate screen is active: the full-screen app owns
     /// that screen, and the primary history must survive until it exits.
@@ -776,31 +769,38 @@ impl Terminal {
         // pen (`scroll_up` and `reset_region` fill from the cursor template).
         let pen = mem::take(&mut grid.cursor.template);
         let mut top = grid.cursor.point.line;
-        while top > Line(0)
+        let screen_lines_line = i32::try_from(screen_lines).unwrap_or(i32::MAX);
+        let earliest = grid
+            .topmost_line()
+            .max(Line(grid.cursor.point.line.0 + 1 - screen_lines_line));
+        while top > earliest
             && grid[Line(top.0 - 1)][last_column]
                 .flags
                 .contains(Flags::WRAPLINE)
         {
             top = Line(top.0 - 1);
         }
-        let shift = usize::try_from(top.0).unwrap_or(0);
-        let screen_lines_line = i32::try_from(screen_lines).unwrap_or(i32::MAX);
-        if shift > 0 {
-            grid.scroll_up(&(Line(0)..Line(screen_lines_line)), shift);
-            // `shift` was derived from `top.0` (an i32) above, so this round-trips losslessly.
-            let shift_i32 = i32::try_from(shift).unwrap_or(i32::MAX);
-            grid.cursor.point.line = Line(grid.cursor.point.line.0 - shift_i32);
-            // Keep a DECSC-saved position on the same content; one whose row
-            // was cleared away is pinned to the top.
-            let saved = &mut grid.saved_cursor.point.line;
-            *saved = Line((saved.0 - shift_i32).max(0));
-        }
-        // Keep the rest of the logical line too: the cursor may sit on an
-        // earlier row of soft-wrapped input.
         let last_line = Line(screen_lines_line - 1);
         let mut bottom = grid.cursor.point.line;
         while bottom < last_line && grid[bottom][last_column].flags.contains(Flags::WRAPLINE) {
             bottom = Line(bottom.0 + 1);
+        }
+        let truncated = bottom.0 - top.0 >= screen_lines_line;
+        let shift = usize::try_from(top.0).unwrap_or(0);
+        if top < Line(0) {
+            // Copy backwards so a destination never overwrites a pending source.
+            for row in (0..screen_lines_line).rev() {
+                grid[Line(row)] = grid[Line(row + top.0)].clone();
+            }
+        } else if shift > 0 {
+            grid.scroll_up(&(Line(0)..Line(screen_lines_line)), shift);
+        }
+        grid.cursor.point.line.0 -= top.0;
+        let saved = &mut grid.saved_cursor.point.line;
+        saved.0 = (saved.0 - top.0).clamp(0, last_line.0);
+        bottom = Line((bottom.0 - top.0).min(last_line.0));
+        if truncated {
+            grid[bottom][last_column].flags.remove(Flags::WRAPLINE);
         }
         let kept_rows = usize::try_from(bottom.0 + 1).unwrap_or(1);
         if kept_rows < screen_lines {
@@ -810,7 +810,8 @@ impl Terminal {
         grid.clear_history();
         // Everything above the kept line is gone: the history and the
         // `shift` screen rows the kept line moved up over.
-        self.rows.evict(history.saturating_add(shift));
+        self.rows
+            .evict(history.saturating_add_signed(top.0 as isize));
         self.history
             .restore_after_purge(&mut self.emu.term, &self.effects);
         self.damage.bump_full();
