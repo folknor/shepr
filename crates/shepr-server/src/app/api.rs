@@ -527,16 +527,7 @@ mod tests {
         // An official hook's state does not outlive its process: the exit
         // releases it at once, even though the report came after the probe.
         app.insert_idle_test_runtime(pane_id);
-        let exit_report = app.from_pane_runtime(
-            pane_id,
-            shepr_mux::events::RuntimeEvent::StateChanged {
-                agent: Some(Agent::Codex),
-                detection: shepr_detect::Detection::new(AgentState::Idle, false),
-                process_exited: true,
-                observed_at,
-            },
-        );
-        app.handle_internal_event(exit_report);
+        app.test_owner_exit(pane_id, Agent::Codex, observed_at);
 
         let terminal = app.state.terminal(pane_id).expect("test precondition");
         assert_eq!(terminal.ownership().state(), AgentState::Idle);

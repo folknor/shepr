@@ -43,13 +43,13 @@ pub enum RuntimeEvent {
         ending: crate::pane::PaneEnding,
         ended_at: Instant,
     },
-    /// Process detection identified an agent before its screen state was confirmed.
-    AgentProcessDetected { agent: Agent, observed_at: Instant },
+    /// Process ownership precedes screen state, even on a hook-governed pane.
+    OwnerObserved(crate::pane::OwnerObservation),
     /// Fallback detector state changed in a pane.
     StateChanged {
+        tenure: u64,
         agent: Option<Agent>,
         detection: shepr_detect::Detection,
-        process_exited: bool,
         observed_at: Instant,
     },
     /// A pane child emitted a valid OSC 52 clipboard write. The main loop
@@ -152,10 +152,15 @@ mod tests {
             })
             .expect("nonblocking event");
         sender
-            .send(crate::events::RuntimeEvent::AgentProcessDetected {
-                agent: Agent::Codex,
-                observed_at: Instant::now(),
-            })
+            .send(crate::events::RuntimeEvent::OwnerObserved(
+                crate::pane::OwnerObservation {
+                    runtime: generation,
+                    revision: 1,
+                    tenure: 0,
+                    owner: None,
+                    observed_at: Instant::now(),
+                },
+            ))
             .await
             .expect("async event");
         for _ in 0..2 {

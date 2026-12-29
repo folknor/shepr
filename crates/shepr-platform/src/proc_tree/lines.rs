@@ -72,10 +72,17 @@ fn read(pid: Pid) -> Result<ProcStat, Missing> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Discovery {
+    Leader,
+    Tree,
+}
+
 /// Blocking. The classifier sees complete argv or None. For oversized input
 /// it also gets the complete leading arguments separately, so it can prove
 /// an inline invocation without mistaking a cut token for a script name.
 pub fn collect<T>(
+    discovery: Discovery,
     root: Pid,
     held: Option<Pid>,
     peer: Option<Pid>,
@@ -87,6 +94,10 @@ pub fn collect<T>(
         peer,
         read,
         |leader, partial| {
+            if discovery == Discovery::Leader {
+                *partial = true;
+                return leader.into_iter().collect();
+            }
             process_tree_pids(
                 leader.into_iter().chain([root]),
                 process_task_ids,

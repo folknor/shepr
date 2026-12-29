@@ -7,23 +7,20 @@ impl StateEvent {
     /// a clipboard write).
     pub(crate) fn from_runtime(pane_id: PaneId, event: RuntimeEvent) -> Option<Self> {
         match event {
-            RuntimeEvent::AgentProcessDetected { agent, observed_at } => {
-                Some(Self::AgentProcessDetected {
-                    pane_id,
-                    agent,
-                    observed_at,
-                })
-            }
+            RuntimeEvent::OwnerObserved(observation) => Some(Self::OwnerObserved {
+                pane_id,
+                observation,
+            }),
             RuntimeEvent::StateChanged {
+                tenure: _,
                 agent,
                 detection,
-                process_exited,
                 observed_at,
             } => Some(Self::StateChanged {
                 pane_id,
                 agent,
                 detection,
-                process_exited,
+                process_exited: false,
                 observed_at,
             }),
             RuntimeEvent::TerminalCwdReported { cwd } => {
@@ -211,36 +208,12 @@ impl AppState {
     /// effective agent state.
     pub(crate) fn handle_state_event(&mut self, event: StateEvent) -> StateUpdate {
         match event {
-            StateEvent::AgentProcessDetected {
+            StateEvent::OwnerObserved {
                 pane_id,
-                agent,
-                observed_at,
-            } => self.update_terminal_state(pane_id, |terminal| {
-                let withdrawn_authority = terminal
-                    .ownership()
-                    .hook_authority()
-                    .filter(|authority| authority.origin.agent() != agent)
-                    .map(|authority| authority.origin);
-                let mutation = terminal
-                    .ownership_mut()
-                    .set_detected_agent_process_at(agent, observed_at);
-                if let Some(origin) = withdrawn_authority
-                    && terminal
-                        .ownership()
-                        .hook_authority()
-                        .is_none_or(|current| current.origin != origin)
-                {
-                    shepr_platform::structured_log!(
-                        INFO, event = agent.authority, outcome = Changed,
-                        pane = %pane_id,
-                        previous_agent = %origin.agent(),
-                        detected_agent = %agent,
-                        source = %origin.source(),
-                        "screen detection withdrew hook authority after identifying another agent"
-                    );
-                }
-                Some(mutation)
-            }),
+                observation,
+            } => {
+                self.update_terminal_state(pane_id, |terminal| terminal.observe_owner(observation))
+            }
             StateEvent::StateChanged {
                 pane_id,
                 agent,
@@ -349,14 +322,15 @@ impl AppState {
                 .then(|| terminal.ownership().unchanged_effective_state_change());
             let has_agent = terminal.ownership().effective_agent().is_some();
             let left = had_agent && !has_agent;
-            if left {
+            let replaced = has_agent && mutation.as_ref().is_some_and(|m| m.agent_released);
+            if left || replaced {
                 terminal.set_agent_label(None);
             }
             let kind_changed = saved_kind != terminal.agent_for_persistence();
             (
                 mutation,
                 unchanged_change,
-                !had_agent && has_agent,
+                (!had_agent && has_agent) || replaced,
                 left,
                 kind_changed,
             )

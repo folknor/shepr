@@ -10,9 +10,6 @@ use std::time::Duration;
 
 // Process probe scheduling: when the detector looks at the pane's process tree.
 
-/// Consecutive process misses required before dropping an identified agent;
-/// transient /proc gaps must not erase its state.
-pub(crate) const AGENT_MISS_CONFIRMATION_ATTEMPTS: u8 = 6;
 /// Recheck cadence for an already identified process, limiting probe work.
 pub(crate) const PROCESS_RECHECK_IDENTIFIED: Duration = Duration::from_secs(5);
 /// Recheck cadence for an unidentified process after acquisition settles.
@@ -67,7 +64,7 @@ pub(crate) const STABLE_VISIBLE_SIGNAL_REFRESH: Duration = Duration::from_millis
 /// Startup grace for the first agent signal while a launched shell settles.
 pub(crate) const AGENT_STARTUP_GRACE_WINDOW: Duration = Duration::from_secs(3);
 /// Time allowed after an AgentResume launch for an agent to appear before
-/// detection clears its seed. Fresh and ordinary restored shells have no hold.
+/// detection logs the absence. Fresh and ordinary restored shells have no hold.
 pub(crate) const AGENT_ABSENCE_STARTUP_HOLD: Duration = Duration::from_secs(30);
 
 // The pane terminal: detection reads, render pacing and scrollback scans.

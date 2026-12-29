@@ -501,9 +501,9 @@ async fn each_kind_of_change_sends_a_new_projection_through_its_real_path() {
     let working = server.app.from_pane_runtime(
         pane_id,
         shepr_mux::events::RuntimeEvent::StateChanged {
+            tenure: 0,
             agent: Some(shepr_agent::Agent::Pi),
             detection: shepr_detect::Detection::new(shepr_agent::AgentState::Working, false),
-            process_exited: false,
             observed_at: Instant::now(),
         },
     );
@@ -891,9 +891,9 @@ async fn unchanged_internal_events_leave_projection_and_sources_clean() {
         from_runtime(
             server,
             shepr_mux::events::RuntimeEvent::StateChanged {
+                tenure: 0,
                 agent: Some(shepr_agent::Agent::Codex),
                 detection: shepr_detect::Detection::new(shepr_agent::AgentState::Working, false),
-                process_exited: false,
                 observed_at: server.app.clock().now,
             },
         )

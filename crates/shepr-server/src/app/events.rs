@@ -8,10 +8,9 @@ use std::time::Instant;
 /// clipboard delivery stay at the App boundary, outside this type.
 #[derive(Debug)]
 pub(crate) enum StateEvent {
-    AgentProcessDetected {
+    OwnerObserved {
         pane_id: PaneId,
-        agent: Agent,
-        observed_at: Instant,
+        observation: shepr_mux::pane::OwnerObservation,
     },
     StateChanged {
         pane_id: PaneId,
@@ -325,6 +324,13 @@ impl App {
         // saved identity (its own, or one a detector release took just
         // before) marks the session dirty, so no older checkpoint can settle
         // this exit without it.
+        if let Some(observation) = self
+            .terminal_runtimes
+            .get(&pane_id)
+            .and_then(|r| r.owner_watch().latest_presence())
+        {
+            self.apply_runtime_state_event(pane_id, RuntimeEvent::OwnerObserved(observation));
+        }
         self.publish_pane_process_exit(pane_id, ending, death.ended_at);
         // This probe decides whether to checkpoint before removal is allowed.
         // The ending itself says whether it asks for one. The removal itself happens
@@ -377,6 +383,20 @@ impl App {
         }
     }
 
+    // A successor can already be established while its event waits for
+    // queue space. Only catch up to its presence. A later absence must
+    // still be resolved against the actual time and reason of pane death.
+    pub(super) fn reconcile_checkpoint_owners(&mut self) {
+        for (pane_id, observation) in self.terminal_runtimes.latest_presences() {
+            self.state.handle_state_event(StateEvent::OwnerObserved {
+                pane_id,
+                observation,
+            });
+        }
+        self.apply_lifecycle_authority_changes();
+        self.label_arrived_agents();
+    }
+
     fn apply_pane_event(&mut self, pane_id: PaneId, event: RuntimeEvent) -> bool {
         match event {
             // The headless server forwards a clipboard write to the clients;
@@ -387,20 +407,41 @@ impl App {
             RuntimeEvent::PaneLaunchSettled { settlement } => {
                 self.handle_pane_launch_settled(pane_id, settlement)
             }
-            event @ (RuntimeEvent::AgentProcessDetected { .. }
-            | RuntimeEvent::StateChanged { .. }) => {
+            event @ (RuntimeEvent::OwnerObserved(_) | RuntimeEvent::StateChanged { .. }) => {
                 // A detector tick can finish before the watcher publishes
                 // PaneDied. Once any observer decided the pane ended, or the
                 // child exited before its watcher records that decision, only
                 // the exit reason can decide whether to release the resume
-                // identity. Ignore queued detector updates, including the
-                // identity-clear tick following its process-exit report.
+                // identity. Checkpoints independently catch up to successors.
                 if self
                     .terminal_runtimes
                     .get(&pane_id)
                     .is_some_and(shepr_mux::pane::PaneRuntime::detector_observations_ended)
                 {
                     return false;
+                }
+                match &event {
+                    RuntimeEvent::OwnerObserved(o)
+                        if !self.runtime_generation_is_current(pane_id, o.runtime) =>
+                    {
+                        return false;
+                    }
+                    RuntimeEvent::StateChanged { tenure, .. } => {
+                        let applied = self
+                            .state
+                            .terminal(pane_id)
+                            .and_then(shepr_mux::terminal::TerminalState::owner_observation);
+                        let published = self
+                            .terminal_runtimes
+                            .get(&pane_id)
+                            .and_then(|r| r.owner_watch().current());
+                        if applied.map_or(0, |o| o.tenure) != *tenure
+                            || published.is_some_and(|o| o.tenure != *tenure)
+                        {
+                            return false;
+                        }
+                    }
+                    _ => {}
                 }
                 self.apply_runtime_state_event(pane_id, event)
             }
@@ -580,6 +621,37 @@ impl App {
 
     pub(crate) fn handle_internal_event(&mut self, ev: AppEvent) {
         let _ = self.handle_internal_event_with_view_change(ev);
+    }
+
+    pub(crate) fn test_owner_event(
+        &self,
+        pane_id: PaneId,
+        agent: Option<Agent>,
+        tenure: u64,
+        observed_at: Instant,
+    ) -> AppEvent {
+        let runtime = self.test_runtime(pane_id).generation();
+        RuntimeEvent::OwnerObserved(shepr_mux::pane::OwnerObservation {
+            runtime,
+            tenure,
+            revision: tenure,
+            observed_at,
+            owner: agent.map(|agent| shepr_detect::pane_owner::AgentProcess {
+                agent,
+                process: shepr_platform::ProcessInstance {
+                    pid: shepr_platform::Pid::new(42).expect("test pid"),
+                    start_ticks: tenure,
+                },
+            }),
+        })
+        .enveloped(pane_id, runtime)
+    }
+
+    pub(crate) fn test_owner_exit(&mut self, pane_id: PaneId, agent: Agent, now: Instant) {
+        for (owner, tenure) in [(Some(agent), 1), (None, 2)] {
+            let event = self.test_owner_event(pane_id, owner, tenure, now);
+            self.handle_internal_event(event);
+        }
     }
 
     /// The death of `pane_id` as its current test runtime reports it. Panics
@@ -763,6 +835,44 @@ mod runtime_generation_tests {
     }
 
     #[test]
+    fn a_return_after_a_lost_owner_event_rejects_old_screens_and_relabels_the_pane() {
+        let _env = IsolatedEnv::new();
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("return");
+        let pane_id = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        app.insert_idle_test_runtime(pane_id);
+        let now = app.clock.now;
+        let first = app.test_owner_event(pane_id, Some(Agent::Codex), 1, now);
+        app.handle_internal_event(first);
+        let terminal = app.state.terminal_mut(pane_id);
+        terminal.set_agent_label(Some(shepr_mux::Label::for_directory(std::path::Path::new(
+            "/old",
+        ))));
+        let mut back = terminal.owner_observation().expect("first owner");
+        back.revision = 3;
+        back.tenure = 3;
+        let event = app.from_pane_runtime(pane_id, RuntimeEvent::OwnerObserved(back));
+        app.handle_internal_event(event);
+        let late = app.test_owner_event(pane_id, Some(Agent::Claude), 2, now);
+        app.handle_internal_event(late);
+        let stale_screen = app.from_pane_runtime(
+            pane_id,
+            RuntimeEvent::StateChanged {
+                tenure: 1,
+                agent: Some(Agent::Codex),
+                detection: shepr_detect::Detection::Working,
+                observed_at: now,
+            },
+        );
+        app.handle_internal_event(stale_screen);
+        let terminal = app.state.terminal(pane_id).expect("pane");
+        assert_eq!(terminal.owner_observation(), Some(back));
+        assert_eq!(terminal.ownership().state(), AgentState::Unknown);
+        assert_ne!(terminal.agent_label(), Some("old"));
+    }
+
+    #[test]
     fn agent_release_before_shell_death_preserves_exit_checkpoint_identity() {
         let _env = IsolatedEnv::new();
         let mut app = App::new(&shepr_config::ServerConfig::default());
@@ -783,17 +893,8 @@ mod runtime_generation_tests {
             .ownership_mut()
             .set_detected_agent_process_at(shepr_agent::Agent::Codex, now);
         let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(20, 5, b"");
-        let generation = runtime.generation();
         app.insert_test_runtime(pane_id, runtime);
-        app.handle_internal_event(
-            RuntimeEvent::StateChanged {
-                agent: Some(shepr_agent::Agent::Codex),
-                detection: shepr_detect::Detection::new(shepr_agent::AgentState::Idle, false),
-                process_exited: true,
-                observed_at: now,
-            }
-            .enveloped(pane_id, generation),
-        );
+        app.test_owner_exit(pane_id, Agent::Codex, now);
         // The agent is released at once ...
         assert_eq!(
             app.state
@@ -936,9 +1037,9 @@ mod runtime_generation_tests {
         let state_changed = admit(
             &app,
             RuntimeEvent::StateChanged {
+                tenure: 0,
                 agent: Some(Agent::Codex),
                 detection: shepr_detect::Detection::new(AgentState::Working, false),
-                process_exited: false,
                 observed_at: app.clock.now,
             },
         );
@@ -1001,14 +1102,17 @@ mod runtime_generation_tests {
             RuntimeEvent::ClipboardWrite {
                 content: b"stale".to_vec(),
             },
-            RuntimeEvent::AgentProcessDetected {
-                agent: Agent::Codex,
+            RuntimeEvent::OwnerObserved(shepr_mux::pane::OwnerObservation {
+                runtime: stale,
+                revision: 1,
+                tenure: 0,
+                owner: None,
                 observed_at: app.clock.now,
-            },
+            }),
             RuntimeEvent::StateChanged {
+                tenure: 0,
                 agent: Some(Agent::Codex),
                 detection: shepr_detect::Detection::new(AgentState::Working, false),
-                process_exited: false,
                 observed_at: app.clock.now,
             },
             RuntimeEvent::TerminalCwdReported {

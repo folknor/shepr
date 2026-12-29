@@ -42,6 +42,12 @@ impl PaneRuntimeRegistry {
         self.runtimes.clear();
     }
 
+    pub fn latest_presences(&self) -> impl Iterator<Item = (PaneId, super::OwnerObservation)> + '_ {
+        self.runtimes
+            .iter()
+            .filter_map(|(&id, runtime)| Some((id, runtime.owner_watch().latest_presence()?)))
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &PaneRuntime> {
         self.runtimes.values()
     }

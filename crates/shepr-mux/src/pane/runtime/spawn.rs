@@ -483,6 +483,7 @@ impl PaneLauncher {
             Arc::clone(&exit_arbiter),
         );
 
+        let owner_watch = Arc::new(OwnerWatch::new(generation));
         let detect_reset_notify = Arc::new(Notify::new());
         let detector_gate_diagnostics = DetectorGateDiagnostics::default();
         let detect_handle = Some(super::detection_task::DetectionTask::spawn(
@@ -491,6 +492,7 @@ impl PaneLauncher {
             resume_identity,
             launch,
             super::detection_task::DetectionHandles {
+                owner_watch: Arc::clone(&owner_watch),
                 terminal: Arc::clone(&terminal),
                 child_liveness: Arc::clone(&child_liveness),
                 exit_arbiter: Arc::clone(&exit_arbiter),
@@ -505,6 +507,7 @@ impl PaneLauncher {
         ));
 
         Ok(PaneRuntime {
+            owner_watch,
             generation,
             pane_id,
             terminal,

@@ -64,6 +64,7 @@ use shepr_pty::actor::{
 // Read effects already form the timer's single weakly-held ownership bundle.
 pub struct PaneRuntime {
     generation: crate::events::RuntimeGeneration,
+    owner_watch: Arc<OwnerWatch>,
     pane_id: PaneId,
     terminal: Arc<PaneTerminal>,
     io: Box<dyn ChildIo>,
@@ -166,6 +167,10 @@ impl PaneRuntime {
         self.terminal.on_next_dirty_collection(hook);
     }
 
+    pub fn owner_watch(&self) -> &Arc<OwnerWatch> {
+        &self.owner_watch
+    }
+
     pub fn generation(&self) -> crate::events::RuntimeGeneration {
         self.generation
     }
@@ -201,8 +206,10 @@ impl PaneRuntime {
         let mut terminal = shepr_vt::Terminal::new(geometry, scrollback);
         terminal.write(screen);
         discard_initial_terminal_effects(&mut terminal);
+        let generation = crate::events::RuntimeGeneration::alloc();
         Self {
-            generation: crate::events::RuntimeGeneration::alloc(),
+            generation,
+            owner_watch: Arc::new(OwnerWatch::new(generation)),
             // Not installed under any layout pane, so it takes an id of its
             // own rather than one some real pane may hold.
             pane_id: PaneId::alloc(),
@@ -1822,8 +1829,10 @@ mod tests {
         terminal.write(b"\x1b[?1004h");
         let pane_id = shepr_test_fixtures::fixed_pane_id(1);
         let terminal = Arc::new(PaneTerminal::new(terminal));
+        let generation = crate::events::RuntimeGeneration::alloc();
         let runtime = PaneRuntime {
-            generation: crate::events::RuntimeGeneration::alloc(),
+            generation,
+            owner_watch: Arc::new(OwnerWatch::new(generation)),
             pane_id,
             terminal,
             io: Box::new(io),
@@ -1854,8 +1863,10 @@ mod tests {
         );
         let pane_id = shepr_test_fixtures::fixed_pane_id(1);
         let terminal = Arc::new(PaneTerminal::new(terminal));
+        let generation = crate::events::RuntimeGeneration::alloc();
         let runtime = PaneRuntime {
-            generation: crate::events::RuntimeGeneration::alloc(),
+            generation,
+            owner_watch: Arc::new(OwnerWatch::new(generation)),
             pane_id,
             terminal,
             io: Box::new(io),

@@ -4846,3 +4846,124 @@ fn process_exit_older_than_detector_presence_cannot_release_live_authority() {
     assert!(terminal.full_lifecycle_hook_authority_active());
     assert_eq!(current_session_ref(&terminal), Some(old));
 }
+
+#[test]
+fn one_ordered_change_admits_a_parked_relaunch_at_the_exit_instant() {
+    for (agent, old, new) in relaunch_rows() {
+        let now = Instant::now();
+        let mut ownership = running_agent_with_session(agent, &old, now);
+        let origin = ReportOrigin::official(agent).expect("official");
+        assert_eq!(
+            ownership.report_session_start_outcome_at(
+                &origin,
+                Some(new.clone()),
+                Some(10),
+                startup_source(),
+                now,
+            ),
+            HookOutcome::Parked
+        );
+        let change = ownership.change_owner(Some(agent), Some(agent), 2, false, now);
+        assert!(change.session_ref_changed);
+        assert_eq!(current_session_ref(&ownership), Some(new), "{agent}");
+        assert_eq!(ownership.effective_agent(), Some(agent));
+        assert!(ownership.checkpoint_candidate.is_none());
+    }
+}
+
+#[test]
+fn only_the_first_matching_owner_can_inherit_the_restore_seed() {
+    let now = Instant::now();
+    let session = PersistedAgentSession::new(
+        bundled_source("shepr:codex"),
+        shepr_agent::resume::AgentSessionRef::id("restored").expect("id"),
+    )
+    .expect("session");
+    for (agent, tenure, inherits) in [
+        (Agent::Codex, 1, true),
+        (Agent::Claude, 1, false),
+        (Agent::Codex, 3, false),
+    ] {
+        let mut ownership = AgentOwnership::new();
+        ownership.seed_restore(session.clone());
+        ownership.set_detected_state_with_screen_signals_at(
+            None,
+            AgentState::Unknown,
+            false,
+            false,
+            now,
+        );
+        assert_eq!(ownership.effective_agent(), None);
+        assert_eq!(ownership.persisted_agent_session(), Some(&session));
+        ownership.change_owner(None, Some(agent), tenure, tenure > 1, now);
+        assert_eq!(
+            ownership.persisted_agent_session(),
+            inherits.then_some(&session)
+        );
+        assert!(ownership.restore_seed.is_none());
+    }
+}
+
+#[test]
+fn a_successor_invalidates_the_candidate_even_if_its_exit_is_all_that_arrives() {
+    let now = Instant::now();
+    for (next, tenure, recover) in [
+        (None, 2, true),
+        (Some(Agent::Codex), 3, false),
+        (None, 4, false),
+    ] {
+        let mut ownership = AgentOwnership::new();
+        set_codex_hook_state(&mut ownership, AgentState::Working);
+        ownership.change_owner(Some(Agent::Codex), None, 2, false, now);
+        assert!(ownership.checkpoint_candidate.is_some());
+        if tenure > 2 {
+            ownership.change_owner(None, next, tenure, tenure > 3, now);
+        }
+        assert_eq!(
+            ownership.adopt_checkpoint_candidate_for_shutdown(now),
+            recover
+        );
+    }
+}
+
+#[test]
+fn first_presence_discards_foreign_early_sessions_even_after_a_later_hook() {
+    let start = Instant::now();
+    let probe = start + Duration::from_secs(1);
+    let later = probe + Duration::from_secs(1);
+    for report in [None, Some(start), Some(later)] {
+        for agent in [Agent::Claude, Agent::Codex] {
+            let mut ownership = AgentOwnership::new();
+            let session = shepr_agent::resume::AgentSessionRef::id("early").expect("id");
+            if let Some(at) = report {
+                ownership
+                    .set_hook_authority_at(
+                        "shepr:codex",
+                        AgentState::Working,
+                        Some(session.clone()),
+                        None,
+                        at,
+                    )
+                    .expect("early report");
+            } else {
+                ownership
+                    .set_agent_session_ref_at(
+                        ReportOrigin::official(Agent::Codex).expect("source"),
+                        Some(session.clone()),
+                        None,
+                        start,
+                    )
+                    .expect("early session");
+            }
+            assert_eq!(current_session_ref(&ownership), Some(session.clone()));
+            let expected = (agent == Agent::Codex).then_some(session);
+            ownership.change_owner(None, Some(agent), 1, false, probe);
+            assert_eq!(ownership.effective_agent(), Some(agent));
+            assert_eq!(current_session_ref(&ownership), expected);
+            ownership.set_detected_agent_process_at(agent, later);
+            assert_eq!(current_session_ref(&ownership), expected);
+            ownership.change_owner(Some(agent), None, 2, false, later);
+            assert_eq!(current_session_ref(&ownership), None);
+        }
+    }
+}

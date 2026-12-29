@@ -635,6 +635,7 @@ impl App {
                 exit_generation,
                 host,
             }) => {
+                self.reconcile_checkpoint_owners();
                 if self.state.take_session_dirty() {
                     self.session_saver.note_mutation(self.clock.now);
                 }
@@ -779,6 +780,7 @@ impl App {
             return Ok(None);
         }
 
+        self.reconcile_checkpoint_owners();
         let Some(job) = self.capture_final_session_save_job()? else {
             self.session_saver.autosave.clear();
             return Ok(None);
@@ -812,6 +814,7 @@ impl App {
         &mut self,
         signal_quit_at: Option<Instant>,
     ) -> Result<(), std::io::Error> {
+        self.reconcile_checkpoint_owners();
         if let Some(signaled_at) = signal_quit_at {
             self.state
                 .adopt_checkpoint_candidates_for_shutdown(signaled_at);
@@ -2091,7 +2094,7 @@ mod tests {
         use crate::app::*;
         use crate::limits::SESSION_SAVE_DEBOUNCE;
         use crate::test_support::*;
-        use shepr_agent::{Agent, AgentState};
+        use shepr_agent::Agent;
         use shepr_mux::workspace::Workspace;
 
         /// The pane's exit as its current runtime reports it.
@@ -2110,21 +2113,8 @@ mod tests {
             )
         }
 
-        /// The detector's exit report for the pane's agent, then its withdrawal,
-        /// as the pane's current runtime publishes them.
         fn release_agent(app: &mut App, pane_id: shepr_core::layout::PaneId) {
-            for (agent, process_exited) in [(Some(Agent::Claude), true), (None, false)] {
-                let event = app.from_pane_runtime(
-                    pane_id,
-                    shepr_mux::events::RuntimeEvent::StateChanged {
-                        agent,
-                        detection: shepr_detect::Detection::new(AgentState::Idle, false),
-                        process_exited,
-                        observed_at: app.clock.now,
-                    },
-                );
-                app.handle_internal_event(event);
-            }
+            app.test_owner_exit(pane_id, Agent::Claude, app.clock.now);
         }
 
         #[test]

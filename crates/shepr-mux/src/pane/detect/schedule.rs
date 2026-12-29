@@ -74,8 +74,8 @@ impl ProbeScheduleDecision {
 pub(super) struct ProbeFinding {
     pub(super) probed_process_group: Option<Pgid>,
     pub(super) identified_agent: Option<Agent>,
-    /// The detector's agent after it absorbed the probe.
-    pub(super) current_agent: Option<Agent>,
+    pub(super) uncertain: bool,
+    pub(super) changed: bool,
 }
 
 /// Owns when process probes run and how foreground/content activity opens an
@@ -87,6 +87,7 @@ pub(super) struct ProcessProbeScheduler {
     has_probe: bool,
     acquisition_started_at: Option<Instant>,
     last_content_change_at: Option<Instant>,
+    uncertainty_probed: bool,
 }
 
 impl ProcessProbeScheduler {
@@ -97,6 +98,7 @@ impl ProcessProbeScheduler {
             has_probe: false,
             acquisition_started_at: None,
             last_content_change_at: None,
+            uncertainty_probed: false,
         }
     }
 
@@ -111,14 +113,10 @@ impl ProcessProbeScheduler {
         foreground_group_changed(observed, self.last_foreground_group)
     }
 
-    /// Decides whether this tick probes. `agent` is the identity the detector
-    /// currently holds and `shell_clear_pending` says an exit still has to be
-    /// reported and withdrawn.
     pub(super) fn schedule(
         &self,
         tick: &TickContext,
         agent: Option<Agent>,
-        shell_clear_pending: bool,
     ) -> ProbeScheduleDecision {
         let group_changed = self.foreground_group_changed(tick.foreground_group);
         let elapsed_since_check = tick.now.duration_since(self.last_check);
@@ -137,7 +135,6 @@ impl ProcessProbeScheduler {
         });
 
         if !self.has_probe
-            && !shell_clear_pending
             && !group_changed
             && !acquisition_due
             && acquisition_age.is_some_and(|age| age <= PROCESS_ACQUISITION_WINDOW)
@@ -149,11 +146,10 @@ impl ProcessProbeScheduler {
 
         // Hook authority decides state arbitration, not process liveness. Keep
         // the safety cadence while an agent is identified or being reacquired.
-        let should_probe = if shell_clear_pending || acquisition_due {
+        let should_probe = if !self.has_probe || acquisition_due {
             true
         } else if agent.is_none() {
-            !self.has_probe
-                || group_changed
+            group_changed
                 || (tick.lifecycle_authority_active
                     && elapsed_since_check >= PROCESS_RECHECK_IDENTIFIED)
                 || elapsed_since_check >= PROCESS_RECHECK_UNIDENTIFIED
@@ -186,12 +182,20 @@ impl ProcessProbeScheduler {
     ) {
         self.last_foreground_group =
             process_group_for_change_tracking(tick.foreground_group, finding.probed_process_group);
-        if finding.identified_agent.is_some() {
+        // A busy build can alternate torn and complete reads indefinitely.
+        // Spend at most one uncertainty window per group and tenure.
+        if finding.changed || schedule.foreground_group_changed() {
+            self.uncertainty_probed = false;
+        }
+        if finding.uncertain && !self.uncertainty_probed {
+            self.uncertainty_probed = true;
+            self.acquisition_started_at = Some(tick.now);
+        } else if finding.identified_agent.is_some() && !finding.uncertain {
             self.acquisition_started_at = None;
             self.last_content_change_at = None;
-        } else if finding.current_agent.is_none()
-            && schedule.had_previous_probe()
-            && schedule.foreground_group_changed()
+        } else if finding.identified_agent.is_none()
+            && (finding.changed
+                || (schedule.had_previous_probe() && schedule.foreground_group_changed()))
         {
             self.acquisition_started_at = Some(tick.now);
         }
@@ -253,10 +257,9 @@ mod tests {
         agent: Option<Agent>,
         foreground_group: Option<Pgid>,
         lifecycle_authority_active: bool,
-        shell_clear_pending: bool,
     ) -> ProbeScheduleDecision {
         let tick = TickContext::new(now, foreground_group, 0, lifecycle_authority_active, false);
-        scheduler.schedule(&tick, agent, shell_clear_pending)
+        scheduler.schedule(&tick, agent)
     }
 
     #[test]
@@ -264,7 +267,7 @@ mod tests {
         let now = Instant::now();
         let initial = ProcessProbeScheduler::new(now);
         assert!(matches!(
-            decide(&initial, now, None, None, false, false),
+            decide(&initial, now, None, None, false),
             ProbeScheduleDecision::Probe {
                 had_previous_probe: false,
                 ..
@@ -283,7 +286,6 @@ mod tests {
                     None,
                     foreground_group,
                     false,
-                    false,
                 )
                 .should_probe()
             );
@@ -293,7 +295,6 @@ mod tests {
                     now + PROCESS_RECHECK_UNIDENTIFIED,
                     None,
                     foreground_group,
-                    false,
                     false,
                 )
                 .should_probe()
@@ -310,40 +311,12 @@ mod tests {
         let later = now + Duration::from_millis(300);
 
         assert!(matches!(
-            decide(
-                &scheduler,
-                later,
-                Some(Agent::Pi),
-                Some(pgid(42)),
-                true,
-                false
-            ),
+            decide(&scheduler, later, Some(Agent::Pi), Some(pgid(42)), true,),
             ProbeScheduleDecision::Skip {
                 foreground_group_changed: false
             }
         ));
-        assert!(
-            decide(
-                &scheduler,
-                later,
-                Some(Agent::Pi),
-                Some(pgid(43)),
-                true,
-                false
-            )
-            .should_probe()
-        );
-        assert!(
-            decide(
-                &scheduler,
-                later,
-                Some(Agent::Pi),
-                Some(pgid(42)),
-                true,
-                true
-            )
-            .should_probe()
-        );
+        assert!(decide(&scheduler, later, Some(Agent::Pi), Some(pgid(43)), true,).should_probe());
     }
 
     #[test]
@@ -359,7 +332,6 @@ mod tests {
                 Some(Agent::Pi),
                 None,
                 true,
-                false,
             )
             .should_probe()
         );
@@ -370,7 +342,6 @@ mod tests {
                 Some(Agent::Pi),
                 None,
                 true,
-                false,
             )
             .should_probe()
         );
@@ -390,7 +361,6 @@ mod tests {
                 Some(Agent::Pi),
                 Some(pgid(42)),
                 true,
-                false,
             )
             .should_probe()
         );
@@ -401,7 +371,6 @@ mod tests {
                 Some(Agent::Pi),
                 Some(pgid(42)),
                 true,
-                false,
             )
             .should_probe()
         );
@@ -415,7 +384,6 @@ mod tests {
                 None,
                 Some(pgid(42)),
                 true,
-                false,
             )
             .should_probe()
         );
@@ -426,7 +394,39 @@ mod tests {
                 None,
                 Some(pgid(42)),
                 true,
-                false,
+            )
+            .should_probe()
+        );
+    }
+
+    #[test]
+    fn alternating_partial_scans_cannot_extend_acquisition_in_one_group() {
+        let start = Instant::now();
+        let mut scheduler = ProcessProbeScheduler::new(start);
+        for index in 0..=8 {
+            let now = start + Duration::from_secs(index);
+            let tick = TickContext::new(now, Some(pgid(42)), 0, false, false);
+            let decision = scheduler.schedule(&tick, None);
+            scheduler.probe_started(now);
+            scheduler.probe_completed(
+                &tick,
+                decision,
+                ProbeFinding {
+                    probed_process_group: tick.foreground_group,
+                    identified_agent: None,
+                    uncertain: index % 2 == 0,
+                    changed: false,
+                },
+            );
+            assert_eq!(scheduler.acquisition_started_at, Some(start));
+        }
+        assert!(
+            !decide(
+                &scheduler,
+                start + PROCESS_ACQUISITION_WINDOW + PROCESS_ACQUISITION_SLOW_RECHECK,
+                None,
+                Some(pgid(42)),
+                false
             )
             .should_probe()
         );
@@ -445,7 +445,6 @@ mod tests {
                 None,
                 None,
                 false,
-                false,
             )
             .should_probe()
         );
@@ -455,7 +454,6 @@ mod tests {
                 now + PROCESS_ACQUISITION_FAST_RECHECK,
                 None,
                 None,
-                false,
                 false,
             )
             .should_probe()
@@ -468,7 +466,6 @@ mod tests {
                 None,
                 None,
                 false,
-                false,
             )
             .should_probe()
         );
@@ -478,7 +475,6 @@ mod tests {
                 now + PROCESS_ACQUISITION_SLOW_RECHECK,
                 None,
                 None,
-                false,
                 false,
             )
             .should_probe()

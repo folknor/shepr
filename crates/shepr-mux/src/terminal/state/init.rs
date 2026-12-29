@@ -13,6 +13,7 @@ impl TerminalState {
             manual_label: None,
             agent_label: None,
             ownership: AgentOwnership::new(),
+            owner_observation: None,
             agent_resume: AgentResumeState::None,
             start_failure: None,
         }

@@ -274,6 +274,8 @@ pub struct AgentOwnership {
     // These pane-wide output slots are written by source machine effects;
     // per-source copies would create competing owners and equality invariants.
     hook_authority: Option<HookAuthority>,
+    // A restore choice is durable but supplies no process evidence.
+    restore_seed: Option<shepr_agent::resume::PersistedAgentSession>,
     persisted_agent_session: Option<shepr_agent::resume::PersistedAgentSession>,
     // Sequence numbers, release gates and retired identities belong to one
     // integration source.

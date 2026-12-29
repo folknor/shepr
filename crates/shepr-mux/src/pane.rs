@@ -10,6 +10,8 @@ mod launch_status;
 mod logging;
 mod osc7;
 mod osc_debug;
+mod owner;
+pub use owner::{OwnerObservation, OwnerWatch};
 mod process_probe;
 mod runtime;
 mod runtime_registry;

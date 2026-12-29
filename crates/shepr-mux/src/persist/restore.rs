@@ -348,9 +348,7 @@ fn restore_workspace(
         if let Some(session) = &saved.agent_session {
             let plan = session.resume_plan();
             if resumed_agent_sessions.insert(plan.key().clone()) {
-                terminal
-                    .ownership_mut()
-                    .set_persisted_agent_session(session.clone());
+                terminal.ownership_mut().seed_restore(session.clone());
                 return terminal.with_pending_agent_resume_plan(plan);
             }
             // Never offer the same conversation twice, even in different workspaces.

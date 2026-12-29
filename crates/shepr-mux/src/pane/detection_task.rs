@@ -6,15 +6,14 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
+use super::OwnerWatch;
 use super::detect::{
     DetectorGateDiagnostics, DetectorState, ResumeDetectionIdentity, StateChangedUpdate, Step,
-    Tick, TickContext, TickOutput, publish_agent_process_detected_event,
-    publish_state_changed_event,
+    Tick, TickContext, TickOutput, publish_owner_event, publish_state_changed_event,
 };
 use super::exit_arbiter::PaneExitArbiter;
 use super::launch::LaunchKind;
 use super::launch_status::LaunchWatch;
-use super::process_probe::probe_foreground_process;
 use super::teardown::ChildLiveness;
 use super::terminal::PaneTerminal;
 use crate::events::EventSender;
@@ -24,6 +23,7 @@ use shepr_platform::Pid;
 
 /// Handles moved together between the async loop and its blocking tick.
 pub(super) struct DetectionHandles {
+    pub(super) owner_watch: Arc<OwnerWatch>,
     pub(super) terminal: Arc<PaneTerminal>,
     pub(super) child_liveness: Arc<ChildLiveness>,
     /// The pane's ending, once decided, stops detection: see `live`.
@@ -110,7 +110,7 @@ impl DetectionTask {
             // The blocking tick owns the detector, so a panic loses it; keep
             // what a failed tick needs to publish.
             let events = self.handles.events.clone();
-            let last_agent = self.detector.current_agent();
+            let watch = Arc::clone(&self.handles.owner_watch);
             let (task, output) = match self.blocking_tick().await {
                 Ok(result) => result,
                 Err(error) if error.is_panic() => {
@@ -122,6 +122,11 @@ impl DetectionTask {
                     // agent and its session. A panic that poisoned the
                     // terminal core already ends the pane: the PTY actor
                     // checks the core on every loop (`core_broken`).
+                    let current = watch.current();
+                    let last_agent = current.and_then(|o| o.owner).map(|o| o.agent);
+                    if let Some(observation) = current {
+                        publish_owner_event(events.clone(), observation).await;
+                    }
                     shepr_platform::structured_log!(
                         ERROR, event = agent.detection, outcome = Panicked,
                         pane = %pane_id,
@@ -135,7 +140,7 @@ impl DetectionTask {
                         StateChangedUpdate {
                             agent: last_agent,
                             detection: shepr_detect::Detection::Unknown,
-                            process_exited: false,
+                            tenure: current.map_or(0, |o| o.tenure),
                             // clock-io-ok: a failed worker withdraws evidence at this boundary.
                             observed_at: Instant::now(),
                         },
@@ -147,16 +152,14 @@ impl DetectionTask {
                 Err(_) => return,
             };
             self = task;
-            let Some((now, mut output)) = output else {
+            let Some(mut output) = output else {
                 return;
             };
             self.next_wake = output.next_wake;
             // Queue capacity is awaited outside the blocking pool. Preserve
             // process-before-state publication and never overlap pane ticks.
-            if let Some(change) = output.process_change.take()
-                && let Some(agent) = change.process_detected
-            {
-                publish_agent_process_detected_event(self.handles.events.clone(), agent, now).await;
+            if let Some(change) = output.process_change.take() {
+                publish_owner_event(self.handles.events.clone(), change.observation).await;
             }
             if let Some(update) = output.state_changed {
                 publish_state_changed_event(self.handles.events.clone(), update).await;
@@ -164,9 +167,7 @@ impl DetectionTask {
         }
     }
 
-    async fn blocking_tick(
-        mut self,
-    ) -> Result<(Self, Option<(Instant, TickOutput)>), tokio::task::JoinError> {
+    async fn blocking_tick(mut self) -> Result<(Self, Option<TickOutput>), tokio::task::JoinError> {
         // One process-wide cap (`DETECTOR_TICK_CONCURRENCY`, which says why
         // it is large) over ticks a pane already runs one at a time. Acquire
         // before spawning, and retain the permit in the job: aborting its
@@ -178,7 +179,7 @@ impl DetectionTask {
             let _permit = permit;
             // clock-io-ok: stamp before probing, never after a potentially stalled read.
             let now = Instant::now();
-            let output = self.tick(now).map(|output| (now, output));
+            let output = self.tick(now);
             self.handles
                 .detector_gate_diagnostics
                 .update(&self.detector);
@@ -222,6 +223,13 @@ impl DetectionTask {
             return None;
         }
         let lifecycle_authority_active = self.handles.lifecycle_authority.load(Ordering::Acquire);
+        let watch = Arc::clone(&self.handles.owner_watch);
+        if watch
+            .current()
+            .is_some_and(|o| o.tenure != self.detector.tenure)
+        {
+            self.detector.reset();
+        }
         let tick = TickContext::new(
             now,
             foreground_pgid,
@@ -234,36 +242,37 @@ impl DetectionTask {
             Tick::Done(output) => Step::Done(output),
             Tick::NeedsScreen(screen) => Step::NeedsScreen(screen),
             Tick::NeedsProbe(probe_tick) => {
-                let probe = probe_foreground_process(
-                    pid,
-                    foreground_pgid,
-                    self.detector.identified_process(),
-                );
-                if !self.live(pid) {
-                    return None;
-                }
-                let (change, step) = probe_tick.resume(&mut self.detector, &probe);
-                process_change = Some(change);
+                let Some(probe) = watch.try_probe() else {
+                    // Leave the scheduler untouched so a busy probe is due again.
+                    return Some(TickOutput {
+                        process_change: None,
+                        state_changed: None,
+                        next_wake: self.detector.tick_interval(now, theme_restore_candidate),
+                    });
+                };
+                // clock-io-ok: one stamp under the probe lock orders the whole tick.
+                let now = Instant::now();
+                let probe = probe.detect(pid, now, || self.live(pid))?;
+                let (change, step) = probe_tick.resume(&mut self.detector, probe);
+                process_change = change;
                 step
             }
         };
         if let Some(change) = &process_change {
-            if change.should_clear_osc_evidence {
+            if change.previous_agent.is_some() {
                 // Drops retained OSC evidence after the detector confirms a
                 // transition away from an identified agent.
                 self.handles.terminal.clear_agent_osc_state();
             }
-            if change.agent_changed {
-                shepr_platform::structured_log!(
-                    INFO, event = agent.identity, outcome = Changed,
-                    pane = %self.pane_id,
-                    previous_agent = ?change.previous_agent,
-                    agent = ?change.agent,
-                    process = ?change.process_name,
-                    pgid = ?change.process_group_id,
-                    "agent changed"
-                );
-            }
+            shepr_platform::structured_log!(
+                INFO, event = agent.identity, outcome = Changed,
+                pane = %self.pane_id,
+                previous_agent = ?change.previous_agent,
+                agent = ?change.agent,
+                process = ?change.process_name,
+                pgid = ?change.process_group_id,
+                "agent changed"
+            );
         }
         if !self.live(pid) {
             return None;
@@ -314,6 +323,7 @@ mod tests {
         DetectionTask {
             pane_id: shepr_test_fixtures::fixed_pane_id(1),
             handles: DetectionHandles {
+                owner_watch: Arc::new(OwnerWatch::new(crate::events::RuntimeGeneration::alloc())),
                 terminal: Arc::new(PaneTerminal::new(shepr_vt::Terminal::new(
                     shepr_core::geometry::PaneGeometry::cells_only(80, 24),
                     shepr_core::scrollback::ScrollbackBudget::new(0),
@@ -375,6 +385,20 @@ mod tests {
             async_worker_ran_while_core_was_held,
             "async worker should run while detector waits for the terminal core"
         );
+    }
+
+    #[test]
+    fn a_busy_probe_leaves_the_initial_observation_due() {
+        let mut task = task();
+        let watch = Arc::clone(&task.handles.owner_watch);
+        let guard = watch.try_probe().expect("free");
+        let now = Instant::now();
+        let deferred = task.tick(now).expect("deferred");
+        assert!(deferred.process_change.is_none());
+        assert!(watch.current().is_none());
+        drop(guard);
+        task.tick(now).expect("next tick");
+        assert_eq!(watch.current().expect("probed").revision, 1);
     }
 
     #[test]

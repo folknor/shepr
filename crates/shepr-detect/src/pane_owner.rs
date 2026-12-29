@@ -81,8 +81,10 @@ pub struct Evidence {
 
 /// Run off the event loop. The caller owns runtime and peer lifetime checks.
 pub fn observe(root: Pid, held: Option<AgentProcess>, peer: Option<ProcessInstance>) -> Evidence {
-    Evidence {
+    use process_lines::Discovery;
+    let collect = |discovery| Evidence {
         lines: process_lines::collect(
+            discovery,
             root,
             held.map(|h| h.process.pid),
             peer.map(|p| p.pid),
@@ -90,6 +92,14 @@ pub fn observe(root: Pid, held: Option<AgentProcess>, peer: Option<ProcessInstan
         ),
         held,
         peer,
+    };
+    // A recognised leader wins unless a different held agent can
+    // still qualify through another member. Never infer absence here.
+    let quick = collect(Discovery::Leader);
+    if quick.leader_decides() {
+        quick
+    } else {
+        collect(Discovery::Tree)
     }
 }
 
@@ -143,6 +153,21 @@ fn outer<'a>(line: impl Iterator<Item = &'a Recognition>) -> Owner<'a> {
 }
 
 impl Evidence {
+    fn leader_decides(&self) -> bool {
+        let Some(group) = self.foreground() else {
+            return true;
+        };
+        let Some(Ok(leader)) = self.lines.members.get(&group.leader_pid()) else {
+            return false;
+        };
+        if leader.group != group || !matches!(leader.value, Recognition::Agent(_)) {
+            return false;
+        }
+        let resolution = self.resolve();
+        matches!(resolution.owner, Owner::Agent(c) if Some(c.identity) == self.held
+            || !matches!(resolution.held, Some(Held::Qualifies | Held::Undecided)))
+    }
+
     pub fn foreground(&self) -> Option<shepr_platform::Pgid> {
         self.lines.foreground
     }

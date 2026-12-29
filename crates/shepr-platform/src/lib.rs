@@ -69,9 +69,8 @@ pub use proc_environ::{
 };
 pub use proc_tree::lines as process_lines;
 pub use proc_tree::{
-    ForegroundJob, ForegroundProcess, ForegroundScan, background_processes,
-    foreground_group_leader_job, foreground_job, foreground_process_group_id, process_cwd,
-    process_facts, scan_foreground_job,
+    ForegroundJob, ForegroundProcess, ForegroundScan, foreground_group_leader_job, foreground_job,
+    foreground_process_group_id, process_cwd, process_facts, scan_foreground_job,
 };
 pub use process::{
     Pgid, Pid, ProcStat, ProcState, ProcessHandle, SessionId, SessionScan, Signal, limit_worker,

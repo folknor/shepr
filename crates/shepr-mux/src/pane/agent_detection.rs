@@ -31,15 +31,13 @@ impl PendingIdleConfirmation {
         previous: Detection,
         next: Detection,
         agent_changed: bool,
-        process_exited: bool,
         now: std::time::Instant,
     ) -> bool {
         let is_working_to_presented_idle = previous.state() == AgentState::Working
             && next.state().presentation_state() == PresentedAgentState::Idle
             && !next.visible_idle()
             && !next.visible_blocker()
-            && !agent_changed
-            && !process_exited;
+            && !agent_changed;
 
         if !is_working_to_presented_idle {
             self.clear();
@@ -78,7 +76,7 @@ pub(super) fn should_skip_idle_screen_scan(input: DetectionScreenReadInput) -> b
     let stable_state = input.state == AgentState::Idle
         || (input.state == AgentState::Unknown
             && input.agent.is_some_and(screen_unknown_is_stable));
-    if !stable_state || input.pending_idle_active || input.agent_changed || input.process_exited {
+    if !stable_state || input.pending_idle_active || input.agent_changed {
         return false;
     }
 
@@ -97,7 +95,6 @@ pub(super) struct DetectionScreenReadInput {
     pub(super) agent: Option<Agent>,
     pub(super) pending_idle_active: bool,
     pub(super) agent_changed: bool,
-    pub(super) process_exited: bool,
     pub(super) current_detection_content_seq: u64,
     pub(super) last_screen_scan_detection_content_seq: Option<u64>,
 }
@@ -116,12 +113,10 @@ pub(super) fn should_publish_detection_update(
     previous: Detection,
     next: Detection,
     agent_changed: bool,
-    process_exited: bool,
     stable_visible_signal_refresh_due: bool,
 ) -> bool {
     next != previous
         || agent_changed
-        || process_exited
         || (stable_visible_signal_refresh_due
             && next.visible_blocker()
             && previous.visible_blocker())
@@ -144,10 +139,7 @@ pub(super) fn stable_visible_signal_refresh_due(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DetectionPublishDecision {
     NoPublish,
-    Publish {
-        detection: Detection,
-        process_exited: bool,
-    },
+    Publish { detection: Detection },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,7 +147,6 @@ pub(super) struct ScreenDetectionPublishInput {
     pub(super) previous: Option<Detection>,
     pub(super) last_visible_signal_refresh: Option<std::time::Instant>,
     pub(super) screen_detection: Detection,
-    pub(super) process_exited: bool,
     pub(super) agent_changed: bool,
     pub(super) now: std::time::Instant,
 }
@@ -169,14 +160,12 @@ pub(super) fn decide_screen_detection_publish(
         pending_idle.clear();
         return DetectionPublishDecision::Publish {
             detection: next_publish,
-            process_exited: input.process_exited,
         };
     };
     if pending_idle.should_hold_working_to_idle(
         previous_publish,
         next_publish,
         input.agent_changed,
-        input.process_exited,
         input.now,
     ) {
         return DetectionPublishDecision::NoPublish;
@@ -192,12 +181,10 @@ pub(super) fn decide_screen_detection_publish(
         previous_publish,
         next_publish,
         input.agent_changed,
-        input.process_exited,
         stable_refresh_due,
     ) {
         DetectionPublishDecision::Publish {
             detection: next_publish,
-            process_exited: input.process_exited,
         }
     } else {
         DetectionPublishDecision::NoPublish
@@ -207,18 +194,9 @@ pub(super) fn decide_screen_detection_publish(
 /// Whether this tick's "no agent" report is held back. A resumed pane's detector
 /// starts out believing nothing runs, and its first screen read would report
 /// that (a differing state always publishes). For a fresh pane that report
-/// changes nothing: the terminal already has no agent. It matters only
-/// where the terminal already names an agent the detector has not seen yet,
-/// which is a restored pane whose resume command was just typed:
-/// `restored_terminal` seeds the resumed agent as detected so the sidebar
-/// shows it, and withdrawing that seed while the shell is still starting up
-/// makes the agent drop out of the sidebar until its process is identified.
-///
-/// So until `hold_until` passes, an absent agent is not reported. The hold
-/// ends for good as soon as an agent is identified (from then on the
-/// detector's own view is the truth) or once it expires, after which a pane
-/// whose resume never produced the agent reports the absence as usual and
-/// the seed goes.
+/// changes nothing. During resume the saved identity is a seed only.
+/// Delay the initial absence diagnostic while the command starts up.
+/// Expiry does not establish whether the agent accepted the session.
 pub(super) fn withhold_agent_absence(
     agent: Option<Agent>,
     hold_until: &mut Option<std::time::Instant>,
@@ -239,12 +217,7 @@ pub(super) fn detection_update_for_publish_with_osc(
     content: &str,
     osc_title: Option<&str>,
     osc_progress: Option<&str>,
-    process_exited: bool,
 ) -> Option<Detection> {
-    if process_exited {
-        return Some(Detection::Idle { visible: true });
-    }
-
     // Screen text has no indication of which rows came from the current
     // process. If restore seeds saved rows into the active screen, its caller
     // must preserve that provenance before state matching.
@@ -277,7 +250,6 @@ mod tests {
             previous: Some(Detection::new(current_state, false)),
             last_visible_signal_refresh: None,
             screen_detection,
-            process_exited: false,
             agent_changed: false,
             now,
         }
@@ -289,7 +261,6 @@ mod tests {
             agent: Some(Agent::Codex),
             pending_idle_active: false,
             agent_changed: false,
-            process_exited: false,
             current_detection_content_seq: current_seq,
             last_screen_scan_detection_content_seq: Some(10),
         }
@@ -416,13 +387,6 @@ mod tests {
         );
 
         let mut input = screen_read_input(AgentState::Idle, 10);
-        input.process_exited = true;
-        assert_eq!(
-            decide_detection_screen_read(input),
-            DetectionScreenReadDecision::Read
-        );
-
-        let mut input = screen_read_input(AgentState::Idle, 10);
         input.agent = None;
         assert_eq!(
             decide_detection_screen_read(input),
@@ -442,18 +406,16 @@ mod tests {
         let next = publish_state(AgentState::Idle);
         let mut pending = PendingIdleConfirmation::default();
 
-        assert!(pending.should_hold_working_to_idle(previous, next, false, false, now));
+        assert!(pending.should_hold_working_to_idle(previous, next, false, now));
         assert!(pending.should_hold_working_to_idle(
             previous,
             next,
-            false,
             false,
             now + AGENT_PENDING_IDLE_RECHECK
         ));
         assert!(!pending.should_hold_working_to_idle(
             previous,
             next,
-            false,
             false,
             now + AGENT_PENDING_IDLE_RECHECK * 2
         ));
@@ -466,18 +428,16 @@ mod tests {
         let next = publish_state(AgentState::Unknown);
         let mut pending = PendingIdleConfirmation::default();
 
-        assert!(pending.should_hold_working_to_idle(previous, next, false, false, now));
+        assert!(pending.should_hold_working_to_idle(previous, next, false, now));
         assert!(pending.should_hold_working_to_idle(
             previous,
             next,
-            false,
             false,
             now + AGENT_PENDING_IDLE_RECHECK
         ));
         assert!(!pending.should_hold_working_to_idle(
             previous,
             next,
-            false,
             false,
             now + AGENT_PENDING_IDLE_RECHECK * 2
         ));
@@ -490,7 +450,7 @@ mod tests {
         let next = Detection::Idle { visible: true };
         let mut pending = PendingIdleConfirmation::default();
 
-        assert!(!pending.should_hold_working_to_idle(previous, next, false, false, now));
+        assert!(!pending.should_hold_working_to_idle(previous, next, false, now));
     }
 
     #[test]
@@ -503,7 +463,6 @@ mod tests {
             decide_screen_detection_publish(input, &mut pending_idle),
             DetectionPublishDecision::Publish {
                 detection: Detection::Unknown,
-                process_exited: false,
             }
         );
         input.previous = Some(Detection::Unknown);
@@ -526,7 +485,6 @@ mod tests {
             ),
             DetectionPublishDecision::Publish {
                 detection: Detection::Blocked { visible: true },
-                process_exited: false,
             }
         );
     }
@@ -543,7 +501,6 @@ mod tests {
             ),
             DetectionPublishDecision::Publish {
                 detection: Detection::Working,
-                process_exited: false,
             }
         );
     }
@@ -560,7 +517,6 @@ mod tests {
             ),
             DetectionPublishDecision::Publish {
                 detection: Detection::Idle { visible: true },
-                process_exited: false,
             }
         );
     }

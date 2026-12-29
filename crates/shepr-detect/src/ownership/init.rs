@@ -9,6 +9,7 @@ impl AgentOwnership {
             fallback_observed_at: None,
             detector_observed_at: None,
             hook_authority: None,
+            restore_seed: None,
             persisted_agent_session: None,
             hook_sources: HashMap::new(),
             state: AgentState::Unknown,

@@ -262,11 +262,44 @@ pub struct TerminalState {
     /// the agent arrives and cleared when it leaves. Derived, so never saved.
     agent_label: Option<Label>,
     ownership: AgentOwnership,
+    owner_observation: Option<crate::pane::OwnerObservation>,
     agent_resume: AgentResumeState,
     start_failure: Option<PaneStartFailure>,
 }
 
 impl TerminalState {
+    pub fn owner_observation(&self) -> Option<crate::pane::OwnerObservation> {
+        self.owner_observation
+    }
+
+    /// Runtime admission precedes this reducer. Revisions order evidence
+    /// within the runtime. A tenure boundary survives missing intermediate
+    /// events, including a return to the very same process.
+    pub fn observe_owner(
+        &mut self,
+        observation: crate::pane::OwnerObservation,
+    ) -> Option<shepr_detect::ownership::AgentOwnershipMutation> {
+        let previous = self
+            .owner_observation
+            .filter(|o| o.runtime == observation.runtime);
+        if previous.is_some_and(|o| o.revision >= observation.revision) {
+            return None;
+        }
+        let old_tenure = previous.map_or(0, |o| o.tenure);
+        let old_owner = self.owner_observation.and_then(|o| o.owner);
+        self.owner_observation = Some(observation);
+        if old_tenure == observation.tenure && previous.is_some() {
+            return None;
+        }
+        Some(self.ownership.change_owner(
+            old_owner.map(|o| o.agent),
+            observation.owner.map(|o| o.agent),
+            observation.tenure,
+            observation.tenure > old_tenure + 1,
+            observation.observed_at,
+        ))
+    }
+
     pub fn ownership(&self) -> &AgentOwnership {
         &self.ownership
     }

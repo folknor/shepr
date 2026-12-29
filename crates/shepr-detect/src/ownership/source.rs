@@ -57,11 +57,20 @@ impl AgentOwnership {
                     AuthorityEffect::Clear => self.hook_authority = None,
                     AuthorityEffect::Set(authority) => self.hook_authority = Some(authority),
                 }
+                if persisted.is_some()
+                    || self
+                        .hook_authority
+                        .as_ref()
+                        .is_some_and(|h| h.session_ref.is_some())
+                {
+                    self.restore_seed = None;
+                }
                 self.persisted_agent_session = persisted;
             }
             HookSourceEffects::ProcessObserved(Some((session, pending))) => {
                 self.checkpoint_candidate = None;
                 self.resolve_parked_hook_report(session.source());
+                self.restore_seed = None;
                 self.persisted_agent_session = Some(session);
                 if let Some(pending) = pending {
                     self.hook_authority = Some(pending.authority);
@@ -1023,8 +1032,7 @@ impl AgentOwnership {
     }
 
     fn persisted_agent_session_matches(&self, origin: &ReportOrigin) -> bool {
-        self.persisted_agent_session
-            .as_ref()
+        self.persisted_agent_session()
             .is_some_and(|session| origin.owns(session))
     }
 
@@ -1095,8 +1103,7 @@ impl AgentOwnership {
             .filter(|authority| &authority.origin == origin)
             .and_then(|authority| authority.session_ref.as_ref())
             .or_else(|| {
-                self.persisted_agent_session
-                    .as_ref()
+                self.persisted_agent_session()
                     .filter(|session| origin.owns(session))
                     .map(shepr_agent::resume::PersistedAgentSession::session_ref)
             });
@@ -1135,8 +1142,7 @@ impl AgentOwnership {
             return FullLifecycleHookReportRoute::Ignore(HookRejection::OutOfOrder);
         }
         let previous_session_ref = self
-            .persisted_agent_session
-            .as_ref()
+            .persisted_agent_session()
             .filter(|session| origin.owns(session))
             .map(|session| session.session_ref().clone());
         let pending = PendingFullLifecycleHookReport {
@@ -1206,9 +1212,8 @@ impl AgentOwnership {
         // promoted or expired, by the observation that brings the agent back,
         // which arrives here either as a changed detected agent or, after a
         // recorded exit, with no previous agent (`transition_detection`'s
-        // replacement case). An observation stamped at the recorded exit's
-        // own instant cannot be presence: a detector tick reports an exit or
-        // presence, never both.
+        // replacement case). An ordered ownership change can also establish a
+        // successor at the exact instant of the exit.
         //
         // `transition_detection` skips this call for the observations a
         // governing full-lifecycle hook overrides, but those never move the

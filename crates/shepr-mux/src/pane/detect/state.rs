@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::probe::{AgentDetectionPresence, AgentExitPhase, AgentProcessChange};
+use super::probe::AgentProcessChange;
 use super::publish::{ScreenDetectionCacheEntry, ScreenStep, StateChangedUpdate};
 use super::schedule::{ProbeScheduleDecision, ProcessProbeScheduler};
 use crate::limits::{
@@ -19,7 +19,7 @@ use crate::limits::{
 };
 use crate::pane::agent_detection::PendingIdleConfirmation;
 use crate::pane::launch::LaunchKind;
-use crate::pane::process_probe::ProcessProbeResult;
+use crate::pane::owner::ProbeResult;
 use crate::pane::terminal::AgentDetectionInputs;
 use shepr_agent::Agent;
 use shepr_agent::resume::AgentSessionRefKind;
@@ -180,11 +180,13 @@ impl ProbeTick {
     pub(in crate::pane) fn resume(
         self,
         detector: &mut DetectorState,
-        probe: &ProcessProbeResult,
-    ) -> (AgentProcessChange, Step) {
+        probe: ProbeResult,
+    ) -> (Option<AgentProcessChange>, Step) {
         let mut tick = self.tick;
+        tick.now = probe.observation.observed_at;
+        detector.scheduler.probe_started(tick.now);
         let change = detector.observe_process_probe(&tick, probe, self.schedule);
-        tick.agent_changed = change.agent_changed;
+        tick.agent_changed = change.is_some();
         (change, detector.screen_step(tick))
     }
 }
@@ -210,12 +212,13 @@ impl ScreenTick {
 /// The detector's mutable state, independent of the PTY runtime and terminal.
 /// Its transitions can be exercised with fake times and process observations.
 pub(in crate::pane) struct DetectorState {
-    pub(super) agent_presence: AgentDetectionPresence,
+    pub(super) agent: Option<Agent>,
+    pub(in crate::pane) tenure: u64,
     pub(super) last_published: Option<Detection>,
     pub(super) last_visible_signal_refresh: Option<Instant>,
     pub(super) scheduler: ProcessProbeScheduler,
     pub(super) transient_color_recheck_until: Option<Instant>,
-    pub(super) exit_phase: AgentExitPhase,
+
     pub(super) last_screen_scan_detection_content_seq: Option<u64>,
     pub(super) last_screen_detection: Option<ScreenDetectionCacheEntry>,
     pub(super) agent_startup_grace_until: Option<Instant>,
@@ -231,12 +234,13 @@ impl DetectorState {
             LaunchKind::AgentResume => now.checked_add(AGENT_ABSENCE_STARTUP_HOLD),
         };
         Self {
-            agent_presence: AgentDetectionPresence::from_agent(None),
+            agent: None,
+            tenure: 0,
             last_published: None,
             last_visible_signal_refresh: None,
             scheduler: ProcessProbeScheduler::new(now),
             transient_color_recheck_until: None,
-            exit_phase: AgentExitPhase::Observing,
+
             last_screen_scan_detection_content_seq: None,
             last_screen_detection: None,
             agent_startup_grace_until: None,
@@ -265,7 +269,6 @@ impl DetectorState {
             self.note_foreground_group_change(&tick);
         }
         if schedule.should_probe() {
-            self.scheduler.probe_started(tick.now);
             return Tick::NeedsProbe(ProbeTick { tick, schedule });
         }
         match self.screen_step(tick) {
@@ -294,30 +297,14 @@ impl DetectorState {
     }
 
     pub(in crate::pane) fn current_agent(&self) -> Option<Agent> {
-        // The server must receive the exit against the identity that just
-        // passed miss confirmation, before the detector withdraws it.
-        self.exit_phase
-            .agent()
-            .or_else(|| self.agent_presence.current_agent())
-    }
-
-    /// The process incarnation the current agent identity was last recognized
-    /// from, which a probe looks for outside the foreground once the
-    /// foreground no longer shows an agent.
-    pub(in crate::pane) fn identified_process(&self) -> Option<shepr_platform::ProcessInstance> {
-        self.agent_presence.identified_process()
-    }
-
-    pub(super) fn process_exited(&self) -> bool {
-        matches!(self.exit_phase, AgentExitPhase::ReportOwed { .. })
+        self.agent
     }
 
     pub(super) fn schedule_process_probe(&self, tick: &TickContext) -> ProbeScheduleDecision {
-        self.scheduler
-            .schedule(tick, self.current_agent(), self.exit_phase.clear_pending())
+        self.scheduler.schedule(tick, self.current_agent())
     }
 
-    pub(super) fn tick_interval(
+    pub(in crate::pane) fn tick_interval(
         &mut self,
         now: Instant,
         theme_restore_candidate: bool,
@@ -349,16 +336,6 @@ impl DetectorState {
 
     pub(in crate::pane) fn reset(&mut self) {
         // Lifecycle authority resets screen evidence, not process evidence.
-        // Reset runs when full-lifecycle hook authority becomes active, which
-        // says nothing about whether the agent process is present: presence
-        // with its miss count, a confirmed exit still to report, and whether
-        // that exit was already reported all stay. Clearing them let the next
-        // probe of a shell foreground report the same disappearance again.
-        // The scheduler is reset only so the process is rechecked promptly.
-        // This makes reset itself replay-free, not every exit delivery
-        // idempotent: the background-hold path in `observe_process_probe`
-        // clears the exit bookkeeping without publishing a presence event, so
-        // the same agent can be reported gone again later.
         self.last_published = Some(Detection::Unknown);
         self.scheduler.reset();
         self.transient_color_recheck_until = None;
@@ -375,10 +352,7 @@ impl DetectorState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits::{
-        AGENT_MISS_CONFIRMATION_ATTEMPTS, AGENT_STARTUP_GRACE_WINDOW, PROCESS_RECHECK_IDENTIFIED,
-    };
-    use crate::pane::process_probe::ProcessProbeIdentity;
+    use crate::limits::AGENT_STARTUP_GRACE_WINDOW;
     use shepr_agent::AgentState;
 
     fn pgid(value: u32) -> Pgid {
@@ -389,22 +363,24 @@ mod tests {
         TickContext::new(now, Some(pgid(25)), 1, false, false)
     }
 
-    fn probe(agent: Option<Agent>) -> ProcessProbeResult {
-        ProcessProbeResult {
-            process_group_id: Pgid::new(25),
-            foreground_is_pane_shell: false,
-            previous_process: None,
-            background_agents: Vec::new(),
-            identity: agent.map_or(ProcessProbeIdentity::Unidentified, |agent| {
-                ProcessProbeIdentity::Agent {
+    fn probe(now: Instant, agent: Option<Agent>) -> ProbeResult {
+        ProbeResult {
+            observation: crate::pane::OwnerObservation {
+                runtime: crate::events::RuntimeGeneration::alloc(),
+                revision: 1,
+                tenure: u64::from(agent.is_some()),
+                observed_at: now,
+                owner: agent.map(|agent| shepr_detect::pane_owner::AgentProcess {
                     agent,
-                    process_name: "agent".into(),
                     process: shepr_platform::ProcessInstance {
                         pid: shepr_platform::Pid::new(100).expect("test pid"),
                         start_ticks: 1,
                     },
-                }
-            }),
+                }),
+            },
+            group: Pgid::new(25),
+            uncertain: false,
+            name: None,
         }
     }
 
@@ -455,7 +431,7 @@ mod tests {
         let now = Instant::now();
         let mut detector = DetectorState::new(now, LaunchKind::AgentResume);
         let token = needs_probe(detector.begin(tick(now)));
-        let (_change, step) = token.resume(&mut detector, &probe(None));
+        let (_change, step) = token.resume(&mut detector, probe(now, None));
         let held = step_done(step);
         assert!(held.state_changed.is_none());
         let deadline = now + AGENT_ABSENCE_STARTUP_HOLD;
@@ -463,7 +439,7 @@ mod tests {
         // deadline probes again; that probe still finds no agent and the
         // absence is published.
         let token = needs_probe(detector.begin(tick(deadline)));
-        let (_change, step) = token.resume(&mut detector, &probe(None));
+        let (_change, step) = token.resume(&mut detector, probe(deadline, None));
         let released = step_done(step);
         let update = released
             .state_changed
@@ -477,14 +453,18 @@ mod tests {
         let now = Instant::now();
         let mut detector = DetectorState::new(now, LaunchKind::Fresh);
         let token = needs_probe(detector.begin(tick(now)));
-        let (change, step) = token.resume(&mut detector, &probe(Some(Agent::Claude)));
-        assert_eq!(change.process_detected, Some(Agent::Claude));
+        let (change, step) = token.resume(&mut detector, probe(now, Some(Agent::Claude)));
+        assert_eq!(change.expect("arrival").agent, Some(Agent::Claude));
         let acquired = step_done(step);
         assert!(acquired.state_changed.is_none());
 
         let ready = now + AGENT_STARTUP_GRACE_WINDOW;
         let step = match detector.begin(tick(ready)) {
-            Tick::NeedsProbe(token) => token.resume(&mut detector, &probe(Some(Agent::Claude))).1,
+            Tick::NeedsProbe(token) => {
+                token
+                    .resume(&mut detector, probe(ready, Some(Agent::Claude)))
+                    .1
+            }
             Tick::NeedsScreen(screen) => Step::NeedsScreen(screen),
             Tick::Done(output) => Step::Done(output),
         };
@@ -519,7 +499,7 @@ mod tests {
     fn failed_screen_read_does_not_publish_empty_screen_evidence() {
         let now = Instant::now();
         let mut detector = DetectorState::new(now, LaunchKind::Fresh);
-        detector.agent_presence = AgentDetectionPresence::from_agent(Some(Agent::Claude));
+        detector.agent = Some(Agent::Claude);
         detector.last_published = Some(Detection::Working);
         detector.last_screen_scan_detection_content_seq = Some(1);
         detector.scheduler.probe_started(now);
@@ -540,71 +520,21 @@ mod tests {
     }
 
     #[test]
-    fn tick_confirmed_misses_publish_exit_before_identity_withdrawal() {
+    fn loss_in_the_same_group_opens_acquisition_even_under_hook_authority() {
         let now = Instant::now();
         let mut detector = DetectorState::new(now, LaunchKind::Fresh);
-        detector.agent_presence = AgentDetectionPresence::from_agent(Some(Agent::Pi));
-        for attempt in 1..=AGENT_MISS_CONFIRMATION_ATTEMPTS {
-            let at = now + PROCESS_RECHECK_IDENTIFIED * u32::from(attempt);
-            let token = needs_probe(detector.begin(tick(at)));
-            let (_change, step) = token.resume(&mut detector, &probe(None));
-            let output = match step {
-                Step::Done(output) => output,
-                Step::NeedsScreen(screen) => {
-                    screen.resume(&mut detector, Some(&Default::default()))
-                }
-            };
-            if attempt == AGENT_MISS_CONFIRMATION_ATTEMPTS {
-                let update = output.state_changed.expect("confirmed exit");
-                assert_eq!(update.agent, Some(Agent::Pi));
-                assert!(update.process_exited);
-                assert_eq!(update.detection.state(), AgentState::Idle);
-            } else {
-                assert!(
-                    output
-                        .state_changed
-                        .is_none_or(|update| !update.process_exited)
-                );
-            }
-        }
-        let at =
-            now + PROCESS_RECHECK_IDENTIFIED * (u32::from(AGENT_MISS_CONFIRMATION_ATTEMPTS) + 1);
-        let token = needs_probe(detector.begin(tick(at)));
-        let (_change, step) = token.resume(&mut detector, &probe(None));
-        let cleared = match step {
-            Step::Done(output) => output,
-            Step::NeedsScreen(screen) => screen.resume(&mut detector, Some(&Default::default())),
-        };
-        assert_eq!(detector.current_agent(), None);
-        assert_eq!(
-            cleared.state_changed.expect("withdraw identity").agent,
-            None
-        );
-    }
-
-    #[test]
-    fn reset_keeps_process_evidence_for_the_next_lifecycle_probe() {
-        let now = Instant::now();
-        let mut detector = DetectorState::new(now, LaunchKind::Fresh);
-        detector.agent_presence = AgentDetectionPresence::from_agent(Some(Agent::Claude));
-        detector.exit_phase = AgentExitPhase::ReportOwed {
-            agent: Agent::Claude,
-        };
-
+        let token = needs_probe(detector.begin(tick(now)));
+        token.resume(&mut detector, probe(now, Some(Agent::Claude)));
         detector.reset();
-
         assert_eq!(detector.current_agent(), Some(Agent::Claude));
-        // The exit still to report survives the reset.
-        assert_eq!(
-            detector.exit_phase,
-            AgentExitPhase::ReportOwed {
-                agent: Agent::Claude
-            }
-        );
-        assert!(detector.process_exited());
-        assert_eq!(detector.last_published, Some(Detection::Unknown));
-        let mut authority = TickContext::new(now, Some(pgid(42)), 1, true, false);
-        authority.lifecycle_authority_active = true;
-        assert!(detector.schedule_process_probe(&authority).should_probe());
+        let mut context = tick(now + crate::limits::PROCESS_RECHECK_IDENTIFIED);
+        context.lifecycle_authority_active = true;
+        let token = needs_probe(detector.begin(context));
+        let mut gone = probe(context.now, None);
+        gone.observation.tenure = 2;
+        let (change, _) = token.resume(&mut detector, gone);
+        assert_eq!(change.expect("release").agent, None);
+        context.now += PROCESS_RECHECK_NO_AGENT;
+        assert!(detector.schedule_process_probe(&context).should_probe());
     }
 }

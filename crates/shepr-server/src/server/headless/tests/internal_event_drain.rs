@@ -54,9 +54,9 @@ async fn full_internal_event_queue_eventually_applies_working_to_idle_transition
     let working = server.app.from_pane_runtime(
         pane_id,
         shepr_mux::events::RuntimeEvent::StateChanged {
+            tenure: 0,
             agent: Some(Agent::Pi),
             detection: shepr_detect::Detection::new(AgentState::Working, false),
-            process_exited: false,
             observed_at: now,
         },
     );
@@ -88,9 +88,9 @@ async fn full_internal_event_queue_eventually_applies_working_to_idle_transition
     let send = tx.send(server.app.from_pane_runtime(
         pane_id,
         shepr_mux::events::RuntimeEvent::StateChanged {
+            tenure: 0,
             agent: Some(Agent::Pi),
             detection: shepr_detect::Detection::new(AgentState::Idle, false),
-            process_exited: false,
             observed_at: now,
         },
     ));

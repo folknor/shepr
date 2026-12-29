@@ -101,8 +101,7 @@ impl AgentOwnership {
                 .filter(|authority| authority.origin == *origin)
                 .and_then(|authority| authority.session_ref.clone())
                 .or_else(|| {
-                    self.persisted_agent_session
-                        .as_ref()
+                    self.persisted_agent_session()
                         .filter(|session| origin.owns(session))
                         .map(|session| session.session_ref().clone())
                 });

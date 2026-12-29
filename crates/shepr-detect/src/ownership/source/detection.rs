@@ -24,13 +24,94 @@ impl AgentOwnership {
         process_exited: bool,
         now: Instant,
     ) -> AgentOwnershipMutation {
+        self.observe_detection(
+            agent,
+            fallback_state,
+            visible_blocker,
+            process_exited,
+            now,
+            false,
+        )
+    }
+
+    /// The caller has ordered this change by runtime and revision. Process
+    /// loss and replacement can share a timestamp, even for the same agent.
+    /// Keep screen watermarks out of that decision.
+    pub fn change_owner(
+        &mut self,
+        previous: Option<Agent>,
+        next: Option<Agent>,
+        tenure: u64,
+        skipped_successor: bool,
+        now: Instant,
+    ) -> AgentOwnershipMutation {
+        if self.pane_ended {
+            return AgentOwnershipMutation::default();
+        }
+        let before = self.current_session_identity_for_persistence();
+        let agent = self.effective_agent();
+        let state = self.state;
+        if let Some(old) = previous {
+            self.observe_detection(Some(old), AgentState::Idle, false, true, now, true);
+            self.detected_agent = None;
+        }
+        if next.is_some() || skipped_successor {
+            self.checkpoint_candidate = None;
+            if let Some(seed) = self.restore_seed.take()
+                && tenure == 1
+                && Some(seed.agent()) == next
+            {
+                self.persisted_agent_session = Some(seed);
+            }
+        }
+        if let Some(new) = next {
+            // Reports can precede the first probe. An authority or session
+            // from a different agent cannot belong to this tenure, even
+            // when the report reached the app after the probe began.
+            let authority = if self.hook_authority_conflicts_with_detected_agent(Some(new)) {
+                self.suppress_current_full_lifecycle_hook_authority(
+                    FullLifecycleHookSuppressionReason::HookClear,
+                    now,
+                );
+                AuthorityEffect::Clear
+            } else {
+                AuthorityEffect::Keep
+            };
+            let persisted = self
+                .persisted_agent_session
+                .take()
+                .filter(|s| s.agent() == new);
+            self.apply_source_effect(HookSourceEffects::Commit {
+                authority,
+                persisted,
+            });
+            self.observe_detection(Some(new), AgentState::Unknown, false, false, now, true);
+        }
+        self.check_hook_invariants();
+        AgentOwnershipMutation {
+            effective_state_change: self.recompute_effective_state(agent, state),
+            session_ref_changed: before != self.current_session_identity_for_persistence(),
+            agent_released: previous.is_some(),
+        }
+    }
+
+    fn observe_detection(
+        &mut self,
+        agent: Option<Agent>,
+        fallback_state: AgentState,
+        visible_blocker: bool,
+        process_exited: bool,
+        now: Instant,
+        ordered: bool,
+    ) -> AgentOwnershipMutation {
         if self.pane_ended
-            || self
-                .detector_observed_at
-                .is_some_and(|observed_at| now < observed_at)
-            || self.process_evidence.exit().is_some_and(|exit| {
-                now < exit.observed_at || (process_exited && now == exit.observed_at)
-            })
+            || (!ordered
+                && (self
+                    .detector_observed_at
+                    .is_some_and(|observed_at| now < observed_at)
+                    || self.process_evidence.exit().is_some_and(|exit| {
+                        now < exit.observed_at || (process_exited && now == exit.observed_at)
+                    })))
         {
             return AgentOwnershipMutation::default();
         }
@@ -38,7 +119,8 @@ impl AgentOwnership {
         // sampled before activation still releases that process; only a newer
         // detector observation can supersede it. The mux publishes it once.
         self.detector_observed_at = Some(now);
-        if !process_exited
+        if !ordered
+            && !process_exited
             && self
                 .fallback_observed_at
                 .is_some_and(|observed_at| now < observed_at)
@@ -55,8 +137,14 @@ impl AgentOwnership {
                 self.process_evidence.exit(),
             )
         });
-        let mut mutation =
-            self.transition_detection(agent, fallback_state, visible_blocker, process_exited, now);
+        let mut mutation = self.transition_detection(
+            agent,
+            fallback_state,
+            visible_blocker,
+            process_exited,
+            now,
+            ordered,
+        );
         if process_exited {
             if let Some(identity) = previous_session.clone()
                 && self.current_session_identity_for_persistence().is_none()
@@ -156,6 +244,7 @@ impl AgentOwnership {
         visible_blocker: bool,
         process_exited: bool,
         now: Instant,
+        ordered: bool,
     ) -> AgentOwnershipMutation {
         let previous_agent = self.effective_agent();
         let previous_state = self.state;
@@ -189,7 +278,10 @@ impl AgentOwnership {
                 .process_evidence
                 .exit()
                 .is_some_and(|exit| Some(exit.agent) == agent && exit.observed_at < now);
-        if !process_exited && self.detected_state_observed_before_release_suppression(agent, now) {
+        if !ordered
+            && !process_exited
+            && self.detected_state_observed_before_release_suppression(agent, now)
+        {
             return AgentOwnershipMutation {
                 effective_state_change: self
                     .recompute_effective_state(previous_agent, previous_state),
@@ -201,7 +293,7 @@ impl AgentOwnership {
         self.detected_agent = agent;
         if !process_exited {
             self.clear_full_lifecycle_hook_suppression_for_detected_agent(
-                if replacement_process_detected {
+                if ordered || replacement_process_detected {
                     None
                 } else {
                     previous_detected_agent
@@ -347,7 +439,8 @@ impl AgentOwnership {
         // No replacement presence can follow the pane's own ending.
         self.replacement_start = None;
         self.pane_ended = true;
-        let mut mutation = self.transition_detection(agent, AgentState::Idle, false, true, now);
+        let mut mutation =
+            self.transition_detection(agent, AgentState::Idle, false, true, now, false);
         if needs_checkpoint {
             // What the pane held when it died; failing that, an identity a
             // detector release removed just before, as a group kill that took

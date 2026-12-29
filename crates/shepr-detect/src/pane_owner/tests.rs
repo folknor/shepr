@@ -225,3 +225,26 @@ fn oversized_inline_payloads_need_complete_execution_flags() {
         assert_eq!(recognize(&process, &args[..1]), Recognition::Unknown);
     }
 }
+
+#[test]
+fn the_leader_shortcut_requires_a_decisive_outer_agent() {
+    let mut e = evidence(
+        3,
+        &[
+            (1, 0, 1, "bash"),
+            (2, 1, 2, "claude"),
+            (3, 2, 3, "codex"),
+            (4, 1, 4, "pi"),
+        ],
+    );
+    e.lines.partial = true;
+    assert!(e.leader_decides());
+    e.held = Some(agent(2, Agent::Claude));
+    assert!(e.leader_decides());
+    e.held = Some(agent(4, Agent::Pi));
+    assert!(!e.leader_decides());
+    e.lines.members.remove(&pid(2));
+    assert!(!e.leader_decides());
+    e.held = None;
+    assert!(!e.leader_decides());
+}

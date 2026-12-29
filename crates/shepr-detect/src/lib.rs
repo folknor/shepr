@@ -159,35 +159,6 @@ pub fn identify_agent_process(process: &ForegroundProcess) -> Option<Agent> {
     identify_process(process).map(|identified| identified.agent)
 }
 
-/// An agent process outside the terminal's foreground: stopped by job control
-/// or running in the background of the pane shell's session. `process` is the
-/// incarnation (pid and start time) it was recognized from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackgroundAgent {
-    pub agent: Agent,
-    pub process: shepr_platform::ProcessInstance,
-}
-
-/// Blocking: the background processes of the pane shell's session (see
-/// `shepr_platform::background_processes`) that are `held`, the incarnation an
-/// agent was identified from earlier, and still identify as an agent. Only
-/// `held` is read beyond its stat, which keeps the scan cheap while a pane
-/// holds an agent in the background. Call from a blocking context.
-pub fn background_agent_processes(
-    child_pid: Pid,
-    held: shepr_platform::ProcessInstance,
-) -> Vec<BackgroundAgent> {
-    shepr_platform::background_processes(child_pid, |candidate| candidate == held)
-        .into_iter()
-        .filter_map(|process| {
-            identify_process(&process).map(|identified| BackgroundAgent {
-                agent: identified.agent,
-                process: process.instance(),
-            })
-        })
-        .collect()
-}
-
 /// Detect state using screen content plus the OSC title and progress evidence,
 /// each `None` when there is none.
 pub fn detect_agent_with_osc(

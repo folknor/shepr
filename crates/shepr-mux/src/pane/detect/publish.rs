@@ -15,10 +15,7 @@ use shepr_detect::Detection;
 pub(in crate::pane) struct StateChangedUpdate {
     pub(in crate::pane) agent: Option<Agent>,
     pub(in crate::pane) detection: Detection,
-    // This observes agent absence, not the pane child's exit reason. The app
-    // applies it under a live child; after child death the watcher decides
-    // whether the resume identity belongs in the pane-exit checkpoint.
-    pub(in crate::pane) process_exited: bool,
+    pub(in crate::pane) tenure: u64,
     pub(in crate::pane) observed_at: std::time::Instant,
 }
 
@@ -34,7 +31,7 @@ pub(in crate::pane) async fn publish_state_changed_event(
         .send(crate::events::RuntimeEvent::StateChanged {
             agent: update.agent,
             detection: update.detection,
-            process_exited: update.process_exited,
+            tenure: update.tenure,
             observed_at: update.observed_at,
         })
         .await
@@ -48,21 +45,20 @@ pub(in crate::pane) async fn publish_state_changed_event(
     }
 }
 
-pub(in crate::pane) async fn publish_agent_process_detected_event(
+pub(in crate::pane) async fn publish_owner_event(
     state_events: crate::events::EventSender,
-    agent: Agent,
-    observed_at: std::time::Instant,
+    observation: crate::pane::OwnerObservation,
 ) {
     let pane_id = state_events.pane_id();
     if let Err(e) = state_events
-        .send(crate::events::RuntimeEvent::AgentProcessDetected { agent, observed_at })
+        .send(crate::events::RuntimeEvent::OwnerObserved(observation))
         .await
     {
         shepr_platform::structured_log!(
             WARN, event = agent.process_notify, outcome = Error,
             pane = %pane_id,
             error = %e,
-            "failed to deliver AgentProcessDetected event"
+            "failed to deliver OwnerObserved event"
         );
     }
 }
@@ -70,7 +66,6 @@ pub(in crate::pane) async fn publish_agent_process_detected_event(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ScreenDetectionCacheEntry {
     agent: Option<Agent>,
-    process_exited: bool,
     detection_content_seq: u64,
     result: Option<Detection>,
 }
@@ -94,20 +89,13 @@ impl DetectorState {
     /// answer as they did here.
     pub(super) fn begin_screen(&mut self, tick: &TickContext) -> ScreenStep {
         let agent = self.current_agent();
-        let process_exited = self.process_exited();
-        if !self.may_scan_screen(tick, process_exited)
-            || !self.should_read_screen(tick, agent, process_exited)
-        {
+        if !self.may_scan_screen(tick) || !self.should_read_screen(tick, agent) {
             return ScreenStep::Finished(None);
         }
-        match self.cached_screen_detection(agent, process_exited, tick.content_seq) {
-            ScreenDetectionCacheLookup::Hit(result) => ScreenStep::Finished(self.publish_screen(
-                tick,
-                agent,
-                process_exited,
-                result,
-                false,
-            )),
+        match self.cached_screen_detection(agent, tick.content_seq) {
+            ScreenDetectionCacheLookup::Hit(result) => {
+                ScreenStep::Finished(self.publish_screen(tick, agent, result, false))
+            }
             ScreenDetectionCacheLookup::Miss if agent.is_some() => ScreenStep::NeedsScreen,
             ScreenDetectionCacheLookup::Miss => {
                 ScreenStep::Finished(self.complete_screen(tick, &AgentDetectionInputs::default()))
@@ -123,29 +111,25 @@ impl DetectorState {
         screen: &AgentDetectionInputs,
     ) -> Option<StateChangedUpdate> {
         let agent = self.current_agent();
-        let process_exited = self.process_exited();
         let changed = self.observe_screen_sequence(tick.content_seq) && agent.is_none();
         let detection = detection_update_for_publish_with_osc(
             agent,
             &screen.screen_text,
             screen.osc_title.as_deref(),
             screen.osc_progress.as_deref(),
-            process_exited,
         );
         self.last_screen_detection = Some(ScreenDetectionCacheEntry {
             agent,
-            process_exited,
             detection_content_seq: tick.content_seq,
             result: detection,
         });
-        self.publish_screen(tick, agent, process_exited, detection, changed)
+        self.publish_screen(tick, agent, detection, changed)
     }
 
     fn publish_screen(
         &mut self,
         tick: &TickContext,
         agent: Option<Agent>,
-        process_exited: bool,
         detection: Option<Detection>,
         content_changed: bool,
     ) -> Option<StateChangedUpdate> {
@@ -184,63 +168,45 @@ impl DetectorState {
             self.pending_idle.clear();
             return None;
         }
-        let DetectionPublishDecision::Publish {
-            detection,
-            process_exited,
-        } = decide_screen_detection_publish(
+        let DetectionPublishDecision::Publish { detection } = decide_screen_detection_publish(
             ScreenDetectionPublishInput {
                 screen_detection: detection,
                 previous: self.last_published,
                 last_visible_signal_refresh: self.last_visible_signal_refresh,
-                process_exited,
                 agent_changed: tick.agent_changed,
                 now: tick.now,
             },
             &mut self.pending_idle,
-        )
-        else {
+        ) else {
             return None;
         };
         self.last_published = Some(detection);
         self.last_visible_signal_refresh = detection.visible_blocker().then_some(tick.now);
-        if process_exited {
-            self.exit_phase.report();
-        }
         Some(StateChangedUpdate {
             agent,
             detection,
-            process_exited,
+            tenure: self.tenure,
             observed_at: tick.now,
         })
     }
 
-    pub(super) fn may_scan_screen(&mut self, tick: &TickContext, process_exited: bool) -> bool {
-        if tick.lifecycle_authority_active && !process_exited {
+    pub(super) fn may_scan_screen(&mut self, tick: &TickContext) -> bool {
+        if tick.lifecycle_authority_active {
             self.pending_idle.clear();
             return false;
         }
         if let Some(until) = self.agent_startup_grace_until {
-            if process_exited {
-                self.agent_startup_grace_until = None;
-                self.last_screen_scan_detection_content_seq = None;
-                self.pending_idle.clear();
-            } else if tick.now < until {
+            if tick.now < until {
                 self.pending_idle.clear();
                 return false;
-            } else {
-                self.agent_startup_grace_until = None;
-                self.pending_idle.clear();
             }
+            self.agent_startup_grace_until = None;
+            self.pending_idle.clear();
         }
         true
     }
 
-    pub(super) fn should_read_screen(
-        &self,
-        tick: &TickContext,
-        agent: Option<Agent>,
-        process_exited: bool,
-    ) -> bool {
+    pub(super) fn should_read_screen(&self, tick: &TickContext, agent: Option<Agent>) -> bool {
         // Without a published baseline the first report must read the screen,
         // including while a restored agent's absence hold is waiting to expire.
         if self.last_published.is_none() {
@@ -254,7 +220,6 @@ impl DetectorState {
                 agent,
                 pending_idle_active: self.pending_idle.active(),
                 agent_changed: tick.agent_changed,
-                process_exited,
                 current_detection_content_seq: tick.content_seq,
                 last_screen_scan_detection_content_seq: self.last_screen_scan_detection_content_seq,
             }),
@@ -271,14 +236,11 @@ impl DetectorState {
     fn cached_screen_detection(
         &self,
         agent: Option<Agent>,
-        process_exited: bool,
         detection_content_seq: u64,
     ) -> ScreenDetectionCacheLookup {
         match self.last_screen_detection {
             Some(entry)
-                if entry.agent == agent
-                    && entry.process_exited == process_exited
-                    && entry.detection_content_seq == detection_content_seq =>
+                if entry.agent == agent && entry.detection_content_seq == detection_content_seq =>
             {
                 ScreenDetectionCacheLookup::Hit(entry.result)
             }
@@ -289,7 +251,7 @@ impl DetectorState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::probe::AgentDetectionPresence;
+
     use super::*;
     use crate::events::AppEvent;
     use crate::limits::{AGENT_STARTUP_GRACE_WINDOW, PROCESS_RECHECK_NO_AGENT};
@@ -315,11 +277,11 @@ mod tests {
             &mut detector.agent_absence_hold_until,
             now
         ));
-        assert!(detector.should_read_screen(&tick(now, 1), None, false));
+        assert!(detector.should_read_screen(&tick(now, 1), None));
         assert!(detector.observe_screen_sequence(1));
-        assert!(detector.should_read_screen(&tick(now, 1), None, false));
+        assert!(detector.should_read_screen(&tick(now, 1), None));
         detector.reset();
-        assert!(detector.should_read_screen(&tick(now, 2), None, false));
+        assert!(detector.should_read_screen(&tick(now, 2), None));
     }
 
     #[test]
@@ -329,8 +291,8 @@ mod tests {
         let deadline = now + AGENT_STARTUP_GRACE_WINDOW;
         detector.agent_startup_grace_until = Some(deadline);
 
-        assert!(!detector.may_scan_screen(&tick(deadline - Duration::from_millis(1), 0), false));
-        assert!(detector.may_scan_screen(&tick(deadline, 0), false));
+        assert!(!detector.may_scan_screen(&tick(deadline - Duration::from_millis(1), 0)));
+        assert!(detector.may_scan_screen(&tick(deadline, 0)));
         assert_eq!(detector.agent_startup_grace_until, None);
     }
 
@@ -338,13 +300,12 @@ mod tests {
     fn diagnostics_name_the_real_pending_idle_confirmation_hold() {
         let now = Instant::now();
         let mut detector = DetectorState::new(now, LaunchKind::Fresh);
-        detector.agent_presence = AgentDetectionPresence::from_agent(Some(Agent::Pi));
+        detector.agent = Some(Agent::Pi);
         detector.last_published = Some(Detection::Working);
 
         let update = detector.publish_screen(
             &tick(now, 1),
             Some(Agent::Pi),
-            false,
             Some(Detection::Idle { visible: false }),
             true,
         );
@@ -377,7 +338,7 @@ mod tests {
             StateChangedUpdate {
                 agent: Some(Agent::Pi),
                 detection: shepr_detect::Detection::Idle { visible: false },
-                process_exited: false,
+                tenure: 1,
                 observed_at: Instant::now(),
             },
         );
@@ -401,7 +362,7 @@ mod tests {
             crate::events::RuntimeEvent::StateChanged {
                 agent: Some(Agent::Pi),
                 detection: shepr_detect::Detection::Idle { visible: false },
-                process_exited: false,
+                tenure: 1,
                 observed_at: _,
             }
         ));

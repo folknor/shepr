@@ -6,7 +6,15 @@ impl AgentOwnership {
     }
 
     pub fn persisted_agent_session(&self) -> Option<&shepr_agent::resume::PersistedAgentSession> {
-        self.persisted_agent_session.as_ref()
+        self.persisted_agent_session
+            .as_ref()
+            .or(self.restore_seed.as_ref())
+    }
+
+    /// Restore supplies a session before any runtime exists. Only the
+    /// first owner of the resumed runtime can inherit it.
+    pub fn seed_restore(&mut self, session: shepr_agent::resume::PersistedAgentSession) {
+        self.restore_seed = Some(session);
     }
 
     pub fn set_persisted_agent_session(

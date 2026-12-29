@@ -180,7 +180,7 @@ impl AgentOwnership {
         {
             return Some(session);
         }
-        self.persisted_agent_session.clone()
+        self.persisted_agent_session().cloned()
     }
 }
 
