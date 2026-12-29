@@ -1,0 +1,227 @@
+use super::*;
+use shepr_platform::{Pgid, process_lines::Member};
+
+fn pid(n: u32) -> Pid {
+    Pid::new(n).expect("pid")
+}
+
+fn instance(n: u32) -> ProcessInstance {
+    ProcessInstance {
+        pid: pid(n),
+        start_ticks: u64::from(n),
+    }
+}
+
+fn agent(n: u32, agent: Agent) -> AgentProcess {
+    AgentProcess {
+        process: instance(n),
+        agent,
+    }
+}
+
+// pid, parent, process group, comm. Zero parent is outside the pane.
+fn evidence(group: u32, rows: &[(u32, u32, u32, &str)]) -> Evidence {
+    let members = rows
+        .iter()
+        .map(|&(n, parent, group, name)| {
+            let process = ForegroundProcess {
+                pid: pid(n),
+                start_ticks: instance(n).start_ticks,
+                name: name.into(),
+                argv: (name != "?").then(|| vec![name.into()]),
+            };
+            (
+                pid(n),
+                Ok(Member {
+                    process: instance(n),
+                    parent: Pid::new(parent),
+                    group: Pgid::led_by(pid(group)),
+                    value: recognize(&process, &[]),
+                }),
+            )
+        })
+        .collect();
+    Evidence {
+        lines: ProcessLines {
+            root: pid(1),
+            foreground: Pgid::new(group),
+            partial: false,
+            members,
+        },
+        held: None,
+        peer: None,
+    }
+}
+
+fn winner(e: &Evidence) -> AgentProcess {
+    let Owner::Agent(c) = e.resolve().owner else {
+        panic!("expected owner: {:?}", e.resolve())
+    };
+    c.identity
+}
+
+#[test]
+fn mixed_nesting_crosses_groups_and_wrappers_without_a_launcher_exception() {
+    let mut e = evidence(
+        6,
+        &[
+            (1, 0, 1, "bash"),
+            (2, 1, 2, "claude"),
+            (3, 2, 3, "codex"),
+            (4, 3, 3, "helper"),
+            (5, 4, 5, "gemini"),
+            (6, 5, 6, "claude"),
+            (7, 6, 6, "python3"),
+            (8, 2, 2, "python3"),
+        ],
+    );
+    let outer = agent(2, Agent::Claude);
+    for peer in [3, 4, 5, 6, 7] {
+        e.peer = Some(instance(peer));
+        assert_eq!(winner(&e), outer);
+        assert_eq!(e.resolve().peer, Some(Peer::Nested));
+    }
+    e.peer = Some(instance(8));
+    assert_eq!(e.resolve().peer, Some(Peer::Sole(outer)));
+    e.lines.partial = true;
+    assert_eq!(winner(&e), outer);
+}
+
+#[test]
+fn sibling_peer_is_attributable_independently_of_foreground() {
+    let mut e = evidence(
+        3,
+        &[
+            (1, 0, 1, "bash"),
+            (2, 1, 2, "claude"),
+            (3, 1, 3, "claude"),
+            (4, 2, 2, "python3"),
+        ],
+    );
+    e.held = Some(agent(2, Agent::Claude));
+    e.peer = Some(instance(4));
+    assert_eq!(winner(&e), agent(3, Agent::Claude));
+    assert_eq!(e.resolve().peer, Some(Peer::Sole(agent(2, Agent::Claude))));
+    e.lines.foreground = Pgid::new(1);
+    assert_eq!(winner(&e), agent(2, Agent::Claude));
+    e.peer = Some(instance(1));
+    assert_eq!(e.resolve().peer, Some(Peer::NoAgent));
+}
+
+#[test]
+fn held_mapping_precedes_leader_and_partial_scans_require_proof() {
+    let mut e = evidence(
+        3,
+        &[
+            (1, 0, 1, "bash"),
+            (2, 1, 2, "claude"),
+            (3, 1, 3, "codex"),
+            (4, 2, 3, "gemini"),
+        ],
+    );
+    assert_eq!(winner(&e), agent(3, Agent::Codex));
+    e.held = Some(agent(2, Agent::Claude));
+    e.lines.partial = true;
+    assert_eq!(winner(&e), agent(2, Agent::Claude));
+    e.lines.members.remove(&pid(3));
+    e.held = None;
+    assert_eq!(e.resolve().owner, Owner::Undecided);
+    e.lines.partial = false;
+    assert_eq!(winner(&e), agent(2, Agent::Claude));
+}
+
+#[test]
+fn ranking_uses_outer_provenance_then_pid() {
+    let mut e = evidence(
+        9,
+        &[(1, 0, 1, "bash"), (2, 1, 9, "claude"), (3, 1, 9, "codex")],
+    );
+    assert_eq!(winner(&e), agent(2, Agent::Claude));
+    let member = e
+        .lines
+        .members
+        .get_mut(&pid(2))
+        .expect("member")
+        .as_mut()
+        .expect("live");
+    let Recognition::Agent(c) = &mut member.value else {
+        panic!("agent")
+    };
+    c.priority = ProcessPriority::NormalizedAlias;
+    assert_eq!(winner(&e), agent(3, Agent::Codex));
+}
+
+#[test]
+fn unknown_above_an_agent_blocks_selection_and_below_blocks_only_the_report() {
+    for (a, b) in [("?", "claude"), ("claude", "?")] {
+        let mut e = evidence(
+            4,
+            &[
+                (1, 0, 1, "bash"),
+                (2, 1, 2, a),
+                (3, 2, 3, b),
+                (4, 3, 4, "codex"),
+            ],
+        );
+        e.peer = Some(instance(3));
+        assert_eq!(e.resolve().peer, Some(Peer::Undecided));
+        if a == "?" {
+            assert_eq!(e.resolve().owner, Owner::Undecided);
+        } else {
+            assert_eq!(winner(&e), agent(2, Agent::Claude));
+        }
+    }
+}
+
+#[test]
+fn exec_reuse_and_reparenting_do_not_confirm_a_held_agent() {
+    for (name, parent, expected) in [
+        ("bash", 1, Held::Unrecognised),
+        ("codex", 1, Held::Superseded),
+        ("claude", 0, Held::Outside),
+        ("bash", 0, Held::Outside),
+        ("claude", 9, Held::Undecided),
+    ] {
+        let mut e = evidence(1, &[(1, 0, 1, "bash"), (2, parent, 2, name)]);
+        e.held = Some(agent(2, Agent::Claude));
+        e.peer = Some(instance(2));
+        assert_eq!(e.resolve().held, Some(expected));
+        if parent == 0 {
+            assert_eq!(e.resolve().peer, Some(Peer::Outside));
+        }
+        assert!(!matches!(e.resolve().owner, Owner::Agent(_)));
+    }
+    let mut e = evidence(1, &[(1, 0, 1, "bash")]);
+    e.held = Some(agent(1, Agent::Claude));
+    assert_eq!(e.resolve().held, Some(Held::Unrecognised));
+    assert_eq!(e.resolve().owner, Owner::NoAgent);
+    let reused = ProcessInstance {
+        pid: pid(1),
+        start_ticks: 0,
+    };
+    e.held = Some(AgentProcess {
+        process: reused,
+        agent: Agent::Claude,
+    });
+    e.peer = Some(reused);
+    assert_eq!(e.resolve().held, Some(Held::Gone));
+    assert_eq!(e.resolve().peer, Some(Peer::Gone));
+}
+
+#[test]
+fn oversized_inline_payloads_need_complete_execution_flags() {
+    for (name, prefix) in [
+        ("python3", vec!["/usr/bin/python3", "-I", "-c"]),
+        ("bash", vec!["sh", "-lc"]),
+    ] {
+        let process = ForegroundProcess {
+            pid: pid(1),
+            start_ticks: 1,
+            name: name.into(),
+            argv: None,
+        };
+        let args = prefix.into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(recognize(&process, &args), Recognition::Other);
+        assert_eq!(recognize(&process, &args[..1]), Recognition::Unknown);
+    }
+}

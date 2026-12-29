@@ -6,6 +6,7 @@
 mod limits;
 pub mod manifest;
 pub mod ownership;
+pub mod pane_owner;
 mod title_activity;
 
 pub use limits::PARKED_START_LIFETIME;

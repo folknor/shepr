@@ -1,6 +1,8 @@
 //! Bounded `/proc` traversal of a pane's foreground process group and the
 //! per-process facts (comm, state, argv, cwd) agent recognition reads.
 
+pub mod lines;
+
 use crate::{Pgid, Pid, ProcStat, ProcState};
 use std::{
     collections::{HashSet, VecDeque},
@@ -484,13 +486,17 @@ fn live_process_fields(stat: ProcStat) -> Option<(Pgid, String, ProcState, u64)>
 /// runs per foreground process per detector probe, and a typical argv is far
 /// below the limit.
 fn process_argv(pid: Pid) -> Option<Vec<String>> {
+    parse_process_argv(&cmdline_bytes(pid)?)
+}
+
+fn cmdline_bytes(pid: Pid) -> Option<Vec<u8>> {
     let file = std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
     let read_limit = u64::try_from(PROCESS_CMDLINE_BYTE_LIMIT)
         .ok()?
         .saturating_add(1);
     let mut bytes = Vec::new();
     file.take(read_limit).read_to_end(&mut bytes).ok()?;
-    parse_process_argv(&bytes)
+    Some(bytes)
 }
 
 fn parse_process_argv(bytes: &[u8]) -> Option<Vec<String>> {
