@@ -129,13 +129,20 @@ impl AgentOwnership {
     pub fn current_session_identity_for_persistence(
         &self,
     ) -> Option<shepr_agent::resume::PersistedAgentSession> {
+        self.reported_session()
+            .or_else(|| self.restore_seed.clone())
+    }
+
+    /// Only a live report can confirm a conversation for drive. The
+    /// provisional resume seed is useful solely for recovery.
+    pub fn reported_session(&self) -> Option<shepr_agent::resume::PersistedAgentSession> {
         if let Some(authority) = self.hook_authority.as_ref()
             && let Some(session_ref) = authority.session_ref.as_ref()
             && let Some(session) = authority.origin.session(session_ref.clone())
         {
             return Some(session);
         }
-        self.persisted_agent_session().cloned()
+        self.persisted_agent_session.clone()
     }
 }
 

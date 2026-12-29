@@ -782,6 +782,7 @@ mod tests {
             state: Some(shepr_api::schema::AgentStatus::Idle),
             offer: Some("offer".into()),
             submission: Some("current".into()),
+            submission_agent: None,
             acceptance: Acceptance::Unknown,
             last_reply: Some("old".into()),
             reply_omitted: false,

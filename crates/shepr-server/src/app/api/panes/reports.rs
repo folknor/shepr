@@ -18,14 +18,10 @@ impl ReportOwner {
             return None;
         };
         let observed = evidence.observation;
-        [observed, applied, published]
-            .iter()
-            .all(|o| {
-                o.runtime == observed.runtime
-                    && o.tenure == observed.tenure
-                    && o.owner == Some(peer)
-            })
-            .then_some(Self(peer.agent))
+        (observed.owner == Some(peer)
+            && observed.same_tenure(applied)
+            && observed.same_tenure(published))
+        .then_some(Self(peer.agent))
     }
 }
 

@@ -111,7 +111,7 @@ impl App {
             AppMethod::DriveStart(params) => self.drive_start(params, None, start_geometry),
             AppMethod::DrivePrompt(params) => self.drive_prompt(&params),
             AppMethod::DriveRead(target) => self.drive_read(&target.pane_id),
-            AppMethod::DriveObserve(report) => self.drive_observe(report),
+            AppMethod::DriveObserve(report) => self.drive_observe(report, evidence),
             AppMethod::ServerSummary(_) => Ok(self.server_summary()),
             AppMethod::DetectCapture(target) => self.handle_detect_capture(&target),
             AppMethod::DetectExplain(target) => self.handle_detect_explain(&target),

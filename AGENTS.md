@@ -158,8 +158,12 @@ nothing when `HRAFNAR_WORKER_RUN` is nonempty: hrafnar sets it on every harness
 run, and a worker is never its pane's agent. Dev servers install none
 and rely on screen detection, so dev panes have no reported session ids,
 hook-only states or agent resume. Drive uses inline Python for
-Claude Stop (process-local in dev) and Codex notify (both profiles). Only the
-original drive-launched Codex thread can offer a follow-up. In release the
+Claude Stop (process-local in dev) and Codex notify (both profiles). A drive offer
+requires the sole recognised agent on the hook line to own the pane in the
+same tenure through send. Only the latest submission can be acknowledged.
+Its process can prove receipt after losing ownership without making an offer.
+Drive launches require exec through to the agent for launch attribution.
+Only the original drive-launched Codex process and thread can offer a follow-up. In release the
 session hook must also name it as the thread in the pane. Dev has no hook, so
 an offer stands until another thread notifies. Queue insertion
 is never a receipt and a queued message can outlive its pane.

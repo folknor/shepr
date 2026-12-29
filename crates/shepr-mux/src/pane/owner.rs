@@ -19,6 +19,12 @@ pub struct OwnerObservation {
     pub observed_at: Instant,
 }
 
+impl OwnerObservation {
+    pub fn same_tenure(self, other: Self) -> bool {
+        self.runtime == other.runtime && self.tenure == other.tenure && self.owner == other.owner
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Publication {
     current: Option<OwnerObservation>,
@@ -167,6 +173,11 @@ impl ReportEvidence {
 }
 
 impl ReportTarget {
+    /// The original child, including while launch settlement is pending.
+    pub fn root_pid(&self) -> Pid {
+        self.root
+    }
+
     pub fn current(&self) -> Option<OwnerObservation> {
         self.watch.current()
     }

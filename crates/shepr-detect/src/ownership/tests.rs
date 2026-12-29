@@ -3752,6 +3752,7 @@ fn only_the_first_matching_owner_can_inherit_the_restore_seed() {
             inherits.then_some(&session)
         );
         assert_eq!(ownership.restore_seed.is_some(), inherits);
+        assert!(ownership.reported_session().is_none());
     }
 }
 

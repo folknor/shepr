@@ -392,6 +392,7 @@ impl App {
                 pane_id,
                 observation,
             });
+            self.drive.reconcile(&self.state, pane_id);
         }
         self.apply_lifecycle_authority_changes();
         self.label_arrived_agents();
@@ -456,12 +457,16 @@ impl App {
         let Some(event) = StateEvent::from_runtime(pane_id, event) else {
             return false;
         };
+        let observed_owner = matches!(event, StateEvent::OwnerObserved { .. });
         let terminal_cwd_reported = matches!(event, StateEvent::TerminalCwdReported { .. });
         // A cwd report changes only the projection (the state update reports
         // Unchanged), so the projection revision is what says the cwd moved.
         let projection_before = self.state.shell_projection_revision();
         let state_changed =
             self.state.handle_state_event(event) != super::actions::StateUpdate::Unchanged;
+        if observed_owner {
+            self.drive.reconcile(&self.state, pane_id);
+        }
         self.apply_lifecycle_authority_changes();
         self.label_arrived_agents();
         let cwd_moved =
@@ -558,6 +563,7 @@ impl App {
         runtime.set_full_lifecycle_authority_active(
             terminal.ownership().full_lifecycle_hook_authority_active(),
         );
+        self.drive.remove(pane_id);
         self.terminal_runtimes.insert(pane_id, runtime);
     }
 

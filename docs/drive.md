@@ -42,11 +42,14 @@ and application menu setup. Drive carries no credentials between hosts.
 
 Both agents take the first prompt as an argument. Status includes the agent.
 Only accepted for the exact submission confirms receipt by that agent.
+Drive identifies the launched agent by the original pane process. A wrapper
+must exec the agent. If it spawns a child instead, the launch receipt stays
+unknown and the child cannot use the launch for follow-ups.
 The origin identifies the original drive launch. The last_reply comes
 from Claude Stop or Codex turn completion and may predate the send.
 Start and prompt leave it null. Use read or wait to get it.
 
-For Codex only the original drive-launched thread can offer a follow-up.
+For Codex only the original drive-launched process and thread can offer a follow-up.
 A release server also needs its installed Codex session hook to name that
 thread as the one in the pane. Without the hook there is no offer, for
 example with Codex hooks disabled or not yet trusted. A development server
@@ -523,6 +526,10 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   Only accepted for that ID confirms the agent saw the tagged text. It says
   nothing about success of the task. Working, idle, blocked and even a
   new reply cannot establish acceptance.
+- `submission_agent` names the agent kind for the latest submission.
+  That process can still confirm it after another agent takes over. The
+  pane's `agent`, reply and offer describe the current agent. A late receipt
+  from a previous owner leaves them alone. A new send replaces the receipt.
 - Unknown means evidence is missing. Never repeat a send on that basis.
   An interrupted command, a lost response, an expired wait, a replaced
   submission or a server restart can all leave the result unknown.
@@ -552,7 +559,17 @@ non-null offer from read or wait in place of `OFFER`. For Claude, only an idle s
 with a live Stop hook can take one. It consumes the offer once as background
 feedback. It cannot type, grant permission or submit a draft. Check the
 new submission separately. A manual or resumed Claude needs a completed
-turn first. This requires recent Claude Code and /usr/bin/python3.
+turn first. The release server accepts the owning Claude's Stop as
+conversation evidence unless a reported session disagrees. In development
+only the original drive-launched Claude session can offer a follow-up.
+After `/clear`, the development server withdraws the old offer when it
+sees a Stop from the new session. Until then the old offer can still wake
+Claude in the new session.
+This requires recent Claude Code and /usr/bin/python3.
+
+A nested agent cannot confirm receipt or offer a follow-up. The hook must
+have exactly one recognised agent on its process line up to the pane root.
+A change of pane owner expires the offer even if that agent takes over again.
 
 ## Access
 

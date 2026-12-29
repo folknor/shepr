@@ -95,6 +95,8 @@ pub struct DriveStatus {
     /// Compare with the id returned by start or prompt. A later submission
     /// replaces this receipt. Never retry an ambiguous submission.
     pub submission: Option<String>,
+    /// The latest submission can outlive the agent's tenure in the pane.
+    pub submission_agent: Option<shepr_agent::Agent>,
     pub acceptance: Acceptance,
     /// Last completed assistant text on read, possibly stale. Sends omit it.
     pub last_reply: Option<String>,
@@ -215,7 +217,7 @@ mod tests {
             "type":"drive", "agent":null, "directory":"/project", "pane_id":"w1:p1",
             "launch":"started", "state":null, "acceptance":"accepted",
             "origin":"opaque-origin", "offer":"opaque-offer",
-            "submission":"opaque-submission", "last_reply":"opaque-reply"
+            "submission":"opaque-submission", "submission_agent":"claude", "last_reply":"opaque-reply"
         }}));
     }
 

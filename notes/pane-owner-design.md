@@ -65,6 +65,12 @@ is the commit point of a send. An attributed receipt for the process that got
 the submission counts after its tenure ended too, but changes nothing live. An
 unattributed one never counts, even with the exact text. For Codex only the
 original process and thread can offer. There is no submission history.
+Status names the latest submission_agent separately from the current agent.
+A release Claude Stop from the proven owner names its conversation when
+SessionStart was missed. A confirmed different session vetoes it. Dev has
+only the process-local Stop and requires the original process and session.
+Keep completion ordering across tenures: a delayed older hook can connect
+only after the same owner returns.
 
 ## Deleted
 
@@ -79,8 +85,12 @@ promotion of a parked start by agent kind, and the launch id fallback in
 - A multiplexer inside the pane.
 - A hook orphaned before the probe.
 - A shell that hands over the terminal later than the probe budget.
-- The spawn fallback of the npm codex launcher on a Node without `execve`.
-- `/clear` in a dev Claude pane, as today.
+- Drive launchers that spawn instead of exec, including the npm codex
+  fallback on Node without `execve`. An unrecognised wrapper can have
+  several sole-agent children. The first to report need not be the launch.
+  Pin the launch to the runtime's original child.
+- In dev Claude, the old offer can survive `/clear` until the first Stop
+  from the new session. That session cannot offer a follow-up.
 
 ## Build order
 
