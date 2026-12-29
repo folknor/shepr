@@ -1118,6 +1118,28 @@ fn a_restart_entry_asks_before_it_restarts() {
     assert!(state.overlay.is_none());
 
     state.open_confirm_restart_overlay(&endpoint_id);
+    use crate::shell::tests::press_overlay_key;
+    use crossterm::event::KeyCode;
+    assert!(
+        press_overlay_key(&mut state, KeyCode::Enter)
+            .actions
+            .is_empty()
+    );
+    state.compose(100, 6).expect("enlargement hint");
+    assert!(
+        press_overlay_key(&mut state, KeyCode::Enter)
+            .actions
+            .is_empty()
+    );
+    state.compose(100, 28).expect("first question");
+    press_overlay_key(&mut state, KeyCode::Esc);
+    state.open_confirm_restart_overlay(&endpoint_id);
+    assert!(
+        press_overlay_key(&mut state, KeyCode::Enter)
+            .actions
+            .is_empty()
+    );
+    state.compose(100, 28).expect("reopened question");
     let confirmed =
         crate::shell::tests::press_overlay_key(&mut state, crossterm::event::KeyCode::Enter);
     assert!(matches!(

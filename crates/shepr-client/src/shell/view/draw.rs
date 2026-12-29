@@ -242,10 +242,8 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
         } else {
             // The overlay does not fit this terminal, and nothing it drew was committed:
             // the frame without the overlay is presented, so pane output keeps flowing, and
-            // a one-line hint says why the overlay is missing. The overlay stays open (its
-            // keys still work, esc closes it) and reappears once the terminal is large
-            // enough. Overlay hit rects stay empty, so mouse input cannot hit an invisible
-            // popup.
+            // a one-line hint says why the overlay is missing. Esc still closes it.
+            // Empty hit rects keep clicks from activating an invisible popup.
             if cols > 0 && rows > 0 {
                 let hint_row = rows - 1;
                 let hint_style = Style::default()

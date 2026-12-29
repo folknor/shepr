@@ -8,6 +8,7 @@ export function microphone(send, notify, changed) {
   language.onclick = () => { language.textContent = language.textContent === 'NO' ? 'EN' : 'NO'; };
   const release = r => {
     clearTimeout(r.timer);
+    r.track = null;
     r.stream?.getTracks().forEach(track => track.stop());
     r.node?.disconnect();
     if (r.context && r.context.state !== 'closed') r.context.close().catch(() => {});
@@ -59,10 +60,14 @@ export function microphone(send, notify, changed) {
       if (r === current) cancel('Recording timed out. Nothing sent.');
     }, ms);
   }
+  function capturing(r) {
+    return r.track?.readyState === 'live' && !r.track.muted && r.context.state === 'running';
+  }
   function block(r, data) {
     if (!valid(r)) return;
-    if (!data) {
-      if (!r.stopping) return cancel('Audio interrupted.');
+    if (data === 'lost') return cancel('Microphone interrupted.');
+    if (data === null) {
+      if (!r.stopping || !capturing(r)) return cancel('Audio interrupted.');
       release(r);
       timeout(r, 60000);
       if (!send({type:'stop', id:r.id, count:r.count})) cancel('Recording disconnected.');
@@ -81,6 +86,7 @@ export function microphone(send, notify, changed) {
     if (current) {
       const r = current;
       if (button !== r.button || !r.node || r.stopping || !valid(r)) return;
+      if (!capturing(r)) return cancel('Microphone interrupted.');
       r.stopping = true;
       button.disabled = true;
       $('phase').textContent = 'Finishing...';
@@ -110,8 +116,9 @@ export function microphone(send, notify, changed) {
         return;
       }
       r.stream = stream;
-      const track = stream.getAudioTracks()[0];
-      const interrupted = () => { if (current === r && !r.stopping) cancel('Microphone interrupted.'); };
+      const track = r.track = stream.getAudioTracks()[0];
+      if (!capturing(r)) return cancel('Microphone interrupted.');
+      const interrupted = () => { if (current === r && r.track) cancel('Microphone interrupted.'); };
       track.onended = track.onmute = interrupted;
       context.onstatechange = () => { if (context.state !== 'running') interrupted(); };
       if (!send({type:'record', id:r.id, language:language.textContent.toLowerCase()}))
@@ -135,7 +142,7 @@ export function microphone(send, notify, changed) {
     if (!r || msg.id !== r.id || !valid(r)) return;
     if (msg.type === 'voice_error') return cancel(msg.error);
     if (msg.type === 'preview') $('preview').textContent = r.heard = msg.text;
-    if (msg.type === 'final' && r.stopping) {
+    if (msg.type === 'final' && r.stopping && !r.track) {
       clear(r);
       r.finish(msg.text);
     }

@@ -1014,6 +1014,32 @@ fn navigator_owns_search_mouse_selection_and_stable_target_focus() {
 }
 
 #[test]
+fn enter_waits_for_the_machine_action_on_screen() {
+    let (mut state, endpoint_id) = state_with_remote();
+    state.set_endpoint_status(&endpoint_id, EndpointFailureStatus::Attention);
+    state.set_machine_state(&endpoint_id, crate::shell::MachineState::DifferentBuild);
+    state.open_navigator_overlay();
+    let Some(Overlay::Navigator(navigator)) = state.overlay.as_mut() else {
+        panic!("expected navigator");
+    };
+    navigator.selected = Some(Location::machine(endpoint_id.clone()));
+    state.compose(100, 28).expect("show Restart");
+
+    state.set_machine_state(&endpoint_id, crate::shell::MachineState::NotRunning);
+    let mut outcome = ClientShellInput::default();
+    crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
+    assert!(outcome.actions.is_empty());
+    assert!(matches!(state.overlay, Some(Overlay::Navigator(_))));
+
+    state.compose(100, 28).expect("show Connect");
+    crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
+    assert!(matches!(
+        outcome.actions.as_slice(),
+        [ClientShellAction::ConnectMachine(id)] if id == &endpoint_id
+    ));
+}
+
+#[test]
 fn selecting_an_offline_active_machine_in_the_navigator_is_silent() {
     let (mut state, endpoint_id) = state_with_remote();
     assert!(state.activate_endpoint_projection(&endpoint_id));
@@ -1025,6 +1051,7 @@ fn selecting_an_offline_active_machine_in_the_navigator_is_silent() {
     navigator.selected = Some(Location::machine(endpoint_id.clone()));
 
     let mut outcome = ClientShellInput::default();
+    state.compose(100, 28).expect("draw selection");
     crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
 
     assert!(outcome.actions.is_empty());
@@ -1169,6 +1196,7 @@ fn navigator_machine_selection_opens_its_remembered_view() {
     }
 
     let mut outcome = ClientShellInput::default();
+    state.compose(100, 28).expect("draw selection");
     crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
 
     assert!(matches!(
@@ -1208,6 +1236,7 @@ fn navigator_foreign_pane_selection_activates_its_endpoint() {
     state.set_snapshot(Box::new(local));
 
     let mut outcome = ClientShellInput::default();
+    state.compose(100, 28).expect("draw selection");
     crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
 
     assert!(matches!(
@@ -1264,6 +1293,7 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
     }
 
     let mut outcome = ClientShellInput::default();
+    state.compose(100, 28).expect("draw selection");
     crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
 
     assert!(matches!(
@@ -1302,7 +1332,11 @@ fn cached_navigator_rows(state: &mut ClientShellState) -> Vec<RowSummary> {
         };
         let ctx = crate::shell::view::resolve::overlay_context(state);
         (
-            summarize(&ctx.navigator_index.rows(ctx.active_endpoint_id, navigator)),
+            summarize(
+                &ctx.endpoints
+                    .navigator_index
+                    .rows(ctx.active_endpoint_id, navigator),
+            ),
             summarize(&navigator_rows(
                 &state.endpoints,
                 state.endpoints.presented(),

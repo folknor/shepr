@@ -18,65 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## MST-001 - The pinned route snapshot hides the host's project registry
-
-**Defect hunt, master-server.**
-
-*The route snapshot hides speilegg's project registry*
-
-High confidence, high impact. docs/drive.md promises target-side hrafnar
-resolution, conflict refusal and named profiles. A local start can reach the
-wrong checkout.
-
-Routes::pin in routes.rs creates an XDG config tree containing only the
-projected shepr client.toml. process::drive gives that XDG_CONFIG_HOME to
-the sibling CLI for every operation. The MasterDrive branch in src/cli.rs
-goes straight to drive::run. In src/cli/drive.rs both the local row of list
-and the local start resolve projects inside that process. Catalog::local in
-crates/shepr-config/src/projects.rs looks for hrafnar/config.toml under the
-temporary root. It cannot see the real registry. Catalog::inventory also
-skips project profiles when the registry is unknown.
-
-For example, register fern at ~/work/fern on speilegg and leave a different
-~/Programs/fern in place. Ordinary drive sees a conflict. Master sees the
-Programs directory as available, approves it as a listed project and resolves
-it that way again on start. Without a profile the server takes the absolute
-path as supplied. A registry-only checkout instead disappears entirely.
-The remote receiver resolves its own catalog on the other host.
-
-Pass the validated fleet mapping as part of the private drive request and
-use it only for fleet selection. Exercise the real local CLI path with a
-conflict, a registry-only project and a profile. The route snapshot tests
-only compare the machine mapping.
-
-**Defect hunt, drive-api.**
-
-*Master can start in a checkout that direct drive refuses*
-
-High impact, high confidence. The cause is outside the CLI, in the environment passed across the Master to CLI boundary.
-
-`docs/drive.md` requires the target's hrafnar registry to participate in project resolution, conflicts to block starts and project profiles to be checked against global profiles. In `crates/shepr-server/src/app/master/process.rs`, `drive` calls `Routes::pin` for every sibling CLI invocation. In `app/master/routes.rs`, that function writes just a private shepr client config and sets the child's entire `XDG_CONFIG_HOME` to the temporary directory. In `src/cli/drive.rs`, local lists call `Catalog::inventory` and starts call `project_path`. Both reach `Catalog::local` in `crates/shepr-config/src/projects.rs`, which resolves hrafnar under that same XDG directory. The real registry is invisible.
-
-On speilegg, let `~/Programs/oak` exist and register oak as a different directory in the real hrafnar host table. Ordinary drive finds the conflict. Master's local list sees only Programs, lists oak as available and reports hrafnar unknown. Its unprofiled start resolves the same way. The server takes the absolute path without another catalog check and starts there. A hrafnar-only project instead disappears. Even for an uncontested Programs directory, `inventory` suppresses the project's profile map when hrafnar is unknown, so Master cannot select local profiles. The remote receiver reads its own host environment.
-
-Pin the validated fleet mapping as part of the private invocation, independently of the XDG root. Exercise the actual pinned sibling environment with a conflicting checkout, a registry-only project and a named profile. The route tests check which labels survive. The profile tests cover other parts of the path.
-
-**Hygiene hunt, master-server.**
-
-* routes.rs Routes::pin changes XDG_CONFIG_HOME for the entire sibling command. It populates only the projected client.toml. src/cli/drive.rs local uses Catalog::inventory for list and project_path uses Catalog::local for start. Both read hrafnar/config.toml under that substituted root in crates/shepr-config/src/projects.rs. Local Master loses the registry, host-only projects and profiles, even when ordinary local drive sees them. Worse, a hrafnar path conflicting with an existing Programs directory disappears from conflict detection. An unprofiled start can use that directory. Remote receiver resolution is on the remote host. Local subprocesses such as cowbell also inherit the substitution, though I did not verify which settings they use. Pass validated routes in the private stdin request, independent of the real config root. Check an isolated local list and start against ordinary drive with a registry-only project, a profile and a conflict. routes.rs tests currently check labels only.
-
-**Design hunt, master-server.**
-
-*Pinning the route changes local project resolution*
-
-High confidence. routes.rs current reads the validated client config, drops MachineLabel and SshTarget into String pairs and Routes::pin writes a temporary client.toml with an invented palette. process.rs drive sets up this snapshot for every call. The child gets XDG_CONFIG_HOME pointing at a directory containing only that shepr configuration.
-
-Trace the local case through src/cli.rs CliCommand::MasterDrive, src/cli/drive.rs run, local, Action::method and project_path. The same child calls Catalog::inventory for list and Catalog::local for start. In crates/shepr-config/src/projects.rs, Catalog::local uses shepr_core::env::xdg_config_home_with, and Catalog::hrafnar reads hrafnar/config.toml underneath it. This child cannot see the real registry. Catalog::inventory also skips local profile enrichment when hrafnar is unknown.
-
-Consequences on speilegg include losing registry-only projects and profiles. Worse, if hrafnar names a different directory for a project also present under Programs, Catalog::add normally marks the conflict unresolved. With that input missing, the Programs directory can look unambiguous. For an unprofiled start app/drive.rs App::drive_start checks that the received path is absolute and launches there. It does not reconstruct the conflicting catalog. This is a possible wrong-directory launch. The remote receiver has its own environment. I did not find evidence that the same override reaches its catalog.
-
-Keep the full validated mapping comparison before dispatch, the SSH alias refusal set, the special veto for cowbell and independent validation in the sibling. Pass a narrow fleet value on the private pipe. Use the existing config label and SSH target types internally and make one filtered iterator supply both model labels and child routes. Leave the real config environment in place for project resolution. The route test unchanged_label_cannot_be_reassigned proves the projection can be reopened. Add a test through local inventory and start resolution with a registry-only name and a conflicting Programs name under the pinned route. names_remote_profile_order constructs its catalog before the child boundary and cannot catch this.
-
 ## MST-002 - A failed project preview leaves automatic sends enabled
 
 **Defect hunt, master-server.**
@@ -109,40 +50,6 @@ check directly, bypassing needs_decision.
 **Design hunt, master-server.**
 
 - Which data has the model seen? policy::needs_decision guesses from bz, last_reply, cowbell, source and status keys, plus prior sends. process::drive removes last_reply and offer on Show, process::layout invents status except on successful inspect, bz::execute invents bz, and src/cli/drive/project.rs preview attaches cowbell only on some paths. A change of field name can silently change automatic send permission. Record the kind of evidence provided to the model at model_input, with an exhaustive rule per report kind. Preserve the distinction between a frozen proposal undergoing automatic preflight and a new proposal after seeing a report.
-
-## MST-003 - A second failure during resume recovery feeds old orders back as new input
-
-**Defect hunt, master-server.**
-
-*A second failure during resume recovery can replay old orders as new input*
-
-High confidence in the input sequence. I cannot predict Claude's response.
-The schema promises only new events on resume, and docs/drive.md describes
-short excerpts plus the active order and reports after explicit refusal.
-
-Start with several completed exchanges in a small session. On the next
-order let Claude explicitly refuse resume. Service::complete advances
-Recovered. Thread::push in history.rs resets the entire Session, including
-cursor, to zero. model_input in mod.rs correctly makes a bounded recap
-while Recovered is last. Now let that fresh call fail, for example because
-Claude exits unsuccessfully. No checkpoint replaces the zero cursor.
-Restarting between Recovered and completion has the same effect.
-
-On the next Say, Recovered is no longer last. The normal count covers the
-whole retained session context. model_input emits earlier Owner rows as
-ordinary orders together with their tool evidence, even attaching today's
-machines and readings to those earlier owners. This includes orders that
-were already completed. The explicit NewSession boundary still limits the
-range. There is no claim here that a drive command is deterministically
-executed twice.
-
-Persist a recovery state or a safe input boundary independent of Claude's
-session id. After a failed recovery, send prior material only as background
-and keep the failed turn distinct from the next live order.
-
-**Hygiene hunt, master-server.**
-
-* History::open repairs a Working tail with Fault except for Publish. It does not advance the model cursor past an interrupted order. For example, crash after Owner before the first checkpoint, reopen, then submit another order. model_input sends the old Owner, restart Fault and new Owner as new input. A failed exchange before checkpoint can do the same. Both owners get today's labels and extra readings. Explicit interrupt already advances the cursor to avoid sending the stopped order. Make abandoned turns explicit background or omit them on the next call, and test captured model input after each failure. I found no automatic execution of the old Running row. The prompt tells Claude to ignore interrupted work.
 
 ## MST-004 - Ambiguous resume errors trigger automatic recovery
 
@@ -200,31 +107,6 @@ High confidence in the substitution. docs/drive.md says an order carries its iss
 
 Submit on a desktop that sees a low account, then choose Continue on a phone whose fleet has not attached yet. The order now reaches the model with the phone's empty list and loses the warning. A held order is also recoverable from history without its original readings. Bind the submission snapshot to the held order, including through recovery, or explicitly change the contract if the choosing client's view is intended to win.
 
-## MST-006 - Interrupt and Continue change session expiry without a Claude reply
-
-**Defect hunt, master-server.**
-
-*Interrupt and Continue change expiry without a Claude reply*
-
-High confidence. docs/config.md defines master_session_ttl_minutes relative
-to the last Claude reply.
-
-Service::dispatch sets session.reply to now on every accepted interrupt,
-even before the first model poll or during a long drive or deploy wait.
-Interrupting a long operation after the TTL therefore gives an old session
-a full fresh interval. Interrupting the first order before Claude starts
-can later produce a Continue question with no Claude session at all.
-Thread::push also clears reply on Continued. Continue without a held
-message followed by hours of inactivity never expires again until a
-successful reply. The same holds if the released call fails.
-
-Keep the last reply timestamp factual. Represent any permission to continue
-separately and define how long an unused choice lasts.
-
-**Hygiene hunt, master-server.**
-
-* docs/drive.md and default-server.toml describe time since the last reply. dispatch writes session.reply = now on any successful interrupt, even when cancelling an unpolled call or abandoning a deploy observation with no Claude reply. Continued clears reply even without a held order. A choice followed by prolonged inactivity therefore has no timer until the next reply. Define which activity renews or consumes the TTL, use one event reducer and test the two cases. Held remains actionable even at TTL zero, which is appropriate for an already submitted order.
-
 ## MST-007 - An uncertain send can be offered for approval again
 
 **Defect hunt, master-server.**
@@ -279,7 +161,7 @@ docs/drive.md identifies the value as the local project HEAD.
 deploy::inspect checks Catalog::resolve(...).is_some(), then tree runs
 git status --porcelain=v2 --branch in ~/Programs/PROJECT. Resolution checks
 path agreement but does not establish a repository root. If Programs is a
-Git checkout and PROJECT is an ordinary subdirectory left after a partial
+Git checkout and `PROJECT` is an ordinary subdirectory left after a partial
 checkout, Git walks up to Programs. tree accepts that HEAD, dirty state and
 upstream count. The second check repeats the same mistake. The card can
 thus show a plausible unrelated commit for a missing project checkout.
@@ -424,12 +306,6 @@ in the approval and attempt views.
 
 * Routes::checked loads and validates the whole live client file before each model call and each drive call, including waits. Even an unrelated key typo can break a running conversation or prevent receipt observation after sending. current erases all config diagnostics. This is an exception to the launch-only reading described in AGENTS.md. Preserve the documented changed-route refusal in docs/drive.md. Give a route owner the validated startup projection and an explicit change check, distinguish unreadable from changed, and report the offending key or location safely. Test a non-route edit, invalid edit, fleet_clients change and remap between send and wait. Rechecking labels and SSH strings also assumes stable SSH alias resolution. A change to the alias behind an unchanged string cannot be detected by Mapping. State the boundary in docs or bind a checked endpoint identity where available.
 
-## MST-017 - Routes::pin writes a temporary config tree with its own lifetime problems
-
-**Hygiene hunt, master-server.**
-
-* Routes::pin knows the TOML section names, JSON string escaping, required palette (blue), config parent and basename. It resolves AppPaths again after checked. Snapshot::drop silently ignores recursive removal errors and cannot run after a crash. A timed out Project explicitly leaves its process alive but drops its config directory. A delayed reader can see a missing file, which config IO treats as optional. This is a lifetime mismatch even if the reader usually opens immediately. Eliminate the temporary tree with typed stdin. If retained, make shepr-paths own the private runtime subtree, tie deletion to actual child exit, report failed removal and clean abandoned entries under the lease. Test a delayed reader. No evidence that these files belong outside shepr runtime.
-
 ## MST-018 - Each action's destination machine is enumerated in several places
 
 **Hygiene hunt, master-server.**
@@ -554,7 +430,7 @@ Keep the dedicated worker, serialized requests and ownership of the journal. Bot
 
 - A turn reducer should take typed inputs such as a model proposal, preflight observation, send result, receipt, decision or interrupt and emit transitions plus the next effect. Put pending preflight and remaining sends together in one ordered plan. Today response reverses a vector, complete iterates the tail in reverse for navigation and later pops it. An ordered queue would make "first requested start" straightforward.
 - An active job enum should own the matching progress and cancellation channels. A model job owns its replay and session evidence. A tool job owns a checked invocation. A deploy observer can only observe. Use a single source for the job kind and its timeout. Preserve the race rule that a stopped job's proposal is discarded.
-- Split process.rs into Claude stream exchange, model input and proposal language (including INSTRUCTIONS and mod.rs model_input), drive adapter, layout adapter and child setup. Keep the instruction examples close to the accepted grammar. Put reducer tests next to the transitions and keep end-to-end restart and subprocess fixtures at the worker boundary. The current tests.rs includes process, projection, policy, persistence, shutdown and host-routing scenarios in one file.
+- Split process.rs into Claude stream exchange, model input and proposal language (including `INSTRUCTIONS` and mod.rs model_input), drive adapter, layout adapter and child setup. Keep the instruction examples close to the accepted grammar. Put reducer tests next to the transitions and keep end-to-end restart and subprocess fixtures at the worker boundary. The current tests.rs includes process, projection, policy, persistence, shutdown and host-routing scenarios in one file.
 
 The model stream needs a smaller state machine too. response maintains local replayed as well as Call.replayed. Call also has refused, finished, compacted and an optional id. exchange sets finished only after process success. complete and dispatch each interpret combinations for recovery versus cancellation. Preserve the exact replay, consistent session ID, end-turn and successful exit requirements. Represent pre-replay refusal, replayed interruption, verified completion and other failure as distinct results with separate live telemetry. Keep the text classifier refused at the provider boundary. Its stderr and result inputs are two sources for one rule.
 
@@ -584,7 +460,7 @@ Represent review as a reason attached to the checked operation. Currently proces
 
 **Hygiene hunt, master-server.**
 
-* process.rs INSTRUCTIONS independently defines action spellings, enum values, examples, wrappers, default agent and ordering. response parses text up to three ways. Orders accepts only sends while Routine accepts any Action. Empty/oversize batches fall through, and malformed action text becomes a fault only if it begins with a brace. draft repeats the brace heuristic. Fenced tool JSON or a leading explanation becomes visible prose. Pin examples with a build test using the real proposal parser, restrict wrappers by type and test the draft/final classification together. Human-language intent, including Codex choice, quoted tasks and a request to navigate, still needs model evaluation and cannot be guaranteed by a text lint.
+* process.rs `INSTRUCTIONS` independently defines action spellings, enum values, examples, wrappers, default agent and ordering. response parses text up to three ways. Orders accepts only sends while Routine accepts any Action. Empty/oversize batches fall through, and malformed action text becomes a fault only if it begins with a brace. draft repeats the brace heuristic. Fenced tool JSON or a leading explanation becomes visible prose. Pin examples with a build test using the real proposal parser, restrict wrappers by type and test the draft/final classification together. Human-language intent, including Codex choice, quoted tasks and a request to navigate, still needs model evaluation and cannot be guaranteed by a text lint.
 
 ## MST-035 - Model input carries offers and fields the model never needs
 
@@ -866,7 +742,7 @@ Separately, current is captured from Say or Session, not continually refreshed. 
 
 **Hygiene hunt, master-server.**
 
-* deploy.rs inspect reads HOME each time, loads deployments, then Catalog::local reads the checkout again. It discards the resolved path except for is_none and reconstructs HOME/Programs/PROJECT in tree. publish reads HOME again. projects.rs Catalog::load already supplies that path for deploy entries, so agreement normally follows. Concurrent edits can combine surveys from different sources. deployments turns missing, malformed and unreadable files into the same missing-project error. Pass one validated deployment snapshot per survey including root and resolved path. Keep the fresh survey after approval. Test unreadable and changed manifests and path conflicts.
+* deploy.rs inspect reads HOME each time, loads deployments, then Catalog::local reads the checkout again. It discards the resolved path except for is_none and reconstructs HOME/Programs/`PROJECT` in tree. publish reads HOME again. projects.rs Catalog::load already supplies that path for deploy entries, so agreement normally follows. Concurrent edits can combine surveys from different sources. deployments turns missing, malformed and unreadable files into the same missing-project error. Pass one validated deployment snapshot per survey including root and resolved path. Keep the fresh survey after approval. Test unreadable and changed manifests and path conflicts.
 
 ## MST-055 - Nothing ties the installed deploy tool's repository to the displayed tip
 
@@ -894,7 +770,7 @@ Separately, current is captured from Say or Session, not continually refreshed. 
 
 **Hygiene hunt, master-server.**
 
-* plan builds steps from substring hits in every stderr line, with no size or repetition bound beyond capture. Repeated WARNING lines expand into a much larger card, and unknown warnings all become the same label. A changed binding can therefore ask for approval of visibly identical steps. Give reviewed steps a bounded typed representation, surface an explicit change requiring review and refuse a survey that cannot be described safely. Test repeated warnings and two different plans with the same public summary. Do not expose raw tool output to explain a difference.
+* plan builds steps from substring hits in every stderr line, with no size or repetition bound beyond capture. Repeated `WARNING` lines expand into a much larger card, and unknown warnings all become the same label. A changed binding can therefore ask for approval of visibly identical steps. Give reviewed steps a bounded typed representation, surface an explicit change requiring review and refuse a survey that cannot be described safely. Test repeated warnings and two different plans with the same public summary. Do not expose raw tool output to explain a difference.
 
 ## MST-059 - Private deploy output and records can fill the data directory
 

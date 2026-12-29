@@ -13,10 +13,11 @@ use crate::endpoint::ClientEndpointId;
 use crate::limits::{CONFIRM_RESTART_HEIGHT, CONFIRM_RESTART_WIDTH};
 use crate::shell::input::hit_test::contains;
 use crate::shell::presentation::status::panel_contrast_fg;
-use crate::shell::presentation::text::put_text;
+use crate::shell::presentation::text::{display_width, put_text};
 
 #[derive(Debug)]
 pub(in crate::shell) struct ConfirmRestartOverlay {
+    pub(in crate::shell) opening: super::Opening,
     pub(in crate::shell) endpoint_id: ClientEndpointId,
     /// The machine's name as the sidebar shows it.
     pub(in crate::shell) label: String,
@@ -36,9 +37,20 @@ impl ConfirmRestartOverlay {
         ]
     }
 
-    pub(super) fn layout(screen: Rect) -> Option<DialogView> {
-        let q = popup(screen, CONFIRM_RESTART_WIDTH, CONFIRM_RESTART_HEIGHT)?;
+    pub(super) fn layout(&self, screen: Rect) -> Option<DialogView> {
+        let required = self
+            .lines()
+            .iter()
+            .map(|line| display_width(line))
+            .max()
+            .unwrap_or(27)
+            .saturating_add(1);
+        let width = CONFIRM_RESTART_WIDTH.max(required.saturating_add(2));
+        let q = popup(screen, width, CONFIRM_RESTART_HEIGHT)?;
         let i = panel_inner(q)?;
+        if i.width < required || i.height < 6 {
+            return None;
+        }
         let rs = row(i, &[13, 12], 2, i.height.saturating_sub(1));
         let [ok, cancel] = rs.as_slice() else {
             return None;
@@ -105,7 +117,7 @@ impl ConfirmRestartOverlay {
 
     pub(super) fn on_key(&mut self, key: &TerminalKey) -> OverlayEffect {
         match key.code {
-            KeyCode::Enter => {
+            KeyCode::Enter if key.kind == crossterm::event::KeyEventKind::Press => {
                 OverlayEffect::Command(OverlayCommand::RestartMachine(self.endpoint_id.clone()))
             }
             KeyCode::Esc => OverlayEffect::Command(OverlayCommand::CancelClose {

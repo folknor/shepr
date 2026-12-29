@@ -31,10 +31,13 @@ pub(crate) const DAEMON_RESTART_INTERVAL: Duration = Duration::from_millis(500);
 /// client's shared ping budget, which bounds connect, write and response.
 pub const STATUS_REQUEST_TIMEOUT: Duration = shepr_api::client::STATUS_REQUEST_TIMEOUT;
 
-/// The most a launched server's boot log may hold. A launch that finds more
-/// (a server printing without end while it boots) fails and kills the server,
-/// and one that boots successfully empties the log. The cap keeps a runaway
-/// server from filling the runtime directory, which is usually a small tmpfs.
+/// Sampled overflow threshold during startup. A writer can overshoot between
+/// probes, by what it prints in one probe. That is accepted: the log is the
+/// daemon's raw stderr, which panics and libraries write to directly, so no
+/// check inside the daemon could bound it, and a collector process would be one
+/// more thing to supervise for a server that floods stderr while it boots.
+/// Readiness retains the log until the next launch, including any
+/// later panic reports from a daemon without its own log.
 pub(crate) const BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// How many panics a launched server whose own log could not be opened
@@ -51,7 +54,7 @@ pub const SIBLING_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most of the sibling's `--version` output that is read. The real output
 /// is one short line; the cap bounds what a wrong binary can make us hold.
-pub(crate) const SIBLING_VERSION_OUTPUT_BYTES: u64 = 512;
+pub(crate) const SIBLING_VERSION_OUTPUT_BYTES: usize = 512;
 
 /// Maximum time for a newly spawned server to answer a status request with
 /// this build's identity. The deadline allows normal startup while keeping a

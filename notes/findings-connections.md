@@ -85,19 +85,17 @@ Two related type gaps in the same path
 - R/args.rs RemoteCliCommand::ServerStop accepts &str even though stop_remote_server_with_ssh has &BootId and src/cli/stop.rs parses BootId. Keep the type until args renders it.
 - L/stop.rs passes StopOrigin and Option<&BootId> separately. server_stop_request explicitly maps the impossible StartupRestart plus None to an unconditional operator stop. Replace the pair with Operator, Conditional(&BootId) and StartupRestart(&BootId) variants. Derive both the request and wait target from the same value. There is no current public caller of the impossible combination.
 
-## NET-002 - The launch timeout can kill a server in its final save
+## NET-013 - Remote operators miss the boot log notice
 
-**Defect hunt, client-remote.**
+A server started over SSH drops its ready notice. shepr-remote/src/host.rs
+cannot print it into the preamble, and there is no other channel to the client.
 
-*The launch timeout can kill a server in its final save*
+## NET-068 - A daemon of another build is killed after it answered
 
-High impact, high confidence in the interleaving. reference/session-save-shutdown.md promises an unbounded final save and retirement, with no automatic forced stop. The stop client itself respects this. A concurrent launcher can still kill the daemon.
-
-In shepr-server/src/server/headless/bootstrap.rs the socket accepts stops before restore finishes. shepr-api/src/server/api_service.rs accepts a matching stop even while starting. A ping then reports stopping, which wins over starting in shepr-launch/src/status.rs. In shepr-launch/src/local_server.rs, launch_with_outcome disarms SpawnedDaemon only when it sees Running with this build. Stopping has no such branch, and probe_server_at has erased the stopping boot identity. At the 15 second readiness deadline the function returns boot_timeout. The armed guard in shepr-platform/src/daemon.rs kills the process group and child on drop.
-
-For example, stop a freshly bound daemon before the launcher's first running poll. Let it finish restore and enter shutdown, then hold the final write past the remaining launch window. The launcher never sees Running. It kills the daemon while the stop caller is waiting. A slow retirement after the save has the same exposure. This does not require a permanently hung restore.
-
-Retain identity through the transition states and separate launch cancellation from ownership of a daemon already serving or shutting down. Test a child that reports Starting then Stopping, with shutdown held beyond a shortened readiness deadline. Verify it survives the launcher's return. I did not test filesystem recovery after an interrupted save.
+In shepr-launch/src/local_server.rs only a starting or stopping answer marks the
+spawned daemon as published. One that answers as running another build goes
+through sibling_build_mismatch and is still killed by the launch guard, though
+it is already serving. Found by reading, not observed.
 
 ## NET-003 - A prompt HealthPong can time out a healthy connection
 
@@ -182,27 +180,6 @@ Make pipe writes nonblocking and wait for writability or cancellation. Test canc
   directions, a bounded diagnostic collection phase and a single completion result published
   outside the mutex. Test stalled stdin plus a failed handshake or disconnect, including a
   retained read descriptor. Keep shutdown errors as secondary evidence.
-
-## NET-006 - The sibling version check can wait forever after the child exits
-
-**Defect hunt, client-remote.**
-
-*The five second sibling version check can wait forever after child exit*
-
-High confidence. shepr-launch/src/local_server.rs, read_server_version_line checks the deadline only while polling try_wait. After a successful exit it calls take(512).read_to_end on stdout with no deadline. A wrapper that prints the version line, leaves a background helper inheriting stdout and exits successfully causes the read to wait for the helper. The byte limit does not end a short read at newline. Conversely, output exceeding pipe capacity can block the child before exit because the parent is waiting instead of draining it.
-
-This can hang local status client and full status, and strand the remote command past the discovery budget. Read concurrently through the same deadline, ending capture at the first line or size limit while bounding the wait for child exit. Check with a short valid line and an inherited open pipe.
-
-**Hygiene hunt, client-remote.**
-
-- **The sibling version timeout does not cover the output read.** L/local_server.rs
-  read_server_version_line polls for exit first, then reads up to 512 bytes synchronously
-  without a deadline. A successful wrapper that left stdout open in a descendant can hang status
-  forever. A noisy child blocked on a full pipe instead gets a misleading timeout. stderr is
-  discarded, so even a short loader error becomes only an exit status. Use the same bounded
-  subprocess owner with concurrent capped capture, explicit overflow and bounded drain. Test
-  inherited stdout, long output and nonzero exit with a short diagnostic. Also cover failure to
-  spawn the reaper in reap_version_child, which currently drops the moved Child without waiting.
 
 ## NET-007 - A failed foreground login is advertised as retrying automatically
 
@@ -354,26 +331,6 @@ The question should explain that the owner must choose.
   G/login.rs has a third version. G/session.rs strips a literal "[y/N] " from the local prompt
   and uses rendered text as the decision token. Share the consequences and typed offer identity,
   let each renderer add controls, and assert the choice and boot in all presentations.
-
-## NET-013 - Boot log comments, cap and notice disagree with the code
-
-**Defect hunt, client-remote.**
-
-- The BOOT_LOG_MAX_BYTES comment in shepr-launch/src/limits.rs says success empties the log. launch_with_outcome deliberately preserves it, as does the test a_ready_daemon_keeps_what_it_left_in_the_boot_log. Also the Running success return precedes the overflow check, so the bound is a check during polling, not a hard maximum on the retained file. Preserve the useful log and correct the assertion about successful boots.
-
-**Hygiene hunt, client-remote.**
-
-- **Boot-log cap and notice are unreliable.** L/limits.rs says success empties the log.
-  L/local_server.rs launch_with_outcome returns on same-build readiness before testing
-  BOOT_LOG_MAX_BYTES, intentionally retains output and reads a tail. ready_boot_notice stats and
-  reads it again by pathname. Both metadata checks use is_ok_and, silently ignoring errors. The
-  size check between probes cannot prevent a fast writer filling tmpfs. shepr-daemon/main.rs
-  deliberately keeps stderr when logging fails. R/host.rs ensure_remote_server_running drops the
-  returned boot_notice, so the remote client misses that warning. Use one bounded capture at the
-  writer boundary, one typed result with metadata errors and an explicit retention policy.
-  Surface a nonfatal warning over an appropriate status channel, never inject it into the
-  preamble. Test oversized output coincident with ready, stat failure, and unavailable server
-  logging.
 
 ## NET-014 - A failed local observation is reported as no server
 

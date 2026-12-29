@@ -246,6 +246,9 @@ The threshold can be smaller than the window. Missing readings stay
 unknown. A model change can change both numbers.
 
 After 55 minutes since the last reply, choose Continue or New session.
+Continue grants one configured interval to send the next message. Sending
+consumes that choice even if the call fails. Only a Claude reply resets
+the reply clock. Interrupt leaves it alone.
 In the window, press Ctrl+1 or Ctrl+2. With Master open and an empty
 draft you can also say "continue" or "new session" ("fortsett" or
 "ny økt"). A message submitted first waits on the server for the
@@ -433,7 +436,10 @@ even while finishing. Losing focus during capture ends it without sending.
   otherwise. On delivery the owning server checks again. It submits one
   line only with a matching foreground agent, an idle or queueing state
   and a visibly empty prompt. A blocker, existing text, uncertain prompt
-  or other program leaves Enter to you. A changed destination can leave
+  or other program leaves Enter to you. So does recent input to the
+  pane, until the agent has kept drawing for about a second after it.
+  An agent that goes quiet sooner leaves Enter to you until it draws
+  again. A changed destination can leave
   only a Copy button. Check the pane before typing or pasting.
 - An empty, idle Master draft can send on completion. A displayed decision
   accepts only a standalone yes, ja, no or nei at the same revision.

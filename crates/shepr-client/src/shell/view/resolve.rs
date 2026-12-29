@@ -88,7 +88,7 @@ impl ClientShellState {
 pub(in crate::shell) fn overlay_context(state: &ClientShellState) -> OverlayContext<'_> {
     let launcher = state.presentation.shown().global_launcher();
     OverlayContext {
-        navigator_index: &state.endpoints.navigator_index,
+        endpoints: &state.endpoints,
         active_endpoint_id: state.endpoints.presented(),
         keybinds: &state.config.keybinds,
         palette: &state.palette,

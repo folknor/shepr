@@ -18,48 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TRM-001 - Scrolling a region while viewing history can panic the renderer
-
-**Defect hunt, terminal.**
-
-*Scrolling a subregion while looking at history can panic the renderer*
-
-High confidence. This is the first thing I would fix.
-
-The viewport must stay inside the retained grid. In alacritty_terminal
-src/grid/mod.rs, Grid::scroll_up increments a nonzero display_offset up to
-max_scroll_limit before checking whether the region starts at row zero.
-Only a region starting at zero adds history. For a region starting lower
-down, the rows are swapped in place. The viewport nonetheless moves back
-through history, potentially past its beginning.
-
-Use a fresh 80 by 4 pane with the default scrollback budget. Send CSI S
-once to put one row in history, then set_scroll_offset_from_bottom(1).
-Send CSI 2;4r and CSI S. The region is three lines tall and the single
-scroll takes the swap path. There is still one row in history but the
-offset is now two. shepr-term/src/scroll.rs ScrollMetrics::new masks the
-problem by clamping the reported offset. shepr-vt/src/render.rs
-RenderState::update uses the raw offset and reads grid[Line(-2)].
-The full damage from Term::scroll_up_relative ensures it visits that row.
-The same bad conversion exists in read.rs viewport_line for hyperlinks.
-
-In src/grid/storage.rs Storage::compute_index the positive index is 5
-for a logical length of 5, failing the debug assertion. Release builds
-can show spare rows and eventually panic too. With the same setup, use
-1001 single-line region scrolls in total before rendering. The first
-full-screen scroll grew the initial four slots by MAX_CACHE_SIZE (1000)
-and rotated zero to 1003. The region swaps never rotate or grow storage.
-Offset 1002 gives positive index 1005. Subtracting 1004 once from
-1003 + 1005 gives 1004, outside the allocation. The default history
-limit at 80 columns exceeds 1002. PaneTerminal::render_into in
-shepr-mux/src/pane/terminal/backend.rs updates under the core mutex.
-A panic there also risks poisoning the pane core. I did not establish
-which outer task would survive unwinding.
-
-Fix the offset adjustment at the grid scroll itself, only when the
-history moves. Clamping at render time alone still drifts through valid
-history and leaves the scrollbar and grid with different positions.
-
 ## TRM-002 - An incomplete escape can turn a paste into keystrokes
 
 **Defect hunt, terminal.**
@@ -102,12 +60,12 @@ split of this input for one paste and no Enter.
 High confidence. The loss is in shepr-mux.
 
 Send CSI 8m, print sample, then CSI 0m in an otherwise default pane.
-Alacritty sets HIDDEN and shepr-vt/src/cell.rs sets CellStyle::invisible.
+Alacritty sets `HIDDEN` and shepr-vt/src/cell.rs sets CellStyle::invisible.
 In shepr-mux/src/pane/terminal/helpers.rs, terminal_default_bg returns
 None unless the child overrode the default. terminal_cell_paint tries to
 conceal the glyph by setting fg to bg.or(default_bg), also None here.
 Both colors become WireColor::Reset. The function never sets
-WireStyleFlags::HIDDEN. terminal_buffer_symbol_into retains the glyph.
+WireStyleFlags::`HIDDEN`. terminal_buffer_symbol_into retains the glyph.
 
 On both full and patch output shepr-termio/src/blit.rs consequently
 emits normal default foreground and background (39 and 49), without
@@ -167,7 +125,7 @@ High confidence. These are ordinary modeled keys.
 
 In shepr-term/src/key/encode.rs, encode_kitty_functional_key explicitly
 uses the 13~ form of F3 to avoid a cursor position report. With only
-DISAMBIGUATE set, try_encode_csi_u returns None for functional keys
+`DISAMBIGUATE` set, try_encode_csi_u returns None for functional keys
 without Super or an event suffix before that encoder runs. Ctrl+F3
 therefore goes through encode_modified_special and the F3 table row in
 key/tables.rs, producing CSI 1;5R, identical to a cursor report for
@@ -202,34 +160,6 @@ The table deliberately ignores modifiers so releases follow the press.
 Use the underlying Tab identity for lease lookup and keep the actual
 chord for routing. Check the reverse modifier transition as well.
 
-## TRM-007 - Three editing controls produce the wrong grid
-
-**Defect hunt, terminal.**
-
-*Three forwarded editing controls produce incorrect grid contents*
-
-High confidence. These are implemented operations whose behavior breaks
-their own scope. The dispatch path for each runs from vte src/ansi.rs
-through shepr-vt/src/handler.rs to alacritty_terminal src/term/mod.rs.
-
-- Delete characters can erase text to the left of the cursor. In an
-  eight-column pane print ABCDEFGH, then CSI 6G and CSI 5P. The prefix
-  ABCDE should remain. Term::delete_chars caps count at the entire width,
-  then clears from columns - count (index 3). Only ABC remains. Clamp
-  the count to the suffix beginning at the cursor.
-- Erase above leaves row one intact when the cursor is on row two.
-  Print old, send CSI 2;1H then CSI 1J. Term::clear_screen for
-  ClearMode::Above resets preceding rows only when cursor.line > 1.
-  Row two has zero-based line 1, so old survives. Reset the preceding
-  range even when it contains exactly one row.
-- Horizontal absolute positioning moves vertically in origin mode.
-  On a ten-line screen send CSI 3;9r, CSI ?6h, CSI 5G and print X.
-  Setting origin puts the cursor on physical row 3. Term::goto_col
-  passes that absolute zero-based line 2 to goto, which adds the
-  region origin again. X lands on row 5. move_up, move_down and their
-  carriage-return forms also pass absolute lines to this relative
-  calculation. Separate origin-relative addressing from physical motion.
-
 ## TRM-008 - Clearing the screen can cut a wrapped prompt
 
 **Defect hunt, terminal.**
@@ -238,13 +168,13 @@ through shepr-vt/src/handler.rs to alacritty_terminal src/term/mod.rs.
 
 High confidence against Terminal::clear_screen's contract in
 shepr-vt/src/lib.rs. It promises to keep the cursor's soft-wrapped
-line. In a four-column, two-row pane with history, print ABCDEFGHI.
+line. In a four-column, two-row pane with history, print `ABCDEFGHI`.
 ABCD is in history, EFGH and I are live. Send CSI 1;1H to return to
 the middle of the logical line, then CSI K to erase EFGH and its wrap
 flag. The cursor's logical line now spans ABCD and the cleared first
 live row, and fits in two rows. The backward walk stops at Line(0)
-without inspecting grid[Line(-1)]'s WRAPLINE. clear_history discards
-ABCD. A simpler case without erasing anything is to print ABCDE,
+without inspecting grid[Line(-1)]'s `WRAPLINE`. clear_history discards
+ABCD. A simpler case without erasing anything is to print `ABCDE`,
 then CSI S to scroll ABCD into history with E at the top and move the
 cursor to E with CSI 1;1H. Clear retains only E.
 
@@ -381,7 +311,7 @@ I would replace the parallel grammar with a narrow extension to the pinned parse
 
 **Hygiene hunt, terminal.**
 
-- **Read formatting repeats cell and wrap rules.** shepr-vt/src/format.rs push_cell_text reimplements src/cell.rs cell_text_into except for clearing the destination. format_range reads WRAPLINE separately from src/read.rs row_wrap and retains a Vec of cell references for an entire soft-wrapped line, even though only the last physical row is trimmed. shepr-mux/src/pane/terminal/helpers.rs terminal_extract_selection uses this path. Share an append operation and wrap accessor, stream completed rows and track the last nonblank byte offset. Test a long wrapped selection, spacer boundaries and trailing blank rows. read_text_screen clamps columns via grid_point while viewport_hyperlink_uri returns ColumnOutOfRange. Make the selection clamp explicit in a selection-specific API and test it apart from strict point lookup.
+- **Read formatting repeats cell and wrap rules.** shepr-vt/src/format.rs push_cell_text reimplements src/cell.rs cell_text_into except for clearing the destination. format_range reads `WRAPLINE` separately from src/read.rs row_wrap and retains a Vec of cell references for an entire soft-wrapped line, even though only the last physical row is trimmed. shepr-mux/src/pane/terminal/helpers.rs terminal_extract_selection uses this path. Share an append operation and wrap accessor, stream completed rows and track the last nonblank byte offset. Test a long wrapped selection, spacer boundaries and trailing blank rows. read_text_screen clamps columns via grid_point while viewport_hyperlink_uri returns ColumnOutOfRange. Make the selection clamp explicit in a selection-specific API and test it apart from strict point lookup.
 
 **Design hunt, terminal.**
 
@@ -534,7 +464,7 @@ Two separate decisions belong inside this change.
 
 **Hygiene hunt, terminal.**
 
-- **Table checks stop at a named last variant.** shepr-vt/src/modes.rs MODES indexes shepr-term/src/modes.rs DecMode by discriminant. The compile-time assertion ends at InBandResize. Appending a variant and its number after that one leaves the assertion and uniqueness loop green while lookup can index past the array. Generate the enum and complete list together or use an exhaustive match. Similarly shepr-term/src/key/tables.rs functional_keys! repeats the matched KeyCode and returned KeyCode on each row. Generate both from one expression or check every row in both directions. Current rows appear consistent.
+- **Table checks stop at a named last variant.** shepr-vt/src/modes.rs `MODES` indexes shepr-term/src/modes.rs DecMode by discriminant. The compile-time assertion ends at InBandResize. Appending a variant and its number after that one leaves the assertion and uniqueness loop green while lookup can index past the array. Generate the enum and complete list together or use an exhaustive match. Similarly shepr-term/src/key/tables.rs functional_keys! repeats the matched KeyCode and returned KeyCode on each row. Generate both from one expression or check every row in both directions. Current rows appear consistent.
 
 ## TRM-037 - Help rows and editing rules live with the wrong owner
 
@@ -598,7 +528,7 @@ Use one bounded probe reader in termio based on shepr-client/src/terminal_setup.
 
 **Hygiene hunt, terminal.**
 
-- **Preview duplicates theme policy.** main.rs Options::parse starts at HostHue::Blue while shepr-config/src/machine.rs DEFAULT_LOCAL_HUE also chooses Blue. The preview's dependency allowlist excludes config. Put the default with HostHue or check the two in a cross-crate test. Generate USAGE hue names from HostHue::ALL and name. shepr-term/src/host_tint.rs matching_slot and ansi_index duplicate six mappings with intentional orange/purple exceptions. Derive both from one row per hue. shepr-palette-preview/src/render.rs fg/bg repeat the RGB SGR format already in seq.rs ColorParam, and ui_tokens, surfaces and text_tokens maintain overlapping role lists. Derive those lists from role metadata and test completeness. Preview emits truecolour even for redirected output and limited-colour terminals, so printed numeric contrasts describe intended RGB values only. Document that assumption.
+- **Preview duplicates theme policy.** main.rs Options::parse starts at HostHue::Blue while shepr-config/src/machine.rs DEFAULT_LOCAL_HUE also chooses Blue. The preview's dependency allowlist excludes config. Put the default with HostHue or check the two in a cross-crate test. Generate `USAGE` hue names from HostHue::ALL and name. shepr-term/src/host_tint.rs matching_slot and ansi_index duplicate six mappings with intentional orange/purple exceptions. Derive both from one row per hue. shepr-palette-preview/src/render.rs fg/bg repeat the RGB SGR format already in seq.rs ColorParam, and ui_tokens, surfaces and text_tokens maintain overlapping role lists. Derive those lists from role metadata and test completeness. Preview emits truecolour even for redirected output and limited-colour terminals, so printed numeric contrasts describe intended RGB values only. Document that assumption.
 
 **Design hunt, terminal.**
 

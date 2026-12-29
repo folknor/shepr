@@ -18,24 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## VOX-001 - A name match can manufacture an approval
-
-**Defect hunt, voice.**
-
-*A name match can manufacture a Master approval*
-
-High confidence. docs/drive.md limits a spoken decision to standalone yes, ja, no or nei. Give speilegg a directory named yes under Programs. With the last page of an approval visible and the draft empty, dictate "project yes". No recognition error is needed.
-
-- server/headless/names.rs loads the host's projects. In names/matching.rs, resolve accepts an exact match after a trigger even for a common word. Its replacement span includes the trigger. The result is "yes".
-- voice/names.rs drain_matches validates that edit and passes both versions to deliver_voice. master/mod.rs speech_with_original uses the original only to construct an undo step. The first insert binds the draft to the painted decision in master/editor.rs replace. Replacing the words preserves that binding.
-- send_at runs decision on the corrected draft and can send Decide(true). The revision checks all succeed. The same problem applies to "project continue" with a project named continue and an expired session. That can release an order waiting on the server.
-
-Parse decisions and session choices exclusively from the uncorrected final. Keep name edits outside both control paths. Test both directions, including a valid answer that a correction would change.
-
-**Hygiene hunt, voice.**
-
-- **Correction can manufacture consent.** N/matching.rs resolve includes a trigger in the replaced span. With one project called yes, "project yes" becomes "yes" by exact triggered match even if yes is a common word. G/names.rs correction accepts this fully explained edit. G/mod.rs deliver_voice supplies both strings, but shepr-gui/src/master/mod.rs speech_with_original uses the original only for undo. send_at calls shepr_api::schema::master::decision on the corrected draft. With a visible current approval and empty composer this can approve a non-standalone answer. Similarly a project called continue can turn "project continue" into session::choice. Revision checks still apply. shepr-web/src/assets/app.js also decides from delivered words. Give decisions and session choices a separate input type constructed only from the uncorrected final, require matching intent if edited, and keep other answers for review. Test all four decision words and both session choices against triggered, unchanged, timed out and stale results across both clients.
-
 ## VOX-002 - Speech from Settings can run a command after it closes
 
 **Defect hunt, voice.**
@@ -121,81 +103,6 @@ Track the latest uncancelled outstanding operation across capture, final decode 
 *Login Escape can be followed by a Master send*
 
 High confidence in dispatch. docs/config.md says login dialogs own input and also promises Escape cancels wake dictation. main.rs content returns dialog before installing with_voice. login.rs consumes Escape to reject the login. voice/mod.rs dialog_changed deliberately preserves a wake to an idle Master, and deliver_voice allows it even during the dialog. Thus pressing Escape during that wake can dismiss the login and still send speech. Resolve the conflicting controls explicitly. A cancel gesture while a wake is live must revoke delivery, including the name wait.
-
-## VOX-007 - Dictation can submit text that is queued but not yet drawn
-
-**Defect hunt, voice.**
-
-*Pending PTY input does not revoke the empty-prompt evidence*
-
-High confidence in the ordering, timing dependent in use. docs/drive.md says existing text leaves Enter to the owner. In server/pane_input.rs dictate and shepr-mux/src/pane/runtime/input.rs try_send_dictation the evidence is a screen revision. unchanged_prompt tests only content revision and synchronized output. Enqueuing user input does not change either.
-
-Start from an empty recognized prompt. Queue ordinary text or a paste from either client, then deliver dictation before the child redraws. The same screen passes the check. The PTY receives the earlier draft followed by speech and Enter, submitting both. This can also happen with a slow child and a backlog. One queue slot for speech plus Enter only prevents interleaving within that write. Track input that invalidates prompt evidence across all producers and require fresh evidence before allowing Enter again. Test with the PTY consumer held back.
-
-**Defect hunt, panes-persist.**
-
-*Dictation can submit text another client has just typed*
-
-High confidence. This crosses into shepr-server/server/pane_input.rs. AGENTS.md and docs/drive.md require an empty agent prompt before the server adds Enter. The evidence used for this decision survives user input that makes it obsolete.
-
-Start with a recognized idle agent showing an empty prompt. Queue an ordinary text commit or paste from the window, then a final dictation from the phone before the agent redraws. The PTY actor can still have the first item in its inbox. Even if the first write has completed, the client process may not have run yet.
-
-* PaneRuntime::try_send_bytes in shepr-mux/pane/runtime/input.rs enqueues the first input without invalidating prompt evidence.
-* dictate reads the same empty screen. PaneTerminalCore::unchanged_prompt in pane/terminal.rs checks the content revision and synchronized output. Neither records input admission.
-* try_send_dictation enqueues the dictation and Enter as one item. PtyIoInbox in shepr-pty/actor.rs preserves the earlier text ahead of that item. The agent receives both pieces and an Enter. The first client never asked to submit its draft.
-
-The existing redraw test covers a different interleaving. Hold actor writes, admit text, then dictate against the same screen and inspect the queued bytes. Invalidate empty-prompt evidence on input admission across all routes. Require fresh prompt evidence after earlier input is delivered before permitting another automatic Enter. Checking queue length alone misses the interval after write and before redraw.
-
-**Defect hunt, server-core.**
-
-*Dictation can submit someone else's pending input*
-
-High confidence. This can send a draft the owner meant to review.
-
-docs/drive.md says existing text leaves Enter to the owner. The native
-ShellPaneInput arm in server/headless.rs and the phone ObserverAction::Input
-arm in server/headless/endpoint_requests.rs both reach server/pane_input.rs
-dictate. They check the foreground job, ownership, screen and cursor. The
-final check in shepr-mux/src/pane/runtime/input.rs try_send_dictation holds
-the core lock through enqueue. That protects against redraws during the
-check. It cannot see earlier input that has yet to produce a redraw.
-
-Start with an eligible idle agent and an empty composer. Queue an ordinary
-paste of "draft " from one client, then final dictation from another before
-the first paste is echoed. Both events can run in one drain_server_events
-batch. try_send_bytes hands the first payload to the PTY actor inbox
-(shepr-pty/src/actor.rs try_write_user_input). It does not advance the
-terminal's content revision. PaneTerminalCore::unchanged_prompt checks just
-revision equality and synchronized output. The same empty row still
-authorizes the second payload with Enter. The child can then receive
-"draft ", the dictation and Enter in order. Two dictations can likewise
-spend the same prompt evidence twice. No stale client or malformed request
-is required.
-
-Treat accepted prompt-changing input as consuming the evidence. Cover all
-writers to the same runtime, including the observer. An empty actor inbox
-alone would be insufficient since the child can have read the first input
-without repainting. Test with a recording input sink and a fixed screen,
-then with fresh prompt evidence. I did not measure actual agent echo times.
-
-**Hygiene hunt, voice.**
-
-- **A delivery veto can be consumed more than once.** S/pane_input.rs dictate and shepr-mux/src/pane/runtime/input.rs try_send_dictation check the screen revision, including sync buffering, under the terminal lock at admission. shepr-mux/src/pane/terminal.rs unchanged_prompt only checks output. An ordinary key/paste already queued before echo, or two finals queued before redraw, can use the same apparently blank prompt. Risk of submitting pending text. Track intervening input and consume the empty-prompt evidence on admission until fresh screen evidence arrives. Test with a PTY queue accepting two writes and no intervening output. The existing redraw test covers a different ordering.
-
-**Hygiene hunt, server-core.**
-
-* The server protects Enter against a redraw with unchanged_prompt under
-  the mux core lock. It checks content revision and synchronized buffering,
-  not user input already queued since the prompt was drawn. A key or
-  earlier dictation from either viewer followed by dictation before echo
-  can reuse the same visibly blank prompt. Also, the stored state must be
-  Idle or Working, but screen_state only has to differ from Blocked, so
-  Unknown passes that particular check. The prompt and foreground checks
-  still apply. Treat unacknowledged edits as uncertainty, consume prompt
-  evidence on admission and require fresh evidence to restore submission.
-  Test two admissions before any PTY output and Unknown with plausible
-  prompt geometry. I did not reproduce the race or establish which agent
-  versions can produce that last combination.
 
 ## VOX-008 - A blank second row can hide a Codex draft
 
@@ -369,13 +276,13 @@ High confidence. voice/panel.rs SaveWords compares lowercase strings across kind
 
 **Hygiene hunt, voice.**
 
-- **Trigger validation differs in three places.** G/panel.rs SaveWords lowercases and checks cross-kind duplicates before folding. G/names.rs Names::load accepts nonblank duplicates and multiword values. N/matching.rs resolve folds punctuation and Norwegian letters and takes the first equal trigger. "foo-bar" and "foobar", or "aa" and the Norwegian letter a with ring, can silently select one of two kinds. P Kind includes Deployment which GUI KINDS excludes. The GUI limit NAME_TRIGGERS, hard-coded 64 in its error, and server 64 currently agree. Server-only text 8192 bytes and 256 tokens silently bypass correction. Move a checked trigger set, normalization and wire budgets into shared code. Validate both storage and received requests. Test normalized collisions, empty folds and exact boundaries.
+- **Trigger validation differs in three places.** G/panel.rs SaveWords lowercases and checks cross-kind duplicates before folding. G/names.rs Names::load accepts nonblank duplicates and multiword values. N/matching.rs resolve folds punctuation and Norwegian letters and takes the first equal trigger. "foo-bar" and "foobar", or "aa" and the Norwegian letter a with ring, can silently select one of two kinds. P Kind includes Deployment which GUI `KINDS` excludes. The GUI limit NAME_TRIGGERS, hard-coded 64 in its error, and server 64 currently agree. Server-only text 8192 bytes and 256 tokens silently bypass correction. Move a checked trigger set, normalization and wire budgets into shared code. Validate both storage and received requests. Test normalized collisions, empty folds and exact boundaries.
 
 **Design hunt, voice.**
 
 *Make trigger identity agree with matching (high)*
 
-GUI/panel.rs Item::SaveWords splits on commas and whitespace, lowercases, deduplicates and checks other kinds by string equality. GUI/names.rs Names::load accepts any nonblank spelling of a selectable kind under the count limit. server/headless/names/matching.rs resolve folds away punctuation and transliterates Norwegian letters, then takes the first matching trigger. Thus "foo-bar" for File and "foobar" for Project pass the editor but select whichever kind is first. Saving a kind removes and appends its rows, so a save can change the winner. A punctuation-only key can also fold to empty. The GUI limit NAME_TRIGGERS and server literal 64 agree. GUI KINDS excludes Deployment but Operation::Match accepts it.
+GUI/panel.rs Item::SaveWords splits on commas and whitespace, lowercases, deduplicates and checks other kinds by string equality. GUI/names.rs Names::load accepts any nonblank spelling of a selectable kind under the count limit. server/headless/names/matching.rs resolve folds away punctuation and transliterates Norwegian letters, then takes the first matching trigger. Thus "foo-bar" for File and "foobar" for Project pass the editor but select whichever kind is first. Saving a kind removes and appends its rows, so a save can change the winner. A punctuation-only key can also fold to empty. The GUI limit NAME_TRIGGERS and server literal 64 agree. GUI `KINDS` excludes Deployment but Operation::Match accepts it.
 
 Define a shared TriggerSet constructor with one token grammar, folded nonempty unique keys, triggerable kind and count bound. Use it for defaults in shepr-protocol/src/names.rs triggers, preference load, panel save and request validation. Preserve original display spelling separately. Revalidate on decode. Put the shared spelling rules somewhere both sides can use without linking server code into the GUI. Keep fuzzy ranking server-side.
 
@@ -414,72 +321,6 @@ High confidence. In server/headless/names.rs Service::lane caps live keys at eig
 **Design hunt, voice.**
 
 The scheduling exception deserves a fix independently. Service::lane limits live keys to eight and lookup holds the guard inside the filesystem thread beyond timeout. HeadlessServer::name_query gives every warm Match its own Lane::default() to avoid waiting behind refresh. Index::answer can still call try_exists for a path on that thread. A stuck mount can leave one thread per warm match beyond the three-second timeout, outside the lane budget. The GUI gives up after 400 ms and the cached match index can remain eligible for 600 seconds. Keep fast reads independent of rebuilds, with a bounded pool for path probes whose permit lives until actual worker exit. Fall back unchanged on saturation. Test with a gated fake exists callback. No live filesystem stall was measured.
-
-## VOX-021 - The clipboard guide says pane dictation never presses Enter
-
-**Defect hunt, voice.**
-
-*Two manual entries disagree with current behavior*
-
-High confidence. docs/clipboard.md says successful pane dictation never presses Enter. docs/drive.md and try_send_dictation explicitly allow Enter, a material distinction before speaking. docs/config.md also lists toggle_speech and toggle_speech_master twice in consecutive rows. The two rows describe the same bindings.
-
-**Defect hunt, tui-shell.**
-
-*The clipboard manual gives an unsafe guarantee about pane dictation*
-
-High confidence. docs/clipboard.md, Pasting, says successful native pane
-dictation never presses Enter. docs/drive.md, Dictation in the window,
-warns it can submit immediately. crates/shepr-server/src/server/pane_input.rs
-in dictate passes a revision to try_send_dictation when the foreground
-agent, state, prompt and screen checks permit submission. The test
-dictation_has_one_queue_slot_and_redraw_revokes_enter illustrates the
-conditional Enter. Someone relying on the clipboard page could dictate a
-prompt expecting time to edit it and send it to a provider immediately.
-Distinguish ordinary paste from final dictation and give the same warning
-as the drive manual. I did not audit voice recognition or delivery itself.
-
-**Defect hunt, agents-host.**
-
-- High confidence. docs/clipboard.md says successful pane dictation never presses Enter. docs/drive.md and shepr-mux/pane/runtime/input.rs try_send_dictation explicitly allow it. This affects whether the owner expects a chance to review text. docs/config.md also lists toggle_speech and toggle_speech_master twice.
-
-**Defect hunt, server-core.**
-
-*Documentation and remaining coverage*
-
-docs/clipboard.md says successful native pane dictation never presses
-Enter. docs/drive.md and server/pane_input.rs dictate explicitly allow
-automatic submission. High confidence. This can mislead someone relying
-on a chance to review. Keep the ordinary paste guarantee and describe
-dictation separately.
-
-**Defect hunt, terminal.**
-
-- docs/clipboard.md says successful pane dictation never presses Enter.
-  docs/drive.md and shepr-mux/src/pane/runtime/input.rs try_send_dictation
-  explicitly support conditional submission. The clipboard text is stale.
-
-**Defect hunt, web-chat.**
-
-- docs/clipboard.md says successful native pane dictation never presses
-  Enter. docs/drive.md and docs/web.md describe conditional submission, and
-  shepr-server/src/server/pane_input.rs dictate plus shepr-mux/src/pane/runtime/input.rs
-  try_send_dictation implement it. High confidence that the clipboard
-  guidance is stale. Ordinary Paste adds no Enter. Embedded newlines still
-  go through in unbracketed mode.
-
-**Defect hunt, window.**
-
-- docs/clipboard.md says successful pane dictation never presses Enter. AGENTS.md and docs/drive.md allow a server-checked submission. This is a documentation conflict at the dictation boundary. I did not review the dictation implementation.
-
-**Hygiene hunt, server-core.**
-
-* docs/clipboard.md says successful native pane dictation never presses
-  Enter. docs/drive.md, docs/web.md and pane_input::dictate allow a
-  conditional Enter, implemented by shepr-mux/pane/runtime/input.rs
-  try_send_dictation. Correct the clipboard page and point to one
-  delivery contract. Test ordinary paste and each dictation disposition
-  against identical prompts. A documentation check can flag the old
-  absolute claim, but prose still needs review.
 
 ## VOX-022 - Foreground checks run blocking lookups on the server loop
 
@@ -664,11 +505,11 @@ Expose a voice-level source choice and a resolved capture route with requested a
 
 **Hygiene hunt, voice.**
 
-- **Model data has multiple catalogs.** reference/voice/install.py MODELS repeats the six size/digest pairs in V/lib.rs load_paths and V/models.rs check_stt/Wake::load. They agree by inspection. The bundled classifier digest is installer-only by design. Default filenames also occur in Voice::load, G/listener.rs Choices::load, G/panel.rs model/scan and G/worker.rs load. The panel repeats front-end filenames while V/models.rs uses roest constants. GUI worker::root and shepr-web/src/audio.rs Models::load compute the same rost/models suffix. Use a checked-in manifest consumed by the standalone Python installer and Rust, derive display names, default paths and pins, and check roest constants in a build test. Keep user classifiers distinct. Model verification opens a file and the parser reopens by path, so a concurrent replacement can defeat the verified-file assumption. Where supported pass verified bytes or an open handle and test replacement.
+- **Model data has multiple catalogs.** reference/voice/install.py `MODELS` repeats the six size/digest pairs in V/lib.rs load_paths and V/models.rs check_stt/Wake::load. They agree by inspection. The bundled classifier digest is installer-only by design. Default filenames also occur in Voice::load, G/listener.rs Choices::load, G/panel.rs model/scan and G/worker.rs load. The panel repeats front-end filenames while V/models.rs uses roest constants. GUI worker::root and shepr-web/src/audio.rs Models::load compute the same rost/models suffix. Use a checked-in manifest consumed by the standalone Python installer and Rust, derive display names, default paths and pins, and check roest constants in a build test. Keep user classifiers distinct. Model verification opens a file and the parser reopens by path, so a concurrent replacement can defeat the verified-file assumption. Where supported pass verified bytes or an open handle and test replacement.
 
 **Design hunt, voice.**
 
-The model inventory is distributed across repository reference/voice/install.py MODELS and defaults, audio/models.rs check_stt and Wake::load, audio/lib.rs Voice::load and load_paths, GUI/worker.rs root and load, GUI/listener.rs Choices::load and GUI/panel.rs scan and model. The shared pins appear consistent. The installer pins the example wake classifier while runtime deliberately accepts other classifiers. Keep that distinction and support renamed STT files. Put canonical names, roles, default selections, sizes, digests and download metadata in one packaged data source consumed by Python and embedded by Rust. Keep consent and publication in the installer. The two verifications are necessary at different times.
+The model inventory is distributed across repository reference/voice/install.py `MODELS` and defaults, audio/models.rs check_stt and Wake::load, audio/lib.rs Voice::load and load_paths, GUI/worker.rs root and load, GUI/listener.rs Choices::load and GUI/panel.rs scan and model. The shared pins appear consistent. The installer pins the example wake classifier while runtime deliberately accepts other classifiers. Keep that distinction and support renamed STT files. Put canonical names, roles, default selections, sizes, digests and download metadata in one packaged data source consumed by Python and embedded by Rust. Keep consent and publication in the installer. The two verifications are necessary at different times.
 
 ## VOX-037 - The voice installer assumes a different host contract from the engine
 
@@ -680,7 +521,7 @@ The model inventory is distributed across repository reference/voice/install.py 
 
 **Hygiene hunt, voice.**
 
-- **Local test layout.** V/models.rs survey_models and V/listening.rs replay helpers assume a sibling checkout spelled r + U+00F8 + st. V/tests.rs and listening.rs read .reports/voice, and those files plus V/pulse/tests.rs open_to_first_samples use research/rost/brokkr.d/speech. These ignored tests fail without the owner's separate fixtures even with the documented installation, and filtered brokkr test includes ignored tests. missing_models_name_the_file assumes /nonexistent/voice is absent. Use an explicit owner-supplied read-only fixture manifest for probes and ScratchDir for missing paths. Check fixture dependencies statically. The 320-sample replay chunk and timing label also duplicate BLOCK.
+- **Local test layout.** V/models.rs survey_models and V/listening.rs replay helpers assume a sibling checkout spelled r + U+00F8 + st. V/tests.rs and listening.rs read .reports/voice, and those files plus V/pulse/tests.rs open_to_first_samples use research/rost/brokkr.d/speech. These ignored tests fail without the owner's separate fixtures even with the documented installation, and filtered brokkr test includes ignored tests. missing_models_name_the_file assumes /nonexistent/voice is absent. Use an explicit owner-supplied read-only fixture manifest for probes and ScratchDir for missing paths. Check fixture dependencies statically. The 320-sample replay chunk and timing label also duplicate `BLOCK`.
 
 ## VOX-039 - Voice errors can expose local names and run long
 
@@ -754,14 +595,14 @@ Have one checked edit applicator in the shared protocol or client library. Send 
 
 **Hygiene hunt, voice.**
 
-- **Phrase policy.** G/listener.rs Row encodes scope as usize with WHEN, parallel Scope array, panel defaults 1/2 and event checks 1/2. String actions are filtered by LOCAL/TRANSCRIPT, tested again at dispatch, and interrupt identity inferred by starts_with. G/listener.rs phrases and V/phrases.rs Monitor::new both check pairwise repetitions. Phrase::new copies the cleanup vocabulary and short-bracket rule from the pinned roest version. Use typed scope/action records and one validated phrase set for loading, editing, trials and listening. Keep a release check against roest cleanup for the unavoidable external boundary. Test safe action enumeration and repetitions. G/panel.rs defaults a manually typed first "stopp" to interrupt too, despite docs/config.md assigning this special default to the Add stopp button. Carry the creation intent explicitly.
+- **Phrase policy.** G/listener.rs Row encodes scope as usize with WHEN, parallel Scope array, panel defaults 1/2 and event checks 1/2. String actions are filtered by `LOCAL`/`TRANSCRIPT`, tested again at dispatch, and interrupt identity inferred by starts_with. G/listener.rs phrases and V/phrases.rs Monitor::new both check pairwise repetitions. Phrase::new copies the cleanup vocabulary and short-bracket rule from the pinned roest version. Use typed scope/action records and one validated phrase set for loading, editing, trials and listening. Keep a release check against roest cleanup for the unavoidable external boundary. Test safe action enumeration and repetitions. G/panel.rs defaults a manually typed first "stopp" to interrupt too, despite docs/config.md assigning this special default to the Add stopp button. Carry the creation intent explicitly.
 
 **Design hunt, voice.**
 
 The action and condition decisions also have several owners.
 
 - GUI/listener.rs Row is (u64, String, usize, String). WHEN, phrases, GUI/panel.rs Item::When and Item::Save and listener_event encode scope by position or literal 1 and 2. audio/phrases.rs Scope::active answers the basic scope question again. Capture and execution both need checks, using the same predicate plus live execution constraints.
-- shepr-gui/src/input/commands.rs LOCAL and TRANSCRIPT already own voice eligibility. GUI/listener.rs actions adds cancel and send, phrases checks membership, listener_event repeats the table lookup, classifies interrupts by string prefix and passes a string to local_command. Work::available and interrupt_work independently select Master versus agent. Their current explicit and combined choices agree, including no fallback to hidden Master. Work::available("") is also used for any busy work. The table flags are a good allowlist. The prefix and wildcard routing would silently classify a new action.
+- shepr-gui/src/input/commands.rs `LOCAL` and `TRANSCRIPT` already own voice eligibility. GUI/listener.rs actions adds cancel and send, phrases checks membership, listener_event repeats the table lookup, classifies interrupts by string prefix and passes a string to local_command. Work::available and interrupt_work independently select Master versus agent. Their current explicit and combined choices agree, including no fallback to hidden Master. Work::available("") is also used for any busy work. The table flags are a good allowlist. The prefix and wildcard routing would silently classify a new action.
 - Replace the tuple with a stable PhraseId, source spelling, Scope and SpokenAction parsed at the preference boundary. Keep the allowable window commands in the command registry and use a closed interrupt selector with one resolve(work) returning the pinned target or an unavailable reason. Dispatch that target directly. Keep a private trial reply incapable of invoking the action dispatcher.
 
 ## VOX-049 - Repeated phrases can match two entries
@@ -778,7 +619,7 @@ Have audio construct a validated PhraseSet by inserting all four normalized form
 
 **Hygiene hunt, voice.**
 
-- **Tuning hazards.** V/phrases.rs Segment::push and Monitor::release each require three speech frames and HISTORY. Monitor::peak hard-codes 21 and 10 while isolated_word indexes using PEAK and SPAN. A change to just one can move the filter or cause an out-of-range slice. Room history 1875, offsets 32/124, percentile 9/10, power window 6, thresholds 2.5/50/0.001, shoulder ratios, repetition count 4 and focus sample constants 1360/400/2560/800/1280 are inline. Derive windows from SAMPLE_RATE, FRAME_SAMPLES and one documented detector policy, assert geometric invariants at compile time and test exact onset, pause, release and peak boundaries. No need to expose all of them as user config.
+- **Tuning hazards.** V/phrases.rs Segment::push and Monitor::release each require three speech frames and `HISTORY`. Monitor::peak hard-codes 21 and 10 while isolated_word indexes using PEAK and SPAN. A change to just one can move the filter or cause an out-of-range slice. Room history 1875, offsets 32/124, percentile 9/10, power window 6, thresholds 2.5/50/0.001, shoulder ratios, repetition count 4 and focus sample constants 1360/400/2560/800/1280 are inline. Derive windows from SAMPLE_RATE, FRAME_SAMPLES and one documented detector policy, assert geometric invariants at compile time and test exact onset, pause, release and peak boundaries. No need to expose all of them as user config.
 
 ## VOX-051 - Unrelated voice limits borrow each other
 

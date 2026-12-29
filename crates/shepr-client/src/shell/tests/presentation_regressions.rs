@@ -72,6 +72,34 @@ fn unavailable_view_respects_a_collapsed_single_endpoint_sidebar() {
 }
 
 #[test]
+fn close_requires_a_committed_question_and_the_same_panes() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.compose(100, 28).expect("workspace");
+    state.open_confirm_close_overlay(test_workspace_id("w1"));
+    drop(state.compose_frame(100, 28).expect("uncommitted question"));
+    let mut outcome = ClientShellInput::default();
+    crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
+    assert!(outcome.actions.is_empty());
+    assert!(matches!(state.overlay, Some(Overlay::ConfirmClose(_))));
+
+    state.compose(100, 28).expect("visible question");
+    let mut changed = snapshot();
+    changed.panes[0].pane_id = test_pane_id("w1:p2");
+    changed.focused_pane_id = Some(test_pane_id("w1:p2"));
+    state.set_snapshot(Box::new(changed));
+    crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
+    assert!(outcome.actions.is_empty());
+    assert!(matches!(state.overlay, Some(Overlay::ConfirmClose(_))));
+    crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
+    assert!(outcome.actions.is_empty());
+    state.compose(100, 28).expect("refreshed question");
+    crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
+    assert!(!outcome.actions.is_empty());
+    assert!(state.overlay.is_none());
+}
+
+#[test]
 fn client_presentation_regression_removed_navigator_target_accepts_visible_fallback() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));
@@ -85,6 +113,7 @@ fn client_presentation_regression_removed_navigator_target_accepts_visible_fallb
     };
     navigator.selected = Some(removed_target);
 
+    state.compose(100, 28).expect("draw original pane");
     let mut changed = snapshot();
     changed.panes[0].pane_id = test_pane_id("w1:p2");
     changed.focused_pane_id = Some(test_pane_id("w1:p2"));
@@ -107,6 +136,10 @@ fn client_presentation_regression_removed_navigator_target_accepts_visible_fallb
     let mut outcome = ClientShellInput::default();
     crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
 
+    assert!(outcome.actions.is_empty());
+    assert!(matches!(state.overlay, Some(Overlay::Navigator(_))));
+    state.compose(100, 28).expect("draw fallback");
+    crate::shell::tests::press_overlay_enter(&mut state, &mut outcome);
     assert!(state.overlay.is_none());
     assert!(matches!(
         outcome.actions.as_slice(),

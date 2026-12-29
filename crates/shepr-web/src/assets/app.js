@@ -346,9 +346,10 @@ $('record').onclick = () => {
         return controls();
       }
       if (summary.state === 'blocked') {
-        const answer = words.trim().toLowerCase().replace(/[.!,]+$/,'');
+        // A name match can turn "project yes" into "yes".
+        const answer = text.trim().toLowerCase().replace(/[.!,]+$/,'');
         if (!decision || !latest() || !['yes','ja','no','nei'].includes(answer)
-          || !act('decide',{approve:['yes','ja'].includes(answer)})) voice.review(words);
+          || !act('decide',{approve:['yes','ja'].includes(answer)})) voice.review(text);
       } else {
         draft.value = words;
         act('say',{text:words});

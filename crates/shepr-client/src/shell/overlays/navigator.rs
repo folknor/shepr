@@ -177,6 +177,7 @@ pub(in crate::shell) struct ClientNavigatorRow {
 
 #[derive(Debug, Default)]
 pub(in crate::shell) struct NavigatorOverlay {
+    pub(in crate::shell) opening: super::Opening,
     pub(in crate::shell) query: TextEditor,
     search_focused: bool,
     pub(in crate::shell) selected: Option<Location>,
@@ -185,6 +186,12 @@ pub(in crate::shell) struct NavigatorOverlay {
     pub(in crate::shell) filter: Option<ClientNavigatorFilter>,
     /// The grab offset of a scrollbar drag in progress, held until its release.
     drag: Option<u16>,
+}
+
+impl NavigatorSlot {
+    fn matches(&self, ctx: &OverlayContext<'_>, target: &Location) -> bool {
+        self.rect.width > 0 && self.pin.is_some() && self.pin == ctx.endpoints.pin(&target.endpoint)
+    }
 }
 
 impl NavigatorOverlay {
@@ -258,7 +265,10 @@ impl NavigatorOverlay {
             return None;
         }
         let i = panel_inner(q)?;
-        let rows = ctx.navigator_index.rows(ctx.active_endpoint_id, self);
+        let rows = ctx
+            .endpoints
+            .navigator_index
+            .rows(ctx.active_endpoint_id, self);
         let body = Rect::new(i.x, i.y + 2, i.width, i.height.saturating_sub(5));
         let selected = navigator_selected_index(&rows, self).unwrap_or(0);
         let max = rows.len().saturating_sub(body.height as usize);
@@ -284,11 +294,13 @@ impl NavigatorOverlay {
                     row_width,
                     1,
                 ),
+                pin: ctx.endpoints.pin(&rows[ix].target.endpoint),
                 row: ix,
             })
             .collect();
         Some((
             NavigatorView {
+                opening: self.opening.clone(),
                 popup: q,
                 inner: i,
                 search: Rect::new(i.x, i.y, i.width, 1),
@@ -541,7 +553,9 @@ impl NavigatorOverlay {
             let machine_status = if matches!(r.target.target, LocationTarget::Machine)
                 && !r.target.endpoint.is_local()
             {
-                ctx.navigator_index.endpoint_status(&r.target.endpoint)
+                ctx.endpoints
+                    .navigator_index
+                    .endpoint_status(&r.target.endpoint)
             } else {
                 None
             };
@@ -620,8 +634,17 @@ impl NavigatorOverlay {
         }
     }
 
-    pub(super) fn on_key(&mut self, key: &TerminalKey, ctx: &OverlayContext<'_>) -> OverlayEffect {
-        let rows = |overlay: &Self| ctx.navigator_index.rows(ctx.active_endpoint_id, overlay);
+    pub(super) fn on_key(
+        &mut self,
+        key: &TerminalKey,
+        ctx: &OverlayContext<'_>,
+        view: Option<&NavigatorView>,
+    ) -> OverlayEffect {
+        let rows = |overlay: &Self| {
+            ctx.endpoints
+                .navigator_index
+                .rows(ctx.active_endpoint_id, overlay)
+        };
         let search_focused = self.search_focused;
         let command = if search_focused {
             navigator_command_for_search(key)
@@ -638,9 +661,21 @@ impl NavigatorOverlay {
                 };
             }
             Some(NavigatorCommand::Open) => {
-                return match selected_navigator_target(&rows(self), self) {
-                    Some(target) => OverlayEffect::Command(OverlayCommand::OpenTarget(target)),
-                    None => OverlayEffect::Unchanged,
+                let Some(view) = view.filter(|view| view.opening == self.opening) else {
+                    return OverlayEffect::Changed;
+                };
+                let Some(target) = selected_navigator_target(&rows(self), self) else {
+                    return OverlayEffect::Unchanged;
+                };
+                let visible = view.list.slots.iter().any(|slot| {
+                    slot.row == view.selected
+                        && view.rows[slot.row].target == target
+                        && slot.matches(ctx, &target)
+                });
+                return if visible {
+                    OverlayEffect::Command(OverlayCommand::OpenTarget(target))
+                } else {
+                    OverlayEffect::Changed
                 };
             }
             _ => {}
@@ -725,12 +760,14 @@ impl NavigatorOverlay {
         ctx: &OverlayContext<'_>,
     ) -> OverlayEffect {
         let point = (mouse.column, mouse.row);
+        let view = view.filter(|view| view.opening == self.opening);
         let row_hit = || {
             view.and_then(|view| {
                 view.list
                     .slots
                     .iter()
                     .find(|slot| contains(slot.rect, point))
+                    .filter(|slot| slot.matches(ctx, &view.rows[slot.row].target))
                     .and_then(|slot| view.rows.get(slot.row))
                     .map(|row| row.target.clone())
             })
@@ -771,6 +808,13 @@ impl NavigatorOverlay {
                     self.filter = None;
                     OverlayEffect::Changed
                 } else if let Some(target) = row_hit() {
+                    let rows = ctx
+                        .endpoints
+                        .navigator_index
+                        .rows(ctx.active_endpoint_id, self);
+                    if !rows.iter().any(|row| row.target == target) {
+                        return OverlayEffect::Changed;
+                    }
                     self.selected = Some(target.clone());
                     OverlayEffect::Command(OverlayCommand::OpenTarget(target))
                 } else if !view.is_some_and(|view| contains(view.popup, point)) {
@@ -800,12 +844,18 @@ impl NavigatorOverlay {
                 OverlayEffect::Unchanged
             }
             MouseEventKind::ScrollUp => {
-                let rows = ctx.navigator_index.rows(ctx.active_endpoint_id, self);
+                let rows = ctx
+                    .endpoints
+                    .navigator_index
+                    .rows(ctx.active_endpoint_id, self);
                 self.move_selection(&rows, -OVERLAY_WHEEL_SCROLL_ROWS);
                 OverlayEffect::Changed
             }
             MouseEventKind::ScrollDown => {
-                let rows = ctx.navigator_index.rows(ctx.active_endpoint_id, self);
+                let rows = ctx
+                    .endpoints
+                    .navigator_index
+                    .rows(ctx.active_endpoint_id, self);
                 self.move_selection(&rows, OVERLAY_WHEEL_SCROLL_ROWS);
                 OverlayEffect::Changed
             }

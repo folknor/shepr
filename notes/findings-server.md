@@ -1086,7 +1086,7 @@ will consume a result.
 * app/state/actions/focus.rs logs refused splits and workspaces through
   logging::creation_refused, always event workspace.create, even though
   successful splits are pane.split. Startup creation failure is WARN
-  in bootstrap.rs, automatic creation failure ERROR in app/mod.rs.
+  in bootstrap.rs, automatic creation failure `ERROR` in app/mod.rs.
   Establish event names from an operation enum, and distinguish failed
   requested work, recoverable fallback and repeated retry. Test event
   key and level for each case. The correct operator severity needs a

@@ -721,7 +721,7 @@ async fn drive(
     );
     request.insert(0, "drive".into());
     let mut command = child(location, executable);
-    let _snapshot = routes.pin(&mut command)?;
+    let fleet = routes.pin()?;
     // The project CLI supervises cowbell with its own deadline. Let it
     // reap the process group even if the master stops waiting sooner.
     let mut child = command
@@ -734,7 +734,9 @@ async fn drive(
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("missing drive input"))?;
-    input.write_all(&serde_json::to_vec(&request)?).await?;
+    input
+        .write_all(&serde_json::to_vec(&(request, fleet))?)
+        .await?;
     drop(input);
     let mut bytes = Vec::new();
     child

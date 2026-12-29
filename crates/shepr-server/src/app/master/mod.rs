@@ -268,8 +268,11 @@ impl Service {
         }
         // Send the stop notice on the next step, never the stopped order.
         session.cursor = revision;
-        session.reply = history::now();
-        self.history.checkpoint(session)?;
+        // Stopped before a replacement session existed. A checkpoint would
+        // end the recovery and the next order would start without a recap.
+        if session.id.is_some() || !self.history.recovering() {
+            self.history.checkpoint(session)?;
+        }
         let text = match self.history.last() {
             Some(Event::Running {
                 action: Action::Publish { .. },
@@ -702,6 +705,7 @@ impl Service {
         } else {
             let session = self.history.session();
             let resume = session.id.clone();
+            let recovering = self.history.recovering();
             let count = self
                 .history
                 .summary()
@@ -716,7 +720,7 @@ impl Service {
             self.report = Some(rx);
             let (stop, cancel) = oneshot::channel();
             turn.interrupt = Some(stop);
-            Some((resume, count, report, readings, cancel))
+            Some((resume, recovering, count, report, readings, cancel))
         };
         let routes = Arc::clone(&turn.routes);
         let record = shepr_paths::deploy_record(
@@ -732,7 +736,7 @@ impl Service {
                         .await
                         .map(|event| (event, vec![]))
                 } else {
-                    let (resume, count, report, readings, mut cancel) =
+                    let (resume, recovering, count, report, readings, mut cancel) =
                         model_call.ok_or_else(|| io::Error::other("missing model call"))?;
                     if cancel.try_recv().is_ok() {
                         return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -745,7 +749,7 @@ impl Service {
                             report.send_modify(|r| r.snapshot = Some(readings.current));
                         }
                     }
-                    let input = model_input(&context, count, Ok(labels), &extra)?;
+                    let input = model_input(&context, count, recovering, Ok(labels), &extra)?;
                     process::claude(&location, resume.as_deref(), input, draft, report, cancel)
                         .await
                 }
@@ -786,6 +790,7 @@ impl Service {
 fn model_input(
     context: &[Event],
     count: usize,
+    recovering: bool,
     machines: io::Result<serde_json::Value>,
     extra: &serde_json::Value,
 ) -> io::Result<String> {
@@ -794,7 +799,6 @@ fn model_input(
         .rposition(|e| matches!(e, Event::Owner { .. }))
         .ok_or_else(|| io::Error::other("missing order"))?;
     let mut rows = Vec::new();
-    let recovering = matches!(context.last(), Some(Event::Recovered));
     let start = if recovering {
         let mut recap = context[..owner]
             .iter()
@@ -818,7 +822,13 @@ fn model_input(
         rows.push(serde_json::json!({"kind":"recap","background":recap}));
         owner
     } else {
-        context.len().saturating_sub(count)
+        let start = context.len().saturating_sub(count);
+        // A fault or restart can leave the checkpoint behind an abandoned order.
+        // Without one, keep what precedes this order: it can be a stop notice.
+        let abandoned = context
+            .get(start..owner)
+            .is_some_and(|rows| rows.iter().any(|e| matches!(e, Event::Owner { .. })));
+        if abandoned { owner } else { start }
     };
     let machines = machines?;
     for e in &context[start..] {

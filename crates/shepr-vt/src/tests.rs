@@ -20,6 +20,41 @@ fn sr(col: u16, row: usize) -> Point<ScreenRow> {
 }
 
 #[test]
+fn region_scroll_keeps_oldest_viewport_inside_history() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(80, 4),
+        ScrollbackBudget::new(2_000_000),
+    );
+    terminal.write(b"x\x1b[S");
+    terminal.set_scroll_offset_from_bottom(1);
+    terminal.write(b"\x1b[2;4r\x1b[S");
+    assert_eq!(terminal.emu.term.grid().display_offset(), 1);
+    terminal.write(&b"\x1b[S".repeat(1000));
+    let grid = terminal.emu.term.grid();
+    assert_eq!(grid.history_size(), 1);
+    assert_eq!(grid.display_offset(), 1);
+    assert_eq!(grid[Line(-1)][Column(0)].c, 'x');
+}
+
+#[test]
+fn delete_stops_at_right_margin_and_erase_above_includes_first_row() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(8, 4),
+        ScrollbackBudget::new(0),
+    );
+    terminal.write(b"ABCDEFGH\x1b[6G\x1b[5P");
+    let row = &terminal.emu.term.grid()[Line(0)];
+    assert_eq!(row[Column(4)].c, 'E');
+    assert_eq!(row[Column(5)].c, ' ');
+
+    terminal.write(b"\x1b[2;1Hxy\x1b[2;1H\x1b[1J");
+    let grid = terminal.emu.term.grid();
+    assert_eq!(grid[Line(0)][Column(0)].c, ' ');
+    assert_eq!(grid[Line(1)][Column(0)].c, ' ');
+    assert_eq!(grid[Line(1)][Column(1)].c, 'y');
+}
+
+#[test]
 fn color_scheme_appearance_splits_at_the_gamma_encoded_midpoint() {
     let grey = |value| RgbColor {
         r: value,

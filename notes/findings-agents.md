@@ -18,6 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## AGT-074 - Kimi hook status hides why a config cannot be edited
+
+In shepr-integration/src/config_edit.rs the Kimi status check compares the file
+with what the writer would produce and maps every writer error to not current.
+That includes a parse error in the content left after the managed block is
+removed, so the reason is lost at that point. The registry validates the
+original TOML separately. Found by reading, not observed.
+
 ## AGT-001 - An older startup can replace the relaunch waiting for evidence
 
 **Defect hunt, agents-host.**
@@ -108,34 +116,6 @@ shepr-platform/src/proc_tree.rs parse_process_argv drops every empty component. 
 
 Remove only the record terminator, preserve internal and final empty arguments, and decide separately what an empty argv0 means. Keep Linux argument bytes as OsString until a consumer needs text. The current lossy conversion also lets distinct path bytes become the same path before canonicalization. Test the raw NUL-separated bytes through selection, including an empty final argument, a missing final terminator and the existing size bound.
 
-## AGT-005 - Legacy hook recognition can delete a user's command
-
-**Defect hunt, agents-host.**
-
-*Legacy hook recognition can delete a user command*
-
-High confidence. The JSON editor promises to touch only shepr entries. In shepr-integration/json_edit.rs is_managed_hook_command checks the start and end of a string without checking that the middle is a single quoted pathname. For Claude, a user command such as
-
-    sh '/home/me/preflight.sh' && sh '/home/me/hooks/shepr-agent-state.sh' session
-
-passes the initial `sh '` check, the filename and action suffix, and the slash check. The installer never generated this compound command. remove_managed_hook_commands removes the whole command including preflight. The verification baseline in install_json is decoded after removal, so verify_updated cannot detect that loss. A relative same-basename script also passes the purported absolute registration check.
-
-Recognize the exact legacy serialization including its quoting and absolute path constraints. Preserve ambiguous entries. Test compound commands alongside paths containing literal apostrophes.
-
-**Hygiene hunt, agents-host.**
-
-- **Old absolute registrations still claim paths.** command.rs legacy_hook_command and json_edit.rs is_managed_hook_command reconstruct a previous installer's syntax, matching a managed filename and action even from another home. This is live repair code, with a wider ownership claim than today's generated command. I cannot establish whether any such config remains. Inventory the owner's supported formats before deletion. If needed, isolate migration behind exact historical fixtures including nearby user commands that must survive. Keep an explicit ownership marker for future edits.
-
-## AGT-006 - A duplicate nested hook survives every repair
-
-**Defect hunt, agents-host.**
-
-*A duplicate nested hook survives every repair*
-
-High confidence. In shepr-integration/json_edit.rs canonical_entry_matches treats an expected array as a subset. Put two identical managed commands inside one otherwise canonical Claude SessionStart group. remove_managed_hook_commands finds the expected group, consumes it from the expected list and continues without scanning the other command in that group. Both survive. In registry.rs json_hook_commands_registered collects every managed command and compares sorted lists with multiplicity. The file remains out of date after every install. A stale command beside a current one has the same problem, including older inline Claude Stop commands.
-
-Reconcile managed commands individually within each group, preserving user siblings. Use the same comparison for status and edits. Check that one pass produces one current registration and the second is byte-identical.
-
 ## AGT-007 - Two agents can share a directory the installer refuses to share
 
 **Defect hunt, agents-host.**
@@ -149,16 +129,6 @@ Check filesystem identity of existing extension directories and of the agent par
 **Hygiene hunt, agents-host.**
 
 - **Destination ownership is checked pairwise and lexically.** registry.rs spec_for sets different_directory_from on OMP against Pi. targets.rs install compares PathBufs, after actions.rs can already have returned Current. Symlink aliases evade the check. Claude and Copilot both write hooks/shepr-agent-state.sh with different bytes, so pointing their overrides at the same directory or alias lets one replace the other's reporter. Preflight a map of physical parent plus basename to asset owner before any writes, including current targets. Refuse collisions and name both agents. Test real aliases in ScratchDir. Give each reporter a distinct shepr-owned filename in its agent's hook directory where the agent permits it.
-
-## AGT-008 - Kimi status never settles without a final newline
-
-**Defect hunt, agents-host.**
-
-*Kimi status never converges without a final newline*
-
-High confidence. In shepr-integration/config_edit.rs build_kimi_config_with_timeout deliberately removes the generated trailing newline when replacing a marked block ending at EOF without one. kimi_config_block_with_timeout_is_current compares the captured block to kimi_integration_block, which always ends with a newline. It normalizes CRLF only. Remove the last LF from a current file. Status fails, install preserves those bytes, and status fails again. Compare with the same end-of-file convention used by the writer.
-
-There is a separate data preservation issue in the same parser. Place the two exact KIMI_CONFIG_BLOCK markers from lib.rs on lines inside a TOML multiline literal string, with prose between them. remove_kimi_config_block and the replacement scan both use trimmed lines without TOML context. The installer replaces that prose with hook definitions inside the string. The resulting TOML still parses and the status scan can call it current even though there are no hook tables. Recognize markers only at comment positions and verify the decoded hooks. High confidence in the parser behavior, unusual input.
 
 ## AGT-009 - Installation can write a config too large to read back
 
@@ -425,13 +395,13 @@ Put the production shell constructor with platform/executable.rs, taking Absolut
 
 **Hygiene hunt, agents-host.**
 
-- **Validation reads ambient shell inputs and can print an entire PATH.** config/validated.rs resolve_default_shell gets PATH and SHELL in validation even though cwd and HOME are captured in AppPaths. config/shell.rs resolve_executable records each bad candidate then prints PATH again. A long PATH yields a long diagnostic disclosing private directory names. Take a launch snapshot and give the caller a count with the first useful cause and the input field. Test a long search list and a missing launch directory. core/shell.rs ResolvedShell::validate accepts an arbitrary success callback for fixtures. Restrict permissive constructors to fixtures with the existing fixture-seam text rule or put the validated constructor with the platform classifier.
+- **Validation reads ambient shell inputs and can print an entire PATH.** config/validated.rs resolve_default_shell gets PATH and `SHELL` in validation even though cwd and HOME are captured in AppPaths. config/shell.rs resolve_executable records each bad candidate then prints PATH again. A long PATH yields a long diagnostic disclosing private directory names. Take a launch snapshot and give the caller a count with the first useful cause and the input field. Test a long search list and a missing launch directory. core/shell.rs ResolvedShell::validate accepts an arbitrary success callback for fixtures. Restrict permissive constructors to fixtures with the existing fixture-seam text rule or put the validated constructor with the platform classifier.
 
 ## AGT-038 - Window bindings are strings with their own defaults
 
 **Hygiene hunt, agents-host.**
 
-- **Default copies have unequal checks.** config/lib.rs verifies commented templates, many key defaults and the server table in docs/config.md. keybinds/window.rs DEFAULTS is a separate string list from keybinding_table.rs, then validation indexes the string map by macro-generated action names. A future missing row is a build/test problem that can become an indexing panic. The window_defaults_and_overrides substring check searches the whole template, where some key names occur twice. Generate common actions and window defaults together and compare the client manual and template by section including empty bindings. Default-client.toml's opening colour explanation describes the terminal as the source for every colour, although the GUI has its own palette. Both template headers only give the HOME path, omitting the XDG override documented in docs/config.md. Check those headers against the configuration owner and distinguish TUI colours from window colours.
+- **Default copies have unequal checks.** config/lib.rs verifies commented templates, many key defaults and the server table in docs/config.md. keybinds/window.rs `DEFAULTS` is a separate string list from keybinding_table.rs, then validation indexes the string map by macro-generated action names. A future missing row is a build/test problem that can become an indexing panic. The window_defaults_and_overrides substring check searches the whole template, where some key names occur twice. Generate common actions and window defaults together and compare the client manual and template by section including empty bindings. Default-client.toml's opening colour explanation describes the terminal as the source for every colour, although the GUI has its own palette. Both template headers only give the HOME path, omitting the XDG override documented in docs/config.md. Check those headers against the configuration owner and distinguish TUI colours from window colours.
 
 **Design hunt, agents-host.**
 
@@ -439,7 +409,7 @@ Put the production shell constructor with platform/executable.rs, taking Absolut
 
 shepr-config/src/keybinding_table.rs keybinding_rows! already supplies the TUI vocabulary. keybinds/window.rs DEFAULTS independently lists shared and window-only names. validate_window_keys branches on strings and navigate_ prefixes, then indexes the window map by generated field names and clones bindings into Keybinds. A missing shared row can panic during validation. LiveKeybindConfig in keybinds.rs exposes both copies publicly. ValidatedClientConfig in validated.rs holds two instances of that same type. TUI and window values are interchangeable even though the window encodes no prefix and modifier-only speech with KeyCode::Null. modifier_speech returns an Option<bool> based on position in a string array.
 
-Follow the consumers in shepr-client/src/client_loop/window.rs, shell/window.rs WindowCommand, shepr-gui/src/input.rs window_binding, input/commands.rs LOCAL and TRANSCRIPT, menus/mod.rs Command::list and voice/hold.rs. String names link validation, labels and dispatch. Prefix display substitution also lives in LiveKeybindConfig::window_label, indexed_labels and client shortcut. I found no wrong default binding. The comparison in shepr-config/src/lib.rs checks default-client.toml against the effective bindings, but omission of a documented window key can inherit the very default the test compares against.
+Follow the consumers in shepr-client/src/client_loop/window.rs, shell/window.rs WindowCommand, shepr-gui/src/input.rs window_binding, input/commands.rs `LOCAL` and `TRANSCRIPT`, menus/mod.rs Command::list and voice/hold.rs. String names link validation, labels and dispatch. Prefix display substitution also lives in LiveKeybindConfig::window_label, indexed_labels and client shortcut. I found no wrong default binding. The comparison in shepr-config/src/lib.rs checks default-client.toml against the effective bindings, but omission of a documented window key can inherit the very default the test compares against.
 
 Generate shared action identities and window defaults from the existing rows, plus a closed window-only action enum. Resolve once into separate TUI and window types, with an optional prefix, explicit speech gesture and destination, and typed indexed action. Generate command lookup and labels from those values. GUI availability and spoken permission stay in GUI. Check the set of documented keys independently of values. Preserve the user's two tables, user-first conflict handling and navigation context.
 
@@ -530,7 +500,7 @@ Choose one base using the checkout discovered by listing. Compare repo-relative 
 
 **Hygiene hunt, agents-host.**
 
-- **Executable selection depends on worker context.** git/access.rs git_program searches PATH relative to / with a /bin:/usr/bin fallback inside CONTEXT and returns a bare git outside. names.rs uses run_git outside the usual refresh context. A wrapper, relative entry or empty PATH can change which program runs. The physical resolution also means an executable symlink can have a different argv0. Make search policy explicit for both callers, pass mount announcement as a capability, and test empty, relative and symlinked PATHs in both modes. The thread-local DENIED and CONTEXT currently also require callers to understand start_job and scoped reset order.
+- **Executable selection depends on worker context.** git/access.rs git_program searches PATH relative to / with a /bin:/usr/bin fallback inside `CONTEXT` and returns a bare git outside. names.rs uses run_git outside the usual refresh context. A wrapper, relative entry or empty PATH can change which program runs. The physical resolution also means an executable symlink can have a different argv0. Make search policy explicit for both callers, pass mount announcement as a capability, and test empty, relative and symlinked PATHs in both modes. The thread-local `DENIED` and `CONTEXT` currently also require callers to understand start_job and scoped reset order.
 
 ## AGT-050 - A file stamp is trusted as proof of unchanged content
 
@@ -708,7 +678,7 @@ shepr-integration/src/bundle.rs SPECS maps target to source asset, decoder and k
 
 Use one literal asset declaration generating include_str! calls, target inventories and test metadata. Give shell assets a declared interpreter and reuse platform access classification with a regular-file requirement. Keep per-agent contract inputs and expected observations independent. Existing bundled_assets_are_current and coverage tests still have value for generated bytes and actual transport. Keep the JS plugin, extension and TUI retry policies separate.
 
-The same pattern applies one layer lower. shepr-agent/src/lib.rs declares Agent, ordered AGENTS, IntegrationTarget, its inverse agent(), source() and exhaustive last-variant checks. The inverse is guarded at compile time and I found no disagreement. Generate the enum and inverse from descriptor rows, retaining explicit source strings such as shepr:agy. Keep exact source parsing separate from executable normalization and config aliases. Move installer-only event names, matchers and action rows into integration where registration and generation consume them, after checking other consumers. Keep authority, replacement and resume policy in agent.
+The same pattern applies one layer lower. shepr-agent/src/lib.rs declares Agent, ordered `AGENTS`, IntegrationTarget, its inverse agent(), source() and exhaustive last-variant checks. The inverse is guarded at compile time and I found no disagreement. Generate the enum and inverse from descriptor rows, retaining explicit source strings such as shepr:agy. Keep exact source parsing separate from executable normalization and config aliases. Move installer-only event names, matchers and action rows into integration where registration and generation consume them, after checking other consumers. Keep authority, replacement and resume policy in agent.
 
 ## AGT-071 - Git answers are built in two places and lose causes
 

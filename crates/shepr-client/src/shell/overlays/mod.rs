@@ -25,7 +25,6 @@ pub(in crate::shell) mod text_editor;
 mod widgets;
 
 use crate::endpoint::ClientEndpointId;
-use crate::shell::navigation::aggregate_navigation::NavigatorIndex;
 use crate::shell::navigation::location::{Location, LocationTarget};
 use crate::shell::presentation::status::panel_contrast_fg;
 use crate::shell::presentation::text::put_text;
@@ -40,6 +39,18 @@ use help::HelpOverlay;
 use navigator::{ClientNavigatorRow, NavigatorOverlay};
 use rename::{RenameOverlay, RenameTarget};
 use widgets::panel;
+
+/// A frame can outlive the opening it drew, even when the same target is reopened.
+#[derive(Clone, Debug, Default)]
+pub(in crate::shell) struct Opening(std::sync::Arc<()>);
+
+impl PartialEq for Opening {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Opening {}
 
 #[derive(Debug)]
 pub(in crate::shell) enum Overlay {
@@ -67,8 +78,8 @@ pub(in crate::shell) enum OverlayKind {
 /// geometry, so no field can belong to another overlay.
 pub(in crate::shell) enum OverlayView {
     Rename(DialogView),
-    ConfirmClose(DialogView),
-    ConfirmRestart(DialogView),
+    ConfirmClose(Opening, DialogView),
+    ConfirmRestart(Opening, DialogView),
     Help(HelpView),
     Navigator(NavigatorView),
     ContextMenu(MenuView),
@@ -100,6 +111,7 @@ pub(in crate::shell) struct NavigatorView {
     pub(in crate::shell) inner: Rect,
     pub(in crate::shell) search: Rect,
     pub(in crate::shell) body: Rect,
+    opening: Opening,
     /// Computed once per frame.
     pub(in crate::shell) rows: Vec<ClientNavigatorRow>,
     pub(in crate::shell) selected: usize,
@@ -107,6 +119,7 @@ pub(in crate::shell) struct NavigatorView {
 }
 
 pub(in crate::shell) struct NavigatorSlot {
+    pin: Option<crate::shell::endpoints::EndpointPin>,
     pub(in crate::shell) rect: Rect,
     pub(in crate::shell) row: usize,
 }
@@ -140,7 +153,7 @@ pub(in crate::shell) struct OverlayPaint {
 
 /// What laying out, drawing and handling input for an overlay reads besides the overlay itself.
 pub(in crate::shell) struct OverlayContext<'a> {
-    pub(in crate::shell) navigator_index: &'a NavigatorIndex,
+    pub(in crate::shell) endpoints: &'a crate::shell::endpoints::Endpoints,
     pub(in crate::shell) active_endpoint_id: &'a ClientEndpointId,
     pub(in crate::shell) keybinds: &'a LiveKeybindConfig,
     pub(in crate::shell) palette: &'a Palette,
@@ -160,7 +173,7 @@ pub(in crate::shell::overlays) enum OverlayEffect {
     Command(OverlayCommand),
 }
 
-pub(in crate::shell::overlays) enum OverlayCommand {
+pub(in crate::shell) enum OverlayCommand {
     /// Activate the navigator's target; the overlay closes only if activation succeeds.
     OpenTarget(Location),
     /// Rename or create; the overlay closes.
@@ -207,10 +220,18 @@ impl Overlay {
             Self::Rename(_) => {
                 RenameOverlay::layout(screen).map(|view| (OverlayView::Rename(view), None))
             }
-            Self::ConfirmClose(_) => ConfirmCloseOverlay::layout(screen)
-                .map(|view| (OverlayView::ConfirmClose(view), None)),
-            Self::ConfirmRestart(_) => ConfirmRestartOverlay::layout(screen)
-                .map(|view| (OverlayView::ConfirmRestart(view), None)),
+            Self::ConfirmClose(dialog) => dialog.layout(screen).map(|view| {
+                (
+                    OverlayView::ConfirmClose(dialog.opening.clone(), view),
+                    None,
+                )
+            }),
+            Self::ConfirmRestart(dialog) => dialog.layout(screen).map(|view| {
+                (
+                    OverlayView::ConfirmRestart(dialog.opening.clone(), view),
+                    None,
+                )
+            }),
             Self::Help(help) => help
                 .layout(screen, ctx)
                 .map(|(view, scroll)| (OverlayView::Help(view), Some(scroll))),
@@ -238,10 +259,10 @@ impl Overlay {
             (Self::Rename(rename), OverlayView::Rename(view)) => {
                 rename.draw(buffer, view, ctx.palette)
             }
-            (Self::ConfirmClose(confirm), OverlayView::ConfirmClose(view)) => {
+            (Self::ConfirmClose(confirm), OverlayView::ConfirmClose(_, view)) => {
                 confirm.draw(buffer, view, ctx.palette)
             }
-            (Self::ConfirmRestart(confirm), OverlayView::ConfirmRestart(view)) => {
+            (Self::ConfirmRestart(confirm), OverlayView::ConfirmRestart(_, view)) => {
                 confirm.draw(buffer, view, ctx.palette)
             }
             (Self::Help(help), OverlayView::Help(view)) => help.draw(buffer, view, ctx),
@@ -275,7 +296,14 @@ impl Overlay {
                     _ => None,
                 },
             ),
-            Self::Navigator(navigator) => navigator.on_key(key, ctx),
+            Self::Navigator(navigator) => navigator.on_key(
+                key,
+                ctx,
+                match view {
+                    Some(OverlayView::Navigator(view)) => Some(view),
+                    _ => None,
+                },
+            ),
             Self::ContextMenu(menu) => menu.on_key(key),
             Self::GlobalMenu(menu) => menu.on_key(key),
         }
@@ -300,14 +328,18 @@ impl Overlay {
             Self::ConfirmClose(confirm) => confirm.on_mouse(
                 mouse,
                 match view {
-                    Some(OverlayView::ConfirmClose(view)) => Some(view),
+                    Some(OverlayView::ConfirmClose(id, view)) if id == &confirm.opening => {
+                        Some(view)
+                    }
                     _ => None,
                 },
             ),
             Self::ConfirmRestart(confirm) => confirm.on_mouse(
                 mouse,
                 match view {
-                    Some(OverlayView::ConfirmRestart(view)) => Some(view),
+                    Some(OverlayView::ConfirmRestart(id, view)) if id == &confirm.opening => {
+                        Some(view)
+                    }
                     _ => None,
                 },
             ),
@@ -443,6 +475,29 @@ impl ClientShellState {
         let Some(mut overlay) = self.overlay.take() else {
             return;
         };
+        // Enter answers a question only while it is on screen in full. The hint
+        // shown on a terminal too small for it names neither what closes nor
+        // what a restart ends, and enlarging it or pressing Esc is cheap.
+        if key.code == crossterm::event::KeyCode::Enter {
+            let drawn = self.presentation.shown().overlay.as_ref();
+            let visible = match &overlay {
+                Overlay::ConfirmClose(dialog) => {
+                    matches!(drawn, Some(OverlayView::ConfirmClose(id, _)) if id == &dialog.opening)
+                }
+                Overlay::ConfirmRestart(dialog) => {
+                    matches!(
+                        drawn,
+                        Some(OverlayView::ConfirmRestart(id, _)) if id == &dialog.opening
+                    )
+                }
+                _ => true,
+            };
+            if !visible {
+                self.overlay = Some(overlay);
+                outcome.repaint = true;
+                return;
+            }
+        }
         let effect = {
             let ctx = overlay_context(self);
             overlay.on_key(key, self.presentation.shown().overlay.as_ref(), &ctx)
@@ -481,7 +536,11 @@ impl ClientShellState {
         }
     }
 
-    fn apply_overlay_command(&mut self, command: OverlayCommand, outcome: &mut ClientShellInput) {
+    pub(super) fn apply_overlay_command(
+        &mut self,
+        command: OverlayCommand,
+        outcome: &mut ClientShellInput,
+    ) {
         match command {
             OverlayCommand::OpenTarget(target) => {
                 if target.target == LocationTarget::Machine
@@ -513,6 +572,23 @@ impl ClientShellState {
                 outcome.repaint = true;
             }
             OverlayCommand::CloseWorkspace(workspace_id) => {
+                // A new pane can replace another without changing the displayed count.
+                let Some(Overlay::ConfirmClose(question)) = self.overlay.as_ref() else {
+                    return;
+                };
+                let refreshed = self.close_question(workspace_id);
+                let Some(next) =
+                    refreshed.filter(|next| next.pin.is_some() && next.pin == question.pin)
+                else {
+                    self.overlay = None;
+                    outcome.repaint = true;
+                    return;
+                };
+                if question.panes != next.panes || question.detail != next.detail {
+                    self.overlay = Some(Overlay::ConfirmClose(next));
+                    outcome.repaint = true;
+                    return;
+                }
                 self.overlay = None;
                 outcome.repaint = true;
                 self.push_endpoint_command(
@@ -657,6 +733,7 @@ impl ClientShellState {
         endpoint_id: &ClientEndpointId,
     ) {
         self.overlay = Some(Overlay::ConfirmRestart(ConfirmRestartOverlay {
+            opening: Opening::default(),
             endpoint_id: endpoint_id.clone(),
             label: endpoint_id
                 .display_label(&self.config.local_label)
@@ -669,31 +746,40 @@ impl ClientShellState {
         &mut self,
         workspace_id: shepr_protocol::WorkspaceId,
     ) {
-        let Some(snapshot) = self.endpoints.active.snapshot() else {
-            return;
-        };
-        let Some(workspace) = snapshot
+        if let Some(dialog) = self.close_question(workspace_id) {
+            self.overlay = Some(Overlay::ConfirmClose(dialog));
+        }
+    }
+
+    fn close_question(
+        &self,
+        workspace_id: shepr_protocol::WorkspaceId,
+    ) -> Option<ConfirmCloseOverlay> {
+        let snapshot = self.endpoints.active.snapshot()?;
+        let workspace = snapshot
             .workspaces
             .iter()
-            .find(|workspace| workspace.workspace_id == workspace_id)
-        else {
-            return;
-        };
-        let pane_count = snapshot
+            .find(|workspace| workspace.workspace_id == workspace_id)?;
+        let panes: Vec<_> = snapshot
             .panes
             .iter()
             .filter(|pane| pane.pane_id.workspace_id() == &workspace.workspace_id)
-            .count();
+            .map(|pane| pane.pane_id)
+            .collect();
+        let pane_count = panes.len();
         let scope = if pane_count == 1 {
             "1 pane".to_owned()
         } else {
             format!("{pane_count} panes")
         };
-        self.overlay = Some(Overlay::ConfirmClose(ConfirmCloseOverlay {
+        Some(ConfirmCloseOverlay {
+            opening: Opening::default(),
             workspace_id,
+            panes,
+            pin: self.endpoints.pin(self.endpoints.presented()),
             detail: format!("{} - {scope}", workspace.label),
             return_to_navigate: self.mode.is(ClientShellMode::Navigate),
-        }));
+        })
     }
 }
 
@@ -727,11 +813,15 @@ mod tests {
             vec![
                 Overlay::Rename(RenameOverlay::workspace(test_workspace_id("w1"), "")),
                 Overlay::ConfirmClose(ConfirmCloseOverlay {
+                    opening: super::Opening::default(),
                     workspace_id: test_workspace_id("w1"),
+                    panes: Vec::new(),
+                    pin: None,
                     detail: "detail".to_owned(),
                     return_to_navigate: false,
                 }),
                 Overlay::ConfirmRestart(super::confirm_restart::ConfirmRestartOverlay {
+                    opening: super::Opening::default(),
                     endpoint_id: crate::endpoint::ClientEndpointId::Local,
                     label: "build".to_owned(),
                     return_to_navigate: false,
@@ -793,7 +883,10 @@ mod tests {
         state.set_snapshot(Box::new(projected));
         let ctx = overlay_context(&state);
         let mut overlay = NavigatorOverlay::default();
-        let rows = ctx.navigator_index.rows(ctx.active_endpoint_id, &overlay);
+        let rows = ctx
+            .endpoints
+            .navigator_index
+            .rows(ctx.active_endpoint_id, &overlay);
         overlay.selected = rows.last().map(|row| row.target.clone());
         let overlay = Overlay::Navigator(overlay);
 

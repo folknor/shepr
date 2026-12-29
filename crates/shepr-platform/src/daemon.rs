@@ -115,13 +115,13 @@ pub fn read_boot_log_tail(path: &Path) -> io::Result<String> {
 }
 
 /// A daemon this process just started, killed and reaped along with its whole
-/// process group unless the launch is explicitly resolved.
+/// process group unless published or disarmed.
 ///
 /// The daemon spawn path calls `setsid`, so the child leads a group of its own
 /// and one signal reaches everything it started. Holding the child here means
 /// an early return, a failed probe or a timeout cannot orphan a half-started
-/// daemon: [`Drop`] kills it. Only [`SpawnedDaemon::disarm`], called after the
-/// daemon proved itself, keeps it running.
+/// daemon: [`Drop`] kills it until [`SpawnedDaemon::mark_published`] or
+/// [`SpawnedDaemon::disarm`] transfers responsibility to the server.
 ///
 /// The group is signalled only while the leader is unreaped, which is what
 /// keeps its id from naming another process. A leader [`try_wait`] has seen
@@ -130,11 +130,21 @@ pub fn read_boot_log_tail(path: &Path) -> io::Result<String> {
 /// [`try_wait`]: SpawnedDaemon::try_wait
 pub struct SpawnedDaemon {
     child: Option<Child>,
+    published: bool,
 }
 
 impl SpawnedDaemon {
     pub fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        Self {
+            child: Some(child),
+            published: false,
+        }
+    }
+
+    /// Once the daemon answers status it can accept a stop, even during
+    /// restore. Keep polling for exit but never interrupt a possible save.
+    pub fn mark_published(&mut self) {
+        self.published = true;
     }
 
     /// The daemon's process id while it has not been seen to exit.
@@ -162,6 +172,10 @@ impl SpawnedDaemon {
     /// guard's to kill. A thread waits for it so it does not linger as a
     /// zombie while this process lives.
     pub fn disarm(mut self) {
+        self.detach();
+    }
+
+    fn detach(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -182,6 +196,10 @@ impl SpawnedDaemon {
 
 impl Drop for SpawnedDaemon {
     fn drop(&mut self) {
+        if self.published {
+            self.detach();
+            return;
+        }
         let Some(mut child) = self.child.take() else {
             return;
         };

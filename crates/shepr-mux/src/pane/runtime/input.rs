@@ -37,7 +37,33 @@ impl PaneRuntime {
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), shepr_pty::ChildIoSendError> {
+        self.admit_input(bytes, None)
+    }
+
+    /// A mouse report puts no text in a prompt. Counting it as input would cost
+    /// dictation its Enter after every click on an agent that stays quiet.
+    pub fn try_send_mouse_report(&self, bytes: Bytes) -> Result<(), shepr_pty::ChildIoSendError> {
         self.io.try_write_user_input(bytes)
+    }
+
+    /// Queues `with_enter` instead of `payload` while the screen can vouch for
+    /// the prompt. Decided under the lock that records the admission, so no
+    /// other input slips in between.
+    fn admit_input(
+        &self,
+        payload: Bytes,
+        with_enter: Option<Bytes>,
+    ) -> Result<(), shepr_pty::ChildIoSendError> {
+        let mut evidence = shepr_core::locks::lock_auxiliary(&self.terminal.prompt_evidence);
+        let bytes = with_enter
+            .filter(|_| evidence.is_current())
+            .unwrap_or(payload);
+        let nonempty = !bytes.is_empty();
+        self.io.try_write_user_input(bytes)?;
+        if nonempty {
+            evidence.input_admitted();
+        }
+        Ok(())
     }
 
     pub fn try_send_paste(&self, text: String) -> Result<(), shepr_pty::ChildIoSendError> {
@@ -63,7 +89,7 @@ impl PaneRuntime {
         // recognition of the prompt revokes Enter, even for the same agent.
         let core = self.terminal.core.lock();
         if core.as_ref().is_ok_and(|c| c.unchanged_prompt(revision)) {
-            self.try_send_bytes(bytes.into())
+            self.admit_input(payload, Some(bytes.into()))
         } else {
             self.try_send_bytes(payload)
         }
@@ -168,5 +194,38 @@ impl PaneRuntime {
             shepr_term::key::TerminalKey::new(key, crossterm::event::KeyModifiers::empty()),
             modes,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::limits::PROMPT_EVIDENCE_SETTLE;
+    use crate::pane::terminal::PromptEvidence;
+    use std::time::Duration;
+
+    #[test]
+    fn output_vouches_for_the_prompt_only_a_while_after_the_queue_drained() {
+        let start = std::time::Instant::now();
+        let mut evidence = PromptEvidence::default();
+        evidence.output_read(false, start);
+        assert!(evidence.is_current());
+
+        evidence.input_admitted();
+        evidence.output_read(true, start);
+        // A frame already in flight, then the spinner of an agent that may
+        // not have read the input yet.
+        let drained = start + PROMPT_EVIDENCE_SETTLE * 2;
+        evidence.output_read(false, drained);
+        assert!(!evidence.is_current());
+        evidence.output_read(false, drained + Duration::from_millis(100));
+        assert!(!evidence.is_current());
+
+        // More input starts over.
+        evidence.input_admitted();
+        let drained = drained + PROMPT_EVIDENCE_SETTLE;
+        evidence.output_read(false, drained);
+        assert!(!evidence.is_current());
+        evidence.output_read(false, drained + PROMPT_EVIDENCE_SETTLE);
+        assert!(evidence.is_current());
     }
 }

@@ -248,27 +248,6 @@ async fn take_inhibitor(manager: &zbus::Proxy<'_>) -> zbus::Result<zbus::OwnedFd
         .await
 }
 
-/// Acquire a delay inhibitor unless logind is already preparing for shutdown.
-/// The state property is checked first; if shutdown begins between that read
-/// and `Inhibit`, logind reports `OperationInProgress` and the warning still
-/// needs to reach the server even though the operation can no longer be held.
-async fn take_inhibitor_if_idle(
-    manager: &zbus::Proxy<'_>,
-    preparing: &mut bool,
-) -> zbus::Result<Option<zbus::OwnedFd>> {
-    if *preparing {
-        return Ok(None);
-    }
-    match take_inhibitor(manager).await {
-        Ok(inhibitor) => Ok(Some(inhibitor)),
-        Err(error) if shutdown_already_in_progress(&error) => {
-            *preparing = true;
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn shutdown_already_in_progress(error: &zbus::Error) -> bool {
     matches!(
         error,
@@ -295,7 +274,9 @@ async fn watch_connection(
     let mut owners = manager.receive_owner_changed().await?;
     let mut signals = manager.receive_signal("PrepareForShutdown").await?;
     let mut preparing: bool = manager.get_property("PreparingForShutdown").await?;
-    let mut inhibitor = take_inhibitor_if_idle(&manager, &mut preparing).await?;
+    let mut inhibitor = None;
+    let mut retry = None;
+    let mut degraded = false;
     tracing::debug!("host shutdown notification ready");
 
     if preparing {
@@ -320,19 +301,59 @@ async fn watch_connection(
             }
         } else {
             shared.cancel();
-            if inhibitor.is_none() {
-                inhibitor = take_inhibitor_if_idle(&manager, &mut preparing).await?;
-                if preparing {
-                    shared.announce();
-                }
-            }
         }
+        // Keep reading signals even during a slow Inhibit call or its backoff.
+        let manager_ref = &manager;
+        let acquire = async move {
+            if let Some(at) = retry {
+                tokio::time::sleep_until(at).await;
+            }
+            take_inhibitor(manager_ref).await
+        };
         tokio::select! {
             biased;
             _ = owners.next() => break,
             signal = signals.next() => {
                 let Some(signal) = signal else { break };
                 preparing = signal.body().deserialize()?;
+                if preparing {
+                    retry = None;
+                }
+            }
+            result = acquire, if !preparing && inhibitor.is_none() => {
+                match result {
+                    Ok(lock) => {
+                        if degraded {
+                            shepr_platform::structured_log!(
+                                INFO,
+                                event = shutdown.delay_acquire,
+                                outcome = Ok,
+                                "host shutdown delay lock available again"
+                            );
+                            degraded = false;
+                        }
+                        retry = None;
+                        inhibitor = Some(lock);
+                    }
+                    Err(error) if shutdown_already_in_progress(&error) => {
+                        preparing = true;
+                        retry = None;
+                    }
+                    Err(error) => {
+                        if !degraded {
+                            shepr_platform::structured_log!(
+                                WARN,
+                                event = shutdown.delay_acquire,
+                                outcome = Error,
+                                %error,
+                                "watching host shutdown without a delay lock"
+                            );
+                            degraded = true;
+                        }
+                        // headless-clock-sample-ok: real bus retry outside the app loop.
+                        retry = Some(tokio::time::Instant::now() + SHUTDOWN_RECONNECT_MAX_DELAY);
+                    }
+                }
             }
             changed = checkpoints.changed() => {
                 if changed.is_err() {
@@ -503,6 +524,7 @@ mod tests {
 
     struct LoginManager {
         preparing: Arc<AtomicBool>,
+        denial: Mutex<Option<Arc<tokio::sync::Notify>>>,
         start_preparing_on_first_inhibit: AtomicBool,
         /// The peer end of every inhibitor handed out, newest last.
         peers: Arc<Mutex<Vec<UnixStream>>>,
@@ -526,6 +548,15 @@ mod tests {
             mode: &str,
         ) -> Result<zbus::OwnedFd, LoginManagerError> {
             assert_eq!((what, mode), ("shutdown", "delay"));
+            if let Some(denial) = self
+                .denial
+                .lock()
+                .map_err(|err| LoginManagerError::Failed(err.to_string()))?
+                .take()
+            {
+                denial.notify_one();
+                return Err(LoginManagerError::Failed("denied".into()));
+            }
             if self.preparing.load(Ordering::Acquire)
                 || self
                     .start_preparing_on_first_inhibit
@@ -593,9 +624,12 @@ mod tests {
     // argument also leaves the reconnect-only warning refresh untested.
     #[ignore = "requires dbus-daemon; uses a private bus, never requests host shutdown"]
     async fn delay_lock_is_held_until_checkpoint_and_retaken_after_cancellation() {
-        for (already_preparing, shutdown_races_inhibit) in
-            [(false, false), (true, false), (false, true)]
-        {
+        for (already_preparing, shutdown_races_inhibit, denied) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             // host-program-ok: a private dbus-daemon is the subject of this D-Bus monitor test.
             let mut bus = PrivateBus(
                 shepr_test_support::command_in_scratch("dbus-daemon", "private-dbus")
@@ -610,12 +644,14 @@ mod tests {
                 .expect("test precondition");
             let peers = Arc::new(Mutex::new(Vec::new()));
             let preparing = Arc::new(AtomicBool::new(already_preparing));
+            let denial = Arc::new(tokio::sync::Notify::new());
             let service = zbus::connection::Builder::address(address.trim())
                 .name("org.freedesktop.login1")
                 .serve_at(
                     "/org/freedesktop/login1",
                     LoginManager {
                         preparing: Arc::clone(&preparing),
+                        denial: Mutex::new(denied.then(|| Arc::clone(&denial))),
                         start_preparing_on_first_inhibit: AtomicBool::new(shutdown_races_inhibit),
                         peers: Arc::clone(&peers),
                     },
@@ -638,16 +674,31 @@ mod tests {
                 }),
             });
             let (checkpointed, mut checkpoints) = watch::channel(None);
+            if denied {
+                shared.announce();
+                checkpointed.send_replace(shared.warning_generation());
+                wake.notified().await;
+            }
             let task = tokio::spawn({
                 let shared = Arc::clone(&shared);
                 async move {
-                    watch_connection(client, &shared, &mut checkpoints, false)
+                    watch_connection(client, &shared, &mut checkpoints, denied)
                         .await
                         .expect("test precondition");
                 }
             });
 
-            let starts_without_lock = already_preparing || shutdown_races_inhibit;
+            let starts_without_lock = already_preparing || shutdown_races_inhibit || denied;
+            if denied {
+                tokio::time::timeout(Duration::from_secs(5), wake.notified())
+                    .await
+                    .expect("idle reconnect cancels the checkpoint");
+                tokio::time::timeout(Duration::from_secs(5), denial.notified())
+                    .await
+                    .expect("inhibition denied");
+                assert!(!requested.load(Ordering::Acquire));
+                emit(&service, true).await;
+            }
             if !starts_without_lock {
                 inhibitor_count(&peers, 1).await;
                 assert!(!requested.load(Ordering::Acquire));

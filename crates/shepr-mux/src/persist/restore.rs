@@ -720,6 +720,38 @@ mod tests {
     }
 
     #[test]
+    fn deepest_layout_round_trips_with_agent_and_neighbor() {
+        use crate::persist::files::{read_session_file, save_to_path};
+        use shepr_core::layout::MAX_SPLIT_DEPTH;
+
+        let mut deepest = pane_snapshot(MAX_SPLIT_DEPTH + 1);
+        deepest.agent_session = Some(persisted_test_session(
+            "shepr:codex",
+            shepr_agent::resume::AgentSessionRef::id("deep-session").expect("session id"),
+        ));
+        let mut layout = LayoutSnapshot::Pane(deepest);
+        for index in (1..=MAX_SPLIT_DEPTH).rev() {
+            layout = split(leaf(index), layout);
+        }
+        let snapshot = session(
+            vec![
+                workspace_snapshot("w1", "deep", layout),
+                one_pane_workspace("w2", "neighbor", 1),
+            ],
+            Some(0),
+        );
+        let path = restore_test_path("deep.json");
+        save_to_path(&path, &snapshot).expect("save");
+        let bytes = read_session_file(&path).expect("read");
+        let loaded = crate::persist::schema::parse_session_file(&bytes).expect("decode");
+        assert_eq!(loaded.workspaces.len(), 2);
+        let panes = loaded.workspaces[0].layout.panes();
+        assert_eq!(panes.len(), MAX_SPLIT_DEPTH + 1);
+        assert!(panes[MAX_SPLIT_DEPTH].agent_session.is_some());
+        assert_eq!(loaded.workspaces[1].layout.panes().len(), 1);
+    }
+
+    #[test]
     fn only_one_pane_offers_a_duplicate_session() {
         let cwd = Path::new("/__shepr_plan_agent_directory__");
         let mut snapshot = one_pane_session_in(cwd);

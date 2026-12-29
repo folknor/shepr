@@ -266,6 +266,54 @@ pub(crate) struct ProcessBytesEffects {
 pub(crate) type ProcessBytesResult =
     Result<ProcessBytesEffects, crate::pane::terminal::TerminalCorePoisoned>;
 
+/// Whether the screen can vouch that the prompt is empty after user input, which
+/// decides if dictation may add Enter.
+///
+/// A PTY never acknowledges that the child processed its input. The next output
+/// proves nothing: a spinner frame can already be in flight when a draft is
+/// written, and would show a prompt that looks empty. Watching the prompt row
+/// change is no better a rule: input can leave it as it was (a key release, an
+/// interrupt, a paste submitted within one frame), and dictation would then
+/// never submit again. An agent draws and reads input in one event loop, so
+/// output read a while after the input left the queue comes from a loop that has
+/// had it since. The caller still checks the current screen for an empty prompt.
+///
+/// What remains, on purpose: an agent that goes silent right after input leaves
+/// Enter to the owner until it draws again, and one that draws for that long
+/// without reading its input could still have an unseen draft submitted.
+#[derive(Debug, Default)]
+pub(super) enum PromptEvidence {
+    #[default]
+    Current,
+    /// Input was admitted and may still be queued for the PTY.
+    Queued,
+    /// The first output read after the queue drained.
+    Drained(std::time::Instant),
+}
+
+impl PromptEvidence {
+    pub(super) fn is_current(&self) -> bool {
+        matches!(self, Self::Current)
+    }
+
+    pub(super) fn input_admitted(&mut self) {
+        *self = Self::Queued;
+    }
+
+    pub(super) fn output_read(&mut self, input_pending: bool, now: std::time::Instant) {
+        match self {
+            Self::Queued if !input_pending => *self = Self::Drained(now),
+            Self::Drained(since)
+                if now.saturating_duration_since(*since)
+                    >= crate::limits::PROMPT_EVIDENCE_SETTLE =>
+            {
+                *self = Self::Current;
+            }
+            Self::Current | Self::Queued | Self::Drained(_) => {}
+        }
+    }
+}
+
 pub(crate) struct PaneTerminal {
     /// Poisoned for good once anything panics while holding it. The readers
     /// below then answer empty or default values rather than error: the PTY
@@ -277,6 +325,7 @@ pub(crate) struct PaneTerminal {
     /// not treat a poisoned lock as a successful mutation: operations without
     /// a failure return log their skipped operation once per pane.
     pub core: TerminalCore,
+    pub(super) prompt_evidence: std::sync::Mutex<PromptEvidence>,
     /// Set when parsing output (a read, or a synchronized update flushed by
     /// its timeout) leaves the terminal on the other screen than before, and
     /// cleared by the server once it has re-applied the pane's workspace

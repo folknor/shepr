@@ -3018,7 +3018,7 @@ fn kimi_block_without_end_marker_is_refused_instead_of_truncating_the_file() {
     let intact = format!(
         "model = \"k2\"\n\n{KIMI_CONFIG_BLOCK_BEGIN}\nx = 1\n{KIMI_CONFIG_BLOCK_END}\n\n[user]\nkeep = true\n"
     );
-    let removed = remove_kimi_config_block(&intact).expect("test precondition");
+    let (removed, _) = remove_kimi_config_block(&intact).expect("test precondition");
     assert!(removed.contains("model = \"k2\""));
     assert!(removed.contains("[user]\nkeep = true"));
     assert!(!removed.contains("x = 1"));

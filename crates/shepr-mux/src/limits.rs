@@ -75,6 +75,10 @@ pub(crate) const AGENT_ABSENCE_STARTUP_HOLD: Duration = Duration::from_secs(30);
 /// Minimum history rows searched during resize recovery of a blank viewport.
 /// Agent detection samples the live terminal rows independently.
 pub(crate) const RESIZE_RECOVERY_MIN_PROBE_ROWS: usize = 24;
+/// How long after user input left the queue a pane must still be producing
+/// output before its screen can show the prompt that input left behind; see
+/// `PromptEvidence`.
+pub(crate) const PROMPT_EVIDENCE_SETTLE: Duration = Duration::from_secs(1);
 /// Slack after synchronized output's deadline before a follow-up render, so
 /// the terminal can finish its batch.
 pub(crate) const SYNCHRONIZED_OUTPUT_FLUSH_MARGIN: Duration = Duration::from_millis(5);

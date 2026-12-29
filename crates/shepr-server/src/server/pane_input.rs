@@ -116,9 +116,13 @@ fn send_input(
     bytes: Bytes,
     kind: InputKind,
 ) -> Result<(), PaneInputError> {
-    runtime
-        .try_send_bytes(bytes)
-        .map_err(|err| send_error(&err, kind))
+    match kind {
+        InputKind::Mouse | InputKind::MouseWheel => runtime.try_send_mouse_report(bytes),
+        InputKind::AlternateScroll | InputKind::Text | InputKind::Paste | InputKind::Key => {
+            runtime.try_send_bytes(bytes)
+        }
+    }
+    .map_err(|err| send_error(&err, kind))
 }
 
 fn send_paste(
@@ -741,6 +745,32 @@ mod tests {
             Bytes::from_static(b"one\ntwo")
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_input_revokes_enter_even_after_the_consumer_drains() {
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(40, 5, 0, b"", 3);
+        let revision = runtime.read().content_revision();
+        send_input(&runtime, Bytes::from_static(b"click"), InputKind::Mouse).expect("click");
+        runtime
+            .try_send_dictation("first".into(), revision)
+            .expect("send");
+        assert_eq!(rx.try_recv().expect("click"), Bytes::from_static(b"click"));
+        assert_eq!(
+            rx.try_recv().expect("a click keeps Enter"),
+            Bytes::from_static(b"first\r")
+        );
+        runtime.try_send_paste("draft".into()).expect("draft");
+        runtime
+            .try_send_dictation("speech".into(), revision)
+            .expect("queued");
+        assert_eq!(rx.try_recv().expect("draft"), Bytes::from_static(b"draft"));
+        assert_eq!(rx.try_recv().expect("paste"), Bytes::from_static(b"speech"));
+        runtime
+            .try_send_dictation("more".into(), revision)
+            .expect("drained");
+        assert_eq!(rx.try_recv().expect("paste"), Bytes::from_static(b"more"));
     }
 
     #[tokio::test]

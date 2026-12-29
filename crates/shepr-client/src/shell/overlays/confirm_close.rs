@@ -11,13 +11,16 @@ use super::widgets::{button, panel, panel_inner, popup, row};
 use super::{DialogView, OverlayCommand, OverlayEffect, OverlayPaint};
 use crate::shell::input::hit_test::contains;
 use crate::shell::presentation::status::panel_contrast_fg;
-use crate::shell::presentation::text::put_text;
+use crate::shell::presentation::text::{display_width, put_text};
 
 const TITLE: &str = "Close workspace?";
 
 #[derive(Debug)]
 pub(in crate::shell) struct ConfirmCloseOverlay {
+    pub(in crate::shell) opening: super::Opening,
     pub(in crate::shell) workspace_id: shepr_protocol::WorkspaceId,
+    pub(super) panes: Vec<shepr_protocol::PublicPaneId>,
+    pub(super) pin: Option<crate::shell::endpoints::EndpointPin>,
     pub(in crate::shell) detail: String,
     /// Cancelling returns to Navigate mode only when the dialog came from it;
     /// otherwise the user lands back in the mode they were in.
@@ -25,9 +28,13 @@ pub(in crate::shell) struct ConfirmCloseOverlay {
 }
 
 impl ConfirmCloseOverlay {
-    pub(super) fn layout(screen: Rect) -> Option<DialogView> {
-        let q = popup(screen, 64, 6)?;
+    pub(super) fn layout(&self, screen: Rect) -> Option<DialogView> {
+        let required = display_width(&self.detail).saturating_add(1).max(27);
+        let q = popup(screen, 64.max(required.saturating_add(2)), 6)?;
         let i = panel_inner(q)?;
+        if i.width < required || i.height < 3 {
+            return None;
+        }
         let rs = row(i, &[13, 12], 2, 3);
         let [ok, cancel] = rs.as_slice() else {
             return None;
@@ -91,7 +98,7 @@ impl ConfirmCloseOverlay {
 
     pub(super) fn on_key(&mut self, key: &TerminalKey) -> OverlayEffect {
         match key.code {
-            KeyCode::Enter => {
+            KeyCode::Enter if key.kind == crossterm::event::KeyEventKind::Press => {
                 OverlayEffect::Command(OverlayCommand::CloseWorkspace(self.workspace_id))
             }
             KeyCode::Esc => OverlayEffect::Command(OverlayCommand::CancelClose {

@@ -18,67 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TUI-001 - A question can be confirmed before it is shown
+## TUI-056 - A reopened rename editor can take input meant for the previous one
 
-**Defect hunt, tui-shell.**
-
-*A restart can be confirmed before the question appears*
-
-High confidence. Potential loss of all running pane processes on a machine.
-
-docs/config.md promises that choosing Restart asks first. In
-shell/navigation/workspace_navigation.rs, accept_navigate_selection opens
-the restart overlay through activate_machine_entry. With Restart selected,
-deliver two Enter presses in one StdinInput. The first opens the dialog.
-The second reaches Overlay::on_key in shell/overlays/mod.rs. Although that
-function receives the last drawn overlay, it passes only the key to
-ConfirmRestartOverlay::on_key. Enter immediately produces RestartMachine.
-confirm_machine_restart checks that Restart is still offered. The hub
-receives the action before client_loop/mod.rs gets to present the frame.
-There was never a question on screen. This needs two presses, not necessarily
-a terminal reporting a Repeat event.
-
-Even separate input batches work on a five-row terminal. widgets::popup
-subtracts two rows and requires at least four remaining. Layout returns
-None but the dialog still owns Enter. A held unpaired surface can likewise
-suppress composition. ConfirmCloseOverlay has the same problem with the
-workspace close command. The ledger describes confirmation as exclusively
-client-owned. A server-side conditional boot check cannot establish that
-the user saw a question.
-
-Require a committed confirmation for this particular opening and subject
-before accepting Enter or an affirmative click. Matching just the dialog
-kind could reuse a previous dialog. Keep Esc available when it cannot fit.
-Test a double press in one batch, a refused frame, and an undersized screen.
-
-**Hygiene hunt, tui-shell.**
-
-* Overlay::on_key in shell/overlays/mod.rs receives the committed overlay view
-  but passes none of it to confirm_close.rs or confirm_restart.rs. Both accept
-  Enter by code alone. handle_host_input in shell/input/mod.rs drains a batch
-  before client_loop/mod.rs presents it. Opening a question and pressing Enter
-  in one batch, a refused frame, or widgets::popup returning None on a tiny
-  terminal can therefore confirm a question never seen. Even a drawn dialog
-  can lose the subject. At six screen rows the popup has four rows, two inside.
-  widgets::row clamps the buttons onto the detail row, and restart draws four
-  body rows past the available interior. The mouse path checks a rectangle and
-  kind but no subject. Commit a per-dialog identity and target with a view that
-  actually fits the required text, allow only a fresh confirm press against that
-  receipt, and keep cancellation available. Test the cases above, including
-  replacement by another dialog of the same kind. Master already has a useful
-  precedent in shell/master/view.rs (Painted).
-
-**Design hunt, tui-shell.**
-
-*An open confirmation and a displayed confirmation have different lifetimes*
-
-High confidence in the behavior. Requiring a visible destructive confirmation would change the current small-screen behavior and deserves an explicit decision.
-
-shell/overlays/mod.rs route_overlay_key passes the last view to Overlay::on_key, which ignores it for ConfirmClose and ConfirmRestart. Both confirm_close.rs and confirm_restart.rs accept Enter by key code alone. shell/view/draw.rs explicitly leaves keys working when the popup cannot fit and only the enlargement hint is visible. shell/input/mod.rs handle_host_input processes a whole batch before presenting. An opener and Enter in one batch, a failed frame write, or a tiny terminal can therefore confirm before the question has reached the host. The mouse path checks a button rect but matches the overlay kind, without a particular question identity. open_confirm_close_overlay freezes the label and pane count as prose while WorkspaceClose later acts on the workspace as it stands.
-
-Use a confirmation instance with a typed subject and the facts being confirmed. Issue its displayed token on commit, require the matching token for affirmative input, and always allow cancellation. If pane membership is part of the question, refresh the question on a change. The model to copy is shell/master/view.rs Painted and shell/master/input.rs submit. Test failed output, tiny geometry, two inputs in one batch and cancel/reopen for the same subject.
-
-There is a related native boundary. shell/window.rs WindowDestination::eq compares panel subject, terminal state, pane, connection and restore state. Subject::Workspace covers the menu, rename and close for one workspace. window_action's Host arm checks connection, focused restore flag and, except for mouse, pane. It never checks the painted panel against the current owner. shepr-gui/src/input.rs send_input attaches the painted destination and session.rs dispatches it asynchronously. A second editor key or paste arriving after the first key closed the panel can be routed into the pane. press_button does rebuild and check enabled rows, but subject, choice and label can recur on a reopened dialog. Carry a specific input owner with queued native events. Preserve release delivery to an existing lease and deliberate prefix sequences. I did not establish how often GPUI queues this sequence.
+Native window input in shepr-client/src/shell/window.rs checks the subject of
+the displayed panel, and confirmations and the navigator also carry an identity
+per opening. The rename editor does not. Closing it and reopening it for the
+same target reuses the subject, so input queued for the earlier editor can
+still reach the new one. Found by reading, not observed.
 
 ## TUI-002 - Restore input can reach a shell while its card is still on screen
 
@@ -434,21 +380,6 @@ Two related representation problems:
   Settle them once on the pane description used to draw and emit metadata.
   Represent the card separately from child mouse demand. Cover a nonzero
   pane origin and clipped buttons where confusing the two actions matters.
-
-## TUI-013 - Navigator Enter can act on a row that was never drawn
-
-**Hygiene hunt, tui-shell.**
-
-* shell/overlays/navigator.rs on_key rebuilds rows for Enter and
-  shell/navigation/aggregate_navigation.rs navigator_selected_index falls back
-  to row zero if the selected Location disappeared. OverlayCommand::OpenTarget
-  in overlays/mod.rs can turn a machine row into its current action, including
-  Connect. A changed index before repaint can make Enter start a server when
-  the visible selection was a pane. Unlike master/pointer.rs and navigate mode,
-  this selection carries no connection pin. Medium confidence in reachability
-  through an unpaired or failed frame. Separate the visual fallback from
-  activation, pin the drawn row and machine action, and test removal with a
-  disconnected machine first and the next frame withheld.
 
 ## TUI-014 - Keys, commands and pastes in one batch are reordered
 

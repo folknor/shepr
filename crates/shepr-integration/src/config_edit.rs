@@ -187,7 +187,7 @@ pub(super) fn build_kimi_config_with_timeout(
     hook_path: &Path,
     timeout: Duration,
 ) -> InstallResult<String> {
-    let unmarked_content = remove_kimi_config_block(content)?;
+    let (unmarked_content, range) = remove_kimi_config_block(content)?;
     // Only the marked block is safe to rewrite without reformatting user TOML.
     if kimi_config_uses_hook_path(&unmarked_content, hook_path)? {
         return Err(InstallError::managed_block_conflict(
@@ -196,31 +196,7 @@ pub(super) fn build_kimi_config_with_timeout(
     }
     let separator = kimi_line_ending(content);
     let block = kimi_integration_block(timeout).replace('\n', separator);
-    let result = if let Some(start) = content
-        .split_inclusive('\n')
-        .scan(0, |offset, line| {
-            let start = *offset;
-            *offset += line.len();
-            Some((start, line))
-        })
-        .find_map(|(start, line)| (line.trim() == KIMI_CONFIG_BLOCK_BEGIN).then_some(start))
-    {
-        let mut end = start;
-        for line in content[start..].split_inclusive('\n') {
-            end += line.len();
-            if line.trim() == KIMI_CONFIG_BLOCK_END {
-                break;
-            }
-        }
-        // Multiple blocks are ambiguous; never silently drop the later one.
-        if content[end..]
-            .lines()
-            .any(|line| line.trim() == KIMI_CONFIG_BLOCK_BEGIN)
-        {
-            return Err(InstallError::managed_block_conflict(
-                "kimi config.toml contains multiple managed blocks",
-            ));
-        }
+    let result = if let Some(std::ops::Range { start, end }) = range {
         let block = if content[start..end].ends_with('\n') {
             block
         } else {
@@ -240,9 +216,18 @@ pub(super) fn build_kimi_config_with_timeout(
         result.push_str(&block);
         result
     };
-    result.parse::<DocumentMut>().map_err(|error| {
-        InstallError::config_unparseable(format!("could not build Kimi config.toml: {error}"))
-    })?;
+    let config = parse_kimi(&result)?;
+    let expected = parse_kimi(&kimi_integration_block(timeout))?;
+    let hooks = config.get("hooks").and_then(toml::Value::as_array);
+    let managed = expected.get("hooks").and_then(toml::Value::as_array);
+    if !hooks
+        .zip(managed)
+        .is_some_and(|(hooks, managed)| managed.iter().all(|hook| hooks.contains(hook)))
+    {
+        return Err(InstallError::managed_block_conflict(
+            "Kimi managed hooks did not decode as hook tables",
+        ));
+    }
     Ok(result)
 }
 
@@ -251,44 +236,18 @@ pub(super) fn kimi_config_block_with_timeout_is_current(
     hook_path: &Path,
     timeout: Duration,
 ) -> InstallResult<bool> {
-    let unmarked_content = match remove_kimi_config_block(content) {
-        Ok(content) => content,
-        Err(_) => return Ok(false),
-    };
-    if kimi_config_uses_hook_path(&unmarked_content, hook_path)? {
-        return Ok(false);
-    }
+    Ok(build_kimi_config_with_timeout(content, hook_path, timeout)
+        .is_ok_and(|updated| updated == content))
+}
 
-    let expected = kimi_integration_block(timeout);
-    let mut actual = String::new();
-    let mut in_block = false;
-    let mut found_block = false;
-
-    for line in content.split_inclusive('\n') {
-        let marker = line.trim();
-        if marker == KIMI_CONFIG_BLOCK_BEGIN {
-            if found_block {
-                return Ok(false);
-            }
-            found_block = true;
-            in_block = true;
-        }
-        if in_block {
-            actual.push_str(line);
-        }
-        if marker == KIMI_CONFIG_BLOCK_END {
-            in_block = false;
-        }
-    }
-
-    // TOML accepts CRLF, so compare line-ending independent managed bytes.
-    Ok(found_block && !in_block && actual.replace("\r\n", "\n") == expected)
+fn parse_kimi(content: &str) -> InstallResult<toml::Value> {
+    toml::from_str(content).map_err(|error| {
+        InstallError::config_unparseable(format!("could not parse Kimi config.toml: {error}"))
+    })
 }
 
 fn kimi_config_uses_hook_path(content: &str, hook_path: &Path) -> InstallResult<bool> {
-    let config = toml::from_str::<toml::Value>(content).map_err(|error| {
-        InstallError::config_unparseable(format!("could not parse Kimi config.toml: {error}"))
-    })?;
+    let config = parse_kimi(content)?;
     let expected_commands = Target::Kimi
         .hook_events()
         .iter()
@@ -353,42 +312,69 @@ pub(crate) fn kimi_hook_table(
     )
 }
 
-/// Remove shepr's marked block from a Kimi `config.toml`, leaving all bytes
-/// outside it untouched. An unmatched begin marker is an error: guessing where
-/// the damaged block ends could delete the user's config that follows it.
-pub(crate) fn remove_kimi_config_block(content: &str) -> InstallResult<String> {
-    let mut result = String::with_capacity(content.len());
-    let mut in_block = false;
-    let mut removed_block = false;
-
-    for line in content.split_inclusive('\n') {
-        let marker = line.trim();
-        if marker == KIMI_CONFIG_BLOCK_BEGIN {
-            if in_block {
-                return Err(unterminated_kimi_block_error());
-            }
-            in_block = true;
-            removed_block = true;
-            continue;
-        }
-        if in_block {
-            if marker == KIMI_CONFIG_BLOCK_END {
-                in_block = false;
-            }
-            continue;
-        }
-        result.push_str(line);
+pub(crate) fn remove_kimi_config_block(
+    content: &str,
+) -> InstallResult<(String, Option<std::ops::Range<usize>>)> {
+    let range = kimi_block_range(content)?;
+    let mut remaining = content.to_owned();
+    if let Some(block) = range.clone() {
+        remaining.replace_range(block, "");
     }
+    Ok((remaining, range))
+}
 
-    if in_block {
+// A multiline string (including one inside an array or inline table) can
+// contain entire marker lines. Its enclosing value spans all those lines.
+// A document that does not parse has no value spans, so every marker line
+// counts and damage inside the managed block can be repaired. The caller
+// parses what is left outside the block, which refuses damage in user TOML.
+fn kimi_block_range(content: &str) -> InstallResult<Option<std::ops::Range<usize>>> {
+    let document = toml_edit::Document::parse(content).ok();
+    let mut spans = Vec::new();
+    let mut tables: Vec<_> = document.iter().map(toml_edit::Document::as_table).collect();
+    while let Some(table) = tables.pop() {
+        for (_, item) in table {
+            match item {
+                Item::Table(child) => tables.push(child),
+                Item::ArrayOfTables(children) => tables.extend(children.iter()),
+                Item::Value(value) => spans.extend(value.span()),
+                Item::None => {}
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut start = None;
+    let mut block = None;
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let position = offset;
+        offset += line.len();
+        let marker = line.trim();
+        if marker != KIMI_CONFIG_BLOCK_BEGIN && marker != KIMI_CONFIG_BLOCK_END {
+            continue;
+        }
+        let index = spans.partition_point(|span| span.end <= position);
+        if spans
+            .get(index)
+            .is_some_and(|span| span.contains(&position))
+        {
+            continue;
+        }
+        if marker == KIMI_CONFIG_BLOCK_BEGIN {
+            if start.is_some() || block.is_some() {
+                return Err(InstallError::managed_block_conflict(
+                    "kimi config.toml contains multiple managed blocks",
+                ));
+            }
+            start = Some(position);
+        } else if let Some(begin) = start.take() {
+            block = Some(begin..offset);
+        }
+    }
+    if start.is_some() {
         return Err(unterminated_kimi_block_error());
     }
-
-    Ok(if removed_block {
-        result
-    } else {
-        content.to_string()
-    })
+    Ok(block)
 }
 
 fn kimi_line_ending(content: &str) -> &'static str {
@@ -453,17 +439,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kimi_preserves_literal_markers_and_accepts_eof_without_newline() {
+        let path = Path::new("/hooks/shepr-agent-state.sh");
+        let timeout = super::super::HOOK_TIMEOUT;
+        let prose =
+            format!("text = '''\n{KIMI_CONFIG_BLOCK_BEGIN}\nstory\n{KIMI_CONFIG_BLOCK_END}\n'''\n");
+        let install = |text: &str| build_kimi_config_with_timeout(text, path, timeout);
+        let config = install(&prose).expect("install");
+        assert!(config.starts_with(&prose));
+        let eof = config.trim_end_matches('\n');
+        assert!(kimi_config_block_with_timeout_is_current(eof, path, timeout).expect("status"));
+        assert_eq!(install(eof).expect("repeat"), eof);
+    }
+
+    #[test]
     fn removing_kimi_block_preserves_crlf_and_trailing_blank_lines() {
         let content = format!(
             "user = true\r\n\r\n{KIMI_CONFIG_BLOCK_BEGIN}\r\n\
              managed = true\r\n{KIMI_CONFIG_BLOCK_END}\r\n\r\n"
         );
 
+        let range = kimi_block_range(&content).expect("parse").expect("block");
+        let mut remaining = content;
+        remaining.replace_range(range, "");
         // The blank line before the block and the one after it both stay.
-        assert_eq!(
-            remove_kimi_config_block(&content).expect("remove managed block"),
-            "user = true\r\n\r\n\r\n"
-        );
+        assert_eq!(remaining, "user = true\r\n\r\n\r\n");
     }
 
     #[test]

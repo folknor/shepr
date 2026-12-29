@@ -64,10 +64,6 @@ impl HostShutdownCheckpoint {
         matches!(self, Self::Saved | Self::Unsaved)
     }
 
-    pub(super) fn finished_unsaved(&self) -> bool {
-        matches!(self, Self::Unsaved)
-    }
-
     pub(super) fn saved(&mut self) {
         if self.is_requested() {
             *self = Self::Saved;
@@ -113,6 +109,11 @@ impl HostShutdownCheckpoint {
     /// Drops a request or an unclaimed result.
     pub(super) fn cancel(&mut self) {
         *self = Self::Idle;
+    }
+
+    #[cfg(test)]
+    pub(super) fn finished_unsaved(&self) -> bool {
+        matches!(self, Self::Unsaved)
     }
 
     /// [`Self::failed_with_config`] under the default save policy.

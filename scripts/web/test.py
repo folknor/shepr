@@ -118,6 +118,11 @@ def follow():
 
 
 def speech():
+    run("--scenario", "audio", "loss:muted", "tap:Record", "text:Microphone interrupted", "turns:0")
+    run("--scenario", "audio", "tap:Record", "until:Stop", "text:Norges posisjon",
+        "loss:gap", "text:Microphone interrupted", "turns:0")
+    run("--scenario", "audio", "tap:Record", "until:Stop", "text:Norges posisjon",
+        "loss:drain", "tap:Stop", "text:Microphone interrupted", "wait:3", "turns:0")
     run("--scenario", "audio", "tap:Record", "until:Stop", "wait:5", "text:Norges posisjon", "shot:preview",
         "tap:Stop", "text:Norges posisjon", "text:Ready.", "turns:1")
     tree = run("--scenario", "audio", "fill:Original draft", "tap:Record", "until:Stop",

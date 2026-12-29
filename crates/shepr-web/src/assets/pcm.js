@@ -6,6 +6,7 @@ class Capture extends AudioWorkletProcessor {
     this.block = new Int16Array(800);
     this.length = this.phase = this.sum = this.count = 0;
     this.port.onmessage = () => {
+      if (this.done) return;
       this.flush();
       this.done = true;
       this.port.postMessage(null);
@@ -17,8 +18,15 @@ class Capture extends AudioWorkletProcessor {
   }
   process(inputs) {
     if (this.done) return false;
-    const samples = inputs[0][0];
-    if (!samples) return true;
+    const samples = inputs[0]?.[0];
+    if (!samples?.length) {
+      // The graph can start before the source connects.
+      if (!this.started) return true;
+      this.done = true;
+      this.port.postMessage('lost');
+      return false;
+    }
+    this.started = true;
     for (const x of samples) {
       this.sum += x;
       this.count++;

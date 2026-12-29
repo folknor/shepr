@@ -16,7 +16,7 @@ use jsonc_parser::cst::{CstInputValue, CstNode, CstObject, CstRootNode};
 use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 use serde_json::{Map, Value};
 
-use super::command::{hook_command_prefix, legacy_hook_command};
+use super::command::legacy_hook_command;
 use super::registration::{HooksRoot, RequiredJsonField};
 use shepr_agent::IntegrationTarget as Target;
 
@@ -271,6 +271,7 @@ fn remove_managed_hook_commands(
         };
         let mut removed_in_event = false;
         for entry in entries.elements() {
+            let mut retained = Vec::new();
             if let Some(canonicals) = expected
                 .get_mut(&property_event)
                 .and_then(Value::as_array_mut)
@@ -280,8 +281,11 @@ fn remove_managed_hook_commands(
                     })
                 })
             {
-                canonicals.remove(index);
-                continue;
+                let canonical = canonicals.remove(index);
+                let Some(commands) = canonical.get("hooks").and_then(Value::as_array) else {
+                    continue;
+                };
+                retained.clone_from(commands);
             }
             let Some(command_entries) = entry
                 .as_object()
@@ -301,6 +305,14 @@ fn remove_managed_hook_commands(
             };
             let mut removed_in_group = false;
             for command_entry in command_entries.elements() {
+                if let Some(actual) = command_entry.to_serde_value()
+                    && let Some(index) = retained
+                        .iter()
+                        .position(|expected| canonical_entry_matches(&actual, expected))
+                {
+                    retained.remove(index);
+                    continue;
+                }
                 if cst_value_uses_managed_hook_command(
                     &command_entry,
                     target,
@@ -398,23 +410,24 @@ pub(super) fn is_managed_hook_command(
     // another host. Match only the managed filename and a descriptor action;
     // a user hook that runs a differently named script or the same script
     // with other arguments remains untouched.
-    let Some(file_name) = hook_path.file_name().map(|name| name.to_string_lossy()) else {
+    let Some(quoted) = command.strip_prefix("sh '") else {
         return false;
     };
-    let current_prefix = hook_command_prefix(hook_path);
+    let decoded = quoted.replace("'\\''", "'");
+    let Some((path, _)) = decoded.rsplit_once('\'') else {
+        return false;
+    };
+    let path = Path::new(path);
+    if !path.is_absolute() || path.file_name() != hook_path.file_name() {
+        return false;
+    }
+    // Round-trip the complete command to reject shell syntax between quoted paths.
     target.hook_events().iter().any(|event| {
-        let expected = legacy_hook_command(
-            hook_path,
-            event.action.map(shepr_agent::IntegrationHookAction::as_str),
-        );
-        let Some(arguments) = expected.strip_prefix(&current_prefix) else {
-            return false;
-        };
-        let suffix = format!("{file_name}'{arguments}");
-        let Some(path_prefix) = command.strip_suffix(&suffix) else {
-            return false;
-        };
-        command.starts_with("sh '") && (path_prefix == "sh '" || path_prefix.ends_with('/'))
+        command
+            == legacy_hook_command(
+                path,
+                event.action.map(shepr_agent::IntegrationHookAction::as_str),
+            )
     })
 }
 
@@ -690,6 +703,38 @@ mod tests {
             Path::new("/home/test/.claude/settings.json"),
             Path::new("/home/test/.claude/hooks/shepr-agent-state.sh"),
         )
+    }
+
+    #[test]
+    fn legacy_repair_requires_one_absolute_command() {
+        let (_, path) = paths();
+        let legacy = legacy_hook_command(Path::new("/it's/shepr-agent-state.sh"), Some("session"));
+        let managed = |command: &str| is_managed_hook_command(command, Target::Claude, path, &[]);
+        assert!(managed(&legacy));
+        assert!(!managed(&format!("sh '/preflight' && {legacy}")));
+        assert!(!managed("sh 'relative/shepr-agent-state.sh' session"));
+    }
+
+    #[test]
+    fn repair_keeps_one_nested_command_and_user_sibling() {
+        let (settings, path) = paths();
+        let mut config: Value =
+            serde_json::from_str(&install_for_test("{}", settings, path).expect("install"))
+                .expect("parse");
+        let hooks = &mut config["hooks"]["SessionStart"][0]["hooks"];
+        let current = hooks[0].clone();
+        let user = serde_json::json!({"command": "preflight"});
+        *hooks = serde_json::json!([current, user, current]);
+        let repaired = install_for_test(&config.to_string(), settings, path).expect("repair");
+        let parsed: Value = serde_json::from_str(&repaired).expect("parse");
+        assert_eq!(
+            parsed["hooks"]["SessionStart"][0]["hooks"],
+            serde_json::json!([current, user])
+        );
+        assert_eq!(
+            install_for_test(&repaired, settings, path).expect("repeat"),
+            repaired
+        );
     }
 
     #[test]

@@ -60,8 +60,8 @@
 //! trait against this impl.
 
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::Column;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::{Term, color};
 use vte::ansi::cursor_icon::CursorIcon;
 use vte::ansi::{
@@ -171,6 +171,15 @@ impl<T: EventListener> CoreHandler<'_, T> {
     /// Reports an upper bound on the lines the call just run pushed into the
     /// primary screen's history (see `RowOrigin::note_pushed`).
     fn pushed_rows(&mut self, lines: usize) {
+        // Grid::scroll_up in 0.26 advances a detached viewport even for
+        // in-place swaps. Keep render and hyperlink reads inside storage.
+        // Only Grid knows whether a scroll at capacity rotated history or
+        // swapped rows, so we cannot undo drift within retained history.
+        // Accepted: it moves only a view someone scrolled back, and one
+        // scroll corrects it. Carrying a patched dependency costs more.
+        if self.term.grid().display_offset() > self.term.history_size() {
+            self.term.scroll_display(Scroll::Top);
+        }
         self.rows
             .note_pushed(self.term, lines, self.history.lines());
     }
@@ -272,6 +281,12 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
     }
 
     fn goto_col(&mut self, col: usize) {
+        // In 0.26 this and the vertical moves feed physical rows to
+        // origin-relative goto. The margins are private, so correcting
+        // the origin and clamping motion there belongs in Term. Accepted
+        // until upstream fixes it: agents rarely combine origin mode with
+        // relative motion, and a patched copy would need carrying forward at
+        // every bump.
         Handler::goto_col(self.term, col);
     }
 
@@ -375,7 +390,9 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
     }
 
     fn delete_chars(&mut self, count: usize) {
-        Handler::delete_chars(self.term, count);
+        // Term clears the last count cells even when the suffix is shorter.
+        let remaining = self.term.columns() - self.term.grid().cursor.point.column.0;
+        Handler::delete_chars(self.term, count.min(remaining));
     }
 
     fn move_backward_tabs(&mut self, count: u16) {
@@ -402,6 +419,11 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
     /// counted as evicted (their rows are freed, so the row tracker could not
     /// follow them).
     fn clear_screen(&mut self, mode: ClearMode) {
+        // Term skips the preceding range on the second row. Let it
+        // handle the cursor row, selection and damage as usual.
+        if matches!(mode, ClearMode::Above) && self.term.grid().cursor.point.line == Line(1) {
+            self.term.grid_mut().reset_region(..Line(1));
+        }
         if matches!(mode, ClearMode::Saved) && super::primary_screen_active(self.term) {
             self.settle_rows();
             let purged = self.term.history_size();

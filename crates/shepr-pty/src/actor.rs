@@ -449,6 +449,10 @@ impl PtyIoInbox {
 }
 
 impl PtyIoActorHandle {
+    pub fn has_pending_user_input(&self) -> bool {
+        crate::locks::lock_auxiliary(&self.inbox).pending_user_items != 0
+    }
+
     pub fn try_write_user_input(&self, bytes: Bytes) -> Result<(), ChildIoSendError> {
         let result = {
             let mut inbox = crate::locks::lock_auxiliary(&self.inbox);

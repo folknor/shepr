@@ -4,6 +4,7 @@ use crate::endpoint::{
 use crate::shell::config::ClientShellConfig;
 use crate::shell::ledger::DropReason;
 use crate::shell::navigation::aggregate_navigation::{AgentPanelModel, NavigatorIndex};
+use crate::shell::navigation::location::SnapshotIdentity;
 use crate::shell::presentation::surfaces::PaneSurfaces;
 use crate::shell::state::ClientShellState;
 use shepr_protocol::{ClientShellSnapshot, ConnectionGeneration};
@@ -153,6 +154,32 @@ pub(in crate::shell) struct MachineEntry {
     /// A second line, for the entry of a machine that needs a login: how to
     /// give one.
     pub(in crate::shell) hint: Option<String>,
+}
+
+/// What an endpoint offered when a frame drew it, for a click or Enter that may arrive
+/// later. A `PinnedLocation` names one place in a live snapshot; this also covers a row
+/// with no live connection, whose machine can acquire another action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct EndpointPin {
+    endpoint: ClientEndpointId,
+    snapshot: Option<SnapshotIdentity>,
+    usable: bool,
+    machine: Option<MachineState>,
+}
+
+impl Endpoints {
+    pub(in crate::shell) fn pin(&self, id: &ClientEndpointId) -> Option<EndpointPin> {
+        let endpoint = self.iter().find(|entry| &entry.endpoint_id == id)?;
+        Some(EndpointPin {
+            endpoint: id.clone(),
+            usable: endpoint.state.usable(),
+            snapshot: endpoint.state.last().map(|last| SnapshotIdentity {
+                boot_id: last.snapshot.boot_id.clone(),
+                generation: last.generation,
+            }),
+            machine: endpoint.machine_state(),
+        })
+    }
 }
 
 /// Owns endpoint selection and the endpoint presentations read by the shell.

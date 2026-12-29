@@ -11,8 +11,8 @@
 //!   is still released).
 //! - A request carries its credential generation and account. Credential
 //!   refusals (401, 403) mark only that generation, kept as a tombstone that
-//!   outlives the credential; throttling, failures and measurements are
-//!   evidence about the account and apply to it.
+//!   outlives the credential. Measurements belong to the account. Codex
+//!   retry delays constrain both the account and the request credential.
 //!
 //! Every thread delivers a completion even if it panics, so no slot
 //! or host stays held by a thread that died.
@@ -25,7 +25,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::credentials::{Credential, Generation, ParsedCredentials};
 use crate::limits::{
-    MAX_CREDENTIAL_READERS, MAX_EVENTS_PER_PASS, MAX_GATES, MAX_TOMBSTONES, WORKER_MIN_SLEEP,
+    MAX_CREDENTIAL_READERS, MAX_EVENTS_PER_PASS, MAX_GATES, MAX_REMEMBERED_SOURCES, MAX_TOMBSTONES,
+    WORKER_MIN_SLEEP,
 };
 use crate::model::{
     AccountKey, AccountView, Availability, ClaudeMeasurement, CodexMeasurement, EndpointHealth,
@@ -331,6 +332,7 @@ impl GenerationState {
 }
 
 struct AccountState {
+    detached_at: Option<Instant>,
     plan: Plan,
     measurement: Option<Measurement>,
     usage: EndpointHealth,
@@ -341,6 +343,7 @@ struct AccountState {
 impl AccountState {
     fn new(key: &AccountKey, identity_problem: Option<IdentityProblem>) -> Self {
         Self {
+            detached_at: None,
             plan: Plan::default(),
             measurement: None,
             usage: EndpointHealth::Pending,
@@ -357,6 +360,7 @@ enum GateKey {
     Usage(AccountKey),
     Profile(AccountKey),
     Identity(Generation),
+    CodexRetry(Generation),
 }
 
 #[derive(Default)]
@@ -413,7 +417,11 @@ impl Tombstones {
     fn insert(&mut self, generation: Generation, held: &BTreeSet<Generation>) {
         self.next += 1;
         self.entries.insert(generation, self.next);
-        if self.entries.len() > MAX_TOMBSTONES
+        self.trim(held);
+    }
+
+    fn trim(&mut self, held: &BTreeSet<Generation>) {
+        while self.entries.len() > MAX_TOMBSTONES
             && let Some(oldest) = self
                 .entries
                 .iter()
@@ -461,6 +469,7 @@ struct Worker {
     rejected: Tombstones,
     denied: Tombstones,
     gates: HashMap<GateKey, Gate>,
+    gates_exhausted: bool,
     accounts: BTreeMap<AccountKey, AccountState>,
     hosts: HashMap<Host, HostState>,
     pending: HashMap<u64, Pending>,
@@ -551,6 +560,7 @@ impl Worker {
             rejected: Tombstones::default(),
             denied: Tombstones::default(),
             gates: HashMap::new(),
+            gates_exhausted: false,
             accounts: BTreeMap::new(),
             hosts: HashMap::new(),
             pending: HashMap::new(),
@@ -927,30 +937,48 @@ impl Worker {
         }
     }
 
-    /// Drops generations no source supplies and no request holds, and
-    /// accounts with no source and no measurement. Tombstones and gates are
-    /// not touched here: they outlive what they describe.
+    /// Keep answers with their schedules, but only holders supply accounts.
+    /// A pending request also pins its binding until completion.
     fn collect_garbage(&mut self) {
-        let live: BTreeSet<Generation> = self
-            .sources
-            .values()
-            .filter_map(|source| {
-                source
-                    .credential
-                    .as_ref()
-                    .map(|credential| credential.generation)
-            })
-            .chain(self.pending.values().map(|pending| pending.generation))
-            .collect();
-        self.generations
-            .retain(|generation, _| live.contains(generation));
-        let supplied: BTreeSet<AccountKey> = self
-            .generations
+        let now = self.last_tick;
+        let mut live = self.held_generations();
+        self.rejected.trim(&live);
+        self.denied.trim(&live);
+        live.extend(self.pending.values().map(|pending| pending.generation));
+        self.generations.retain(|generation, _| {
+            live.contains(generation)
+                || self
+                    .gates
+                    .get(&GateKey::Identity(*generation))
+                    .and_then(Gate::due_at)
+                    .is_some_and(|due| due > now)
+        });
+        let supplied: BTreeSet<_> = live
             .iter()
-            .filter_map(|(generation, state)| state.account(*generation))
+            .filter_map(|generation| self.generations.get(generation)?.account(*generation))
             .collect();
-        self.accounts
-            .retain(|key, account| supplied.contains(key) || account.measurement.is_some());
+        // Bridge a brief disappearance for one polling interval. Eviction
+        // never releases a future gate, even under rapid token rotation.
+        let mut detached = Vec::new();
+        self.accounts.retain(|key, account| {
+            if supplied.contains(key) {
+                account.detached_at = None;
+                return true;
+            }
+            let since = *account.detached_at.get_or_insert(now);
+            if account.measurement.is_none() || now - since >= self.timing.poll_cadence {
+                return false;
+            }
+            detached.push((since, key.clone()));
+            true
+        });
+        if detached.len() > MAX_REMEMBERED_SOURCES {
+            detached.sort_unstable();
+            let excess = detached.len() - MAX_REMEMBERED_SOURCES;
+            for (_, key) in detached.into_iter().take(excess) {
+                self.accounts.remove(&key);
+            }
+        }
     }
 
     /// Forgets gates that constrain nothing any more: their account or
@@ -960,6 +988,7 @@ impl Worker {
     /// map grows and the condition is logged.
     fn prune_gates(&mut self, now: Instant) {
         if self.gates.len() <= MAX_GATES {
+            self.gates_exhausted = false;
             return;
         }
         let accounts = &self.accounts;
@@ -970,10 +999,12 @@ impl Worker {
                     accounts.contains_key(account)
                 }
                 GateKey::Identity(generation) => generations.contains_key(generation),
+                GateKey::CodexRetry(_) => false,
             };
             live || gate.due_at().is_some_and(|due| due > now)
         });
-        if self.gates.len() > MAX_GATES {
+        let exhausted = self.gates.len() > MAX_GATES;
+        if exhausted && !self.gates_exhausted {
             shepr_platform::structured_log!(
                 WARN,
                 event = usage.schedule,
@@ -982,6 +1013,7 @@ impl Worker {
                 "more usage schedules are live than the bound; keeping them all"
             );
         }
+        self.gates_exhausted = exhausted;
     }
 
     /// Ends the binding of every source whose failing streak has outlasted
@@ -1021,8 +1053,8 @@ impl Worker {
     }
 
     fn tick(&mut self, now: Instant, wall: SystemTime) {
-        self.prune_gates(now);
         self.expire_failed_reads();
+        self.prune_gates(now);
         if !self.active {
             return;
         }
@@ -1110,6 +1142,16 @@ impl Worker {
         self.gates.get(key)
     }
 
+    fn usage_due(&self, key: &AccountKey, generation: Generation) -> Option<Instant> {
+        let account = self
+            .gate(&GateKey::Usage(key.clone()))
+            .and_then(Gate::due_at);
+        let request = self
+            .gate(&GateKey::CodexRetry(generation))
+            .and_then(Gate::due_at);
+        account.max(request)
+    }
+
     /// The credential that may serve a request for `generation` now.
     fn credential_for_generation(
         &self,
@@ -1188,7 +1230,8 @@ impl Worker {
             }
         }
         for (key, account) in &self.accounts {
-            if account.identity_problem == Some(IdentityProblem::ExternalToken)
+            if account.detached_at.is_some()
+                || account.identity_problem == Some(IdentityProblem::ExternalToken)
                 || Self::host_of(key.provider()) != host
             {
                 continue;
@@ -1196,10 +1239,9 @@ impl Worker {
             let Some(generation) = self.generation_for_account(key, now, wall) else {
                 continue;
             };
-            let usage = GateKey::Usage(key.clone());
             jobs.push((
                 1,
-                self.gate(&usage).and_then(Gate::due_at),
+                self.usage_due(key, generation),
                 Job::Usage(key.clone()),
                 generation,
             ));
@@ -1328,8 +1370,7 @@ impl Worker {
         }
         // The binding the request was made under must still hold for its
         // result to count as this account's evidence. A refusal is about the
-        // credential and applies regardless; anything else from a binding
-        // that has since changed is dropped, and the job runs again.
+        // credential. A retry delay also survives a change of binding.
         let bound = match &pending.job {
             Job::Identity(_) => true,
             Job::Usage(key) | Job::Profile(key) => {
@@ -1340,15 +1381,7 @@ impl Worker {
                     == Some(key)
             }
         };
-        let credential_refusal = matches!(
-            outcome,
-            Outcome::Refused(_)
-                | Outcome::Status {
-                    status: 401 | 403,
-                    ..
-                }
-        );
-        if !bound && !credential_refusal {
+        if !bound && matches!(outcome, Outcome::Success(_)) {
             self.collect_garbage();
             return;
         }
@@ -1397,6 +1430,16 @@ impl Worker {
             Outcome::Success(body) => {
                 self.succeeded(&pending.job, generation, &body, received_at, now, wall);
             }
+        }
+        // The ID token can change the account key without changing a
+        // single byte of the Codex request. Keep its retry floor separately
+        // from account evidence, including when the binding changed in flight.
+        if pending.host == Host::ChatGpt
+            && let Some(gate) = self.gates.get(&pending.job.gate())
+            && gate.in_backoff()
+        {
+            self.gates
+                .insert(GateKey::CodexRetry(generation), gate.clone());
         }
         self.collect_garbage();
     }
@@ -1638,6 +1681,11 @@ impl Worker {
         let accounts = self
             .accounts
             .iter()
+            .filter(|(key, _)| {
+                sources
+                    .iter()
+                    .any(|view| view.account.as_ref() == Some(*key))
+            })
             .map(|(key, account)| AccountView {
                 key: key.clone(),
                 plan: account.plan.clone(),

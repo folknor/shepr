@@ -47,6 +47,17 @@ pub const MAX_SPLIT_RATIO: f32 = SPLIT_RATIO_TOTAL - MIN_SPLIT_RATIO;
 /// children equal space.
 pub const EVEN_SPLIT: f32 = 0.5;
 
+/// Most splits on one path from root to pane that a new split may reach. Each
+/// saved split costs two JSON containers. This reserves 16 of serde_json's 128
+/// levels for the session envelope, pane and nested agent metadata.
+///
+/// Only new splits are limited. A somewhat deeper saved layout still parses, and
+/// refusing it at restore would drop a workspace that loads. What remains
+/// is that recording an agent session on a pane at the very edge of the
+/// parser's limit could make the next save unreadable. Closing panes is the
+/// way out. A flat file format is not worth that corner.
+pub const MAX_SPLIT_DEPTH: usize = 56;
+
 /// Smallest pane grid width in columns; narrower panes leave too little room
 /// for terminal text.
 pub(crate) const PANE_MIN_COLS: u16 = 4;

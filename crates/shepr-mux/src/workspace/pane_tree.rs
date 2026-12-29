@@ -720,6 +720,29 @@ mod tests {
     }
 
     #[test]
+    fn split_depth_is_checked_per_target_before_launch() {
+        let mut ws = workspace_at(Path::new("/shepr-tree-test"));
+        let root = ws.tree().root();
+        let mut target = root;
+        for _ in 0..shepr_core::layout::MAX_SPLIT_DEPTH {
+            let prepared = prepare(&ws, target);
+            target = ws.commit_split(prepared).expect("within depth budget");
+        }
+        assert!(matches!(
+            ws.prepare_split(
+                target,
+                Direction::Horizontal,
+                &chrome(),
+                None,
+                abs("/shepr-tree-test"),
+            ),
+            Err(SplitPreparationRefused::LayoutRefused)
+        ));
+        let shallow = prepare(&ws, root);
+        assert!(ws.commit_split(shallow).is_ok());
+    }
+
+    #[test]
     fn split_commit_installs_the_leaf_and_the_record_together() {
         let mut ws = workspace_at(Path::new("/shepr-tree-test"));
         let root = ws.tree().root();

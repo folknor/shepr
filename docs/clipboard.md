@@ -66,7 +66,9 @@ and ignore the primary one. shepr cannot observe either.
   clipboard and primary selection directly. Configured pane shortcuts
   take priority. In Master use Ctrl+V. Dictation Copy writes only the
   clipboard. Successful pane dictation pastes without changing either
-  selection or pressing Enter. Master dictation can send immediately
+  selection. The server can press Enter immediately at an empty, ready
+  Claude or Codex prompt. Soon after other input to that pane it only
+  pastes. Master dictation can also send immediately
   (see `shepr man drive`).
 - **Into shepr's own prompts.** In Master, copy-mode search and overlay prompts,
   `ctrl+v` reads through the same clipboard route selected when shepr starts.

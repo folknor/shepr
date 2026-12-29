@@ -66,6 +66,7 @@ impl PaneTerminal {
         let mut render_state = shepr_vt::RenderState::new();
         render_state.update(&terminal);
         Self {
+            prompt_evidence: std::sync::Mutex::default(),
             core: TerminalCore::new(PaneTerminalCore {
                 content_revision: ContentRevision::default(),
                 detection_seq: DetectionSeq::default(),

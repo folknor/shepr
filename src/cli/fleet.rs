@@ -5,6 +5,7 @@
 use shepr_launch::{EndpointFailure, FailureDisposition};
 
 /// This host's own name and every other configured machine.
+#[derive(serde::Deserialize)]
 pub(super) struct Fleet {
     /// The local server's label, as the TUI names it.
     pub(super) local_label: shepr_config::MachineLabel,

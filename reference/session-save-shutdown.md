@@ -47,7 +47,10 @@ saved layout may therefore still contain the pane.
 ## Host shutdown warning
 
 The server watches logind for `PrepareForShutdown(true)` and holds a delay
-inhibitor while waiting for a host-shutdown checkpoint. The checkpoint uses the
+inhibitor when available while waiting for a host-shutdown checkpoint.
+An idle report clears a previous warning immediately. If inhibition fails,
+the watch continues and retries the lock after `SHUTDOWN_RECONNECT_MAX_DELAY`
+while idle. The checkpoint uses the
 same retry policy as pane-exit checkpoints. Once its result is known, the server
 freezes session saves and releases the inhibitor. A failed or unavailable
 checkpoint is logged, then saves are still frozen so shutdown can continue.

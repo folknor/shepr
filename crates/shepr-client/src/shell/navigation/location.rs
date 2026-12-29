@@ -60,10 +60,12 @@ impl Location {
     }
 }
 
+/// The server boot and connection that delivered a snapshot. Every pin compares both: a
+/// reconnect invalidates what was drawn even when the server survived.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SnapshotIdentity {
-    boot_id: shepr_protocol::BootId,
-    generation: shepr_protocol::ConnectionGeneration,
+pub(in crate::shell) struct SnapshotIdentity {
+    pub(in crate::shell) boot_id: shepr_protocol::BootId,
+    pub(in crate::shell) generation: shepr_protocol::ConnectionGeneration,
 }
 
 /// A location captured from one snapshot. It is valid only while both snapshot identity

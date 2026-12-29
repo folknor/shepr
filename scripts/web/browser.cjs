@@ -32,11 +32,31 @@ function simulate(wav) {
         }
     };
     window.disconnectTestSockets = () => sockets.forEach(socket => socket.close());
+    const RealNode = window.AudioWorkletNode;
+    window.AudioWorkletNode = class extends RealNode {
+        constructor(...args) {
+            super(...args);
+            const post = this.port.postMessage.bind(this.port);
+            this.port.postMessage = message => {
+                post(message);
+                if (message === "stop" && window.loss === "drain")
+                    queueMicrotask(() => window.testTrack.dispatchEvent(new Event("mute")));
+            };
+        }
+    };
+    const connect = MediaStreamAudioSourceNode.prototype.connect;
+    MediaStreamAudioSourceNode.prototype.connect = function(node, ...args) {
+        window.captureSource = this;
+        window.captureNode = node;
+        return connect.call(this, node, ...args);
+    };
     navigator.mediaDevices.getUserMedia = async () => {
         if (!wav) throw new DOMException("Test microphone denied", "NotAllowedError");
         const context = new AudioContext();
         const destination = context.createMediaStreamDestination();
         const track = destination.stream.getAudioTracks()[0];
+        window.testTrack = track;
+        if (window.loss === "muted") Object.defineProperty(track, "muted", {value:true});
         const stop = track.stop.bind(track);
         track.stop = () => {
             stop();
@@ -128,6 +148,16 @@ async function step(spec) {
         case "wait": return page.waitForTimeout(Number(arg) * 1000);
         case "tree": return page.locator("body").ariaSnapshot();
         case "still": return still();
+        case "loss":
+            return page.evaluate(kind => {
+                window.loss = kind;
+                if (kind === "gap") {
+                    const source = window.captureSource;
+                    const node = window.captureNode;
+                    source.disconnect();
+                    setTimeout(() => source.connect(node), 150);
+                }
+            }, arg);
         case "drop":
             return page.evaluate(type => { window.dropReply = type; }, arg);
         case "dropped":

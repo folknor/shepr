@@ -29,6 +29,8 @@ struct Thread {
     offsets: Vec<u64>,
     session: Session,
     start: usize,
+    recovering: bool,
+    continued: Option<u64>,
     held: Option<String>,
     owners: Vec<usize>,
     times: Vec<Option<u64>>,
@@ -37,9 +39,16 @@ struct Thread {
 }
 
 impl Thread {
+    fn checkpoint(&mut self, session: Session) {
+        self.session = session;
+        self.continued = None;
+        self.recovering = false;
+    }
+
     fn push(&mut self, offset: u64, time: Option<u64>, event: Event) {
         match event {
             Event::Owner { .. } => {
+                self.continued = None;
                 self.owners.push(self.offsets.len());
                 self.held = None;
                 self.attempts = 0;
@@ -47,13 +56,16 @@ impl Thread {
             Event::Held { ref text } => self.held = Some(text.clone()),
             Event::NewSession => {
                 self.start = self.offsets.len() + 1;
-                self.session = Session {
+                self.checkpoint(Session {
                     cursor: self.start,
                     ..Default::default()
-                };
+                });
             }
-            Event::Continued => self.session.reply = None,
-            Event::Recovered => self.session = Session::default(),
+            Event::Continued => self.continued = time,
+            Event::Recovered => {
+                self.checkpoint(Session::default());
+                self.recovering = true;
+            }
             Event::Running { .. } => self.attempts += 1,
             _ => {}
         }
@@ -100,7 +112,7 @@ impl History {
                 id = serde_json::from_slice(&line)?;
                 thread = Thread::default();
             } else if line.starts_with(b"{") {
-                thread.session = serde_json::from_slice(&line)?;
+                thread.checkpoint(serde_json::from_slice(&line)?);
             } else {
                 let (time, event) = serde_json::from_slice(&line)?;
                 thread.push(offset, time, event);
@@ -218,6 +230,10 @@ impl History {
         Ok(events)
     }
 
+    pub(super) fn recovering(&self) -> bool {
+        self.thread.recovering
+    }
+
     pub(super) fn session(&self) -> &Session {
         &self.thread.session
     }
@@ -225,16 +241,21 @@ impl History {
         self.thread.held.as_deref()
     }
     pub(super) fn expired(&self, minutes: u32, now: Option<u64>) -> bool {
+        // An unused Continue lasts one more session interval. The interval says
+        // how long a gap the owner accepts before being asked again, and
+        // choosing Continue starts such a gap. A separate grace period
+        // would be a second clock to explain.
+        let since = self.thread.continued.or(self.session().reply);
         self.summary().state == State::Idle
             && (self.held().is_some()
                 || (minutes != 0
-                    && self.session().reply.zip(now).is_some_and(|(then, now)| {
+                    && since.zip(now).is_some_and(|(then, now)| {
                         now.saturating_sub(then) >= u64::from(minutes) * 60
                     })))
     }
     pub(super) fn checkpoint(&mut self, session: Session) -> io::Result<()> {
         self.append(serde_json::to_vec(&session)?)?;
-        self.thread.session = session;
+        self.thread.checkpoint(session);
         Ok(())
     }
 

@@ -18,60 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WEB-001 - Lost audio can still produce an order or decision
+## WEB-061 - Phone dictation safeguards lack browser coverage outside Master orders
 
-**Defect hunt, web-chat.**
-
-*Capture loss can still produce an order or decision*
-
-High confidence in the missing checks. Device event ordering is untested.
-
-AGENTS.md rules out submission after a lost recording. In assets/pcm.js,
-Capture.process returns true on missing input. It emits no indication of a
-gap. A run of audio, missing input, then more audio is indistinguishable
-downstream from one continuous recording. In assets/audio.js, block numbers
-only the buffers it receives. audio.rs Recording::push and stop therefore
-see a complete sequence and matching count, even if words disappeared.
-
-There is a second path even when the browser reports the loss. The Stop tap
-sets r.stopping before the worklet flushes. The interrupted handler ignores
-mute, ended and context interruptions from that point on, including an
-already queued loss notification delivered between Stop and the worklet's
-null sentinel. There is no track state check at Stop. If the port drains,
-the earlier audio can produce a final. With an empty editor that can send a
-partial order, paste into a pane or decide an approval. A timeout protects
-against a missing sentinel, not a successfully drained partial recording.
-
-Latch unexpected capture loss through the drain. Distinguish intentional
-track/context teardown in release from an earlier interruption. Have the
-worklet explicitly invalidate discontinuous capture and check the actual
-source at Stop. Exercise both missing input mid-utterance and a mute event
-delivered just after Stop with a valid final still coming.
-
-**Hygiene hunt, web-chat.**
-
-- pcm.js Capture.process returns true on missing input and resumes at the
-  next sample. Packet numbers are minted later in audio.js block. The Rust
-  sequence and Stop count only prove continuity after that point. Missing
-  input between two good blocks can be spliced into a perfectly numbered
-  recording. audio.js installs interruption callbacks after several awaits,
-  does not check already-muted/ended tracks or already-suspended contexts,
-  and suppresses interrupted() once stopping, even before the final flush.
-  A mute racing Stop could therefore leave an eligible partial recording.
-  Actual device signaling varies. Explicitly invalidate missing input after
-  capture starts, check track/context state at acquisition and through the
-  flush acknowledgement, and carry a capture discontinuity result through
-  Stop. Test missing input in the middle, pre-muted tracks and delayed mute
-  during Stop with no send, decision or paste. Silent samples themselves
-  cannot prove loss.
-
-**Design hunt, web-chat.**
-
-*Completeness begins before packet numbering*
-
-Medium confidence on device behaviour, high on the code. pcm.js Capture.process silently skips a missing input channel. audio.js installs mute, ended and context state handlers only after awaiting getUserMedia, with no initial state check. interrupted ignores all interruptions once stopping is set, even before the worklet flush reaches block. The count and sequence checks in audio.rs correctly detect missing transmitted packets. They cannot see lost source intervals that never acquired a sequence number. A normal flush after a gap could finalize partial words. I did not establish which phones deliver such gaps or the relative order of device events.
-
-Make capture report discontinuity after input starts, check track and context state when attaching and before committing Stop, and distinguish waiting for flush from deliberate track shutdown. Treat evidence of a gap as cancellation. Test an already muted track, loss between two valid blocks and interruption during flush. Keep the explicit worklet end marker, sequence checks, id checks and cancellation on drop. The current audio.rs test covers packet completeness, and scripts/web/test.py covers cancellation, disconnect and a dropped final.
+The phone decides a spoken approval from the uncorrected transcript, and a
+recording that lost audio cannot deliver anything. scripts/web covers capture
+loss for Master orders only. There is no scenario for a name correction that
+turns an answer into or out of a decision word (it needs a simulated recording
+and a name reply in scripts/web/browser.cjs), nor for capture loss during a pane
+dictation or an approval.
 
 ## WEB-002 - A delayed pane jump can cancel new work
 
@@ -302,7 +256,7 @@ That case gets an invalid order response, not a disconnect.
 
 **Design hunt, web-chat.**
 
-- The decoded pane payload limit is 1 MiB in shepr-protocol/src/limits.rs. The web socket accepts 128 KiB in limits.rs MESSAGE. app.js send measures already buffered bytes only. A single 150 KiB paste from the unbounded pane editor can therefore take down the socket before fleet.rs input evaluates it. JSON escaping can do this with smaller text. These limits measure different things. Advertise the web frame budget and check actual encoded size before enqueue, preserving the draft with a local error. Do not silently split a logical paste or dictation.
+- The decoded pane payload limit is 1 MiB in shepr-protocol/src/limits.rs. The web socket accepts 128 KiB in limits.rs `MESSAGE`. app.js send measures already buffered bytes only. A single 150 KiB paste from the unbounded pane editor can therefore take down the socket before fleet.rs input evaluates it. JSON escaping can do this with smaller text. These limits measure different things. Advertise the web frame budget and check actual encoded size before enqueue, preserving the draft with a local error. Do not silently split a logical paste or dictation.
 
 ## WEB-008 - The fleet task can die while the page looks live
 
@@ -458,7 +412,7 @@ deploy.rs Declaration::parse requires the development origin to equal
 http:// followed by the SocketAddr. A fixed loopback port of 80 is allowed.
 The required spelling then includes :80, which a browser omits from its
 serialized HTTP origin. The browser spelling without the port fails parse.
-The analogous explicit :443 on an HTTPS origin passes the URI shape check
+The analogous explicit :443 on an `HTTPS` origin passes the URI shape check
 but cannot match the browser's normalized origin. A matching /health build
 can therefore accompany a page that fails to open. Validate the canonical
 browser spelling at declaration load, including default ports. Keep exact
@@ -467,7 +421,7 @@ comparison at request time.
 **Hygiene hunt, web-chat.**
 
 - Declaration::parse validates URI syntax and string reconstruction, not
-  browser serialization. HTTPS uppercase host spelling or explicit :443 can
+  browser serialization. `HTTPS` uppercase host spelling or explicit :443 can
   survive parsing but disagree with canonical Host/Origin in accepts.
   owner permits internal ASCII control characters that HeaderValue::to_str
   cannot yield. A seemingly successful deployment then refuses the browser.
@@ -492,7 +446,7 @@ comparison at request time.
 - No service-level admission bound surrounds upgrades in main.rs. Each tab
   creates another whole observer, fleet supervisors, queues, polling worker
   and potential model session. IDLE is refreshed by heartbeat alone.
-  A stalled socket.send also suspends reads in that connection up to WRITE.
+  A stalled socket.send also suspends reads in that connection up to `WRITE`.
   Bound aggregate live sessions and expensive operations and keep reads
   responsive under backpressure. Test many tabs, slow consumers and cleanup.
   This is resource accounting on trusted hosts.
@@ -647,7 +601,7 @@ Use a web-only, tagged inbound enum with strict per-operation payloads and expli
 
 **Hygiene hunt, web-chat.**
 
-- main.rs uses OUTBOX for both outgoing messages and inbound fleet actions,
+- main.rs uses `OUTBOX` for both outgoing messages and inbound fleet actions,
   a literal 1 for Master commands, and different overload responses for each
   queue. A full Master or ping queue closes the connection, a fleet overflow
   reports an error for the whole view (including name lookups), and audio
@@ -701,7 +655,7 @@ Use a web-only, tagged inbound enum with strict per-operation payloads and expli
   is discarded. audio.js expects signed 16-bit mono, writes two little-endian
   u32 fields followed by i16 data. audio.rs decode independently spells
   offsets, minimum 10, divisibility, denominator 32768 versus the encoder's
-  32767, and limits.rs CHUNK 8192. The scale asymmetry is small. Define a
+  32767, and limits.rs `CHUNK` 8192. The scale asymmetry is small. Define a
   single PCM contract, reject unsupported rates or resample both ways,
   require the explicit stop token and run worklet-to-Rust byte fixtures
   including short tails, extrema, 44.1/48 kHz, low rates and wrong sequence.
@@ -1088,8 +1042,8 @@ Two scale issues are visible without measurements.
   verification, 10000 input and 1000 correction. chat.js caps indent at
   6 em and resets copy after 1800 ms (GUI MASTER_COPY_NOTICE is 1400).
   audio.js uses 30000 setup, 121000 capture, 3000 flush and 60000 final.
-  main.rs uses IDLE 45 s and WRITE 10 s, master.rs reuses WRITE for each
-  API call after a separately bounded ping. A poll can spend two WRITE
+  main.rs uses IDLE 45 s and `WRITE` 10 s, master.rs reuses `WRITE` for each
+  API call after a separately bounded ping. A poll can spend two `WRITE`
   windows plus ping. retry on revision drift is immediate, even repeatedly.
   Specify independent operation deadlines and cadence in one browser
   settings module, derive heartbeat slack and separate API and socket
@@ -1148,7 +1102,7 @@ Two scale issues are visible without measurements.
 
 - docs/web.md duplicates 256 rows and 65536 cells from shepr-mux limits.rs
   OBSERVER_ROWS and OBSERVER_CELLS, used together by pane/terminal/backend.rs
-  observe_text. It also repeats DEPLOY 30 s, model location, audio duration
+  observe_text. It also repeats `DEPLOY` 30 s, model location, audio duration
   and usage threshold. These are useful independent manual copies. Add
   contract tests comparing the bundled text and example declaration to
   owning constants and parser. Avoid a production dependency on mux.

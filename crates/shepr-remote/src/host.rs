@@ -143,8 +143,10 @@ fn attached_server_status(paths: &shepr_paths::AppPaths) -> io::Result<RuntimeSt
 /// host must repair needs attention, a timeout is retried), keeping the
 /// launch's diagnostic as its message.
 fn ensure_remote_server_running(paths: &shepr_paths::AppPaths) -> io::Result<RuntimeStatus> {
-    // A boot notice cannot reach this host's operator through the bridge; the
-    // launcher has already logged it.
+    // The launcher logs the notice on this host. The successful bridge
+    // carries only the binary preamble and server stream. An operator
+    // warning needs a separate status field understood by the receiving
+    // client, since writing text here would corrupt the handshake.
     local_server::ensure_running(paths, SERVER_READY_TIMEOUT, BuildCheck::AtClientHandshake)
         .map(|ready| ready.status)
         .map_err(|error| {

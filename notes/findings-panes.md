@@ -18,22 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## PAN-001 - A successful shutdown checkpoint can be overwritten
-
-**Defect hunt, panes-persist.**
-
-*A successful host checkpoint can be overwritten after the freeze*
-
-High confidence in the ordering. Requires concurrent layout changes during a slow save. reference/session-save-shutdown.md says the warning checkpoint stands once saves freeze.
-
-In shepr-server/app/session.rs, SessionSaver::blocked blocks a finished unsaved host request under some conditions, but allows work when the host result is Saved. App::service_session_saves in app/mod.rs reaps a completion and immediately calls start_background_session_save. HeadlessServer::handle_scheduled_tasks_headless in server/headless.rs calls sync_host_shutdown_freeze only after that.
-
-1. Hold a host-only checkpoint in flight. Let a plain shell exit normally or close a pane. The live layout shrinks and sync_session_save_schedule arms an autosave. Let its five second debounce expire.
-2. Complete the host write. Reaping sets the host result to Saved. The due autosave is now eligible and captures the smaller layout. A pending pane-exit checkpoint can cause the same race without the debounce.
-3. The lifecycle takes the successful result, freezes and releases the inhibitor. freeze clears deadlines and releases exits but leaves the submitted write running. That write can replace or clear the warning file. Final shutdown skips a fresh capture while frozen.
-
-Make a finished host result a barrier to all new submissions until the lifecycle consumes or cancels it. Test through service_session_saves with a held completion and a due mutation, including the pending-exit case.
-
 ## PAN-002 - The final save can undo a directory the checkpoint saved
 
 **Defect hunt, panes-persist.**
@@ -66,36 +50,6 @@ For example, pane B changes from /a to /b without OSC 7. An interrupted exit of 
 
 Have the worker return the resolved layout on successful checkpoint publication, including the captured pane identities, or return an ordered set of resolved changes to apply to the retained copy. Make that receipt the only way to mint a durable checkpoint. Refresh what can still be probed at final save. Preserve the existing mutation invalidation and the choice to keep the durable file if identities are inconsistent. Extend app/session.rs's multi-exit and final-rewrite tests with deliberately different pre-probe and published cwds, then remove the probed runtime and compare disk contents.
 
-## PAN-003 - A deeply split layout makes the whole session unreadable
-
-**Defect hunt, panes-persist.**
-
-*A layout the writer accepts can make the entire session unreadable*
-
-High confidence. docs/config.md promises layout restore. This case needs no damaged file or build change.
-
-Repeatedly split the newest pane to form a chain of 64 splits. shepr-server/app/api/panes.rs and shepr-mux/workspace/pane_tree.rs accept the split if the target exists, a number is available and the new leaf has geometry. shepr-core/layout.rs collect_panes emits even zero-extent leaves, apply_pane_chrome maps every leaf and WorkspaceChrome::pane_size applies the minimum grid. There is no depth check here.
-
-In shepr-mux/persist/schema.rs each LayoutSnapshot::Split adds an externally tagged enum object and a struct object. The session, workspace array, workspace and leaf add more nesting. persist/files.rs serializes with to_writer_pretty and checks only the 64 MiB byte bound. A small 65-pane chain fits. parse_session_file calls serde_json::from_str. In serde_json 1.0.157 src/de.rs the default remaining_depth is 128 and both deserialize_enum on an object and deserialize_struct charge it. The loader rejects the whole file before plan_restore can salvage other workspaces. The backup guard preserves bytes but restores no panes.
-
-Use a flat node table for saved layouts or enforce a round-trip-safe bound before accepting a split. Include a second shallow workspace and a deep leaf with agent metadata in the round-trip case. Simply disabling recursion checks leaves recursive tree construction and traversal exposed to stack exhaustion.
-
-**Hygiene hunt, panes-persist.**
-
-2. **A save can pass the byte limit and still be unreadable.** mux/workspace/pane_tree.rs prepare_split and commit_split, shepr-core/src/layout.rs split_pane and collect_panes, and mux/workspace/geometry.rs accept increasingly deep trees. Even empty rectangles still have leaves. mux/persist/schema.rs represents every Split as nested JSON objects. persist/files.rs calls to_writer_pretty with a byte ceiling, while parse_session_file calls serde_json::from_str with its default recursion guard. A chain of 100 splits has over 128 nested containers and fits easily in 64 MiB. There is no corresponding write check. A restart can refuse the entire file. Deeper trees also exercise recursive clone, map, conversion, fingerprint and drop on finite stacks. Enforce a depth budget when planning a split and decoding a tree, or persist a flat node table with checked edges. Round-trip a maximally skewed accepted tree through the real file reader and reject the next split before launch. I did not verify every UI route to repeated splitting.
-
-**Design hunt, panes-persist.**
-
-*The writer accepts trees the reader refuses*
-
-High confidence in the round-trip failure. I did not check practical UI limits on making this many splits.
-
-shepr-server/app/api/panes.rs::handle_pane_split, shepr-mux/workspace/pane_tree.rs::prepare_split and shepr-core/layout.rs::TileLayout::split_pane have no nesting admission rule. Repeatedly splitting one descendant deepens the tree. workspace/geometry.rs can supply a minimum grid even for empty content. persist/schema.rs::LayoutSnapshot uses externally tagged recursive Split structures. persist/files.rs::save_to_path_with_size_limit caps pretty JSON bytes, but parse_session_file uses serde_json::from_str. In serde_json 1.0.157 src/de.rs, the initial depth budget is 128 and both object-form enums and structs consume it. A chain of 70 splits is enough, even with tiny leaf records. The write can succeed and the entire file can go through SessionLoad's unusable path on next boot, taking other workspaces with it. Backup preserves bytes, not automatic restoration.
-
-Prefer a flat preorder sequence of split and leaf records with a checked arity fold at decode. Bound reconstruction for the recursive live operations or make those iterative. This keeps file depth independent of pane depth. A smaller alternative is one explicit tree-depth invariant enforced by split planning and saved-tree admission with headroom for leaf fields. Test deep skew and balanced trees through the actual byte writer and string reader. serde_json::Value round trips miss this boundary.
-
-There is also a structural payoff. Today core Node, mux workspace/shape.rs::Shape<T> and LayoutSnapshot own the same recursive topology. PaneTree::map_shape, LayoutSnapshot::{from_shape,to_shape}, and pane_tree.rs::build_node walk between them. Keep one generic shape and its traversals in core, specialize it for live IDs and admitted saved leaves, and put the file encoding at the edge. Keep PaneTree's numbering, focus, root and zoom rules in mux.
-
 ## PAN-004 - Agent changes without a session id do not schedule a save
 
 **Defect hunt, panes-persist.**
@@ -125,46 +79,6 @@ A detector-only agent can appear after a plain shell autosave, stay up indefinit
 Define the durable agent projection on TerminalState, for example Shell, AgentWithoutSession(Agent), or Resumable(PersistedAgentSession). Give the projection the precedence restore needs. Compare its borrowed identity before and after ownership or restore changes and use that same projection for capture. Keep Working/Idle churn, labels derived from agents and repeated observations out of the save schedule. Test all three no-reference transitions above, with and without a preserved layout.
 
 The storage model compounds this. persist/schema.rs decodes Option<Result<...>> into separate optional agent_session and unusable_agent_session alongside an optional agent. persist/restore.rs::restore_workspace gives a valid session priority over the agent, uses the session's kind for a duplicate, and otherwise prefers the saved kind to a damaged source hint. A contradictory pair can be accepted without a damage notice. Keep malformed input and its diagnostic in a decoding result, then admit one disposition. Preserve the current source hint recovery and first-owner rule. A valid saved session already knows its agent. I did not establish that live ownership can generate contradictory kinds.
-
-## PAN-005 - A failed shutdown inhibitor can freeze saves or end the watch
-
-**Defect hunt, panes-persist.**
-
-*Reconnecting to an idle logind can leave saves frozen indefinitely*
-
-High confidence in the error path. I did not exercise logind. The shutdown reference promises thaw and a dirty live layout after cancellation.
-
-In shepr-server/server/headless/lifecycle/host_shutdown.rs, watch_connection initially reads PreparingForShutdown and then awaits take_inhibitor_if_idle with error propagation before entering the loop that calls shared.cancel(). Suppose a warning froze saves, the bus disconnected, and shutdown was cancelled while disconnected. On reconnect the property is false, but Inhibit returns a permission or service error other than OperationInProgress. The function returns before clearing the previous true flag. monitor retains the pending warning and retries. As long as acquisition keeps failing, the server ignores mutations and even skips its final save despite repeatedly observing cancellation.
-
-Publish a known idle state independently of successfully acquiring the next delay lock. Test a reconnect with the property false and a failing Inhibit call after a frozen generation.
-
-**Hygiene hunt, panes-persist.**
-
-22. **Shutdown monitoring assumes permission to inhibit.** headless/lifecycle/host_shutdown.rs watch_connection subscribes, reads PreparingForShutdown and awaits take_inhibitor_if_idle before entering the signal loop. Except for OperationInProgress, an Inhibit error tears down the watch. A host allowing signals but denying inhibition gets only reconnect samples, potentially missing a warning. On reconnect to an idle manager after a warning, that same failure occurs before shared.cancel(), so an old freeze can persist. monitor logs only at DEBUG when no warning is pending. Separate signal observation from optional inhibition, reconcile the property immediately and retry inhibition independently. Extend the existing fake bus test with denied inhibition and a cancelled warning across reconnect. No live logind tested.
-
-**Hygiene hunt, server-core.**
-
-* server/headless/lifecycle/host_shutdown.rs assumes a working system
-  bus, login1 manager, readable PreparingForShutdown, and permission
-  to take a delay inhibitor. A general Inhibit error propagates from
-  take_inhibitor_if_idle out of watch_connection, dropping even a usable
-  signal subscription. Only OperationInProgress gets the special case.
-  Without a pending warning this is debug only. A restricted service
-  can lose all early shutdown checkpoints despite readable signals.
-  Separate watch availability from delay availability, keep watching
-  when denied and report a change of capability once. Test denial
-  followed by a warning and cancellation on the private bus. The
-  independent manager delay ceiling and unbounded save IO are already
-  documented in reference/session-save-shutdown.md.
-
-* A reconnect while frozen is more consequential. watch_connection
-  reads preparing=false but attempts Inhibit before shared.cancel().
-  If that call fails repeatedly after a missed cancellation, requested
-  can remain true and saves frozen despite a successful property read.
-  Publish the observed cancellation before attempting reacquisition,
-  then handle an OperationInProgress race as a fresh warning. Test
-  warning, freeze, disconnect, reconnect idle with persistent denial.
-  Confidence high in ordering, medium on host occurrence.
 
 ## PAN-006 - A same-kind agent replacement in one group is missed
 

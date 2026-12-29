@@ -205,6 +205,16 @@ pub(super) fn discard_initial_terminal_effects(terminal: &mut shepr_vt::Terminal
 impl PaneReadEffects {
     pub(super) fn read(self: &Arc<Self>, output: &PaneOutputWriter, bytes: &[u8]) -> PtyReadResult {
         let write = output.begin();
+        // The same actor reads and writes, so an empty queue here means the
+        // input was written before this read. Input racing this read holds
+        // the lock, and leaves the evidence to a later read.
+        if !bytes.is_empty()
+            && let TimerReplyRoute::Actor(actor) = &self.timer_writer
+            && let Ok(mut evidence) = self.terminal.prompt_evidence.try_lock()
+            && !evidence.is_current()
+        {
+            evidence.output_read(actor.has_pending_user_input(), (self.now)());
+        }
         // Ticks an expired synchronized update first, then parses; the
         // core lock is released when this returns.
         let mut result = match write.process(bytes, (self.now)()) {

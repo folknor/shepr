@@ -9,7 +9,7 @@ use crate::limits::{
     SPLIT_EDGE_MATCH_TOLERANCE_CELLS,
 };
 
-pub use crate::limits::{EVEN_SPLIT, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO};
+pub use crate::limits::{EVEN_SPLIT, MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO};
 
 /// First-child share of a BSP split.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -335,7 +335,7 @@ impl TileLayout {
 
     /// Splits `target`, naming the new pane `new_pane`. Focus is untouched.
     /// False, with the layout unchanged, when `target` is not a leaf or
-    /// `new_pane` already is one.
+    /// `new_pane` already is one, or the target is at [`MAX_SPLIT_DEPTH`].
     pub fn split_pane(
         &mut self,
         target: PaneId,
@@ -347,7 +347,14 @@ impl TileLayout {
         if !ids.contains(&target) || ids.contains(&new_pane) {
             return false;
         }
-        split_at(&mut self.root, target, direction, new_pane, ratio)
+        split_at(
+            &mut self.root,
+            target,
+            direction,
+            new_pane,
+            ratio,
+            MAX_SPLIT_DEPTH,
+        )
     }
 
     /// Close the focused pane, returning focus to the pane it came from when
@@ -774,7 +781,11 @@ fn split_at(
     direction: Direction,
     new_id: PaneId,
     split_ratio: SplitRatio,
+    remaining: usize,
 ) -> bool {
+    if remaining == 0 {
+        return false;
+    }
     match node {
         Node::Pane(id) if *id == target => {
             *node = Node::Split {
@@ -787,8 +798,15 @@ fn split_at(
         }
         Node::Pane(_) => false,
         Node::Split { first, second, .. } => {
-            split_at(first, target, direction, new_id, split_ratio)
-                || split_at(second, target, direction, new_id, split_ratio)
+            split_at(first, target, direction, new_id, split_ratio, remaining - 1)
+                || split_at(
+                    second,
+                    target,
+                    direction,
+                    new_id,
+                    split_ratio,
+                    remaining - 1,
+                )
         }
     }
 }
@@ -1643,6 +1661,29 @@ mod tests {
         let mut probe = layout.clone();
         assert!(probe.close_focused());
         assert_eq!(probe.focused(), root);
+    }
+
+    #[test]
+    fn a_saved_branch_beyond_the_split_budget_loads_but_cannot_grow() {
+        let focus = PaneId::alloc();
+        let mut root = Node::Pane(focus);
+        for _ in 0..=MAX_SPLIT_DEPTH {
+            root = Node::Split {
+                direction: Direction::Vertical,
+                ratio: SplitRatio::EVEN,
+                first: Box::new(root),
+                second: Box::new(Node::Pane(PaneId::alloc())),
+            };
+        }
+        let mut layout = TileLayout::from_saved(root, focus).expect("a deep layout loads");
+        let panes = layout.pane_count();
+        assert!(!layout.split_pane(
+            focus,
+            Direction::Vertical,
+            SplitRatio::EVEN,
+            PaneId::alloc()
+        ));
+        assert_eq!(layout.pane_count(), panes);
     }
 
     #[test]

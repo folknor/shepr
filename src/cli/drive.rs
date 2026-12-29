@@ -207,7 +207,7 @@ impl Report {
     }
 }
 
-pub(super) fn run(command: &Command) -> CliResult<i32> {
+pub(super) fn run(command: &Command, pinned: Option<fleet::Fleet>) -> CliResult<i32> {
     let Command::Call { machine, action } = command else {
         let action =
             serde_json::from_reader(std::io::stdin().lock()).map_err(std::io::Error::from)?;
@@ -217,7 +217,10 @@ pub(super) fn run(command: &Command) -> CliResult<i32> {
     };
     let action = action.as_ref();
     let paths = AppPaths::resolve_with_config()?;
-    let fleet = fleet::load(&paths)?;
+    let fleet = match pinned {
+        Some(fleet) => fleet,
+        None => fleet::load(&paths)?,
+    };
     let here = fleet.local_label.as_str();
     let remote_row = |m: &shepr_config::MachineConfig| {
         let report = remote(&paths, m, action);
@@ -466,6 +469,59 @@ mod tests {
         let other = std::io::Error::other("Permission denied (publickey).");
         let (row, _) = Report::remote_error(&other, None).render("desk", false);
         assert!(row.get("login_refused").is_none());
+    }
+
+    #[test]
+    fn pinned_local_drive_uses_host_registry_and_project_profiles() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let home = env.home();
+        let config = env.path().join("config");
+        env.set(shepr_core::env::EnvVar::XdgConfigHome, &config);
+        for dir in [
+            home.join("Programs/oak"),
+            home.join("garden"),
+            config.join("hrafnar"),
+        ] {
+            std::fs::create_dir_all(dir).expect("directory");
+        }
+        let host = shepr_platform::host_names().expect("hostname");
+        std::fs::write(
+            config.join("hrafnar/config.toml"),
+            format!(
+                "[_hosts.'{}'.projects]\noak='~/garden'\nmint='~/garden'",
+                host.short()
+            ),
+        )
+        .expect("registry");
+        std::fs::write(
+            home.join("garden/.hrafnar.toml"),
+            "[profiles.write.codex]\nmodel='m'",
+        )
+        .expect("profile");
+        let fleet: fleet::Fleet = serde_json::from_value(json!({
+            "local_label":"local","machines":[{"label":"away","ssh":"desk","palette":"blue"}]
+        }))
+        .expect("pinned routes");
+        let matches = super::super::spec::drive_command()
+            .try_get_matches_from(["drive", "start", "--", "local", "oak", "task"])
+            .expect("start");
+        let command = parse(&matches).expect("call");
+        let (result, output) = super::super::output_capture::capture(|| run(&command, Some(fleet)));
+        assert_ne!(result.expect("dispatch"), 0);
+        let row: Value = serde_json::from_slice(&output).expect("report");
+        assert_eq!(
+            row["error"],
+            "invalid project name or conflicting project paths"
+        );
+        let catalog = Catalog::inventory(&home);
+        assert_eq!(catalog.resolve(&home, "oak"), None);
+        assert_eq!(catalog.resolve(&home, "mint"), Some(home.join("garden")));
+        assert!(
+            catalog.entries["mint"]
+                .profiles
+                .as_ref()
+                .is_some_and(|p| p.contains_key("write"))
+        );
     }
 
     #[test]

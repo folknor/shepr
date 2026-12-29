@@ -284,7 +284,7 @@ fn a_socket_answering_starting_is_a_startup_transition() {
     );
     assert!(matches!(
         probe_server_at(&socket).expect("probe"),
-        Probed::Starting
+        Probed::Starting(_)
     ));
     server.join().expect("server");
 }
@@ -338,7 +338,7 @@ fn repeated_socket_transitions_share_one_wait_deadline() {
     let deadline = start + timeout;
     let mut first_probe = || {
         Ok(if elapsed.get() < transition_after {
-            Probed::Starting
+            Probed::Starting(1)
         } else {
             Probed::NoServer
         })
@@ -356,7 +356,7 @@ fn repeated_socket_transitions_share_one_wait_deadline() {
         SettledServer::NoServer
     ));
     assert_eq!(elapsed.get(), transition_after);
-    let mut second_probe = || Ok(Probed::Starting);
+    let mut second_probe = || Ok(Probed::Starting(1));
     let error = wait_for_server_socket_to_settle_until_with(
         &paths,
         deadline,
@@ -401,7 +401,7 @@ fn a_server_that_answers_it_is_stopping_is_not_running() {
     );
     let probed = probe_server_at(&socket).expect("a stopping server probes");
     server.join().expect("fake server thread");
-    assert!(matches!(probed, Probed::Stopping));
+    assert!(matches!(probed, Probed::Stopping(_)));
 }
 
 // ---------------------------------------------------------------------------
@@ -468,12 +468,54 @@ fn the_sibling_version_is_read_from_its_first_output_line() {
 }
 
 #[test]
+fn an_inherited_version_writer_does_not_delay_the_answer() {
+    let dir = ScratchDir::new("version-open-pipe");
+    let server = fixture::stand_in(
+        dir.path(),
+        SERVER_BINARY_NAME,
+        &[
+            Step::Print("version\n".into()),
+            Step::Spawn {
+                argv0: "version-helper".into(),
+                sleep: Duration::from_secs(3),
+                held: Held::All,
+            },
+            Step::Exit(0),
+        ],
+    );
+    let start = Instant::now();
+    let line = read_server_version_line(&server, Duration::from_secs(1)).expect("version");
+    assert_eq!(line, "version");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_version_probe_rejects_excess_output() {
+    let dir = ScratchDir::new("version-overflow");
+    let server = fixture::stand_in(
+        dir.path(),
+        SERVER_BINARY_NAME,
+        &[Step::Print("x".repeat(4096)), Step::Exit(0)],
+    );
+    let error = read_server_version_line(&server, Duration::from_secs(5)).expect_err("overflow");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
 fn a_failing_sibling_version_is_an_error() {
     let dir = ScratchDir::new("sibling-version-fails");
-    let server = fixture::stand_in(dir.path(), SERVER_BINARY_NAME, &[Step::Exit(3)]);
+    let server = fixture::stand_in(
+        dir.path(),
+        SERVER_BINARY_NAME,
+        &[
+            Step::PrintErr(format!("loader failed{}", " x".repeat(2048))),
+            Step::Exit(3),
+        ],
+    );
     let error = read_server_version_line(&server, Duration::from_secs(5))
         .expect_err("a nonzero exit is not an identity");
     assert!(error.to_string().contains("--version failed"), "{error}");
+    assert!(error.to_string().contains("loader failed"), "{error}");
 }
 
 #[test]
@@ -779,7 +821,7 @@ fn a_stopping_occupant_is_outlasted_rather_than_attached_to() {
             // The occupant answers that it is stopping while its final save
             // runs, then its socket goes and the second daemon answers.
             Ok(if calls.get() <= 3 {
-                Probed::Stopping
+                Probed::Stopping(1)
             } else if spawned < 2 {
                 Probed::NoServer
             } else {
@@ -840,6 +882,88 @@ fn a_holder_that_never_leaves_ends_the_launch_in_a_timeout_with_restarts_paced()
     assert_eq!(spawned, 2, "one paced restart, not one per poll");
     assert_eq!(elapsed.get(), DAEMON_RESTART_INTERVAL * 3);
     assert_group_dies(group.process_group());
+}
+
+#[test]
+fn a_stop_during_restore_outlives_the_launch_deadline() {
+    let dir = ScratchDir::new("launch-saving");
+    let server = dir.join("shepr-server");
+    let boot_log = shepr_paths::boot_log_path(dir.path());
+    let server_log = shepr_paths::server_log_path(dir.path());
+    let pid = Cell::new(0);
+    let starting = Cell::new(true);
+    let steps = idle_daemon_steps();
+    let result = launch_with(
+        &LaunchFiles {
+            server: &server,
+            boot_log: &boot_log,
+            server_log: &server_log,
+        },
+        LIFECYCLE_POLL_INTERVAL * 3,
+        fixture_daemon(&steps, &pid),
+        || {
+            Ok(if starting.replace(false) {
+                Probed::Starting(pid.get())
+            } else {
+                Probed::Stopping(pid.get())
+            })
+        },
+        &mut Instant::now,
+        &mut std::thread::sleep,
+    );
+    let group = FixtureDaemonGuard::new(pid.get());
+    assert_eq!(
+        result.expect_err("still saving").kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!group_is_gone(group.process_group()));
+}
+
+#[test]
+fn readiness_keeps_an_oversized_log_and_reports_its_tail() {
+    let dir = ScratchDir::new("launch-ready-overflow");
+    let server = dir.join("shepr-server");
+    let boot_log = shepr_paths::boot_log_path(dir.path());
+    let server_log = shepr_paths::server_log_path(dir.path());
+    let pid = Cell::new(0);
+    let steps = idle_daemon_steps();
+    let result = launch_with_outcome(
+        &LaunchFiles {
+            server: &server,
+            boot_log: &boot_log,
+            server_log: &server_log,
+        },
+        Duration::from_secs(5),
+        fixture_daemon(&steps, &pid),
+        || {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&boot_log)
+                .expect("open boot log");
+            log.set_len(BOOT_LOG_MAX_BYTES).expect("grow boot log");
+            log.write_all(b"logs unavailable").expect("write notice");
+            Ok(Probed::Running(RuntimeStatus {
+                boot_id: shepr_protocol::BootId::from_process_clock(
+                    pid.get(),
+                    Ok(Duration::from_secs(1_700_000_000)),
+                ),
+                ..this_build()
+            }))
+        },
+        &mut Instant::now,
+        &mut std::thread::sleep,
+    );
+    let _group = FixtureDaemonGuard::new(pid.get());
+    let notice = result.expect("ready").boot_notice.expect("boot notice");
+    assert!(notice.contains("logs unavailable"), "{notice}");
+    assert!(boot_log.metadata().expect("retained log").len() > BOOT_LOG_MAX_BYTES);
+}
+
+#[test]
+fn a_missing_ready_log_reports_the_read_failure() {
+    let dir = ScratchDir::new("launch-missing-log");
+    let notice = ready_boot_notice(&dir.join("missing")).expect("report read error");
+    assert!(notice.contains("unreadable"), "{notice}");
 }
 
 #[test]

@@ -235,7 +235,7 @@ fn claude_identity_comes_from_profile_before_usage_is_asked() {
         }))],
     );
     let worker = start(&io);
-    worker.set_sources(vec![claude]);
+    worker.set_sources(vec![claude.clone()]);
     worker.set_active(true);
 
     let snapshot = wait_for(&worker, "a claude measurement", |snapshot| {
@@ -259,6 +259,26 @@ fn claude_identity_comes_from_profile_before_usage_is_asked() {
     for request in io.requests() {
         assert_eq!(request.bearer, b"token-a");
     }
+
+    io.files.lock().expect("files").remove(&claude.locator);
+    wait_for(&worker, "the login to disappear", |snapshot| {
+        snapshot.accounts.is_empty()
+            && matches!(snapshot.sources[0].availability, Availability::Missing)
+    });
+    io.write(&claude.locator, &claude_file("token-a"));
+    wait_for(&worker, "the returning login", |snapshot| {
+        snapshot
+            .accounts
+            .iter()
+            .any(|account| account.measurement.is_some())
+    });
+    assert_eq!(
+        io.requests()
+            .iter()
+            .filter(|request| request.url == claude_api::PROFILE_URL)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -411,14 +431,7 @@ fn a_torn_read_stops_requests_at_once_and_unbinds_after_the_grace() {
         requests,
         "no request during the failing streak"
     );
-    // The account keeps its history and its last polling health, but has no
-    // usable credential.
-    assert!(snapshot.accounts[0].measurement.is_some());
-    assert!(!snapshot.accounts[0].has_usable_credential);
-    assert!(matches!(
-        snapshot.accounts[0].usage,
-        EndpointHealth::Ok { .. }
-    ));
+    assert!(snapshot.accounts.is_empty());
 }
 
 #[test]
@@ -668,13 +681,7 @@ fn the_failed_read_grace_ends_even_while_the_next_read_hangs() {
     wait_for(
         &worker,
         "the binding to end without another read",
-        |snapshot| {
-            snapshot.sources[0].account.is_none()
-                && snapshot
-                    .accounts
-                    .first()
-                    .is_some_and(|account| !account.has_usable_credential)
-        },
+        |snapshot| snapshot.sources[0].account.is_none() && snapshot.accounts.is_empty(),
     );
     // Past the hung reader's deadline the source shows stalled, and still
     // persistently unreadable: the grace has passed.
@@ -780,7 +787,7 @@ fn throttled_profile_is_visible_before_the_account_is_known() {
         }],
     );
     let worker = start(&io);
-    worker.set_sources(vec![claude]);
+    worker.set_sources(vec![claude.clone()]);
     worker.set_active(true);
     let snapshot = wait_for(&worker, "throttled profile", |snapshot| {
         snapshot.sources.iter().any(|source| {
@@ -792,6 +799,26 @@ fn throttled_profile_is_visible_before_the_account_is_known() {
     });
     assert!(snapshot.accounts.is_empty());
     assert_eq!(io.requests().len(), 1);
+
+    io.files.lock().expect("files").remove(&claude.locator);
+    wait_for(&worker, "the login to disappear", |snapshot| {
+        snapshot.accounts.is_empty()
+            && matches!(snapshot.sources[0].availability, Availability::Missing)
+    });
+    io.write(&claude.locator, &claude_file("example"));
+    wait_for(&worker, "the returning login", |snapshot| {
+        matches!(
+            snapshot.sources[0].identity_health,
+            Some(EndpointHealth::Throttled { .. })
+        )
+    });
+    assert_eq!(
+        io.requests()
+            .iter()
+            .filter(|request| request.url == claude_api::PROFILE_URL)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -882,4 +909,108 @@ fn external_claude_never_polls_and_has_no_fleet_identity() {
     assert_eq!(snapshot.accounts.len(), 1);
     assert!(snapshot.accounts[0].key.fingerprint().is_none());
     assert!(io.requests().is_empty());
+}
+
+fn isolated_scheduler() -> Worker {
+    let (events, _receiver) = mpsc::channel();
+    Worker::new(
+        Arc::new(FakeIo::default()),
+        fast_timing(),
+        events,
+        Arc::new(ControlShared {
+            control: Mutex::new(Control::default()),
+            signalled: AtomicBool::new(false),
+        }),
+        Arc::new(Mutex::new(Arc::new(UsageSnapshot::default()))),
+        Box::new(|| {}),
+        1,
+        None,
+    )
+}
+
+#[test]
+fn codex_retry_survives_a_binding_change_before_or_after_completion() {
+    for changed_in_flight in [false, true] {
+        let mut worker = isolated_scheduler();
+        let now = worker.last_tick;
+        let wall = SystemTime::now();
+        let generation = Generation::external_claude(b"same");
+        let old = AccountKey::Unresolved {
+            provider: Provider::Codex,
+            generation,
+        };
+        let new = AccountKey::Codex {
+            principal: "user".into(),
+            account_id: "account".into(),
+        };
+        worker.generations.insert(
+            generation,
+            GenerationState {
+                provider: Provider::Codex,
+                identity: Identity::Known(if changed_in_flight {
+                    new.clone()
+                } else {
+                    old.clone()
+                }),
+                identity_health: EndpointHealth::Pending,
+                plan: None,
+            },
+        );
+        worker.pending.insert(
+            1,
+            Pending {
+                host: Host::ChatGpt,
+                job: Job::Usage(old.clone()),
+                generation,
+            },
+        );
+        worker.fetch_done(
+            1,
+            Outcome::Status {
+                status: 429,
+                retry_after: RetryAfter::None,
+            },
+            wall,
+            now,
+            wall,
+        );
+        let due = worker.gate(&GateKey::Usage(old)).and_then(Gate::due_at);
+        assert_eq!(due, Some(now + worker.timing.throttle_ladder[0]));
+        assert_eq!(worker.usage_due(&new, generation), due);
+        assert!(!worker.accounts.contains_key(&new));
+    }
+}
+
+#[test]
+fn detached_measurements_expire_independently_of_schedules_and_refusals() {
+    let mut worker = isolated_scheduler();
+    let now = worker.last_tick;
+    let wall = SystemTime::now();
+    let Outcome::Success(body) = codex_usage(7) else {
+        panic!("expected a measurement");
+    };
+    let mut held = BTreeSet::new();
+    for index in 0..=MAX_GATES {
+        let generation = Generation::external_claude(&index.to_le_bytes());
+        held.insert(generation);
+        worker.rejected.insert(generation, &held);
+        let key = AccountKey::Unresolved {
+            provider: Provider::Codex,
+            generation,
+        };
+        worker.succeeded(&Job::Usage(key), generation, &body, wall, now, wall);
+    }
+    assert_eq!(worker.rejected.entries.len(), held.len());
+    worker.collect_garbage();
+    assert_eq!(worker.rejected.entries.len(), MAX_TOMBSTONES);
+    assert_eq!(worker.accounts.len(), MAX_REMEMBERED_SOURCES);
+    assert!(worker.build_snapshot(now, wall).accounts.is_empty());
+    worker.prune_gates(now);
+    assert!(worker.gates_exhausted);
+    worker.last_tick += worker.timing.poll_cadence;
+    worker.collect_garbage();
+    worker.prune_gates(worker.last_tick);
+    assert!(worker.accounts.is_empty());
+    assert!(worker.gates.is_empty());
+    assert!(!worker.gates_exhausted);
 }

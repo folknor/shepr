@@ -534,13 +534,22 @@ impl Master {
             && self
                 .speech_target()
                 .is_some_and(|(current, rev)| current == id && rev == revision);
+        // A project named yes or continue can consume its spoken trigger.
+        // Only the recognizer's final words can authorize either action.
+        let heard = original.unwrap_or(text);
         if send
             && self.open
             && self.runtime.expired
-            && let Some(new) = session::choice(text)
+            && let Some(new) = session::choice(heard)
         {
             return self.choose_session(self.chat.end, new);
         }
+        // The draft becomes the decision, so it holds the words as heard.
+        let (text, original) = if send && self.chat.state() == State::Blocked {
+            (heard, None)
+        } else {
+            (text, original)
+        };
         let empty = self.chat.draft.is_empty();
         if self.chat.id == id {
             if let Some(original) = original {
@@ -1009,7 +1018,15 @@ mod tests {
             m.open = false;
             assert!(m.speech_target().expect("hidden").1.is_none());
             m.open = true;
-            assert!(m.speech(&id, revision, text));
+            let project = format!("project {text}");
+            assert!(!m.speech_with_original(&id, revision, text, Some(&project)));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(m.chat.draft, project);
+            m.chat.draft.clear();
+            m.chat.caret = 0;
+            m.chat.reset_editor();
+            let opposite = if approve { "no" } else { "yes" };
+            assert!(m.speech_with_original(&id, revision, opposite, Some(text)));
             assert_eq!(
                 rx.try_recv().expect("decision"),
                 Command::Decide {
@@ -1095,6 +1112,22 @@ mod tests {
 mod expiry_tests {
     use super::*;
     #[test]
+    fn project_names_cannot_choose_a_session() {
+        for words in ["continue", "new session"] {
+            let mut m = super::tests::master();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            m.tx = tx;
+            m.runtime.expired = true;
+            m.runtime.held = Some("waiting".into());
+            let (id, rev) = m.speech_target().expect("target");
+            let heard = format!("project {words}");
+            assert!(!m.speech_with_original(&id, rev, words, Some(&heard)));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(m.chat.draft, words);
+        }
+    }
+
+    #[test]
     fn expiry_during_typing_or_speech_keeps_the_message_and_sends_one_choice() {
         for speech in [true, false] {
             let mut m = super::tests::master();
@@ -1114,7 +1147,7 @@ mod expiry_tests {
             m.chat.pending = false;
             m.chat.submitted = None;
             m.runtime.held = Some("hello".into());
-            assert!(m.speech(&id, rev, "Fortsett."));
+            assert!(m.speech_with_original(&id, rev, "new session", Some("Fortsett.")));
             assert!(!m.choose_session(0, false));
             assert!(matches!(
                 rx.try_recv(),

@@ -125,7 +125,7 @@ impl WindowCommand {
 }
 
 use super::overlays::{
-    Overlay,
+    Opening, Overlay,
     context_menu::{ContextMenuAction, ContextMenuTarget},
 };
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -133,10 +133,12 @@ use crossterm::event::{KeyCode, KeyModifiers};
 enum Subject {
     New,
     Help,
-    Navigator,
+    Navigator(Opening),
     Workspace(shepr_protocol::WorkspaceId),
     Pane(PublicPaneId),
-    Restart(ClientEndpointId),
+    Question(Opening),
+    RenameWorkspace(shepr_protocol::WorkspaceId),
+    RenamePane(PublicPaneId),
 }
 
 /// The payload of a button stays private. A delayed click can never become
@@ -154,7 +156,7 @@ pub struct WindowButton {
 enum Choice {
     Key(KeyCode, KeyModifiers),
     Item(usize, ContextMenuAction),
-    Go(Location, Option<WindowTarget>),
+    Go(Location, Option<super::endpoints::EndpointPin>),
 }
 
 impl WindowButton {
@@ -201,7 +203,7 @@ impl WindowPanel {
     }
 
     pub fn is_dialog(&self) -> bool {
-        !matches!(self.subject, Subject::Help | Subject::Navigator) && !self.is_context_menu()
+        !matches!(self.subject, Subject::Help | Subject::Navigator(_)) && !self.is_context_menu()
     }
 
     fn new(title: &str, subject: &Subject) -> Self {
@@ -237,24 +239,39 @@ fn menu_subject(target: &ContextMenuTarget) -> Subject {
 }
 
 impl ClientShellState {
+    fn panel_subject(&self) -> Option<Subject> {
+        use super::overlays::rename::RenameTarget;
+        Some(match self.overlay.as_ref()? {
+            Overlay::ConfirmClose(dialog) => Subject::Question(dialog.opening.clone()),
+            Overlay::ConfirmRestart(dialog) => Subject::Question(dialog.opening.clone()),
+            Overlay::Navigator(nav) => Subject::Navigator(nav.opening.clone()),
+            Overlay::ContextMenu(menu) => menu_subject(&menu.target),
+            Overlay::Rename(dialog) => match dialog.target() {
+                RenameTarget::NewWorkspace { .. } => Subject::New,
+                RenameTarget::Workspace { workspace_id } => Subject::RenameWorkspace(*workspace_id),
+                RenameTarget::Pane { pane_id } => Subject::RenamePane(*pane_id),
+            },
+            Overlay::Help(_) => Subject::Help,
+            Overlay::GlobalMenu(_) => return None,
+        })
+    }
+
     fn window_panel(&self) -> Option<WindowPanel> {
+        let subject = self.panel_subject()?;
         let panel = match self.overlay.as_ref()? {
             Overlay::ConfirmClose(dialog) => {
-                let subject = Subject::Workspace(dialog.workspace_id);
                 let mut panel = WindowPanel::new("Close workspace?", &subject);
                 panel.body.clone_from(&dialog.detail);
                 panel.key(&subject, "Close workspace", KeyCode::Enter);
                 panel
             }
             Overlay::ConfirmRestart(dialog) => {
-                let subject = Subject::Restart(dialog.endpoint_id.clone());
                 let mut panel = WindowPanel::new("Restart server?", &subject);
                 panel.body = dialog.lines().join(" ");
                 panel.key(&subject, "Restart", KeyCode::Enter);
                 panel
             }
             Overlay::ContextMenu(menu) => {
-                let subject = menu_subject(&menu.target);
                 let title = match &menu.target {
                     ContextMenuTarget::Workspace { .. } => "Workspace",
                     ContextMenuTarget::Pane { .. } => "Pane",
@@ -294,7 +311,7 @@ impl ClientShellState {
                 panel
             }
             Overlay::Navigator(nav) => {
-                let mut panel = WindowPanel::new("Go to", &Subject::Navigator);
+                let mut panel = WindowPanel::new("Go to", &subject);
                 let index = &self.endpoints.navigator_index;
                 let rows = index.rows(self.endpoints.presented(), nav);
                 panel.selected =
@@ -313,12 +330,10 @@ impl ClientShellState {
                     if let Some(filter) = nav.filter {
                         panel.title.push_str(&format!("   {}", filter.label()));
                     }
-                    panel.key(&Subject::Navigator, "Search", KeyCode::Char('/'));
+                    panel.key(&subject, "Search", KeyCode::Char('/'));
                 }
-                let targets: std::collections::HashMap<_, _> =
-                    self.window_endpoints().map(|e| (e.id, e.target)).collect();
                 for row in rows {
-                    let target = targets.get(&row.target.endpoint).cloned().flatten();
+                    let target = self.endpoints.pin(&row.target.endpoint);
                     let state = if row.stale {
                         "offline"
                     } else if row.target.target == LocationTarget::Machine {
@@ -339,7 +354,7 @@ impl ClientShellState {
                             .trim()
                             .to_owned(),
                         enabled: true,
-                        subject: Subject::Navigator,
+                        subject: subject.clone(),
                         choice: Choice::Go(row.target, target),
                     });
                 }
@@ -350,12 +365,6 @@ impl ClientShellState {
             }
 
             Overlay::Rename(dialog) => {
-                use super::overlays::rename::RenameTarget;
-                let subject = match dialog.target() {
-                    RenameTarget::NewWorkspace { .. } => Subject::New,
-                    RenameTarget::Workspace { workspace_id } => Subject::Workspace(*workspace_id),
-                    RenameTarget::Pane { pane_id } => Subject::Pane(*pane_id),
-                };
                 let mut panel = WindowPanel::new(&dialog.title(u16::MAX), &subject);
                 let (text, cursor) = dialog.input().viewport(48);
                 panel.editor = Some((text.into(), cursor));
@@ -442,9 +451,23 @@ impl ClientShellState {
                 menu.highlighted = i;
                 (KeyCode::Enter, KeyModifiers::NONE)
             }
-            (Overlay::Navigator(nav), Choice::Go(location, _)) => {
-                nav.selected = Some(location);
-                (KeyCode::Enter, KeyModifiers::NONE)
+            (Overlay::Navigator(nav), Choice::Go(location, Some(_))) => {
+                // The navigator stays open when the target cannot be activated.
+                nav.selected = Some(location.clone());
+                let command = super::overlays::OverlayCommand::OpenTarget(location);
+                self.apply_overlay_command(command, outcome);
+                return Some(());
+            }
+            (Overlay::ConfirmClose(dialog), Choice::Key(KeyCode::Enter, _)) => {
+                let command = super::overlays::OverlayCommand::CloseWorkspace(dialog.workspace_id);
+                self.apply_overlay_command(command, outcome);
+                return Some(());
+            }
+            (Overlay::ConfirmRestart(dialog), Choice::Key(KeyCode::Enter, _)) => {
+                let command =
+                    super::overlays::OverlayCommand::RestartMachine(dialog.endpoint_id.clone());
+                self.apply_overlay_command(command, outcome);
+                return Some(());
             }
             (_, Choice::Key(code, mods)) => (code, mods),
             _ => return None,
@@ -809,6 +832,43 @@ impl ClientShellState {
                     && (matches!(event, WindowInput::Mouse { .. })
                         || destination.pane == self.focused_pane_id()) =>
             {
+                // A release belongs to its lease. New input belongs to the panel
+                // that was on screen when the window queued it.
+                let release = matches!(
+                    &event,
+                    WindowInput::Key(key) if key.kind == crossterm::event::KeyEventKind::Release
+                );
+                if !release {
+                    let drawn = destination.panel.as_deref();
+                    if drawn.map(|panel| &panel.subject) != self.panel_subject().as_ref() {
+                        return None;
+                    }
+                    if let (Some(panel), WindowInput::Key(key)) = (drawn, &event)
+                        && key.code == KeyCode::Enter
+                    {
+                        let button = match panel.subject {
+                            Subject::Question(_) => {
+                                if key.kind != crossterm::event::KeyEventKind::Press {
+                                    return None;
+                                }
+                                panel.buttons.iter().find(|button| {
+                                    matches!(button.choice, Choice::Key(KeyCode::Enter, _))
+                                })?
+                            }
+                            Subject::Navigator(_) => {
+                                let selected = panel.rows.get(panel.selected?)?;
+                                let live = self.window_panel()?;
+                                if live.rows.get(live.selected?)?.choice != selected.choice {
+                                    return None;
+                                }
+                                selected
+                            }
+                            _ => return self.native_input(event),
+                        };
+                        self.press_button(button.clone(), &mut outcome)?;
+                        return Some(outcome);
+                    }
+                }
                 return self.native_input(event);
             }
             WindowAction::Button(destination, button) if shown(&destination.target) => {
@@ -943,7 +1003,7 @@ mod tests {
         shell
             .window_action(close.press(dest.clone()))
             .expect("choose close");
-        let dialog = shell.window_panel().expect("confirmation");
+        let dialog = std::sync::Arc::new(shell.window_panel().expect("confirmation"));
         assert!(dialog.body.contains("1 pane"));
         assert!(shell.window_action(close.press(dest.clone())).is_none());
         assert!(shell.ledger.is_empty());
@@ -951,6 +1011,25 @@ mod tests {
             .window_action(dialog.buttons[0].press(dest.clone()))
             .expect("cancel");
         assert!(shell.overlay.is_none());
+        shell.open_confirm_close_overlay(*pane.workspace_id());
+        let old_answer = dialog.buttons.last().expect("confirm").press(dest.clone());
+        assert!(shell.window_action(old_answer).is_none());
+        let mut drawn = dest.clone();
+        drawn.panel = Some(std::sync::Arc::clone(&dialog));
+        let enter = WindowInput::Key(shepr_term::key::TerminalKey::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ));
+        assert!(
+            shell
+                .window_action(WindowAction::Host(drawn, enter))
+                .is_none()
+        );
+        assert!(shell.ledger.is_empty());
+        let current = shell.window_panel().expect("reopened confirmation");
+        shell
+            .window_action(current.buttons[0].press(dest.clone()))
+            .expect("cancel current dialog");
         shell.open_pane_context_menu(pane, 0, 0);
         let menu = shell.window_panel().expect("pane");
         let zoom = menu

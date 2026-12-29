@@ -1,14 +1,7 @@
 //! Freeze only validated routes, never key bindings or other client settings.
 //! The sibling validates this private projection independently. It cannot
 //! reopen a changed user file between comparison and dispatch.
-use shepr_core::env::EnvVar;
-use std::{
-    collections::HashSet,
-    io::{self, Write},
-    path::PathBuf,
-    sync::OnceLock,
-};
-use tokio::process::Command;
+use std::{collections::HashSet, io, sync::OnceLock};
 
 #[derive(Clone, Default)]
 pub(super) struct Routes {
@@ -34,13 +27,6 @@ fn current() -> io::Result<Mapping> {
             .map(|m| (m.label.as_str().into(), m.ssh.as_str().into()))
             .collect(),
     })
-}
-
-pub(super) struct Snapshot(PathBuf);
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 impl Routes {
@@ -135,45 +121,17 @@ impl Routes {
         Ok(mapping)
     }
 
-    pub(super) fn pin(&self, command: &mut Command) -> io::Result<Snapshot> {
+    // Send only routes over stdin. Local project discovery needs the host's
+    // XDG_CONFIG_HOME for the registry and profile namespace.
+    pub(super) fn pin(&self) -> io::Result<serde_json::Value> {
         let mapping = self.checked()?;
-        let mut text = format!("[local]\nlabel={}\n", serde_json::json!(mapping.local));
-        for (label, ssh) in mapping.machines {
-            if !self.refused(&label) {
-                text.push_str(&format!(
-                    "[[machines]]\nlabel={}\nssh={}\npalette=\"blue\"\n",
-                    serde_json::json!(label),
-                    serde_json::json!(ssh)
-                ));
-            }
-        }
-        let paths = shepr_paths::AppPaths::resolve_with_config().map_err(io::Error::other)?;
-        let root = paths.runtime_dir().join(format!(
-            "routes-{:016x}",
-            shepr_platform::unpredictable_token()?
-        ));
-        std::fs::create_dir(&root)?;
-        let snapshot = Snapshot(root);
-        let client = paths
-            .client_config_file()
-            .ok_or_else(|| io::Error::other("no config path"))?;
-        let dir = snapshot.0.join(
-            client
-                .parent()
-                .and_then(|p| p.file_name())
-                .ok_or_else(|| io::Error::other("no config directory"))?,
-        );
-        shepr_platform::create_private_directory_all(&dir)?;
-        shepr_platform::create_private_file(
-            &dir.join(
-                client
-                    .file_name()
-                    .ok_or_else(|| io::Error::other("no config name"))?,
-            ),
-        )?
-        .write_all(text.as_bytes())?;
-        command.env(EnvVar::XdgConfigHome, &snapshot.0);
-        Ok(snapshot)
+        let machines: Vec<_> = mapping
+            .machines
+            .into_iter()
+            .filter(|(label, _)| !self.refused(label))
+            .map(|(label, ssh)| serde_json::json!({"label":label,"ssh":ssh,"palette":"blue"}))
+            .collect();
+        Ok(serde_json::json!({"local_label":mapping.local,"machines":machines}))
     }
 }
 
@@ -182,9 +140,8 @@ mod tests {
     use super::*;
     #[test]
     fn unchanged_label_cannot_be_reassigned() {
-        let env = shepr_test_support::IsolatedEnv::new();
+        let _env = shepr_test_support::IsolatedEnv::new();
         let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths");
-        shepr_platform::create_private_directory_all(paths.runtime_dir()).expect("runtime");
         shepr_platform::create_private_directory_all(paths.config_dir().expect("directory"))
             .expect("config");
         let path = paths.client_config_file().expect("client");
@@ -193,19 +150,17 @@ mod tests {
         };
         configure("one");
         let routes = Routes::default();
-        let mut command = Command::new("shepr");
-        let preview = routes.pin(&mut command).expect("preview");
+        let preview = routes.pin().expect("preview");
         configure("two");
-        assert!(routes.pin(&mut command).is_err());
-        env.set(EnvVar::XdgConfigHome, &preview.0);
-        assert!(routes.checked().is_ok());
+        assert!(routes.pin().is_err());
+        assert_eq!(preview["machines"][0]["ssh"], "one");
+        assert_eq!(preview["local_label"], "local");
     }
 
     #[test]
     fn repeated_fleet_discovery_omits_refused_targets_only() {
-        let env = shepr_test_support::IsolatedEnv::new();
+        let _env = shepr_test_support::IsolatedEnv::new();
         let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths");
-        shepr_platform::create_private_directory_all(paths.runtime_dir()).expect("runtime");
         shepr_platform::create_private_directory_all(paths.config_dir().expect("directory"))
             .expect("config");
         let mut config = String::from("[local]\nlabel=\"local\"\n");
@@ -232,8 +187,8 @@ mod tests {
         ]}));
         let expected = serde_json::json!(["local", "desk"]);
         assert_eq!(routes.labels().expect("labels"), expected);
-        let snapshot = routes.pin(&mut Command::new("shepr")).expect("pin");
-        env.set(EnvVar::XdgConfigHome, &snapshot.0);
-        assert_eq!(Routes::default().labels().expect("drive sees"), expected);
+        let snapshot = routes.pin().expect("pin");
+        assert_eq!(snapshot["machines"].as_array().expect("machines").len(), 1);
+        assert_eq!(snapshot["machines"][0]["label"], "desk");
     }
 }

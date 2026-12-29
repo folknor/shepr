@@ -769,7 +769,10 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
         let input = actual
             .strip_prefix("drive\nmaster\n")
             .expect("only static argv");
-        let args: Vec<String> = serde_json::from_str(input).expect("one stdin request");
+        let (args, fleet): (Vec<String>, serde_json::Value) =
+            serde_json::from_str(input).expect("one stdin request");
+        assert!(fleet["local_label"].is_string());
+        assert_eq!(fleet["machines"], json!([]));
         if outcome == "unknown" {
             assert_eq!(
                 args,
@@ -1304,10 +1307,124 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
             4
         );
         let events = s.history.context().expect("context");
-        let input = model_input(&events, 3, Ok(json!(["desk"])), &json!({})).expect("input");
+        let input = model_input(&events, 3, false, Ok(json!(["desk"])), &json!({})).expect("input");
         assert!(!input.contains("previous"));
         assert_eq!(input.matches("next").count(), 1);
     }
+}
+
+#[test]
+fn unused_continue_expires_and_a_failed_order_consumes_it() {
+    let dir = ScratchDir::new("continue-clock");
+    let mut s = service(&dir);
+    s.history
+        .checkpoint(history::Session {
+            reply: Some(1),
+            ..Default::default()
+        })
+        .expect("save");
+    s.history.record(Event::Continued).expect("continue");
+    drop(s);
+    let mut s = service(&dir);
+    let chosen = s.history.times(1, 1)[0].expect("choice time");
+    assert_eq!(s.history.session().reply, Some(1));
+    assert!(!s.history.expired(1, Some(chosen + 59)));
+    assert!(s.history.expired(1, Some(chosen + 60)));
+    s.history
+        .record(Event::Owner { text: "go".into() })
+        .expect("order");
+    s.history
+        .record(Event::Fault {
+            message: "failed".into(),
+        })
+        .expect("fault");
+    assert!(s.history.expired(1, Some(chosen)));
+}
+
+#[test]
+fn abandoned_orders_never_receive_live_machine_data() {
+    for recovered in [false, true] {
+        let dir = ScratchDir::new("abandoned-order");
+        let mut s = service(&dir);
+        for event in [
+            Event::Owner {
+                text: "completed".into(),
+            },
+            Event::Answer {
+                text: "done".into(),
+            },
+            Event::Owner {
+                text: "abandoned".into(),
+            },
+            Event::Running { action: start() },
+        ] {
+            s.history.record(event).expect("write");
+        }
+        if recovered {
+            s.history.record(Event::Recovered).expect("refusal");
+            s.history
+                .record(Event::Fault {
+                    message: "failed".into(),
+                })
+                .expect("fault");
+        }
+        drop(s);
+        let mut s = service(&dir);
+        s.history
+            .record(Event::Owner {
+                text: "live".into(),
+            })
+            .expect("order");
+        let events = s.history.context().expect("context");
+        let input = model_input(
+            &events,
+            s.history.summary().revision - s.history.session().cursor,
+            s.history.recovering(),
+            Ok(json!(["desk"])),
+            &json!({"limits": "today"}),
+        )
+        .expect("input");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&input).expect("rows");
+        assert_eq!(rows.len(), 1 + usize::from(recovered));
+        if recovered {
+            assert_eq!(rows[0]["kind"], "recap");
+            assert!(rows[0].to_string().contains("abandoned"));
+        }
+        let order = rows.last().expect("order");
+        assert_eq!(order["text"], "live");
+        assert_eq!(order["machines"], json!(["desk"]));
+        assert_eq!(order["limits"], "today");
+    }
+}
+
+#[tokio::test]
+async fn interrupting_a_recovery_keeps_its_recap() {
+    let dir = ScratchDir::new("interrupted-recovery");
+    let mut s = service(&dir);
+    for event in [
+        Event::Owner {
+            text: "before".into(),
+        },
+        Event::Answer {
+            text: "done".into(),
+        },
+        Event::Owner {
+            text: "stopped".into(),
+        },
+        Event::Recovered,
+    ] {
+        s.history.record(event).expect("write");
+    }
+    s.job = Some(Box::pin(std::future::pending()));
+    let current = s.history.summary();
+    s.dispatch(Command::Interrupt {
+        id: current.id,
+        revision: current.revision,
+    })
+    .await
+    .expect("write")
+    .expect("stopped");
+    assert!(s.history.recovering());
 }
 
 #[test]
@@ -1351,7 +1468,7 @@ fn recovery_recaps_only_this_session_and_keeps_the_active_order() {
         Event::Owner { text: "now".into() },
         Event::Recovered,
     ];
-    let input = model_input(&events, 3, Ok(json!(["desk"])), &json!({})).expect("context");
+    let input = model_input(&events, 3, true, Ok(json!(["desk"])), &json!({})).expect("context");
     assert!(input.contains("recap") && input.contains("background"));
     assert_eq!(input.matches("now").count(), 1);
     assert!(input.contains("desk"));
@@ -1692,6 +1809,7 @@ async fn interrupt_is_bound_to_the_displayed_turn_and_preserves_resume() {
     drop(s);
     let mut s = service(&dir);
     assert_eq!(s.history.session().id.as_deref(), Some("saved"));
+    assert_eq!(s.history.session().reply, None);
     assert!(s.history.summary().state == State::Idle);
     s.request(Command::Say {
         id: id.clone(),
@@ -1706,6 +1824,7 @@ async fn interrupt_is_bound_to_the_displayed_turn_and_preserves_resume() {
     let input = model_input(
         &s.history.context().expect("history"),
         3 - s.history.session().cursor,
+        false,
         Ok(json!([])),
         &json!({}),
     )

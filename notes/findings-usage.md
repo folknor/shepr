@@ -18,41 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## USE-001 - A returning Claude login can wait an hour for its identity
-
-**Defect hunt, usage.**
-
-*A returning saved Claude login can lose almost an hour of readings*
-
-High confidence. In crates/shepr-usage/src/worker.rs, Worker::succeeded schedules the successful Job::Identity gate for PROFILE_REFRESH_INTERVAL (one hour) and stores the resolved identity in generations. The gate and its answer have different lifetimes.
-
-1. Let a single saved Claude login resolve successfully and finish its usage request.
-2. Let one credential read find the file missing, then restore the same file. Switching away and back works too. Assume no request is in flight at removal.
-3. read_done drops the holder. collect_garbage deletes the generation, leaving the identity gate. Even a retained measurement has no source and project omits it.
-4. reconcile_generation recreates the same generation as Pending. candidate_jobs can only bootstrap it through the surviving gate. No account can use it until then.
-
-This defeats the five minute usage cadence for a usable login. The one hour interval in limits.rs is for refreshing known profile metadata. There is no known profile here. Keep the successful binding as long as its gate, or discard the successful bootstrap delay when discarding the answer. Preserve actual backoff and refusal records.
-
-**Hygiene hunt, usage.**
-
-- A successful Claude identity lookup sets its generation gate an hour ahead in succeeded. If
-  the last holder disappears, collect_garbage can drop GenerationState while keeping the gate.
-  Returning the identical token creates Pending with no identity, and candidate_jobs waits for
-  that old success deadline. Similarly a failed gate can survive without its health and show
-  only checking. Preserve identity evidence for the lifetime of a successful gate or make the
-  success delay conditional on having evidence. Keep refusal and retry bounds. Test remove and
-  re-add before profile refresh, including a prior 429.
-
-**Design hunt, usage.**
-
-*A returning Claude login can wait an hour for identity*
-
-High confidence. In shepr-usage/src/worker.rs, Worker::succeeded on Job::Identity binds the generation to a Claude account and advances the identity gate by profile_refresh (one hour in limits.rs). It also extends the account profile gate. Worker::read_done on Missing or logout, apply_sources on removal, and expire_failed_reads after grace can all remove the last holder. With no request pending, collect_garbage drops GenerationState. The future identity gate survives, by design.
-
-Read the same login again before the hour is up. reconcile_generation creates Identity::Pending. It has no account key to look up the retained measurement. candidate_jobs can offer only identity for that generation, and next_job defers it until the old success gate expires. build_snapshot publishes a usable source with pending identity. shepr-server/src/app/usage/readings.rs source_health turns that into checking. This needs no provider failure. A briefly missing file suffices. A second holder or a still pending request can change the trace.
-
-A successful identity gate promises that there is an answer worth reusing. Store the binding and its expiry together, or discard the successful bootstrap delay on eviction and bootstrap again under host spacing. Keep failure and throttle bounds, account polling gates and refusal tombstones independent. Reproduce with a successful profile, remove the sole source after completion, then restore the same generation within the refresh period. Check a throttled disappearance separately. The existing returning-generation test in worker/tests.rs covers rejection.
-
 ## USE-002 - Expired percentages survive a reset
 
 **Defect hunt, usage.**
@@ -161,43 +126,6 @@ High confidence. In shepr-usage/src/worker.rs the question is whether a source c
 - Only ReadResult::Failed starts failing_since. A first hung read, repeated late completions or prolonged reader exhaustion can stay unreadable with persistent false indefinitely. After a successful read followed by only hangs, the old binding can survive indefinitely too. Requests are suppressed. The old account can still participate in membership. In server usage/readings.rs source_health maps the condition to Pending. The test the_failed_read_grace_ends_even_while_the_next_read_hangs starts with a JSON failure, which is exactly the condition missing in this trace. a_read_that_finishes_late_does_not_revive_the_old_credential checks request suppression only.
 
 Give SourceState an accepted binding, separate physical read occupancy, and a single evaluation returning a usable credential reference, awaiting reconciliation, or an explicit problem with grace state. Drive admission and publication from that result. Start the active-time grace on an actual stall even without a completion. Define separately when capacity pressure warrants a persistent problem. A pause invalidates evidence without implying a disk failure. Keep the physical slot until completion even after logical expiry. Test first stall, stall after success, complete reader exhaustion, and pause during a read with a deterministic clock.
-
-## USE-005 - Measured accounts pile up for the life of the server
-
-**Defect hunt, usage.**
-
-*Measured accounts and their schedules accumulate for the life of the server*
-
-High confidence. Worker::collect_garbage retains any account with a measurement regardless of remaining sources or age. prune_gates treats all those keys as live. build_snapshot clones their measurements and searches generations and sources for every one on each pass. Only the server's project later filters out empty source lists.
-
-In particular a Codex login without a matching ID token gets an unresolved key per access-token generation. Each rotation that gets a successful measurement adds another permanent entry, even though the number of directories stays constant. Once MAX_GATES is exceeded the worker can also log exhaustion every pass. This defeats the intended pruning of idle schedules in limits.rs. Retain orphan measurements for a bounded useful time and keep outstanding backoff independent. I did not measure memory or the rotation rate.
-
-**Hygiene hunt, usage.**
-
-- Usage worker.rs collect_garbage keeps every account that ever received a measurement. This
-  includes unresolved keys per credential generation. build_snapshot keeps cloning them,
-  prune_gates considers them live forever, and server app/usage/readings.rs project immediately
-  drops accounts without sources. Repeated successful token changes with missing identity can
-  grow both maps indefinitely. MAX_GATES is a warning threshold, and the warning runs every tick
-  while over it. Bound orphan measurements by time and count, retain independent backoff
-  deadlines, and publish only attached accounts. Stress rotation beyond the limit and assert
-  bounded state, preserved throttles and one warning per transition. Tombstones::insert also
-  removes only one excess entry on insertion, so a peak of simultaneously held refusals can
-  leave the table above MAX_TOMBSTONES even after release. Trim unheld entries on release too.
-
-**Design hunt, usage.**
-
-The converse retention problem is real too. collect_garbage keeps every measured account forever. An unresolved key includes the generation, so rotating unbound tokens can create one retained measurement per rotation. prune_gates considers all those accounts live. build_snapshot clones them and scans sources for each on every pass, even though server project drops all sourceless accounts. log_snapshot even counts them as measured. Bound the history by the period in which it is useful for rediscovery, publish only currently supplied accounts and keep future scheduling constraints independently. MAX_GATES today is a logging threshold, not a bound on this history.
-
-## USE-006 - New Codex identity evidence can bypass a throttle
-
-**Defect hunt, usage.**
-
-*A change in Codex identity evidence can bypass throttling*
-
-High confidence for this sequence. credentials.rs deliberately excludes the ID token from Generation. worker.rs reconsiders the binding when the ID token changes. A missing ID token followed by a matching one changes AccountKey from Unresolved to Codex with the same access token and route.
-
-If the unresolved request returned 429 with Retry-After, the delay remains on Usage(Unresolved). The now verified key can poll at the next host slot. If the binding changes during the request, fetch_done drops the 429 altogether via the bound check. This contradicts schedule.rs's promise that deduplication preserves backoff. Carry a lower bound for the same request credential across identity changes without transferring unverified measurements. The existing binding change test does not combine it with throttling.
 
 ## USE-007 - A working login can hide a broken one for the same account
 
@@ -724,7 +652,7 @@ High confidence in the code paths. I would keep agy's process and desktop setup 
 
 **Hygiene hunt, usage.**
 
-- codex_resets.rs STATUS, client usage.rs CODEX_RESETS_URL, TUI shell/sidebar/usage.rs SOURCE,
+- codex_resets.rs `STATUS`, client usage.rs CODEX_RESETS_URL, TUI shell/sidebar/usage.rs `SOURCE`,
   GUI usage.rs reset_banner, web assets/index.html, docs/layout.md and docs/web.md independently
   name codex-resets.com. scripts/window/mocks.py and the Rust loopback test also pin the API
   path, scripts/web/test.py pins link text. The test fixtures should stay independent checks.
@@ -828,7 +756,7 @@ Shrink the worker's public output with this change. model.rs Plan, ClaudeLimit.i
 
 **Hygiene hunt, window.**
 
-- **Account thresholds and names have two sources.** usage.rs details uses p <= 10, summary calls Figure::low in shepr-client/usage/summary.rs backed by USAGE_LOW_PERCENT. shepr-web/src/assets/app.js and docs/web.md repeat 10. reset_banner prints codex-resets.com beside the shared CODEX_RESETS_URL, shepr-client/shell/sidebar/usage.rs has SOURCE and the web HTML has both. notice and explanation translate Health again alongside login_problem and Health::message. Keep common threshold, reset attribution and health semantics in the usage projection, allow short and long variants, and fixture-check web and docs at 9, 10, 11 and unknown. Existing code agrees on the threshold.
+- **Account thresholds and names have two sources.** usage.rs details uses p <= 10, summary calls Figure::low in shepr-client/usage/summary.rs backed by USAGE_LOW_PERCENT. shepr-web/src/assets/app.js and docs/web.md repeat 10. reset_banner prints codex-resets.com beside the shared CODEX_RESETS_URL, shepr-client/shell/sidebar/usage.rs has `SOURCE` and the web HTML has both. notice and explanation translate Health again alongside login_problem and Health::message. Keep common threshold, reset attribution and health semantics in the usage projection, allow short and long variants, and fixture-check web and docs at 9, 10, 11 and unknown. Existing code agrees on the threshold.
 
 **Hygiene hunt, web-chat.**
 

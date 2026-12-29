@@ -238,13 +238,11 @@ impl SessionSaver {
 
     /// Whether nothing may start now whatever is requested or due: a save is
     /// in flight (its end fires the persister's completion signal, which wakes
-    /// the loop), or the host checkpoint finished unsaved and no pane exit is
-    /// held (the lifecycle freezes saves once it takes that result), or this
-    /// boot's persistence has stopped.
+    /// the loop), or a host result awaits the lifecycle. A new write
+    /// could overwrite the warning layout before the lifecycle freezes saves.
+    /// Stopped persistence also blocks submissions.
     fn blocked(&self) -> bool {
-        !self.policy.allows_saves()
-            || self.in_flight.is_some()
-            || (self.host.finished_unsaved() && !self.exit.is_requested())
+        !self.policy.allows_saves() || self.in_flight.is_some() || self.host.is_finished()
     }
 
     /// Whether a checkpoint, rather than an autosave, is the next save.
@@ -1554,6 +1552,27 @@ mod tests {
         assert!(
             matches!(app.session_saver.next_save(now), Some(NextSave::Checkpoint { exit_generation: Some(g), host: true }) if g == generation)
         );
+    }
+
+    #[test]
+    fn a_completed_warning_blocks_due_saves_until_cancellation() {
+        for pending_exit in [false, true] {
+            let mut app = test_app();
+            let now = app.clock.now;
+            let completion = app.session_saver.hold_test_host_checkpoint();
+            app.session_saver
+                .schedule_test_autosave(now, Duration::ZERO);
+            if pending_exit {
+                app.session_saver.exit.request(false).expect("exit");
+            }
+            completion.complete(Ok(()));
+            app.service_session_saves(now);
+            assert!(app.session_saver.host.is_finished());
+            assert!(!app.session_saver.save_in_flight());
+            assert_eq!(app.session_saver.deadline(), SaveDeadline::Idle);
+            app.session_saver.cancel_host_checkpoint();
+            assert!(app.session_saver.next_save(now).is_some());
+        }
     }
 
     #[test]

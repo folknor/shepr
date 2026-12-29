@@ -14,10 +14,10 @@
 //! 3. Start `shepr-server --client-spawned` detached in its own session, its
 //!    stderr going to a boot log in the runtime directory until its own
 //!    logging is up, and hold it in a
-//!    guard that kills its process group on every unsuccessful exit.
+//!    guard that cancels an unpublished daemon on launch failure.
 //! 4. Poll until the child answers a status request with this build's
-//!    identity, noticing a child that dies on the way. Only then is the guard
-//!    disarmed and the lock released.
+//!    identity, noticing a child that dies on the way. A starting or stopping answer
+//!    already protects its final save from launch cancellation.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -206,10 +206,12 @@ pub fn ensure_running(
             return accept_running(paths, status, build_check).map(already_running);
         }
         Probed::Unresponsive => return Err(unresponsive_error(paths)),
-        Probed::Starting | Probed::Stopping if !paths.server_address().is_runtime_address() => {
+        Probed::Starting(_) | Probed::Stopping(_)
+            if !paths.server_address().is_runtime_address() =>
+        {
             return wait_for_overridden_server(paths, timeout, build_check).map(already_running);
         }
-        Probed::NoServer | Probed::Starting | Probed::Stopping => {}
+        Probed::NoServer | Probed::Starting(_) | Probed::Stopping(_) => {}
     }
     require_own_runtime_address(paths)?;
     let _lock = acquire_launch_lock(paths, timeout.saturating_add(LAUNCH_LOCK_WAIT_GRACE))
@@ -228,7 +230,7 @@ pub fn ensure_running(
             }
             Probed::Unresponsive => return Err(unresponsive_error(paths)),
             Probed::NoServer => break,
-            Probed::Starting | Probed::Stopping => {
+            Probed::Starting(_) | Probed::Stopping(_) => {
                 shepr_platform::structured_log!(
                     INFO,
                     event = launch.server_start,
@@ -258,23 +260,19 @@ pub fn ensure_running(
     let status = accept_running(paths, launched.status, build_check)?;
     Ok(ServerReady {
         status,
-        boot_notice: ready_boot_notice_for_launch(
-            &paths.boot_log_path(),
-            launched.started_by_this_call,
-        ),
+        boot_notice: launched.boot_notice,
     })
 }
 
 /// The operator notice for a boot log a ready server left non-empty, or `None`
-/// when it is empty or absent. `launch_with_outcome` keeps the file for this.
+/// when it is empty. `launch_with_outcome` keeps the file for this.
 fn ready_boot_notice(boot_log: &Path) -> Option<String> {
-    std::fs::metadata(boot_log)
-        .is_ok_and(|metadata| metadata.len() > 0)
-        .then(|| {
-            let tail = shepr_platform::read_boot_log_tail(boot_log)
-                .unwrap_or_else(|error| format!("(unreadable: {error})"));
-            crate::guidance::ready_boot_log_notice(boot_log, &tail)
-        })
+    let tail = match shepr_platform::read_boot_log_tail(boot_log) {
+        Ok(tail) if tail.is_empty() => return None,
+        Ok(tail) => tail,
+        Err(error) => format!("(unreadable: {error})"),
+    };
+    Some(crate::guidance::ready_boot_log_notice(boot_log, &tail))
 }
 
 /// Only attribute boot-log output to a server whose boot identity names the
@@ -305,7 +303,7 @@ pub fn running_server_status(
     on_starting: impl FnOnce(),
 ) -> Result<Option<RuntimeStatus>, LaunchError> {
     let probed = match probe_server(paths)? {
-        Probed::Starting => {
+        Probed::Starting(_) => {
             on_starting();
             // The launcher's readiness budget. A boot that cannot settle
             // within it gets no restart offer: the error says so, and the
@@ -318,7 +316,7 @@ pub fn running_server_status(
     };
     match probed {
         Probed::Running(status) => Ok(Some(status)),
-        Probed::NoServer | Probed::Starting | Probed::Stopping => Ok(None),
+        Probed::NoServer | Probed::Starting(_) | Probed::Stopping(_) => Ok(None),
         Probed::Unresponsive => Err(unresponsive_error(paths)),
     }
 }
@@ -340,13 +338,13 @@ enum Probed {
     /// The socket has no live listener.
     NoServer,
     /// The socket answers that the server is still restoring.
-    Starting,
+    Starting(u32),
     /// A server listens and answered a status request.
     Running(RuntimeStatus),
     /// Something listens but gave no status answer within the deadline.
     Unresponsive,
     /// The server is stopping and no longer accepts TUI connections.
-    Stopping,
+    Stopping(u32),
 }
 
 fn probe_server(paths: &shepr_paths::AppPaths) -> io::Result<Probed> {
@@ -372,9 +370,9 @@ fn probe_server_at(socket: &Path) -> io::Result<Probed> {
     Ok(
         match crate::status::read_server_presence_at(socket, STATUS_REQUEST_TIMEOUT)? {
             ServerPresence::Gone => Probed::NoServer,
-            ServerPresence::Starting(_) => Probed::Starting,
+            ServerPresence::Starting(status) => Probed::Starting(status.boot_id.process_id()),
             ServerPresence::Running(status) => Probed::Running(status),
-            ServerPresence::Stopping(_) => Probed::Stopping,
+            ServerPresence::Stopping(status) => Probed::Stopping(status.boot_id.process_id()),
             ServerPresence::Unresponsive => Probed::Unresponsive,
         },
     )
@@ -432,7 +430,7 @@ fn wait_for_server_socket_to_settle_until_with(
             Probed::NoServer => return Ok(SettledServer::NoServer),
             Probed::Running(status) => return Ok(SettledServer::Running(status)),
             Probed::Unresponsive => return Ok(SettledServer::Unresponsive),
-            Probed::Starting | Probed::Stopping => {}
+            Probed::Starting(_) | Probed::Stopping(_) => {}
         }
         // clock-io-ok: production callers use the same real-socket wait.
         let remaining = deadline.saturating_duration_since(now());
@@ -613,81 +611,119 @@ pub fn sibling_server_status() -> SiblingServerJson {
     }
 }
 
-/// Kills and reaps a version probe being abandoned. The caller returns the
-/// probe's own failure; a cleanup failure is only logged beside it.
-fn reap_version_child(mut child: Child, server: &Path) {
-    if let Err(error) = child.kill() {
-        shepr_platform::structured_log!(WARN, event = launch.probe_kill, outcome = Error, %error, server = %server.display(), "could not kill server version probe");
-    }
-    let server = server.to_path_buf();
-    // Reaping can block even after SIGKILL if the child is uninterruptible.
-    // Keep that wait off the caller's expired probe deadline.
-    if let Err(error) = std::thread::Builder::new()
-        .name("shepr-version-reaper".into())
-        .spawn(move || {
-            if let Err(error) = child.wait() {
-                shepr_platform::structured_log!(WARN, event = launch.probe_reap, outcome = Error, %error, server = %server.display(), "could not reap server version probe");
+/// Drain both pipes on each poll, including one last pass after exit. A
+/// descendant may keep either writer open indefinitely.
+fn version_output(child: &mut Child, deadline: Instant, server: &Path) -> io::Result<String> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing stderr"))?;
+    shepr_platform::set_nonblocking(stdout.as_raw_fd())?;
+    shepr_platform::set_nonblocking(stderr.as_raw_fd())?;
+    let mut output = Vec::new();
+    let mut diagnostic = Vec::new();
+    loop {
+        let status = child.try_wait()?;
+        if drain_version_pipe(&mut stdout, &mut output)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} --version printed more than {SIBLING_VERSION_OUTPUT_BYTES} bytes",
+                    server.display()
+                ),
+            ));
+        }
+        // Keep the start of a long diagnostic. It must neither fail a good
+        // answer nor hide the exit status it explains.
+        if drain_version_pipe(&mut stderr, &mut diagnostic)? {
+            diagnostic.truncate(SIBLING_VERSION_OUTPUT_BYTES);
+        }
+        if let Some(status) = status {
+            if !status.success() {
+                let detail = String::from_utf8_lossy(&diagnostic);
+                return Err(io::Error::other(format!(
+                    "{} --version failed ({status}): {}",
+                    server.display(),
+                    detail.trim()
+                )));
             }
-        })
-    {
-        shepr_platform::structured_log!(WARN, event = launch.probe_cleanup, outcome = Error, %error, "could not start server version probe cleanup");
+            let text = String::from_utf8_lossy(&output);
+            return Ok(text.lines().next().unwrap_or_default().to_owned());
+        }
+        let remaining = deadline.saturating_duration_since(real_now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{} --version timed out", server.display()),
+            ));
+        }
+        std::thread::sleep(LIFECYCLE_POLL_INTERVAL.min(remaining));
+    }
+}
+
+/// Appends what the pipe holds now. Stops and returns true once `output`
+/// exceeds [`SIBLING_VERSION_OUTPUT_BYTES`], so an endless writer cannot hold
+/// the caller past its deadline.
+fn drain_version_pipe(pipe: &mut impl io::Read, output: &mut Vec<u8>) -> io::Result<bool> {
+    let mut buffer = [0; SIBLING_VERSION_OUTPUT_BYTES + 1];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(false),
+            Ok(count) => {
+                output.extend_from_slice(&buffer[..count]);
+                if output.len() > SIBLING_VERSION_OUTPUT_BYTES {
+                    return Ok(true);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
 /// Runs `server --version` under a deadline and returns its first output line.
 /// A child that outlives the deadline is killed and reaped.
 fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<String> {
-    use std::io::Read as _;
-
+    // Reserve the waiter before creating a child. Thread exhaustion then
+    // fails the probe without leaving an unowned zombie or blocking cleanup.
+    let (send, receive) = std::sync::mpsc::channel::<Child>();
+    std::thread::Builder::new()
+        .name("version-reaper".into())
+        .spawn(move || {
+            if let Ok(mut child) = receive.recv()
+                && let Err(error) = child.wait()
+            {
+                shepr_platform::structured_log!(WARN, event = launch.probe_reap, outcome = Error, %error, "could not reap server version probe");
+            }
+        })?;
     let mut command = shepr_platform::child_command(server, Path::new("/"));
     command
         .args(ServerInvocation::Version.args())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("failed to run {} --version: {error}", server.display()),
         )
     })?;
-    let deadline = real_now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                reap_version_child(child, server);
-                return Err(error);
-            }
+    let result = version_output(&mut child, real_now() + timeout, server);
+    if result.is_err() {
+        // Child::kill leaves a child already reaped by try_wait alone.
+        if let Err(error) = child.kill() {
+            shepr_platform::structured_log!(WARN, event = launch.probe_kill, outcome = Error, %error, server = %server.display(), "could not kill server version probe");
         }
-        if real_now() >= deadline {
-            reap_version_child(child, server);
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "{} --version did not finish within {}s",
-                    server.display(),
-                    timeout.as_secs()
-                ),
-            ));
-        }
-        std::thread::sleep(LIFECYCLE_POLL_INTERVAL);
-    };
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "{} --version failed ({status})",
-            server.display()
-        )));
+        send.send(child).ok();
     }
-    let mut output = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(SIBLING_VERSION_OUTPUT_BYTES)
-            .read_to_end(&mut output)?;
-    }
-    let text = String::from_utf8_lossy(&output);
-    Ok(text.lines().next().unwrap_or_default().to_owned())
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -821,14 +857,19 @@ fn launch_daemon(
 
 struct LaunchOutcome {
     status: RuntimeStatus,
-    started_by_this_call: bool,
+    boot_notice: Option<String>,
 }
 
 /// Starts the daemon through `spawn` (handed the boot log as its stderr) and
 /// polls `probe` until the daemon answers with this build's identity.
 ///
-/// Every way out but that answer kills and reaps the daemon's process group:
-/// a probe failure, the timeout, a build mismatch and a child that died. The
+/// A starting or stopping answer from this daemon retires cancellation:
+/// it can already have accepted a stop that waits on an unbounded save. A
+/// daemon that first listens after the last probe, or that never answers one in
+/// time, can still be killed while it saves after such a stop. That race is
+/// accepted: it needs a stop sent within the launch to a server nobody has seen
+/// answer, the save replaces the old file whole, and the alternatives are
+/// leaving hung startups alive or a cancellation protocol for this alone. The
 /// daemon exiting because another server already holds the runtime is not a
 /// failure yet: the occupant is what the client will attach to, so polling
 /// goes on for it until the deadline. An occupant of another build that
@@ -928,6 +969,11 @@ fn launch_with_outcome(
                 );
             }
         };
+        if let Probed::Starting(pid) | Probed::Stopping(pid) = &probed
+            && *pid == daemon_process_id
+        {
+            daemon.mark_published();
+        }
         let nothing_listens = matches!(probed, Probed::NoServer);
         if let Probed::Running(status) = probed {
             if status.build_id.is_this_build() {
@@ -939,28 +985,23 @@ fn launch_with_outcome(
                 // panics, so emptying it would hide that there is no server
                 // log. A server with a log points stderr at /dev/null once
                 // it is up and leaves nothing here; one without reports only
-                // a capped number of panics, so the file stays bounded, and
-                // the next launch empties it when it opens it.
-                if started_by_this_call
-                    && boot_log_handle
-                        .metadata()
-                        .is_ok_and(|metadata| metadata.len() > 0)
-                {
-                    let tail = shepr_platform::read_boot_log_tail(files.boot_log)
-                        .unwrap_or_else(|error| format!("(unreadable: {error})"));
+                // a capped number of panics. The next launch empties it.
+                daemon.disarm();
+                let boot_notice =
+                    ready_boot_notice_for_launch(files.boot_log, started_by_this_call);
+                if let Some(notice) = &boot_notice {
                     shepr_platform::structured_log!(
                         WARN,
                         event = launch.server_start,
                         outcome = Unexpected,
                         boot_log = %files.boot_log.display(),
-                        output = %tail,
+                        output = %notice,
                         "the server wrote to its boot log before it was ready, and may have no server log"
                     );
                 }
-                daemon.disarm();
                 return Ok(LaunchOutcome {
                     status,
-                    started_by_this_call,
+                    boot_notice,
                 });
             }
             if exited.is_none() {
@@ -981,17 +1022,14 @@ fn launch_with_outcome(
                 // external occupant the caller's build-check policy handles.
                 return Ok(LaunchOutcome {
                     status,
-                    started_by_this_call: false,
+                    boot_notice: None,
                 });
             }
         }
         if let Some(status) = failed {
             return Err(boot_failure(files, status));
         }
-        if boot_log_handle
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() > BOOT_LOG_MAX_BYTES)
-        {
+        if boot_log_handle.metadata()?.len() > BOOT_LOG_MAX_BYTES {
             return Err(boot_log_overflow(files));
         }
         let current = now();
@@ -1066,7 +1104,7 @@ fn boot_failure(files: &LaunchFiles<'_>, status: ExitStatus) -> LaunchError {
 }
 
 /// The daemon printed more than [`BOOT_LOG_MAX_BYTES`] while booting; the
-/// caller's guard stops it.
+/// guard cancels only a daemon that has not answered status.
 fn boot_log_overflow(files: &LaunchFiles<'_>) -> LaunchError {
     let mut message = guidance::server_boot_notice(guidance::ServerBootNotice::LogOverflow {
         max_bytes: BOOT_LOG_MAX_BYTES,
