@@ -499,7 +499,7 @@ impl Monitor {
                     .cleaner
                     .transcribe(&decoder.engine, &audio, cancel, &mut |_| {})
                     .map_err(|_| anyhow::anyhow!("phrase decode failed"))?;
-                let words = normalize(&text);
+                let words = normalize(&text.text);
                 let revision = if fresh { work } else { work.saturating_sub(1) };
                 let matched = |p: &Phrase| (p.id, p.work_bound.then_some(revision));
                 if let Some(p) = decoder.phrases.lookup(&words).filter(|p| eligible(p)) {

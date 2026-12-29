@@ -6,13 +6,13 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
-roest = { version = "=0.1.0", default-features = false, features = ["live"] }
+roest = { version = "=0.2.0", default-features = false, features = ["live"] }
 sha2.workspace = true
 shepr-core = { path = "../shepr-core" }
 shepr-platform = { path = "../shepr-platform" }
 
 [dev-dependencies]
-roest = { version = "=0.1.0", default-features = false, features = ["wav"] }
+roest = { version = "=0.2.0", default-features = false, features = ["wav"] }
 shepr-test-support = { path = "../shepr-test-support" }
 
 [lints]

@@ -65,7 +65,7 @@ impl Wake {
         configured: Option<Probability>,
         parse: impl FnOnce(&[u8]) -> Result<Option<Probability>, E>,
     ) -> Result<Self> {
-        let threshold = ThresholdSource::load(path, configured, parse)?;
+        let (threshold, _) = ThresholdSource::load(path, configured, parse)?;
         ensure!(
             threshold.value().get() > 0.,
             "zero wake threshold for {}",

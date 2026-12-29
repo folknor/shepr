@@ -521,8 +521,8 @@ fn append_array_element(content: &str, array: &AstArray<'_>, value: &str) -> Str
 
 fn object_delimiter<'a>(content: &'a str, object: &AstObject<'_>) -> &'a str {
     match object.properties.as_slice() {
-        [first, second, ..] => delimiter_suffix(&content[first.range.end..second.range.start]),
-        [first] => &content[object.range.start + 1..first.range.start],
+        [first, second, ..] => delimiter_suffix(&content[first.range().end..second.range().start]),
+        [first] => &content[object.range().start + 1..first.range().start],
         [] => "",
     }
 }

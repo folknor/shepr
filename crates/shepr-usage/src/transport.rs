@@ -127,7 +127,7 @@ pub(super) fn send(
         scheme_policy,
         total_timeout: REQUEST_BUDGET,
         wire_limit: WireBytes(MAX_RESPONSE_BODY_BYTES),
-        body_limit: MAX_RESPONSE_BODY_BYTES,
+        decoded_limit: straumr_http::DecodedBytes(MAX_RESPONSE_BODY_BYTES),
         decode: false,
         ..Config::default()
     };

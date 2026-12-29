@@ -221,7 +221,7 @@ impl Voice {
             vad: self.vad.stream(),
             threshold: Threshold::default(),
         };
-        let (driver, updates) = Dictation::start(source, Arc::new(decoders), Settings::default());
+        let (driver, updates) = Dictation::start(source, Arc::new(decoders), Settings::default())?;
         Ok(Session {
             driver,
             updates,
@@ -260,7 +260,7 @@ impl Session {
                 Update::Text { view, .. } => {
                     ensure!(view.gaps.is_empty(), "incomplete transcription");
                     publish(Progress::Preview {
-                        committed: view.committed,
+                        committed: view.committed.to_string(),
                         tentative: view.tentative,
                     });
                 }
@@ -333,7 +333,11 @@ fn final_text(text: &FinalText) -> Result<Outcome> {
             Error::UnknownLanguage(_) => "unknown language",
             Error::Options(_) => "invalid options",
             Error::Threads { .. } => "worker startup failed",
-            Error::Scores { .. } => "invalid decoder scores",
+            Error::NonFiniteAudio
+            | Error::NonFiniteProjection
+            | Error::NoSpeechScores { .. }
+            | Error::SamplingScores { .. }
+            | Error::Scores { .. } => "invalid decoder scores",
             Error::Cancelled => "cancelled",
         };
         bail!("transcription failed in piece {}: {class}", piece + 1);

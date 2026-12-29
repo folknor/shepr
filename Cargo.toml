@@ -43,10 +43,10 @@ gpui = { git = "https://github.com/folknor/gpui", rev = "45f3c31a900787b7ce4b564
 gpui_platform = { git = "https://github.com/folknor/gpui", rev = "45f3c31a900787b7ce4b564a1748ae7f54c0e949", default-features = false, features = ["x11", "wayland"] }
 # Window-local message dates, including daylight saving transitions.
 jiff = "1.1"
-jsonc-parser = { version = "0.34.0", default-features = false, features = ["cst", "serde_json"] }
+jsonc-parser = { version = "0.35.0", default-features = false, features = ["cst", "serde_json"] }
 # Also the PTY layer (crates/shepr-pty/src/backend.rs): openpty, session setup, pre-exec.
 libc = "0.2"
-libloading = "0.8.9"
+libloading = "0.9.1"
 memchr = "2"
 # `shepr man` renders the bundled docs to the terminal through the renderer
 # in src/cli/man/render.rs. Neither needs a default feature:
