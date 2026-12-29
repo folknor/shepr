@@ -58,6 +58,7 @@ pub(super) enum Action {
         u64,
         oneshot::Sender<InterruptReply>,
     ),
+    Reattach(HostGeometry, Panes),
     Resize(HostGeometry),
     Panes(Panes),
     Decide(String, RestartDecision),
@@ -84,6 +85,7 @@ pub(super) struct Display {
     pub collapsed: bool,
     pub surface: Option<Arc<Surface>>,
     parked: Option<Arc<Surface>>,
+    pub reattach: bool,
     pub detached: bool,
     pub status: String,
     pub startup: String,
@@ -97,10 +99,11 @@ pub(super) type Sender = mpsc::UnboundedSender<Action>;
 pub(super) fn start(
     grid: HostGeometry,
     startup: String,
+    config: shepr_config::ValidatedClientConfig,
 ) -> (
     Sender,
     watch::Receiver<Display>,
-    std::thread::JoinHandle<()>,
+    std::io::Result<crate::Worker>,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (updates, display) = watch::channel(Display {
@@ -108,22 +111,11 @@ pub(super) fn start(
         startup,
         ..Default::default()
     });
-    let worker = std::thread::spawn(move || {
-        let result = connect(grid, rx, &updates);
+    let worker = std::thread::Builder::new().spawn(move || {
+        let result = connect(grid, rx, &updates, &config).map_err(|error| error.to_string());
         shepr_remote::release_ssh_resources_before_exit(crate::limits::SSH_CLEANUP);
-        updates.send_modify(|d| {
-            d.dialog = None;
-            d.nav = Arc::new(crate::sidebar::Navigation::disconnected(
-                d.nav.bindings.clone(),
-            ));
-            d.surface = None;
-            d.question = None;
-
-            match result {
-                Ok(()) => d.detached = true,
-                Err(error) => d.status = error.to_string(),
-            }
-        });
+        updates.send_modify(|d| d.detached = true);
+        result
     });
     (tx, display, worker)
 }
@@ -132,16 +124,8 @@ fn connect(
     mut grid: HostGeometry,
     mut actions: mpsc::UnboundedReceiver<Action>,
     updates: &watch::Sender<Display>,
+    config: &shepr_config::ValidatedClientConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let paths = shepr_paths::AppPaths::resolve_for_client()?
-        .ok_or("Cannot attach from a pane of the same profile")?;
-    let config = shepr_config::load_client_validated(&paths).map_err(|errors| {
-        errors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
     // Layout recovery is local even while the first attach is waiting.
     updates.send_modify(|d| {
         d.nav = Arc::new(crate::sidebar::Navigation::disconnected(Some(Arc::new(
@@ -151,7 +135,7 @@ fn connect(
     // The first background attach doubles as the login check. A refusal
     // parks that supervisor until the operator chooses Log in.
     let machines = config.machines();
-    let connectors = shepr_client::admitted_connectors(&config)?;
+    let mut connectors = shepr_client::admitted_connectors(config)?;
     let mut closed = false;
     let restart = shepr_client::offer_local_restart(
         config.paths(),
@@ -200,15 +184,51 @@ fn connect(
         .enable_all()
         .build()?;
     let guard = runtime.enter();
-    let mut session = WindowSession::fleet(&config, grid, connectors)?;
-    for update in crate::terminal::theme() {
-        session.dispatch(WindowAction::Theme(update), Instant::now())?;
-    }
-    let result = runtime.block_on(drive(&mut session, actions, updates, &config));
-    session.detach();
+    let mut panes = Panes::Visible;
+    // Only the first launch may offer a restart or ensure a server. A
+    // local-only retry acquires a new surface on an existing socket.
+    let result = loop {
+        let attempt = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let mut session = WindowSession::fleet(config, grid, std::mem::take(&mut connectors))?;
+            for update in crate::terminal::theme() {
+                session.dispatch(WindowAction::Theme(update), Instant::now())?;
+            }
+            let outcome =
+                runtime.block_on(drive(&mut session, &mut actions, updates, config, panes));
+            session.detach();
+            Ok(outcome?)
+        })();
+        match attempt {
+            Ok(Some(next)) => (grid, panes) = next,
+            Ok(None) => break Ok(()),
+            Err(error) if !machines.is_empty() => break Err(error),
+            Err(error) => {
+                updates.send_modify(|d| d.offline(error.to_string(), true));
+                let Some(next) = wait_for_reattach(&mut actions) else {
+                    break Ok(());
+                };
+                (grid, panes) = next;
+            }
+        }
+        updates.send_modify(|d| d.offline("Attaching".into(), false));
+    };
     drop(guard);
     runtime.shutdown_timeout(crate::limits::WORKER_SHUTDOWN);
-    Ok(result?)
+    result
+}
+
+// Drop queued input from the lost connection. Only the operator may
+// request another attach, and closing the window cancels the wait.
+fn wait_for_reattach(
+    actions: &mut mpsc::UnboundedReceiver<Action>,
+) -> Option<(HostGeometry, Panes)> {
+    loop {
+        match actions.blocking_recv() {
+            Some(Action::Reattach(grid, panes)) => return Some((grid, panes)),
+            Some(Action::Close) | None => return None,
+            Some(_) => {}
+        }
+    }
 }
 
 fn keep_waiter<T>(
@@ -226,10 +246,11 @@ fn keep_waiter<T>(
 
 async fn drive(
     session: &mut WindowSession,
-    mut actions: mpsc::UnboundedReceiver<Action>,
+    actions: &mut mpsc::UnboundedReceiver<Action>,
     updates: &watch::Sender<Display>,
     config: &shepr_config::ValidatedClientConfig,
-) -> Result<(), shepr_client::LoopExit> {
+    mut panes: Panes,
+) -> Result<Option<(HostGeometry, Panes)>, shepr_client::LoopExit> {
     let mut speech_id = 0_u64;
     let mut speech = std::collections::HashMap::<u64, oneshot::Sender<SpeechReply>>::new();
     let mut master_id = 0_u64;
@@ -240,7 +261,6 @@ async fn drive(
     let mut pending = None;
     let mut fleet = None;
     let mut deferred = false;
-    let mut panes = Panes::Visible;
     loop {
         tokio::select! {
             result = async { match &mut pending {
@@ -337,11 +357,14 @@ async fn drive(
                         updates.send_modify(|d| d.split_cursor = cursor);
                     }
                 }
-                Some(Action::Close) | None => return Ok(()),
+                Some(Action::Reattach(grid, panes)) if updates.borrow().reattach => {
+                    return Ok(Some((grid, panes)));
+                }
+                Some(Action::Close) | None => return Ok(None),
                 Some(_) => {}
             },
             update = session.next_update() => {
-                let Some(update) = update? else { return Ok(()); };
+                let Some(update) = update? else { return Ok(None); };
                 // Closing a waiter leaves delivery unknown, including for mutations.
                 for (kind, id) in update.lost_replies {
                     match kind {
@@ -413,6 +436,9 @@ async fn drive(
                     } else {
                         view.error.unwrap_or_default().into()
                     };
+                    let reattach = view.live.is_none() && config.machines().is_empty();
+                    changed |= display.reattach != reattach;
+                    display.reattach = reattach;
                     changed |= display.status != status;
                     display.status = status;
                     // Leave one frame outstanding. While the canvas is hidden
@@ -435,6 +461,18 @@ async fn drive(
 }
 
 impl Display {
+    fn offline(&mut self, status: String, reattach: bool) {
+        *self = Self {
+            nav: Arc::new(crate::sidebar::Navigation::disconnected(
+                self.nav.bindings.clone(),
+            )),
+            startup: std::mem::take(&mut self.startup),
+            status,
+            reattach,
+            ..Default::default()
+        };
+    }
+
     // Chrome survives parking. Only an active surface can acknowledge
     // navigation, paint a receipt or receive terminal input.
     pub(super) fn chrome_surface(&self) -> Option<&Surface> {
@@ -457,5 +495,18 @@ impl Display {
             receipt: std::sync::Mutex::new(Some(frame.receipt)),
         }));
         true
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn queued_input_cannot_authorize_an_attach() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Action::Panes(Panes::Visible)).expect("visibility");
+        tx.send(Action::Close).expect("close");
+        assert!(wait_for_reattach(&mut rx).is_none());
     }
 }

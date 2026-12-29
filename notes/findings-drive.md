@@ -136,18 +136,6 @@ Use ProjectName for the target lookup and a resolved project carrying key, absol
 
 - Sessions is a second lifecycle map beside terminal_runtimes. server/app/runtime.rs shutdown_pane_runtime removes both, pane_launch.rs LaunchOutcome::Failed removes only the runtime, Sessions::launched mutates any entry by pane, and drive_read overlays terminal.start_failure on the stored launch. Retaining the failed submission for wait is useful. Encode failed-with-receipt separately from a live session holding a sender. Test failed launch, placeholder closure and replacement, including that an old sender cannot survive. Submission::message similarly relies on calling before observe clears expected and uses expect. Split prepared text from pending/accepted evidence with a consuming constructor. No current operator-triggered panic established at that expect.
 
-## DRV-022 - Thread and turn ids are validated differently by the hook and the server
-
-**Hygiene hunt, drive-api.**
-
-- hooks/codex_notify.py requires UUIDv7 thread and turn, canonicalizes via uuid.UUID, uses the last input only and expects codex-tui and agent-turn-complete. server/app/drive.rs valid_thread claims canonical UUID but accepts uppercase hex and any version or variant in the dashed shape. drive_observe checks only 32 hex digits for either offer and takes seq independently. The Rust codex_turn test even uses "one" and "two" past that boundary. Parse typed observations once, derive the Codex order from the validated turn and test real Python output through Request and drive_observe, plus invalid versions, upper case, auxiliary threads and missing fields. Keep the current exact first-message and bound-thread checks.
-
-## DRV-023 - Receipt search assumes a transcript window and exact wrapper
-
-**Hygiene hunt, drive-api.**
-
-- hooks/drive.py receipt assumes a final 1048576-byte JSONL window, exact human or task-notification origin, prompt and session fields and a literal English Stop feedback wrapper. A long turn can push the evidence out, a malformed later row aborts the scan, and seek followed by unbounded read can include subsequent growth. removesuffix accepts a missing closing wrapper. Require the complete wrapper for that evidence kind, cap the actual read, and fixture absent suffix, partial last row, oversized turn and exact whitespace. Keep missing evidence unknown. The format and Codex payload assumptions need captured versioned fixtures, not a claim of universal support.
-
 ## DRV-024 - The submission envelope and hook protocol are written several times
 
 **Hygiene hunt, drive-api.**
@@ -171,22 +159,6 @@ High confidence. server/app/drive.rs Submission::new and uuid, server/limits.rs 
 
 Define the byte limit, tag format and hook timeout policy once in shared drive vocabulary or the integration asset builder. Generate embedded constants for both hooks and help. Keep independent validation where data enters each runtime. Pass actual Rust-generated tagged prompts and boundary cases through the existing integration/drive_test.py harness, which today constructs its own example tag. Keep provider-specific extraction separate. Claude checks main session and prompt id, Codex takes only the last input. Searching older inputs for a match would change the proof.
 
-## DRV-025 - The two Claude hook gates exclude different sessions
-
-**Hygiene hunt, agents-host.**
-
-- **The two Claude gates differ.** templates/decoders/claude.gate.sh and claude.py exclude background sessions, presence of CURSOR_VERSION even empty, and cursor_version in the payload. drive.py duplicates background markers but checks truthiness of CURSOR_VERSION and omits the payload check. An event can reach the Stop offer path while excluded from identity reporting. Server matching remains a separate guard. Generate the common exclusion predicate or pin intentional differences with a matrix of both reporters.
-
-**Hygiene hunt, drive-api.**
-
-- Environment filters already disagree. hooks/assets/claude/shepr-agent-state.sh rejects CURSOR_VERSION by presence and cursor_version in the input. drive.py checks only a truthy environment value. Both duplicate background, pane, profile and subagent checks. codex_notify.py checks SHEPR_ENV but no profile marker. Its invocation-local installation differs from Claude's shared registration. hooks/registration.rs supplies literal release while dev uses BuildProfile::marker(). Define the exact per-agent matrix including empty and missing values, generate the shared checks or run each asset against the same fixture matrix. hooks/drive_test.py copies os.environ and adds four markers without clearing the Claude and Cursor exclusions. Explicitly set/remove these in the fixture and test inherited background markers.
-
-**Design hunt, agents-host.**
-
-*Drive reporters bypass parts of the generated contract. High confidence on divergence, medium on impact*
-
-shepr-integration/src/templates/decoders/claude.gate.sh and claude.py decide whether a Claude session belongs to the pane. drive.py main independently excludes background kinds, job directories, subagents and Cursor. The session decoder rejects the presence of CURSOR_VERSION even if empty and rejects cursor_version in the payload. Stop uses a truthy environment value alone. A payload carrying only cursor_version can therefore pass one gate. I did not confirm Cursor emits that Stop shape. Keep event-specific evidence distinct and generate the shared exclusion predicate for both.
-
 ## DRV-026 - Hooks assume different Python interpreters and encodings
 
 **Hygiene hunt, agents-host.**
@@ -202,16 +174,6 @@ shepr-integration/src/templates/decoders/claude.gate.sh and claude.py decide whe
 **Hygiene hunt, drive-api.**
 
 - Time budgets span hooks/lib.rs timeout 86400, drive.py accept 5, feedback 86390 and line 65536, drive_common.py socket 4 and reply 4096, server/limits.rs DRIVE_IO 3 for both connection/write and queue, and API/limits.rs app wait 15. The hook can give up while its report is still queued. The 10-second margin does not include a bound on transcript processing or all per-operation socket waits. Both Python main wrappers swallow every Exception. Derive the waits and wire sizes from an explicit hook budget, with a short injected test budget. Emit bounded stage codes through an appropriate diagnostic channel, never arbitrary stderr that Claude could interpret as feedback. Test failure before and after observation and preserve exit 2 exclusively for deliberate wake.
-
-## DRV-028 - Hook input and replies are unbounded and failures silent
-
-**Hygiene hunt, agents-host.**
-
-- **Unbounded input and silent failure.** templates/hook_kit.py reads stdin to EOF, drive.py uses json.load on stdin and seeks near transcript EOF then reads without a hard length. A growing transcript can exceed the intended MiB. drive_common.py limits the reply line but serializes unbounded incoming reply text first. Exceptions in both drive entry points disappear. Bound actual reads and encoded fields, refuse partial evidence, record safe failure classes where observable on the server. Keep agent stdout/stderr clean except the deliberate Stop feedback. Test oversized input and a growing stream, including no receipt on truncation.
-
-**Hygiene hunt, drive-api.**
-
-- drive_common.py serializes the whole reply with default JSON ASCII escaping. A large non-ASCII reply can exceed the 1 MiB protocol request cap and lose the receipt and offer too. Codex must first fit its event in a single exec argument, including prior input messages. That host-dependent limit can fail before Python starts. Bound optional reply separately before encoding, preserve exact receipt, report truncation and test encoded byte size. A missing notify invocation requires external agent evidence. server/limits.rs MASTER_OUTPUT is 128 KiB for the entire CLI result, so even a valid smaller observation can fail on the next hop.
 
 ## DRV-030 - What is known about a delivery is decided in several places
 

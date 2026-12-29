@@ -496,6 +496,29 @@ fn switching_machines_preserves_aggregate_agent_scroll_and_visible_rows() {
 }
 
 #[test]
+fn a_drawn_agent_row_cannot_focus_a_pane_that_lost_its_agent() {
+    let (mut state, remote) = state_with_scrollable_agents();
+    let hit = state
+        .drawn()
+        .agents()
+        .find(|hit| hit.location.endpoint == remote)
+        .expect("remote agent")
+        .clone();
+    let pane = hit.location.pane_id().expect("agent pane");
+    state.edit_endpoint_snapshot(&remote, |snapshot| {
+        snapshot.agents.retain(|agent| agent.pane_id != pane);
+    });
+    let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.rect.x + 2,
+        row: hit.rect.y,
+        modifiers: KeyModifiers::NONE,
+    })]);
+    assert!(outcome.actions.is_empty());
+    assert!(outcome.requests.is_empty());
+}
+
+#[test]
 fn local_agent_click_can_cancel_a_pending_remote_switch() {
     for reconnecting in [false, true] {
         let (mut state, remote) = state_with_scrollable_agents();

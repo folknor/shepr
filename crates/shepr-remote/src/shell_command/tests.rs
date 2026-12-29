@@ -79,7 +79,7 @@ fn remote_server_commands_name_no_session() {
         (RemoteCliCommand::ServerStatus, "status server --json"),
         (
             RemoteCliCommand::ServerStop {
-                expected_boot: "4242-1700000000",
+                expected_boot: &"4242-1700000000".parse().expect("boot"),
             },
             "stop --expect-boot 4242-1700000000",
         ),

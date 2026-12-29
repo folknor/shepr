@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,14 +12,37 @@ use crate::limits::{
     SSH_STDERR_CAPTURE_LIMIT, SSH_STDOUT_CAPTURE_LIMIT,
 };
 
-/// Reads a child pipe on its own thread. OpenSSH redirects the detached
-/// ControlPersist master's standard streams, and ProxyCommand stderr, to
-/// `/dev/null` unless debugging is enabled. An enabled user `LocalCommand` runs
-/// before that redirect, though, and a background descendant can retain these
-/// pipes. `finish` bounds the caller's wait and returns a partial capture, but
-/// cannot close a pipe held by that descendant, so its reader thread remains
-/// blocked until the inherited descriptor closes.
+/// SSH descendants may inherit either pipe. Check cancellation even while a
+/// descendant writes continuously, and bound idle cancellation by one poll.
+pub(crate) struct PipeReader<R> {
+    reader: R,
+    stop: Arc<AtomicBool>,
+}
+
+impl<R: Read + AsRawFd> Read for PipeReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while !self.stop.load(Ordering::Acquire) {
+            // This pipe has a single reader, so readiness lasts until our read.
+            if shepr_platform::poll_fd_readable(
+                self.reader.as_raw_fd(),
+                SSH_CHILD_PROCESS_POLL_INTERVAL,
+            )? {
+                return self.reader.read(buffer);
+            }
+        }
+        Ok(0)
+    }
+}
+
+impl<R> PipeReader<R> {
+    pub(crate) fn new(reader: R, stop: Arc<AtomicBool>) -> Self {
+        Self { reader, stop }
+    }
+}
+
 pub(crate) struct PipeCapture {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
     captured: Arc<Mutex<VecDeque<u8>>>,
     done: mpsc::Receiver<io::Result<()>>,
     context: Option<(u32, &'static str)>,
@@ -27,7 +51,7 @@ pub(crate) struct PipeCapture {
 impl PipeCapture {
     /// Keep the end of both streams. OpenSSH reports a refusal after any
     /// banner or setup warnings, even when those exceed the capture limit.
-    pub(crate) fn spawn_tail(reader: impl Read + Send + 'static, limit: usize) -> Self {
+    pub(crate) fn spawn_tail(reader: impl Read + AsRawFd + Send + 'static, limit: usize) -> Self {
         // Grows with the output: the stdout limit is 1 MiB and most commands
         // print a few lines, so reserving the limit up front would waste it.
         let captured = Arc::new(Mutex::new(VecDeque::new()));
@@ -35,14 +59,15 @@ impl PipeCapture {
         // limits-exempt: one-shot completion protocol; the reader sends exactly
         // one result and must never wait for its consumer to send it.
         let (done_tx, done) = mpsc::sync_channel(1);
-        thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = PipeReader::new(reader, Arc::clone(&stop));
+        let worker = thread::spawn(move || {
             let result = read_into(reader, &worker_captured, limit);
-            // The receiver is gone only when `finish` gave up on this reader after
-            // its grace, or the capture was dropped unfinished; either way nobody
-            // is left to want the result.
             drop(done_tx.send(result));
         });
         Self {
+            stop,
+            worker: Some(worker),
             captured,
             done,
             context: None,
@@ -54,9 +79,7 @@ impl PipeCapture {
         self
     }
 
-    /// Waits up to `grace` for the pipe to reach end of stream and returns what
-    /// was read. A background descendant that still holds the pipe is left to
-    /// finish on its own, and the partial capture is returned after the grace.
+    /// Allow a partial capture when descendants retain the write end.
     pub(crate) fn finish(self, grace: Duration) -> io::Result<Vec<u8>> {
         match self.done.recv_timeout(grace) {
             Ok(result) => result?,
@@ -73,6 +96,15 @@ impl PipeCapture {
         }
         let captured = self.captured.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(captured.iter().copied().collect())
+    }
+}
+
+impl Drop for PipeCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            drop(worker.join());
+        }
     }
 }
 
@@ -355,10 +387,34 @@ mod tests {
         );
     }
 
+    fn capture_bytes(input: &[u8], limit: usize) -> PipeCapture {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let capture = PipeCapture::spawn_tail(reader, limit);
+        writer.write_all(input).expect("write fixture");
+        capture
+    }
+
+    #[test]
+    fn abandoned_captures_close_the_reader_before_the_writer_exits() {
+        for finish in [true, false, true] {
+            let (reader, mut writer) = std::io::pipe().expect("pipe");
+            let capture = PipeCapture::spawn_tail(reader, SSH_STDERR_CAPTURE_LIMIT);
+            if finish {
+                capture.finish(Duration::ZERO).expect("partial capture");
+            } else {
+                drop(capture);
+            }
+            assert_eq!(
+                writer.write(b"x").expect_err("reader joined").kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
     #[test]
     fn capture_is_bounded() {
         let input = vec![b'x'; 64 * 1024];
-        let capture = PipeCapture::spawn_tail(io::Cursor::new(input), 16 * 1024);
+        let capture = capture_bytes(&input, 16 * 1024);
         let captured = capture
             .finish(Duration::from_secs(3))
             .expect("test precondition");
@@ -367,7 +423,7 @@ mod tests {
 
     #[test]
     fn tail_capture_keeps_the_newest_bytes_within_its_limit() {
-        let capture = PipeCapture::spawn_tail(io::Cursor::new(b"hello world".to_vec()), 5);
+        let capture = capture_bytes(b"hello world", 5);
         let captured = capture
             .finish(Duration::from_secs(3))
             .expect("test precondition");

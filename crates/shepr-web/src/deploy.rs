@@ -1,7 +1,7 @@
 //! The unsynced declaration selects the serving host. Restart only the web client.
 use crate::limits;
 use anyhow::{Context, Result, ensure};
-use axum::http::{HeaderMap, Uri};
+use axum::http::HeaderMap;
 use serde::Deserialize;
 use std::{io, net::SocketAddr, path::Path};
 use tokio::{
@@ -25,24 +25,28 @@ impl Declaration {
             d.listen.ip().is_loopback() && d.listen.port() != 0,
             "listen must be a fixed loopback address"
         );
-        let origin: Uri = d.origin.parse()?;
-        if d.origin == format!("http://{}", d.listen) {
+        let local = format!("http://{}", d.listen);
+        // Browsers leave the scheme's default port out.
+        let local = local.strip_suffix(":80").unwrap_or(&local);
+        if d.origin == local {
             ensure!(
                 d.owner.is_none(),
                 "local development origin takes no proxy identity"
             );
         } else {
             ensure!(
-                origin.scheme_str() == Some("https")
-                    && origin.authority().is_some_and(
-                        |a| !a.as_str().contains('@') && d.origin == format!("https://{a}")
-                    ),
-                "expected an HTTPS origin without path"
+                d.origin
+                    .strip_prefix("https://")
+                    .is_some_and(canonical_authority),
+                "expected the exact HTTPS origin a browser sends: a lowercase \
+                 host name, no path and no default port"
             );
             ensure!(
-                d.owner
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty() && s.trim() == s && s.is_ascii()),
+                d.owner.as_deref().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.trim() == s
+                        && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                }),
                 "set owner to the Serve login"
             );
         }
@@ -100,6 +104,30 @@ impl Declaration {
     }
 }
 
+/// Whether `authority` is spelled the way a browser sends it. The owner writes
+/// one DNS name by hand, so only that form is known here and no URL parser is
+/// needed: an address or an internationalized name is refused, never compared.
+fn canonical_authority(authority: &str) -> bool {
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) && host
+        // A numeric last label makes a browser read an IPv4 address.
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.starts_with(|c: char| c.is_ascii_lowercase()))
+        && port.is_none_or(|port| {
+            port.parse::<u16>()
+                .is_ok_and(|n| n != 0 && n != 443 && n.to_string() == port)
+        })
+}
+
 async fn probe(address: SocketAddr) -> Result<bool> {
     let mut stream = TcpStream::connect(address).await?;
     stream
@@ -125,6 +153,31 @@ fn matching(reply: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaration_matches_browser_serialization() {
+        let local = "listen='127.0.0.1:80'\norigin='http://127.0.0.1'";
+        assert!(Declaration::parse(local).is_ok());
+        assert!(Declaration::parse(&local.replace("1'", "1:80'")).is_err());
+        for host in [
+            "Box.test",
+            "box.test:443",
+            "box.test:08443",
+            "box.test:",
+            "box.test/",
+            "user@box.test",
+            "box..test",
+            "127.1",
+            "b\u{f8}x.test",
+            "",
+        ] {
+            let config = format!("listen='[::1]:80'\norigin='https://{host}'\nowner='login'");
+            assert!(Declaration::parse(&config).is_err());
+        }
+        let config = "listen='[::1]:80'\norigin='https://box.test:8443'\nowner='login'";
+        assert!(Declaration::parse(config).is_ok());
+        assert!(Declaration::parse(&config.replace("login", "a\tb")).is_err());
+    }
 
     #[test]
     fn only_a_missing_declaration_skips_deployment() {

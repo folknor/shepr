@@ -2,7 +2,6 @@ use super::HeadlessServer;
 use crate::app;
 use crate::limits::{SHUTDOWN_FLUSH_TIMEOUT, STOP_ANSWER_WAIT};
 use crate::server::outbox::ReleaseMode;
-use shepr_protocol::ServerMessage;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::debug;
@@ -410,8 +409,6 @@ impl HeadlessServer {
         self.reap_closed_clients();
         self.reject_late_client_connections().await;
 
-        let shutdown_msg = ServerMessage::server_shutdown();
-        self.send_to_all_clients(&shutdown_msg);
         self.queue_shutdown_flushes();
 
         // Close the request channel and answer what is left in it.
@@ -429,7 +426,7 @@ impl HeadlessServer {
         let flushes = self
             .clients
             .values()
-            .map(|client| client.outbox.flush_barrier())
+            .filter_map(|client| client.outbox.shutdown())
             .collect::<Vec<_>>();
         self.shutdown_flushes.extend(flushes);
     }
@@ -441,8 +438,8 @@ impl HeadlessServer {
         // headless-clock-sample-ok: the bound measures real socket flushes
         // from when this wait begins, not from the loop's earlier sample.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_FLUSH_TIMEOUT;
-        for flush in std::mem::take(&mut self.shutdown_flushes) {
-            match tokio::time::timeout_at(deadline, flush).await {
+        for mut closing in std::mem::take(&mut self.shutdown_flushes) {
+            match tokio::time::timeout_at(deadline, &mut closing.ack).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     debug!("client writer exited before acknowledging shutdown flush");

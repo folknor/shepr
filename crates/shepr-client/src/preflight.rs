@@ -1,7 +1,7 @@
 //! Shared admission and local restart policy. The host owns prompts and
 //! notices. Remote authentication uses shepr_remote's startup preflight.
 use shepr_launch::local_server::LaunchError;
-use shepr_launch::restart::{RestartDecision, RestartResult, StopOutcome};
+use shepr_launch::restart::{RestartDecision, RestartResult};
 use shepr_launch::status::RuntimeStatus;
 use shepr_launch::stop::ServerStopError;
 use std::io;
@@ -74,12 +74,7 @@ fn restart_local(
         decide,
         &mut probe,
         |status| !status.build_id.is_this_build(),
-        |status| match stop(&status.boot_id) {
-            Ok(()) => Ok(StopOutcome::Stopped),
-            Err(ServerStopError::NotRunning { .. }) => Ok(StopOutcome::NoServer),
-            Err(error) if error.is_boot_mismatch() => Ok(StopOutcome::BootChanged),
-            Err(error) => Err(error),
-        },
+        |status| ServerStopError::outcome(stop(&status.boot_id)),
     )
 }
 

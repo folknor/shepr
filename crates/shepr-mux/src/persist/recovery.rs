@@ -4,13 +4,16 @@
 //! writes it, and prunes old copies; the save sequence that calls it is in
 //! `writer`.
 
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::files;
 use super::schema::{DirectionSnapshot, LayoutSnapshot, SessionSnapshot};
-use crate::limits::{BACKUP_LIMIT, RECOVERY_SEQUENCE_LIMIT, SNAPSHOT_INTERVAL, SNAPSHOT_LIMIT};
+use crate::limits::{
+    BACKUP_LIMIT, MAX_SESSION_FILE_BYTES, RECOVERY_SEQUENCE_LIMIT, SNAPSHOT_INTERVAL,
+    SNAPSHOT_LIMIT,
+};
 
 /// Whether the source file must be copied before the writer replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +103,7 @@ impl SnapshotState {
             return Ok(());
         }
         let directory = files::snapshot_directory(path);
-        let existing = match recovery_files(&directory) {
+        let existing = match recovery_files(&directory, 1) {
             Ok(files) => files,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
@@ -327,7 +330,7 @@ pub(super) fn plan_snapshot(
                 // The file the writer last published is gone, so there is no
                 // layout on disk to preserve or to compare later.
                 Ok(false) => fingerprints.forget_current(),
-                Err(err) => fingerprints.report_failure(path, &err),
+                Err(err) => fingerprints.report_failure(path, &io::Error::other(err)),
             }
             SnapshotPlan::Skip
         }
@@ -377,7 +380,7 @@ fn preserve_snapshot_after_write(
 ) -> io::Result<()> {
     match snapshot_decision(path, None, now, fingerprints)? {
         SnapshotPlan::PreserveBeforeWrite => {
-            if preserve_existing_in(path, RecoveryKind::Snapshot, now)? {
+            if preserve_existing_in(path, RecoveryKind::Snapshot, now).map_err(io::Error::other)? {
                 fingerprints.copied(now);
             } else {
                 fingerprints.forget_current();
@@ -388,69 +391,98 @@ fn preserve_snapshot_after_write(
     Ok(())
 }
 
-/// Why the required first-save backup could not be made.
 #[derive(Debug)]
-pub(super) enum BackupError {
-    /// The current session file itself could not be opened. Retrying this
-    /// server's save loop cannot make the original readable.
-    SourceUnreadable(io::Error),
-    /// The source opened, but the recovery copy could not be published. This
-    /// can be a transient filesystem failure and keeps the ordinary retry path.
-    Io(io::Error),
+pub(super) struct BackupError {
+    pub(super) stage: &'static str,
+    pub(super) source: PathBuf,
+    pub(super) destination: PathBuf,
+    pub(super) cause: io::Error,
 }
 
-/// Copies the session file at `path` into the backup directory. `false` when
-/// there is no file to copy. A source-open failure is kept distinct because
-/// the writer must not replace that source without preserving it first.
+impl BackupError {
+    /// Whether retrying in this boot is pointless: the cause needs the
+    /// operator. Anything not known to be lasting is retried, because a retry
+    /// never touches the original, while a wrong block costs every save until
+    /// the next restart. Exhausted descriptors, for one, have no stable kind.
+    pub(super) fn is_lasting(&self) -> bool {
+        matches!(
+            self.cause.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::ReadOnlyFilesystem
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::IsADirectory
+                | io::ErrorKind::InvalidData
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::AlreadyExists
+                // This crate's own refusals, such as a source that is not a
+                // regular file.
+                | io::ErrorKind::Other
+        )
+    }
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "recovery copy failed at {} ({} to {}): {}",
+            self.stage,
+            self.source.display(),
+            self.destination.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for BackupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 pub(super) fn preserve_existing(path: &Path, now: SystemTime) -> Result<bool, BackupError> {
-    let mut source = match files::open_regular(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(BackupError::SourceUnreadable(err)),
-    };
-    preserve_opened_source(path, RecoveryKind::Backup, now, &mut source).map_err(BackupError::Io)
+    preserve_existing_in(path, RecoveryKind::Backup, now)
 }
 
 /// The bool is whether a session file existed to copy. The snapshot caller
 /// needs it to know whether the copy is now the newest snapshot, and the
 /// backup caller passes it on, so a named type would only rename it.
-fn preserve_existing_in(path: &Path, kind: RecoveryKind, now: SystemTime) -> io::Result<bool> {
-    // The source is opened once, through its type check, and the copy is read
-    // from this very descriptor: reopening the path could meet another object
-    // (a FIFO swapped in would block the copy). A session path that is not a
-    // regular file fails the preservation, and with it the save, with a
-    // message naming it.
-    let mut source = match files::open_regular(path) {
-        Ok(file) => file,
-        // Recheck on the next mutation until a fresh session is actually saved.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    preserve_opened_source(path, kind, now, &mut source)
-}
-
-fn preserve_opened_source(
+fn preserve_existing_in(
     path: &Path,
     kind: RecoveryKind,
     now: SystemTime,
-    source: &mut std::fs::File,
-) -> io::Result<bool> {
+) -> Result<bool, BackupError> {
     let directory = kind.directory(path);
+    let failure = |stage, cause| BackupError {
+        stage,
+        source: path.to_owned(),
+        destination: directory.clone(),
+        cause,
+    };
+    // Read through the descriptor that passed the regular-file check.
+    let mut source = match files::open_regular(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(failure("open", err)),
+    };
     let keep = kind.keep_limit();
-    shepr_platform::create_private_directory_all(&directory)?;
-    let older = recovery_files(&directory)?;
+    shepr_platform::create_private_directory_all(&directory)
+        .map_err(|err| failure("create directory", err))?;
+    let older = recovery_files(&directory, keep).map_err(|err| failure("scan directory", err))?;
     let timestamp_now = now
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     // Keep creation order even when the wall clock moves backwards.
     let timestamp = match older.last() {
-        Some((previous, _)) => timestamp_now.max(
-            previous
-                .timestamp
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("session recovery sequence exhausted"))?,
-        ),
+        Some((previous, _)) => {
+            timestamp_now.max(previous.timestamp.checked_add(1).ok_or_else(|| {
+                failure(
+                    "allocate",
+                    io::Error::other("session recovery sequence exhausted"),
+                )
+            })?)
+        }
         None => timestamp_now,
     };
     for sequence in 0..RECOVERY_SEQUENCE_LIMIT {
@@ -461,7 +493,7 @@ fn preserve_opened_source(
             }
             .file_name(),
         );
-        if backup.try_exists()? {
+        if backup.try_exists().map_err(|err| failure("stat", err))? {
             continue;
         }
 
@@ -472,27 +504,37 @@ fn preserve_opened_source(
         // already skips a taken name, so only a file appearing in between
         // (which the lease rules out) reaches it. A refused copy has read the
         // source, so every attempt starts from its beginning.
-        source.rewind()?;
-        match copy_recovery(source, &backup) {
+        source.rewind().map_err(|err| failure("rewind", err))?;
+        match copy_recovery(&mut source, &backup) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err((_, err)) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err((stage, err)) => {
+                return Err(BackupError {
+                    destination: backup,
+                    ..failure(stage, err)
+                });
+            }
         }
         // Persist owns the recovery event labels; publication returns I/O
         // errors without assigning them a session-level outcome.
         log_recovery_preserved(kind, path, &backup);
-        if let Err(err) = prune_recovery_copies(&older, keep) {
-            // The new copy is durable, so preserve it and let the caller
-            // complete its save or clear. The unloaded-session guard consumes
-            // this copy once, and snapshot saves use their normal cadence;
-            // either path retries pruning on a later preservation attempt.
-            log_recovery_prune_failure(kind, path, &directory, &err);
+        // A pruning failure cannot invalidate the durable copy.
+        if older.len() == keep {
+            prune_recovery_copies(
+                &directory,
+                older[0].0,
+                |file| std::fs::remove_file(file),
+                |err| log_recovery_prune_failure(kind, path, &directory, &err),
+            );
         }
         return Ok(true);
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate session recovery copy",
+    Err(failure(
+        "allocate",
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate session recovery copy",
+        ),
     ))
 }
 
@@ -526,66 +568,104 @@ fn log_recovery_prune_failure(kind: RecoveryKind, path: &Path, directory: &Path,
     }
 }
 
-fn copy_recovery(source: &mut impl io::Read, backup: &Path) -> io::Result<()> {
+fn copy_recovery(source: &mut impl Read, backup: &Path) -> Result<(), (&'static str, io::Error)> {
+    copy_with_limit(source, backup, MAX_SESSION_FILE_BYTES)
+}
+
+fn copy_with_limit(
+    source: &mut impl Read,
+    backup: &Path,
+    limit: usize,
+) -> Result<(), (&'static str, io::Error)> {
+    // Stage one extra byte to distinguish exact fit from a growing source.
+    let mut bounded = source.take((limit as u64).saturating_add(1));
+    let prepared = shepr_platform::publish_file::prepare_private(
+        backup,
+        &mut bounded,
+        0o600,
+        files::PublishTarget::CreateOnly,
+    )
+    .map_err(|err| ("stage copy", err))?;
+    if bounded.limit() == 0 {
+        return Err(("read", files::session_file_too_large(limit)));
+    }
     // The publish API shares the replacement outcome type with create-only
     // writes. Keep this check until that API exposes create-only success as
     // `()`: an unsynced copy must never count as a recovery point.
-    if let files::Published::NotDurable(err) =
-        files::publish_private_file(source, backup, files::PublishTarget::CreateOnly)?
-    {
+    let published = prepared.commit().map_err(|err| ("publish and sync", err))?;
+    if let files::Published::NotDurable(err) = published {
         files::remove_after_failed_publish(backup);
-        return Err(err);
+        return Err(("sync", err));
     }
     // The recovery directory may have just been created; its own entry must be
     // durable too, or the copy is not a recovery copy at all.
     let directory = files::containing_directory(backup);
     if let Err(err) = shepr_platform::sync_directory(files::containing_directory(directory)) {
         files::remove_after_failed_publish(backup);
-        return Err(err);
+        return Err(("sync", err));
     }
     Ok(())
 }
 
-fn recovery_files(directory: &Path) -> io::Result<Vec<(RecoveryKey, PathBuf)>> {
-    let mut files = Vec::new();
+fn visit_recovery_files(
+    directory: &Path,
+    mut visit: impl FnMut(RecoveryKey, PathBuf),
+) -> io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if entry.file_type()?.is_file()
             && let Some(key) = entry.file_name().to_str().and_then(RecoveryKey::parse)
         {
-            files.push((key, entry.path()));
+            visit(key, entry.path());
         }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn prune_recovery_copies(older: &[(RecoveryKey, PathBuf)], keep: usize) -> io::Result<()> {
-    // The new copy is durable before any of the previous copies are removed.
-    let mut remaining = older.len().saturating_sub(keep.saturating_sub(1));
-    let mut failure = None;
-    for (_, path) in older {
-        if remaining == 0 {
-            return Ok(());
-        }
-        match std::fs::remove_file(path) {
-            Ok(()) => remaining -= 1,
-            Err(err) => failure = Some(err),
-        }
-    }
-    if remaining > 0
-        && let Some(err) = failure
-    {
-        return Err(err);
     }
     Ok(())
+}
+
+fn recovery_files(directory: &Path, keep: usize) -> io::Result<Vec<(RecoveryKey, PathBuf)>> {
+    let mut newest = std::collections::BinaryHeap::new();
+    visit_recovery_files(directory, |key, path| {
+        newest.push(std::cmp::Reverse((key, path)));
+        if newest.len() > keep {
+            newest.pop();
+        }
+    })?;
+    Ok(newest
+        .into_sorted_vec()
+        .into_iter()
+        .rev()
+        .map(|item| item.0)
+        .collect())
+}
+
+// The new copy displaced the oldest of the previous top entries. Only
+// entries through that cutoff are expendable, even when a removal fails.
+fn prune_recovery_copies(
+    directory: &Path,
+    cutoff: RecoveryKey,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+    mut report: impl FnMut(io::Error),
+) {
+    let scan = visit_recovery_files(directory, |key, path| {
+        if key <= cutoff
+            && let Err(err) = remove(&path)
+        {
+            report(io::Error::new(
+                err.kind(),
+                format!("{}: {err}", path.display()),
+            ));
+        }
+    });
+    if let Err(err) = scan {
+        report(err);
+    }
 }
 
 /// The recovery copies of the layout in `directory`, oldest first, for tests
 /// that read what a save preserved.
 #[cfg(test)]
 pub(super) fn recovery_layouts_for_test(directory: &Path) -> io::Result<Vec<(u128, PathBuf)>> {
-    Ok(recovery_files(directory)?
+    Ok(recovery_files(directory, usize::MAX)?
         .into_iter()
         .map(|(key, path)| (key.timestamp, path))
         .collect())
@@ -662,14 +742,43 @@ mod tests {
             sequence: 0,
         };
         let locked = directory.join(first.file_name());
-        std::fs::create_dir(&locked).expect("test precondition");
+        std::fs::write(&locked, b"old").expect("first");
         let removable = directory.join(second.file_name());
-        std::fs::write(&removable, b"old").expect("test precondition");
-        let older = [(first, locked.clone()), (second, removable.clone())];
-        assert!(prune_recovery_copies(&older, 2).is_ok());
+        std::fs::write(&removable, b"old").expect("second");
+        let newest = directory.join(recovery_filename(3, 0));
+        std::fs::write(&newest, b"new").expect("third");
+        let retained = recovery_files(directory, 2).expect("scan");
+        assert_eq!(retained.len(), 2);
+        let mut errors = Vec::new();
+        prune_recovery_copies(
+            directory,
+            retained[0].0,
+            |path| {
+                if path == locked {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                std::fs::remove_file(path)
+            },
+            |err| errors.push(err.to_string()),
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains(first.file_name().as_str()));
         assert!(locked.try_exists().expect("test stat"));
         assert!(!removable.try_exists().expect("test stat"));
-        assert!(prune_recovery_copies(&[(first, locked)], 1).is_err());
+        assert!(newest.try_exists().expect("test stat"));
+    }
+
+    #[test]
+    fn recovery_requires_eof_within_the_limit() {
+        let scratch = shepr_test_support::ScratchDir::new("bounded-copy");
+        let backup = scratch.path().join(recovery_filename(1, 0));
+        let mut growing = io::repeat(0);
+        copy_with_limit(&mut growing, &backup, 4).expect_err("growing source");
+        assert!(!backup.try_exists().expect("test stat"));
+        copy_with_limit(&mut &b"12345"[..], &backup, 4).expect_err("oversized source");
+        assert!(!backup.try_exists().expect("test stat"));
+        copy_with_limit(&mut &b"1234"[..], &backup, 4).expect("exact fit");
+        assert_eq!(std::fs::read(backup).expect("copy"), b"1234");
     }
 
     #[test]
@@ -724,7 +833,7 @@ mod tests {
             "an unwound copy removes its staging file"
         );
         assert!(
-            recovery_files(directory)
+            recovery_files(directory, usize::MAX)
                 .expect("test precondition")
                 .is_empty()
         );

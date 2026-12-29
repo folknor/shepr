@@ -58,8 +58,11 @@ pub(crate) const SERVER_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(10
 pub(crate) const SSH_CHILD_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Bytes retained from SSH stdout. Discovery and status output are small; the
-/// cap allows banners and structured results while bounding remote output.
-pub(crate) const SSH_STDOUT_CAPTURE_LIMIT: usize = 1024 * 1024;
+/// cap allows banners and structured results while bounding remote output. The
+/// largest result is a drive read, whose reply came in as one API request, so
+/// this leaves room for the rest of the report around a reply of that size.
+pub(crate) const SSH_STDOUT_CAPTURE_LIMIT: usize =
+    shepr_protocol::MAX_INITIAL_REQUEST_BYTES + 64 * 1024;
 
 /// Bytes retained from SSH stderr. The cap is enough for useful SSH
 /// diagnostics while bounding untrusted remote error output.

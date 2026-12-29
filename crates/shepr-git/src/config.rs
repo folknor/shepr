@@ -166,7 +166,6 @@ fn config_deps(
                 arguments: ["config", "--includes", "--null", "--show-origin", "--list"]
                     .map(str::to_owned)
                     .to_vec(),
-                output: String::from_utf8_lossy(&output).into_owned(),
             });
         };
         let path = origin.strip_prefix(b"file:").map(|origin| {
@@ -253,7 +252,6 @@ fn branch_config(
             return Err(GitReadError::InvalidOutput {
                 cwd: info.repo_root.clone(),
                 arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                output: line.to_owned(),
             });
         };
         if upstream.is_empty() {
@@ -263,7 +261,6 @@ fn branch_config(
             return Err(GitReadError::InvalidOutput {
                 cwd: info.repo_root.clone(),
                 arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                output: line.to_owned(),
             });
         };
         let (Some(full_ref), Some(merge_ref)) =
@@ -272,7 +269,6 @@ fn branch_config(
             return Err(GitReadError::InvalidOutput {
                 cwd: info.repo_root.clone(),
                 arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                output: line.to_owned(),
             });
         };
         return Ok(Some(BranchConfig {

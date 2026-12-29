@@ -1,6 +1,6 @@
 use crate::endpoint::ClientEndpointId;
 use crate::limits::WORKSPACE_HIGHLIGHT_TIMEOUT;
-use crate::shell::endpoints::{ClientShellEndpoint, MachineAction};
+use crate::shell::endpoints::{ClientShellEndpoint, MachineAction, MachineState};
 use crate::shell::ledger::Ticket;
 use crate::shell::navigation::location::{Location, LocationTarget, PinnedLocation};
 use crate::shell::state::{ClientShellAction, ClientShellMode};
@@ -153,18 +153,27 @@ impl ClientShellState {
     }
 
     /// Whether `target` still names something navigate mode can act on: a workspace, or
-    /// an agent's pane, of the snapshot it was pinned from on a usable endpoint, or a
-    /// configured machine's entry while it offers an action.
+    /// an agent's pane or a machine from the same usable connection, or a
+    /// configured machine's entry while it offers the same action.
     pub(in crate::shell) fn navigation_target_valid(&self, target: &PinnedLocation) -> bool {
         if target.is_machine_entry() {
-            return self
-                .machine_entry_action(&target.location.endpoint)
-                .is_some();
+            return self.machine_entry_action(&target.location.endpoint) == target.action;
         }
+        self.sidebar_target_valid(target) && self.endpoint_usable(&target.location.endpoint)
+    }
+
+    /// A click can also cancel a pending switch by picking a dimmed Local row.
+    pub(in crate::shell) fn sidebar_target_valid(&self, target: &PinnedLocation) -> bool {
         let (Some(boot), Some(generation)) = (target.boot_id(), target.generation()) else {
             return false;
         };
-        let Some(snapshot) = self.target_snapshot(&target.location.endpoint, boot, generation)
+        let Some(snapshot) = self
+            .endpoints
+            .iter()
+            .find(|entry| entry.endpoint_id == target.location.endpoint)
+            .filter(|entry| entry.snapshot_generation() == Some(generation))
+            .and_then(ClientShellEndpoint::listed_snapshot)
+            .filter(|snapshot| &snapshot.boot_id == boot)
         else {
             return false;
         };
@@ -173,7 +182,9 @@ impl ClientShellState {
                 snapshot.workspaces.iter().any(|w| w.workspace_id == id)
             }
             LocationTarget::Pane(id) => snapshot.agents.iter().any(|agent| agent.pane_id == id),
-            LocationTarget::Machine => false,
+            LocationTarget::Machine => self
+                .machine_entry_action(&target.location.endpoint)
+                .is_none(),
         }
     }
 
@@ -215,11 +226,11 @@ impl ClientShellState {
         self.endpoints
             .iter()
             .flat_map(|endpoint| {
-                if endpoint
-                    .machine_entry()
-                    .is_some_and(|entry| entry.state.action().is_some())
-                {
-                    vec![PinnedLocation::machine_entry(endpoint.endpoint_id.clone())]
+                if let Some(action) = endpoint.machine_state().and_then(MachineState::action) {
+                    vec![PinnedLocation::machine_entry(
+                        endpoint.endpoint_id.clone(),
+                        action,
+                    )]
                 } else {
                     workspace_navigation_targets(std::slice::from_ref(endpoint))
                 }
@@ -238,7 +249,11 @@ impl ClientShellState {
         else {
             return;
         };
-        if self.navigation_target_valid(selected) {
+        // A replacement offer at the same row needs a fresh selection.
+        if self
+            .machine_entry_action(&selected.location.endpoint)
+            .is_some()
+        {
             return;
         }
         let next = self.navigate_list_targets().into_iter().next();
@@ -419,7 +434,8 @@ impl ClientShellState {
         if target.is_machine_entry() {
             // Activated while still in navigate mode, so a Restart question that is
             // cancelled returns to it.
-            let activated = self.activate_machine_entry(&target.location.endpoint, outcome);
+            let activated = self.navigation_target_valid(&target)
+                && self.activate_machine_entry(&target.location.endpoint, outcome);
             self.mode.set(ClientShellMode::Terminal);
             if !activated {
                 self.receive_endpoint_unavailable(&EndpointNotice::new(

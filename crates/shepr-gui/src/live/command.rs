@@ -165,7 +165,9 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
     };
     let changed = match tool {
         LayoutTool::Inspect => {
-            let (target, skipped) = files.undo_target();
+            let (target, skipped) = files
+                .undo_target()
+                .unwrap_or_else(|error| (None, vec![error.to_string()]));
             let previous = target.map(|text| revision(&Ok(Some(text))));
             let previous_error = (!skipped.is_empty()).then(|| skipped.join("\n"));
             return Ok(serde_json::json!({

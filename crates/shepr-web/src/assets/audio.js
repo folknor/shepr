@@ -69,7 +69,9 @@ export function microphone(send, notify, changed) {
     if (data === null) {
       if (!r.stopping || !capturing(r)) return cancel('Audio interrupted.');
       release(r);
-      timeout(r, 60000);
+      // The service allows a minute plus twice the length of the recording,
+      // final_wait in shepr-voice. Wait a little longer, to hear its answer.
+      timeout(r, 65000 + r.samples / 8);
       if (!send({type:'stop', id:r.id, count:r.count})) cancel('Recording disconnected.');
       return;
     }

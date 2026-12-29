@@ -12,6 +12,7 @@ pub mod scrollback;
 pub mod shell;
 pub mod shell_quote;
 pub mod socket_path;
+pub mod text_position;
 
 pub mod workspace_label;
 

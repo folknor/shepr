@@ -981,7 +981,7 @@ impl ClientShellState {
                     .abs_diff(press.start_column)
                     .max(mouse.row.abs_diff(press.start_row));
                 if delta >= 1 {
-                    let source_workspace_id = press.location.workspace_id();
+                    let source_workspace_id = press.target.location.workspace_id();
                     let draggable = self.endpoint_workspace_is_draggable(press);
                     if draggable
                         && let Some(source_workspace_id) = source_workspace_id
@@ -1410,18 +1410,20 @@ impl ClientShellState {
                     self.persist_chrome_preferences(outcome);
                     return;
                 }
-                let workspace_press = self
+                if let Some(hit) = self
                     .presentation
                     .shown()
                     .workspaces()
                     .find(|hit| crate::shell::input::hit_test::contains(hit.rect, point))
-                    .map(|hit| ClientWorkspacePress {
-                        location: hit.location.clone(),
-                        start_column: mouse.column,
-                        start_row: mouse.row,
-                    });
-                if let Some(workspace_press) = workspace_press {
-                    self.pointer.workspace_press = Some(workspace_press);
+                {
+                    self.pointer.workspace_press =
+                        self.shown_sidebar_target(&hit.location).map(|target| {
+                            ClientWorkspacePress {
+                                target,
+                                start_column: mouse.column,
+                                start_row: mouse.row,
+                            }
+                        });
                     return;
                 }
                 if self.handle_endpoint_agent_click(point, outcome) {

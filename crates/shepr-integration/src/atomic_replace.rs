@@ -53,9 +53,12 @@ impl AtomicReplace {
                 existing: shepr_platform::publish_file::PublishTarget::ReplaceExisting,
                 mode: 0o666,
             },
-        )?;
+        )
+        .map_err(InstallError::at("stage", target))?;
         if matches!(policy, PermissionPolicy::ManagedAsset { executable: true }) {
-            prepared.set_mode(0o755)?;
+            prepared
+                .set_mode(0o755)
+                .map_err(InstallError::at("set permissions on", target))?;
         }
         Ok(Self {
             target: target.to_path_buf(),
@@ -67,7 +70,7 @@ impl AtomicReplace {
         self.prepared
             .commit()
             .map(|_| ())
-            .map_err(InstallError::from)
+            .map_err(InstallError::at("publish", &self.target))
     }
 
     pub(super) fn commit_after(
@@ -75,10 +78,7 @@ impl AtomicReplace {
         before_publish: impl FnOnce(&Path) -> InstallResult<()>,
     ) -> InstallResult<()> {
         before_publish(&self.target)?;
-        self.prepared
-            .commit()
-            .map(|_| ())
-            .map_err(InstallError::from)
+        self.commit()
     }
 }
 

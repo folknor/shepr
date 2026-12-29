@@ -29,67 +29,6 @@ about a running deploy. shepr-remote/src/server_lifecycle.rs drops it, so
 A server started over SSH drops its ready notice. shepr-remote/src/host.rs
 cannot print it into the preamble, and there is no other channel to the client.
 
-## NET-015 - A lost stop answer counts as an accepted stop
-
-**Hygiene hunt, client-remote.**
-
-- **Stop loses the distinction between acknowledgement and a lost answer.** L/stop.rs
-  send_stop_request maps a legacy ok, completed success, EmptyResponse and post-connect peer
-  loss or timeout to Accepted(None). A later disappearance yields success even when the save
-  result disappeared with the connection. ServerUnavailable instead becomes FinalSaveUnreported.
-  The comment explicitly accepts uncertainty about delivery. That does not establish a
-  successful save. The promise in reference/session-save-shutdown.md that the answer always
-  reaches the client also overlooks busy retries consuming the same request deadline before
-  acceptance. Preserve the legacy acknowledgement, distinguish lost answers, return the observed
-  shutdown and save evidence separately, and test busy until near deadline, then late save
-  failure, EOF and disappearance. Update the existing empty-response fixture to pin the intended
-  uncertainty.
-
-**Design hunt, client-remote.**
-
-*Stop evidence and failure classification should survive transport*
-
-High confidence. L/stop.rs send_stop_request uses Accepted(None) for a confirmed clean save, an older bare ok, an empty response and certain transport failures. Accepted(Some(String)) means a reported save failure. FinalSaveUnreported is separate. Keep the decision to wait after ambiguous delivery, but represent acknowledgement, save evidence and observed shutdown separately. That permits accurate timeout wording without changing the older ok contract.
-
-C/preflight.rs restart_local and src/cli/error.rs CliError::exit_code separately classify NotRunning and is_boot_mismatch. They agree and correctly preserve top-level final-save errors. R/server_lifecycle.rs decodes the two special exits, but a save failure, a missing report and any other ordinary nonzero exit become command_failed. R/fleet.rs maps StopOutcome to MachineStop, then src/cli/stop.rs maps it to HostStop. Give L/stop.rs one conversion to a conditional stop result with the full error on failure. Use that at both local boundaries, retain ServerStopExit as the process encoding and carry StopOutcome through fleet. For matched builds add a machine-readable failure detail to the private stop exchange if the client needs to distinguish save failure from transport loss. Retain generic failure for older commands. Never turn a nested changed occupant into permission to proceed after a failed save.
-
-## NET-016 - A stop checks this caller's lease even for another socket
-
-**Hygiene hunt, client-remote.**
-
-- **The lease checked on stop is assumed to belong to the selected socket.** L/stop.rs
-  stop_active_server_with_timeout always supplies paths.data_dir_lease_path(), including for an
-  explicit override. P/address.rs knows only the socket. A server started with a different state
-  root can be gone while an unrelated local daemon still holds this caller's lease. The command
-  then reports a lease problem on the wrong server. Conditional on different roots. Encode
-  whether the lease is known for this address, and test an overridden listener with a separately
-  held local lease. Preserve the ordinary runtime shutdown ordering.
-
-## NET-017 - The stop request type allows a restart without a boot
-
-**Hygiene hunt, client-remote.**
-
-- **The stop request type permits an unbound restart.** L/stop.rs server_stop_request accepts
-  StopOrigin and Option<&BootId> independently. StartupRestart plus None falls through to
-  ordinary server_stop(None). Current callers supply Some. Encode StartupRestart(&BootId) in the
-  origin and remove the permissive arm. R/args.rs ServerStop also weakens the validated BootId
-  to &str. Keep the type to serialization. Exhaustive matching and argv round trips can enforce
-  both.
-
-## NET-018 - Detached pipe readers can outlive their command
-
-**Hygiene hunt, client-remote.**
-
-- **Bounded retention does not bound readers.** R/process.rs PipeCapture::spawn_tail detaches a
-  blocking thread. finish returns a snapshot after PIPE_DRAIN_GRACE while read_into can keep a
-  pipe, thread and buffer forever. R/bridge.rs BridgeDownload::finish explicitly detaches on the
-  same condition. R/machine_ssh.rs wait_for_server skips finish entirely on success and
-  cancellation. A configured helper that repeatedly leaves descriptors open accumulates
-  resources across retries. The existing process test kills its own descendant after proving the
-  call returned. Use pollable pipes with a cancellation wake and join the workers. Assert live
-  reader and descriptor counts return to baseline before the fixture holder exits, across
-  repeated attempts.
-
 ## NET-019 - Retry budgets leave out cleanup time
 
 **Hygiene hunt, client-remote.**

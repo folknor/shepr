@@ -1043,8 +1043,7 @@ mod tests {
             let query = shepr_protocol::names::Query {
                 id: id as u64,
                 context: shepr_protocol::names::Context::Host,
-                operation: shepr_protocol::names::Operation::Index {
-                    offset: 0,
+                operation: shepr_protocol::names::Operation::Vocabulary {
                     vocabulary_bytes: 128,
                 },
             };

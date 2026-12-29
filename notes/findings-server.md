@@ -18,6 +18,20 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## SRV-056 - Failed client handshakes log at a noisy level
+
+A handshake that fails is now logged as a warning. A client of another build that
+keeps retrying can fill the log with it. Log ordinary refusals quietly and keep
+warnings for resource failures. Found by reading, not observed.
+
+## SRV-010 - A full control lane can still cut off a shutdown notice
+
+Shutdown now ends each connection with one terminal barrier under the shared
+deadline (shepr-server/src/server/outbox.rs, headless/lifecycle.rs). The control
+lane itself has no room reserved for it, so a client whose lane is full at that
+moment is closed without the notice and without replies that were accepted
+earlier. Reserving capacity changes the admission policy.
+
 ## SRV-002 - A profile start can run after its caller gave up
 
 A drive start that waits for its profile lookup launches when the lookup
@@ -50,104 +64,6 @@ workspace. It can draw at the configured headless dimensions with no cell
 size until navigation resizes it, rewrapping output. A screen flip or other
 geometry settlement can mask this. Choose initial geometry for a new hidden
 workspace using the presenter rule before spawning, for both launch paths.
-
-## SRV-008 - A client can be accepted before its connection is ready
-
-**Hygiene hunt, server-core.**
-
-* In server/client_transport.rs, handle_client_handshake writes Accepted
-  before resetting the timeout, cloning two sockets and starting a writer
-  with std::thread::spawn. File descriptor exhaustion gives the peer an
-  unexplained disconnect after acceptance. Thread creation failure panics
-  in the connection thread. I did not establish a process abort. The
-  integration worker in server/headless/bootstrap.rs already handles
-  Builder::spawn failure. Prepare resources before the positive response,
-  make writer creation fallible, and have one guard close the socket on
-  every exit including unwinding. Inject clone and spawn failures and
-  assert no acceptance, no leaked slot and an identified connection error.
-  A text rule can forbid bare thread::spawn outside tests.
-
-## SRV-009 - Closing connections can linger past the shutdown flush
-
-**Hygiene hunt, server-core.**
-
-* The reader owns the API ConnectionSlot in ClientTransportHandler::serve.
-  The independent writer owns an Arc to OutboxQueue. ClientRegistry in
-  server/clients.rs knows this distinction in remove_client, which explicitly
-  closes the outbox, but clear just drops senders. During shutdown
-  server/headless/lifecycle.rs clears clients before awaiting barriers.
-  A reader already blocked on the next frame still holds ControlSender.
-  After flushing, OutboxQueue::recv in server/outbox.rs can wait for that
-  sender while the reader waits for a peer that never closes. A queued
-  render can even leave after the shutdown notice because a barrier only
-  covers control. The one-second wait bounds the loop's wait, not connection
-  lifetime during an arbitrarily long final save. The unregistered path
-  in server/headless.rs also drops the outbox after retaining just the ack.
-  Keep a closing connection with the shutdown handle and slot until flush
-  or deadline, discard pending render on entry and shut down both directions
-  on exit. Test a peer that reads the notice and keeps its write half open
-  while retirement is held. Check EOF, both workers and slot return.
-
-## SRV-010 - Shutdown refusals and flushes have several versions
-
-**Hygiene hunt, server-core.**
-
-* Shutdown has three versions of the same operation. Compare
-  client_transport::send_shutdown_to_unregistered_client (try_recv, real
-  sleeps, silent timeout), HeadlessServer::send_shutdown_to_unregistered_client
-  and lifecycle::{queue_shutdown_flushes,await_shutdown_flushes} (async,
-  shared deadline, warning without client id). limits.rs sets two distinct
-  one-second flush values and a 5 ms poll. A late endpoint refusal in
-  headless.rs or headless/endpoint_requests.rs can add a barrier per request
-  before the final barrier, spending control slots. ReleaseMode::Shutdown
-  changes held replies to fail-closed admission when the ordinary lane
-  would wait. A full lane can erase earlier accepted replies and the
-  notice on close. Use one identified terminal batch and one barrier per
-  connection with a reserved shutdown budget, an explicit overflow outcome
-  and sync/async wait adapters. Exercise both adapters with a tiny full
-  queue and a supplied deadline, including cancelled acknowledgements.
-
-**Design hunt, server-core.**
-
-*Shutdown has three dispatchers for late client events*
-
-High confidence in the duplication. server/headless.rs::run handles a stop
-after next_loop_event by prechecking a dequeued endpoint request and
-separately saving a late ShellConnected. handle_server_event does a similar
-match when begin_request_dispatch refuses. reject_late_client_connections
-matches both again during channel drain. Only the last path explicitly
-routes a refusal to an unregistered outbox. The first two normally see
-registered requests because a reader sends its connect first. I did not
-find a reachable lost refusal from that difference.
-
-Use one closing dispatcher with the registry and pending connections in
-scope for both the selected event and the drain. Queue refusals in order,
-then the notice and one control barrier per outbox. Currently
-reject_endpoint_request_for_shutdown in server/headless/endpoint_requests.rs
-releases replies for *every* client and queues a barrier for the one client
-per refusal. reject_unregistered_endpoint_request_for_shutdown also queues
-per refusal. complete_shutdown in server/headless/lifecycle.rs adds the
-final barriers. Flushes themselves consume control items in send_flush.
-Earlier barriers add queue pressure and cannot certify the final notice.
-Keep the bounded transport-thread wait for a connection never handed to
-the loop, and the one shared shutdown deadline. Test a partially occupied
-lane with several late requests, including a connect still in the channel.
-
-## SRV-011 - A closed client queue does not say why
-
-**Hygiene hunt, server-core.**
-
-* OutboxQueue::send_control, send_flush and try_send_control_within_budget
-  close on different combinations of item and byte exhaustion without
-  recording which budget was hit. ClientOutbox::admission does warn on
-  held-reply overflow but lacks client id, as does encode_message_or_close.
-  The writer records its actual write error only at debug. The loop
-  reaping a closed queue cannot recover the reason. Pass ClientId at
-  construction and require a typed first close cause with outstanding,
-  attempted and permitted sizes. Log once there, distinguish ordinary
-  departure from resource refusal, and test simultaneous close paths with
-  captured structured fields. scripts/check_structured_logs.py enforces
-  event spelling and error keys, not this information.
 
 ## SRV-012 - Client queue accounting is a convention
 

@@ -369,33 +369,26 @@ impl PaneReadEffects {
 
     /// The timer's half of the runtime tick: flush an expired update, queue
     /// its replies at one point in the reply order (taken before the core
-    /// lock, as the reader does), then apply its effects with no lock held.
+    /// lock, as the reader does), publish immediate effects in that order
+    /// and run deferred work after unlocking.
     pub(super) fn flush_expired_synchronized_output(&self) {
-        let mut tick_result: Option<ProcessBytesResult> = None;
-        let mut deferred_ticket = None;
-        let mut tick = || match self.terminal.tick((self.now)()) {
-            Ok(mut result) => {
-                deferred_ticket = self.reserve_deferred(&result);
-                let replies = std::mem::take(&mut result.terminal_responses);
-                tick_result = Some(Ok(result));
-                replies
-            }
-            Err(poisoned) => {
-                tick_result = Some(Err(poisoned));
-                Vec::new()
-            }
+        let mut deferred = None;
+        let mut tick = || {
+            // The actor reports a poisoned core even on idle polls.
+            let Ok(mut result) = self.terminal.tick((self.now)()) else {
+                return Vec::new();
+            };
+            let ticket = self.reserve_deferred(&result);
+            let replies = std::mem::take(&mut result.terminal_responses);
+            deferred = self.apply_immediate(result, ticket);
+            replies
         };
         match &self.timer_writer {
             TimerReplyRoute::Actor(writer) => writer.write_terminal_responses(tick),
             // Flush tests have no PTY to answer; the frame still flushes.
             TimerReplyRoute::NoActor => drop(tick()),
         }
-        let Some(Ok(result)) = tick_result else {
-            // The PTY actor checks the poisoned core on every loop, including
-            // idle polls, and reports that exit through its broken-core path.
-            return;
-        };
-        if let Some(deferred) = self.apply_immediate(result, deferred_ticket) {
+        if let Some(deferred) = deferred {
             self.apply_deferred(deferred);
         }
     }

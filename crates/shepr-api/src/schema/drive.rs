@@ -42,7 +42,42 @@ pub struct DriveObservation {
     pub offer: String,
     pub seq: u64,
     pub reply: Option<String>,
+    /// The turn had a reply that was too large to report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_omitted: bool,
     pub receipt: Option<String>,
+}
+
+impl DriveObservation {
+    /// The Claude listener uses a random token. Codex queue also accepts
+    /// names, so require the exact UUIDv7 spelling emitted by notify.
+    pub fn valid_identity(&self) -> bool {
+        if self.seq == 0 || self.offer.len() != 32 || !self.offer.bytes().all(lower_hex) {
+            return false;
+        }
+        match self.source.as_str() {
+            "shepr:claude" => !self.session.trim().is_empty(),
+            "shepr:codex" => {
+                let thread = self.session.as_bytes();
+                thread.len() == 36
+                    && thread.iter().enumerate().all(|(i, &byte)| match i {
+                        8 | 13 | 18 | 23 => byte == b'-',
+                        _ => lower_hex(byte),
+                    })
+                    && uuid_v7(thread[14], thread[19])
+                    && uuid_v7(self.offer.as_bytes()[12], self.offer.as_bytes()[16])
+            }
+            _ => false,
+        }
+    }
+}
+
+fn lower_hex(byte: u8) -> bool {
+    byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')
+}
+
+fn uuid_v7(version: u8, variant: u8) -> bool {
+    version == b'7' && matches!(variant, b'8' | b'9' | b'a' | b'b')
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +98,9 @@ pub struct DriveStatus {
     pub acceptance: Acceptance,
     /// Last completed assistant text on read, possibly stale. Sends omit it.
     pub last_reply: Option<String>,
+    /// The last turn had a reply that was too large to keep.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_omitted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +217,18 @@ mod tests {
             "origin":"opaque-origin", "offer":"opaque-offer",
             "submission":"opaque-submission", "last_reply":"opaque-reply"
         }}));
+    }
+
+    #[test]
+    fn an_omitted_reply_is_named_only_when_there_was_one() {
+        let mut wire = serde_json::json!({
+            "pane_id":"w1:p1", "source":"shepr:claude", "session":"s",
+            "offer":"o", "seq":1, "reply":null, "receipt":null
+        });
+        let parse = |wire| serde_json::from_value::<DriveObservation>(wire).expect("report");
+        assert!(!parse(wire.clone()).reply_omitted);
+        wire["reply_omitted"] = true.into();
+        assert!(parse(wire).reply_omitted);
     }
 
     #[test]

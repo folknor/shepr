@@ -1,8 +1,8 @@
 use std::io::Write;
 
 use shepr_launch::invocation::{FLAG_ALL, FLAG_EXPECT_BOOT, option_name_from_flag};
+use shepr_launch::restart::StopOutcome;
 use shepr_launch::stop::ServerStopError;
-use shepr_remote::fleet::MachineStop;
 
 /// `shepr stop`: stops the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,19 +103,16 @@ fn with_notice<T>(
 /// How one host came out of `stop --all`.
 #[derive(Debug)]
 enum HostStop {
-    Stopped,
-    NotRunning,
-    /// Another server replaced the observed one and was left running.
-    Replaced,
+    Done(StopOutcome),
     Failed(String),
 }
 
 impl HostStop {
     fn label(&self) -> String {
         match self {
-            Self::Stopped => "stopped".to_owned(),
-            Self::NotRunning => "not running".to_owned(),
-            Self::Replaced => {
+            Self::Done(StopOutcome::Stopped) => "stopped".to_owned(),
+            Self::Done(StopOutcome::NoServer) => "not running".to_owned(),
+            Self::Done(StopOutcome::BootChanged) => {
                 "replaced by another server while stopping; that one was left running".to_owned()
             }
             Self::Failed(reason) => reason.clone(),
@@ -124,7 +121,10 @@ impl HostStop {
 
     /// Whether stopping this host completed without an outstanding problem.
     fn completed_cleanly(&self) -> bool {
-        matches!(self, Self::Stopped | Self::NotRunning)
+        matches!(
+            self,
+            Self::Done(StopOutcome::Stopped | StopOutcome::NoServer)
+        )
     }
 }
 
@@ -138,9 +138,7 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
     let fleet = super::fleet::load(paths)?;
     let remote = shepr_remote::fleet::on_every_machine(&fleet.machines, |machine| {
         match shepr_remote::fleet::stop_machine(paths, machine) {
-            Ok(MachineStop::Stopped) => HostStop::Stopped,
-            Ok(MachineStop::NotRunning) => HostStop::NotRunning,
-            Ok(MachineStop::Replaced) => HostStop::Replaced,
+            Ok(outcome) => HostStop::Done(outcome),
             Err(error) => HostStop::Failed(super::fleet::failure_label(&error)),
         }
     });
@@ -194,16 +192,13 @@ fn write_rows(rows: &str) -> super::CliResult<()> {
 }
 
 fn local_stop(paths: &shepr_paths::AppPaths) -> HostStop {
-    match shepr_launch::stop::stop_active_server(paths, None) {
-        Ok(_) => HostStop::Stopped,
+    match ServerStopError::outcome(shepr_launch::stop::stop_active_server(paths, None)) {
+        Ok(outcome) => HostStop::Done(outcome),
         Err(error) => local_stop_error(error),
     }
 }
 
 fn local_stop_error(error: ServerStopError) -> HostStop {
-    if error.is_not_running() {
-        return HostStop::NotRunning;
-    }
     match error {
         ServerStopError::FinalSaveFailed {
             message,
@@ -232,8 +227,8 @@ mod tests {
         std::os::unix::fs::symlink("missing", master.join("deploy-test.running")).expect("link");
         assert!(running_deploy(&master).is_err());
         let broken: &mut [u8] = &mut [];
-        let (result, warning) = with_notice(&paths, broken, || HostStop::Stopped);
-        assert!(matches!(result, HostStop::Stopped));
+        let (result, warning) = with_notice(&paths, broken, || 7);
+        assert_eq!(result, 7);
         assert!(warning.is_err());
     }
 
@@ -258,11 +253,11 @@ mod tests {
 
     #[test]
     fn only_hosts_left_without_a_server_count_as_done() {
-        assert!(HostStop::Stopped.completed_cleanly());
-        assert!(HostStop::NotRunning.completed_cleanly());
-        assert!(!HostStop::Replaced.completed_cleanly());
+        assert!(HostStop::Done(StopOutcome::Stopped).completed_cleanly());
+        assert!(HostStop::Done(StopOutcome::NoServer).completed_cleanly());
+        assert!(!HostStop::Done(StopOutcome::BootChanged).completed_cleanly());
         assert!(!HostStop::Failed("unreachable: timed out".into()).completed_cleanly());
-        assert_eq!(HostStop::NotRunning.label(), "not running");
+        assert_eq!(HostStop::Done(StopOutcome::NoServer).label(), "not running");
     }
 
     #[test]

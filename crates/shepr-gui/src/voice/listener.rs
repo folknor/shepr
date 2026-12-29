@@ -9,6 +9,8 @@ use shepr_voice::{
 use std::{io, path::Path, sync::mpsc, thread};
 use tokio::sync::mpsc as queue;
 
+use crate::limits;
+
 pub(super) const WHEN: [&str; 3] = [
     "Always",
     "While something can be stopped",
@@ -168,7 +170,6 @@ struct Run {
     id: u64,
     life: Arc<Control>,
     tx: mpsc::Sender<Command>,
-    thread: Option<thread::JoinHandle<()>>,
     lease: Option<Arc<FlockLock>>,
     choices: Choices,
     busy_pending: usize,
@@ -176,14 +177,12 @@ struct Run {
 impl Drop for Run {
     fn drop(&mut self) {
         self.life.cancel();
-        if let Some(t) = self.thread.take() {
-            drop(t.join());
-        }
     }
 }
 enum Signal {
     Ready(Voice, bool, Option<f32>),
     Audio(Event),
+    Level(tokio::sync::watch::Receiver<(Option<Arc<Control>>, f32)>),
     Failed(String),
 }
 type Message = (u64, Signal);
@@ -208,6 +207,9 @@ pub(super) struct Listener {
     next: u64,
     run: Option<Run>,
     pending: Option<Run>,
+    /// This window's own lease. A stopped run holds it until its thread has
+    /// ended, and must not read as another window meanwhile.
+    lease: std::sync::Weak<FlockLock>,
     events: Option<queue::UnboundedSender<Message>>,
     busy: Work,
     pub error: String,
@@ -396,13 +398,11 @@ impl Desktop {
             return;
         }
         let lease = if on {
-            match l
-                .run
-                .as_ref()
-                .and_then(|r| r.lease.clone())
-                .map_or_else(lock, Ok)
-            {
-                Ok(f) => Some(f),
+            match l.lease.upgrade().map_or_else(lock, Ok) {
+                Ok(f) => {
+                    l.lease = Arc::downgrade(&f);
+                    Some(f)
+                }
                 Err(e) => {
                     l.error = e;
                     return;
@@ -423,21 +423,36 @@ impl Desktop {
         let c = choices.clone();
         let busy = l.busy();
         let engine = v.worker.prepare(c.model.clone());
-        let thread = thread::spawn(move || {
+        // The thread owns the lease through decoder and phrase worker joins.
+        // Dropping the GUI handle revokes its id without waiting for IO.
+        let stream_lease = lease.clone();
+        let _listener = thread::spawn(move || {
+            let _lease = stream_lease;
             let publish = |msg| {
                 drop(events.send((id, msg)));
             };
             let setup = || -> Result<(), String> {
-                let voice = engine
-                    .recv()
-                    .map_err(|_| "Speech worker stopped.")?
-                    .map_err(|e|{
-                        let why=if e.contains("silero_vad"){"Silero is missing or damaged. Run python3 reference/voice/install.py vad."}
-                        else if e.contains("unsupported")||e.contains("SHA-256"){"The file is damaged or is not a supported NbAiLab q5_0 model."}
-                        else if e.contains("No such file"){"The file is missing."}
-                        else{"Check that the file is readable and there is enough memory."};
-                        format!("Cannot load {}. {why} Kept the previous model.",c.model)
-                    })?;
+                let device = &c.device.source;
+                let voice = loop {
+                    if lifetime.cancelled() {
+                        return Ok(());
+                    }
+                    match engine.recv_timeout(limits::SPEECH_SETUP_POLL) {
+                        Ok(Ok(voice)) => break voice,
+                        Ok(Err(error)) => {
+                            worker::failure(device, "load models", &error.cause);
+                            return Err(error.advice);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            worker::failure(device, "load models", "speech worker stopped");
+                            return Err("Speech worker stopped.".into());
+                        }
+                    }
+                };
+                if lifetime.cancelled() {
+                    return Ok(());
+                }
                 if !on {
                     publish(Signal::Ready(voice, false, None));
                     return Ok(());
@@ -445,32 +460,65 @@ impl Desktop {
                 let wake = if c.word.is_empty() {
                     None
                 } else {
-                    let path = worker::root()?.join("wake_word").join(&c.word);
+                    let root = worker::root().inspect_err(|error| {
+                        worker::failure(device, "locate wake word", error);
+                    })?;
+                    let path = root.join("wake_word").join(&c.word);
                     Some(
                         Wake::load(
                             &path,
                             Probability::new(f32::from(c.cutoff) / 100.),
                             manifest,
                         )
-                        .map_err(|e| format!("Cannot load {}. {e:#}", c.word))?,
+                        .map_err(|e| {
+                            worker::failure(device, "load wake word", &format!("{e:#}"));
+                            format!(
+                                "Cannot load {}. Check the wake networks and manifest.",
+                                c.word
+                            )
+                        })?,
                     )
                 };
+                if lifetime.cancelled() {
+                    return Ok(());
+                }
                 let threshold = wake.as_ref().and_then(|w| match w.threshold {
                     ThresholdSource::Manifest(p) => Some(p.get()),
                     _ => None,
                 });
                 let listener =
                     Listening::new(voice.clone(), c.language(), wake, phrases(&c.rows)?, busy)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| {
+                            worker::failure(device, "prepare listener", &format!("{e:#}"));
+                            "Cannot prepare speech detection."
+                        })?;
+                // Keep one outstanding room heartbeat, including while idle.
+                // Never coalesce actions or completions.
+                let (levels, _) = tokio::sync::watch::channel((None, 0_f32));
                 listener
                     .run(&c.device.source, &lifetime, &rx, |e| match e {
                         Event::Ready { fallback } => {
                             publish(Signal::Ready(voice.clone(), fallback, threshold));
                         }
+                        Event::Fault(step, cause) => worker::failure(device, step, &cause),
+                        Event::Level(control, value) => {
+                            drop(levels.send_replace((control, value)));
+                            if levels.receiver_count() == 0 {
+                                publish(Signal::Level(levels.subscribe()));
+                            }
+                        }
+                        // The run error below includes this step and its source.
+                        Event::MicrophoneLost(_) => {}
                         other => publish(Signal::Audio(other)),
                     })
-                    .map_err(|_| {
-                        "Listening stopped. Check the microphone and try again.".to_owned()
+                    .map_err(|error| {
+                        if let Some(step) = error.downcast_ref::<shepr_voice::MicrophoneStep>() {
+                            worker::failure(device, &step.to_string(), &format!("{error:#}"));
+                            format!("Microphone failure ({step}). Check the microphone and retry.")
+                        } else {
+                            worker::failure(device, "listener", &format!("{error:#}"));
+                            "Speech processing stopped. Check speech settings.".to_owned()
+                        }
                     })
             };
             if let Err(e) = setup() {
@@ -481,26 +529,38 @@ impl Desktop {
             id,
             life,
             tx,
-            thread: Some(thread),
             lease,
             room: Room::default(),
             busy_pending: 0,
             choices,
         });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(limits::SPEECH_SETUP).await;
+            drop(this.update(cx, |d, cx| {
+                let listener = &mut d.voice.listener;
+                if let Some(run) = listener.pending.take_if(|run| run.id == id) {
+                    worker::failure(&run.choices.device.source, "prepare listener", "timed out");
+                    listener.error = "Speech setup timed out. Retry in Settings.".into();
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
     }
 
     pub(super) fn off(&mut self, cx: &mut Context<'_, Self>) {
-        self.stop_listener(cx);
+        self.stop_listener(true, cx);
         self.voice.listener.remember(false);
     }
-    fn stop_listener(&mut self, cx: &mut Context<'_, Self>) {
+    fn stop_listener(&mut self, discard_completed: bool, cx: &mut Context<'_, Self>) {
         let v = &mut self.voice;
-        for r in v.listener.run.iter().chain(&v.listener.pending) {
-            r.life.cancel();
-        }
         v.listener.pending = None;
         if v.listener.run.take().is_some() {
-            v.interrupted();
+            if discard_completed {
+                v.interrupted();
+            } else {
+                v.interrupt_capture();
+            }
             v.recording = None;
             v.text.clear();
             v.listener.levels = None;
@@ -522,9 +582,30 @@ impl Desktop {
         // painted decision becomes a destination without another render. Follow
         // both at the pace of the microphone, or every wake until the next
         // render would be refused as meant for an earlier display.
-        if matches!(msg, Signal::Audio(Event::Level(_))) {
+        if let Signal::Level(levels) = &msg {
+            if self
+                .voice
+                .listener
+                .run
+                .as_ref()
+                .is_none_or(|run| run.id != id)
+            {
+                return;
+            }
             self.sync_prompt(cx);
             self.sync_room();
+            let (control, value) = &*levels.borrow();
+            if let Some(control) = control
+                && self
+                    .voice
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(&r.control, control))
+                && let Some(history) = &self.voice.listener.levels
+            {
+                worker::level_history(history, *value);
+            }
+            return;
         }
         let work = self.work();
         let popup = self.popup_open();
@@ -561,12 +642,15 @@ impl Desktop {
                     if changed {
                         v.save_choices();
                     }
-                    if mic || language {
-                        self.remember_voice(mic, cx);
+                    if mic {
+                        self.remember_voice(true, cx);
+                    }
+                    if language {
+                        self.remember_voice(false, cx);
                     }
                 }
                 Signal::Failed(error) => v.listener.error = error,
-                Signal::Audio(_) => {
+                Signal::Audio(_) | Signal::Level(_) => {
                     v.listener.pending = Some(run);
                     return;
                 }
@@ -579,13 +663,12 @@ impl Desktop {
         }
         let e = match msg {
             Signal::Failed(error) => {
-                self.stop_listener(cx);
-                self.voice.listener.error = error;
-                self.voice
-                    .notify_briefly("Listening stopped. Check microphone in Settings.", cx);
+                self.stop_listener(false, cx);
+                self.voice.listener.error = error.clone();
+                self.voice.notify_briefly(error, cx);
                 return;
             }
-            Signal::Ready(..) => return,
+            Signal::Ready(..) | Signal::Level(_) => return,
             Signal::Audio(e) => e,
         };
         // A previous final may arrive after a new wake or press. Never
@@ -675,14 +758,6 @@ impl Desktop {
                 {
                     control.cancel();
                 }
-            }
-            Event::Level(level) => {
-                if v.recording.is_some()
-                    && let Some(levels) = &v.listener.levels
-                {
-                    worker::level_history(levels, level);
-                }
-                return;
             }
             Event::Progress(control, p) if same(&control) => {
                 if matches!(p, Progress::Finalizing) {
@@ -856,6 +931,36 @@ mod tests {
         for bad in ["0", "-1", "2", "null", "false", "[]"] {
             assert!(manifest(format!(r#"{{"probability_cutoff":{bad}}}"#).as_bytes()).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_setup_retires_before_the_lease_is_released() -> Result<(), String> {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("XDG_STATE_HOME", env.path().join("state"));
+        let (tx, _commands) = mpsc::channel();
+        let life = Arc::new(Control::default());
+        let lease = lock()?;
+        let stream = Arc::clone(&lease);
+        let mut listener = Listener {
+            pending: Some(Run {
+                room: Room::default(),
+                id: 1,
+                life: Arc::clone(&life),
+                tx,
+                lease: Some(lease),
+                choices: Choices::load(&mut Vec::new()),
+                busy_pending: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(listener.loading() && !listener.active());
+        assert!(listener.open());
+        drop(listener.pending.take());
+        assert!(life.cancelled());
+        assert!(lock().is_err());
+        drop(stream);
+        drop(lock()?);
         Ok(())
     }
 

@@ -1189,7 +1189,7 @@ mod tests {
             shepr_core::geometry::PaneGeometry::cells_only(20, 5),
             shepr_core::scrollback::ScrollbackBudget::new(0),
         )));
-        let (events, _events_rx) = mpsc::channel(8);
+        let (events, mut events_rx) = mpsc::channel(8);
         let effects = Arc::new(PaneReadEffects {
             pane_id,
             terminal: Arc::clone(&terminal),
@@ -1210,7 +1210,7 @@ mod tests {
             now: Arc::new(std::time::Instant::now),
         });
 
-        let begin = terminal.process_pty_bytes(pane_id, b"\x1b[?2026hframe");
+        let begin = terminal.process_pty_bytes(pane_id, b"\x1b[?2026hframe\x1b]52;c;aGk=\x07");
         let RenderRequest::After(delay) = begin.render_request else {
             panic!("the open update has a flush deadline");
         };
@@ -1235,6 +1235,25 @@ mod tests {
             Some(2)
         );
         assert!(effects.render_dirty.is_pending());
+
+        // The render notification can wake us during the timer callback.
+        // Wait for its copy before checking the next ordinary read.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), events_rx.recv())
+            .await
+            .expect("timer copy")
+            .expect("event");
+        let next = terminal.process_pty_bytes(pane_id, b"\x1b]52;c;Ynll\x07");
+        assert!(effects.apply_immediate(next, None).is_none());
+        let second = events_rx.try_recv().expect("reader copy");
+        for (message, expected) in [(first, b"hi".as_slice()), (second, b"bye".as_slice())] {
+            let crate::events::AppEvent::Runtime { event, .. } = message else {
+                panic!("expected runtime event");
+            };
+            let crate::events::RuntimeEvent::ClipboardWrite { content } = *event else {
+                panic!("expected clipboard write");
+            };
+            assert_eq!(content, expected);
+        }
     }
 
     /// Returns once `count` tickets are parked in `apply`. The count is

@@ -17,6 +17,7 @@ pub(super) fn now() -> Option<u64> {
 
 // Separate log rows never move the public revision or split action/report pairs.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Session {
     pub id: Option<String>,
     pub reply: Option<u64>,
@@ -26,7 +27,7 @@ pub(super) struct Session {
 
 #[derive(Default)]
 struct Thread {
-    offsets: Vec<u64>,
+    offsets: Vec<(u64, usize)>,
     session: Session,
     start: usize,
     recovering: bool,
@@ -40,22 +41,186 @@ struct Thread {
     attempts: usize,
 }
 
-// Older held orders have no snapshot. Treat their readings as unknown.
-fn decode(line: &[u8]) -> io::Result<(Option<u64>, Event, Vec<Account>)> {
-    #[derive(serde::Deserialize)]
-    struct Row(Option<u64>, Event, #[serde(default)] Vec<Account>);
-    let Row(time, event, accounts) = serde_json::from_slice(line)?;
-    Ok((time, event, accounts))
+// The string header, tuple events and bare checkpoints are part of the
+// retained transcript. Keep their shapes distinct from versioned commits.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Record {
+    Header(String),
+    Row(Option<u64>, Event, #[serde(default)] Vec<Account>),
+    Checkpoint(Session),
+    Commit { transition_v1: Transition },
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transition {
+    events: Vec<(Option<u64>, Event)>,
+    session: Option<Update>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) enum Update {
+    Model(Session),
+    Stop(Session),
+}
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+impl Record {
+    fn event(self, index: usize) -> io::Result<Event> {
+        match self {
+            Self::Row(_, event, _) if index == 0 => Ok(event),
+            Self::Commit { transition_v1 } => transition_v1
+                .events
+                .into_iter()
+                .nth(index)
+                .map(|(_, event)| event)
+                .ok_or_else(invalid),
+            _ => Err(invalid()),
+        }
+    }
 }
 
 impl Thread {
+    // Refuse only what cannot be read back. The conversation spans builds, so
+    // a rule that holds for new records is not grounds to lose an old file.
+    // Cursors and session ids only shape the next model call. A bad one costs
+    // some context, which is less than the whole transcript.
+    fn restore(&mut self, offset: u64, record: Record) -> io::Result<()> {
+        match record {
+            Record::Header(_) => return Err(invalid()),
+            // A bare checkpoint can precede its answer by one.
+            Record::Checkpoint(session) => self.resume(session, self.offsets.len() + 1),
+            Record::Row(time, event, accounts) => {
+                if matches!(event, Event::Held { .. }) {
+                    self.snapshot = accounts;
+                }
+                self.push((offset, 0), time, event);
+            }
+            Record::Commit { mut transition_v1 } => {
+                if transition_v1.events.is_empty() {
+                    return Err(invalid());
+                }
+                let mut lost = false;
+                if let Some(Update::Model(session) | Update::Stop(session)) =
+                    &mut transition_v1.session
+                {
+                    session.cursor = self.offsets.len();
+                    lost = Self::drop_unusable_id(session);
+                }
+                self.apply(offset, transition_v1);
+                self.recovering |= lost;
+            }
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self, mut session: Session, limit: usize) {
+        session.cursor = session.cursor.clamp(self.start, limit);
+        let lost = Self::drop_unusable_id(&mut session);
+        self.checkpoint(session);
+        self.recovering = lost;
+    }
+
+    /// Whether the session named an id that must not reach a command line. The
+    /// next order then starts a fresh one with a recap, as after a lost session.
+    fn drop_unusable_id(session: &mut Session) -> bool {
+        session
+            .id
+            .take_if(|id| !super::process::valid_session(id))
+            .is_some()
+    }
+
+    fn validate(&self, session: &Session, limit: usize) -> io::Result<()> {
+        if session.cursor < self.start
+            || session.cursor > limit
+            || session
+                .id
+                .as_deref()
+                .is_some_and(|id| !super::process::valid_session(id))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// The shapes this build writes, checked before they are written.
+    fn check(&self, transition: &Transition) -> io::Result<()> {
+        let Some((_, last)) = transition.events.last() else {
+            return Err(invalid());
+        };
+        let prefix = &transition.events[..transition.events.len() - 1];
+        let valid = match prefix {
+            [] => transition.session.is_some(),
+            [(_, Event::Continued | Event::NewSession)] => {
+                transition.session.is_none()
+                    && matches!(last, Event::Owner { text } if self.held.as_ref() == Some(text))
+            }
+            [(_, Event::Compacted)] => true,
+            [(_, Event::Advisory { .. })]
+            | [(_, Event::Compacted), (_, Event::Advisory { .. })] => {
+                matches!(last, Event::Approval { .. } | Event::Running { .. })
+            }
+            _ => false,
+        };
+        if !valid
+            || matches!(
+                last,
+                Event::Held { .. } | Event::Continued | Event::NewSession
+            )
+        {
+            return Err(invalid());
+        }
+        if let Some(Update::Model(session) | Update::Stop(session)) = &transition.session
+            && session.cursor != self.offsets.len()
+        {
+            return Err(invalid());
+        }
+        match &transition.session {
+            Some(Update::Stop(session)) => {
+                if !prefix.is_empty() || !matches!(last, Event::Answer { .. }) {
+                    return Err(invalid());
+                }
+                self.validate(session, self.offsets.len())?;
+            }
+            Some(Update::Model(session)) => self.validate(session, self.offsets.len())?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, offset: u64, transition: Transition) {
+        if let Some(update) = transition.session {
+            let session = match update {
+                Update::Model(mut session) => {
+                    // The model has seen its own compaction and answer. An
+                    // advisory staged before its proposal is still news to it.
+                    session.cursor += transition
+                        .events
+                        .iter()
+                        .filter(|(_, e)| matches!(e, Event::Compacted | Event::Answer { .. }))
+                        .count();
+                    session
+                }
+                Update::Stop(session) => session,
+            };
+            self.checkpoint(session);
+        }
+        for (index, (time, event)) in transition.events.into_iter().enumerate() {
+            self.push((offset, index), time, event);
+        }
+    }
+
     fn checkpoint(&mut self, session: Session) {
         self.session = session;
         self.continued = None;
         self.recovering = false;
     }
 
-    fn push(&mut self, offset: u64, time: Option<u64>, event: Event) {
+    fn push(&mut self, offset: (u64, usize), time: Option<u64>, event: Event) {
         match event {
             Event::Owner { .. } => {
                 self.continued = None;
@@ -93,6 +258,7 @@ pub(super) struct History {
     file: File,
     id: String,
     thread: Thread,
+    pending: Transition,
 }
 
 impl History {
@@ -106,7 +272,7 @@ impl History {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        let file = File::options().read(true).append(true).open(path)?;
+        let file = File::options().read(true).append(true).open(&path)?;
         let mut id = String::new();
         let mut thread = Thread::default();
         let mut reader = BufReader::new(&file);
@@ -119,24 +285,51 @@ impl History {
                 break;
             }
             if !line.ends_with(b"\n") {
+                shepr_platform::structured_log!(
+                    WARN, event = persist.master, outcome = Dropped,
+                    path = %path.display(), offset = offset, "discarding unfinished Master record"
+                );
                 file.set_len(offset)?;
+                file.sync_data()?;
                 break;
             }
-            if line.starts_with(b"\"") {
-                id = serde_json::from_slice(&line)?;
-                thread = Thread::default();
-            } else if line.starts_with(b"{") {
-                thread.checkpoint(serde_json::from_slice(&line)?);
-            } else {
-                let (time, event, accounts) = decode(&line)?;
-                if matches!(event, Event::Held { .. }) {
-                    thread.snapshot = accounts;
-                }
-                thread.push(offset, time, event);
+            let result = serde_json::from_slice::<Record>(&line)
+                .map_err(|_| invalid())
+                .and_then(|record| {
+                    if offset == 0 {
+                        let Record::Header(header) = record else {
+                            return Err(invalid());
+                        };
+                        let token = header.strip_prefix("master-").ok_or_else(invalid)?;
+                        if token.len() != 16 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(invalid());
+                        }
+                        id = header;
+                        Ok(())
+                    } else {
+                        thread.restore(offset, record)
+                    }
+                });
+            if result.is_err() {
+                shepr_platform::structured_log!(
+                    ERROR, event = persist.master, outcome = Error,
+                    path = %path.display(), offset = offset, "invalid Master journal record"
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unreadable record at byte {offset} of {}", path.display()),
+                ));
             }
             offset += size as u64;
         }
-        let mut history = Self { file, thread, id };
+        // Never skip a restart fault when the answer itself was torn.
+        thread.session.cursor = thread.session.cursor.min(thread.offsets.len());
+        let mut history = Self {
+            file,
+            thread,
+            id,
+            pending: Transition::default(),
+        };
         if history.id.is_empty() {
             let id = format!("master-{:016x}", shepr_platform::unpredictable_token()?);
             history.append(serde_json::to_vec(&id)?)?;
@@ -165,15 +358,20 @@ impl History {
         Ok(history)
     }
 
-    pub(super) fn owners(&self, after: usize, before: usize) -> Vec<usize> {
+    pub(super) fn owners(&self, after: usize, before: usize) -> io::Result<Vec<usize>> {
+        if after > before || before > self.thread.offsets.len() {
+            return Err(invalid());
+        }
         let rows = &self.thread.owners;
         let start = rows.partition_point(|i| *i < after);
         let end = rows.partition_point(|i| *i < before);
-        rows[start..end].to_vec()
+        Ok(rows[start..end].to_vec())
     }
 
-    pub(super) fn times(&self, end: usize, count: usize) -> Vec<Option<u64>> {
-        self.thread.times[end - count..end].to_vec()
+    pub(super) fn times(&self, end: usize, count: usize) -> io::Result<Vec<Option<u64>>> {
+        let start = end.checked_sub(count).ok_or_else(invalid)?;
+        let times = self.thread.times.get(start..end).ok_or_else(invalid)?;
+        Ok(times.to_vec())
     }
 
     pub(super) fn attempts(&self) -> usize {
@@ -191,8 +389,23 @@ impl History {
     }
     pub(super) fn record(&mut self, event: Event) -> io::Result<()> {
         let time = now();
+        if self.pending.session.is_some() || !self.pending.events.is_empty() {
+            let mut transition = std::mem::take(&mut self.pending);
+            transition.events.push((time, event));
+            #[derive(serde::Serialize)]
+            struct Commit {
+                transition_v1: Transition,
+            }
+            self.thread.check(&transition)?;
+            let commit = Commit {
+                transition_v1: transition,
+            };
+            let offset = self.append(serde_json::to_vec(&commit)?)?;
+            self.thread.apply(offset, commit.transition_v1);
+            return Ok(());
+        }
         let offset = self.append(serde_json::to_vec(&(time, &event))?)?;
-        self.thread.push(offset, time, event);
+        self.thread.push((offset, 0), time, event);
         Ok(())
     }
     pub(super) fn hold(&mut self, text: String, accounts: Vec<Account>) -> io::Result<()> {
@@ -200,7 +413,7 @@ impl History {
         let event = Event::Held { text };
         let offset = self.append(serde_json::to_vec(&(time, &event, &accounts))?)?;
         self.thread.snapshot = accounts;
-        self.thread.push(offset, time, event);
+        self.thread.push((offset, 0), time, event);
         Ok(())
     }
 
@@ -231,18 +444,19 @@ impl History {
         Ok(offset)
     }
 
-    fn read(file: &mut File, offset: u64) -> io::Result<(Event, usize)> {
+    fn read(file: &mut File, (offset, index): (u64, usize)) -> io::Result<(Event, usize)> {
         file.seek(SeekFrom::Start(offset))?;
         let mut line = Vec::new();
         let size = BufReader::new(file).read_until(b'\n', &mut line)?;
-        let (_, event, _) = decode(&line)?;
+        let event = serde_json::from_slice::<Record>(&line)?.event(index)?;
         Ok((event, size))
     }
 
     pub(super) fn page(&mut self, after: usize, draft: String) -> io::Result<Page> {
         let mut events = Vec::new();
         let mut bytes = 0;
-        for offset in &self.thread.offsets[after..] {
+        let offsets = self.thread.offsets.get(after..).ok_or_else(invalid)?;
+        for offset in offsets {
             let (event, size) = Self::read(&mut self.file, *offset)?;
             events.push(event);
             bytes += size;
@@ -252,7 +466,7 @@ impl History {
         }
         Ok(Page {
             conversation: self.summary(),
-            times: self.times(after + events.len(), events.len()),
+            times: self.times(after + events.len(), events.len())?,
             events,
             draft,
         })
@@ -298,16 +512,20 @@ impl History {
                         now.saturating_sub(then) >= u64::from(minutes) * 60
                     })))
     }
-    pub(super) fn checkpoint(&mut self, session: Session) -> io::Result<()> {
-        self.append(serde_json::to_vec(&session)?)?;
-        self.thread.checkpoint(session);
-        Ok(())
+    // Prefixes have no public revision until record syncs the decision.
+    pub(super) fn stage(&mut self, event: Event) {
+        self.pending.events.push((now(), event));
+    }
+
+    pub(super) fn stage_session(&mut self, update: Update) {
+        self.pending.session = Some(update);
     }
 
     pub(super) fn recent(&mut self, before: usize, count: usize) -> io::Result<Vec<Event>> {
         let mut events = Vec::new();
         let mut bytes = 0;
-        for offset in self.thread.offsets[..before].iter().rev().take(count) {
+        let offsets = self.thread.offsets.get(..before).ok_or_else(invalid)?;
+        for offset in offsets.iter().rev().take(count) {
             let (event, size) = Self::read(&mut self.file, *offset)?;
             if bytes + size > MASTER_CONTEXT && !events.is_empty() {
                 break;
@@ -317,5 +535,15 @@ impl History {
         }
         events.reverse();
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+impl History {
+    /// The bare checkpoint row that earlier builds wrote.
+    pub(super) fn checkpoint(&mut self, session: Session) -> io::Result<()> {
+        self.append(serde_json::to_vec(&session)?)?;
+        self.thread.checkpoint(session);
+        Ok(())
     }
 }

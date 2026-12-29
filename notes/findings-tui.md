@@ -18,6 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## TUI-057 - Navigate mode jumps to the top when a machine's action changes
+
+If the action offered by a machine changes while it is selected in Navigate
+mode, the selection is no longer valid and the next arrow key starts again from
+the top of the list. Enter correctly refuses. Keep the position. Found by
+reading, not observed.
+
 ## TUI-038 - Saving sidebar preferences blocks the input loop
 
 shepr-client/src/shell/sidebar/preferences.rs saves on the input and timer path,
@@ -25,14 +32,6 @@ including the wait for the directory lock, so a stalled state mount freezes the
 TUI. Startup can stall on it as well. Moving saves off that path needs ordered
 submission and completion in shell/state.rs and the client loop. Stalled saves,
 short writes and failed cleanup have no regression coverage.
-
-## TUI-056 - A reopened rename editor can take input meant for the previous one
-
-Native window input in shepr-client/src/shell/window.rs checks the subject of
-the displayed panel, and confirmations and the navigator also carry an identity
-per opening. The rename editor does not. Closing it and reopening it for the
-same target reuses the subject, so input queued for the earlier editor can
-still reach the new one. Found by reading, not observed.
 
 ## TUI-011 - A sidebar line with no tokens still takes a row
 
@@ -399,17 +398,6 @@ Use an exhaustive command classification and typed delivery outcomes for unsent,
   The poisoned RwLock also logs every failed publish but silently maps a failed
   read to missing pixels. Use one poison policy and test a single diagnostic.
 
-## TUI-032 - The window keeps an old mouse capture setting
-
-**Hygiene hunt, tui-shell.**
-
-* client_loop/window.rs Host::effect ignores Clear, leaving capture_active at
-  the last endpoint's setting. dispatch and split_cursor still read it.
-  terminal_host.rs clear_endpoint_host_effects resets the TUI to its preference.
-  HubEffect::ClearHostEffects in client_loop/mod.rs is issued on retirement or
-  loss. Reset native capture to mouse_capture too. Test mouse_capture=false
-  after retiring a mouse-reporting application before the next mode arrives.
-
 ## TUI-033 - Failed host mode changes share one tracker and lack a retry time
 
 **Hygiene hunt, tui-shell.**
@@ -574,21 +562,6 @@ terminal_setup.rs HostMouseMode and HostMouseInputProbe split the applied shepr_
   priority and workspace attention ordering in status.rs is explicitly
   intentional. I found no independent defect in conditional sidebar token
   evaluation, scroll-lane ticket handling or the list reveal calculations.
-
-## TUI-046 - Sidebar and navigator clicks lack the evidence Master clicks carry
-
-**Design hunt, tui-shell.**
-
-*Give sidebar and navigator actions the evidence already used beside Master*
-
-High confidence. There are three representations of a live connection in the shell and some paths carry none.
-
-- shell/navigation/location.rs uses Location plus optional SnapshotIdentity in PinnedLocation. shell/window.rs uses WindowTarget. shell/master/pointer.rs uses a Connection tuple, looks up the connection that produced the committed row, and revalidates on release. shell/view/mod.rs compose_frame populates connections only for Master. Ordinary resolve_frame in shell/view/resolve.rs leaves them empty.
-- Ordinary WorkspaceHit and AgentHit carry Location. shell/input/mouse.rs copies that into ClientWorkspacePress in shell/input/pointer.rs. shell/navigation/endpoint_navigation.rs finish_endpoint_workspace_press and handle_endpoint_agent_click call focus_or_activate, which checks endpoint selectability. An inactive machine can reboot between press and release without resetting the presented endpoint in shell/transitions.rs. The release can refer to a reused workspace ID. Even a same-boot reconnect would cancel the equivalent Master click, as shell/master/tests.rs a_reconnect_between_press_and_release_cancels_the_click demonstrates.
-- shell/navigation/workspace_navigation.rs navigation_target_valid checks boot, generation and membership for Navigate. shell/overlays/navigator.rs on_mouse takes a Location from committed rows. Its on_key resolves Enter against newly generated rows, including the fallback to row zero in shell/navigation/aggregate_navigation.rs navigator_selected_index if the selection vanished. shell/overlays/mod.rs OpenTarget then resolves a machine's action afresh. The fallback is useful for drawing a replacement selection but can execute it before it was drawn.
-- MachineEntryHit reduces the displayed offer to actionable in shell/sidebar/layout.rs. handle_machine_entry_click and handle_endpoint_machine_click look up today's action. PinnedLocation::machine_entry and navigation_target_valid require only that some action exists. A formerly passive machine header can now trigger Connect, or a Retry can turn into Connect. WindowAction::Machine checks the specific action. WindowButton's Choice::Go holds an optional WindowTarget, so two offline offers both have None.
-
-Move WindowTarget into shared session vocabulary as a connection identity issued from an online snapshot. Use a separate machine offer containing endpoint and MachineAction. Attach these to the resolved row or share one compact table per frame. Resolve a painted choice against current availability once at activation. Distinguish an agent pane from an arbitrary navigator pane when checking membership. Keep the local reconnect pick and passive status rows explicit. Keep the remote conditional stop check too. shepr-remote/src/server_lifecycle.rs probes and stops by the boot it observes during Restart. That protects the interval after that probe. The confirmation in shell/overlays/confirm_restart.rs currently knows only the endpoint and label.
 
 ## TUI-049 - Scroll targets are recomputed at four sites without a correction limit
 

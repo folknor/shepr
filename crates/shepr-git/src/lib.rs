@@ -150,7 +150,6 @@ pub enum GitReadError {
         cwd: PathBuf,
         arguments: Vec<String>,
         status: Option<i32>,
-        stderr: String,
     },
     /// The Git child could not be polled, waited for, or killed.
     Process { cwd: PathBuf, reason: GitIoError },
@@ -163,7 +162,6 @@ pub enum GitReadError {
     InvalidOutput {
         cwd: PathBuf,
         arguments: Vec<String>,
-        output: String,
     },
     /// Git's config environment is refused, incomplete, or invalid.
     ConfigEnvironment { error: GitConfigEnvironmentError },
@@ -195,12 +193,10 @@ impl std::fmt::Display for GitReadError {
                 cwd,
                 arguments,
                 status,
-                stderr,
             } => write!(
                 formatter,
-                "git {arguments:?} failed in {} with status {status:?}: {}",
-                cwd.display(),
-                stderr.trim()
+                "git {arguments:?} failed in {} with status {status:?}",
+                cwd.display()
             ),
             Self::Process { cwd, reason } => {
                 write!(
@@ -214,13 +210,9 @@ impl std::fmt::Display for GitReadError {
                 "git {arguments:?} returned non-UTF-8 output in {}",
                 cwd.display()
             ),
-            Self::InvalidOutput {
-                cwd,
-                arguments,
-                output,
-            } => write!(
+            Self::InvalidOutput { cwd, arguments } => write!(
                 formatter,
-                "git {arguments:?} returned unexpected output in {}: {output:?}",
+                "git {arguments:?} returned unexpected output in {}",
                 cwd.display()
             ),
             Self::ConfigEnvironment { error } => {

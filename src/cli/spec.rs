@@ -577,7 +577,7 @@ mod tests {
         assert!(matches!(invocation, Launch::WaitForServer));
 
         let invocation = parse(RemoteCliCommand::ServerStop {
-            expected_boot: "4242-1700000000",
+            expected_boot: &"4242-1700000000".parse().expect("boot identity"),
         });
         assert!(matches!(
             &invocation,

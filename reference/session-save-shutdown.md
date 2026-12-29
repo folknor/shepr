@@ -25,10 +25,16 @@ publication leaves the previous session file available. A directory-sync error
 after publication is reported as not confirmed durable even though the new file
 has already replaced the old one. The first save of a boot also syncs every
 directory above the session file that it can open, since an earlier start may
-have created some of them. Later saves sync only the file's own directory. If
-the required backup of an unreadable
-existing session cannot be made, the server blocks persistence for the rest of
-that boot; a non-retryable persistence failure stops it for that boot.
+have created some of them. Later saves sync only the file's own directory.
+
+An existing session file that could not be loaded is never replaced before its
+backup is durable. A backup failure that can pass, such as exhausted
+descriptors or a full disk, fails that save and is retried like any other write
+error. One that needs the operator, such as denied permissions, a path that is
+not a regular file or a file over the size limit, blocks persistence for the
+rest of that boot (`BackupError::is_lasting` in
+`crates/shepr-mux/src/persist/recovery.rs`). A non-retryable persistence
+failure stops it for that boot.
 
 ## Pane-exit checkpoints
 
@@ -151,10 +157,11 @@ present after the final-save log.
 final save is done, under `STOP_REQUEST_TIMEOUT`: it is derived in
 `crates/shepr-api/src/limits.rs` from the connect bound,
 `FINAL_SAVE_ANSWER_TIMEOUT`, the response write bound and a scheduling margin,
-so the server's own "not reported" answer always reaches the client. A busy
-refusal is retried within that budget. Only after the answer does it use
+with busy retries consuming that same budget. A lost answer leaves the save
+unconfirmed even if the socket disappears. Older servers' bare ok still counts
+as acknowledgement. After the answer or its loss, the client uses
 `STOP_WAIT_TIMEOUT` while waiting for the named server to stop answering, then
-`STOP_LEASE_WAIT_TIMEOUT` if the data-directory lease remains held.
+`STOP_LEASE_WAIT_TIMEOUT` if the runtime address was selected and its lease remains held.
 `STOP_STATUS_PROBE_TIMEOUT` and `STOP_WAIT_POLL` bound the observations within
 those waits, and a busy status answer reads as no answer yet;
 `STOP_WORST_CASE` summarizes the stop client's own wait budget in

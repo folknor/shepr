@@ -19,11 +19,13 @@ pub enum SaveError {
         workspace: String,
         detail: &'static str,
     },
-    /// The original session file could not be opened to make the recovery
-    /// copy required before replacing it. The operator must fix access and
-    /// restart this server before saves can resume.
+    /// The original session file could not be preserved in the recovery
+    /// copy required before replacing it, for a reason that will not pass by
+    /// itself. The operator must fix the reported cause and restart this
+    /// server before saves can resume.
     BlockedOnBackup(io::Error),
-    /// The write failed before it was known to have been published.
+    /// The write, or a required backup before it, failed before the layout was
+    /// known to have been published.
     Io(io::Error),
     /// The layout was published but could not be confirmed durable.
     PublishedNotDurable(io::Error),
@@ -42,7 +44,7 @@ impl SaveError {
         )
     }
 
-    /// Whether the saved source could not be opened for its required backup.
+    /// Whether a lasting failure of the required backup ended saving.
     pub fn is_blocked_on_backup(&self) -> bool {
         matches!(self, Self::BlockedOnBackup(_))
     }
@@ -64,10 +66,7 @@ impl std::fmt::Display for SaveError {
                 )
             }
             Self::BlockedOnBackup(error) => {
-                write!(
-                    f,
-                    "cannot open the existing session file for its required backup: {error}"
-                )
+                write!(f, "cannot make the required session backup: {error}")
             }
             Self::Io(error) => std::fmt::Display::fmt(error, f),
             Self::PublishedNotDurable(error) => {
@@ -100,7 +99,7 @@ mod tests {
     use super::*;
 
     /// A capture inconsistency wrote nothing and may clear with the next
-    /// mutation, so the saver retries it; an unopenable backup source blocks
+    /// mutation, so the saver retries it; a lasting backup failure blocks
     /// saves until the operator fixes it, and a refusal ends them.
     #[test]
     fn capture_inconsistencies_are_retried_and_backup_blocks_are_not() {

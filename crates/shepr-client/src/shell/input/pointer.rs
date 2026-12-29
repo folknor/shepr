@@ -1,7 +1,7 @@
 //! Pointer gestures in flight: chrome drags, workspace presses, pane mouse gestures and the
 //! host's pixel mouse reporting.
 
-use crate::shell::navigation::location::Location;
+use crate::shell::navigation::location::PinnedLocation;
 use crate::shell::view::{PaneHit, PaneSplitHit};
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,7 @@ pub(in crate::shell) struct ClientPaneMouseGesture {
 }
 
 pub(in crate::shell) struct ClientWorkspacePress {
-    pub(in crate::shell) location: Location,
+    pub(in crate::shell) target: PinnedLocation,
     pub(super) start_column: u16,
     pub(super) start_row: u16,
 }

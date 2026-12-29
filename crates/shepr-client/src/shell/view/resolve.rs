@@ -301,7 +301,7 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
             overlay,
             chrome_armed: state.config.mouse_capture,
             master: false,
-            connections: Vec::new(),
+            pins: state.endpoints.pins(),
         },
         sidebar: resolution,
         carry_selected_reveal,

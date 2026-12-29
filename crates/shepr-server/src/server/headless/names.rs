@@ -1,7 +1,7 @@
 use super::*;
 use crate::limits::{
     NAME_CACHE_KEYS, NAME_INDEX_AGE, NAME_LOOKUP_LANES, NAME_LOOKUP_TIMEOUT, NAME_MATCH_AGE,
-    NAME_PAGE_ENTRIES, NAME_VOCABULARY_BYTES,
+    NAME_VOCABULARY_BYTES,
 };
 use shepr_api::error::{ApiError, ApiErrorCode};
 use shepr_config::projects::Catalog;
@@ -73,7 +73,7 @@ mod common;
 mod matching;
 mod profile;
 pub(crate) use profile::named_profile;
-use shepr_config::projects::{Observation, Profiles};
+use shepr_config::projects::Profiles;
 use shepr_protocol::names::*;
 #[derive(Hash, PartialEq, Eq, Clone)]
 enum Key {
@@ -91,6 +91,7 @@ enum Failure {
     WorkerLost,
     Timeout,
     MissingContext,
+    IndexLimit,
 }
 
 impl Lanes {
@@ -133,50 +134,89 @@ async fn lookup<T: Send + 'static>(
     .map_err(|_| Failure::Timeout)?
 }
 
-struct Index {
-    aliases: std::sync::OnceLock<matching::Aliases>,
-    host: Option<String>,
+#[derive(Clone)]
+struct Entry {
+    name: String,
     project: Option<String>,
-    unknown: Vec<String>,
-    entries: Vec<Entry>,
-    root: Option<PathBuf>,
-    /// The project has files or folders `entries` lacks.
-    paths_incomplete: bool,
+    kind: Kind,
+    changed: bool,
 }
-fn profiles(entries: &mut Vec<Entry>, items: &Profiles, project: Option<&str>) {
-    for (name, p) in items {
-        let harnesses = [
-            ("claude", &p.claude),
-            ("codex", &p.codex),
-            ("grok", &p.grok),
-            ("agy", &p.agy),
-            ("maki", &p.maki),
-        ]
-        .into_iter()
-        .filter_map(|(name, v)| {
-            let s = v.as_ref()?;
-            Some(Harness {
-                name: name.into(),
-                model: s.model.clone(),
-                effort: s.effort.clone(),
-                sandbox: s.sandbox.clone(),
-            })
-        })
-        .collect();
-        entries.push(Entry {
-            name: name.clone(),
+
+#[derive(Default)]
+struct Entries {
+    items: Vec<Entry>,
+    bytes: usize,
+}
+
+impl Entries {
+    fn push(&mut self, name: &str, project: Option<&str>, kind: Kind, changed: bool) -> Option<()> {
+        self.bytes += name.len() + project.map_or(0, str::len);
+        if self.bytes > crate::limits::NAME_INDEX_BYTES
+            || self.items.len() >= crate::limits::NAME_ENTRIES
+        {
+            return None;
+        }
+        self.items.push(Entry {
+            name: name.into(),
             project: project.map(str::to_owned),
-            kind: Kind::Profile,
-            details: Details::Profile {
-                local: project.is_some(),
-                comment: p.comment.clone(),
-                harnesses,
-            },
+            kind,
+            changed,
         });
+        Some(())
+    }
+
+    /// Whether every path fitted. Those that did stay, after the names that
+    /// were pushed before them.
+    fn paths(
+        &mut self,
+        paths: impl IntoIterator<Item = (String, bool)>,
+        project: Option<&str>,
+    ) -> bool {
+        let mut folders = std::collections::BTreeSet::<String>::new();
+        let mut complete = true;
+        for (name, changed) in paths {
+            if name.matches('/').count() > crate::limits::NAME_DEPTH {
+                complete = false;
+                continue;
+            }
+            for (i, _) in name.match_indices('/') {
+                let folder = &name[..i];
+                if !folders.contains(folder) {
+                    if self.push(folder, project, Kind::Folder, false).is_none() {
+                        return false;
+                    }
+                    folders.insert(folder.to_owned());
+                }
+            }
+            if !name.ends_with('/') && self.push(&name, project, Kind::File, changed).is_none() {
+                return false;
+            }
+        }
+        complete
+    }
+
+    fn profiles(&mut self, items: &Profiles, project: Option<&str>) -> Option<()> {
+        for name in items.keys() {
+            self.push(name, project, Kind::Profile, false)?;
+        }
+        Some(())
     }
 }
+
+struct Index {
+    aliases: matching::Aliases,
+    project: Option<String>,
+    entries: Vec<Entry>,
+    root: Option<PathBuf>,
+    /// The project has files or folders that `entries` or `aliases` lacks.
+    paths_incomplete: bool,
+}
+
 impl Index {
-    fn load(home: &Path, key: &Key) -> Self {
+    /// `None` when the names themselves pass a limit. A name missing there
+    /// could tie with the one found. Paths past a limit only mark the index
+    /// incomplete: projects, machines, programs and profiles stay usable.
+    fn load(home: &Path, key: &Key) -> Option<Self> {
         let mut c = Catalog::inventory(home);
         let project = match key {
             Key::Host | Key::Launch(_) => None,
@@ -196,19 +236,10 @@ impl Index {
             .and_then(|n| c.entries.get(n))
             .filter(|p| p.present == Some(true))
             .and_then(|p| p.path.clone());
-        let mut entries = Vec::new();
-        for (name, d) in &c.fleet {
+        let mut entries = Entries::default();
+        for name in c.fleet.keys() {
             if !c.entries.contains_key(name) {
-                entries.push(Entry {
-                    name: name.clone(),
-                    project: Some(name.clone()),
-                    kind: Kind::Project,
-                    details: Details::Project {
-                        path: None,
-                        present: None,
-                        checkouts: d.checkouts.clone(),
-                    },
-                });
+                entries.push(name, Some(name), Kind::Project, false)?;
             }
         }
         if let Some(host) = &c.host {
@@ -217,151 +248,74 @@ impl Index {
         c.machines.sort();
         c.machines.dedup();
         for name in c.machines {
-            entries.push(Entry {
-                name,
-                project: None,
-                kind: Kind::Machine,
-                details: Details::Machine,
-            });
-        }
-        if !matches!(key, Key::Host) && root.is_none() {
-            c.unknown.push("project paths".into());
+            entries.push(&name, None, Kind::Machine, false)?;
         }
         let mut global = !c.unknown.iter().any(|s| s == "hrafnar");
         for (n, p) in c.entries {
-            let fleet = c.fleet.get(&n);
-            entries.push(Entry {
-                name: n.clone(),
-                project: Some(n.clone()),
-                kind: Kind::Project,
-                details: Details::Project {
-                    path: p.path.map(|p| p.display().to_string()),
-                    present: p.present,
-                    checkouts: fleet.map_or_else(Vec::new, |d| d.checkouts.clone()),
-                },
-            });
-            if let Some(t) = p.deploy {
-                entries.push(Entry {
-                    name: n.clone(),
-                    project: Some(n.clone()),
-                    kind: Kind::Deployment,
-                    details: Details::Deployment {
-                        kind: t.kind,
-                        target: t.destination,
-                    },
-                });
-            }
+            entries.push(&n, Some(&n), Kind::Project, false)?;
             if let Some(programs) = p.programs {
-                for (name, obs) in programs {
-                    entries.push(Entry {
-                        name,
-                        project: Some(n.clone()),
-                        kind: Kind::Program,
-                        details: Details::Program {
-                            declared: fleet.map_or_else(Vec::new, |d| d.builds.clone()),
-                            seen_here: match obs {
-                                Observation::Seen => Some(true),
-                                Observation::Missing => Some(false),
-                                Observation::Unknown => None,
-                            },
-                        },
-                    });
+                for name in programs.keys() {
+                    entries.push(name, Some(&n), Kind::Program, false)?;
                 }
-            } else {
-                c.unknown.push(format!("{n}/brokkr.toml"));
             }
             if Some(&n) == project.as_ref() {
                 if let Some(items) = p.profiles {
                     if global {
-                        profiles(&mut entries, &items, Some(&n));
+                        entries.profiles(&items, Some(&n))?;
                     }
                 } else {
                     global = false;
-                    c.unknown.push("project profiles".into());
                 }
             }
         }
         if global {
-            profiles(&mut entries, &c.profiles, None);
+            entries.profiles(&c.profiles, None)?;
         }
-        let mut paths_incomplete = false;
-        if let Some(dir) = &root {
-            if let Some(list) = shepr_git::names::listing(dir) {
-                if list.changes_unknown {
-                    c.unknown.push("git changes".into());
-                }
-                if list.paths_incomplete {
-                    paths_incomplete = true;
-                    c.unknown.push("some project files".into());
-                }
-                let mut folders = std::collections::BTreeSet::new();
-                for (name, changed) in list.paths {
-                    for (i, _) in name.match_indices('/') {
-                        folders.insert(name[..i].to_owned());
-                    }
-                    if !name.ends_with('/') {
-                        entries.push(Entry {
-                            name,
-                            project: project.clone(),
-                            kind: Kind::File,
-                            details: Details::Path { changed },
-                        });
-                    }
-                }
-                for name in folders {
-                    entries.push(Entry {
-                        name,
-                        project: project.clone(),
-                        kind: Kind::Folder,
-                        details: Details::Path { changed: false },
-                    });
-                }
-            } else {
-                c.unknown.push("project files".into());
-            }
+        let (mut paths_incomplete, mut limited) = (false, false);
+        if let Some(dir) = &root
+            && let Some(list) = shepr_git::names::listing(dir)
+        {
+            paths_incomplete = list.paths_incomplete;
+            limited = !entries.paths(list.paths, project.as_deref());
         }
-        Self {
-            aliases: Default::default(),
+        let entries = entries.items;
+        // Paths are last, and the names before them fit the alias limits.
+        let (aliases, fitted) = matching::aliases(&entries);
+        limited |= !fitted;
+        if limited {
+            shepr_platform::structured_log!(
+                WARN,
+                event = server.name_lookup,
+                outcome = Partial,
+                project = ?project,
+                entries = entries.len(),
+                "project paths pass the name index limits, no path is corrected"
+            );
+        }
+        Some(Self {
+            aliases,
             entries,
             project,
             root,
-            paths_incomplete,
-            host: c.host,
-            unknown: c.unknown,
-        }
+            paths_incomplete: paths_incomplete || limited,
+        })
     }
-    // Built with the index, so the first match does not pay for it.
-    fn aliases(&self) -> &matching::Aliases {
-        self.aliases
-            .get_or_init(|| matching::aliases(&self.entries))
-    }
+
     fn answer(&self, q: Query) -> Answer {
         let result = match q.operation {
-            Operation::Index {
-                offset,
-                vocabulary_bytes,
-            } => {
-                let start = offset as usize;
-                let end = (start + NAME_PAGE_ENTRIES).min(self.entries.len());
-                ResultData::Index {
-                    entries: self.entries.get(start..end).unwrap_or_default().to_vec(),
-                    next: u32::try_from(end).ok().filter(|_| end < self.entries.len()),
-                    vocabulary: matching::vocabulary(
-                        &self.entries,
-                        self.project.as_deref(),
-                        vocabulary_bytes.min(NAME_VOCABULARY_BYTES) as usize,
-                    ),
-                }
-            }
+            Operation::Vocabulary { vocabulary_bytes } => ResultData::Vocabulary {
+                vocabulary: matching::vocabulary(
+                    &self.entries,
+                    self.project.as_deref(),
+                    vocabulary_bytes.min(NAME_VOCABULARY_BYTES) as usize,
+                ),
+            },
             Operation::Match { text, triggers } => matching::resolve(
-                &self.entries,
-                self.aliases(),
-                self.project.as_deref(),
+                self,
                 text,
                 &triggers,
                 // A file missing from the list could fit the words as well as
-                // the one found, so no path is a sure match. It is still
-                // offered as a candidate.
+                // the one found, so no path is a sure match.
                 |e| {
                     !matches!(e.kind, Kind::File | Kind::Folder)
                         || !self.paths_incomplete
@@ -372,13 +326,7 @@ impl Index {
                 },
             ),
         };
-        Answer {
-            id: q.id,
-            host: self.host.clone(),
-            project: self.project.clone(),
-            unknown: self.unknown.clone(),
-            result,
-        }
+        Answer { id: q.id, result }
     }
 }
 fn known(
@@ -442,9 +390,10 @@ impl HeadlessServer {
                 let key = key.ok_or(Failure::MissingContext)?;
                 let home = home.ok_or(Failure::MissingContext)?;
                 let cached = ready.or_else(|| known(&cache, &key, now, NAME_INDEX_AGE));
-                let index = cached.unwrap_or_else(|| {
-                    let index = Arc::new(Index::load(&home, &key));
-                    index.aliases();
+                let index = if let Some(index) = cached {
+                    index
+                } else {
+                    let index = Arc::new(Index::load(&home, &key).ok_or(Failure::IndexLimit)?);
                     if let Ok(mut m) = cache.lock() {
                         if m.len() >= NAME_CACHE_KEYS {
                             m.clear();
@@ -452,7 +401,7 @@ impl HeadlessServer {
                         m.insert(key.clone(), (now, Arc::clone(&index)));
                     }
                     index
-                });
+                };
                 Ok(index.answer(q))
             })
             .await
@@ -467,9 +416,6 @@ impl HeadlessServer {
                 );
                 Answer {
                     id,
-                    host: None,
-                    project: None,
-                    unknown: vec!["names".into()],
                     result: ResultData::Unavailable,
                 }
             });
@@ -554,6 +500,19 @@ mod tests {
     }
 
     #[test]
+    fn a_path_past_a_limit_leaves_the_rest_of_the_index() {
+        let deep = "a/".repeat(crate::limits::NAME_DEPTH + 1) + "main.rs";
+        let mut entries = Entries::default();
+        assert!(entries.push("fern", None, Kind::Project, false).is_some());
+        assert!(!entries.paths([(deep, false), ("b/todo.md".into(), false)], None));
+        let names: Vec<_> = entries.items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["fern", "b", "b/todo.md"]);
+        entries.bytes = crate::limits::NAME_INDEX_BYTES;
+        assert!(!entries.paths([("c".into(), false)], None));
+        assert_eq!(entries.items.len(), 3);
+    }
+
+    #[test]
     fn names_pane_project_and_missing_path() {
         let env = shepr_test_support::IsolatedEnv::new();
         let home = env.home();
@@ -571,7 +530,7 @@ mod tests {
                 triggers: triggers(),
             },
         };
-        let index = Index::load(&home, &Key::Pane(programs.join("fern/paper")));
+        let index = Index::load(&home, &Key::Pane(programs.join("fern/paper"))).expect("index");
         let ResultData::Match { text, .. } = index.answer(query()).result else {
             panic!("match")
         };
@@ -579,8 +538,9 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let unlisted = programs.join(std::ffi::OsStr::from_bytes(b"fern/todo\xff.md"));
         std::fs::write(&unlisted, "").expect("raw name");
-        let partial = Index::load(&home, &Key::Pane(programs.join("fern/paper"))).answer(query());
-        assert!(partial.unknown.iter().any(|s| s == "some project files"));
+        let partial = Index::load(&home, &Key::Pane(programs.join("fern/paper")))
+            .expect("index")
+            .answer(query());
         let ResultData::Match {
             text,
             original,
@@ -590,7 +550,7 @@ mod tests {
             panic!("match")
         };
         assert_eq!(text, original);
-        assert_eq!(spans[0].candidates[0].name, "paper/todo.md");
+        assert!(spans[0].replacement.is_none());
         std::fs::remove_file(path).expect("delete");
         let ResultData::Match { text, original, .. } = index.answer(query()).result else {
             panic!("match")

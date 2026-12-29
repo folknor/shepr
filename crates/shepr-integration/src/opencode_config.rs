@@ -138,8 +138,8 @@ fn prepare_plugin(
 ) -> InstallResult<PluginConfigEdit> {
     check_config_target(&config_path)?;
     let update_lock = lock_config_for_update(&config_path, paths)?;
-    let content = read_if_file(&config_path)?.unwrap_or_else(|| "{}\n".to_string());
-    let root = parse_root(&content, &config_path)?;
+    let content = update_lock.snapshot()?.unwrap_or("{}\n");
+    let root = parse_root(content, &config_path)?;
     let object = root_object(&root, &config_path)?;
 
     match object.get(key) {

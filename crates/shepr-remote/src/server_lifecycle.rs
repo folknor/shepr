@@ -163,14 +163,8 @@ pub(crate) fn stop_remote_server_with_ssh(
     if output.status.success() {
         return Ok(StopOutcome::Stopped);
     }
-    match output.status.code().and_then(ServerStopExit::from_code) {
-        Some(ServerStopExit::NoServer) => {
-            return Ok(StopOutcome::NoServer);
-        }
-        Some(ServerStopExit::BootMismatch) => {
-            return Ok(StopOutcome::BootChanged);
-        }
-        None => {}
+    if let Some(exit) = output.status.code().and_then(ServerStopExit::from_code) {
+        return Ok(exit.outcome());
     }
     Err(command_failed(
         "remote server stop failed",

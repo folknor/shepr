@@ -18,23 +18,19 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-076 - Small display slips seen in a private window
+## WIN-078 - An error view lacks padding and two buttons lack a name
 
-- The dictation recovery card shows only the first three lines, so longer words
-  look cut off although Copy text gives all of them. Say that there is more.
-- The Master Send button stays blue when the machine colour is another one,
-  while the composer border follows it.
-- When undo skips a broken previous.lua, the error inside the message names
-  layout.lua:1:6 instead of the skipped script.
+The text "Can't open the saved conversation" in Master sits flush against the
+top and left edges of its pane. The Keep running and Restart buttons of the
+local restart question set an id but no role or accessible name, which
+scripts/window/README.md asks of controls. Seen in a private window.
 
-## WIN-075 - A failed check can cost a good layout undo step
+## WIN-077 - Undo is blocked by a backup that cannot be read
 
-Files::undo_target in shepr-gui/src/live.rs skips every backup whose check
-failed, also when the layout worker timed out, was busy or crashed. The next
-successful undo then deletes the skipped step, although the script may be fine.
-Tell a script that is broken from a check that did not finish, which the
-evaluator in shepr-layout does not report as a type today, and only skip the
-first. Found by reading, not observed.
+Layout undo skips only scripts that are proven broken. A backup that is not a
+regular file, cannot be read or keeps timing out therefore blocks every older
+step until the owner moves it. Say which file it is and what to do. Found by
+reading, not observed.
 
 ## WIN-015 - The window infers Claude effort from the server's own settings
 
@@ -44,14 +40,6 @@ and caps. Bounded observation belongs on the Master host near the launch, expose
 as a level with its source (reported, requested or inferred). That touches
 shepr-server/src/app/master/process.rs, shepr-api/src/schema/master.rs and
 docs/config.md.
-
-## WIN-071 - The window can stay offline for good after a local stall
-
-With no machines configured, a local server that stalls past the health check
-leaves the window showing Offline with no reattach and nothing to press, also
-after the server answers again. Losing the local server ends the terminal
-client, but the window stays open. Offer a way back or say what to do. Seen in a
-private window with a frozen server.
 
 ## WIN-012 - A layout history step is not crash safe, and results are prose
 
@@ -78,12 +66,6 @@ Say why the choice is not available. Found by reading, not observed.
 **Hygiene hunt, window.**
 
 - **Retired Voice is still legal and can never draw.** shepr-layout/lib.rs Widget::Voice, decode.rs widget, layout.rs Plan::for_view and main.rs content accept then always hide it. The unknown-widget list and docs/layout.md omit it. legacy_voice_and_hidden_tabs_collapse_with_their_gaps and shepr-layout/tests/layout.rs duplicate-voice fixture explicitly exercise compatibility. This is live parsing for a dead slot, not proof no personal script still names it. Remove it and change the fixtures to rejection if dropping that compatibility. Derive the diagnostic names and a guide roster check from the accepted set.
-
-## WIN-018 - An invalid config leaves an open window and a clean exit
-
-**Hygiene hunt, window.**
-
-- **Failed launch can look successful.** main.rs opens GPUI, starts layout and picture services, loads local settings and creates Desktop before session.rs connect calls load_client_validated. An invalid client.toml becomes Display.status on the worker's error path. The window stays open and main returns success after close. This conflicts with docs/config.md, "Errors fail the launch". main also expects open_window to succeed, fonts.rs expects add_fonts to succeed, session::start uses the panicking thread spawn, and main discards worker.join errors. A desktop startup failure or exhausted thread quota can panic, while a worker panic can leave a frozen display with no explanation. Validate once before building Desktop, pass ValidatedClientConfig in, and give main a fallible startup and worker completion channel. Test bad TOML, failed thread creation, failed window creation and premature worker exit for process status and one useful diagnostic. Keep the standalone CLI and askpass paths ahead of desktop setup.
 
 ## WIN-019 - A failed session leaves old readings on screen
 

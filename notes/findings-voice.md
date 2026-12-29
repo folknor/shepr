@@ -18,6 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## VOX-015 - Two windows can overwrite each other's speech preferences
+
+speech.json is saved as one file from the window's own copy
+(shepr-gui/src/voice/preferences.rs), so an edit in one window replaces an
+unrelated edit made in another since it was read. docs/config.md says that only
+changed values are written. The terminal client merges changed fields under a
+lock for its sidebar preferences.
+
 ## VOX-025 - Consecutive jobs of one agent share an interrupt identity
 
 The interrupt path identifies work by the state change sequence, which advances
@@ -58,60 +66,6 @@ GUI/listener.rs lock and Desktop::configure acquire listener.lock only for an en
 A window refused the listener lock can still open a hold or a private trial while another window listens. Even though the trial reply channel is private, the other recognizer can independently hear the trial. Whether simultaneous streams work depends on the sound server. Within a window, can_start also ignores a pending listener. Ready rejects a conflicting recording only after the new stream has opened.
 
 Give one desktop capture owner the lease for the lifetime of any stream, including discovery through shutdown. Require a lease to start a standalone capture or a listener, route holds and trials through an existing listener, and explicitly coordinate replacement within the owning window. Keep file location and lock policy in the desktop adapter. Session::push for already supplied audio needs no lease. Extend GUI/listener.rs one_listener_and_separate_preferences with fake opens for listener versus trial, listener versus hold, two standalone windows and a pending replacement. Check that a refused path never opens the device.
-
-## VOX-013 - The window waits on listener and decoder threads
-
-**Defect hunt, voice.**
-
-*The GUI thread joins setup and decoder threads synchronously*
-
-High confidence. voice/listener.rs Run::drop cancels and joins. stop_listener drops pending before taking the active run. A setup thread may be in engine.recv(), loading and hashing a large model through worker.rs, or loading the wake networks. None observes life cancellation during that work. Switching Off while loading can stall the window for the rest of the load. Ready also drops the previous run on the GUI thread. A stuck file read makes the wait unbounded. This conflicts with the immediate stop control. Revoke callbacks and cancel promptly, with a reaper retaining the lease through actual shutdown.
-
-**Hygiene hunt, voice.**
-
-- **A UI drop can wait indefinitely.** Run::drop in G/listener.rs cancels then joins on Off, replacement and shutdown. A pending thread may be in engine.recv, model IO or wake load before lifetime is consulted. Worker::drop in G/worker.rs joins the whole queue. V/listening.rs Final and V/phrases.rs Checks also join, and V/lib.rs Session::finish polls forever on timeout while connected. The sample cap is no decode deadline. Risk of freezing the window or retaining the lock on a slow filesystem or wedged decoder. Retire callbacks synchronously, move joins and lease retention to a supervisor like the session reaper in shepr-gui/src/main.rs, give setup/final stages cancellation and explicit deadlines. Test a blocked loader and decoder with a controllable clock.
-
-**Design hunt, voice.**
-
-Run::drop joins the listener on the window thread on replacement or off. A pending run can be blocked in engine.recv() behind Worker::prepare or loading Wake. Control::cancel cannot interrupt that receive or a file read. GUI/panel.rs Panel::scan also lists and stats model files synchronously. Have a supervisor perform discovery, prepare, swap and retirement off GPUI, retaining the lease through shutdown. Invalidate callbacks immediately by setup id. Do not block a frame waiting for model IO. Keep Meter's watch delivery. Listening::push currently publishes Level on every block even while idle through the same unbounded queue as Wake and Finished. GUI/listener.rs discards most idle levels and attaches late ones to whichever meter is current. Use a coalesced recording-bound channel like the standalone worker.
-
-## VOX-014 - Continuous capture loses failure causes and finished words
-
-**Defect hunt, voice.**
-
-*Continuous capture loses the diagnostic chain and can erase a completed result*
-
-High confidence. reference/voice/README.md requires logging the cause before adding advice and docs/drive.md points to client.dictation. worker.rs does that for standalone capture. In listener.rs configure, run errors become a fixed microphone message without logging. MicrophoneLost is ignored, and even wake inference failure gets microphone advice. listening.rs also converts final worker errors to None. A bad decoder piece and a duration overrun both lose the cause.
-
-Separately, after Finished has delivered a good final to names.pending, disconnect the microphone during the 400 ms wait. Signal::Failed calls stop_listener, which calls interrupted and clears names.pending. The completed words disappear without a draft or Copy, even though capture and decoding succeeded before the failure. Distinguish explicit Off from a subsequent stream failure. Preserve already completed text for review and log safe failure classes without decoder content.
-
-**Hygiene hunt, voice.**
-
-- **Session failures are not isolated uniformly.** V/listening.rs push turns session.push errors into job None for just that recording. start uses voice.start(...)?, and endpoint VAD errors propagate out of run, causing G/listener.rs stop_listener to clear unrelated finals and pending corrections. A stream loss should invalidate affected capture but can also erase already complete words awaiting a match. Separate stream, recording and accepted-result lifetimes. Test a failed second start while the first final waits for names, keeping valid recovery text private.
-
-- **Error channels already diverged.** G/worker.rs failure uses structured client.dictation with device and step for one-shot failures. load appends generic small-model installation advice before logging even for medium or large. G/listener.rs configure classifies formatted errors by "No such file", "unsupported", "silero_vad" and "SHA-256", then collapses all run errors to microphone advice. Event::MicrophoneLost falls through listener_event. V/listening.rs drops push, spawn, join and final errors. G/panel.rs try_phrase maps preparation failure, recording failure and cancellation to the same trial message. These paths cannot supply the chain promised in reference/voice/README.md. Introduce typed stages and safe causes, log once before rendering advice, use refusal/overload separately from engine faults. Test captured logs and UI outcomes for both capture modes and private trials. Existing scripts/check_structured_logs.py checks shape, not omissions.
-
-**Design hunt, voice.**
-
-GUI/worker.rs load formats the error and appends small-model installation advice even for a missing medium or large file. GUI/listener.rs configure reverse engineers the reason from "silero_vad", "unsupported", "SHA-256" and "No such file". Listening::run can emit MicrophoneLost(MicrophoneStep), which listener_event ignores, then the wrapper maps any run error, including wake inference failure, to microphone advice. The standalone worker already downcasts MicrophoneStep. Carry model role, path, failure class and capture stage through both adapters. Render guidance once, retaining a diagnostic source without audio or text.
-
-## VOX-015 - A setup in flight can undo a newer language or microphone choice
-
-**Defect hunt, voice.**
-
-*A setup in flight can undo a more recent language or device change*
-
-High confidence. During initial listener startup or a model-only replacement, loading is true and active is false. The speech panel guards loading, but the window language shortcut and the separate microphone picker in voice/bar.rs branch only on active. They change and persist the preference immediately. Ready later copies the older Choices over both fields and remember_voice can write the old value back. If both changed, it writes only the microphone, leaving the running language different from disk. Serialize all preference entry points or reject a stale candidate by preference generation.
-
-**Hygiene hunt, voice.**
-
-- **Three mutable copies of setup.** G/mod.rs Dictation stores device and english beside Choices, G/listener.rs Run stores another Choices, and Worker keeps the adopted model name. G/bar.rs and G/panel.rs separately implement microphone selection. switch_language and the bar test active but not loading. During initial preparation a shortcut can persist a new setting, then Ready copies the older candidate back over it. Ready calls remember_voice(mic) only once if both mic and language differ. Use one committed setup with generation-checked edits and one persistence operation per changed field. Test toggles during delayed Ready and failed replacement. Whole speech.json saves also overwrite unrelated edits from another window despite docs/config.md saying only changed values are written. Define that file as one preference or merge edits under a per-file lock and test two windows.
-
-**Design hunt, voice.**
-
-*One owner for setup, model facts and failure categories (high)*
-
-GUI/listener.rs Choices, Run.choices and GUI/mod.rs Dictation all carry device and language. GUI/bar.rs microphone_menu and GUI/panel.rs Item::Device independently decide whether to configure a candidate or immediately update two copies, reset missing and save. They mostly agree. The panel rejects changes during loading, the quick picker and switch_language consult active and can still mutate preferences during an initial or offline load. Signal::Ready then installs the earlier snapshot. remember_voice(mic) persists only one field even if both compare unequal. Item::Listen calls remember(true) even when configure returned early, for example on lock refusal. Remembering desired listening independently of availability may be intentional. Make desired, pending and running explicit and route all edits through one transition. Keep the separate preference files for independent updates across windows.
 
 ## VOX-016 - A reconnected microphone is not picked up again
 
@@ -316,26 +270,6 @@ The model inventory is distributed across repository reference/voice/install.py 
 **Hygiene hunt, voice.**
 
 - **Cache identities disagree.** G/names.rs keys prompts by WindowTarget and pane or host, with eight entries and no expiry. sync_prompt refreshes on route change and begin_voice refreshes after a wake has already used the prompt. N keys pane indexes by cwd, with 15 s refresh age and 600 s match age. A cd within one pane can use another project's vocabulary and a later correction can consult a different directory from the press. Index::answer rechecks only path existence, not type, uniqueness after additions or changed project metadata. Risk of stale correction even when transport identity is valid. Include a cwd/index generation in prompt and final evidence, refuse stale edits, and test cd, added duplicate basename and file-to-directory replacement. Cache insertion clears all eight entries even for refreshing an existing key. Replace in place and evict one key at capacity. Request time is used as insertion time even after queueing. Test delayed loads with injected time.
-
-## VOX-042 - The names protocol carries an inventory nobody reads
-
-**Hygiene hunt, voice.**
-
-- **Protocol carries an unused catalog.** Repository consumers of Operation::Index reduce to G/names.rs refresh requesting offset zero and query reading vocabulary only. shepr-web/src/fleet.rs sends Match only. N Index::answer still clones up to 256 entries, next, host, project and unknown, including paths, deployment targets, profile comments, harness settings and checkouts. N/matching.rs skips Deployment aliases and vocabulary, and only path changed status affects matching from Details. Both clients ignore Candidate explanations, generated and sorted even on ordinary finals. GUI correction does use spans, and tests inspect candidate counts. Remove unused pagination, metadata and candidate lists from P, keep compact local matching entries and optional test evidence. Enforce with consumer searches, a codec size test and layer rules keeping catalog details server-side. This also removes the separate five-harness inventory in N profiles.
-
-**Design hunt, voice.**
-
-*Split names into a private index, a vocabulary and an edit plan (high)*
-
-shepr-protocol/src/names.rs exposes paginated Index entries with project paths, checkouts, deployments, harness options, profile comments, observations, host, unknown strings and next offset. The only production Index request I found is GUI/names.rs refresh, always offset zero for 160 vocabulary bytes. query retains only vocabulary. shepr-web/src/fleet.rs requests Match only. server/headless/names.rs Index::answer clones up to 256 entries per refresh and shepr-client/src/endpoint/hub.rs clones the reply again. The server builds protocol Entry and Details as its own index storage. Entry.kind can contradict details, Profile.local duplicates project presence, and the server constructs Deployment entries that matching::aliases and vocabulary skip. Candidate.reason is formatted prose for data neither client uses.
-
-Remove the inventory interface from this path. Give the server private indexed names containing spelling, project and a single classification with just the ranking facts required. Keep aliases and their entries in one immutable index so resolve cannot take a length map built for a different slice. Replace Index with a bounded vocabulary request. Remove unused details, pagination and candidate explanations from the wire unless another actual consumer is found. A local diagnostic can keep typed ranking evidence. Keep query ids opaque, with a NameRequestId distinct from shepr-gui/src/session.rs interrupt ids and endpoint RequestId. Preserve redacted Debug.
-
-## VOX-043 - Name matching work is not bounded by its source limits
-
-**Hygiene hunt, voice.**
-
-- **Bounds do not cover derived work.** shepr-git/src/names.rs limits non-Git walk to 50000 entries, Git to runner output caps (8 MiB per stream). N Index::load generates all folder prefixes, matching::aliases allocates folded keys for every path suffix and possible stem, and resolve collects and sorts every hit with a reason string before taking NAME_CANDIDATES. Deep trees and many equal basenames can greatly amplify bounded source data. Eight cached indexes bound count only. Account bytes, alias count, depth and work, track best rank plus ties incrementally and return unavailable on exhaustion. Test a deep tree and dense collisions without accepting a false unique winner.
 
 ## VOX-044 - Clients accept corrections under different checks
 

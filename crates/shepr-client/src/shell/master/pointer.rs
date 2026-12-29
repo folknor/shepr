@@ -7,15 +7,9 @@ use crate::limits::MOUSE_WHEEL_SCROLL_LINES;
 use crate::shell::{
     ClientShellInput,
     input::hit_test::contains,
-    navigation::location::{Location, LocationTarget, PinnedLocation},
+    navigation::location::{LocationTarget, PinnedLocation},
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-
-pub(in crate::shell) type Connection = (
-    crate::endpoint::ClientEndpointId,
-    shepr_protocol::BootId,
-    shepr_protocol::ConnectionGeneration,
-);
 
 /// What a press landed on. A location is pinned to its connection, so a row replaced or
 /// reconnected before the release is another target.
@@ -115,39 +109,8 @@ impl ClientShellState {
             .find(|hit| contains(hit.rect, point))
             .map(|hit| &hit.location);
         let location = machine.or(workspace).or(agent)?;
-        self.pin_reachable(location).map(Press::Go)
-    }
-
-    fn pin_reachable(&self, location: &Location) -> Option<PinnedLocation> {
-        // The connection the drawn row came from, which may no longer be the live one.
-        let (_, boot, generation) = self
-            .presentation
-            .shown()
-            .connections()
-            .iter()
-            .find(|(id, ..)| *id == location.endpoint)?;
-        let pinned = PinnedLocation::new(location.clone(), boot.clone(), *generation);
-        let reachable = if location.target == LocationTarget::Machine {
-            self.target_snapshot(&location.endpoint, boot, *generation)
-                .is_some()
-                && self.machine_entry_action(&location.endpoint).is_none()
-        } else {
-            self.navigation_target_valid(&pinned)
-        };
-        reachable.then_some(pinned)
-    }
-
-    /// The connections a frame drawn now shows rows of.
-    pub(in crate::shell) fn drawn_connections(&self) -> Vec<Connection> {
-        self.endpoints
-            .iter()
-            .filter_map(|e| {
-                Some((
-                    e.endpoint_id.clone(),
-                    e.snapshot()?.boot_id.clone(),
-                    e.snapshot_generation()?,
-                ))
-            })
-            .collect()
+        self.shown_sidebar_target(location)
+            .filter(|_| self.endpoint_usable(&location.endpoint))
+            .map(Press::Go)
     }
 }

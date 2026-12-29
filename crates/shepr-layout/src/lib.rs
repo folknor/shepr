@@ -55,16 +55,27 @@ pub enum Widget {
     Notices,
 }
 
+#[derive(Debug)]
+pub enum Failure {
+    Invalid(String),
+    Unavailable(String),
+}
+
 /// Run a matching, trusted shepr-layout executable by absolute path. Width
 /// and height are the entire client area in logical pixels. This blocks.
 /// Coalesce edits and size changes before calling. Never call during paint.
-pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<Layout, String> {
+pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<Layout, Failure> {
     static BUDGET: ChildBudget = ChildBudget::new("layout", 2);
     if source.len() > limits::SOURCE_BYTES {
-        return Err(format!("layout.lua exceeds {} bytes", limits::SOURCE_BYTES));
+        return Err(Failure::Invalid(format!(
+            "layout.lua exceeds {} bytes",
+            limits::SOURCE_BYTES
+        )));
     }
     if !worker.is_absolute() {
-        return Err("expected an absolute path to shepr-layout".into());
+        return Err(Failure::Unavailable(
+            "expected an absolute path to shepr-layout".into(),
+        ));
     }
     let run = SupervisedRun {
         budget: &BUDGET,
@@ -91,13 +102,14 @@ pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<
     });
     match report.end {
         ChildEnd::Exited(status) if status.success() => {
-            serde_json::from_slice(&report.streams[0].bytes)
-                .map_err(|e| format!("invalid shepr-layout reply: {e}"))?
+            serde_json::from_slice::<Result<Layout, String>>(&report.streams[0].bytes)
+                .map_err(|e| Failure::Unavailable(format!("invalid shepr-layout reply: {e}")))?
+                .map_err(Failure::Invalid)
         }
-        ChildEnd::Exited(status) => Err(format!(
+        ChildEnd::Exited(status) => Err(Failure::Unavailable(format!(
             "shepr-layout failed ({status}), possible {} MiB memory limit",
             limits::MEMORY_MIB
-        )),
+        ))),
         ChildEnd::TimedOut => {
             let line = source
                 .lines()
@@ -106,16 +118,19 @@ pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<
                         .any(|s| matches!(s, "while" | "repeat" | "for"))
                 })
                 .map_or(1, |i| i + 1);
-            Err(format!(
+            Err(Failure::Unavailable(format!(
                 "layout.lua:{line} (possible source) exceeded {:?}, check loop termination or simplify the script",
                 limits::DEADLINE
-            ))
+            )))
         }
-        ChildEnd::Overflowed => Err("oversized shepr-layout reply".into()),
-        ChildEnd::Exhausted => Err("layout workers busy, retry the latest layout".into()),
-        ChildEnd::Spawn(e) | ChildEnd::Supervision(e) => {
-            Err(format!("running {}: {e}", worker.display()))
-        }
+        ChildEnd::Overflowed => Err(Failure::Unavailable("oversized shepr-layout reply".into())),
+        ChildEnd::Exhausted => Err(Failure::Unavailable(
+            "layout workers busy, retry the latest layout".into(),
+        )),
+        ChildEnd::Spawn(e) | ChildEnd::Supervision(e) => Err(Failure::Unavailable(format!(
+            "running {}: {e}",
+            worker.display()
+        ))),
     }
 }
 

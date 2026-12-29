@@ -221,7 +221,7 @@ pub(crate) struct HeadlessServer {
     /// queued commands receive refusals before the shutdown notice is sent.
     shutdown_unregistered_clients: HashMap<ClientId, ClientOutbox>,
     /// Acknowledgements for shutdown frames queued to client writer threads.
-    shutdown_flushes: Vec<tokio::sync::oneshot::Receiver<()>>,
+    shutdown_flushes: Vec<super::outbox::ClosingClient>,
     /// Pane exits held until their pre-removal session checkpoint reaches disk.
     pending_checkpointed_pane_exits: VecDeque<PendingCheckpointedPaneExit>,
     /// Raised by client outboxes on closure or control-lane progress, client
@@ -1147,16 +1147,14 @@ impl HeadlessServer {
         );
         if outbox.send(&response) == Delivery::Closed {
             debug!(?client_id, "late client left before its endpoint refusal");
-        } else {
-            self.shutdown_flushes.push(outbox.flush_barrier());
         }
     }
 
     fn send_shutdown_to_unregistered_client(&mut self, client_id: ClientId, outbox: &ClientOutbox) {
-        if outbox.send(&ServerMessage::server_shutdown()) == Delivery::Closed {
-            debug!(?client_id, "late client left before its shutdown notice");
+        if let Some(closing) = outbox.shutdown() {
+            self.shutdown_flushes.push(closing);
         } else {
-            self.shutdown_flushes.push(outbox.flush_barrier());
+            debug!(?client_id, "late client left before its shutdown notice");
         }
     }
 
@@ -1176,21 +1174,6 @@ impl HeadlessServer {
         sources: &HashSet<shepr_core::layout::PaneId>,
     ) -> bool {
         self.app.sync_terminal_titles(sources)
-    }
-
-    /// Sends a message to all connected clients.
-    /// Failed deliveries close the outbox for the next loop iteration to reap.
-    ///
-    /// Each client gets its own copy of the framed bytes. That is deliberate:
-    /// the only caller is `complete_shutdown`, once per server lifetime.
-    /// Render output never goes through here; each client's frame or patch is
-    /// diffed against that client's own baseline (`render_pass`), so there is no shared frame
-    /// to hand out. Making the writer queue carry `Arc<[u8]>` would add a
-    /// refcount to every per-client render send to save one tiny copy here.
-    fn send_to_all_clients(&mut self, msg: &ServerMessage) {
-        for (_, client) in &self.clients {
-            client.outbox.send(msg);
-        }
     }
 
     /// Sends a client-local side effect to the foreground client only.

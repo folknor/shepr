@@ -44,12 +44,17 @@ pub(super) struct Panel {
     index: usize,
     scroll: gpui::ScrollHandle,
     query: String,
-    models: Vec<(String, u64)>,
-    words: Vec<String>,
-    missing: String,
+    files: Files,
+    scan_id: u64,
     trial: Option<Arc<Control>>,
     heard: String,
     devices: Vec<Device>,
+}
+#[derive(Default)]
+struct Files {
+    models: Vec<(String, u64)>,
+    words: Vec<String>,
+    missing: String,
 }
 impl Panel {
     pub(super) fn cancel_trial(&mut self) {
@@ -68,9 +73,11 @@ impl Panel {
     fn typing(&self) -> bool {
         matches!(self.page, Page::Words | Page::Edit(_) | Page::Triggers(_))
     }
-    fn scan(&mut self) -> Result<(), String> {
+}
+impl Files {
+    fn scan() -> Result<Self, String> {
         let root = worker::root()?;
-        self.models = stt_files(&root)
+        let models = stt_files(&root)
             .map_err(|e| e.to_string())?
             .iter()
             .filter_map(|p| {
@@ -80,7 +87,7 @@ impl Panel {
                 ))
             })
             .collect();
-        self.words = wake_files(&root)
+        let words: Vec<String> = wake_files(&root)
             .map_err(|e| e.to_string())?
             .iter()
             .filter_map(|p| Some(p.file_name()?.to_str()?.to_owned()))
@@ -95,7 +102,7 @@ impl Panel {
                     .is_ok_and(|m| m.is_file())
             })
             .collect::<Vec<_>>();
-        self.missing = if missing.is_empty() && !self.words.is_empty() {
+        let missing = if missing.is_empty() && !words.is_empty() {
             String::new()
         } else {
             format!(
@@ -107,7 +114,11 @@ impl Panel {
                 }
             )
         };
-        Ok(())
+        Ok(Self {
+            models,
+            words,
+            missing,
+        })
     }
 }
 fn readable(name: &str) -> String {
@@ -191,7 +202,7 @@ impl Dictation {
                     "Speech model",
                     model(
                         &c.model,
-                        p.models.iter().find(|m| m.0 == c.model).map(|m| m.1),
+                        p.files.models.iter().find(|m| m.0 == c.model).map(|m| m.1),
                     ),
                     Item::Go(Page::Models),
                 );
@@ -295,14 +306,14 @@ impl Dictation {
                 }
             }
             Page::Models => {
-                for (name, size) in &p.models {
+                for (name, size) in &p.files.models {
                     add(name, model(name, Some(*size)), Item::Model(name.clone()));
                 }
             }
             Page::Words => {
                 let q = p.query.to_lowercase();
                 let mut seen = std::collections::BTreeSet::new();
-                for word in std::iter::once("").chain(p.words.iter().map(String::as_str)) {
+                for word in std::iter::once("").chain(p.files.words.iter().map(String::as_str)) {
                     let label = readable(word);
                     let name = if word.is_empty() {
                         label.clone()
@@ -347,9 +358,26 @@ impl Desktop {
         let v = &mut self.voice;
         v.panel.go(Page::Main);
         v.panel.open = true;
-        if let Err(e) = v.panel.scan() {
-            v.listener.error = e;
-        }
+        v.panel.scan_id += 1;
+        let id = v.panel.scan_id;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { Files::scan() })
+                .await;
+            drop(this.update(cx, |d, cx| {
+                let panel = &mut d.voice.panel;
+                if !panel.open || panel.scan_id != id {
+                    return;
+                }
+                match result {
+                    Ok(files) => panel.files = files,
+                    Err(error) => d.voice.listener.error = error,
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
         cx.notify();
     }
     pub(crate) fn speech_back(&mut self) -> bool {
@@ -464,11 +492,13 @@ impl Desktop {
                 }
                 p.index = match page {
                     Page::Words => p
+                        .files
                         .words
                         .iter()
                         .position(|word| word == &c.word)
                         .map_or(0, |i| i + 1),
                     Page::Models => p
+                        .files
                         .models
                         .iter()
                         .position(|m| m.0 == c.model)
@@ -543,15 +573,7 @@ impl Desktop {
             }
             Item::Device(device) => {
                 p.go(Page::Main);
-                c.device = device.clone();
-                if active {
-                    self.configure(c, true, cx);
-                } else {
-                    v.device = device;
-                    v.choices = c;
-                    v.missing = false;
-                    self.remember_voice(true, cx);
-                }
+                self.choose_device(device, cx);
                 return;
             }
             Item::Model(name) => {
@@ -649,10 +671,23 @@ impl Desktop {
             let language = v.choices.language();
             let trial = Arc::clone(&control);
             std::thread::spawn(move || {
-                if let Ok(Ok(mut engine)) = voice.recv()
-                    && let Ok(outcome) = engine.record(&device, language, &trial, |_| {})
-                {
-                    drop(tx.send(outcome));
+                let mut engine = match voice.recv_timeout(crate::limits::SPEECH_SETUP) {
+                    Ok(Ok(engine)) => engine,
+                    Ok(Err(error)) => {
+                        worker::failure(&device, "load trial models", &error.cause);
+                        return;
+                    }
+                    Err(error) => {
+                        worker::failure(&device, "prepare trial", &error.to_string());
+                        return;
+                    }
+                };
+                if trial.cancelled() {
+                    return;
+                }
+                match engine.record(&device, language, &trial, |_| {}) {
+                    Ok(outcome) => drop(tx.send(outcome)),
+                    Err(error) => worker::failure(&device, "record trial", &error.to_string()),
                 }
             });
         }
@@ -834,8 +869,12 @@ impl Desktop {
         if !title.is_empty() {
             page = page.child(s.group(title));
         }
-        if p.page == Page::Words && !p.missing.is_empty() {
-            page = page.child(s.hint().text_color(rgb(0xffbc83)).child(p.missing.clone()));
+        if p.page == Page::Words && !p.files.missing.is_empty() {
+            page = page.child(
+                s.hint()
+                    .text_color(rgb(0xffbc83))
+                    .child(p.files.missing.clone()),
+            );
         }
         if v.listener.loading() {
             page = page.child("Loading...");
@@ -913,8 +952,8 @@ impl Desktop {
                     "Listen all the time".into()
                 }
                 Item::Go(Page::Words) => {
-                    if !p.missing.is_empty() && !v.choices.word.is_empty() {
-                        hint = Some(p.missing.clone());
+                    if !p.files.missing.is_empty() && !v.choices.word.is_empty() {
+                        hint = Some(p.files.missing.clone());
                         problem = true;
                     }
                     "Wake word".into()

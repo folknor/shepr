@@ -167,6 +167,8 @@ if __name__ == "__main__":
     tree = run("fill:Hello", "drop:accepted", "tap:Send", "dropped", "text:Ready.",
                "text:Delivery unknown", "until:Checked", "turns:1", "tree")
     assert 'button "Send" [disabled]' in tree and 'button "Record" [disabled]' in tree, tree
+    run("fill:Hello", "silent:accepted", "tap:Send", "dropped", "text:Delivery unknown",
+        "text:Ready.", "turns:1")
     follow()
     if args.audio:
         speech()

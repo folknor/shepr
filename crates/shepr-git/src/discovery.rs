@@ -85,7 +85,16 @@ fn git_common_dir_for_git_dir(git_dir: &Path) -> io::Result<PathBuf> {
 /// spaces, tabs and bytes that are not UTF-8 can all belong to the path.
 fn read_path_line(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    crate::access::open(path)?.read_to_end(&mut bytes)?;
+    let limit = crate::limits::MAX_GIT_PATH_FILE_BYTES;
+    crate::access::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Git path file exceeds its read limit",
+        ));
+    }
     while matches!(bytes.last(), Some(b'\r' | b'\n')) {
         bytes.pop();
     }
@@ -132,6 +141,11 @@ pub(super) fn read_git_ref_file_state(path: &Path) -> RefFileRead {
                     RefFileRead::Unavailable(FileReadReason::from(&metadata_error))
                 }
             };
+        }
+        // Deleted nested branches can leave an empty directory at a ref's
+        // path. Git reads the packed ref past it.
+        Err(_) if crate::access::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
+            return RefFileRead::Absent;
         }
         // Permission or I/O errors: the ref may exist, so its identity is
         // unavailable rather than absent.
@@ -437,7 +451,6 @@ pub(super) fn git_symbolic_head_full(
             errors.push(GitReadError::InvalidOutput {
                 cwd: repo_root.to_path_buf(),
                 arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                output,
             });
             SymbolicHeadProbe::InvalidOutput
         }
@@ -449,11 +462,17 @@ pub(super) fn git_rev_parse_verify_with_errors(
     revision: &str,
     errors: &mut Vec<GitReadError>,
 ) -> Option<Oid> {
-    let args = ["rev-parse", "--verify", "--end-of-options", revision];
+    let args = [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        revision,
+    ];
     let output = git_trimmed_stdout(
         repo_root,
         &args,
-        |output| String::from_utf8_lossy(&output.stderr).contains("Needed a single revision"),
+        |output| output.status.code() == Some(1),
         errors,
     )?;
     match Oid::parse(&output) {
@@ -462,7 +481,6 @@ pub(super) fn git_rev_parse_verify_with_errors(
             errors.push(GitReadError::InvalidOutput {
                 cwd: repo_root.to_path_buf(),
                 arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                output,
             });
             None
         }
@@ -532,7 +550,6 @@ pub(super) fn git_trimmed_stdout(
         errors.push(GitReadError::InvalidOutput {
             cwd: repo_root.to_path_buf(),
             arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            output: String::new(),
         });
         None
     } else {
@@ -565,7 +582,6 @@ pub(super) fn command_failed(cwd: &Path, args: &[&str], output: &Output) -> GitR
         cwd: cwd.to_path_buf(),
         arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
         status: output.status.code(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
 
@@ -881,6 +897,86 @@ mod tests {
     use crate::test_support::{
         add_linked_worktree, git_written_fixture, temp_test_dir, write_git_dir,
     };
+
+    #[test]
+    fn oversized_path_files_fail_before_trimming_line_endings() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let root = temp_test_dir("oversized-git-paths");
+        let bytes =
+            vec![
+                b'\n';
+                usize::try_from(crate::limits::MAX_GIT_PATH_FILE_BYTES).expect("limit fits") + 1
+            ];
+        std::fs::write(root.join(".git"), &bytes).expect("gitfile");
+        assert!(locate_git_dir(&root).is_err());
+        std::fs::write(root.join("commondir"), bytes).expect("commondir");
+        assert_eq!(
+            git_common_dir_for_git_dir(&root)
+                .expect_err("oversized")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn only_a_directory_in_place_of_a_ref_lets_the_packed_copy_through() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let root = temp_test_dir("nonregular-ref");
+        let path = root.join("refs/heads/main");
+        std::fs::create_dir_all(&path).expect("directory ref");
+        std::fs::write(
+            root.join("packed-refs"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+        )
+        .expect("packed");
+        assert_eq!(read_ref_oid(&root, "refs/heads/main"), Some("a".repeat(40)));
+        std::fs::remove_dir(&path).expect("remove directory");
+        let special = shepr_test_support::ScratchDir::new("special-ref");
+        let socket = special.socket_root().join("ref.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
+        std::os::unix::fs::symlink(&socket, &path).expect("socket ref");
+        assert!(matches!(
+            read_git_ref_file_state(&path),
+            RefFileRead::Unavailable(_)
+        ));
+        assert_eq!(read_ref_oid(&root, "refs/heads/main"), None);
+    }
+
+    #[test]
+    fn quiet_verify_distinguishes_missing_revision_from_failed_probe() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let root = temp_test_dir("quiet-verify");
+        git_written_fixture(&root, &["init"]);
+        let mut errors = Vec::new();
+        assert!(
+            git_rev_parse_verify_with_errors(&root, "refs/heads/missing", &mut errors).is_none()
+        );
+        assert!(errors.is_empty());
+        assert!(
+            git_rev_parse_verify_with_errors(&root.join("missing"), "HEAD", &mut errors).is_none()
+        );
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn failed_commands_discard_diagnostics_before_deduplication() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let failure = |stderr| {
+            let output = Output {
+                status: std::process::ExitStatus::from_raw(128 << 8),
+                stdout: Vec::new(),
+                stderr,
+            };
+            command_failed(Path::new("/checkout"), &["config"], &output)
+        };
+        let first = failure(b"private-sentinel\nvolatile diagnostic".to_vec());
+        assert_eq!(
+            first,
+            failure(vec![b'x'; crate::limits::MAX_GIT_PIPE_BYTES])
+        );
+        assert!(!format!("{first:?} {first}").contains("private-sentinel"));
+    }
 
     #[test]
     fn ref_reader_rejects_paths_and_revision_expressions() {

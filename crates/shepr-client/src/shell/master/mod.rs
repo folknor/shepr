@@ -20,7 +20,7 @@ use shepr_protocol::command::MasterMessage;
 use shepr_termio::text_editor::TextEditor;
 use std::time::Instant;
 
-pub(super) use pointer::{Connection, Press};
+pub(super) use pointer::Press;
 pub(super) use shepr_api::schema::master::State as MasterState;
 use transcript::Transcript;
 pub(super) use view::Painted;

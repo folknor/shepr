@@ -1,4 +1,5 @@
 use crate::endpoint::ClientEndpointId;
+use crate::shell::endpoints::MachineAction;
 
 /// What a shell destination names inside its endpoint. `Machine` is the endpoint itself:
 /// selecting it navigates nowhere.
@@ -70,13 +71,12 @@ pub(in crate::shell) struct SnapshotIdentity {
 
 /// A location captured from one snapshot. It is valid only while both snapshot identity
 /// components still match the endpoint's current presentation. A configured machine's
-/// state entry is pinned to no snapshot: the machine shows it
-/// only while it has none to present, and it stays valid while the entry offers its
-/// action.
+/// state entry instead captures the offered action, including the boot for Restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) struct PinnedLocation {
     pub(in crate::shell) location: Location,
     snapshot: Option<SnapshotIdentity>,
+    pub(super) action: Option<MachineAction>,
 }
 
 impl PinnedLocation {
@@ -87,6 +87,7 @@ impl PinnedLocation {
     ) -> Self {
         Self {
             location,
+            action: None,
             snapshot: Some(SnapshotIdentity {
                 boot_id,
                 generation,
@@ -95,10 +96,14 @@ impl PinnedLocation {
     }
 
     /// The state entry of the configured machine `endpoint`.
-    pub(in crate::shell) fn machine_entry(endpoint: ClientEndpointId) -> Self {
+    pub(in crate::shell) fn machine_entry(
+        endpoint: ClientEndpointId,
+        action: MachineAction,
+    ) -> Self {
         Self {
             location: Location::machine(endpoint),
             snapshot: None,
+            action: Some(action),
         }
     }
 

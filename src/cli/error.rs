@@ -37,15 +37,9 @@ impl CliError {
     pub(crate) fn exit_status(&self) -> ProcessExit {
         match self {
             Self::Usage(_) => ProcessExit::Usage,
-            // A caller that ran a conditional stop over SSH can identify a
-            // different boot at the stop request or during shutdown with this.
-            Self::ServerStop(error) if error.is_boot_mismatch() => {
-                ProcessExit::Stop(shepr_launch::stop::ServerStopExit::BootMismatch)
-            }
-            // Likewise "there was no server to stop" (it had already exited).
-            Self::ServerStop(error) if error.is_not_running() => {
-                ProcessExit::Stop(shepr_launch::stop::ServerStopExit::NoServer)
-            }
+            // A caller that ran the stop over SSH tells a different boot and
+            // a server already gone from any other failure with this.
+            Self::ServerStop(error) => error.exit().map_or(ProcessExit::Failed, ProcessExit::Stop),
             _ => ProcessExit::Failed,
         }
     }

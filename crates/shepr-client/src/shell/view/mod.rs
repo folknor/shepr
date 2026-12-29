@@ -56,8 +56,8 @@ pub(in crate::shell) struct ShellView {
     chrome_armed: bool,
     /// The frame shows Master in place of the panes.
     master: bool,
-    /// The connections whose rows the sidebar beside Master shows.
-    connections: Vec<crate::shell::master::Connection>,
+    /// The connection or machine offer behind each sidebar row at composition.
+    pins: Vec<crate::shell::endpoints::EndpointPin>,
 }
 
 struct Placeholder {
@@ -116,12 +116,15 @@ impl ShellView {
             overlay: None,
             chrome_armed: false,
             master: false,
-            connections: Vec::new(),
+            pins: Vec::new(),
         }
     }
 
-    pub(in crate::shell) fn connections(&self) -> &[crate::shell::master::Connection] {
-        &self.connections
+    pub(in crate::shell) fn pin(
+        &self,
+        id: &crate::endpoint::ClientEndpointId,
+    ) -> Option<&crate::shell::endpoints::EndpointPin> {
+        self.pins.iter().find(|pin| &pin.endpoint == id)
     }
 
     pub(in crate::shell) fn sidebar_area(&self) -> Rect {
@@ -545,7 +548,7 @@ impl ClientShellState {
                             sidebar,
                             chrome_armed: self.config.mouse_capture,
                             master: true,
-                            connections: self.drawn_connections(),
+                            pins: self.endpoints.pins(),
                             ..ShellView::empty_at((cols, rows))
                         },
                         sidebar: Default::default(),
@@ -745,7 +748,10 @@ impl ClientShellState {
 #[cfg(test)]
 impl ShellView {
     /// A view whose expanded sidebar lists `hit` as its one machine row.
-    pub(in crate::shell) fn with_machine_hit(hit: MachineHit) -> Self {
+    pub(in crate::shell) fn with_machine_hit(
+        hit: MachineHit,
+        endpoints: &crate::shell::endpoints::Endpoints,
+    ) -> Self {
         let area = Rect::new(0, 0, 24, 10);
         let mut view = Self::empty_at((80, 24));
         view.sidebar = SidebarView::Expanded(crate::shell::sidebar::layout::ExpandedSidebarView {
@@ -764,6 +770,7 @@ impl ShellView {
             footer: None,
             agents: None,
         });
+        view.pins = endpoints.pins();
         view.chrome_armed = true;
         view
     }

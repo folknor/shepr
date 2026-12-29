@@ -20,19 +20,6 @@ fn main() -> Result<()> {
         )?;
         return Ok(());
     }
-    let reply = run().map_err(|e| {
-        format!("{e:#}")
-            .chars()
-            .take(limits::ERROR_CHARS)
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-    });
-    // stdout-handoff-ok: the worker owns fd 1 for its sole reply to the supervisor.
-    serde_json::to_writer(io::stdout().lock(), &reply)?;
-    Ok(())
-}
-
-fn run() -> Result<Layout> {
     shepr_platform::limit_worker(limits::MEMORY_MIB * 1024 * 1024, limits::CPU_SECONDS)
         .context("setting layout worker limits")?;
     let mut args = std::env::args().skip(1);
@@ -54,7 +41,22 @@ fn run() -> Result<Layout> {
         "layout.lua exceeds {} bytes",
         limits::SOURCE_BYTES
     );
-    let program = Program::compile(&source, Some(b"layout.lua"))
+    // Only a completed script check can reject a history entry. Setup
+    // and input failures exit the worker without a rejection reply.
+    let reply = run(&mut lua, &source).map_err(|e| {
+        format!("{e:#}")
+            .chars()
+            .take(limits::ERROR_CHARS)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+    });
+    // stdout-handoff-ok: the worker owns fd 1 for its sole reply to the supervisor.
+    serde_json::to_writer(io::stdout().lock(), &reply)?;
+    Ok(())
+}
+
+fn run(lua: &mut State, source: &str) -> Result<Layout> {
+    let program = Program::compile(source, Some(b"layout.lua"))
         .map_err(|e| anyhow::anyhow!("{e}. Check commas, quotes, closing braces and end"))?;
     for access in program.globals() {
         ensure!(
@@ -75,7 +77,7 @@ fn run() -> Result<Layout> {
         source.lines().count().max(1),
         lua.get_top()
     );
-    decode::layout(&mut lua).map_err(|e| anyhow::anyhow!(diagnostic(&source, &e.to_string())))
+    decode::layout(lua).map_err(|e| anyhow::anyhow!(diagnostic(source, &e.to_string())))
 }
 
 // Dellingr gives exact positions for syntax, globals and runtime faults.

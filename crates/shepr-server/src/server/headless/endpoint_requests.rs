@@ -410,9 +410,6 @@ impl HeadlessServer {
             ),
         );
         self.release_endpoint_replies(ReleaseMode::Shutdown);
-        if let Some(client) = self.clients.get(&client_id) {
-            self.shutdown_flushes.push(client.outbox.flush_barrier());
-        }
     }
 
     /// Test adapter for the wire command: runs an app command through

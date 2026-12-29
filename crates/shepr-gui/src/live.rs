@@ -37,20 +37,24 @@ fn revision(source: &Source) -> String {
 }
 
 fn read(path: &Path) -> Source {
+    read_source(path).map_err(|e| e.to_string())
+}
+
+fn read_source(path: &Path) -> io::Result<Option<String>> {
     let file = match open_regular_file(path) {
-        Ok(file) => file.map_err(|e| e.to_string())?,
+        Ok(file) => file.map_err(io::Error::other)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => return Err(io::Error::other(format!("{}: {e}", path.display()))),
     };
     let mut text = String::new();
     let cap = shepr_layout::limits::SOURCE_BYTES;
     file.take(cap as u64 + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("{}: {e}. Use UTF-8", path.display()))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}. Use UTF-8", path.display())))?;
     if text.len() > cap {
-        return Err(format!(
-            "{}: shorten the layout to {cap} bytes",
-            path.display()
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: shorten the layout to {cap} bytes", path.display()),
         ));
     }
     Ok(Some(text))
@@ -115,21 +119,39 @@ impl Files {
 
     // Inspect and undo must agree on the revision offered to Master. Only
     // consume skipped slots when the selected script is actually installed.
-    fn undo_target(&self) -> (Option<String>, Vec<String>) {
+    fn undo_target(&self) -> io::Result<(Option<String>, Vec<String>)> {
+        self.find_backup(|source| self.check(source))
+    }
+
+    fn find_backup(
+        &self,
+        check: impl Fn(&str) -> io::Result<()>,
+    ) -> io::Result<(Option<String>, Vec<String>)> {
         let mut skipped = Vec::new();
         let slots = std::iter::once("previous.lua".to_owned())
             .chain((1..=7).map(|n| format!("undo-{n}.lua")));
         for slot in slots {
-            match read(&self.0.join(&slot)) {
+            match read_source(&self.0.join(&slot)) {
                 Ok(None) => break,
-                Ok(Some(source)) => match self.check(&source) {
-                    Ok(()) => return (Some(source), skipped),
-                    Err(error) => skipped.push(format!("Skipped {slot} ({error})")),
+                Ok(Some(source)) => match check(&source) {
+                    Ok(()) => return Ok((Some(source), skipped)),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        let message = error
+                            .to_string()
+                            .replace("layout.lua:", &format!("{slot}:"));
+                        skipped.push(format!("Skipped {slot} ({message})"));
+                    }
+                    Err(error) => {
+                        return Err(io::Error::other(format!("Checking {slot}: {error}")));
+                    }
                 },
-                Err(error) => skipped.push(format!("Skipped {slot} ({error})")),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    skipped.push(format!("Skipped {slot} ({error})"));
+                }
+                Err(error) => return Err(error),
             }
         }
-        (None, skipped)
+        Ok((None, skipped))
     }
 
     fn pop_backup(&self) -> io::Result<()> {
@@ -194,7 +216,7 @@ impl Files {
         let undo = source.is_none();
         let (target, skipped) = match source {
             Some(s) => (Some(s), Vec::new()),
-            None => self.undo_target(),
+            None => self.undo_target()?,
         };
         let next = target.ok_or_else(|| {
             if skipped.is_empty() {
@@ -340,7 +362,7 @@ impl Files {
 
     fn check(&self, source: &str) -> io::Result<()> {
         let mut sizes = vec![opening_size()];
-        for (_, status) in self.windows()? {
+        for (_, status) in self.windows().map_err(io::Error::other)? {
             let mut fields = status.split_whitespace();
             let mut number = || {
                 fields
@@ -355,12 +377,15 @@ impl Files {
             }
         }
         for viewport in sizes {
-            evaluate(source, viewport).map_err(|e| {
-                io::Error::other(format!(
-                    "{}x{} {e}",
-                    f32::from(viewport.width),
-                    f32::from(viewport.height)
-                ))
+            crate::layout::checked(source, viewport).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{}x{} {e}",
+                        f32::from(viewport.width),
+                        f32::from(viewport.height)
+                    ),
+                )
             })?;
         }
         Ok(())
@@ -761,6 +786,35 @@ mod tests {
             .expect("retry");
         assert_eq!(files.read(), Ok(Some("prior".into())));
         assert_eq!(read(&backup), Ok(Some("current".into())));
+    }
+
+    #[test]
+    fn an_incomplete_check_stops_before_the_older_backup() {
+        let root = ScratchDir::new("layout-check");
+        let files = Files(root.path().to_owned());
+        fs::write(root.join("previous.lua"), "newest").expect("newest");
+        fs::write(root.join("undo-1.lua"), "older").expect("older");
+        let error = files
+            .find_backup(|source| {
+                assert_eq!(source, "newest");
+                Err(io::Error::other("busy"))
+            })
+            .expect_err("retry later");
+        assert!(error.to_string().contains("busy"));
+        let (target, skipped) = files
+            .find_backup(|source| {
+                if source == "newest" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "layout.lua:1:6: bad",
+                    ));
+                }
+                Ok(())
+            })
+            .expect("completed check");
+        assert_eq!(target.as_deref(), Some("older"));
+        assert!(skipped[0].contains("previous.lua:1:6"));
+        assert!(!skipped[0].contains("layout.lua:"));
     }
 
     #[test]

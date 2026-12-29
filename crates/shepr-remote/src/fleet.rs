@@ -78,18 +78,6 @@ pub struct MachineStatus {
     pub overview: StatusOverviewJson,
 }
 
-/// How a machine's server came out of a fleet stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MachineStop {
-    /// The server that was running there stopped.
-    Stopped,
-    /// No server was running.
-    NotRunning,
-    /// Another server replaced the observed one while it was stopped, and was
-    /// left running.
-    Replaced,
-}
-
 /// Reads `machine`'s status through its own `shepr`, whatever its build.
 pub fn machine_status(
     paths: &shepr_paths::AppPaths,
@@ -107,20 +95,14 @@ pub fn machine_status(
 pub fn stop_machine(
     paths: &shepr_paths::AppPaths,
     machine: &MachineConfig,
-) -> io::Result<MachineStop> {
+) -> io::Result<StopOutcome> {
     let ssh = fleet_ssh(paths, machine)?;
     let (executable, overview) = read_status(&ssh)?;
     let boot_id = match stop_plan(&overview.server.state)? {
-        StopPlan::Nothing => return Ok(MachineStop::NotRunning),
+        StopPlan::Nothing => return Ok(StopOutcome::NoServer),
         StopPlan::Stop(boot_id) => boot_id,
     };
-    Ok(
-        match stop_remote_server_with_ssh(&ssh, &executable, &boot_id)? {
-            StopOutcome::Stopped => MachineStop::Stopped,
-            StopOutcome::NoServer => MachineStop::NotRunning,
-            StopOutcome::BootChanged => MachineStop::Replaced,
-        },
-    )
+    stop_remote_server_with_ssh(&ssh, &executable, &boot_id)
 }
 
 /// Runs `operation` for every machine at once and returns the results in

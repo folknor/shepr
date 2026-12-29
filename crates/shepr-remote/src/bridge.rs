@@ -206,26 +206,25 @@ impl BridgeDownload {
         Self { result, worker }
     }
 
-    /// Waits for SSH stdout to drain for `grace`. OpenSSH redirects detached
-    /// master streams, but a configured `LocalCommand` can leave a background
-    /// descendant holding a pipe; timeout shuts down the stream and detaches
-    /// the download worker so it cannot hold bridge teardown open. That worker
-    /// can remain blocked until the descendant closes its inherited descriptor.
+    /// A descendant can retain stdout. Cancel both pipe reads and stream
+    /// writes after the drain grace, then join before releasing the bridge.
     fn finish(
         self,
         grace: Duration,
         connection_stop: &AtomicBool,
+        wake: &shepr_platform::StreamWake,
         stream: &shepr_platform::ipc::LocalStream,
     ) -> io::Result<BridgeDownloadEnd> {
         match self.result.recv_timeout(grace) {
             Ok(result) => {
-                // The copy finished before sending its result; dropping the
-                // handle avoids waiting for the thread's final return path.
-                drop(self.worker);
+                self.worker
+                    .join()
+                    .map_err(|_| io::Error::other("remote bridge download worker panicked"))?;
                 Ok(BridgeDownloadEnd::Complete(result))
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 connection_stop.store(true, Ordering::Release);
+                drop(wake.cancel());
                 if let Err(error) = stream.shutdown(std::net::Shutdown::Both)
                     && !matches!(
                         shepr_platform::ipc::classify_stream_error(error.kind()),
@@ -236,9 +235,11 @@ impl BridgeDownload {
                 }
                 tracing::debug!(
                     ?grace,
-                    "remote bridge stdout stayed open past its drain grace; detaching download worker"
+                    "remote bridge stdout stayed open past its drain grace; cancelling download worker"
                 );
-                drop(self.worker);
+                self.worker
+                    .join()
+                    .map_err(|_| io::Error::other("remote bridge download worker panicked"))?;
                 Ok(BridgeDownloadEnd::DrainTimedOut)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -366,7 +367,8 @@ fn bridge_connection(
     let remote_reached = Arc::new(AtomicBool::new(false));
     let download_remote_reached = Arc::clone(&remote_reached);
     let download = BridgeDownload::spawn(move || {
-        let mut child_stdout = io::BufReader::new(child_stdout);
+        let pipe = crate::process::PipeReader::new(child_stdout, Arc::clone(&download_stop));
+        let mut child_stdout = io::BufReader::new(pipe);
         let result = discard_remote_output_preamble(&mut child_stdout).and_then(|()| {
             download_remote_reached.store(true, Ordering::Release);
             copy_reader_to_local_stream(
@@ -432,7 +434,12 @@ fn bridge_connection(
         tracing::debug!(%error, "remote bridge write cancellation failed");
     }
     let upload_end = upload.join();
-    let download_result = download.finish(PIPE_DRAIN_GRACE, &connection_stop, &download_shutdown);
+    let download_result = download.finish(
+        PIPE_DRAIN_GRACE,
+        &connection_stop,
+        &download_wake,
+        &download_shutdown,
+    );
     let BridgeUploadEnd {
         result: upload_result,
         client_closed,

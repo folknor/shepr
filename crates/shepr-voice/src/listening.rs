@@ -22,7 +22,9 @@ pub enum Event {
     Ready {
         fallback: bool,
     },
-    Level(f32),
+    Level(Option<Arc<Control>>, f32),
+    /// Safe stage and cause only. Never include recognised words.
+    Fault(&'static str, String),
     RoomPaused,
     Wake(Arc<Control>, u64),
     Phrase {
@@ -52,6 +54,39 @@ struct Final {
     trial: Option<Sender<Outcome>>,
     // None if capture failed or the final worker could not start.
     job: Option<std::thread::JoinHandle<Result<Outcome>>>,
+}
+
+impl Final {
+    fn publish(mut self, publish: &mut impl FnMut(Event)) {
+        let result = self.job.take().and_then(|job| match job.join() {
+            Ok(Ok(outcome)) => Some(outcome),
+            Ok(Err(error)) => {
+                // Session::finish exposes only fixed reasons, indexes
+                // and error classes, including for failed pieces.
+                publish(Event::Fault("finalize recording", error.to_string()));
+                None
+            }
+            Err(_) => {
+                publish(Event::Fault("finalize recording", "worker panicked".into()));
+                None
+            }
+        });
+        let outcome = if self.control.cancelled.load(Ordering::Relaxed) {
+            Outcome::Cancelled
+        } else if let Some(outcome) = result {
+            outcome
+        } else {
+            if self.trial.is_none() {
+                publish(Event::DictationFailed(Arc::clone(&self.control)));
+            }
+            return;
+        };
+        if let Some(reply) = self.trial.take() {
+            drop(reply.send(outcome));
+        } else {
+            publish(Event::Finished(Arc::clone(&self.control), outcome));
+        }
+    }
 }
 
 impl Drop for Final {
@@ -243,10 +278,22 @@ impl Listening {
         wake: bool,
         publish: &mut impl FnMut(Event),
     ) -> Result<()> {
-        let session = self.voice.start(
+        let session = match self.voice.start(
             self.language,
             if wake { &self.prompt } else { &control.prompt },
-        )?;
+        ) {
+            Ok(session) => session,
+            Err(_) => {
+                publish(Event::Fault(
+                    "start recording",
+                    "decoder setup failed".into(),
+                ));
+                if !wake {
+                    self.reject(control, trial);
+                }
+                return Ok(());
+            }
+        };
         self.reset(Some(Arc::clone(&control)));
         if wake {
             let revision = self.context.context("room paused")?;
@@ -267,6 +314,15 @@ impl Listening {
             trial,
         });
         Ok(())
+    }
+
+    fn reject(&mut self, control: Arc<Control>, trial: Option<Sender<Outcome>>) {
+        self.reset(None);
+        self.ending.push_back(Final {
+            control,
+            trial,
+            job: None,
+        });
     }
 
     fn finish(&mut self, no_speech: bool, publish: &mut impl FnMut(Event)) -> Result<()> {
@@ -290,6 +346,7 @@ impl Listening {
                     session.finish(&worker, &mut |_| {})
                 }
             })
+            .map_err(|error| publish(Event::Fault("spawn final", error.to_string())))
             .ok();
         self.ending.push_back(Final {
             control,
@@ -309,27 +366,10 @@ impl Listening {
             {
                 break;
             }
-            let mut ending = self.ending.pop_front().context("missing recording")?;
-            let result = ending
-                .job
-                .take()
-                .and_then(|job| job.join().ok())
-                .and_then(Result::ok);
-            let outcome = if ending.control.cancelled.load(Ordering::Relaxed) {
-                Outcome::Cancelled
-            } else if let Some(outcome) = result {
-                outcome
-            } else {
-                if ending.trial.is_none() {
-                    publish(Event::DictationFailed(Arc::clone(&ending.control)));
-                }
-                continue;
-            };
-            if let Some(reply) = ending.trial.take() {
-                drop(reply.send(outcome));
-            } else {
-                publish(Event::Finished(Arc::clone(&ending.control), outcome));
-            }
+            self.ending
+                .pop_front()
+                .context("missing recording")?
+                .publish(publish);
         }
         Ok(())
     }
@@ -367,7 +407,8 @@ impl Listening {
     }
 
     fn push(&mut self, mut audio: &[f32], publish: &mut impl FnMut(Event)) -> Result<()> {
-        publish(Event::Level(microphone::level(audio)));
+        let recording = self.active.as_ref().map(|a| Arc::clone(&a.control));
+        publish(Event::Level(recording, microphone::level(audio)));
         let edge = if self.context.is_some() {
             self.wake_edge(audio)?
         } else {
@@ -392,16 +433,12 @@ impl Listening {
                     publish(Event::Progress(Arc::clone(&a.control), p));
                 }
             });
-            if pushed.is_err() {
+            if let Err(error) = pushed {
                 // A bad piece or a recording over the limit invalidates
                 // only its own result. Preserve its place in delivery order.
                 let failed = self.active.take().context("missing recording")?;
-                self.reset(None);
-                self.ending.push_back(Final {
-                    control: failed.control,
-                    trial: failed.trial,
-                    job: None,
-                });
+                publish(Event::Fault("capture recording", error.to_string()));
+                self.reject(failed.control, failed.trial);
                 return Ok(());
             }
         }
@@ -413,7 +450,18 @@ impl Listening {
             return Ok(());
         }
         while let Some(frame) = self.frames.next(&mut audio) {
-            let score = Score::Heard(self.vad.push(frame)?);
+            let Ok(probability) = self.vad.push(frame) else {
+                let Some(failed) = self.active.take() else {
+                    bail!("room speech detection failed");
+                };
+                publish(Event::Fault(
+                    "speech detection",
+                    "Silero inference failed".into(),
+                ));
+                self.reject(failed.control, failed.trial);
+                return Ok(());
+            };
+            let score = Score::Heard(probability);
             if check {
                 self.monitor
                     .push(frame, Threshold::default().verdict(score));
@@ -436,6 +484,37 @@ mod tests {
     use roest::roest_whisper::Cancel;
     use roest::transcribe::Cleaner;
     use std::time::Instant;
+
+    #[test]
+    fn failed_final_reports_its_cause_and_only_rejects_its_own_control() {
+        let first = Arc::new(Control::default());
+        let next = Arc::new(Control::default());
+        let mut stages = Vec::new();
+        let mut publish = |event| match event {
+            Event::Fault(stage, cause) => {
+                assert_eq!(cause, "incomplete transcription");
+                stages.push(stage);
+            }
+            Event::DictationFailed(c) if Arc::ptr_eq(&c, &first) => stages.push("rejected"),
+            Event::Finished(c, Outcome::NoSpeech) if Arc::ptr_eq(&c, &next) => stages.push("next"),
+            _ => stages.push("unexpected"),
+        };
+        for (control, result) in [
+            (
+                Arc::clone(&first),
+                Err(anyhow::anyhow!("incomplete transcription")),
+            ),
+            (Arc::clone(&next), Ok(Outcome::NoSpeech)),
+        ] {
+            Final {
+                control,
+                trial: None,
+                job: Some(std::thread::spawn(move || result)),
+            }
+            .publish(&mut publish);
+        }
+        assert_eq!(stages, ["finalize recording", "rejected", "next"]);
+    }
 
     fn root() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -493,7 +572,7 @@ mod tests {
         let position = l.position;
         let (tx, rx) = std::sync::mpsc::channel();
         let control = Arc::new(Control::default());
-        let mut trial = |e| assert!(matches!(e, Event::Level(_)));
+        let mut trial = |e| assert!(matches!(e, Event::Level(..)));
         l.command(Command::Try(Arc::clone(&control), tx), &mut trial)?;
         for block in speech.chunks(320) {
             l.push(block, &mut trial)?;
@@ -579,7 +658,7 @@ mod tests {
         let mut listener = Listening::new(voice, Language::NORWEGIAN, Some(wake), vec![], false)?;
         let speech = clip("short-east")?;
         for block in speech.chunks(320) {
-            listener.push(block, &mut |e| assert!(matches!(e, Event::Level(_))))?;
+            listener.push(block, &mut |e| assert!(matches!(e, Event::Level(..))))?;
         }
         assert_eq!(listener.position, 0);
         listener.command(Command::Room(Some(6)), &mut |_| {})?;
@@ -718,7 +797,8 @@ mod tests {
                 assert!(Arc::ptr_eq(&control, &key));
                 closed += 1;
             }
-            Event::Wake(..) | Event::Progress(_, Progress::Recording { .. }) | Event::Level(_) => {}
+            Event::Wake(..) | Event::Progress(_, Progress::Recording { .. }) | Event::Level(..) => {
+            }
             _ => panic!("unexpected event for a silent wake"),
         };
         l.start(Arc::clone(&key), None, true, &mut publish)?;

@@ -246,7 +246,9 @@ it reaches the window.
 ## Errors fail the launch
 
 Any problem in a file stops its program from starting. There are no
-fallbacks and no partially applied files. Problems include:
+fallbacks and no partially applied files. The reason goes to stderr. A window
+started without a terminal, as from the desktop menu, also shows it in a small
+window of its own, without starting a session. Problems include:
 
 - TOML syntax errors and values of the wrong type,
 - values outside what a setting allows (an unknown palette name, a colour that
@@ -254,7 +256,8 @@ fallbacks and no partially applied files. Problems include:
 - unknown keys and unknown sections, including misspellings.
 
 The error names the file and the key, for example
-`unknown config key ui.mouse_captur`. Where it can, shepr reports every
+`unknown config key ui.mouse_captur`, and never prints a value that failed to
+parse. Where it can, shepr reports every
 problem in the file at once; a syntax error, or a value that cannot be read
 as its type at all, is reported alone.
 

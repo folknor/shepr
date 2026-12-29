@@ -148,13 +148,29 @@ pub(crate) fn ensure_simple_command_hook(
     Ok(())
 }
 
+// Parser diagnostics include source excerpts and sometimes the offending value.
+pub(super) fn toml_failure(
+    path: &Path,
+    content: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> InstallError {
+    let location = span.map_or_else(String::new, |span| {
+        let (line, column) = shepr_core::text_position::line_column(content, span.start);
+        format!(" at line {line}, column {column}")
+    });
+    InstallError::config_unparseable(format!(
+        "cannot parse {}: invalid TOML{location}",
+        path.display()
+    ))
+}
+
 /// Enable `features.hooks` in a Codex `config.toml`, preserving source layout
 /// when `features` is a table or root-level dotted table. An explicit false is
 /// the user's global opt-out, so installation must leave it alone.
 pub(crate) fn build_codex_config_with_hooks(content: &str) -> InstallResult<String> {
-    let mut document = content.parse::<DocumentMut>().map_err(|error| {
-        InstallError::config_unparseable(format!("could not parse Codex config.toml: {error}"))
-    })?;
+    let mut document = content
+        .parse::<DocumentMut>()
+        .map_err(|error| toml_failure(Path::new("Codex config.toml"), content, error.span()))?;
 
     let Some(features) = document.as_table_mut().get_mut("features") else {
         let mut features = Table::new();
@@ -236,14 +252,13 @@ pub(super) fn kimi_config_block_with_timeout_is_current(
     hook_path: &Path,
     timeout: Duration,
 ) -> InstallResult<bool> {
-    Ok(build_kimi_config_with_timeout(content, hook_path, timeout)
-        .is_ok_and(|updated| updated == content))
+    let updated = build_kimi_config_with_timeout(content, hook_path, timeout)?;
+    Ok(updated == content)
 }
 
 fn parse_kimi(content: &str) -> InstallResult<toml::Value> {
-    toml::from_str(content).map_err(|error| {
-        InstallError::config_unparseable(format!("could not parse Kimi config.toml: {error}"))
-    })
+    toml::from_str(content)
+        .map_err(|error| toml_failure(Path::new("Kimi config.toml"), content, error.span()))
 }
 
 fn kimi_config_uses_hook_path(content: &str, hook_path: &Path) -> InstallResult<bool> {
@@ -504,6 +519,34 @@ mod tests {
                 .expect("repeat update"),
             updated
         );
+    }
+
+    #[test]
+    fn kimi_status_explains_an_unterminated_block() {
+        let input = format!("{KIMI_CONFIG_BLOCK_BEGIN}\nuser = true\n");
+        let error = kimi_config_block_with_timeout_is_current(
+            &input,
+            Path::new("/hooks/shepr-agent-state.sh"),
+            super::super::HOOK_TIMEOUT,
+        )
+        .expect_err("valid TOML with a damaged marker");
+        assert_eq!(
+            error.kind(),
+            crate::types::InstallErrorKind::ManagedBlockConflict
+        );
+    }
+
+    #[test]
+    fn toml_failures_omit_source_lines() {
+        let input = "ok = true\nprivate_sentinel = ?\n";
+        for error in [
+            build_codex_config_with_hooks(input).expect_err("invalid Codex config"),
+            parse_kimi(input).expect_err("invalid Kimi config"),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("line 2, column"));
+            assert!(!message.contains("private_sentinel"));
+        }
     }
 
     #[test]

@@ -24,12 +24,6 @@ After a green `brokkr check`, the next run reports killing orphaned sleep
 processes that outlived it. Some test starts a sleep that nothing reaps. Which
 one is not known.
 
-## PAN-011 - An older OSC 52 copy can arrive last
-
-**Defect hunt, panes-persist.**
-
-* **An older OSC 52 copy can arrive last.** High confidence in the race, unknown frequency. docs/clipboard.md describes keeping the newest waiting copy. In shepr-mux/pane/runtime/read_effects.rs the timeout flush collects clipboard writes under the actor reply-order lock but calls apply_immediate after write_terminal_responses returns and releases it. An ordinary read calls apply_immediate inside that lock. Pause a timer after it parses copy A and unlocks, let a read publish B, then resume the timer. The server gets B then A, even with ample queue capacity. DeferredEffectOrder covers cwd and color work only. Publish the timer's nonblocking clipboard effects in parser order too.
-
 ## PAN-012 - A pane's last output can be lost at exit
 
 **Defect hunt, panes-persist.**
@@ -78,18 +72,6 @@ Build a private captured tree with each leaf's durable record, live ID and optio
 
 3. **A file size limit is not a restore resource budget.** mux/persist/restore.rs plan_restore collects all plans and launches, then SessionRestorePlan::launch attempts every plain pane before serving. Each can allocate a terminal, fork and start an actor and tasks. A large valid flat list can saturate memory, fds or process limits, including when failing launches leave placeholders. WorkspaceSet::restored in mux/workspace/set.rs also checks each insertion against prior workspaces. Limit counts on both admission and load, and bound concurrent launch work. Keep excess panes explicitly unstarted and preserve the original. Test with small injected limits and a counting launcher. Host-dependent impact.
 
-## PAN-016 - Recovery copies ignore the session size limit
-
-**Hygiene hunt, panes-persist.**
-
-4. **The recovery copy bypasses the size guard.** mux/persist/files.rs read_session_file stops at MAX_SESSION_FILE_BYTES plus one. persist/recovery.rs read_saved_layout treats oversized content as Unknown, and preserve_existing and preserve_existing_in reopen and stream the whole regular file through copy_recovery. An oversized unusable file can be copied both as required backup and as a snapshot. A growing file can keep the writer occupied. Retention bounds file count only and recovery_files collects and sorts all matching entries before pruning. Give recovery an explicit byte policy, refuse replacement when a required complete copy cannot fit, and bound directory enumeration memory. Test oversized and growing readers plus a directory beyond retention. Never treat a truncated backup as complete.
-
-## PAN-017 - Backup failures split into blocking and retrying by accident
-
-**Hygiene hunt, panes-persist.**
-
-5. **Required backup failures change policy at open.** In mux/persist/recovery.rs preserve_existing, any open failure except NotFound becomes SourceUnreadable, including transient fd exhaustion. Later source read, rewind, destination creation and sync errors become Io. persist/writer.rs preserve_unloaded_with and persist/error.rs make the first class block the boot and the second retry. reference/session-save-shutdown.md says failure to make the required backup blocks persistence, which is broader. A file that opens but fails mid-read exercises the difference. Preserve stage, source and destination in a typed error, decide which stages and causes warrant retry in one table, and test open, read, create, publish and sync failures against the documented policy.
-
 ## PAN-018 - A backup can protect a different file than the one replaced
 
 **Hygiene hunt, panes-persist.**
@@ -113,12 +95,6 @@ Build a private captured tree with each leaf's durable record, live ID and optio
 **Hygiene hunt, panes-persist.**
 
 10. **Three notions of snapshot time.** app/session.rs supplies wall_now at submission, mux/persist/recovery.rs SnapshotState::copied remembers that time even after a long save, initialize reads mtime on restart, and preserve_opened_source orders filenames by a synthetic increasing nanosecond key. A backwards clock makes duration_since fail and bypasses the interval, and copied or coarse mtimes change restart eligibility. Retention names still sort. Use a monotonic in-boot cadence and one defined restart timestamp with explicit future-time handling. Test rollback, restart with changed mtime and delayed publication. The filename width and sequence cap already have a compile-time fit assertion.
-
-## PAN-022 - Pruning can drop a newer copy and hide an error
-
-**Hygiene hunt, panes-persist.**
-
-11. **Pruning can silently sacrifice a newer copy.** mux/persist/recovery.rs prune_recovery_copies continues after an old file fails removal. If enough later removals succeed it returns Ok, hiding the error and retaining the broken oldest entry. Repeated failures can also leave more than the limit. Explicitly choose oldest-first preservation versus count, report skipped paths even when the count is met, and test a failed oldest removal with a successful second one using an injected remover.
 
 ## PAN-023 - Saved agent data is validated differently by route
 

@@ -71,6 +71,7 @@ impl RenameTarget {
 
 #[derive(Debug)]
 pub(in crate::shell) struct RenameOverlay {
+    pub(in crate::shell) opening: super::Opening,
     input: TextEditor,
     target: RenameTarget,
 }
@@ -84,6 +85,7 @@ impl RenameOverlay {
         machine: &str,
     ) -> Self {
         Self {
+            opening: super::Opening::default(),
             input: TextEditor::new(suggested_name, true),
             target: RenameTarget::NewWorkspace {
                 cwd,
@@ -94,6 +96,7 @@ impl RenameOverlay {
 
     pub(super) fn workspace(workspace_id: shepr_protocol::WorkspaceId, label: &str) -> Self {
         Self {
+            opening: super::Opening::default(),
             input: TextEditor::new(label, false),
             target: RenameTarget::Workspace { workspace_id },
         }
@@ -103,6 +106,7 @@ impl RenameOverlay {
     /// the first typed character.
     pub(super) fn pane(pane_id: shepr_protocol::PublicPaneId, label: Option<&str>) -> Self {
         Self {
+            opening: super::Opening::default(),
             input: TextEditor::new(label.unwrap_or_default(), label.is_none()),
             target: RenameTarget::Pane { pane_id },
         }
@@ -267,6 +271,7 @@ impl RenameOverlay {
         &self.input
     }
 
+    #[cfg(test)]
     pub(in crate::shell) fn target(&self) -> &RenameTarget {
         &self.target
     }

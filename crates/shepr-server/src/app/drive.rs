@@ -38,6 +38,7 @@ struct Session {
     offer: Option<(String, oneshot::Sender<String>)>,
     submission: Option<Submission>,
     reply: Option<String>,
+    reply_omitted: bool,
 }
 
 struct Submission {
@@ -94,6 +95,7 @@ impl Session {
             offer: None,
             submission: None,
             reply: None,
+            reply_omitted: false,
         }
     }
 
@@ -127,12 +129,14 @@ impl Session {
         }
         self.offer = None;
         self.reply = None;
+        self.reply_omitted = false;
         self.latest = Some((seq, offer.to_owned()));
         Ok(last != Some(seq))
     }
 
     fn codex_turn(&mut self, report: DriveObservation) -> Result<(), ApiError> {
-        if self.agent != Agent::Codex || !valid_thread(&report.session) {
+        if self.agent != Agent::Codex || report.source != "shepr:codex" || !report.valid_identity()
+        {
             return Err(invalid("unexpected Codex turn"));
         }
         // Auxiliary turns can notify too. Retire the old queue capability
@@ -161,6 +165,7 @@ impl Session {
         self.conflicting_notify = false;
         let submission = self.submission.as_ref().expect("checked above");
         self.reply = report.reply;
+        self.reply_omitted = report.reply_omitted;
         // An owner turn can finish before queue pickup. Its reply is
         // current, but the outstanding send still has no receipt.
         if submission.expected.is_some() {
@@ -404,6 +409,7 @@ impl App {
             last_reply: session
                 .filter(|_| include_reply)
                 .and_then(|s| s.reply.clone()),
+            reply_omitted: include_reply && session.is_some_and(|s| s.reply_omitted),
         }))
     }
 
@@ -437,10 +443,7 @@ impl App {
 
     pub(super) fn drive_observe(&mut self, report: DriveObservation) -> ApiResult {
         let (_, pane) = self.json_pane_with_id(&report.pane_id)?;
-        if report.offer.len() != 32
-            || !report.offer.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.pane_runtime(pane).is_none()
-        {
+        if self.pane_runtime(pane).is_none() {
             return Err(invalid("invalid drive offer"));
         }
         let current = self.drive_identity(pane);
@@ -464,7 +467,7 @@ impl App {
         let launched = known
             .filter(|s| s.agent == Agent::Claude && s.launch != DriveLaunch::Existing)
             .and_then(|s| s.id.as_ref());
-        if report.source != "shepr:claude" || claude.or(launched) != Some(&report.session) {
+        if !report.valid_identity() || claude.or(launched) != Some(&report.session) {
             return Err(invalid("unconfirmed Claude session"));
         }
         let session = self
@@ -479,6 +482,7 @@ impl App {
             return Ok(ResponseResult::Ok {});
         }
         session.reply = report.reply;
+        session.reply_omitted = report.reply_omitted;
         let (tx, rx) = oneshot::channel();
         let address = format!("\0shepr-drive-{}", report.offer);
         session.offer = Some((report.offer, tx));
@@ -488,15 +492,6 @@ impl App {
         tokio::spawn(deliver(address, rx, Arc::clone(&session.ready)));
         Ok(ResponseResult::Ok {})
     }
-}
-
-// Codex also accepts thread names. Only ever address a canonical UUID.
-fn valid_thread(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
 }
 
 // Queue insertion can succeed before the TUI picks it up, even if it
@@ -808,6 +803,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embedded_notify_binds_through_the_observation_api() {
+        let _env = IsolatedEnv::new();
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+        let pane = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        let public = app.state.pane(pane).expect("pane").public_id().to_string();
+        app.insert_test_runtime(
+            pane,
+            shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b""),
+        );
+        let start = Submission::new("first").expect("first");
+        let event = serde_json::json!({
+            "client": "codex-tui", "type": "agent-turn-complete",
+            "thread-id": "01a2b2f9-731d-7382-af7c-6d9f0c9193c5",
+            "turn-id": "01a2b2f9-731d-7382-af7c-6d9f0c9193c6",
+            "input-messages": [start.message()], "last-assistant-message": "done"
+        });
+        let mut session = Session::new(Agent::Codex, None);
+        session.submission = Some(start);
+        app.drive.0.insert(pane, session);
+        let notify = shepr_integration::codex_drive_notify();
+        let argv: Vec<String> =
+            serde_json::from_str(notify.strip_prefix("notify=").expect("notify")).expect("argv");
+        // host-program-ok: capture the embedded notifier's actual request before transport.
+        let output = shepr_test_support::command_in_scratch("python3", "drive-notify")
+            .args(["-I", "-c"])
+            .arg(
+                r#"import socket, sys
+class Capture:
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def settimeout(self, seconds): pass
+    def connect(self, path): pass
+    def sendall(self, data):
+        sys.stdout.buffer.write(data)
+        raise SystemExit(0)
+socket.socket = lambda family: Capture()
+exec(sys.argv.pop(1))
+"#,
+            )
+            .arg(argv.last().expect("code"))
+            .arg(event.to_string())
+            .env("SHEPR_ENV", "1")
+            .env("SHEPR_PANE_ID", public)
+            .env("SHEPR_SOCKET_PATH", "unused")
+            .output()
+            .expect("notify");
+        let request: shepr_api::schema::Request =
+            serde_json::from_slice(&output.stdout).expect("hook request");
+        let shepr_api::schema::Method::DriveObserve(report) = request.method else {
+            panic!("expected observation")
+        };
+        app.drive_observe(report).expect("observe");
+        let session = &app.drive.0[&pane];
+        assert_eq!(session.id.as_deref(), event["thread-id"].as_str());
+        assert_eq!(
+            session.offer().map(String::as_str),
+            Some("01a2b2f9731d7382af7c6d9f0c9193c6")
+        );
+    }
+
+    #[tokio::test]
     async fn codex_binds_on_exact_launch_and_requires_the_same_thread_for_later_turns() {
         let mut session = Session::new(Agent::Codex, None);
         let start = Submission::new("first").expect("first");
@@ -815,9 +873,10 @@ mod tests {
             pane_id: "w1:p1".into(),
             source: "shepr:codex".into(),
             session: "01a2b2f9-731d-7382-af7c-6d9f0c9193c5".into(),
-            offer: "one".into(),
+            offer: "01a2b2f9731d7382af7c6d9f0c9193c1".into(),
             seq: 1,
             reply: Some("reply".into()),
+            reply_omitted: false,
             receipt: Some(format!("generate a title for {}", start.message())),
         };
         let first = start.message();
@@ -825,6 +884,27 @@ mod tests {
         assert!(session.codex_turn(turn.clone()).is_err());
         assert!(session.id.is_none() && session.reply.is_none());
         turn.receipt = Some(first);
+        for id in [
+            turn.session.to_uppercase(),
+            turn.session.replace("-7", "-4"),
+            turn.session.replace("-af", "-ff"),
+        ] {
+            let mut bad = turn.clone();
+            bad.session = id.clone();
+            assert!(session.codex_turn(bad).is_err());
+            let mut bad = turn.clone();
+            bad.offer = id.replace('-', "");
+            assert!(session.codex_turn(bad).is_err());
+        }
+        assert!(session.id.is_none());
+        assert!(
+            session
+                .submission
+                .as_ref()
+                .expect("pending")
+                .expected
+                .is_some()
+        );
         session.codex_turn(turn.clone()).expect("bind");
         assert_eq!(session.offer(), Some(&turn.offer));
         assert!(session.codex_turn(turn.clone()).is_err());
@@ -855,6 +935,7 @@ mod tests {
         let mut session = app.drive.0.remove(&pane).expect("launch");
         let mut other = turn.clone();
         other.session = "01a2b2f9-731d-7382-af7c-6d9f0c9193c6".into();
+        other.offer = "01a2b2f9731d7382af7c6d9f0c9193c4".into();
         other.seq = 2;
         assert!(session.codex_turn(other).is_err());
         assert!(session.offer().is_none());
@@ -878,18 +959,19 @@ mod tests {
         let message = next.message();
         session.submission = Some(next);
         turn.seq = 3;
-        turn.offer = "two".into();
+        turn.offer = "01a2b2f9731d7382af7c6d9f0c9193c2".into();
         turn.reply = Some("owner turn".into());
         session.codex_turn(turn.clone()).expect("unrelated reply");
         assert_eq!(session.reply.as_deref(), Some("owner turn"));
         turn.seq = 4;
-        turn.offer = "three".into();
+        turn.offer = "01a2b2f9731d7382af7c6d9f0c9193c3".into();
         turn.receipt = Some(message);
         for other in ["name", "01a2b2f9-731d-7382-af7c-6d9f0c9193c6"] {
             assert!(
                 session
                     .codex_turn(DriveObservation {
                         session: other.into(),
+                        offer: "01a2b2f9731d7382af7c6d9f0c9193c5".into(),
                         seq: 5,
                         ..turn.clone()
                     })
@@ -906,8 +988,11 @@ mod tests {
                 .is_some()
         );
         turn.seq = 6;
+        turn.reply = None;
+        turn.reply_omitted = true;
         session.codex_turn(turn.clone()).expect("second");
         assert_eq!(session.offer(), Some(&turn.offer));
+        assert!(session.reply.is_none() && session.reply_omitted);
     }
 
     /// The reports are what the installed release hook sends for SessionStart

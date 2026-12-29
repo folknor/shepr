@@ -10,7 +10,9 @@ use shepr_protocol::{
     names,
 };
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
+
+use crate::limits::READ as READ_LIMIT;
 
 struct View {
     id: u64,
@@ -20,7 +22,8 @@ struct View {
     evidence: Option<ObserverAction>,
     revision: Option<ContentRevision>,
     control: bool,
-    read: Option<u64>,
+    intent: u64,
+    read: Option<(u64, Instant)>,
     pending: Vec<(u64, u64)>,
 }
 
@@ -69,6 +72,7 @@ fn open(session: &WindowSession, msg: &Value) -> Option<View> {
         runtime: None,
         revision: None,
         control: false,
+        intent: 0,
         read: None,
         pending: Vec::new(),
     })
@@ -115,7 +119,7 @@ impl View {
 
     fn reply(&mut self, id: u64, result: Result<Observation, String>) -> Option<Value> {
         let view = self.id;
-        if self.read == Some(id) {
+        if self.read.is_some_and(|(n, _)| n == id) {
             self.read = None;
             match result {
                 Ok(Observation::Text {
@@ -128,13 +132,18 @@ impl View {
                     self.revision = Some(revision);
                     Some(json!({"type":"fleet","op":"text","view":view,"text":text}))
                 }
-                Ok(_) => None,
+                // Also a first answer: a pane inside a synchronized update has
+                // no text to show for a moment. The next refresh asks again,
+                // with the same evidence, and the page gives the whole open 10
+                // seconds before it closes the view.
+                Ok(Observation::Unchanged) => None,
+                Ok(_) => Some(error(view, "Unexpected pane read reply. Open it again.")),
                 Err(message) => Some(error(view, &message)),
             }
         } else {
             let i = self.pending.iter().position(|(n, _)| *n == id)?;
             let (_, input) = self.pending.swap_remove(i);
-            Some(json!({"type":"fleet","op":"input","view":view,"id":input,"error":result.err()}))
+            Some(input_reply(view, input, result))
         }
     }
 
@@ -147,9 +156,27 @@ impl View {
     }
 }
 
+fn input_reply(view: u64, input: u64, result: Result<Observation, String>) -> Value {
+    let failure = match result {
+        Ok(Observation::Queued) => None,
+        Err(message) => Some(message),
+        Ok(_) => {
+            return error(
+                view,
+                "Unexpected input reply. Check delivery before repeating.",
+            );
+        }
+    };
+    json!({"type":"fleet","op":"input","view":view,"id":input,"error":failure})
+}
+
+fn expired(read: Option<(u64, Instant)>, now: Instant) -> bool {
+    read.is_some_and(|(_, deadline)| now >= deadline)
+}
+
 /// Whether the lost request was an input. A lost read is cleared.
-fn lost_input(read: &mut Option<u64>, pending: &[(u64, u64)], id: u64) -> bool {
-    if *read == Some(id) {
+fn lost_input(read: &mut Option<(u64, Instant)>, pending: &[(u64, u64)], id: u64) -> bool {
+    if read.is_some_and(|(n, _)| n == id) {
         *read = None;
     }
     pending.iter().any(|(input, _)| *input == id)
@@ -259,8 +286,13 @@ struct Browser {
 
 impl Browser {
     fn close(&mut self, session: &mut WindowSession) {
-        if let Some(read) = self.view.take().and_then(|v| v.read) {
-            session.forget_reply(CommandKind::Observe, read);
+        if let Some(v) = self.view.take() {
+            for (id, _) in v.pending {
+                session.forget_reply(CommandKind::Observe, id);
+            }
+            if let Some((read, _)) = v.read {
+                session.forget_reply(CommandKind::Observe, read);
+            }
         }
     }
 
@@ -282,7 +314,9 @@ impl Browser {
                     .then(|| error(id, "Pane unavailable. Refresh the fleet."));
             }
             "close" => {
-                self.close(session);
+                if self.view.as_ref().is_some_and(|v| v.id == id) {
+                    self.close(session);
+                }
                 return None;
             }
             _ => {}
@@ -292,8 +326,12 @@ impl Browser {
             .as_mut()
             .filter(|v| v.id == id && v.live(session) && v.runtime.is_some())?;
         if op == "take" {
+            let intent = msg["intent"].as_u64().filter(|n| *n > v.intent)?;
+            v.intent = intent;
             v.control = msg["on"] == true;
-            return Some(json!({"type":"fleet","op":"take","view":id,"on":v.control}));
+            return Some(json!({
+                "type":"fleet","op":"take","view":id,"on":v.control,"intent":intent
+            }));
         }
         if op != "input" {
             return None;
@@ -314,6 +352,11 @@ impl Browser {
 
     fn poll(&mut self, session: &mut WindowSession) -> Option<Value> {
         let v = self.view.as_mut()?;
+        if expired(v.read, Instant::now()) {
+            let id = v.id;
+            self.close(session);
+            return Some(error(id, "Pane read unanswered. Open it again."));
+        }
         if !v.live(session)
             || (v.read.is_none()
                 && !v.send(
@@ -328,7 +371,8 @@ impl Browser {
             self.close(session);
             return Some(error(id, "Pane disconnected. Open it again."));
         }
-        v.read.get_or_insert(self.sequence);
+        v.read
+            .get_or_insert_with(|| (self.sequence, Instant::now() + READ_LIMIT));
         None
     }
 }
@@ -445,13 +489,22 @@ mod tests {
 
     #[test]
     fn a_lost_read_is_asked_again_and_a_lost_input_is_unknown() {
-        let mut read = Some(4);
+        let now = Instant::now();
+        let mut read = Some((4, now + READ_LIMIT));
+        assert!(!expired(read, now));
+        assert!(expired(read, now + READ_LIMIT));
         let pending = [(5, 1), (6, 2)];
         assert!(!lost_input(&mut read, &pending, 3));
-        assert_eq!(read, Some(4));
+        assert_eq!(read, Some((4, now + READ_LIMIT)));
         assert!(!lost_input(&mut read, &pending, 4));
         assert_eq!(read, None);
         assert!(lost_input(&mut read, &pending, 6));
+    }
+
+    #[test]
+    fn only_queued_confirms_input() {
+        assert_eq!(input_reply(2, 3, Ok(Observation::Unchanged))["op"], "error");
+        assert!(input_reply(2, 3, Ok(Observation::Queued))["error"].is_null());
     }
 
     #[test]

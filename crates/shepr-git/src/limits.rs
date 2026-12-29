@@ -31,6 +31,9 @@ pub(crate) const GIT_CHILD_BUDGET: usize = 16;
 /// a truncated listing that could hide dependencies from the cache.
 pub(crate) const MAX_GIT_PIPE_BYTES: usize = 8 * 1024 * 1024;
 
+/// A gitfile or commondir holds just one path, plus prefix and line endings.
+pub(crate) const MAX_GIT_PATH_FILE_BYTES: u64 = 64 * 1024;
+
 /// Maximum bytes read from one loose Git ref file; far above any real ref,
 /// it bounds the read of a corrupt or hostile file.
 pub(crate) const MAX_GIT_REF_FILE_BYTES: usize = 64 * 1024;

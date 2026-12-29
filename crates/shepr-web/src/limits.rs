@@ -15,3 +15,7 @@ pub(crate) const CHUNK: usize = 8192;
 /// corrections even during a sustained stream of keypresses.
 pub(crate) const PANE_REFRESH: Duration = Duration::from_millis(250);
 pub(crate) const PANE_INPUTS: usize = 20;
+/// How long one pane read may go unanswered. The page in fleet.js gives an open,
+/// a takeover and an input the same time, each on its own clock, since the
+/// socket itself can be what stopped answering.
+pub(crate) const READ: Duration = Duration::from_secs(10);

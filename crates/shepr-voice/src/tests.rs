@@ -58,7 +58,12 @@ fn failed_piece_invalidates_even_a_nonempty_result() -> Result<()> {
 #[test]
 fn missing_models_name_the_file() {
     let result = Voice::load(Path::new("/nonexistent/voice"));
-    assert!(result.is_err_and(|e| e.to_string().contains("silero_vad.onnx")));
+    assert!(result.is_err_and(|e| {
+        matches!(e.downcast_ref::<ModelFile>(), Some(ModelFile::Vad(_)))
+            && e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            && e.to_string().contains("silero_vad.onnx")
+    }));
 }
 
 #[test]

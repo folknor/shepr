@@ -131,14 +131,12 @@ use super::overlays::{
 use crossterm::event::{KeyCode, KeyModifiers};
 #[derive(Clone, PartialEq, Eq)]
 enum Subject {
-    New,
+    Rename(Opening),
     Help,
     Navigator(Opening),
     Workspace(shepr_protocol::WorkspaceId),
     Pane(PublicPaneId),
     Question(Opening),
-    RenameWorkspace(shepr_protocol::WorkspaceId),
-    RenamePane(PublicPaneId),
 }
 
 /// The payload of a button stays private. A delayed click can never become
@@ -240,17 +238,12 @@ fn menu_subject(target: &ContextMenuTarget) -> Subject {
 
 impl ClientShellState {
     fn panel_subject(&self) -> Option<Subject> {
-        use super::overlays::rename::RenameTarget;
         Some(match self.overlay.as_ref()? {
             Overlay::ConfirmClose(dialog) => Subject::Question(dialog.opening.clone()),
             Overlay::ConfirmRestart(dialog) => Subject::Question(dialog.opening.clone()),
             Overlay::Navigator(nav) => Subject::Navigator(nav.opening.clone()),
             Overlay::ContextMenu(menu) => menu_subject(&menu.target),
-            Overlay::Rename(dialog) => match dialog.target() {
-                RenameTarget::NewWorkspace { .. } => Subject::New,
-                RenameTarget::Workspace { workspace_id } => Subject::RenameWorkspace(*workspace_id),
-                RenameTarget::Pane { pane_id } => Subject::RenamePane(*pane_id),
-            },
+            Overlay::Rename(dialog) => Subject::Rename(dialog.opening.clone()),
             Overlay::Help(_) => Subject::Help,
             Overlay::GlobalMenu(_) => return None,
         })
@@ -1047,6 +1040,17 @@ mod tests {
         shell
             .window_action(current.buttons[0].press(dest.clone()))
             .expect("cancel current dialog");
+        shell.rename_workspace_by_id(*pane.workspace_id());
+        let mut editor = dest.clone();
+        editor.panel = Some(std::sync::Arc::new(shell.window_panel().expect("rename")));
+        shell.overlay = None;
+        shell.rename_workspace_by_id(*pane.workspace_id());
+        assert!(
+            shell
+                .window_action(WindowAction::Host(editor, WindowInput::Paste("old".into())))
+                .is_none()
+        );
+        shell.overlay = None;
         shell.open_pane_context_menu(pane, 0, 0);
         let menu = shell.window_panel().expect("pane");
         let zoom = menu

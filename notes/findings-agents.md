@@ -18,6 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## AGT-075 - A Git failure no longer says why
+
+Git's stderr is deliberately kept out of errors, logs and the cache, because it
+can hold private values. Common causes such as dubious ownership of a checkout
+now show only an exit status. Recognise a few fixed causes and name them without
+passing text through. Found by reading, not observed.
+
 ## AGT-007 - Several agents still install a hook of the same file name
 
 Claude and Copilot both install hooks/shepr-agent-state.sh with different bytes.
@@ -36,14 +43,6 @@ not read, so a long prompt can hide an otherwise recognisable wrapper and the
 probe evidence does not say why. Arguments are also converted to text lossily,
 so distinct path bytes can become the same path before canonicalization.
 Telling these apart touches the probe evidence and its consumers.
-
-## AGT-074 - Kimi hook status hides why a config cannot be edited
-
-In shepr-integration/src/config_edit.rs the Kimi status check compares the file
-with what the writer would produce and maps every writer error to not current.
-That includes a parse error in the content left after the managed block is
-removed, so the reason is lost at that point. The registry validates the
-original TOML separately. Found by reading, not observed.
 
 ## AGT-017 - Agent config directories are resolved by several different rules
 
@@ -118,30 +117,6 @@ Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLoca
 **Hygiene hunt, agents-host.**
 
 - **Installer serialization has a narrower scope than the files.** config_file.rs config_update_lock_path keys a canonical target below env.rs resolve_config_update_lock_dir's XDG state root. Two processes with different state roots can edit the same file under separate locks. atomic_replace.rs explicitly records the lack of a managed-asset lock and the orphan staging problem. targets.rs installs assets before configs, so interruption can leave a mixed generation. A host-shared per-target lock under a common shepr-owned runtime root would cover cooperating local publishers across state roots. Require that lock for both asset and config publication and recovery. Keep rename staging on the destination filesystem, reclaim only proven shepr staging files under the lock, never sweep an agent directory by age alone. Test overlapping installs with two state roots and failure after each publication. Shared files across hosts or external writers still need conflict handling.
-
-## AGT-022 - A config edit may not use the bytes that were checked
-
-**Hygiene hunt, agents-host.**
-
-- **The bytes edited need not be the snapshot.** config_file.rs lock_config_for_update captures A. targets.rs ConfigEdit::prepare and opencode_config.rs prepare_plugin read the path again and edit B. If an external writer restores A before write_config_for_update compares bytes, a B-based edit passes and can reintroduce changes the writer discarded. Even without the reversal a second read can decide no change on a different version. Expose the captured bytes through ConfigUpdateLock, construct edits only from that snapshot, retain the final conflict check. Inject A/B/A between stages in a test. The final compare and rename still cannot exclude a noncooperating writer in the intervening window.
-
-## AGT-023 - A disabled hook can be reported as current
-
-**Hygiene hunt, agents-host.**
-
-- **Current can include a disabled hook.** integration/json_edit.rs canonical_registration_entry_matches deliberately ignores extra fields even disabled=true. registry.rs json_hook_commands_registered uses the subset match and command counts. This measures registration text, not operation. Where the host supports disabling, distinguish disabled from active without overwriting the owner's choice. Add fixtures for a disabled entry and unrelated extra fields. I did not verify which host versions honor each disabling field.
-
-## AGT-024 - Config parse errors can print the offending line
-
-**Hygiene hunt, agents-host.**
-
-- **Errors can carry the config itself.** integration/config_edit.rs embeds the Display of toml_edit and toml errors for Codex and Kimi. registry.rs read_toml does likewise. types.rs passes strings through and actions.rs logs %error on status and install failure. TOML diagnostics can include the offending source line, potentially credentials in an agent file. config/io.rs Document::parse similarly forwards parser text to launch diagnostics. config/claude.rs already avoids this for hrafnar. Use path, operation, line, column and a safe reason category. Test with a malformed line containing a sentinel through the final log and launch formatter. No real secret or actual leak was checked.
-
-## AGT-025 - Installer IO errors do not say which file failed
-
-**Hygiene hunt, agents-host.**
-
-- **IO context is uneven.** integration/file_ops.rs read_config_bytes names the path on open but propagates read_to_end directly. config_file.rs Replacement::prepare propagates its write-access open directly. InstallError::Io plus an integration label in actions.rs does not identify which of Codex's two configs failed. Attach operation and path at the IO boundary. Inject open, mid-read and publish failures and assert the final structured fields without source text.
 
 ## AGT-026 - Hook transport rules differ per runtime
 
@@ -273,24 +248,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 
 - **Validated bounds can lose their type.** config/validated.rs converts BoundedGridSize to GridSize immediately after checking headless dimensions and repeats the error policy in prose. core/geometry.rs deliberately allows a raw host GridSize outside those limits. Retain BoundedGridSize until a raw grid is required and format its error once. Existing exact-limit tests are useful. I found no separate incorrect grid arithmetic or sidebar numeric rule acceptance in the inspected code.
 
-## AGT-045 - Git metadata files are read without limits
-
-**Hygiene hunt, agents-host.**
-
-- **Unbounded metadata reads.** git/discovery.rs locate_git_dir and git_common_dir_for_git_dir use access.rs read_to_string without a cap. A huge gitfile can consume memory. A FIFO commondir or loose ref can stall File::open before even the bounded ref reader runs. Use a pinned regular-file primitive within announced mount access and a cap for every metadata format. Retain the absent versus unreadable distinction of read_git_ref_file_state. Test oversized gitfile and commondir plus nonregular refs without actually blocking.
-
-## AGT-046 - A missing Git revision is recognised by its wording
-
-**Hygiene hunt, agents-host.**
-
-- **Probe semantics depend on English prose.** git/discovery.rs decides a missing revision by searching stderr for "Needed a single revision". runner.rs pins LC_ALL=C, which covers translations but not changed wording or a wrapper. Use an exit-status-based quiet verification where possible and test changed wording, absent refs and genuine read errors. Do not classify all failures as a missing ref.
-
-## AGT-047 - Git error text reaches logs and the cache
-
-**Hygiene hunt, agents-host.**
-
-- **Git error payloads reach logs and cache.** git/discovery.rs copies the complete stderr lossily, git/lib.rs GitReadError displays it trimmed, status.rs stores and deduplicates the error, and server/app/events.rs logs %error. MAX_GIT_PIPE_BYTES allows 8 MiB per stream. A failing helper or Git config diagnostic can emit private names, URLs, multiline text or volatile details that defeat deduplication. Keep a stable operation, cwd and exit/error category for identity and a small sanitized preview only where safe. Test repeated failures with different stderr, oversized lines and a sentinel. No actual secrets seen.
-
 ## AGT-048 - Git config tracking guesses the host's defaults
 
 **Hygiene hunt, agents-host.**
@@ -308,12 +265,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 **Hygiene hunt, agents-host.**
 
 - **File identity is not content identity.** platform/file_stamp.rs includes device, inode, length, mtime and ctime down to nanoseconds. git/config.rs stamp and deps_current rely on equality for tracked dependencies. A same-length in-place edit within one coarse filesystem tick can preserve all fields. The second origin query during population does not catch a later collision. Bound reuse by age or hash the small inputs when freshness matters. Test equal synthetic stamps with changed contents. I did not measure actual filesystem resolution.
-
-## AGT-051 - Git refresh requests can queue behind a stalled worker
-
-**Hygiene hunt, agents-host.**
-
-- **Refresh scheduling has two owners.** server/app/git_refresh.rs coalesces in-flight refresh requests but mark_due sends worker.invalidate before checking that flag. git/worker.rs spawn uses an unbounded channel and invalidate can send repeatedly while cache_may_hold_entries stays true. A stalled worker can accumulate redundant invalidations, and the public refresh API itself accepts multiple outstanding target vectors. Coalesce invalidation in the worker mailbox, explicitly preserve ordering relative to clear and refresh, and test a blocked worker with a burst. The normal server scheduler already limits refresh vectors.
 
 ## AGT-052 - Git cache decisions read the clock themselves
 

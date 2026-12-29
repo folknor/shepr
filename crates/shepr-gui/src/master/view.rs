@@ -731,8 +731,9 @@ impl Desktop {
                                 .bg(rgb(style.selected))
                                 .when(ready, |d| {
                                     d.cursor_pointer()
-                                        .bg(rgb(0x305d91))
-                                        .hover(|s| s.bg(rgb(0x4071ae)))
+                                        .bg(rgb(self.accent()))
+                                        .text_color(rgb(style.chrome))
+                                        .hover(gpui::Styled::underline)
                                 })
                                 .child("Send")
                                 .on_click(cx.listener(move |this, _, _, cx| {

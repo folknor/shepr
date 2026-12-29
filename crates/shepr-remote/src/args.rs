@@ -29,7 +29,7 @@ pub enum RemoteCliCommand<'a> {
     /// command then exits with `shepr_launch::stop::ServerStopExit::BootMismatch`.
     /// With no server running it exits with `ServerStopExit::NoServer`.
     ServerStop {
-        expected_boot: &'a str,
+        expected_boot: &'a shepr_protocol::BootId,
     },
 }
 
@@ -63,7 +63,7 @@ impl<'a> RemoteCliCommand<'a> {
             }
             Self::WaitForServer => args.push(COMMAND_REMOTE_WAIT_FOR_SERVER),
             Self::ServerStop { expected_boot } => {
-                args.extend([COMMAND_STOP, FLAG_EXPECT_BOOT, expected_boot]);
+                args.extend([COMMAND_STOP, FLAG_EXPECT_BOOT, expected_boot.as_str()]);
             }
         }
         args

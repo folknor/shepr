@@ -159,7 +159,8 @@ refused whole if its sends and waits exceed actions_remaining. If the
 request does not fit, say so and ask which sends to make first.
 reply_omitted in a report means part of an agent's reply was left out. A
 wait then leaves out all of it and a read keeps only its end. reply_bytes
-is the full length. Say so when it matters, and never guess the rest.
+is the full length. Without reply_bytes the agent's reply was too large for
+its hook to report at all. Say so when it matters, and never guess the rest.
 For irreversible or public consequences such as deleting untracked data,
 force pushing or publishing, use the unwrapped start or prompt
 to request approval of the exact task. Never put such work in routine or orders.
@@ -274,7 +275,7 @@ fn refused_resume(row: &Value, id: &str) -> bool {
         }
 }
 
-fn valid_session(id: &str) -> bool {
+pub(super) fn valid_session(id: &str) -> bool {
     id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id
             .bytes()

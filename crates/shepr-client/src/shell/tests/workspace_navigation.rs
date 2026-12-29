@@ -438,6 +438,37 @@ fn mouse_clicks_cancel_remote_workspace_navigation() {
 }
 
 #[test]
+fn a_workspace_release_cannot_select_a_reconnected_machine() {
+    let (mut state, remote) = state_with_remote();
+    state.compose(100, 28).expect("workspace rows");
+    let rect = workspace_rect(&state, &remote, "w1");
+    let click = |kind| {
+        RawInputEvent::Mouse(MouseEvent {
+            kind,
+            column: rect.x + 2,
+            row: rect.y,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+    state.handle_raw_events(vec![click(MouseEventKind::Down(MouseButton::Left))]);
+
+    let mut next = snapshot();
+    next.boot_id = crate::tests::test_boot_id("remote-boot");
+    next.workspaces[0].label = "remote-workspace".into();
+    state.connect_endpoint_with_snapshot(&remote, 2, Box::new(next));
+    let release = state.handle_raw_events(vec![click(MouseEventKind::Up(MouseButton::Left))]);
+    assert!(release.actions.is_empty());
+
+    state.compose(100, 28).expect("fresh rows");
+    state.handle_raw_events(vec![click(MouseEventKind::Down(MouseButton::Left))]);
+    let fresh = state.handle_raw_events(vec![click(MouseEventKind::Up(MouseButton::Left))]);
+    assert!(matches!(
+        fresh.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint(location)] if location.endpoint == remote
+    ));
+}
+
+#[test]
 fn foreign_preview_survives_local_updates_and_rejects_stale_enter() {
     for invalidation in ["offline", "deleted", "boot", "generation"] {
         let (mut state, remote_id) = state_with_remote();
@@ -1322,6 +1353,19 @@ fn agent_selection_follows_its_agent_through_list_changes() {
     state.edit_endpoint_snapshot(&ClientEndpointId::Local, |snapshot| snapshot.agents.clear());
     assert_selected(&state, &ClientEndpointId::Local, "w2");
     assert_eq!(state.mode.kind(), ClientShellMode::Navigate);
+}
+
+#[test]
+fn navigate_enter_rejects_a_replacement_machine_action() {
+    let (mut state, remote) = state_with_remote();
+    state.set_endpoint_status(&remote, EndpointFailureStatus::Reconnecting);
+    state.set_machine_state(&remote, crate::shell::MachineState::NeedsLogin);
+    state.compose(100, 28).expect("machine rows");
+    enter_navigation(&mut state);
+    preview_key(&mut state, b"\x1b[B");
+    assert!(state.mode.preview().expect("retry").is_machine_entry());
+    state.set_machine_state(&remote, crate::shell::MachineState::NotRunning);
+    assert!(state.handle_input_bytes(b"\r").actions.is_empty());
 }
 
 /// Navigate mode steps onto a machine's Connect entry in its place among the workspaces,

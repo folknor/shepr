@@ -1465,7 +1465,7 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
         drop(s);
         let mut s = service(&dir);
         assert_eq!(s.history.held(), Some("next"));
-        let submitted = s.history.times(2, 1)[0].expect("submitted");
+        let submitted = s.history.times(2, 1).expect("times")[0].expect("submitted");
         let aged = s.history.held_accounts(Some(submitted + 120));
         assert_eq!(aged[0].windows[0].age_minutes, Some(5));
         assert_eq!(aged[0].windows[0].reset_minutes, Some(58));
@@ -1513,7 +1513,7 @@ fn unused_continue_expires_and_a_failed_order_consumes_it() {
     s.history.record(Event::Continued).expect("continue");
     drop(s);
     let mut s = service(&dir);
-    let chosen = s.history.times(1, 1)[0].expect("choice time");
+    let chosen = s.history.times(1, 1).expect("times")[0].expect("choice time");
     assert_eq!(s.history.session().reply, Some(1));
     assert!(!s.history.expired(1, Some(chosen + 59)));
     assert!(s.history.expired(1, Some(chosen + 60)));
@@ -1679,10 +1679,10 @@ fn turns_index_survives_reopen_and_ignores_non_messages() {
     ] {
         app.history.record(event).expect("save");
     }
-    assert_eq!(app.history.owners(0, 3), vec![0]);
+    assert_eq!(app.history.owners(0, 3).expect("owners"), vec![0]);
     drop(app);
     let mut app = service(&dir);
-    assert_eq!(app.history.owners(1, 5), vec![3]);
+    assert_eq!(app.history.owners(1, 5).expect("owners"), vec![3]);
     assert!(
         app.request(Command::Turns {
             id: id.clone(),
@@ -2407,4 +2407,221 @@ fn last_wait_reports_skipped_remote_preview() {
     }
     assert_eq!(s.history.attempts(), MASTER_STEPS);
     assert!(matches!(s.history.last(), Some(Event::Advisory { .. })));
+}
+
+#[test]
+fn journal_checks_header_and_checkpoint_without_echoing_rows() {
+    use std::fs;
+
+    let dir = ScratchDir::new("master-header");
+    let app = service(&dir);
+    let directory = app.location.directory.clone();
+    drop(app);
+    let path = directory.join("conversation.jsonl");
+    let header = "\"master-0123456789abcdef\"\n";
+    let fixture = concat!(
+        "[1,{\"kind\":\"owner\",\"text\":\"hello\"}]\n",
+        "{\"id\":\"native\",\"reply\":2,\"report\":{},\"cursor\":2}\n",
+        "[2,{\"kind\":\"answer\",\"text\":\"ok\"}]\n"
+    );
+    fs::write(&path, format!("{header}{fixture}")).expect("fixture");
+    let mut history = History::open(&directory).expect("current transcript");
+    assert_eq!(history.session().cursor, 2);
+    assert_eq!(history.recent(2, 2).expect("events").len(), 2);
+    drop(history);
+    for row in [
+        "\"master-0123456789abcdef\"",
+        "{\"transition_v1\":{\"events\":[],\"session\":null}}",
+        "{private",
+    ] {
+        fs::write(&path, format!("{header}{row}\n")).expect("damage");
+        let error = History::open(&directory)
+            .err()
+            .expect("bad row")
+            .to_string();
+        assert!(error.contains(&format!("byte {} of", header.len())));
+        assert!(!error.contains("private"));
+        let kept = fs::read_to_string(&path).expect("kept");
+        assert_eq!(kept, format!("{header}{row}\n"));
+    }
+}
+
+#[test]
+fn odd_checkpoints_from_other_builds_keep_the_conversation() {
+    use std::fs;
+
+    let dir = ScratchDir::new("master-old-rows");
+    let app = service(&dir);
+    let directory = app.location.directory.clone();
+    drop(app);
+    let path = directory.join("conversation.jsonl");
+    for (session, usable) in [
+        ("{\"id\":\"native\",\"report\":{},\"cursor\":99}", true),
+        ("{\"id\":\"native\",\"report\":{},\"cursor\":0}", true),
+        ("{\"id\":\"--flag\",\"report\":{},\"cursor\":1}", false),
+    ] {
+        let row = concat!(
+            "\"master-0123456789abcdef\"\n",
+            "[1,{\"kind\":\"owner\",\"text\":\"hello\"}]\n",
+            "[null,{\"kind\":\"answer\",\"text\":\"ok\"}]\n"
+        );
+        fs::write(&path, format!("{row}{session}\n")).expect("fixture");
+        let mut history = History::open(&directory).expect("kept");
+        assert_eq!(history.recent(2, 2).expect("events").len(), 2);
+        assert!(history.session().cursor <= 2);
+        assert_eq!(history.session().id.is_some(), usable);
+        assert_eq!(history.recovering(), !usable);
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_that_cannot_be_opened_says_why() {
+    let dir = ScratchDir::new("master-unopened");
+    let app = service(&dir);
+    let directory = app.location.directory.clone();
+    drop(app);
+    std::fs::write(directory.join("conversation.jsonl"), "{private\n").expect("damage");
+    let (tx, mut rx) = mpsc::channel::<super::Request>(1);
+    let (reply, answer) = std::sync::mpsc::channel::<ApiResult>();
+    let reply = Box::new(move |result| reply.send(result).expect("client"));
+    assert!(tx.try_send((Command::Status, reply)).is_ok());
+    drop(tx);
+    assert!(super::opened(&directory, &mut rx).await.is_none());
+    let error = answer.recv().expect("answer").expect_err("refused");
+    assert_eq!(error.code, ApiErrorCode::InvalidRequest);
+    let message = error.into_message();
+    assert!(message.contains("byte 0 of"), "{message}");
+    assert!(!message.contains("private"), "{message}");
+}
+
+#[test]
+fn torn_decisions_restore_only_whole_transitions() {
+    use std::fs;
+
+    for decision in ["held", "answer", "approval", "stop"] {
+        let dir = ScratchDir::new("master-transition");
+        let mut app = service(&dir);
+        let directory = app.location.directory.clone();
+        let path = directory.join("conversation.jsonl");
+        let text = "order".to_owned();
+        if decision == "held" {
+            app.history.hold(text.clone(), vec![]).expect("hold");
+            app.history.stage(Event::NewSession);
+        } else {
+            app.history
+                .record(Event::Owner { text: text.clone() })
+                .expect("order");
+            let session = history::Session {
+                id: Some("native".into()),
+                cursor: 1,
+                ..Default::default()
+            };
+            app.history.stage_session(if decision == "stop" {
+                history::Update::Stop(session)
+            } else {
+                history::Update::Model(session)
+            });
+        }
+        let boundary = usize::try_from(fs::metadata(&path).expect("length").len()).expect("fits");
+        let event = match decision {
+            "held" => Event::Owner { text },
+            "approval" => Event::Approval { action: start() },
+            _ => Event::Answer {
+                text: "done".into(),
+            },
+        };
+        app.history.record(event).expect("commit");
+        drop(app);
+        let bytes = fs::read(&path).expect("journal");
+        for end in boundary..=bytes.len() {
+            fs::write(&path, &bytes[..end]).expect("cut");
+            let mut history = History::open(&directory).expect("restore");
+            let page = history.page(0, String::new()).expect("read");
+            if end < bytes.len() {
+                assert!(history.session().id.is_none());
+                if decision == "held" {
+                    assert_eq!(history.held(), Some("order"));
+                    assert_eq!(page.events.len(), 1);
+                } else {
+                    assert!(matches!(page.events.last(), Some(Event::Fault { .. })));
+                }
+            } else if decision == "held" {
+                assert!(history.held().is_none());
+                assert_eq!(history.owners(0, 3).expect("released"), vec![2]);
+            } else {
+                assert_eq!(history.session().id.as_deref(), Some("native"));
+                let expected = if decision == "answer" { 2 } else { 1 };
+                assert_eq!(history.session().cursor, expected);
+                // A restored approval is expired by the restart, which says so.
+                if decision == "approval" {
+                    assert!(matches!(
+                        page.events[1..],
+                        [Event::Approval { .. }, Event::Fault { .. }]
+                    ));
+                } else {
+                    assert_eq!(page.events.len(), 2);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_advisory_before_a_proposal_still_reaches_the_model() {
+    let dir = ScratchDir::new("master-advisory");
+    let mut app = service(&dir);
+    app.history
+        .record(Event::Owner {
+            text: "order".into(),
+        })
+        .expect("order");
+    app.history.stage(Event::Compacted);
+    app.history
+        .stage_session(history::Update::Model(history::Session {
+            id: Some("native".into()),
+            cursor: 1,
+            ..Default::default()
+        }));
+    app.history.stage(Event::Advisory {
+        text: "low budget".into(),
+    });
+    app.history
+        .record(Event::Running { action: start() })
+        .expect("commit");
+    let directory = app.location.directory.clone();
+    assert_eq!(app.history.session().cursor, 2);
+    drop(app);
+    let mut history = History::open(&directory).expect("restore");
+    assert_eq!(history.session().cursor, 2);
+    assert!(matches!(
+        history.page(2, String::new()).expect("unseen").events[0],
+        Event::Advisory { .. }
+    ));
+}
+
+#[test]
+fn history_checks_empty_end_reversed_and_extreme_cursors() {
+    let dir = ScratchDir::new("master-ranges");
+    let mut app = service(&dir);
+    let id = app.history.summary().id;
+    let Ok(ResponseResult::MasterPage(page)) =
+        app.request(Command::Read { id, after: 0 }).expect("read")
+    else {
+        panic!("empty conversation");
+    };
+    assert!(page.events.is_empty() && page.times.is_empty());
+    app.history.record(Event::NewSession).expect("event");
+    assert!(
+        app.history
+            .page(1, String::new())
+            .expect("end")
+            .events
+            .is_empty()
+    );
+    assert!(app.history.owners(1, 0).is_err());
+    assert!(app.history.times(0, 1).is_err());
+    assert!(app.history.times(1, usize::MAX).is_err());
+    assert!(app.history.owners(0, usize::MAX).is_err());
+    assert!(app.history.page(usize::MAX, String::new()).is_err());
+    assert!(app.history.recent(usize::MAX, 1).is_err());
 }

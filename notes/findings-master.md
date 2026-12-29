@@ -18,6 +18,12 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## MST-070 - An unopenable conversation logs an error on every retry
+
+While a client polls, Master retries a conversation it cannot open about every
+ten seconds and logs an `ERROR` each time. Log when the reason changes. Found by
+reading, not observed.
+
 ## MST-008 - A deploy recheck cannot see changed uncommitted work
 
 The recheck before a deploy (shepr-server/src/app/master/deploy.rs) compares
@@ -60,32 +66,6 @@ Specific decisions that deserve owners:
 
 * history.rs now samples SystemTime directly for each append. mod.rs request, dispatch and complete sample it separately for expiry and checkpoints. This uses the clock-io-ok escape for policy as well as persisted timestamps. A backward jump postpones expiry, a failed epoch conversion silently disables it and a forward jump can demand a choice early. history::expired already takes time. Pass one wall sample per transition through the worker and reserve actual reads for the adapter. Test clock loss, backward time and exact TTL with a fake clock. Keep wall time for restart. The server clock lint can exclude only that adapter.
 
-## MST-021 - The journal tells its record types apart by the first byte
-
-**Hygiene hunt, master-server.**
-
-* History::open distinguishes an id, a checkpoint and an event by the first byte of each line. An object unconditionally replaces Session, a quoted row resets the whole index, and a valid checkpoint can set an arbitrary cursor and resume id. Invalid complete lines take the worker down without reporting the file or offset. The incomplete last line is truncated silently. The wire Event and Action are also the durable format. Changing required fields or variants can strand the single retained transcript on upgrade, even though same-build wire changes are free. Use a tagged journal record with checked transitions, one generation header and explicit format identification. Exercise malformed, out-of-order and torn rows, preserve a readable diagnostic with offset and no row content. A checked-in synthetic transcript can gate intentional format changes without a general migration layer.
-
-## MST-022 - One decision spans several journal lines and can commit halfway
-
-**Hygiene hunt, master-server.**
-
-* Service::complete syncs the checkpoint before appending the corresponding event. An Answer sets cursor one past the current revision, so a crash between writes can put the restart Fault at the exact position the cursor skips. dispatch likewise checkpoints before the stop notice. Session with held text appends the choice and Owner separately. After just the choice, Thread::push retains held until Owner and the user must decide again, potentially after NewSession already reset the session. These are observable partial commits. Journal each logical transition atomically, derive the cursor from the committed rows, and reopen at every byte boundary in tests. Preserve the separate durable Running barrier before external effects.
-
-**Design hunt, master-server.**
-
-*Make transitions durable at the same granularity as their meaning*
-
-High confidence. history.rs History::append syncs each line. An intact line is recoverable, but several user decisions span lines.
-
-- In Service::request Session with a held order first records Continued or NewSession and then advances Owner. Thread::push clears held only for Owner. If the server stops after the first append, the reopened state is Idle with the choice applied and the order still held. History::expired returns true again. Another choice can be requested and appended. That can even ask for Continue after a NewSession already erased the old session.
-- Which event belongs to the sender? crates/shepr-gui/src/master/mod.rs poll, crates/shepr-client/src/shell/master/follow.rs Follow::held and crates/shepr-web/src/master.rs handle each predict the future Owner index as the Say index plus two. They agree for Held, choice, Owner and all miss the extra-choice case. Assign a stable order identity at Say and carry it across release. Return it in the mutation acknowledgement, keep follow authority local to the submitting view, and retain live checks. No client needs to predict log positions.
-- Service::complete checkpoints cursor at revision plus one for a model Answer before recording that answer. A stop in between can leave the cursor pointing at the restart Fault inserted by History::open, so model_input skips the fault. Interrupt similarly checkpoints before appending the stop notice. The transcript and resume position should describe the same committed transition.
-
-Use a typed journal record containing the events and optional session checkpoint of one transition. Commit it in one recoverable append, index individual public events inside it and keep the existing torn-tail discard. No need to transact across a child invocation. Preserve the durable barrier before execution and never replay interrupted work. Replace the first-byte string/object/array discrimination in open with a journal enum. Test reopen at every complete record and truncated final record around choice, result, approval and interruption.
-
-The restart decision also has two owners. History::open exempts Running Publish from the generic restart fault and Service::resume_deploy independently matches exactly that tail. They agree today. Return a recovery disposition from one replay reducer (idle, expire approval, interrupted, observe existing deploy). Storage should not need to know which child can outlive the daemon.
-
 ## MST-023 - Opening and indexing the journal has no size bound
 
 **Hygiene hunt, master-server.**
@@ -113,12 +93,6 @@ Schema Page puts events and times in parallel vectors and omits the returned ran
 **Hygiene hunt, master-server.**
 
 * process.rs response limits each stream line to 2 MiB, including the exact replay of the serialized model input. It does not bound total input before submission. Repeated reports, nested escaping and accounts can exceed that line even with individually legal responses. Conversely 128 KiB of bz stdout plus as much stderr can grow on lossy UTF-8 conversion and JSON escaping. A nested MasterMessage can exceed shepr-protocol/src/limits.rs MAX_FRAME_SIZE of 2 MiB. Test worst-case encoded pages and actual replay envelopes. Deep serde_json::Value reports also gain nesting when written inside an Event. A value near the parser recursion limit can be accepted alone and then fail journal decoding. Round-trip the stored representation before committing or enforce a smaller schema depth at ingress.
-
-## MST-026 - History slicing relies on callers to check ranges
-
-**Hygiene hunt, master-server.**
-
-* History::owners, times, page and recent use unchecked slice arithmetic. Service::request validates cursor bounds before calling them and recent's approval insertion checks space. I found no direct user-triggerable slice panic here. Keep this true by passing a checked range or returning InvalidRequest at the owner of the index. Property-test zero, end, reversed and maximum usize ranges. Schema describes Read from zero, but request rejects even after=0 for an empty conversation. Web poll special-cases end zero. Return an empty page or document and test that exception.
 
 ## MST-027 - Conversation and attempt ids are drawn from ambient randomness and trusted on load
 

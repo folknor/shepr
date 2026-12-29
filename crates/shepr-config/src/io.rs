@@ -52,6 +52,70 @@ impl Role for ServerConfig {
     type Other = ClientConfig;
 }
 
+fn syntax_failure(content: &str, error: &toml::de::Error) -> ConfigDiagnostic {
+    let Some(span) = error.span() else {
+        return ConfigDiagnostic::parse("invalid TOML");
+    };
+    let (line, column) = shepr_core::text_position::line_column(content, span.start);
+    ConfigDiagnostic::parse(format!("invalid TOML at line {line}, column {column}"))
+}
+
+fn type_failure(error: &toml::de::Error) -> ConfigDiagnostic {
+    // Deserializing the parsed table has no source spans. TOML appends
+    // the key path after the message, which can itself contain the value.
+    // Only accept the separate path, never a line from the message.
+    let rendered = error.to_string();
+    let path = rendered
+        .strip_prefix(error.message())
+        .and_then(|suffix| suffix.strip_prefix("\nin `"))
+        .and_then(|suffix| suffix.strip_suffix("`\n"))
+        .filter(|path| !path.contains(char::is_control));
+    if let Some(field) = error
+        .message()
+        .strip_prefix("missing field `")
+        .and_then(|name| name.strip_suffix('`'))
+        .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return ConfigDiagnostic::parse(match path {
+            Some(path) => format!("missing field {path}.{field}"),
+            None => format!("missing field {field}"),
+        });
+    }
+    let reason = reason_without_value(error.message());
+    ConfigDiagnostic::parse(match path {
+        Some(path) => format!("{path}: {reason}"),
+        None => reason,
+    })
+}
+
+/// What was wrong, without the value that was. A setting can hold something
+/// private, and this text reaches stderr, logs and screens. Serde and this
+/// crate quote a value wherever a reason repeats it.
+fn reason_without_value(message: &str) -> String {
+    // The quoted value comes first, so the last separator is serde's own.
+    let expected = message
+        .rsplit_once(", expected ")
+        .map_or_else(String::new, |(_, expected)| {
+            format!(", expected {expected}")
+        });
+    for kind in ["invalid type", "invalid value", "invalid length"] {
+        if message.starts_with(&format!("{kind}: ")) {
+            return format!("{kind}{expected}");
+        }
+    }
+    if message.starts_with("unknown variant `") {
+        return format!("unknown value{expected}");
+    }
+    let mut reason = message.to_owned();
+    for quote in ['`', '"'] {
+        // From the first to the last, since the value can hold the quote too.
+        if let (Some(start), Some(end)) = (reason.find(quote), reason.rfind(quote)) {
+            reason.replace_range(start..=end, "...");
+        }
+    }
+    reason
+}
+
 impl<C: Role> Document<C> {
     /// `other_file` is the other program's config file, named by an unknown
     /// key or section that program reads.
@@ -70,10 +134,10 @@ impl<C: Role> Document<C> {
     fn parse(content: &str, other_file: &Path) -> Result<Self, Vec<ConfigDiagnostic>> {
         let table = content
             .parse::<toml::Table>()
-            .map_err(|error| vec![ConfigDiagnostic::parse(error.to_string())])?;
+            .map_err(|error| vec![syntax_failure(content, &error)])?;
         let document = toml::Value::Table(table);
         let (config, ignored_keys) = deserialize_with_ignored::<C, _>(document.clone())
-            .map_err(|error| vec![ConfigDiagnostic::parse(error.to_string())])?;
+            .map_err(|error| vec![type_failure(&error)])?;
         let provenance = ConfigProvenance::from_document(Some(&document));
         let (unknown_sections, mut unknown) = unknown_top_level_sections(&document, &ignored_keys);
         unknown.extend(unknown_config_key_diagnostics(
@@ -748,11 +812,11 @@ palette = "purple"
         for (content, message) in [
             (
                 "[[machines]]\nlabel = \"a\"\nssh = \"h\"\npalette = \"pink\"\n",
-                "pink",
+                "machines.palette",
             ),
             (
                 "[[machines]]\nlabel = \"a\"\nssh = \"h\"\npalette = \"Green\"\n",
-                "Green",
+                "machines.palette",
             ),
             (
                 "[[machines]]\nlabel = \"a\"\nssh = \"h\"\npalette = 3\n",
@@ -836,6 +900,41 @@ palette = "purple"
                     .any(|diagnostic| diagnostic.to_string().contains(message)),
                 "expected {message:?} in {errors:?}"
             );
+        }
+    }
+
+    #[test]
+    fn launch_errors_omit_config_values() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let scratch = shepr_test_support::ScratchDir::new("config-parse");
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
+            .expect("scratch roots fit a socket");
+        std::fs::create_dir_all(config_dir(&paths)).expect("config dir");
+        for (input, expected) in [
+            ("[ui]\nsidebar_width = private_sentinel", "line 2, column"),
+            (
+                "[ui]\nsidebar_width = 'private_sentinel, expected `'",
+                "ui.sidebar_width: invalid type, expected u16",
+            ),
+            (
+                "[[machines]]\nlabel = 'a'\nssh = 'h'\npalette = 'private_sentinel'",
+                "machines.palette: unknown value, expected",
+            ),
+            (
+                "[ui.sidebar.agents]\nrows = [['private_sentinel` \"`']]",
+                "unknown sidebar token ...",
+            ),
+            (
+                "[local]\nlabel = ' private_sentinel'",
+                "local.label: machine label must not start or end with whitespace",
+            ),
+        ] {
+            std::fs::write(client_config_file(&paths), input).expect("config");
+            let errors = load_client_validated(&paths).expect_err("invalid config");
+            let message = errors[0].to_string();
+            assert!(message.contains("client.toml"));
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("private_sentinel"));
         }
     }
 

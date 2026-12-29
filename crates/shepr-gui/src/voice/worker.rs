@@ -25,7 +25,7 @@ pub(super) enum Update {
 
 enum Work {
     Record(Job),
-    Prepare(String, mpsc::Sender<Result<Voice, String>>),
+    Prepare(String, mpsc::Sender<Result<Voice, LoadFailure>>),
     Adopt(String, Voice),
 }
 struct Job {
@@ -37,8 +37,7 @@ struct Job {
 }
 
 pub(super) struct Worker {
-    jobs: Option<mpsc::Sender<Work>>,
-    thread: Option<thread::JoinHandle<()>>,
+    jobs: mpsc::Sender<Work>,
 }
 
 // Only pass diagnostics here. Progress, outcomes and draft text never
@@ -62,11 +61,37 @@ pub(super) fn root() -> Result<std::path::PathBuf, String> {
             .join("rost/models"),
     )
 }
-fn load(name: &str) -> Result<Voice, String> {
-    let root = root()?;
-    Voice::load_paths(&root.join("stt").join(name), &root.join("vad/silero_vad.onnx")).map_err(|e| format!(
-        "{e:#}. From the shepr checkout run python3 reference/voice/install.py for NbAiLab Whisper (Hugging Face, 175 MB) and Silero (GitHub, 2.3 MB)."
-    ))
+#[derive(Clone)]
+pub(super) struct LoadFailure {
+    pub cause: String,
+    pub advice: String,
+}
+
+fn load(name: &str) -> Result<Voice, LoadFailure> {
+    let root = root().map_err(|cause| LoadFailure {
+        cause,
+        advice: "Check the configuration directory.".into(),
+    })?;
+    Voice::load_paths(
+        &root.join("stt").join(name),
+        &root.join("vad/silero_vad.onnx"),
+    )
+    .map_err(|error| {
+        let file = error.downcast_ref::<shepr_voice::ModelFile>();
+        let role = match file {
+            Some(shepr_voice::ModelFile::Vad(_)) => "Silero".to_owned(),
+            _ => name.to_owned(),
+        };
+        let advice = match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+            Some(io::ErrorKind::NotFound) => format!("{role} is missing."),
+            Some(io::ErrorKind::PermissionDenied) => format!("Cannot read {role}."),
+            _ => format!("Check {role} for damage and available memory."),
+        };
+        LoadFailure {
+            cause: format!("{error:#}"),
+            advice,
+        }
+    })
 }
 
 fn remember_preview(heard: &mut String, progress: &Progress) {
@@ -92,7 +117,9 @@ pub(super) fn level_history(levels: &watch::Sender<super::meter::Levels>, level:
 impl Worker {
     pub(super) fn new(mut name: String) -> Self {
         let (tx, rx) = mpsc::channel::<Work>();
-        let thread = thread::spawn(move || {
+        // Closing the sender ends the loop. A decoder may still be joining
+        // after the window has gone away.
+        let _worker = thread::spawn(move || {
             let mut voice = load(&name);
             for work in rx {
                 let job = match work {
@@ -112,6 +139,15 @@ impl Worker {
                     }
                     Work::Record(job) => job,
                 };
+                if job.control.cancelled() {
+                    // A closed channel would read as a stopped worker.
+                    job.progress.send_replace(Update::Done(
+                        Ok(shepr_voice::Outcome::Cancelled),
+                        String::new(),
+                        Issue::Temporary,
+                    ));
+                    continue;
+                }
                 if voice.is_err() {
                     voice = load(&name);
                 }
@@ -153,31 +189,27 @@ impl Worker {
                         }),
                     Err(error) => {
                         issue = Issue::Models;
-                        failure(device, "load models", error);
-                        Err(error.clone())
+                        failure(device, "load models", &error.cause);
+                        Err(format!(
+                            "{}. {} See reference/voice/install.py.",
+                            error.cause, error.advice
+                        ))
                     }
                 };
                 job.progress
                     .send_replace(Update::Done(result, heard, issue));
             }
         });
-        Self {
-            jobs: Some(tx),
-            thread: Some(thread),
-        }
+        Self { jobs: tx }
     }
 
-    pub(super) fn prepare(&self, name: String) -> mpsc::Receiver<Result<Voice, String>> {
+    pub(super) fn prepare(&self, name: String) -> mpsc::Receiver<Result<Voice, LoadFailure>> {
         let (tx, rx) = mpsc::channel();
-        if let Some(j) = &self.jobs {
-            drop(j.send(Work::Prepare(name, tx)));
-        }
+        drop(self.jobs.send(Work::Prepare(name, tx)));
         rx
     }
     pub(super) fn adopt(&self, name: String, voice: Voice) {
-        if let Some(j) = &self.jobs {
-            drop(j.send(Work::Adopt(name, voice)));
-        }
+        drop(self.jobs.send(Work::Adopt(name, voice)));
     }
     pub(super) fn start(
         &self,
@@ -187,31 +219,45 @@ impl Worker {
         levels: watch::Sender<super::meter::Levels>,
     ) -> watch::Receiver<Update> {
         let (progress, rx) = watch::channel(Update::Starting);
-        if let Some(jobs) = &self.jobs {
-            let _result = jobs.send(Work::Record(Job {
-                device,
-                control,
-                language,
-                progress,
-                levels,
-            }));
-        }
+        drop(self.jobs.send(Work::Record(Job {
+            device,
+            control,
+            language,
+            progress,
+            levels,
+        })));
         rx
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        drop(self.jobs.take());
-        if let Some(thread) = self.thread.take() {
-            let _result = thread.join();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_shutdown_does_not_wait_for_a_blocked_loader() {
+        let (jobs, commands) = mpsc::channel();
+        let worker = Worker { jobs };
+        let (release, blocked) = mpsc::channel::<()>();
+        let (started, wait) = mpsc::channel();
+        let loader = thread::spawn(move || {
+            let command = commands.recv().expect("load request");
+            started.send(()).expect("started");
+            let _released = blocked.recv();
+            drop(command);
+            assert!(commands.recv().is_err());
+        });
+        let pending = worker.prepare("blocked".into());
+        wait.recv().expect("loader started");
+        drop(worker);
+        assert!(matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(release);
+        loader.join().expect("loader retired");
+        assert!(matches!(
+            pending.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
 
     #[test]
     fn failed_decode_keeps_preview_separate_from_window_error() {

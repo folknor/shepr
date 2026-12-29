@@ -154,7 +154,7 @@ mod tests {
         fs::write(
             &config,
             format!(
-                "user = true\n{}\nbroken = [\n{}\n",
+                "user = true\n{}\nprivate_sentinel = ?\n{}\n",
                 crate::KIMI_CONFIG_BLOCK_BEGIN,
                 crate::KIMI_CONFIG_BLOCK_END,
             ),
@@ -162,6 +162,8 @@ mod tests {
         .expect("damage only the managed block");
         let error = integration_status(&paths, target).expect_err("status rejects invalid TOML");
         assert_eq!(error.kind(), InstallErrorKind::ConfigUnparseable);
+        assert!(!error.to_string().contains("private_sentinel"));
+        assert!(error.to_string().contains(&config.display().to_string()));
 
         let output = install_if_present(&paths, target, &mut Some(true))
             .expect("install can remove and rebuild its own block")

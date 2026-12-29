@@ -6,6 +6,10 @@ import socket
 import sys
 import uuid
 
+EVENT_BYTES = 4 * 1024 * 1024
+# The longest request line the server reads, MAX_INITIAL_REQUEST_BYTES.
+REQUEST_BYTES = 1024 * 1024
+
 
 def submission(value):
     if not isinstance(value, str) or not value.startswith("[shepr "):
@@ -26,12 +30,30 @@ def submission(value):
     return value
 
 
+def encoded(request):
+    # An unpaired surrogate has no UTF-8 form. Losing it must not lose the turn.
+    return (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+
+
 def observe(request_id, params):
     request = dict(id=request_id, method="drive.observe", params=params)
+    # Keep the offer and evidence even when JSON escaping expands a reply.
+    # Say when a reply was left out, so that it never reads as no reply.
+    reply = params["reply"]
+    if not isinstance(reply, str):
+        params["reply"] = None
+    elif len(reply) > REQUEST_BYTES:
+        params.update(reply=None, reply_omitted=True)
+    wire = encoded(request)
+    if len(wire) > REQUEST_BYTES:
+        params.update(reply=None, reply_omitted=True)
+        wire = encoded(request)
+        if len(wire) > REQUEST_BYTES:
+            return
     with socket.socket(socket.AF_UNIX) as api:
         api.settimeout(4)
         api.connect(os.environ["SHEPR_SOCKET_PATH"])
-        api.sendall((json.dumps(request) + "\n").encode())
+        api.sendall(wire)
         with api.makefile("rb") as stream:
             line = stream.readline(4096)
         expected = {"id": request_id, "result": {"type": "ok"}}

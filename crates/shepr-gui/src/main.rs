@@ -9,6 +9,7 @@ mod login;
 mod master;
 mod menus;
 mod meters;
+mod refusal;
 mod session;
 mod settings;
 mod sidebar;
@@ -91,7 +92,8 @@ impl Desktop {
 
     fn new(
         startup: String,
-        reaper: std::sync::mpsc::Sender<std::thread::JoinHandle<()>>,
+        config: shepr_config::ValidatedClientConfig,
+        reaper: &std::sync::mpsc::Sender<Result<(session::Sender, Worker), String>>,
         (layout, live, source): (Layout, live::Live, live::Source),
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -126,11 +128,18 @@ impl Desktop {
                 .panes
                 .size,
         );
-        let (actions, mut updates, worker) = session::start(grid, startup);
+        let (actions, mut updates, worker) = session::start(grid, startup, config);
+        if worker.is_err() {
+            window.remove_window();
+        }
+        let _result = reaper.send(
+            worker
+                .map(|worker| (actions.clone(), worker))
+                .map_err(|e| format!("Starting window session: {e}")),
+        );
         cx.on_release(move |this, _| {
             this.voice.cancel();
             let _result = this.actions.send(Action::Close);
-            let _result = reaper.send(worker);
         })
         .detach();
         let display = updates.borrow_and_update().clone();
@@ -188,6 +197,10 @@ impl Desktop {
                 {
                     break;
                 }
+            }
+            // Channel closure also wakes the UI if the worker unwinds.
+            if this.upgrade().is_some() {
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();
@@ -735,6 +748,27 @@ impl Desktop {
         if !d.status.is_empty() {
             messages = messages.child(d.status.clone());
         }
+        if d.reattach {
+            messages = messages.child(
+                div()
+                    .id("reattach-local")
+                    .role(gpui::Role::Button)
+                    .aria_label("Reattach to running server")
+                    .cursor_pointer()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x304353))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.display.reattach {
+                            this.display.reattach = false;
+                            let _result =
+                                this.actions.send(Action::Reattach(this.grid, this.panes));
+                            cx.notify();
+                        }
+                    }))
+                    .child("Reattach to running server"),
+            );
+        }
         let startup = overlay && !self.dismissed_startup && !d.startup.is_empty();
         if startup {
             messages = messages.child(self.notice(cx));
@@ -773,6 +807,13 @@ impl Desktop {
         root
     }
 }
+
+type Worker = std::thread::JoinHandle<Result<(), String>>;
+
+fn finish(worker: Result<Worker, String>) -> Result<(), String> {
+    worker?.join().map_err(|_| "Window session panicked")?
+}
+
 fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(result) = login::helper() {
         return Ok(if result.is_ok() {
@@ -781,12 +822,28 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             std::process::ExitCode::FAILURE
         });
     }
+    if refusal::helper() {
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     if let Some(code) = live::cli() {
         return Ok(code);
     }
-    let log = shepr_paths::AppPaths::resolve()?
-        .gui_directory()
-        .join("shepr-gui.log");
+    // A launch from the desktop menu has no terminal, and a window that only
+    // disappears explains nothing.
+    run().inspect_err(|error| refusal::show(&error.to_string()))
+}
+
+fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    let paths = shepr_paths::AppPaths::resolve_for_client()?
+        .ok_or("Cannot attach from a pane of the same profile")?;
+    let config = shepr_config::load_client_validated(&paths).map_err(|errors| {
+        errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    let log = paths.gui_directory().join("shepr-gui.log");
     let startup = shepr_platform::logging::init_file_logging(&log)?
         .unavailable
         .map_or_else(String::new, |failure| {
@@ -799,7 +856,12 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let initial = live::initial();
     let (reaper, workers) = std::sync::mpsc::channel();
     gpui_platform::application().run(move |cx: &mut App| {
-        fonts::install(cx);
+        if let Err(error) = fonts::install(cx) {
+            let _result = reaper.send(Err(error));
+            cx.quit();
+            return;
+        }
+        let failed = reaper.clone();
         let bounds = Bounds::centered(None, layout::opening_size(), cx);
         let opening = cx.open_window(
             WindowOptions {
@@ -810,12 +872,16 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             },
             move |window, cx| {
                 window.set_window_title("shepr");
-                let desktop = cx.new(|cx| Desktop::new(startup, reaper, initial, window, cx));
+                let desktop =
+                    cx.new(|cx| Desktop::new(startup, config, &reaper, initial, window, cx));
                 cx.new(|_| voice::Root(desktop))
             },
         );
-        cx.spawn(async move |_| {
-            opening.await.expect("failed to open the shepr window");
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                let _result = failed.send(Err(format!("Opening the shepr window: {error}")));
+                cx.update(|cx| cx.quit());
+            }
         })
         .detach();
         cx.on_window_closed(|cx, _| {
@@ -825,8 +891,30 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         })
         .detach();
     });
-    for worker in workers.try_iter() {
-        let _result = worker.join();
+    for session in workers.try_iter() {
+        // The event loop can end without releasing the window, so ask again
+        // here or the join could wait for good.
+        let worker = session.map(|(actions, worker)| {
+            let _result = actions.send(Action::Close);
+            worker
+        });
+        finish(worker)?;
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::finish;
+
+    #[test]
+    fn startup_and_session_errors_reach_process_exit() {
+        for message in ["Opening window", "Starting session"] {
+            assert_eq!(finish(Err(message.into())), Err(message.into()));
+        }
+        let worker = std::thread::Builder::new()
+            .spawn(|| Err("session exited".into()))
+            .map_err(|error| error.to_string());
+        assert_eq!(finish(worker), Err("session exited".into()));
+    }
 }

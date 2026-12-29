@@ -132,8 +132,7 @@ impl Desktop {
         let prompt = self.voice.names.prompt(route);
         self.query(
             route.clone(),
-            Operation::Index {
-                offset: 0,
+            Operation::Vocabulary {
                 vocabulary_bytes: VOCABULARY_BYTES,
             },
             cx,
@@ -147,7 +146,7 @@ impl Desktop {
         cx: &mut Context<'_, Self>,
     ) -> u64 {
         let id = self.voice.request_id();
-        let index = matches!(operation, Operation::Index { .. });
+        let index = matches!(operation, Operation::Vocabulary { .. });
         let (tx, rx) = oneshot::channel();
         let until = Instant::now() + if index { VOICE_REPLY_WAIT } else { NAME_WAIT };
         drop(self.actions.send(Action::Names(
@@ -178,7 +177,7 @@ impl Desktop {
                         .any(|m| m.target.as_ref() == Some(&route.0));
                 if index {
                     if live
-                        && let Some(ResultData::Index { vocabulary, .. }) = answer
+                        && let Some(ResultData::Vocabulary { vocabulary }) = answer
                         && vocabulary.len() <= VOCABULARY_BYTES as usize
                         && !n.cache.iter().any(|r| r.0 == route && r.1 > id)
                     {
@@ -359,12 +358,7 @@ mod tests {
                 start: 4,
                 end: 20,
                 replacement: Some("write-2".into()),
-                candidates: vec![names::Candidate {
-                    kind: Kind::Profile,
-                    name: "write-2".into(),
-                    project: None,
-                    reason: "trigger".into(),
-                }],
+                profile: true,
             }],
         };
         assert_eq!(
@@ -384,7 +378,7 @@ mod tests {
                     start: 5,
                     end: 13,
                     replacement: replacement.map(str::to_owned),
-                    candidates: vec![],
+                    profile: false,
                 }],
             })
         };

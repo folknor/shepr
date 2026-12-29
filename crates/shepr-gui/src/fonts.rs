@@ -1,5 +1,5 @@
 //! Shipped terminal faces. Distribute both notices in fonts/ with the binary.
-pub(super) fn install(cx: &gpui::App) {
+pub(super) fn install(cx: &gpui::App) -> Result<(), String> {
     let fonts: &[&'static [u8]] = &[
         include_bytes!("fonts/JetBrainsMono-Regular.ttf"),
         include_bytes!("fonts/JetBrainsMono-Bold.ttf"),
@@ -15,7 +15,7 @@ pub(super) fn install(cx: &gpui::App) {
                 .map(std::borrow::Cow::Borrowed)
                 .collect(),
         )
-        .expect("bundled terminal fonts");
+        .map_err(|error| format!("Loading bundled terminal fonts: {error}"))
 }
 
 // Cosmic's automatic fallback can miss installed symbol faces, especially

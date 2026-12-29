@@ -85,12 +85,19 @@ fn render(events: &[Event]) -> Vec<Value> {
 }
 
 fn poll(api: &ApiClient, boot: &shepr_protocol::BootId, id: &str, after: usize) -> Option<Value> {
-    let ResponseResult::MasterStatus {
-        conversation,
-        runtime,
-    } = request(api, boot, Command::Status).ok()?
-    else {
-        return None;
+    let (conversation, runtime) = match request(api, boot, Command::Status) {
+        Ok(ResponseResult::MasterStatus {
+            conversation,
+            runtime,
+        }) => (conversation, runtime),
+        // Status is refused only when the conversation cannot be opened, and
+        // the owner has to read why.
+        Err(ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(r)))
+            if r.error.code == shepr_api::error::ApiErrorCode::InvalidRequest =>
+        {
+            return Some(json!({"type":"error","error":r.error.message}));
+        }
+        _ => return None,
     };
     let end = conversation.revision;
     let reset = conversation.id != id || after > end;

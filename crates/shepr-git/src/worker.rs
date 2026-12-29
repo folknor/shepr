@@ -201,6 +201,8 @@ struct ThreadShared {
     /// once the thread has finished it counts exactly the accepted refreshes
     /// it never published.
     unpublished: AtomicUsize,
+    /// The thread has left its command loop and will take nothing more.
+    stopping: AtomicBool,
     progress: RefreshProgress,
 }
 
@@ -208,6 +210,7 @@ impl ThreadShared {
     fn new() -> Self {
         Self {
             unpublished: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
             progress: RefreshProgress::default(),
         }
     }
@@ -282,6 +285,15 @@ struct AbandonedThread {
     stuck: StalledPaths,
 }
 
+/// Cache state after all accepted commands, including those still queued.
+/// Between refreshes at most one invalidation and one clear can be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheState {
+    Empty,
+    Populated,
+    Invalidated,
+}
+
 /// The handle to the Git status worker. The thread starts with the first
 /// refresh and is started again, with an empty cache, once it stops taking
 /// commands or is abandoned. It runs commands in the order they were sent, so
@@ -303,9 +315,7 @@ pub struct GitStatusWorker<T> {
     /// Whether a joined thread left an accepted refresh unpublished and
     /// [`Self::take_lost_refresh`] has not reported it yet.
     lost: bool,
-    /// Whether a refresh was accepted since the last clear. Invalidating or
-    /// clearing a cache no refresh has filled is skipped.
-    cache_may_hold_entries: bool,
+    cache: CacheState,
     /// Whether a stall found every abandonment slot taken and was logged; a
     /// slot freeing up rearms the log.
     abandon_limit_logged: bool,
@@ -359,7 +369,7 @@ impl<T: Send + 'static> GitStatusWorker<T> {
             retiring: Vec::new(),
             abandoned: Vec::new(),
             lost: false,
-            cache_may_hold_entries: false,
+            cache: CacheState::Empty,
             abandon_limit_logged: false,
         }
     }
@@ -367,13 +377,23 @@ impl<T: Send + 'static> GitStatusWorker<T> {
     /// Queues a refresh of `targets`. `Ok` means its outcome will be
     /// published, or reported lost by [`Self::take_lost_refresh`] or
     /// abandoned by [`Self::abandon_stalled`]; an error means the worker
-    /// thread could not be started and none of those will happen.
+    /// thread could not be started or two refreshes are already outstanding
+    /// (WouldBlock), and none of those will happen.
     ///
     /// A target whose cwd or known checkout lies on a filesystem an abandoned
     /// thread is still stuck on is left out, and the outcome carries no status
     /// for it. Every target is left out while such a thread lives and mountinfo
     /// cannot be read or the stalled filesystem was not identified.
     pub fn refresh(&mut self, mut targets: Vec<RefreshTarget<T>>) -> std::io::Result<()> {
+        // The scheduler can submit the next pass as soon as publish sends
+        // its event, before the callback returns. Allow one such successor.
+        // A stopping thread owes nothing more; the send below replaces it.
+        if let Some(thread) = &self.thread
+            && thread.shared.unpublished.load(Ordering::SeqCst) >= 2
+            && !thread.shared.stopping.load(Ordering::SeqCst)
+        {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         self.reap_abandoned();
         let requested = targets.len();
         if self.has_stuck_paths() {
@@ -407,7 +427,7 @@ impl<T: Send + 'static> GitStatusWorker<T> {
             Self::count_sent_refresh(&thread.shared);
             match thread.commands.send(command) {
                 Ok(()) => {
-                    self.cache_may_hold_entries = true;
+                    self.cache = CacheState::Populated;
                     return Ok(());
                 }
                 Err(mpsc::SendError(returned)) => {
@@ -434,7 +454,7 @@ impl<T: Send + 'static> GitStatusWorker<T> {
             .send(command)
             .map_err(|_| std::io::Error::other("git status worker stopped as it started"))?;
         self.thread = Some(thread);
-        self.cache_may_hold_entries = true;
+        self.cache = CacheState::Populated;
         Ok(())
     }
 
@@ -497,7 +517,7 @@ impl<T: Send + 'static> GitStatusWorker<T> {
                     } = thread;
                     drop(commands);
                     self.abandoned.push(AbandonedThread { handle, stuck });
-                    self.cache_may_hold_entries = false;
+                    self.cache = CacheState::Empty;
                     gave_up = true;
                 }
                 None => self.thread = Some(thread),
@@ -640,7 +660,8 @@ impl<T: Send + 'static> GitStatusWorker<T> {
 
     /// Drops every cached miss once the commands sent before it have run.
     pub fn invalidate(&mut self) {
-        if self.cache_may_hold_entries {
+        if self.cache == CacheState::Populated {
+            self.cache = CacheState::Invalidated;
             self.send(Command::Invalidate);
         }
     }
@@ -648,9 +669,9 @@ impl<T: Send + 'static> GitStatusWorker<T> {
     /// Forgets every cached entry and reported read error once the commands
     /// sent before it have run.
     pub fn clear(&mut self) {
-        if self.cache_may_hold_entries {
+        if self.cache != CacheState::Empty {
             self.send(Command::Clear);
-            self.cache_may_hold_entries = false;
+            self.cache = CacheState::Empty;
         }
     }
 
@@ -678,7 +699,7 @@ impl<T: Send + 'static> GitStatusWorker<T> {
             drop(commands);
             self.retiring.push(RetiringThread { handle, shared });
         }
-        self.cache_may_hold_entries = false;
+        self.cache = CacheState::Empty;
     }
 
     fn spawn(&self) -> std::io::Result<WorkerThread<T>> {
@@ -717,6 +738,16 @@ impl Drop for PublishingGuard<'_> {
     }
 }
 
+/// Marks the thread as stopping when `run` is left, unwinding included: it
+/// may still be dropping queued commands, which stay counted as unpublished.
+struct StoppingGuard<'a>(&'a ThreadShared);
+
+impl Drop for StoppingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stopping.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Runs commands until the handle is dropped or abandons the thread.
 fn run<T>(
     commands: &mpsc::Receiver<Command<T>>,
@@ -724,6 +755,8 @@ fn run<T>(
     refresh: &RefreshFn<T>,
     shared: &ThreadShared,
 ) {
+    // Dropped before the receiver, however the thread ends.
+    let _stopping = StoppingGuard(shared);
     let mut refresher = GitRefresher::default();
     while let Ok(command) = commands.recv() {
         // An abandoned thread's queued commands belong to a handle that has
@@ -1169,6 +1202,50 @@ mod tests {
         released.store(true, Ordering::SeqCst);
         wait_for_abandoned_threads(&mut worker);
         assert!(outcomes.try_recv().is_err());
+    }
+
+    #[test]
+    fn stalled_worker_bounds_refreshes_and_coalesces_cache_commands() {
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = std::sync::Mutex::new(gate);
+        let (send, outcomes) = mpsc::channel();
+        let mut worker = GitStatusWorker::with_refresh(
+            move |outcome| {
+                send.send(outcome).ok();
+            },
+            move |targets, _| {
+                entered.send(()).ok();
+                lock(&gate).recv_timeout(WAIT).expect("release");
+                answer_all(targets)
+            },
+        );
+        let cwd = std::path::Path::new("/checkout");
+        worker.refresh(vec![target(0, cwd)]).expect("start");
+        started.recv_timeout(WAIT).expect("blocked");
+        for _ in 0..1000 {
+            worker.invalidate();
+        }
+        assert_eq!(worker.cache, CacheState::Invalidated);
+        worker.clear();
+        worker.invalidate();
+        assert_eq!(worker.cache, CacheState::Empty);
+        worker.refresh(vec![target(1, cwd)]).expect("successor");
+        assert_eq!(worker.cache, CacheState::Populated);
+        assert_eq!(
+            worker
+                .refresh(vec![target(2, cwd)])
+                .expect_err("full")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for owner in 0..2 {
+            release.send(()).expect("release");
+            assert_eq!(
+                owners(&outcomes.recv_timeout(WAIT).expect("outcome")),
+                [owner]
+            );
+        }
     }
 
     #[test]

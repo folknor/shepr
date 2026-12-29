@@ -138,26 +138,27 @@ fn upload_test_streams() -> (
 }
 
 #[test]
-fn bridge_download_drain_timeout_does_not_join_and_shuts_down_the_stream() {
+fn bridge_download_drain_timeout_joins_and_shuts_down_the_stream() {
     let (mut client, bridge) = upload_test_streams();
-    let connection_stop = AtomicBool::new(false);
-    let (release_tx, release_rx) = mpsc::channel();
-    let download = BridgeDownload::spawn(move || {
-        release_rx
-            .recv()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(0)
-    });
+    let connection_stop = Arc::new(AtomicBool::new(false));
+    let wake = shepr_platform::StreamWake::new().expect("wake");
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    let mut pipe = crate::process::PipeReader::new(reader, Arc::clone(&connection_stop));
+    let download = BridgeDownload::spawn(move || io::copy(&mut pipe, &mut io::sink()));
 
     let result = download
-        .finish(Duration::from_millis(1), &connection_stop, &bridge)
+        .finish(Duration::from_millis(1), &connection_stop, &wake, &bridge)
         .expect("a drain timeout is an ordinary bounded end");
     assert!(matches!(result, BridgeDownloadEnd::DrainTimedOut));
     assert!(connection_stop.load(Ordering::Acquire));
     let mut byte = [0_u8; 1];
-    release_tx
-        .send(())
-        .expect("download worker is still waiting");
+    assert_eq!(
+        writer
+            .write(b"x")
+            .expect_err("download reader joined")
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
     assert_eq!(client.read(&mut byte).expect("shutdown reaches peer"), 0);
 }
 

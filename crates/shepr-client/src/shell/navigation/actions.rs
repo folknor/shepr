@@ -272,8 +272,8 @@ impl ClientShellState {
             boot_id,
             BootNoticeCode::SessionSavesBlockedOnBackup,
             "session saves blocked",
-            "The server cannot open the saved session file to make its required recovery copy. \
-             Check the server log for its path, fix its access permissions, and restart the server. \
+            "The server cannot make the required recovery copy of the saved session file. \
+             The server log names the stage, paths and cause. Fix the cause and restart the server. \
              Layout changes made meanwhile will not be restored."
                 .to_owned(),
         )

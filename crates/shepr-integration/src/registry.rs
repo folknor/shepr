@@ -575,9 +575,9 @@ fn read_toml(path: &Path) -> InstallResult<Option<toml::Value>> {
     let Some(content) = read_config_content(path)? else {
         return Ok(None);
     };
-    toml::from_str(&content).map(Some).map_err(|error| {
-        InstallError::config_unparseable(format!("cannot parse {}: {error}", path.display()))
-    })
+    toml::from_str(&content)
+        .map(Some)
+        .map_err(|error| super::config_edit::toml_failure(path, &content, error.span()))
 }
 
 fn codex_hooks_feature_enabled(config_path: &Path) -> InstallResult<bool> {
@@ -600,9 +600,8 @@ fn kimi_hooks_registered(
     };
     // The registration comparison preserves TOML source text. Parse the full
     // file here so syntax errors inside the managed block are surfaced too.
-    let _config = toml::from_str::<toml::Value>(&content).map_err(|error| {
-        InstallError::config_unparseable(format!("cannot parse {}: {error}", config_path.display()))
-    })?;
+    toml::from_str::<toml::Value>(&content)
+        .map_err(|error| super::config_edit::toml_failure(config_path, &content, error.span()))?;
     super::config_edit::kimi_config_block_with_timeout_is_current(&content, hook_path, timeout)
 }
 
@@ -1190,10 +1189,10 @@ mod registration_tests {
             state(IntegrationTarget::Kimi, &hook),
             IntegrationStatusKind::Current
         );
-        // Drop the last hook table: the registration is incomplete.
+        // Keep the end marker so a missing table can be repaired.
         let truncated = config
             .rsplit_once("[[hooks]]")
-            .map(|(head, _)| head.to_string())
+            .map(|(head, _)| format!("{head}{}\n", crate::KIMI_CONFIG_BLOCK_END))
             .expect("test precondition");
         fs::write(&config_path, truncated).expect("test precondition");
         assert_eq!(
@@ -1268,15 +1267,16 @@ mod registration_tests {
         let config_with_external_hook = format!("{external_hook}{config}");
         fs::write(&config_path, &config_with_external_hook).expect("test precondition");
 
+        let status_error = integration_status(&paths, IntegrationTarget::Kimi)
+            .expect_err("status must explain the conflict");
         assert_eq!(
-            integration_status(&paths, IntegrationTarget::Kimi)
-                .expect("status")
-                .state,
-            IntegrationStatusKind::Outdated
+            status_error.kind(),
+            crate::types::InstallErrorKind::ManagedBlockConflict
         );
         let error = super::super::targets::install(&paths, IntegrationTarget::Kimi)
             .expect_err("an unmarked shepr hook must not be installed twice")
             .to_string();
+        assert_eq!(status_error.to_string(), error);
         assert!(error.contains("outside its managed block"), "{error}");
         assert_eq!(
             fs::read_to_string(&config_path).expect("test precondition"),

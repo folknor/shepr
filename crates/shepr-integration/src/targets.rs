@@ -16,7 +16,7 @@ use super::config_file::{
     ConfigUpdateLock, check_config_target, lock_config_for_update, write_config_for_update,
 };
 use super::env::AgentIntegrationPaths;
-use super::file_ops::{read_if_file, write_managed_asset};
+use super::file_ops::write_managed_asset;
 use super::opencode_config::{
     PluginConfigEdit, prepare_cli_plugin, prepare_tui_plugin, validate_tui_plugin_config,
 };
@@ -41,8 +41,16 @@ impl ConfigEdit {
         edit: impl FnOnce(&str, &Path) -> InstallResult<String>,
     ) -> InstallResult<Self> {
         let lock = lock_config_for_update(&path, paths)?;
-        let original = read_if_file(&path)?.unwrap_or_else(|| default.to_string());
-        let contents = edit(&original, &path)?;
+        let original = lock.snapshot()?.unwrap_or(default);
+        let contents = edit(original, &path).map_err(|error| match error {
+            // Some editors already name the file.
+            InstallError::ConfigUnparseable(reason)
+                if !reason.contains(&path.display().to_string()) =>
+            {
+                InstallError::config_unparseable(format!("{}: {reason}", path.display()))
+            }
+            other => other,
+        })?;
         super::file_ops::check_file_size(&path, contents.len())?;
         let changed = contents != original;
         Ok(Self {
@@ -91,8 +99,8 @@ pub(super) fn check_destinations(
         // A peer path that cannot be read must not cost this agent its hook.
         // Nothing can be installed through it, and an alias that is broken
         // for both fails on this agent's own path.
-        let shares = |own: &Path, peer: &Path| -> io::Result<bool> {
-            let own = destination(own)?;
+        let shares = |own: &Path, peer: &Path| -> InstallResult<bool> {
+            let own = destination(own).map_err(InstallError::at("resolve", own))?;
             Ok(destination(peer).is_ok_and(|peer| peer == own))
         };
         // Pi and OMP load every extension, even with distinct filenames.
@@ -283,7 +291,7 @@ pub(super) fn install(
             path.push(part);
         }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(InstallError::at("create", parent))?;
         }
         write_managed_asset(&path, asset.contents.as_bytes(), asset.executable)?;
         // The V2 module re-exports the TUI plugin; it is not a second

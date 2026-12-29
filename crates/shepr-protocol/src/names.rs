@@ -24,8 +24,7 @@ pub enum Context {
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
-    Index {
-        offset: u32,
+    Vocabulary {
         vocabulary_bytes: u32,
     },
     Match {
@@ -136,16 +135,11 @@ pub fn triggers() -> Vec<(String, Kind)> {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     pub id: u64,
-    pub host: Option<String>,
-    pub project: Option<String>,
-    pub unknown: Vec<String>,
     pub result: ResultData,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResultData {
-    Index {
-        entries: Vec<Entry>,
-        next: Option<u32>,
+    Vocabulary {
         vocabulary: String,
     },
     Match {
@@ -190,8 +184,7 @@ pub fn corrected(
         rebuilt.push_str(before);
         rebuilt.push_str(name);
         delivered.push_str(before);
-        if name == from || keep_profiles && span.candidates.iter().any(|c| c.kind == Kind::Profile)
-        {
+        if name == from || keep_profiles && span.profile {
             delivered.push_str(from);
         } else {
             delivered.push_str(name);
@@ -211,12 +204,7 @@ fn words_for_master_keep_a_profile_as_spoken() {
         start: u32::try_from(start).expect("short"),
         end: u32::try_from(end).expect("short"),
         replacement: Some(name.into()),
-        candidates: vec![Candidate {
-            kind,
-            name: name.into(),
-            project: None,
-            reason: "trigger".into(),
-        }],
+        profile: kind == Kind::Profile,
     };
     let answer = ResultData::Match {
         original: heard.into(),
@@ -233,58 +221,13 @@ fn words_for_master_keep_a_profile_as_spoken() {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    pub name: String,
-    pub project: Option<String>,
-    pub kind: Kind,
-    pub details: Details,
-}
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Details {
-    Project {
-        path: Option<String>,
-        present: Option<bool>,
-        checkouts: Vec<String>,
-    },
-    Program {
-        declared: Vec<String>,
-        seen_here: Option<bool>,
-    },
-    Profile {
-        local: bool,
-        comment: Option<String>,
-        harnesses: Vec<Harness>,
-    },
-    Deployment {
-        kind: String,
-        target: String,
-    },
-    Machine,
-    Path {
-        changed: bool,
-    },
-}
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Harness {
-    pub name: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub sandbox: Option<String>,
-}
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     /// UTF-8 byte offsets in the original, end exclusive.
     pub start: u32,
     pub end: u32,
     pub replacement: Option<String>,
-    pub candidates: Vec<Candidate>,
-}
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Candidate {
-    pub kind: Kind,
-    pub name: String,
-    pub project: Option<String>,
-    pub reason: String,
+    /// Master must preserve a possible profile reference as spoken.
+    pub profile: bool,
 }
 impl std::fmt::Debug for Query {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -295,4 +238,15 @@ impl std::fmt::Debug for Answer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Answer").field(&self.id).finish()
     }
+}
+
+#[test]
+fn vocabulary_reply_only_pays_for_words_and_framing() {
+    let answer = Answer {
+        id: 1,
+        result: ResultData::Vocabulary {
+            vocabulary: "x".repeat(160),
+        },
+    };
+    assert!(crate::codec::encoded_len(&answer).expect("answer") <= 180);
 }

@@ -38,17 +38,25 @@ pub(crate) struct ClientTransportHandler {
 
 impl shepr_api::ClientProtocolHandler for ClientTransportHandler {
     fn serve(&self, stream: LocalStream, slot: shepr_api::ConnectionSlot, accepted: Instant) {
-        let _slot = slot;
+        let slot = Arc::new(slot);
         let client_id = self.ids.allocate();
         if let Err(error) = handle_client_handshake(
             stream,
+            Some(Arc::clone(&slot)),
             client_id,
             accepted + HANDSHAKE_TIMEOUT,
             &self.server_event_tx,
             &self.stop_signal,
             Arc::clone(&self.wake),
         ) {
-            debug!(?client_id, %error, "client transport failed");
+            shepr_platform::structured_log!(
+                WARN,
+                event = connection.transport,
+                outcome = Error,
+                ?client_id,
+                %error,
+                "client transport failed"
+            );
         }
     }
 }
@@ -190,6 +198,7 @@ fn pane_input_event_limit(events: &[ClientPaneInputEvent]) -> InputEventLimit {
 /// finishes a render frame.
 fn handle_client_handshake(
     mut stream: LocalStream,
+    slot: Option<Arc<shepr_api::ConnectionSlot>>,
     client_id: ClientId,
     deadline: Instant,
     server_event_tx: &mpsc::Sender<ServerEvent>,
@@ -287,20 +296,24 @@ fn handle_client_handshake(
     // as pre-encoded bytes without changing the bounded socket write path.
     let welcome = shepr_protocol::encode_message(&welcome)
         .map_err(|error| io::Error::other(error.to_string()))?;
-    write_framed_bytes(&mut stream, &welcome, CLIENT_WRITE_STALL_TIMEOUT)?;
-
     stream.set_read_timeout(None)?;
-
-    // One outbox carries the reliable control lane and the droppable surface slot.
-    let write_stream = stream.try_clone()?;
-    let shutdown_stream = stream.try_clone()?;
-    let outbox = ClientOutbox::for_connection(shutdown_stream, Arc::clone(&wake));
-    let writer_queue = outbox.queue_handle();
-
-    // Spawn a writer thread that drains the outbox queue to the stream.
-    std::thread::spawn(move || {
-        client_writer_loop(write_stream, client_id, &writer_queue, &wake);
-    });
+    let (outbox, start) = prepare_writer(
+        &stream,
+        client_id,
+        wake,
+        LocalStream::try_clone,
+        move |worker| {
+            std::thread::Builder::new().spawn(move || {
+                let _slot = slot;
+                worker();
+            })?;
+            Ok(())
+        },
+    )?;
+    write_framed_bytes(&mut stream, &welcome, CLIENT_WRITE_STALL_TIMEOUT)?;
+    start
+        .send(())
+        .map_err(|_| io::Error::other("client writer exited before welcome"))?;
 
     if stop_signal.is_requested() {
         send_shutdown_to_unregistered_client(&outbox);
@@ -333,17 +346,46 @@ fn handle_client_handshake(
     )
 }
 
+struct WriterGuard(Arc<OutboxQueue>);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        self.0.close_connection();
+    }
+}
+
+// The writer owns shutdown even while waiting for the handshake. Dropping
+// the start sender on a failed welcome releases it without touching the wire.
+fn prepare_writer(
+    stream: &LocalStream,
+    client_id: ClientId,
+    wake: Arc<tokio::sync::Notify>,
+    mut duplicate: impl FnMut(&LocalStream) -> io::Result<LocalStream>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> io::Result<(ClientOutbox, std::sync::mpsc::Sender<()>)> {
+    let write_stream = duplicate(stream)?;
+    let outbox = ClientOutbox::for_connection(client_id, duplicate(stream)?, Arc::clone(&wake));
+    let guard = WriterGuard(outbox.queue_handle());
+    let (start, ready) = std::sync::mpsc::channel();
+    spawn(Box::new(move || {
+        if ready.recv().is_ok() {
+            client_writer_loop(write_stream, client_id, &guard.0, &wake);
+        }
+        drop(guard);
+    }))?;
+    Ok((outbox, start))
+}
+
 fn send_shutdown_to_unregistered_client(outbox: &ClientOutbox) {
-    if outbox.send(&ServerMessage::server_shutdown()) == Delivery::Queued {
+    if let Some(mut closing) = outbox.shutdown() {
         // Handshake handling runs on a transport thread, so waiting here
         // does not park the Tokio server loop. The wait is bounded: a writer
         // stuck on a client that stopped reading must not pin this thread
         // forever.
-        let mut flushed = outbox.flush_barrier();
         // clock-io-ok: the bound covers the writer thread's real socket write.
         let deadline = std::time::Instant::now() + UNREGISTERED_SHUTDOWN_FLUSH_TIMEOUT;
         while matches!(
-            flushed.try_recv(),
+            closing.ack.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ) {
             // clock-io-ok: the writer thread flushes concurrently in real time.
@@ -398,8 +440,7 @@ fn client_writer_loop(
             writer_queue.finish_control_item(bytes);
         }
         if let Err(err) = result {
-            debug!(?client_id, error = %err, "client write failed, closing writer");
-            writer_queue.close_connection();
+            writer_queue.fail(crate::server::outbox::CloseCause::Write(err));
             break;
         }
     }
@@ -593,8 +634,11 @@ mod tests {
         server_event_tx: &mpsc::Sender<ServerEvent>,
         stop_signal: &Arc<shepr_api::ServerStopSignal>,
     ) -> io::Result<()> {
-        let outbox =
-            ClientOutbox::for_connection(stream.try_clone()?, Arc::new(tokio::sync::Notify::new()));
+        let outbox = ClientOutbox::for_connection(
+            client_id,
+            stream.try_clone()?,
+            Arc::new(tokio::sync::Notify::new()),
+        );
         client_read_loop_with_endpoint_controls(
             stream,
             client_id,
@@ -771,6 +815,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .expect("test precondition");
         let queue = OutboxQueue::new_for_connection(
+            ClientId::test_new(9),
             server_stream.try_clone().expect("clone shutdown handle"),
             Arc::new(tokio::sync::Notify::new()),
         );
@@ -941,6 +986,56 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_shutdown_waiter_interrupts_an_undrained_socket() {
+        let (mut peer, stream, _path) = local_stream_pair("shutdown-deadline");
+        peer.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound");
+        let outbox = ClientOutbox::for_connection(
+            ClientId::test_new(44),
+            stream,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let reader = outbox.control_sender();
+        let waiting = outbox.shutdown().expect("queued");
+        drop(outbox);
+        drop(waiting);
+        assert_eq!(reader.send(&ServerMessage::HealthPong), Delivery::Closed);
+        let mut byte = [0];
+        assert_eq!(std::io::Read::read(&mut peer, &mut byte).expect("EOF"), 0);
+    }
+
+    #[test]
+    fn writer_setup_failure_never_writes_a_welcome() {
+        use std::io::Read as _;
+
+        for failure in 1..=3 {
+            let (mut peer, stream, _path) = local_stream_pair("writer-setup");
+            peer.set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("bound");
+            let mut copies = 0;
+            let result = prepare_writer(
+                &stream,
+                ClientId::test_new(45),
+                Arc::new(tokio::sync::Notify::new()),
+                |socket| {
+                    copies += 1;
+                    if copies == failure {
+                        return Err(io::Error::other("clone failed"));
+                    }
+                    socket.try_clone()
+                },
+                |_| Err(io::Error::other("spawn failed")),
+            );
+            assert!(result.is_err());
+            assert_eq!(copies, failure.min(2));
+            drop(stream);
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).expect("all handles released");
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
     fn foreign_build_preamble_gets_the_server_identity_and_no_session() {
         use std::io::Read as _;
 
@@ -952,6 +1047,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             handle_client_handshake(
                 server_stream,
+                None,
                 ClientId::test_new(45),
                 Instant::now() + HANDSHAKE_TIMEOUT,
                 &server_event_tx,
@@ -1020,6 +1116,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             handle_client_handshake(
                 server_stream,
+                None,
                 ClientId::test_new(46),
                 Instant::now() + HANDSHAKE_TIMEOUT,
                 &server_event_tx,
@@ -1051,6 +1148,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             handle_client_handshake(
                 server_stream,
+                None,
                 ClientId::test_new(43),
                 Instant::now() + HANDSHAKE_TIMEOUT,
                 &server_event_tx,
@@ -1084,12 +1182,23 @@ mod tests {
                 );
                 assert!(mouse_capture);
                 assert!(surface_active);
-                drop(writer);
+                let closing = writer.shutdown().expect("shutdown queued");
+                let notice: ServerMessage =
+                    shepr_protocol::read_message(&mut client_stream).expect("shutdown");
+                assert!(matches!(notice, ServerMessage::ServerShutdown { .. }));
+                client_stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .expect("bound EOF");
+                let mut byte = [0];
+                assert_eq!(
+                    std::io::Read::read(&mut client_stream, &mut byte).expect("EOF"),
+                    0
+                );
+                closing.wait_for_ack();
             }
             other => panic!("expected ShellConnected, got {other:?}"),
         }
 
-        drop(client_stream);
         stop_signal.request(shepr_api::StopReason::EventLoopExit);
         handle
             .join()

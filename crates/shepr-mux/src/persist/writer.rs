@@ -89,10 +89,17 @@ impl SessionWriter {
         match preserve_existing(&self.path, now) {
             Ok(true) => self.backup_policy = SessionBackupPolicy::NoBackupNeeded,
             Ok(false) => {}
-            Err(recovery::BackupError::SourceUnreadable(error)) => {
-                return Err(SaveError::BlockedOnBackup(error));
+            // Either way nothing is written before the copy exists. Only a
+            // cause the operator must fix ends saving for this boot.
+            Err(error) => {
+                let lasting = error.is_lasting();
+                let error = io::Error::new(error.cause.kind(), error);
+                return Err(if lasting {
+                    SaveError::BlockedOnBackup(error)
+                } else {
+                    SaveError::Io(error)
+                });
             }
-            Err(recovery::BackupError::Io(error)) => return Err(SaveError::Io(error)),
         }
         Ok(())
     }
@@ -569,20 +576,59 @@ mod tests {
         let mut writer = writer(true);
         std::fs::write(&writer.path, original).expect("test precondition");
 
-        let result = writer.save_with_preserve(&snapshot(), SystemTime::now(), |_, _| {
-            Err(recovery::BackupError::SourceUnreadable(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "permission denied",
-            )))
-        });
-
-        assert!(matches!(result, Err(SaveError::BlockedOnBackup(_))));
+        for stage in [
+            "open",
+            "read",
+            "create directory",
+            "publish and sync",
+            "sync",
+        ] {
+            let result = writer.save_with_preserve(&snapshot(), SystemTime::now(), |path, _| {
+                Err(recovery::BackupError {
+                    stage,
+                    source: path.to_owned(),
+                    destination: files::backup_directory(path),
+                    cause: io::ErrorKind::PermissionDenied.into(),
+                })
+            });
+            let error = result.expect_err("required backup failed");
+            assert!(error.is_blocked_on_backup());
+            assert!(!error.is_retryable());
+            assert!(error.to_string().contains(stage));
+        }
         assert_eq!(
             std::fs::read(&writer.path).expect("test precondition"),
             original
         );
         assert_eq!(writer.backup_policy, SessionBackupPolicy::PreserveExisting);
         assert!(backups(&writer).is_empty());
+    }
+
+    #[test]
+    fn a_passing_backup_failure_is_retried_without_touching_the_original() {
+        let original = b"unreadable session source";
+        let mut writer = writer(true);
+        std::fs::write(&writer.path, original).expect("test precondition");
+
+        for errno in [libc::EMFILE, libc::ENOSPC, libc::EIO] {
+            let result = writer.save_with_preserve(&snapshot(), SystemTime::now(), |path, _| {
+                Err(recovery::BackupError {
+                    stage: "stage copy",
+                    source: path.to_owned(),
+                    destination: files::backup_directory(path),
+                    cause: io::Error::from_raw_os_error(errno),
+                })
+            });
+            let error = result.expect_err("required backup failed");
+            assert!(error.is_retryable(), "{error}");
+            assert!(!error.is_blocked_on_backup(), "{error}");
+            assert_eq!(
+                std::fs::read(&writer.path).expect("test precondition"),
+                original
+            );
+        }
+        writer.save_for_test(&snapshot()).expect("retry");
+        assert_eq!(backups(&writer), vec![original.to_vec()]);
     }
 
     #[test]

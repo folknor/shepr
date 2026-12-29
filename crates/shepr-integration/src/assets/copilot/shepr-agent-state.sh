@@ -55,12 +55,15 @@ if not pane_id or not socket_path:
 raw_seq = os.environ.get("SHEPR_HOOK_SEQ", "")
 report_seq = int(raw_seq) if raw_seq.isdigit() else time.time_ns()
 
+# The drive hooks keep the same bound. A larger event reads as an empty one.
+EVENT_BYTES = 4 * 1024 * 1024
+
 
 def read_hook_input():
     try:
         # Read bytes: json.loads detects the payload encoding, not the locale.
-        content = sys.stdin.buffer.read()
-        if not content.strip():
+        content = sys.stdin.buffer.read(EVENT_BYTES + 1)
+        if len(content) > EVENT_BYTES or not content.strip():
             return {}
         parsed = json.loads(content)
     except Exception:

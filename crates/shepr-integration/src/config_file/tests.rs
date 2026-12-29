@@ -135,6 +135,14 @@ fn config_update_preserves_a_change_from_an_agent_after_the_lock_snapshot() {
     let update_lock = lock_config_for_update(&path, &paths).expect("test precondition");
 
     fs::write(&path, b"agent update").expect("test precondition");
+    let original = update_lock.snapshot().expect("UTF-8").expect("existing");
+    assert_eq!(original, "shepr read");
+    fs::write(&path, b"shepr read").expect("restore snapshot");
+    write_config_for_update(&path, &update_lock, format!("{original} plus edit"))
+        .expect("restored original permits update");
+    assert_eq!(fs::read(&path).expect("published"), b"shepr read plus edit");
+
+    fs::write(&path, b"agent update").expect("agent edits again");
     let error = write_config_for_update(&path, &update_lock, b"shepr update")
         .expect_err("concurrent agent update must be preserved");
 
@@ -350,6 +358,12 @@ fn writable_directory_does_not_bypass_read_only_config() {
         let error =
             write_config(Path::new(&path), b"must not replace").expect_err("test precondition");
         assert_eq!(error.io_kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("open for writing"));
+        assert!(
+            error
+                .to_string()
+                .contains(&Path::new(&path).display().to_string())
+        );
         println!("read-only rejection executed");
         return;
     }

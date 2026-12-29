@@ -10,6 +10,26 @@ fn run(source: &str, width: u32, height: u32) -> Result<Node, String> {
         height,
     )
     .map(|layout| layout.root)
+    .map_err(|error| match error {
+        shepr_layout::Failure::Invalid(message) | shepr_layout::Failure::Unavailable(message) => {
+            message
+        }
+    })
+}
+
+#[test]
+fn only_a_completed_rejection_marks_the_script_invalid() {
+    use shepr_layout::Failure;
+    let worker = Path::new(env!("CARGO_BIN_EXE_shepr-layout"));
+    assert!(matches!(
+        evaluate(worker, "return {", 800, 600),
+        Err(Failure::Invalid(_))
+    ));
+    let missing = worker.with_file_name("missing-layout-worker");
+    assert!(matches!(
+        evaluate(&missing, "return 'panes'", 800, 600),
+        Err(Failure::Unavailable(_))
+    ));
 }
 
 fn rejects(source: &str, message: &str) {

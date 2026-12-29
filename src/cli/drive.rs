@@ -301,6 +301,7 @@ pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> Cl
 fn without_content(mut output: Value) -> Value {
     if let Some(row) = output.as_object_mut() {
         row.remove("last_reply");
+        row.remove("reply_omitted");
         row.remove("offer");
     }
     output
@@ -778,6 +779,7 @@ mod tests {
             submission: Some("current".into()),
             acceptance: Acceptance::Unknown,
             last_reply: Some("old".into()),
+            reply_omitted: false,
         }
     }
 

@@ -19,13 +19,13 @@ function simulate(wav) {
             super(...args);
             sockets.add(this);
             // Drop one response after the server has acted. Deliver only the
-            // close event so the client must reconcile on its next socket.
+            // close event or leave the socket healthy for the watchdog.
             this.addEventListener("message", event => {
                 if (window.dropReply && typeof event.data === "string" &&
                     JSON.parse(event.data).type === window.dropReply) {
                     event.stopImmediatePropagation();
                     window.dropReply = null;
-                    this.close();
+                    if (!window.silentDrop) this.close();
                 }
             });
             this.addEventListener("close", () => sockets.delete(this));
@@ -199,7 +199,9 @@ async function step(spec) {
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();
                 const view = request.view;
-                client.receive({op:"take", view, on:true});
+                client.receive({op:"text", view, text:"ready"});
+                [...root.querySelectorAll("button")].find(b => b.textContent === "Take over").click();
+                client.receive({...request});
                 const editor = root.querySelector("textarea");
                 const dictate = () => {
                     root.querySelector(".fleet-record").click();
@@ -233,7 +235,23 @@ async function step(spec) {
                 client.show();
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();
-                client.receive({op:"take", view:sent.at(-1).view, on:true});
+                client.receive({op:"text", view:sent.at(-1).view, text:"ready"});
+                const take = [...root.querySelectorAll("button")].find(b => b.textContent === "Take over");
+                take.click();
+                const first = sent.at(-1);
+                client.receive(first);
+                take.click();
+                const off = sent.at(-1);
+                client.receive(first);
+                if (!take.disabled || take.textContent !== "Take over") throw Error("Stale takeover");
+                client.receive(off);
+                take.click();
+                const second = sent.at(-1);
+                client.receive(first);
+                if (!take.disabled) throw Error("Old intent acknowledged a new takeover");
+                client.receive(second);
+                client.receive(off);
+                if (take.textContent !== "Release") throw Error("Stale release");
                 const editor = root.querySelector("textarea");
                 editor.value = "words";
                 editor.oninput();
@@ -253,7 +271,6 @@ async function step(spec) {
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();
                 client.receive({op:"text", view:sent.at(-1).view, text:"ready"});
-                const take = [...root.querySelectorAll("button")].find(b => b.textContent === "Take over");
                 const original = window.setTimeout;
                 try {
                     let expire;
@@ -350,10 +367,18 @@ async function step(spec) {
                 await page.waitForFunction(() => !document.getElementById("send").disabled);
             }
             return;
+        case "silent":
+            return page.evaluate(type => {
+                window.silentDrop = true;
+                window.dropReply = type;
+                const clock = performance.now.bind(performance);
+                window.advanceClock = () => { performance.now = () => clock() + 21000; };
+            }, arg);
         case "drop":
             return page.evaluate(type => { window.dropReply = type; }, arg);
         case "dropped":
             await page.waitForFunction(() => window.dropReply === null);
+            await page.evaluate(() => window.advanceClock?.());
             return;
         case "offline":
             await page.context().setOffline(true);

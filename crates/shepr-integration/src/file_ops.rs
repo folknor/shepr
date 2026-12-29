@@ -12,7 +12,7 @@ pub(crate) fn is_file(path: &Path) -> InstallResult<bool> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(InstallError::at("inspect", path)(err)),
     }
 }
 
@@ -22,7 +22,7 @@ pub(crate) fn is_dir(path: &Path) -> InstallResult<bool> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_dir()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(InstallError::at("inspect", path)(err)),
     }
 }
 
@@ -34,20 +34,20 @@ pub(super) fn read_config_bytes(path: &Path) -> InstallResult<Option<Vec<u8>>> {
         Ok(Ok(file)) => file,
         Ok(Err(error)) => return Err(error.into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(InstallError::from(io::Error::new(
-                error.kind(),
-                format!("cannot read {}: {error}", path.display()),
-            )));
-        }
+        Err(error) => return Err(InstallError::at("open for reading", path)(error)),
     };
+    read_contents(path, file).map(Some)
+}
+
+fn read_contents(path: &Path, file: impl Read) -> InstallResult<Vec<u8>> {
     let mut contents = Vec::new();
     // Read one byte past the cap so a file that grew after it was opened is
     // refused on what was read, not on a stat taken earlier.
     file.take(MAX_INTEGRATION_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut contents)?;
+        .read_to_end(&mut contents)
+        .map_err(InstallError::at("read", path))?;
     check_file_size(path, contents.len())?;
-    Ok(Some(contents))
+    Ok(contents)
 }
 
 pub(super) fn check_file_size(path: &Path, length: usize) -> InstallResult<()> {
@@ -67,7 +67,8 @@ pub(crate) fn read_if_file(path: &Path) -> InstallResult<Option<String>> {
     read_config_bytes(path)?
         .map(|bytes| {
             String::from_utf8(bytes).map_err(|error| {
-                InstallError::from(io::Error::new(io::ErrorKind::InvalidData, error))
+                let cause = io::Error::new(io::ErrorKind::InvalidData, error.utf8_error());
+                InstallError::at("decode", path)(cause)
             })
         })
         .transpose()
@@ -193,12 +194,32 @@ mod tests {
     }
 
     #[test]
+    fn partial_read_failure_names_the_config() {
+        struct Failure;
+
+        impl Read for Failure {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("failed"))
+            }
+        }
+
+        let reader = b"private".as_slice().chain(Failure);
+        let error = read_contents(Path::new("hooks.json"), reader).expect_err("read failed");
+        assert_eq!(error.to_string(), "cannot read hooks.json: failed");
+    }
+
+    #[test]
     fn managed_asset_write_failure_leaves_no_temporary_file() {
         let dir = ScratchDir::new("failure");
         // Renaming a file over a non-empty directory fails.
         let path = dir.join("occupied");
         fs::create_dir_all(path.join("child")).expect("test precondition");
-        assert!(write_managed_asset(&path, b"x", false).is_err());
+        let error = write_managed_asset(&path, b"x", false).expect_err("occupied");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("publish {}", path.display()))
+        );
         let entries = fs::read_dir(&dir)
             .expect("read dir")
             .filter_map(Result::ok)

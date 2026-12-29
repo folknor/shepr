@@ -57,8 +57,9 @@ impl Host for ClientState<Window> {
             HostEffect::Mouse(mode) => {
                 self.host.capture_active = mode != shepr_term::mouse::HostMouseCapture::Off;
             }
+            HostEffect::Clear => self.host.capture_active = self.host.mouse_capture,
             // These ask an outer terminal to change its input encoding.
-            HostEffect::Clear | HostEffect::Keyboard(_) | HostEffect::Resize => {}
+            HostEffect::Keyboard(_) | HostEffect::Resize => {}
         }
         Ok(())
     }
@@ -580,6 +581,22 @@ mod tests {
         )
         .expect("attach");
         assert_eq!(session.endpoints().count(), 2);
+        {
+            use crate::host::{Host, HostEffect};
+            let state = &mut session.0.state;
+            let preference = state.host.mouse_capture;
+            state.host.mouse_capture = false;
+            state
+                .effect(HostEffect::Mouse(
+                    shepr_term::mouse::HostMouseCapture::Cells,
+                ))
+                .expect("application capture");
+            assert!(state.host.capture_active);
+            state.effect(HostEffect::Clear).expect("retire endpoint");
+            assert!(!state.host.capture_active);
+            state.host.mouse_capture = preference;
+            state.effect(HostEffect::Clear).expect("restore preference");
+        }
         tokio::time::timeout(Duration::from_secs(4), async {
             while session.view().paired.is_none() {
                 session.next_update().await.expect("update").expect("open");

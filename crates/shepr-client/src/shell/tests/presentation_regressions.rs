@@ -383,7 +383,7 @@ fn a_saves_stopped_card_shows_once_per_boot_beside_the_restore_card() {
 }
 
 #[test]
-fn a_backup_blocked_card_tells_the_operator_to_fix_access_and_restart() {
+fn a_backup_blocked_card_tells_the_operator_to_fix_the_logged_cause_and_restart() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));
     let boot = crate::tests::test_boot_id("backup-blocked");
@@ -397,7 +397,7 @@ fn a_backup_blocked_card_tells_the_operator_to_fix_access_and_restart() {
         "{}",
         card.title
     );
-    assert!(card.body.contains("access permissions"), "{}", card.body);
+    assert!(card.body.contains("server log"), "{}", card.body);
     assert!(card.body.contains("restart the server"), "{}", card.body);
     assert!(state.receive_session_saves_blocked_on_backup(
         &ClientEndpointId::Local,

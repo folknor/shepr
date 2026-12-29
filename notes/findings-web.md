@@ -27,36 +27,6 @@ turns an answer into or out of a decision word (it needs a simulated recording
 and a name reply in scripts/web/browser.cjs), nor for capture loss during a pane
 dictation or an approval.
 
-## WEB-012 - The deployment declaration accepts origins a browser never sends
-
-**Defect hunt, web-chat.**
-
-*The isolated deployment declaration accepts an unusable origin*
-
-High confidence from the string comparisons. No live proxy checks.
-
-deploy.rs Declaration::parse requires the development origin to equal
-http:// followed by the SocketAddr. A fixed loopback port of 80 is allowed.
-The required spelling then includes :80, which a browser omits from its
-serialized HTTP origin. The browser spelling without the port fails parse.
-The analogous explicit :443 on an `HTTPS` origin passes the URI shape check
-but cannot match the browser's normalized origin. A matching /health build
-can therefore accompany a page that fails to open. Validate the canonical
-browser spelling at declaration load, including default ports. Keep exact
-comparison at request time.
-
-**Hygiene hunt, web-chat.**
-
-- Declaration::parse validates URI syntax and string reconstruction, not
-  browser serialization. `HTTPS` uppercase host spelling or explicit :443 can
-  survive parsing but disagree with canonical Host/Origin in accepts.
-  owner permits internal ASCII control characters that HeaderValue::to_str
-  cannot yield. A seemingly successful deployment then refuses the browser.
-  Require canonical browser origin and a representable login at parse time,
-  store the authority once instead of split_once per request, and test
-  canonical, default and nondefault ports, IPv6 and control characters.
-  I did not test any particular proxy's rewriting.
-
 ## WEB-013 - Every socket creates a full fleet observer
 
 **Defect hunt, web-chat.**
@@ -88,20 +58,6 @@ comparison at request time.
   events. Today losing one read can clear an unrelated write, and completing
   an old navigation can cancel a new recording. These are observable
   consequences of the shared flags.
-
-## WEB-015 - Lost replies and dead workers leave the page locked
-
-**Hygiene hunt, web-chat.**
-
-- app.js ignores pong. Neither reading nor pending has a reply deadline.
-  The server's 45 s idle deadline measures inbound traffic, including pings.
-  A connection that stays open but stops delivering results can leave the
-  page locked indefinitely. In main.rs a failed blocking Master task simply
-  breaks its worker loop without resolving the current command or closing
-  the socket. A lost audio worker is similarly detached. Supervise workers
-  and use a browser watchdog with a monotonic clock, turning a lost mutation
-  into unknown once. scripts/web/browser.cjs simulate closes the socket on
-  drop, so add a distinct silent-drop test.
 
 ## WEB-016 - An old page can reconnect to a new build
 
@@ -173,33 +129,6 @@ Use a web-only, tagged inbound enum with strict per-operation payloads and expli
   success, view.verified and select('fleet') are distinct steps. Use an
   explicit opening state resolved by a matching text response, with a final
   view identity check. Test selection and manual navigation during opening.
-
-## WEB-021 - Pane reads and takeovers have no deadline or reply check
-
-**Hygiene hunt, web-chat.**
-
-- Browser::poll keeps one read outstanding indefinitely. A silent endpoint
-  leaves Loading or stale text and live controls. Take has no timeout either.
-  View::reply discards any non-Text read success (Unchanged is expected only
-  with a baseline) and treats any successful input observation as queued.
-  Require the correct reply per pending operation and expire reads and take
-  requests. Test missing and mismatched replies with an injected clock.
-
-## WEB-022 - Takeover and release replies are not matched to intent
-
-**Hygiene hunt, web-chat.**
-
-- fleet.js release posts off then clears local active. receive('take') accepts
-  any on reply for the view, even one sent before a release. Multiple taps
-  while waiting are possible. An old off reply can likewise release a newer
-  takeover. The view.take counter advances on acknowledgement only. Rust
-  close clears any view without comparing its id. Send an intent generation
-  with take and close, disable duplicate requests and accept replies only
-  for the latest intent. Test delayed on/on/off and off/on sequences.
-
-**Design hunt, web-chat.**
-
-- The phone can press Take over repeatedly before the first reply. Each positive reply increments view.take, even if control is already active. If the owner releases after the first acknowledgment, the second positive acknowledgment can briefly reactivate control before the release reply arrives. Model requesting, active and releasing with a correlated acknowledgment. Do not use take.disabled as proof that the first frame was verified.
 
 ## WEB-023 - An old pane draft can be offered to a new runtime
 

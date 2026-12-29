@@ -612,7 +612,6 @@ fn git_ahead_behind_between(
             read_errors.push(GitReadError::InvalidOutput {
                 cwd: repo_root.to_path_buf(),
                 arguments: vec!["rev-list".into(), "--left-right".into(), "--count".into()],
-                output: stdout,
             });
             None
         }

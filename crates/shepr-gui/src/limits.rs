@@ -40,6 +40,12 @@ pub(crate) const NAME_WAIT: Duration = Duration::from_millis(400);
 pub(crate) const VOICE_REPLY_WAIT: Duration = Duration::from_secs(3);
 pub(crate) const VOCABULARY_BYTES: u32 = 160;
 pub(crate) const PROMPTS: usize = 8;
+/// Speech setup can load two models in a row, the one from the last session and
+/// the chosen one. Each is hashed whole first, up to about 1 GB, which a cold
+/// slow disk takes tens of seconds to read. Off cancels the wait at any time.
+pub(crate) const SPEECH_SETUP: Duration = Duration::from_secs(120);
+/// How soon a cancelled setup notices.
+pub(crate) const SPEECH_SETUP_POLL: Duration = Duration::from_millis(100);
 pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
 pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);
 

@@ -293,6 +293,11 @@ impl Dictation {
     pub(super) fn interrupted(&mut self) {
         self.listener.pause_room();
         self.names.pending.clear();
+        self.interrupt_capture();
+    }
+
+    // A stream failure leaves already completed results in name matching.
+    fn interrupt_capture(&mut self) {
         self.panel.cancel_trial();
         for r in self.finishing.drain(..) {
             r.control.cancel();
@@ -384,7 +389,7 @@ impl Drop for Dictation {
 
 impl Desktop {
     pub(crate) fn switch_language(&mut self, cx: &mut Context<'_, Self>) {
-        if self.voice.recording.is_some() {
+        if self.voice.recording.is_some() || self.voice.listener.loading() {
             return;
         }
         if self.voice.listener.active() {
@@ -397,6 +402,23 @@ impl Desktop {
         self.voice.choices.english = self.voice.english;
         self.remember_voice(false, cx);
         cx.notify();
+    }
+
+    fn choose_device(&mut self, device: Device, cx: &mut Context<'_, Self>) {
+        let v = &mut self.voice;
+        if v.listener.loading() {
+            return;
+        }
+        let mut choices = v.choices.clone();
+        choices.device = device.clone();
+        if v.listener.active() {
+            self.configure(choices, true, cx);
+        } else {
+            v.device = device;
+            v.choices = choices;
+            v.missing = false;
+            self.remember_voice(true, cx);
+        }
     }
 
     fn remember_voice(&mut self, mic: bool, cx: &mut Context<'_, Self>) {

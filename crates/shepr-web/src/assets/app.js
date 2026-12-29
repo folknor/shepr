@@ -33,7 +33,7 @@ function send(message, reject = () => {}) {
 }
 function master(op, data, reject) {
   const serial = ++sequence;
-  return send({type:'master', serial, op, ...data}, reject) ? {serial, op} : null;
+  return send({type:'master', serial, op, ...data}, reject) ? {serial, op, deadline:performance.now() + 20000} : null;
 }
 function read(op, data) {
   if (reading || pending) return;
@@ -261,7 +261,6 @@ function receive(msg) {
     else panes.receive(msg);
     return;
   }
-  if (msg.type === 'pong') return;
   if (['ready','preview','final','voice_error'].includes(msg.type)) return voice.receive(msg);
   if (reading && msg.serial === reading.serial && msg.op === reading.op) {
     reading = null;
@@ -319,9 +318,16 @@ function unavailable(reason) {
 function connect() {
   const ws = socket = new WebSocket(new URL('/ws',location.href).href.replace(/^http/,'ws'));
   ws.onopen = () => schedule();
-  ws.onmessage = e => { if (ws === socket) receive(JSON.parse(e.data)); };
-  ws.onclose = event => {
+  ws.onmessage = e => {
     if (ws !== socket) return;
+    const msg = JSON.parse(e.data);
+    if (msg.type === 'pong') pongBy = performance.now() + 45000;
+    else receive(msg);
+  };
+  ws.onclose = disconnect;
+  function disconnect(event) {
+    if (ws !== socket) return;
+    clearInterval(watchdog);
     socket = null;
     reading = null;
     if (pending) $('uncertain').hidden = false;
@@ -333,7 +339,17 @@ function connect() {
     $('codex-reset').hidden = true;
     $('accounts').textContent = 'Waiting for readings...';
     setTimeout(() => { if (!socket && !document.hidden) connect(); },1500);
-  };
+  }
+  // A pong proves nothing about an individual command. Retire the socket
+  // immediately, even if the transport never completes a close handshake.
+  const watchdog = setInterval(() => {
+    const now = performance.now();
+    if (now >= reading?.deadline || now >= pending?.deadline || now >= pongBy) {
+      disconnect({code:1006});
+      ws.close();
+    }
+  }, 1000);
+  let pongBy = performance.now() + 45000;
 }
 const tabs = document.querySelectorAll('nav button');
 function select(view) {

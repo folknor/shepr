@@ -4,6 +4,13 @@ use roest::audio::SAMPLE_RATE;
 
 pub(super) const MIN_SAMPLES: usize = SAMPLE_RATE / 4;
 pub(super) const MAX_SAMPLES: usize = 120 * SAMPLE_RATE;
+/// How long a final decode may take. Whisper encodes at least one 30 second
+/// window however short the recording is, so a busy or slow host needs a floor.
+/// Past that, allow decoding at half real time. Giving up loses the words, so
+/// this only has to catch a decoder that has stopped.
+pub(super) fn final_wait(samples: usize) -> Duration {
+    Duration::from_secs(60) + Duration::from_secs((2 * samples / SAMPLE_RATE) as u64)
+}
 pub(super) const STALL: Duration = Duration::from_secs(3);
 pub(super) const POLL_MS: u32 = 20;
 pub(super) const BLOCK: usize = SAMPLE_RATE * POLL_MS as usize / 1000;

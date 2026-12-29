@@ -16,6 +16,26 @@ env = dict(os.environ, SHEPR_SOCKET_PATH="api", SHEPR_ENV="1",
            SHEPR_BUILD_PROFILE="release", SHEPR_PANE_ID="w1:p1")
 
 
+for marker in ("CLAUDE_JOB_DIR", "CLAUDE_CODE_SESSION_KIND", "CURSOR_VERSION"):
+    env.pop(marker, None)
+
+
+def excluded(command, event, **markers):
+    argv = command if command == claude else command + [json.dumps(event)]
+    child = subprocess.run(argv, env=dict(env, **markers), input=line(event),
+                           capture_output=True, timeout=3, check=True)
+    assert not child.stdout and not child.stderr
+    # A connection would remain queued even after the hook times out.
+    server.setblocking(False)
+    try:
+        server.accept()
+        raise AssertionError("excluded event reported")
+    except BlockingIOError:
+        pass
+    finally:
+        server.settimeout(3)
+
+
 def line(value):
     return (json.dumps(value) + "\n").encode()
 
@@ -33,10 +53,16 @@ def exchange(command, event, receipt, *, response=None, delivery=task, wake=Fals
         with server.accept()[0] as api, socket.socket(socket.AF_UNIX) as feedback:
             api.settimeout(3)
             with api.makefile("rb") as stream:
-                request = json.loads(stream.readline())
+                wire = stream.readline()
+                assert len(wire) <= 1048576
+                request = json.loads(wire)
             assert request["id"] == request_id and request["method"] == "drive.observe"
             params = request["params"]
             assert params["receipt"] == receipt
+            if stop and "last_assistant_message" in event:
+                assert params["reply"] is None and params["reply_omitted"] is True
+            else:
+                assert "reply_omitted" not in params
             assert params["pane_id"] == "w1:p1"
             # Both agents order their turns by one clock that never steps back.
             assert started <= params["seq"] <= time.monotonic_ns()
@@ -65,13 +91,44 @@ with socket.socket(socket.AF_UNIX) as server:
                origin={"kind": "human"}, message={"content": task})
     transcript = Path("transcript")
     transcript.write_bytes(line(row))
+    for marker in ({"CURSOR_VERSION": ""}, {"CURSOR_VERSION": "1"},
+                   {"CLAUDE_JOB_DIR": "job"}, {"SHEPR_BUILD_PROFILE": "dev"},
+                   {"SHEPR_ENV": ""}, *({"CLAUDE_CODE_SESSION_KIND": kind}
+                                        for kind in ("bg", "daemon", "daemon-worker"))):
+        excluded(claude, stop, **marker)
+    excluded(claude, dict(stop, cursor_version=None))
+    excluded(claude, dict(stop, agent_id="child"))
+    excluded(claude, dict(stop, padding="x" * (4 * 1048576)))
     exchange(claude, stop, task, wake=True)
+    for reply in ("x" * 1048577, "\u00f8" * 530000, "\x01" * 180000):
+        exchange(claude, dict(stop, last_assistant_message=reply), task, wake=True)
+    surrogate = dict(stop, last_assistant_message="a\ud800b")
+    child = subprocess.Popen(claude, env=env, stdin=subprocess.PIPE)
+    child.stdin.write(line(surrogate))
+    child.stdin.close()
+    with server.accept()[0] as api, api.makefile("rb") as stream:
+        assert json.loads(stream.readline())["params"]["reply"] == "a?b"
+        api.sendall(line({"id": "claude-stop", "error": {}}))
+    child.wait(timeout=3)
+    for tail in (b'{"partial":', b'broken\n', line({"padding": "a" * 1048576})):
+        transcript.write_bytes(line(row) + tail)
+        exchange(claude, stop, None, wake=True)
+    transcript.write_bytes(line(row))
     exchange(claude, dict(stop, prompt_id="other"), None, wake=True)
     feedback = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
                 '<system-reminder>\nStop hook blocking error from command "Stop": '
                 + task + "\n\n</system-reminder>")
     transcript.write_bytes(line(dict(row, origin={"kind": "task-notification"},
                                      message={"content": feedback})))
+    exchange(claude, stop, task, wake=True)
+    for incomplete in (feedback.removesuffix("\n\n</system-reminder>"),
+                       feedback + " ", feedback.replace(task, task + " ")):
+        transcript.write_bytes(line(dict(row, origin={"kind": "task-notification"},
+                                         message={"content": incomplete})))
+        exchange(claude, stop, task + " " if task + " " in incomplete else None, wake=True)
+    notice = dict(row, origin={"kind": "task-notification"},
+                  message={"content": "<task-notification>\n<summary>Build finished</summary>\n</task-notification>"})
+    transcript.write_bytes(line(row) + line(notice))
     exchange(claude, stop, task, wake=True)
     for response in (b"", b'{"id":"claude-stop","result":{"type":"ok"}}',
                      line({"id": "codex-turn", "result": {"type": "ok"}}),
@@ -81,6 +138,11 @@ with socket.socket(socket.AF_UNIX) as server:
 
     event = {"type": "agent-turn-complete", "client": "codex-tui", "thread-id": turn,
              "turn-id": turn, "last-assistant-message": "done", "input-messages": [task]}
+    for key in ("thread-id", "turn-id"):
+        for identifier in (turn.upper(), turn.replace("-7", "-4"), turn.replace("-af", "-ff")):
+            excluded(codex, dict(event, **{key: identifier}))
+        excluded(codex, {k: v for k, v in event.items() if k != key})
+    excluded(codex, dict(event, client="auxiliary"))
     exchange(codex, event, task)
     exchange(codex, event, task, response=line({"id": "codex-turn", "error": {}}))
     exchange(codex, event, task, response=b"")

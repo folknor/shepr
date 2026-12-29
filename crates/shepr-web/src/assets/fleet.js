@@ -70,8 +70,9 @@ export function fleet(root, send, record, cancel, review) {
   const caption = el('div');
   const take = button('Take over', () => {
     if (active) release();
-    else if (post('take', {on:true})) {
+    else if (post('take', {on:true, intent:++view.take})) {
       take.disabled = true;
+      view.requested = true;
       view.takeTimer = deadline('Takeover');
     } else notice.textContent = 'Takeover request not sent.';
   });
@@ -183,10 +184,11 @@ export function fleet(root, send, record, cancel, review) {
     if (kind === 'paste') editor.oninput();
     sent.timer = setTimeout(() => {
       abandonInputs();
+      view.failed = true;
+      post('close');
       release();
       take.disabled = true;
       notice.textContent = 'Input delivery unknown. Check the pane before repeating.';
-      view.failed = true;
     }, 10000);
   }
   function dictate(text) {
@@ -211,7 +213,16 @@ export function fleet(root, send, record, cancel, review) {
   function release() {
     clearTimeout(view?.takeTimer);
     if (view && active) {
-      post('take', {on:false});
+      if (!view.failed) {
+        take.disabled = true;
+        if (post('take', {on:false, intent:++view.take})) {
+          view.requested = false;
+          view.takeTimer = deadline('Release');
+        } else {
+          view.failed = true;
+          notice.textContent = 'Release not sent. Open the pane again.';
+        }
+      }
       cancel('Pane released. Nothing sent.');
     }
     if (correction) review(correction.text);
@@ -233,6 +244,7 @@ export function fleet(root, send, record, cancel, review) {
   }
   function close() {
     clearTimeout(view?.openTimer);
+    if (view) view.failed = true;
     release();
     if (view) post('close');
     if (abandonInputs()) warning.textContent = 'Pane input delivery unknown. Check before repeating.';
@@ -268,7 +280,7 @@ export function fleet(root, send, record, cancel, review) {
       }
       if (opening) {
         if (view !== opening || opening.failed) break;
-        if (!take.disabled && ready()) {
+        if (opening.hasText && ready()) {
           opening.verified = true;
           return true;
         }
@@ -353,7 +365,7 @@ export function fleet(root, send, record, cancel, review) {
         notice.textContent = msg.error + (abandonInputs() ? ' Input delivery unknown.' : '');
         break;
       case 'take':
-        if (!msg.on && view.takeTimer) return;
+        if (!view.takeTimer || msg.intent !== view.take || msg.on !== view.requested) return;
         clearTimeout(view.takeTimer);
         view.takeTimer = null;
         take.disabled = false;
@@ -361,7 +373,6 @@ export function fleet(root, send, record, cancel, review) {
           release();
           return;
         }
-        view.take++;
         active = true;
         controls.hidden = false;
         take.textContent = 'Release';
@@ -369,6 +380,7 @@ export function fleet(root, send, record, cancel, review) {
         break;
       case 'text': {
         clearTimeout(view.openTimer);
+        view.hasText = true;
         displayText(msg.text);
         if (!view.takeTimer) take.disabled = false;
         break;

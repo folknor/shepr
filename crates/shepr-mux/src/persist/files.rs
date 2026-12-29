@@ -293,7 +293,7 @@ pub(super) fn read_session_file(path: &Path) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-fn session_file_too_large(limit_bytes: usize) -> std::io::Error {
+pub(super) fn session_file_too_large(limit_bytes: usize) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         SessionFileTooLarge { limit_bytes },

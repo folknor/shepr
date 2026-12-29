@@ -5,6 +5,9 @@ import time
 
 def main():
     env = os.environ
+    # The host may reject an oversized exec argument before notify runs.
+    if len(sys.argv[1].encode()) > EVENT_BYTES:
+        return
     event = json.loads(sys.argv[1])
     if (env.get("SHEPR_ENV") != "1" or event["client"] != "codex-tui"
             or event["type"] != "agent-turn-complete"):
@@ -13,6 +16,7 @@ def main():
     turn = uuid.UUID(event["turn-id"])
     messages = event["input-messages"]
     if (thread.version != 7 or turn.version != 7
+            or str(thread) != event["thread-id"] or str(turn) != event["turn-id"]
             or not isinstance(messages, list) or not messages
             or not isinstance(messages[-1], str)):
         return

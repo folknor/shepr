@@ -17,6 +17,19 @@ pub(super) struct ConfigUpdateLock {
     contents: Option<Vec<u8>>,
 }
 
+impl ConfigUpdateLock {
+    pub(super) fn snapshot(&self) -> InstallResult<Option<&str>> {
+        self.contents
+            .as_deref()
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|error| {
+                let cause = io::Error::new(io::ErrorKind::InvalidData, error);
+                InstallError::at("decode", &self.target)(cause)
+            })
+    }
+}
+
 /// Serializes Shepr's read-modify-write of a user config across processes and
 /// snapshots it after acquiring the lock. Since agent processes do not use
 /// this lock, publication compares against the snapshot before replacing it.
@@ -92,7 +105,7 @@ fn canonicalize_config_target(target: &Path) -> InstallResult<PathBuf> {
                     None => Path::new("."),
                 };
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(InstallError::at("canonicalize", target)(error)),
         }
     }
 }
@@ -106,9 +119,14 @@ fn reject_hard_links(path: &Path) -> InstallResult<()> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(InstallError::at("inspect", path)(error)),
     };
-    if metadata.is_file() && shepr_platform::config_file_link_count(path)? > 1 {
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let links = shepr_platform::config_file_link_count(path)
+        .map_err(InstallError::at("count links to", path))?;
+    if links > 1 {
         return Err(InstallError::hard_linked(format!(
             "cannot update {}: config has multiple hard links; use a separate file or a symlink before retrying",
             path.display()
@@ -123,7 +141,8 @@ fn resolve_target(path: &Path) -> InstallResult<PathBuf> {
     for _ in 0..MAX_CONFIG_SYMLINK_DEPTH {
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                let link = fs::read_link(&current)?;
+                let link =
+                    fs::read_link(&current).map_err(InstallError::at("read symlink", &current))?;
                 current = if link.is_absolute() {
                     link
                 } else {
@@ -139,7 +158,7 @@ fn resolve_target(path: &Path) -> InstallResult<PathBuf> {
             }
             Ok(_) => return Ok(current),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(InstallError::at("inspect", &current)(error)),
         }
     }
     Err(InstallError::too_many_symlinks(format!(
@@ -191,11 +210,15 @@ impl Replacement {
         let existing = match fs::metadata(&target) {
             Ok(_) => {
                 // A writable parent must not let rename bypass file write permissions.
-                OpenOptions::new().read(true).write(true).open(&target)?;
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&target)
+                    .map_err(InstallError::at("open for writing", &target))?;
                 Some(target.as_path())
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(InstallError::at("inspect", &target)(error)),
         };
         let inner = AtomicReplace::prepare_with_policy(
             &target,

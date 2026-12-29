@@ -4,7 +4,7 @@ use crate::endpoint::{
 use crate::shell::config::ClientShellConfig;
 use crate::shell::ledger::DropReason;
 use crate::shell::navigation::aggregate_navigation::{AgentPanelModel, NavigatorIndex};
-use crate::shell::navigation::location::SnapshotIdentity;
+use crate::shell::navigation::location::{Location, PinnedLocation, SnapshotIdentity};
 use crate::shell::presentation::surfaces::PaneSurfaces;
 use crate::shell::state::ClientShellState;
 use shepr_protocol::{ClientShellSnapshot, ConnectionGeneration};
@@ -163,24 +163,48 @@ pub(in crate::shell) struct MachineEntry {
 /// with no live connection, whose machine can acquire another action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) struct EndpointPin {
-    endpoint: ClientEndpointId,
+    pub(in crate::shell) endpoint: ClientEndpointId,
     snapshot: Option<SnapshotIdentity>,
     usable: bool,
     machine: Option<MachineState>,
 }
 
+impl EndpointPin {
+    pub(in crate::shell) fn listed_location(&self, location: Location) -> Option<PinnedLocation> {
+        let snapshot = self.snapshot.as_ref()?;
+        if self.endpoint != location.endpoint || !(self.usable || self.endpoint.is_local()) {
+            return None;
+        }
+        Some(PinnedLocation::new(
+            location,
+            snapshot.boot_id.clone(),
+            snapshot.generation,
+        ))
+    }
+}
+
 impl Endpoints {
+    pub(in crate::shell) fn pins(&self) -> Vec<EndpointPin> {
+        self.iter().map(ClientShellEndpoint::pin).collect()
+    }
+
     pub(in crate::shell) fn pin(&self, id: &ClientEndpointId) -> Option<EndpointPin> {
         let endpoint = self.iter().find(|entry| &entry.endpoint_id == id)?;
-        Some(EndpointPin {
-            endpoint: id.clone(),
-            usable: endpoint.state.usable(),
-            snapshot: endpoint.state.last().map(|last| SnapshotIdentity {
+        Some(endpoint.pin())
+    }
+}
+
+impl ClientShellEndpoint {
+    fn pin(&self) -> EndpointPin {
+        EndpointPin {
+            endpoint: self.endpoint_id.clone(),
+            usable: self.state.usable(),
+            snapshot: self.state.last().map(|last| SnapshotIdentity {
                 boot_id: last.snapshot.boot_id.clone(),
                 generation: last.generation,
             }),
-            machine: endpoint.machine_state(),
-        })
+            machine: self.machine_state(),
+        }
     }
 }
 

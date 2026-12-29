@@ -39,8 +39,8 @@ pub enum SessionSaveStatus {
     /// The persister refused a save it cannot run; layout changes from then
     /// on are not restored when the server next starts.
     Stopped,
-    /// The saved session source could not be opened for its required backup;
-    /// saving remains blocked until its access is fixed and the server restarts.
+    /// The required backup of the saved session failed for a lasting reason;
+    /// saving remains blocked until the cause is fixed and the server restarts.
     BlockedOnBackup,
 }
 

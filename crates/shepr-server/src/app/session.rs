@@ -153,8 +153,8 @@ enum SaveMode {
     Persisting,
     /// The persister refused work permanently for this boot.
     Stopped,
-    /// The required backup of the session source could not be opened. The
-    /// operator must fix its access permissions and restart the server.
+    /// The required backup of the session file failed for a lasting reason.
+    /// The operator must fix the logged cause and restart the server.
     BlockedOnBackup,
 }
 
@@ -459,9 +459,9 @@ impl App {
         self.session_save_status() == shepr_protocol::SessionSaveStatus::Stopped
     }
 
-    /// Whether the saved source could not be opened for the backup required
-    /// before a replacement. The server stops saving for this boot so the
-    /// client can tell the operator to fix access and restart.
+    /// Whether the backup required before replacing the saved session failed
+    /// for a lasting reason. The server stops saving for this boot so the
+    /// client can tell the operator to fix the logged cause and restart.
     pub(crate) fn session_saves_blocked_on_backup(&self) -> bool {
         self.session_save_status() == shepr_protocol::SessionSaveStatus::BlockedOnBackup
     }
@@ -537,7 +537,7 @@ impl App {
                     ERROR, event = persist.save, outcome = BlockedOnBackup,
                     kind = save_kind, generation, directory = %self.paths.data_dir().display(),
                     error = %error,
-                    "session saves are blocked because the existing session could not be opened for backup; fix access and restart the server"
+                    "session saves are blocked because the required backup of the existing session failed at the reported stage; fix the reported cause and restart the server"
                 );
                 self.session_saver.block_persistence_on_backup();
                 self.state

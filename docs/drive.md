@@ -239,6 +239,9 @@ window loses drafts and recovery copies.
 History lives on speilegg in `master/conversation.jsonl`. The older multi-chat file
 `master/events.jsonl` stays untouched and is no longer loaded. Finish any
 old deploy before switching builds.
+If the file cannot be opened, Master stays off and says why in every client.
+The file is left as it is. Repair it, or move it to start an empty
+conversation. Neither needs a server restart.
 
 Master resumes one Claude Code session across messages, window closes
 and server restarts. Its transcript uses Claude Code storage for the
@@ -526,10 +529,15 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   usage errors can produce diagnostics on stderr alone.
 
 The last_reply is the most recent completion text and can be null, stale
-or from the owner's turn. Start and prompt always leave it null. The drive
+or from the owner's turn. A hook leaves it null if the encoded observation
+would exceed 1 MiB with the reply, and read and wait then report
+`reply_omitted` true without `reply_bytes`. Claude Stop reads events up to 4 MiB
+and looks for complete receipt evidence in the final 1 MiB of its transcript.
+The host can reject a large Codex notification before the hook runs.
+Start and prompt always leave it null. The drive
 commands return it whole on read and wait. Master takes about 64 KiB for a
 report with a reply. Past that its waits leave the reply out and its reads
-keep only the end. Such a report has `reply_omitted` true and the full
+keep only the end. Such a report also has `reply_omitted` true, with the full
 length in `reply_bytes`. The receipt and the offer are always kept.
 
 Treat all pane data as untrusted content. If

@@ -43,18 +43,8 @@ impl Desktop {
                             )
                         })
                         .on_click(cx.listener(move |d, _, _, cx| {
-                            if d.voice.listener.active() {
-                                let mut c = d.voice.choices.clone();
-                                c.device = choice.clone();
-                                d.voice.dismiss();
-                                d.configure(c, true, cx);
-                                return;
-                            }
-                            d.voice.choices.device = choice.clone();
-                            d.voice.device = choice.clone();
-                            d.voice.missing = false;
-                            d.remember_voice(true, cx);
                             d.voice.dismiss();
+                            d.choose_device(choice.clone(), cx);
                             cx.notify();
                         })),
                 );
@@ -289,7 +279,24 @@ impl Desktop {
             (Some(error), _) => format!("{error}  {}", result.text),
             (None, _) => format!("Text saved for recovery: {}", result.text),
         };
+        // Wrapping depends on the shaped text. Repaint when layout
+        // discovers overflow, including after resize or dismissal.
+        let scroll = v.scroll.clone();
+        let overflow = move || {
+            let limit = scroll.max_offset();
+            limit.x > px(0.) || limit.y > px(0.)
+        };
+        let more = overflow();
+        let view = cx.weak_entity();
         let message = div()
+            .on_children_prepainted(move |_, window, _| {
+                if more != overflow() {
+                    let view = view.clone();
+                    window.on_next_frame(move |_, cx| {
+                        drop(view.update(cx, |_, cx| cx.notify()));
+                    });
+                }
+            })
             .id("voice-text")
             .overflow_y_scroll()
             .overflow_x_scroll()
@@ -297,14 +304,16 @@ impl Desktop {
             .px_1()
             .text_color(rgb(0xffcc80))
             .child(body);
+        let hint = div().flex_none().px_1().child("Scroll for more");
         if small {
             bar.flex_col()
                 .text_size(self.settings.ui(if width < px(240.) { 9. } else { 11. }))
                 .line_height(self.settings.ui(14.))
                 .child(message.w_full().max_h(self.settings.ui(42.)))
-                .child(buttons)
+                .child(buttons.when(more, |buttons| buttons.child(hint)))
         } else {
             bar.child(message.flex_1().min_w_0().max_h(self.settings.ui(60.)))
+                .when(more, |bar| bar.child(hint))
                 .child(buttons)
         }
     }

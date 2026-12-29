@@ -1,10 +1,15 @@
 //! Pure token matching. Offsets always refer to the untouched input.
+use super::{Entry, Index};
 use crate::limits::NAME_DISTANCE_BYTES;
 use shepr_protocol::names::*;
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
 };
+
+/// A candidate's rank (edit distance, then not current, not full and not
+/// changed), whether the match is strong, and its entry.
+type Winner<'a> = ((usize, bool, bool, bool), bool, &'a Entry);
 
 fn spoken(s: &str) -> String {
     let w = fold(s);
@@ -117,7 +122,8 @@ fn edit_budget(len: usize, triggered: bool) -> usize {
 
 // Bounded Levenshtein distance over folded ASCII spellings. Exact Unicode
 // matches have already been accepted.
-fn distance(a: &str, b: &str, max: usize) -> Option<usize> {
+// Spends `work` on every row it fills.
+fn distance(a: &str, b: &str, max: usize, work: &mut usize) -> Option<usize> {
     if a == b {
         return Some(0);
     }
@@ -133,6 +139,7 @@ fn distance(a: &str, b: &str, max: usize) -> Option<usize> {
         *v = i;
     }
     for (i, x) in a.bytes().enumerate() {
+        *work = work.saturating_sub(b.len());
         let mut diag = row[0];
         row[0] = i + 1;
         let mut best = row[0];
@@ -157,17 +164,19 @@ pub(super) struct Alias {
     full: bool,
 }
 pub(super) type Aliases = HashMap<usize, Vec<Alias>>;
-pub(super) fn aliases(entries: &[Entry]) -> Aliases {
+/// The spellings of `entries`, and whether every one fitted the limits. The
+/// entries after the first that did not have none.
+pub(super) fn aliases(entries: &[Entry]) -> (Aliases, bool) {
+    let mut remaining = crate::limits::NAME_ALIASES;
+    let mut bytes = crate::limits::NAME_ALIAS_BYTES;
     let mut map = HashMap::<usize, Vec<_>>::new();
     for (entry, e) in entries.iter().enumerate() {
-        // Deployments describe projects. They supply no additional spelling.
-        if e.kind == Kind::Deployment {
-            continue;
-        }
         // One plain word is not enough to name a path. Rare words such as
         // watchdog are ordinary speech about code, and still file names.
         let is_path = matches!(e.kind, Kind::File | Kind::Folder);
         let mut add = |s: &str, clues, full| {
+            remaining = remaining.checked_sub(1)?;
+            bytes = bytes.checked_sub(s.len())?;
             let key = fold(s);
             if !key.is_empty() {
                 map.entry(key.len()).or_default().push(Alias {
@@ -178,9 +187,12 @@ pub(super) fn aliases(entries: &[Entry]) -> Aliases {
                     full,
                 });
             }
+            Some(())
         };
         if !matches!(e.kind, Kind::File | Kind::Folder) {
-            add(&e.name, false, true);
+            if add(&e.name, false, true).is_none() {
+                return (map, false);
+            }
             continue;
         }
         let path = Path::new(&e.name);
@@ -193,27 +205,34 @@ pub(super) fn aliases(entries: &[Entry]) -> Aliases {
         for start in std::iter::once(0).chain(e.name.match_indices('/').map(|(i, _)| i + 1)) {
             let suffix = &e.name[start..];
             let folder = suffix.contains('/');
-            add(suffix, folder || ext, true);
-            if ext {
-                add(
-                    &suffix[..suffix.len() - name.len() + stem.len()],
-                    folder,
-                    false,
-                );
+            let plain = &suffix[..suffix.len() - name.len() + stem.len()];
+            if add(suffix, folder || ext, true).is_none()
+                || ext && add(plain, folder, false).is_none()
+            {
+                return (map, false);
             }
         }
     }
-    map
+    (map, true)
 }
 
 pub(super) fn resolve(
-    entries: &[Entry],
-    aliases: &Aliases,
-    project: Option<&str>,
+    index: &Index,
     original: String,
     triggers: &[(String, Kind)],
     exists: impl Fn(&Entry) -> bool,
 ) -> ResultData {
+    resolve_within(index, original, triggers, exists, crate::limits::NAME_WORK)
+}
+
+fn resolve_within(
+    index: &Index,
+    original: String,
+    triggers: &[(String, Kind)],
+    exists: impl Fn(&Entry) -> bool,
+    mut work: usize,
+) -> ResultData {
+    let project = index.project.as_deref();
     let Ok(triggers) = TriggerSet::new(triggers) else {
         return ResultData::Unavailable;
     };
@@ -272,7 +291,9 @@ pub(super) fn resolve(
             }
             let phrase = &original[start..words[j].1];
             let literal = phrase.contains(['.', '/']);
-            let mut hits = Vec::new();
+            let mut winner: Option<Winner<'_>> = None;
+            let mut tied = false;
+            let mut profile = false;
             let common_input = kind.is_none() && common(&raw);
             for query in std::iter::once(&raw).chain((key != raw).then_some(&key)) {
                 let max = if literal {
@@ -281,8 +302,15 @@ pub(super) fn resolve(
                     edit_budget(query.len(), kind.is_some())
                 };
                 for len in query.len().saturating_sub(max)..=query.len() + max {
-                    for a in aliases.get(&len).into_iter().flatten() {
-                        let e = &entries[a.entry];
+                    for a in index.aliases.get(&len).into_iter().flatten() {
+                        let e = &index.entries[a.entry];
+                        // Charge rejected aliases too, but only for the steps
+                        // taken. Assuming a full comparison for each would
+                        // refuse ordinary sentences in ordinary checkouts.
+                        if work == 0 {
+                            return ResultData::Unavailable;
+                        }
+                        work -= 1;
                         if kind.is_some_and(|k| k != e.kind)
                             || kind.is_none() && !a.distinct && (!a.clues || j == from)
                         {
@@ -296,7 +324,7 @@ pub(super) fn resolve(
                                 continue;
                             }
                         }
-                        let Some(d) = distance(query, &a.key, max) else {
+                        let Some(d) = distance(query, &a.key, max, &mut work) else {
                             continue;
                         };
                         if d > 0 && (common_input || literal || j > from && chosen.is_some()) {
@@ -312,52 +340,33 @@ pub(super) fn resolve(
                             continue;
                         }
                         let current = project.is_some() && e.project.as_deref() == project;
-                        let changed = matches!(e.details, Details::Path { changed: true });
+                        let changed = e.changed;
                         let strong = strong_match(d, query.len(), kind.is_some());
                         let rank = (d, !current, !a.full, !changed);
-                        let clue = if a.clues {
-                            "path or type"
-                        } else if kind.is_some() {
-                            "trigger"
-                        } else {
-                            "distinctive spelling"
-                        };
-                        hits.push((
-                            rank,
-                            strong,
-                            e,
-                            format!(
-                                "{clue}, {d} edits{}{}",
-                                if current { ", current project" } else { "" },
-                                if changed { ", changed" } else { "" }
-                            ),
-                        ));
+                        profile |= e.kind == Kind::Profile;
+                        match winner {
+                            Some((score, _, _)) if rank > score => {}
+                            Some((score, _, best)) if rank == score => {
+                                // Several suffixes can identify the same spelling.
+                                tied |= e.name != best.name || e.project != best.project;
+                            }
+                            _ => {
+                                winner = Some((rank, strong, e));
+                                tied = false;
+                            }
+                        }
                     }
                 }
             }
-            hits.sort_by_key(|(score, _, e, _)| (*score, &e.name, &e.project));
-            let mut seen = BTreeSet::new();
-            hits.retain(|(_, _, e, _)| seen.insert((&e.name, &e.project)));
-            if let Some((score, strong, best, _)) = hits.first() {
-                let unique = hits.get(1).is_none_or(|h| h.0 != *score);
-                let replacement = (*strong && unique && exists(best)).then(|| best.name.clone());
-                let candidates = hits
-                    .into_iter()
-                    .take(crate::limits::NAME_CANDIDATES)
-                    .map(|(_, _, e, reason)| Candidate {
-                        name: e.name.clone(),
-                        kind: e.kind,
-                        project: e.project.clone(),
-                        reason,
-                    })
-                    .collect();
+            if let Some((_, strong, best)) = winner {
+                let replacement = (strong && !tied && exists(best)).then(|| best.name.clone());
                 chosen = Some((
                     j,
                     Span {
                         start: u32::try_from(words[i].0.min(start)).expect("bounded input"),
                         end: u32::try_from(words[j].1).expect("bounded input"),
                         replacement,
-                        candidates,
+                        profile,
                     },
                 ));
             }
@@ -404,12 +413,47 @@ mod tests {
         assert_eq!(digest, 0x5e35_56fb_896c_e3e2);
     }
 
+    fn fixture(entries: &[Entry]) -> Index {
+        Index {
+            entries: entries.to_vec(),
+            aliases: aliases(entries).0,
+            project: None,
+            root: None,
+            paths_incomplete: false,
+        }
+    }
+
+    #[test]
+    fn dense_collisions_refuse_the_whole_match_only_past_the_work_limit() {
+        let entries = (0..5000)
+            .map(|i| entry(&format!("{i}/collision.rs"), Kind::File))
+            .collect::<Vec<_>>();
+        let index = fixture(&entries);
+        let heard = "please look at the writer again and fil collision rs then run the tests";
+        let run = |work| resolve_within(&index, heard.into(), &triggers(), |_| true, work);
+        assert!(matches!(run(100_000), ResultData::Unavailable));
+        assert!(matches!(
+            run(crate::limits::NAME_WORK / 10),
+            ResultData::Match { .. }
+        ));
+    }
+
+    #[test]
+    fn aliases_past_the_limit_keep_the_names_before_them() {
+        let long = format!("{}.rs", "a/".repeat(60) + &"b".repeat(4000));
+        let mut entries = vec![entry("cowbell", Kind::Program)];
+        entries.extend((0..100).map(|i| entry(&format!("{i}/{long}"), Kind::File)));
+        let (map, complete) = aliases(&entries);
+        assert!(!complete);
+        assert!(map[&"cowbell".len()].iter().any(|a| a.key == "cowbell"));
+    }
+
     fn entry(name: &str, kind: Kind) -> Entry {
         Entry {
             name: name.into(),
             kind,
             project: None,
-            details: Details::Path { changed: false },
+            changed: false,
         }
     }
     fn run(e: &[Entry], s: &str) -> (String, Vec<Span>) {
@@ -417,7 +461,7 @@ mod tests {
             original,
             text,
             spans,
-        } = resolve(e, &aliases(e), None, s.into(), &triggers(), |_| true)
+        } = resolve(&fixture(e), s.into(), &triggers(), |_| true)
         else {
             panic!("match")
         };
@@ -453,7 +497,7 @@ mod tests {
         }
         let allowed = |s: String| {
             matches!(
-                resolve(&[], &Aliases::new(), None, s, &triggers(), |_| true),
+                resolve(&fixture(&[]), s, &triggers(), |_| true),
                 ResultData::Match { .. }
             )
         };
@@ -553,9 +597,8 @@ mod tests {
         ];
         let (text, spans) = run(&e, "fil main rs");
         assert_eq!(text, "fil main rs");
-        assert_eq!(spans[0].candidates.len(), 2);
         assert!(spans[0].replacement.is_none());
-        e[1].details = Details::Path { changed: true };
+        e[1].changed = true;
         assert_eq!(run(&e, "fil main rs").0, "b/main.rs");
         assert_eq!(run(&e, "fil a main rs").0, "a/main.rs");
     }

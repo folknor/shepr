@@ -10,9 +10,10 @@
 //! Closure is a state of the queue, not an event. Every way a connection ends
 //! from the server side (control overflow, a failed socket write, a failed
 //! health pong, an unencodable message, an explicit close) goes through
-//! `OutboxQueue::close_connection`, which shuts the socket and wakes the
+//! `OutboxQueue::end`, which shuts the socket and wakes the
 //! server loop; the loop's reap then removes the client.
 
+use super::ClientId;
 use crate::limits::{
     CLIENT_CONTROL_QUEUE_MAX_BYTES, CLIENT_CONTROL_QUEUE_MAX_ITEMS, MAX_HELD_ENDPOINT_REPLIES,
     MAX_HELD_ENDPOINT_REPLY_BYTES,
@@ -35,8 +36,7 @@ fn encode_message_or_close<M: serde::Serialize>(
     match shepr_protocol::encode_message(message) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
-            shepr_platform::structured_log!(WARN, event = connection.message_encode, outcome = Error, %error, "failed to encode client message; closing the client");
-            queue.close_connection();
+            queue.fail(CloseCause::Encode(error.to_string()));
             None
         }
     }
@@ -79,8 +79,12 @@ impl ClientOutbox {
         }
     }
 
-    pub(crate) fn for_connection(stream: LocalStream, wake: Arc<Notify>) -> Self {
-        Self::from_queue(OutboxQueue::new_for_connection(stream, wake))
+    pub(crate) fn for_connection(
+        client_id: ClientId,
+        stream: LocalStream,
+        wake: Arc<Notify>,
+    ) -> Self {
+        Self::from_queue(OutboxQueue::new_for_connection(client_id, stream, wake))
     }
 
     /// The queue the socket writer thread drains.
@@ -107,11 +111,16 @@ impl ClientOutbox {
         self.queue.discard_pending_render();
     }
 
-    /// Appends a barrier to the control lane. The receiver resolves once the
-    /// writer has flushed everything queued before it, or is dropped if the
-    /// writer exits first.
-    pub(crate) fn flush_barrier(&self) -> tokio::sync::oneshot::Receiver<()> {
-        self.queue.send_flush()
+    /// Only the last notice needs a barrier. Earlier refusals share its FIFO.
+    pub(crate) fn shutdown(&self) -> Option<ClosingClient> {
+        self.discard_pending_surface();
+        if self.send(&ServerMessage::server_shutdown()) == Delivery::Closed {
+            return None;
+        }
+        Some(ClosingClient {
+            ack: self.queue.send_flush(),
+            queue: Arc::clone(&self.queue),
+        })
     }
 
     pub(crate) fn surface_slot_free(&self) -> bool {
@@ -200,10 +209,39 @@ impl ControlSender {
     }
 }
 
+/// A stuck write is interrupted when the shared deadline drops the waiter.
+/// Successful writers exit independently as soon as their own lane drains.
+#[derive(Debug)]
+pub(crate) struct ClosingClient {
+    pub(crate) ack: tokio::sync::oneshot::Receiver<()>,
+    queue: Arc<OutboxQueue>,
+}
+
+impl Drop for ClosingClient {
+    fn drop(&mut self) {
+        // Socketless queues are drained by test observers after shutdown.
+        if self.queue.has_socket {
+            self.queue.close_connection();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CloseCause {
+    Departure,
+    Control,
+    Flush,
+    HeldReplies { items: usize, bytes: usize },
+    Encode(String),
+    Write(io::Error),
+}
+
 /// One connection's queue, shared by its outbox, the reader's control sender
 /// and the socket writer thread.
 #[derive(Debug)]
 pub(crate) struct OutboxQueue {
+    client_id: Option<ClientId>,
+    has_socket: bool,
     state: Mutex<OutboxQueueState>,
     ready: Condvar,
     shutdown_stream: Mutex<Option<LocalStream>>,
@@ -224,6 +262,7 @@ struct OutboxQueueState {
     render: Option<Vec<u8>>,
     senders: usize,
     writer_alive: bool,
+    draining: bool,
     /// A held reply was handed back for lack of room; the writer wakes the
     /// loop when it next finishes a control item.
     room_wanted: bool,
@@ -243,8 +282,13 @@ enum ClientControlItem {
 }
 
 impl OutboxQueue {
-    pub(crate) fn new_for_connection(shutdown_stream: LocalStream, wake: Arc<Notify>) -> Arc<Self> {
-        Self::with_limits(
+    pub(crate) fn new_for_connection(
+        client_id: ClientId,
+        shutdown_stream: LocalStream,
+        wake: Arc<Notify>,
+    ) -> Arc<Self> {
+        Self::build(
+            Some(client_id),
             Some(shutdown_stream),
             wake,
             CLIENT_CONTROL_QUEUE_MAX_ITEMS,
@@ -252,13 +296,16 @@ impl OutboxQueue {
         )
     }
 
-    pub(crate) fn with_limits(
+    fn build(
+        client_id: Option<ClientId>,
         shutdown_stream: Option<LocalStream>,
         wake: Arc<Notify>,
         max_control_items: usize,
         max_control_bytes: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
+            client_id,
+            has_socket: shutdown_stream.is_some(),
             state: Mutex::new(OutboxQueueState {
                 writer_alive: true,
                 ..OutboxQueueState::default()
@@ -301,7 +348,7 @@ impl OutboxQueue {
     /// instead of exceeding the backlog bound or closing the client.
     fn try_send_control_within_budget(&self, data: Vec<u8>) -> Result<(), Vec<u8>> {
         let mut state = self.lock_state();
-        if !state.writer_alive {
+        if !state.writer_alive || state.draining {
             return Err(data);
         }
         if !self.control_fits(&state, data.len()) {
@@ -310,8 +357,7 @@ impl OutboxQueue {
                 // room: the reply is past the lane's whole budget, which
                 // `response_message` rules out. Close rather than hold it
                 // forever with its client waiting out its command timeout.
-                drop(state);
-                self.close_connection();
+                self.end(state, CloseCause::Control, 1, data.len());
                 return Err(data);
             }
             state.room_wanted = true;
@@ -323,7 +369,7 @@ impl OutboxQueue {
 
     pub(crate) fn send_control(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
         let mut state = self.lock_state();
-        if !state.writer_alive {
+        if !state.writer_alive || state.draining {
             return Err(SendError(data));
         }
         // Control items share the byte budget while queued and in flight.
@@ -332,8 +378,7 @@ impl OutboxQueue {
         // (`try_send_control_within_budget`), without admitting any bytes
         // past this queued plus in-flight bound.
         if !self.control_fits(&state, data.len()) {
-            drop(state);
-            self.close_connection();
+            self.end(state, CloseCause::Control, 1, data.len());
             return Err(SendError(data));
         }
         self.push_control(&mut state, data);
@@ -343,14 +388,15 @@ impl OutboxQueue {
     fn send_flush(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (ack, receiver) = tokio::sync::oneshot::channel();
         let mut state = self.lock_state();
-        if !state.writer_alive {
+        if !state.writer_alive || state.draining {
             return receiver;
         }
         if state.control_items >= self.max_control_items {
-            drop(state);
-            self.close_connection();
+            self.end(state, CloseCause::Flush, 1, 0);
             return receiver;
         }
+        state.render = None;
+        state.draining = true;
         state.control_items += 1;
         state.control.push_back(ClientControlItem::Flush(ack));
         self.ready.notify_one();
@@ -359,7 +405,7 @@ impl OutboxQueue {
 
     pub(crate) fn try_send_render(&self, data: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
         let mut state = self.lock_state();
-        if !state.writer_alive {
+        if !state.writer_alive || state.draining {
             return Err(TrySendError::Disconnected(data));
         }
         if state.render.is_some() {
@@ -377,7 +423,7 @@ impl OutboxQueue {
     }
 
     /// The writer thread's next item: control first, then the surface slot.
-    /// `None` once the queue is closed, or empty with no sender left.
+    /// A terminal flush ends the lane even while the reader holds a sender.
     pub(crate) fn recv(&self) -> Option<ClientWriteItem> {
         let mut state = self.lock_state();
         loop {
@@ -390,7 +436,7 @@ impl OutboxQueue {
             if let Some(data) = state.render.take() {
                 return Some(ClientWriteItem::Render(data));
             }
-            if state.senders == 0 || !state.writer_alive {
+            if state.draining || state.senders == 0 || !state.writer_alive {
                 return None;
             }
             state = self
@@ -412,23 +458,40 @@ impl OutboxQueue {
         }
     }
 
+    /// Ordinary departures share the first-close gate with failures.
     /// The one place a connection ends from the server side: drops whatever
     /// is queued, shuts both socket directions so the reader and writer
     /// threads stop, and wakes the loop to reap the client. Idempotent: a
     /// second call shuts nothing again and stores no second wake.
     pub(crate) fn close_connection(&self) {
-        {
-            let mut state = self.lock_state();
-            if !state.writer_alive {
-                return;
-            }
-            state.writer_alive = false;
-            state.render = None;
-            state.control.clear();
-            state.control_items = 0;
-            state.control_bytes = 0;
-            self.ready.notify_all();
+        self.fail(CloseCause::Departure);
+    }
+
+    pub(crate) fn fail(&self, cause: CloseCause) {
+        self.end(self.lock_state(), cause, 0, 0);
+    }
+
+    fn end(
+        &self,
+        mut state: std::sync::MutexGuard<'_, OutboxQueueState>,
+        cause: CloseCause,
+        attempted_items: usize,
+        attempted_bytes: usize,
+    ) {
+        if !state.writer_alive {
+            return;
         }
+        let (outstanding_items, outstanding_bytes) = match &cause {
+            CloseCause::HeldReplies { items, bytes } => (*items, *bytes),
+            _ => (state.control_items, state.control_bytes),
+        };
+        state.writer_alive = false;
+        state.render = None;
+        state.control.clear();
+        state.control_items = 0;
+        state.control_bytes = 0;
+        self.ready.notify_all();
+        drop(state);
         self.wake.notify_one();
         let stream = self
             .shutdown_stream
@@ -440,6 +503,49 @@ impl OutboxQueue {
             && error.kind() != io::ErrorKind::NotConnected
         {
             debug!(error = %error, "failed to shut down client connection");
+        }
+        let Some(client_id) = self.client_id else {
+            return;
+        };
+        match cause {
+            CloseCause::Departure => debug!(?client_id, "client connection closed"),
+            // A client that exits while output is on its way is no fault.
+            CloseCause::Write(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                debug!(?client_id, %error, "client left during a write");
+            }
+            CloseCause::Encode(error) => {
+                shepr_platform::structured_log!(WARN, event = connection.message_encode, outcome = Error, ?client_id, %error, "failed to encode client message");
+            }
+            CloseCause::Write(error) => {
+                shepr_platform::structured_log!(WARN, event = connection.write, outcome = Error, ?client_id, %error, "client write failed");
+            }
+            budget => {
+                let (max_items, max_bytes) = match budget {
+                    CloseCause::HeldReplies { .. } => {
+                        (MAX_HELD_ENDPOINT_REPLIES, MAX_HELD_ENDPOINT_REPLY_BYTES)
+                    }
+                    _ => (self.max_control_items, self.max_control_bytes),
+                };
+                shepr_platform::structured_log!(
+                    WARN,
+                    event = connection.reply_budget,
+                    outcome = Exhausted,
+                    ?client_id,
+                    ?budget,
+                    outstanding_items,
+                    outstanding_bytes,
+                    attempted_items,
+                    attempted_bytes,
+                    max_items,
+                    max_bytes,
+                    "client queue budget exhausted"
+                );
+            }
         }
     }
 
@@ -476,15 +582,15 @@ impl ClientOutbox {
     /// backlog is dropped rather than buffered for).
     fn admission(&self, count: usize, bytes: usize) -> bool {
         if count > MAX_HELD_ENDPOINT_REPLIES || bytes > MAX_HELD_ENDPOINT_REPLY_BYTES {
-            shepr_platform::structured_log!(
-                WARN,
-                event = connection.reply_budget,
-                outcome = Exhausted,
-                count,
-                bytes,
-                "client exceeded held endpoint reply budget; closing the client"
+            self.queue.end(
+                self.queue.lock_state(),
+                CloseCause::HeldReplies {
+                    items: self.replies.entries.len(),
+                    bytes: self.replies.held_bytes,
+                },
+                count.saturating_sub(self.replies.entries.len()),
+                bytes.saturating_sub(self.replies.held_bytes),
             );
-            self.close();
             false
         } else {
             true
@@ -771,6 +877,126 @@ mod tests {
 
     fn single_frame(message: &ServerMessage) -> Vec<u8> {
         shepr_protocol::encode_frame(message).expect("frame")
+    }
+
+    impl ClosingClient {
+        pub(crate) fn wait_for_ack(mut self) {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("test runtime")
+                .block_on(&mut self.ack)
+                .expect("shutdown flushed");
+        }
+    }
+
+    impl OutboxQueue {
+        pub(crate) fn with_limits(
+            shutdown_stream: Option<LocalStream>,
+            wake: Arc<Notify>,
+            max_control_items: usize,
+            max_control_bytes: usize,
+        ) -> Arc<Self> {
+            Self::build(
+                None,
+                shutdown_stream,
+                wake,
+                max_control_items,
+                max_control_bytes,
+            )
+        }
+    }
+
+    #[test]
+    fn competing_overflows_report_the_first_budget_once() {
+        use tracing::span::{Attributes, Id, Record};
+
+        #[derive(Default)]
+        struct Fields(String);
+
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+
+        struct Capture(Arc<Mutex<Vec<String>>>);
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.0.lock().expect("capture").push(fields.0);
+            }
+
+            fn enter(&self, _: &Id) {}
+
+            fn exit(&self, _: &Id) {}
+        }
+
+        let queue = OutboxQueue::build(
+            Some(ClientId::test_new(42)),
+            None,
+            Arc::new(Notify::new()),
+            2,
+            4,
+        );
+        queue.send_control(vec![1; 3]).expect("first item");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
+                        barrier.wait();
+                        assert!(queue.send_control(vec![2; 2]).is_err());
+                        queue.close_connection();
+                    });
+                });
+            }
+        });
+        let logs = events.lock().expect("capture");
+        assert_eq!(logs.len(), 1);
+        for field in [
+            "client_id",
+            "42",
+            "Control",
+            "outstanding_items=1",
+            "outstanding_bytes=3",
+            "attempted_items=1",
+            "attempted_bytes=2",
+            "max_items=2",
+            "max_bytes=4",
+        ] {
+            assert!(logs[0].contains(field), "{field} missing from {logs:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_flush_discards_render_and_ends_with_a_live_reader() {
+        let (writer, queue) = test_queue_writer();
+        let reader = writer.control_sender();
+        queue.try_send_render(vec![1]).expect("pending render");
+        let closing = writer.shutdown().expect("shutdown");
+        assert_eq!(reader.send(&payload("late")), Delivery::Closed);
+        assert!(matches!(queue.recv(), Some(ClientWriteItem::Control(_))));
+        let Some(ClientWriteItem::Flush(ack)) = queue.recv() else {
+            panic!("expected terminal flush");
+        };
+        ack.send(()).expect("waiter alive");
+        assert!(queue.recv().is_none());
+        closing.wait_for_ack();
     }
 
     #[test]

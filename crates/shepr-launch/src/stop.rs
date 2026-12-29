@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 // `ipc::bind_private_local_listener` in the server and API, and the peer check
 // on accept is theirs, so nothing here needs the staged bind or `SO_PEERCRED`.
 
+use crate::restart::StopOutcome;
+
 use crate::limits::{
     STOP_LEASE_WAIT_TIMEOUT, STOP_REQUEST_TIMEOUT, STOP_STATUS_PROBE_TIMEOUT, STOP_WAIT_POLL,
     STOP_WAIT_TIMEOUT,
@@ -50,6 +52,14 @@ impl ServerStopExit {
         match self {
             Self::NoServer => crate::process_status::ProcessStatus::NoServer,
             Self::BootMismatch => crate::process_status::ProcessStatus::BootMismatch,
+        }
+    }
+
+    /// The outcome an SSH caller reads from this exit status.
+    pub const fn outcome(self) -> StopOutcome {
+        match self {
+            Self::NoServer => StopOutcome::NoServer,
+            Self::BootMismatch => StopOutcome::BootChanged,
         }
     }
 
@@ -114,10 +124,9 @@ pub enum ServerStopError {
         message: String,
         stop_error: Option<Box<ServerStopError>>,
     },
-    /// The server accepted the stop but did not report its final-save result
-    /// within its answer window (`message` is its own words). The process
-    /// exit is still awaited, so `stop_error` is `None` when the server did
-    /// stop and only the save's outcome is unknown.
+    /// The stop answer was lost or the server did not report its final-save result
+    /// within its answer window. We still wait for shutdown, so `stop_error`
+    /// is `None` when the server stopped and the save outcome is unknown.
     FinalSaveUnreported {
         message: String,
         stop_error: Option<Box<ServerStopError>>,
@@ -134,7 +143,7 @@ impl ServerStopError {
     /// Reading it as a changed occupant would exit 3 ("replaced, nothing
     /// lost") and let a restart offer carry on over the unsaved layout. The
     /// wrapped stop error stays in the message.
-    pub fn is_boot_mismatch(&self) -> bool {
+    fn is_boot_mismatch(&self) -> bool {
         matches!(
             self,
             Self::BootMismatch { .. } | Self::OccupantChanged { .. }
@@ -142,8 +151,31 @@ impl ServerStopError {
     }
 
     /// Whether the stop found no server at the address; nothing was stopped.
-    pub fn is_not_running(&self) -> bool {
+    fn is_not_running(&self) -> bool {
         matches!(self, Self::NotRunning { .. })
+    }
+
+    /// The outcome of a stop that ended without a failure to report. Every
+    /// caller reads a stop through this: the CLI's exit status and rows, and
+    /// the restart offer. `Err` is a stop that failed or whose save did.
+    pub fn outcome(result: Result<(), Self>) -> Result<StopOutcome, Self> {
+        match result {
+            Ok(()) => Ok(StopOutcome::Stopped),
+            Err(error) if error.is_not_running() => Ok(StopOutcome::NoServer),
+            Err(error) if error.is_boot_mismatch() => Ok(StopOutcome::BootChanged),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The exit status that tells an SSH caller which outcome this was.
+    pub fn exit(&self) -> Option<ServerStopExit> {
+        if self.is_not_running() {
+            Some(ServerStopExit::NoServer)
+        } else if self.is_boot_mismatch() {
+            Some(ServerStopExit::BootMismatch)
+        } else {
+            None
+        }
     }
 }
 
@@ -272,8 +304,7 @@ pub fn stop_active_server(
         // Without `expected_boot_id` the stop targets whatever answers, on
         // purpose (`shepr stop`, and the local leg of `stop --all`); a caller
         // that observed a boot passes it to make the stop conditional.
-        StopOrigin::Operator,
-        expected_boot_id,
+        StopOrigin::Operator(expected_boot_id),
         STOP_WAIT_TIMEOUT,
     )
 }
@@ -291,20 +322,19 @@ pub fn stop_for_startup_restart(
 ) -> Result<(), ServerStopError> {
     stop_active_server_with_timeout(
         paths,
-        StopOrigin::StartupRestart,
-        Some(expected_boot_id),
+        StopOrigin::StartupRestart(expected_boot_id),
         STOP_WAIT_TIMEOUT,
     )
 }
 
 /// Who asks for a stop, which names the stop's request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StopOrigin {
+enum StopOrigin<'a> {
     /// `shepr stop`, also when a remote Restart or `stop --all` runs it on its
     /// host over SSH.
-    Operator,
+    Operator(Option<&'a BootId>),
     /// The startup restart offer; always with the boot it observed.
-    StartupRestart,
+    StartupRestart(&'a BootId),
 }
 
 // This private seam and stop_socket_with_timeout let inline tests shorten both
@@ -312,19 +342,22 @@ enum StopOrigin {
 // budgets; exposing test tuning there would expand the production API.
 fn stop_active_server_with_timeout(
     paths: &shepr_paths::AppPaths,
-    origin: StopOrigin,
-    expected_boot_id: Option<&BootId>,
+    origin: StopOrigin<'_>,
     timeout: Duration,
 ) -> Result<(), ServerStopError> {
+    let expected_boot_id = origin.boot();
     let address = paths.server_address();
     let socket_path = address.socket().to_path_buf();
     shepr_platform::structured_log!(INFO, event = launch.server_stop, outcome = Started, socket = %socket_path.display(), ?origin, expected_boot_id = ?expected_boot_id, "server stop requested");
     let result = stop_socket_with_timeout(
         &socket_path,
-        Some((&paths.data_dir_lease_path(), STOP_LEASE_WAIT_TIMEOUT)),
+        // An override identifies a socket but says nothing about its data root.
+        address.is_runtime_address().then_some((
+            paths.data_dir_lease_path().as_path(),
+            STOP_LEASE_WAIT_TIMEOUT,
+        )),
         timeout,
         origin,
-        expected_boot_id,
     );
     match &result {
         Ok(()) => {
@@ -346,17 +379,9 @@ fn stop_socket_with_timeout(
     socket_path: &Path,
     lease: Option<(&Path, Duration)>,
     timeout: Duration,
-    origin: StopOrigin,
-    expected_boot_id: Option<&BootId>,
+    origin: StopOrigin<'_>,
 ) -> Result<(), ServerStopError> {
-    stop_socket_with_budgets(
-        socket_path,
-        lease,
-        STOP_REQUEST_TIMEOUT,
-        timeout,
-        origin,
-        expected_boot_id,
-    )
+    stop_socket_with_budgets(socket_path, lease, STOP_REQUEST_TIMEOUT, timeout, origin)
 }
 
 fn stop_socket_with_budgets(
@@ -364,10 +389,10 @@ fn stop_socket_with_budgets(
     lease: Option<(&Path, Duration)>,
     request_timeout: Duration,
     timeout: Duration,
-    origin: StopOrigin,
-    expected_boot_id: Option<&BootId>,
+    origin: StopOrigin<'_>,
 ) -> Result<(), ServerStopError> {
-    let request = server_stop_request(origin, expected_boot_id);
+    let expected_boot_id = origin.boot();
+    let request = server_stop_request(origin);
     // The server's answer can wait for its final save, so it has a separate
     // budget derived from the API's connect, save-answer and response-write
     // limits. Busy refusals retry inside that same request window.
@@ -399,19 +424,22 @@ fn stop_socket_with_budgets(
             message,
             stop_error: stop_result.err().map(Box::new),
         }),
-        StopRequestAnswer::FinalSaveUnreported(message) => {
+        StopRequestAnswer::LostAnswer(message)
+        | StopRequestAnswer::FinalSaveUnreported(message) => {
             Err(ServerStopError::FinalSaveUnreported {
                 message,
                 stop_error: stop_result.err().map(Box::new),
             })
         }
-        StopRequestAnswer::Accepted(None) => stop_result,
+        StopRequestAnswer::Accepted(None) | StopRequestAnswer::LegacyOk => stop_result,
         StopRequestAnswer::Busy => unreachable!("busy answers are retried before waiting"),
     }
 }
 
 #[derive(Debug)]
 enum StopRequestAnswer {
+    LegacyOk,
+    LostAnswer(String),
     Accepted(Option<String>),
     FinalSaveUnreported(String),
     Busy,
@@ -770,7 +798,7 @@ fn send_stop_request(
         Ok(response) => match response.result {
             // Older servers acknowledge a stop with `ok`; their final save
             // result cannot be recovered by this client.
-            ResponseResult::Ok {} => Ok(StopRequestAnswer::Accepted(None)),
+            ResponseResult::Ok {} => Ok(StopRequestAnswer::LegacyOk),
             ResponseResult::ServerStopCompleted { final_save_error } => {
                 Ok(StopRequestAnswer::Accepted(final_save_error))
             }
@@ -788,18 +816,14 @@ fn send_stop_request(
         // connection unanswered, which the listener and the API connection
         // handler do in several failure paths (a refused peer, a worker that
         // cannot spawn, a saturated overflow queue, a request line it cannot
-        // read). The client cannot tell which, so this is a decision to count
-        // the request as accepted and let the wait that follows decide. A stop
-        // that never arrived then ends in the wait's `TimedOut`, whose
-        // wording reads as though the stop was delivered; that ambiguity is
-        // accepted rather than resolved.
-        Err(ApiClientDeadlineError::Request(ApiClientError::EmptyResponse)) => {
-            Ok(StopRequestAnswer::Accepted(None))
+        // read). Wait for shutdown without inferring acknowledgement.
+        Err(ApiClientDeadlineError::Request(error @ ApiClientError::EmptyResponse)) => {
+            Ok(StopRequestAnswer::LostAnswer(error.to_string()))
         }
         Err(ApiClientDeadlineError::Request(ApiClientError::Io(error)))
             if stop_request_error_allows_wait(&error) =>
         {
-            Ok(StopRequestAnswer::Accepted(None))
+            Ok(StopRequestAnswer::LostAnswer(error.to_string()))
         }
         Err(ApiClientDeadlineError::Request(ApiClientError::Io(source))) => {
             Err(ServerStopError::Io {
@@ -865,16 +889,19 @@ fn stop_socket_io_error(
     }
 }
 
-fn server_stop_request(origin: StopOrigin, expected_boot_id: Option<&BootId>) -> Request {
-    match (origin, expected_boot_id) {
-        (StopOrigin::StartupRestart, Some(expected_boot_id)) => {
-            Request::startup_restart_stop(expected_boot_id)
+impl<'a> StopOrigin<'a> {
+    fn boot(self) -> Option<&'a BootId> {
+        match self {
+            Self::Operator(boot) => boot,
+            Self::StartupRestart(boot) => Some(boot),
         }
-        // `stop_for_startup_restart` always names a boot, so a startup
-        // restart never reaches this arm without one.
-        (StopOrigin::Operator | StopOrigin::StartupRestart, expected_boot_id) => {
-            Request::server_stop(expected_boot_id)
-        }
+    }
+}
+
+fn server_stop_request(origin: StopOrigin<'_>) -> Request {
+    match origin {
+        StopOrigin::StartupRestart(boot) => Request::startup_restart_stop(boot),
+        StopOrigin::Operator(boot) => Request::server_stop(boot),
     }
 }
 
@@ -988,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_request_empty_response_is_accepted() {
+    fn empty_stop_answer_leaves_the_save_unconfirmed() {
         let scratch = ScratchDir::new("stop-empty");
         let socket_path = scratch.socket_root().join("s.sock");
         let listener =
@@ -1001,18 +1028,24 @@ mod tests {
                 .expect("stop request line");
             request
         });
-        let request = server_stop_request(
-            StopOrigin::StartupRestart,
-            Some(&"17-23".parse().expect("boot identity")),
-        );
+        let request = server_stop_request(StopOrigin::StartupRestart(
+            &"17-23".parse().expect("boot identity"),
+        ));
 
-        send_stop_request(
+        let error = stop_socket_with_timeout(
             &socket_path,
-            &request,
-            Instant::now() + Duration::from_millis(100),
-            Some(&"17-23".parse().expect("boot identity")),
+            None,
+            Duration::from_secs(1),
+            StopOrigin::StartupRestart(&"17-23".parse().expect("boot identity")),
         )
-        .expect("test precondition");
+        .expect_err("socket disappearance cannot confirm a save");
+        assert!(matches!(
+            error,
+            ServerStopError::FinalSaveUnreported {
+                stop_error: None,
+                ..
+            }
+        ));
         let received = handle.join().expect("test precondition");
         let received: Request =
             serde_json::from_str(&received).expect("stop request is valid API JSON");
@@ -1023,10 +1056,36 @@ mod tests {
         );
         assert_ne!(
             received.id,
-            server_stop_request(StopOrigin::Operator, None).id,
+            server_stop_request(StopOrigin::Operator(None)).id,
             "a startup restart is told apart from an operator stop"
         );
         assert_eq!(received.method.traits().name, "server.stop_if_boot");
+    }
+
+    #[test]
+    fn an_overridden_socket_does_not_wait_for_the_local_lease() {
+        let env = IsolatedEnv::new();
+        let socket = env.socket_root().join("named.sock");
+        env.set(shepr_core::env::EnvVar::SheprSocketPath, &socket);
+        let paths = shepr_paths::AppPaths::resolve().expect("isolated paths");
+        std::fs::create_dir_all(paths.data_dir()).expect("local data directory");
+        let _held = shepr_platform::ipc::acquire_flock_lock(
+            &paths.data_dir_lease_path(),
+            shepr_platform::ipc::LockWait::FailIfHeld,
+        )
+        .expect("local lease");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("override");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("stop");
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut request)
+                .expect("request");
+            stream.write_all(operator_stop_ok().as_bytes()).expect("ok");
+        });
+        stop_active_server_with_timeout(&paths, StopOrigin::Operator(None), Duration::from_secs(1))
+            .expect("only the overridden socket matters");
+        server.join().expect("server");
     }
 
     #[test]
@@ -1064,12 +1123,60 @@ mod tests {
             None,
             Duration::from_secs(1),
             Duration::from_secs(1),
-            StopOrigin::Operator,
-            None,
+            StopOrigin::Operator(None),
         )
         .expect("stop is retried after the busy refusal");
         let requests = server.join().expect("server thread");
         assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn a_late_save_failure_after_busy_cannot_be_mistaken_for_success() {
+        let scratch = ScratchDir::new("stop-late");
+        let socket = scratch.socket_root().join("late.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let server = std::thread::spawn(move || {
+            for busy in [true, false] {
+                let (mut stream, _) = listener.accept().expect("stop");
+                let mut request = String::new();
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                reader.read_line(&mut request).expect("request");
+                if request.is_empty() {
+                    // The test's own wake: the client never asked again.
+                    return;
+                }
+                if busy {
+                    stream
+                        .write_all(
+                            b"{\"id\":null,\"error\":{\"code\":\"endpoint_busy\",\"message\":\"busy\"}}\n",
+                        )
+                        .expect("busy");
+                } else {
+                    // Late by construction: the client has hung up.
+                    drop(reader.read_line(&mut request));
+                    drop(stream.write_all(operator_stop_final_save_failed().as_bytes()));
+                }
+            }
+        });
+        let error = stop_socket_with_budgets(
+            &socket,
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            StopOrigin::Operator(None),
+        )
+        .expect_err("late answer");
+        // A client that ran out of time before its second request leaves the
+        // server in accept. Wake it, so that fails below instead of hanging.
+        drop(std::os::unix::net::UnixStream::connect(&socket));
+        server.join().expect("server");
+        assert!(matches!(
+            error,
+            ServerStopError::FinalSaveUnreported {
+                stop_error: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1099,8 +1206,7 @@ mod tests {
             None,
             Duration::from_secs(1),
             Duration::from_secs(1),
-            StopOrigin::Operator,
-            None,
+            StopOrigin::Operator(None),
         )
         .expect_err("an unreported final save is surfaced after shutdown");
         server.join().expect("server thread");
@@ -1181,12 +1287,21 @@ mod tests {
             None,
             Duration::from_millis(75),
             Duration::from_millis(75),
-            StopOrigin::Operator,
-            None,
+            StopOrigin::Operator(None),
         )
         .expect_err("silent server should fail after timeout");
 
-        assert!(matches!(err, ServerStopError::TimedOut { .. }), "{err}");
+        // No answer also leaves the save unconfirmed.
+        assert!(
+            matches!(
+                &err,
+                ServerStopError::FinalSaveUnreported {
+                    stop_error: Some(stop_error),
+                    ..
+                } if matches!(**stop_error, ServerStopError::TimedOut { .. })
+            ),
+            "{err}"
+        );
         keep_running.store(false, Ordering::Relaxed);
         handle.join().expect("test precondition");
     }
@@ -1345,8 +1460,7 @@ mod tests {
             &socket_path,
             None,
             Duration::from_secs(2),
-            StopOrigin::Operator,
-            Some(&"17-23".parse().expect("boot identity")),
+            StopOrigin::Operator(Some(&"17-23".parse().expect("boot identity"))),
         )
         .expect_err("a new boot must be reported instead of waiting for its socket");
 
@@ -1376,8 +1490,7 @@ mod tests {
         // test is the request it sent.
         let error = stop_active_server_with_timeout(
             &paths,
-            StopOrigin::Operator,
-            None,
+            StopOrigin::Operator(None),
             Duration::from_millis(75),
         )
         .expect_err("the fake never exits");
@@ -1399,7 +1512,7 @@ mod tests {
             r#""build_id":"0123456789abcdef","boot_id":"17-23"}"#,
         ));
         let (keep_running, handle) = serve_reply(&socket_path, reply);
-        let request = server_stop_request(StopOrigin::Operator, None);
+        let request = server_stop_request(StopOrigin::Operator(None));
 
         let error = send_stop_request(
             &socket_path,
@@ -1477,8 +1590,7 @@ mod tests {
 
         let err = stop_active_server_with_timeout(
             &paths,
-            StopOrigin::Operator,
-            None,
+            StopOrigin::Operator(None),
             Duration::from_millis(75),
         )
         .expect_err("still-running server should fail");
@@ -1537,8 +1649,7 @@ mod tests {
                     &path,
                     None,
                     Duration::from_secs(2),
-                    StopOrigin::Operator,
-                    Some(&"17-23".parse().expect("boot identity")),
+                    StopOrigin::Operator(Some(&"17-23".parse().expect("boot identity"))),
                 ))
                 .expect("result");
         });
@@ -1583,8 +1694,7 @@ mod tests {
             &path,
             None,
             Duration::from_secs(2),
-            StopOrigin::Operator,
-            None,
+            StopOrigin::Operator(None),
         )
         .expect_err("a failed final save fails the stop");
 
@@ -1650,8 +1760,7 @@ mod tests {
             &socket_path,
             None,
             Duration::from_secs(2),
-            StopOrigin::Operator,
-            Some(&"17-23".parse().expect("boot identity")),
+            StopOrigin::Operator(Some(&"17-23".parse().expect("boot identity"))),
         )
         .expect_err("the failed save fails the stop");
 
@@ -1716,8 +1825,7 @@ mod tests {
                     &path,
                     Some((&lease_path, Duration::from_millis(500))),
                     Duration::from_millis(75),
-                    StopOrigin::Operator,
-                    Some(&"17-23".parse().expect("boot identity")),
+                    StopOrigin::Operator(Some(&"17-23".parse().expect("boot identity"))),
                 ))
                 .expect("result");
         });

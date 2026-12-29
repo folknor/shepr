@@ -218,7 +218,8 @@ pub(crate) fn symlink_metadata(path: impl AsRef<Path>) -> std::io::Result<std::f
 }
 
 pub(crate) fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(resolve(path.as_ref(), true)?)
+    let physical = resolve(path.as_ref(), true)?;
+    shepr_platform::open_regular_file(&physical)?.map_err(std::io::Error::other)
 }
 
 pub(crate) fn start_job() {

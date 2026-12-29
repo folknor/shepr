@@ -139,6 +139,21 @@ fn verify(path: &Path, bytes: u64, expected: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub enum ModelFile {
+    Vad(std::path::PathBuf),
+    Speech(std::path::PathBuf),
+}
+
+impl std::fmt::Display for ModelFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Vad(path) => write!(f, "Silero {}", path.display()),
+            Self::Speech(path) => write!(f, "Whisper {}", path.display()),
+        }
+    }
+}
+
 impl Voice {
     /// The directory contains stt/ and vad/ as laid out by rost.
     pub fn load(models: &Path) -> Result<Self> {
@@ -152,13 +167,14 @@ impl Voice {
             vad,
             2_327_524,
             "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
-        )?;
-        models::check_stt(model)?;
+        )
+        .with_context(|| ModelFile::Vad(vad.into()))?;
+        models::check_stt(model).with_context(|| ModelFile::Speech(model.into()))?;
         Ok(Self {
-            vad: Silero::load(vad).with_context(|| format!("load {}", vad.display()))?,
+            vad: Silero::load(vad).with_context(|| ModelFile::Vad(vad.into()))?,
             engine: Arc::new(
                 Engine::load(model, &EngineOptions::default())
-                    .with_context(|| format!("load {}", model.display()))?,
+                    .with_context(|| ModelFile::Speech(model.into()))?,
             ),
         })
     }
@@ -234,7 +250,9 @@ impl Session {
             self.samples <= limits::MAX_SAMPLES,
             "dictation exceeded two minutes"
         );
-        self.driver.push(audio)?;
+        self.driver
+            .push(audio)
+            .map_err(|_| anyhow::anyhow!("decoder rejected audio"))?;
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Text { view, .. } => {
@@ -260,9 +278,12 @@ impl Session {
         if self.samples < limits::MIN_SAMPLES || control.cancelled.load(Ordering::Relaxed) {
             return Ok(empty(control));
         }
+        let started = std::time::Instant::now();
+        let limit = limits::final_wait(self.samples);
         self.driver.end_of_input();
         publish(Progress::Finalizing);
         while !control.cancelled.load(Ordering::Relaxed) {
+            ensure!(started.elapsed() < limit, "dictation final timed out");
             match self
                 .updates
                 .recv_timeout(Duration::from_millis(limits::POLL_MS.into()))

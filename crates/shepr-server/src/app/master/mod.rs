@@ -153,11 +153,35 @@ struct Service {
     job: Option<Job>,
 }
 
-async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
-    let Ok(history) = History::open(&location.directory) else {
-        while let Some((_, reply)) = requests.recv().await {
-            reply(Err(unavailable()));
+/// Opens the conversation, or tells every client why it cannot until it can.
+/// The file stays as it is, and the owner can repair or move it without
+/// restarting the server and its panes. `None` once nobody can ask any more.
+async fn opened(
+    directory: &std::path::Path,
+    requests: &mut mpsc::Receiver<Request>,
+) -> Option<History> {
+    loop {
+        let error = match History::open(directory) {
+            Ok(history) => return Some(history),
+            Err(error) => error,
+        };
+        // Clients show the text of an invalid request, and rightly read it as
+        // proof that nothing was sent.
+        let reason = format!(
+            "Can't open the saved conversation: {error}. Nothing was sent and {} is kept. Repair or move conversation.jsonl there. Master tries again by itself.",
+            directory.display()
+        );
+        // clock-io-ok: spaces attempts to open a real file.
+        let retry = tokio::time::Instant::now() + crate::limits::MASTER_REOPEN;
+        while tokio::time::Instant::now() < retry {
+            let (_, reply) = requests.recv().await?;
+            reply(invalid(&reason));
         }
+    }
+}
+
+async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
+    let Some(history) = opened(&location.directory, &mut requests).await else {
         return;
     };
     let mut service = Service {
@@ -284,7 +308,7 @@ impl Service {
         // Stopped before a replacement session existed. A checkpoint would
         // end the recovery and the next order would start without a recap.
         if session.id.is_some() || !self.history.recovering() {
-            self.history.checkpoint(session)?;
+            self.history.stage_session(history::Update::Stop(session));
         }
         let text = match self.history.last() {
             Some(Event::Running {
@@ -369,7 +393,7 @@ impl Service {
                 };
                 if let Some(text) = self.history.held().map(str::to_owned) {
                     self.readings.current = self.history.held_accounts(history::now());
-                    self.history.record(choice)?;
+                    self.history.stage(choice);
                     (revision, Event::Owner { text })
                 } else {
                     self.readings.current = accounts;
@@ -381,7 +405,7 @@ impl Service {
                     return Ok(invalid("invalid turn range"));
                 }
                 return Ok(Ok(ResponseResult::MasterTurns {
-                    rows: self.history.owners(after, before),
+                    rows: self.history.owners(after, before)?,
                 }));
             }
             Command::Recent { before, .. } => {
@@ -420,7 +444,7 @@ impl Service {
                 return Ok(Ok(ResponseResult::MasterPage(
                     shepr_api::schema::master::Page {
                         conversation,
-                        times: self.history.times(before, events.len()),
+                        times: self.history.times(before, events.len())?,
                         events,
                         draft,
                     },
@@ -428,7 +452,7 @@ impl Service {
             }
             Command::Read { after, .. } => {
                 let summary = conversation;
-                if summary.revision == 0 || after > summary.revision {
+                if after > summary.revision {
                     return Ok(invalid("unknown conversation or cursor"));
                 }
                 let draft = self.draft();
@@ -516,16 +540,16 @@ impl Service {
             }
             if call.compacted {
                 self.readings.delivered = None;
-                self.history.record(Event::Compacted)?;
+                self.history.stage(Event::Compacted);
             }
             if call.finished {
-                self.history.checkpoint(history::Session {
+                let session = history::Session {
                     id: call.id,
                     reply: history::now(),
                     report: call.report,
-                    cursor: self.history.summary().revision
-                        + usize::from(matches!(event, Event::Answer { .. })),
-                })?;
+                    cursor: self.history.summary().revision,
+                };
+                self.history.stage_session(history::Update::Model(session));
             }
         }
         // A preview or a changed plan returns directly from the server.
@@ -756,7 +780,7 @@ impl Service {
             && !matches!(self.history.last(), Some(Event::Approval { .. }))
             && let Some(text) = self.readings.warning(action)
         {
-            self.history.record(Event::Advisory { text })?;
+            self.history.stage(Event::Advisory { text });
         }
         self.history.record(event)?;
         if let Some(action) = wait {

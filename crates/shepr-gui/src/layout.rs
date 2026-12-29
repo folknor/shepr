@@ -7,21 +7,29 @@ pub(super) const DEFAULT: &str = include_str!("default.lua");
 pub(super) type Viewport = Size<Pixels>;
 type Rect = Bounds<Pixels>;
 
+pub(super) fn evaluate(source: &str, viewport: Viewport) -> Result<Layout, String> {
+    checked(source, viewport).map_err(|e| e.to_string())
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "logical viewport pixels, saturated at zero"
 )]
-pub(super) fn evaluate(source: &str, viewport: Viewport) -> Result<Layout, String> {
-    let worker = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name("shepr-layout");
+pub(super) fn checked(source: &str, viewport: Viewport) -> std::io::Result<Layout> {
+    let worker = std::env::current_exe()?.with_file_name("shepr-layout");
     shepr_layout::evaluate(
         &worker,
         source,
         f32::from(viewport.width) as u32,
         f32::from(viewport.height) as u32,
     )
+    .map_err(|failure| match failure {
+        shepr_layout::Failure::Invalid(message) => {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+        }
+        shepr_layout::Failure::Unavailable(message) => std::io::Error::other(message),
+    })
 }
 
 pub(super) struct Plan {

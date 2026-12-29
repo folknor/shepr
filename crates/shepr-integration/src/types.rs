@@ -26,12 +26,28 @@ pub(crate) enum InstallError {
     AgentDirMissing(String),
     ConfigChanged(PathBuf),
     Io(io::Error),
+    FileIo {
+        operation: &'static str,
+        path: PathBuf,
+        error: io::Error,
+    },
     Shared(std::sync::Arc<Self>),
 }
 
 pub(crate) type InstallResult<T> = Result<T, InstallError>;
 
 impl InstallError {
+    pub(crate) fn at<'a>(
+        operation: &'static str,
+        path: &'a std::path::Path,
+    ) -> impl FnOnce(io::Error) -> Self + 'a {
+        move |error| Self::FileIo {
+            operation,
+            path: path.to_owned(),
+            error,
+        }
+    }
+
     pub(crate) fn config_unparseable(message: impl Into<String>) -> Self {
         Self::ConfigUnparseable(message.into())
     }
@@ -66,7 +82,7 @@ impl InstallError {
             Self::TooManySymlinks(_) => InstallErrorKind::TooManySymlinks,
             Self::AgentDirMissing(_) => InstallErrorKind::AgentDirMissing,
             Self::ConfigChanged(_) => InstallErrorKind::ConfigChanged,
-            Self::Io(_) => InstallErrorKind::Io,
+            Self::Io(_) | Self::FileIo { .. } => InstallErrorKind::Io,
             Self::Shared(error) => error.kind(),
         }
     }
@@ -99,6 +115,11 @@ impl std::fmt::Display for InstallError {
                 path.display()
             ),
             Self::NotRegularFile(error) => error.fmt(formatter),
+            Self::FileIo {
+                operation,
+                path,
+                error,
+            } => write!(formatter, "cannot {operation} {}: {error}", path.display()),
             Self::Io(error) => error.fmt(formatter),
             Self::Shared(error) => error.fmt(formatter),
         }
@@ -109,7 +130,7 @@ impl std::error::Error for InstallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotRegularFile(error) => Some(error),
-            Self::Io(error) => Some(error),
+            Self::Io(error) | Self::FileIo { error, .. } => Some(error),
             Self::Shared(error) => Some(error.as_ref()),
             _ => None,
         }
@@ -199,7 +220,7 @@ impl InstallError {
     /// The I/O class of the failure, looking through shared errors.
     pub(crate) fn io_kind(&self) -> io::ErrorKind {
         match self {
-            Self::Io(error) => error.kind(),
+            Self::Io(error) | Self::FileIo { error, .. } => error.kind(),
             Self::Shared(error) => error.io_kind(),
             _ => match self.kind() {
                 InstallErrorKind::ConfigChanged => io::ErrorKind::WouldBlock,
@@ -212,7 +233,7 @@ impl InstallError {
     /// The OS error number of an I/O failure, looking through shared errors.
     pub(crate) fn raw_os_error(&self) -> Option<i32> {
         match self {
-            Self::Io(error) => error.raw_os_error(),
+            Self::Io(error) | Self::FileIo { error, .. } => error.raw_os_error(),
             Self::Shared(error) => error.raw_os_error(),
             _ => None,
         }

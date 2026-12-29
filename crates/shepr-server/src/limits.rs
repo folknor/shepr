@@ -260,7 +260,19 @@ pub(crate) const COMPLETIONS_PER_KIND: usize = 32;
 /// Every slot of the three kinds: a channel this long takes each admitted
 /// result without waiting.
 pub(crate) const COMPLETION_SLOTS: usize = 3 * COMPLETIONS_PER_KIND;
-pub(crate) const NAME_CANDIDATES: usize = 10;
+/// Total spelling bytes and records per cached index, including path prefixes.
+/// These and the alias limits leave the largest checkout of the owner's hosts
+/// several times its size. A project past one keeps a partial index.
+pub(crate) const NAME_INDEX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const NAME_ENTRIES: usize = 100_000;
+pub(crate) const NAME_DEPTH: usize = 64;
+/// Suffixes and stems, counting source bytes before Unicode folding.
+pub(crate) const NAME_ALIASES: usize = 400_000;
+pub(crate) const NAME_ALIAS_BYTES: usize = 16 * 1024 * 1024;
+/// Alias visits and comparison steps actually taken across one utterance. A
+/// long dictation in a large checkout needs tens of millions. At about a
+/// nanosecond each this ends inside the second that a client waits.
+pub(crate) const NAME_WORK: usize = 256_000_000;
 /// Consecutive spoken words that can together name one thing.
 pub(crate) const NAME_WORDS: usize = 16;
 /// Longest folded spelling that is compared by edit distance.
@@ -269,10 +281,11 @@ pub(crate) const NAME_DISTANCE_BYTES: usize = 64;
 pub(crate) const NAME_CACHE_KEYS: usize = 8;
 /// Live keys per independent pool of refreshes, cached matches and starts.
 pub(crate) const NAME_LOOKUP_LANES: usize = 8;
-/// Entries in one page of an index, and the largest vocabulary it carries.
-pub(crate) const NAME_PAGE_ENTRIES: usize = 256;
+/// Largest vocabulary returned for recognition.
 pub(crate) const NAME_VOCABULARY_BYTES: u32 = 4096;
 
+/// How long a conversation file that could not be opened is left alone.
+pub(crate) const MASTER_REOPEN: Duration = Duration::from_secs(10);
 pub(crate) const MASTER_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) const INTERRUPT_HINT_LINES: usize = 12;

@@ -460,9 +460,8 @@ impl ClientRegistry {
     }
 
     pub(crate) fn clear(&mut self) {
-        // Shutdown has queued its notice and flush barrier by now. Dropping
-        // an outbox does not close it: its writer drains what is queued
-        // before it notices that no sender is left.
+        // The terminal flush owns shutdown now. A reader can still hold a
+        // control sender, so the writer exits on the barrier even then.
         self.connections.clear();
         self.foreground_client_id = None;
         self.geometry_controllers.clear();
