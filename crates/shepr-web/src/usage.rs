@@ -76,6 +76,7 @@ mod tests {
                     seconds: Some(18000),
                     remaining_percent: Some(0),
                     reset_at: Some(1500),
+                    inactive: false,
                     reply_at: Some(1080),
                 }],
             },

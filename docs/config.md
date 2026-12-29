@@ -332,7 +332,8 @@ These choices are shared by TUIs using the same local server socket and state di
 
 **Account limits.** The foot of the expanded sidebar lists each verified
 account once: the percentage left, and at the right the time until it
-resets. With several windows a tag such as `5h` or `week` tells them apart.
+resets. A shared account heading counts distinct hosts. Limits marked
+inactive appear only in details. With several windows a tag such as `5h` or `week` tells them apart.
 Red means 10 percent or less. A question mark means the percentage or the
 reset time is unknown. A verified account without current figures shows a
 short reason. A figure from a Claude reply also shows its age and can repeat
@@ -807,12 +808,28 @@ off on a temporary rate limit. Verified accounts appear once across hosts.
 
 With an inherited OAuth token or the hrafnar helper, this login does not
 report limits by itself. The meter skips the profile and usage requests.
-Only speilegg can get figures from a Claude reply to Master. Ordinary pane replies do not feed the meter. No extra
-prompt is sent. "token command failed" means the helper failed.
+A release server adds a silent Claude status line command alongside
+the hooks if the user settings have no `statusLine`. It leaves an existing
+entry alone. A different status line, a missing Python 3 or timeout command,
+or uncertain login evidence can leave you without figures. The command
+reports only numeric five-hour and weekly limits from normal replies in
+a Claude pane to that pane's server. Master replies also supply figures
+on speilegg. No extra prompt is sent.
+
+The pane must run Claude with the same external token and configuration
+directory as the local meter. Start a fresh Claude after changing login.
+A change to the saved login file since launch stops reports from the old
+pane, even if another process made the change.
+Until a matching reply supplies figures, check the account details.
+"token command failed" means the helper failed.
 
 Each reported window shows how long ago shepr saw it. A later reply may
-update just one window. Others keep their own ages until reset. An absent
-window is unknown. Restarting the server clears reply figures. A token
+update just one window. For the same reset, shepr keeps the highest
+reported usage. A pane figure ages from the first observation of that
+level. A Master reply confirming it renews the age. Redrawing the status
+line does not. A credit may take until reset to show. Other windows
+keep their own ages until reset.
+An absent window is unknown. Restarting the server clears reply figures. A token
 has no verified account identity, so each host has its own entry and
 a different token cannot inherit the previous token's figures.
 

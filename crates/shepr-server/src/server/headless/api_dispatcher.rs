@@ -35,8 +35,20 @@ impl super::HeadlessServer {
         };
         let tx = self.completions.0.clone();
         tokio::spawn(async move {
+            let limits = matches!(
+                request.method,
+                shepr_api::schema::AppMethod::PaneClaudeLimits(_)
+            );
             let evidence = probe
-                .run(|peer, session, deadline| target.probe(peer, session, deadline))
+                .run(|peer, session, deadline| {
+                    target.probe_with(peer, session, deadline, move |proof, peer| {
+                        if limits {
+                            crate::claude::pane_login(proof, peer)
+                        } else {
+                            None
+                        }
+                    })
+                })
                 .await;
             let done = Completion::new(slot, move |server, reply| {
                 let PendingReply::Api(reply) = reply else {

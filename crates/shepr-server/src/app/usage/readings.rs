@@ -105,9 +105,16 @@ struct ReplyCache {
     refresh: Refresh,
 }
 
+#[derive(Clone, Copy)]
+enum Observation {
+    MasterReply,
+    StatusLine,
+}
+
 struct ReplyWindow {
     digest: [u8; 32],
     window: Window,
+    used: f64,
 }
 
 impl ReplyLimits {
@@ -134,36 +141,108 @@ impl ReplyLimits {
                 if !(0.0..=1.0).contains(&fraction) || reset <= at || reset - at > seconds {
                     return None;
                 }
-                Some(Window {
-                    reply_at: Some(at),
-                    scope: Scope::Main,
-                    seconds: Some(seconds),
-                    remaining_percent: remaining(Some(fraction * 100.0)),
-                    reset_at: Some(reset),
-                })
+                Some((fraction * 100.0, reset))
             };
-            let Some(window) = parse(&info["unifiedWindows"][kind]).or_else(|| {
+            let Some((used, reset)) = parse(&info["unifiedWindows"][kind]).or_else(|| {
                 (info["rateLimitType"] == kind)
                     .then(|| parse(info))
                     .flatten()
             }) else {
                 continue;
             };
-            let mut cache = self
-                .0
-                .windows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.retain(|entry| {
-                entry.window.reset_at > Some(at)
-                    && !(entry.digest == digest && entry.window.seconds == Some(seconds))
-            });
-            cache.push(ReplyWindow { digest, window });
-            if cache.len() > crate::limits::REPLY_LIMIT_ACCOUNTS * REPLY_PERIODS.len() {
-                cache.remove(0);
-            }
-            self.0.refresh.request();
+            self.observe(digest, at, seconds, used, reset, Observation::MasterReply);
         }
+    }
+
+    pub(in crate::app) fn status(
+        &self,
+        login: shepr_usage::Generation,
+        params: shepr_api::schema::ClaudeLimits,
+        now: SystemTime,
+    ) {
+        let Some(at) = epoch(now) else { return };
+        for ((_, seconds), sample) in REPLY_PERIODS
+            .into_iter()
+            .zip([params.five_hour, params.seven_day])
+        {
+            if let Some(sample) = sample {
+                self.observe(
+                    login.local_digest(),
+                    at,
+                    seconds,
+                    sample.used_percentage,
+                    sample.resets_at,
+                    Observation::StatusLine,
+                );
+            }
+        }
+    }
+
+    fn observe(
+        &self,
+        digest: [u8; 32],
+        at: u64,
+        seconds: u64,
+        used: f64,
+        reset: u64,
+        source: Observation,
+    ) {
+        if reset <= at || reset - at > seconds {
+            return;
+        }
+        if !(0.0..=100.0).contains(&used) {
+            return;
+        }
+        // Converting stream fractions to percentages can put 0.29 just
+        // below the status line's 29. Compare at a millionth of a point.
+        let used = (used * 1e6).round() / 1e6;
+        let window = Window {
+            inactive: false,
+            reply_at: Some(at),
+            scope: Scope::Main,
+            seconds: Some(seconds),
+            remaining_percent: remaining(Some(used)),
+            reset_at: Some(reset),
+        };
+        let mut cache = self
+            .0
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Idle panes redraw old replies. No sequence is available across
+        // panes, so retain the highest observed use for a given reset.
+        if let Some(entry) = cache
+            .iter_mut()
+            .find(|entry| entry.digest == digest && entry.window.seconds == Some(seconds))
+        {
+            if entry.window.reset_at > Some(reset) || entry.window.reply_at > Some(at) {
+                return;
+            }
+            if entry.window.reset_at == Some(reset) && entry.used >= used {
+                // Only the stream can confirm an unchanged level with a fresh reply.
+                if matches!(source, Observation::MasterReply)
+                    && entry.used.total_cmp(&used).is_eq()
+                    && entry.window.reply_at < Some(at)
+                {
+                    entry.window.reply_at = Some(at);
+                    self.0.refresh.request();
+                }
+                return;
+            }
+        }
+        cache.retain(|entry| {
+            entry.window.reset_at > Some(at)
+                && !(entry.digest == digest && entry.window.seconds == Some(seconds))
+        });
+        cache.push(ReplyWindow {
+            digest,
+            window,
+            used,
+        });
+        if cache.len() > crate::limits::REPLY_LIMIT_ACCOUNTS * REPLY_PERIODS.len() {
+            cache.remove(0);
+        }
+        self.0.refresh.request();
     }
 
     fn windows(&self, digest: [u8; 32], now: u64) -> Vec<Window> {
@@ -190,6 +269,7 @@ fn windows(measurement: &Measurement) -> Vec<Window> {
             .iter()
             .map(|limit| {
                 let scope = match limit.model.as_deref() {
+                    Some(name) if name.eq_ignore_ascii_case("fable") => Scope::Fable,
                     Some(name) if name.eq_ignore_ascii_case("opus") => Scope::Opus,
                     Some(name) if name.eq_ignore_ascii_case("sonnet") => Scope::Sonnet,
                     None if limit.surface.is_none()
@@ -203,6 +283,7 @@ fn windows(measurement: &Measurement) -> Vec<Window> {
                     _ => Scope::Other,
                 };
                 Window {
+                    inactive: limit.is_active == Some(false),
                     reply_at: None,
                     scope,
                     seconds: limit.duration.map(|d| d.as_secs()),
@@ -221,6 +302,7 @@ fn windows(measurement: &Measurement) -> Vec<Window> {
                     Scope::Other
                 };
                 g.primary.iter().chain(&g.secondary).map(move |w| Window {
+                    inactive: false,
                     reply_at: None,
                     scope,
                     seconds: w.limit_window.map(|d| d.as_secs()),
@@ -406,6 +488,7 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
         .map(|b| {
             let reset_at = b.reset.and_then(epoch);
             Window {
+                inactive: false,
                 reply_at: None,
                 scope: match b.family {
                     Family::Gemini => Scope::Gemini,
@@ -438,7 +521,7 @@ pub(super) fn agy(worker: Option<&mut shepr_usage::agy::Worker>, now: SystemTime
 pub(super) fn project(
     snapshot: &UsageSnapshot,
     now: SystemTime,
-    replies: Option<&ReplyLimits>,
+    replies: &ReplyLimits,
 ) -> Vec<Reading> {
     let seconds = epoch(now).unwrap_or_default();
     let minute = seconds / 60;
@@ -453,9 +536,6 @@ pub(super) fn project(
                 && a.identity_problem == Some(shepr_usage::IdentityProblem::ExternalToken)
                 && let shepr_usage::AccountKey::Unresolved { generation, .. } = a.key
             {
-                let Some(replies) = replies else {
-                    return unavailable(reading.provider, Health::NoReplySource, minute);
-                };
                 reading.windows = replies.windows(generation.local_digest(), seconds);
                 reading.observed_at = reading.windows.iter().filter_map(|w| w.reply_at).max();
                 reading.health = if reading.windows.is_empty() {
@@ -573,11 +653,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(
-            project(&snapshot, at(30), None)[0].health,
-            Health::NoReplySource
-        );
-        let read = |seconds| project(&snapshot, at(seconds), Some(&replies)).remove(0);
+        let read = |seconds| project(&snapshot, at(seconds), &replies).remove(0);
         let weekly = json!({"status":"allowed_warning","rateLimitType":"seven_day",
             "utilization":0.92, "resetsAt":5001,
             "unifiedWindows":{"seven_day":{"utilization":0.92,"resetsAt":5001,"status":"allowed_warning"}}});
@@ -610,6 +686,132 @@ mod tests {
         assert_eq!(read(4900).health, Health::Current);
         assert_eq!(read(5001).health, Health::AwaitingReply);
         assert!(read(5001).windows.is_empty());
+    }
+
+    #[test]
+    fn status_windows_ignore_redraws_and_expire_by_login_and_period() {
+        let replies = ReplyLimits::default();
+        let login = shepr_usage::Generation::external_claude(b"fixture");
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let send = |time, weekly: Option<f64>, short: Option<f64>| {
+            let window = |used_percentage, resets_at| shepr_api::schema::ClaudeWindow {
+                used_percentage,
+                resets_at,
+            };
+            replies.status(
+                login,
+                shepr_api::schema::ClaudeLimits {
+                    pane_id: "w1:p1".into(),
+                    source: "shepr:claude".into(),
+                    five_hour: short.map(|used| window(used, 300)),
+                    seven_day: weekly.map(|used| window(used, 5000)),
+                },
+                at(time),
+            );
+        };
+        send(60, Some(95.), None);
+        send(80, Some(95.), Some(180.));
+        send(100, Some(80.), Some(12.5));
+        let read = |time| replies.windows(login.local_digest(), time);
+        assert!(replies.windows([0; 32], 100).is_empty());
+        let both = read(100);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[1].remaining_percent, Some(5));
+        assert_eq!(both[1].reply_at, Some(60));
+        assert_eq!(both[0].reply_at, Some(100));
+        send(140, None, Some(50.));
+        assert_eq!(read(140)[0].remaining_percent, Some(50));
+        assert_eq!(read(300), both[1..]);
+        assert!(read(5000).is_empty());
+    }
+
+    #[test]
+    fn only_a_fresh_stream_confirmation_renews_an_unchanged_level() {
+        let refresh = Refresh::default();
+        let cache = ReplyLimits::new(refresh.clone());
+        let login = shepr_usage::Generation::external_claude(b"fixture");
+        let digest = login.local_digest();
+        let sample = |time, used, source| cache.observe(digest, time, 18000, used, 5000, source);
+        sample(10, 50., Observation::StatusLine);
+        assert!(refresh.take());
+        sample(20, 50., Observation::MasterReply);
+        assert!(refresh.take());
+        sample(30, 50., Observation::StatusLine);
+        sample(40, 49., Observation::MasterReply);
+        sample(15, 50., Observation::MasterReply);
+        assert!(!refresh.take());
+        let windows = cache.windows(digest, 40);
+        assert_eq!(windows[0].reply_at, Some(20));
+        assert_eq!(windows[0].remaining_percent, Some(50));
+        sample(50, 90., Observation::StatusLine);
+        assert!(refresh.take());
+        assert_eq!(cache.windows(digest, 50)[0].reply_at, Some(50));
+    }
+
+    #[test]
+    fn stream_fractions_and_status_percentages_confirm_the_same_level() {
+        let login = shepr_usage::Generation::external_claude(b"fixture");
+        let at = |time| UNIX_EPOCH + Duration::from_secs(time);
+        for (stream, status) in [(10, 20), (20, 10)] {
+            let cache = ReplyLimits::default();
+            let record = || {
+                cache.record(
+                    login.local_digest(),
+                    &serde_json::json!({
+                        "rateLimitType":"seven_day","utilization":0.29,"resetsAt":5000
+                    }),
+                    at(stream),
+                );
+            };
+            let redraw = || {
+                cache.status(
+                    login,
+                    shepr_api::schema::ClaudeLimits {
+                        pane_id: "w1:p1".into(),
+                        source: "shepr:claude".into(),
+                        five_hour: None,
+                        seven_day: Some(shepr_api::schema::ClaudeWindow {
+                            used_percentage: 29.,
+                            resets_at: 5000,
+                        }),
+                    },
+                    at(status),
+                );
+            };
+            if stream < status {
+                record();
+                redraw();
+            } else {
+                redraw();
+                record();
+            }
+            let windows = cache.windows(login.local_digest(), 20);
+            assert_eq!(windows[0].reply_at, Some(stream));
+            assert_eq!(windows[0].remaining_percent, Some(71));
+        }
+    }
+
+    #[test]
+    fn fable_and_activity_survive_provider_projection() {
+        let limits = [None, Some(false), Some(true)].map(|is_active| shepr_usage::ClaudeLimit {
+            kind: "weekly_scoped".into(),
+            model: Some("Fable".into()),
+            surface: None,
+            duration: Some(Duration::from_secs(604800)),
+            used_percent: Some(0.),
+            resets_at: None,
+            is_active,
+            legacy: false,
+        });
+        let rows = windows(&Measurement::Claude(shepr_usage::ClaudeMeasurement {
+            observed_at: UNIX_EPOCH,
+            limits: limits.into(),
+        }));
+        assert!(rows.iter().all(|w| w.scope == Scope::Fable));
+        assert_eq!(
+            rows.iter().map(|w| w.inactive).collect::<Vec<_>>(),
+            [false, true, false]
+        );
     }
 
     #[test]
@@ -659,7 +861,7 @@ mod tests {
             ..UsageSnapshot::default()
         };
         assert_eq!(
-            project(&snapshot, UNIX_EPOCH, None),
+            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default()),
             [
                 unavailable(Provider::Claude, Health::MissingProfileScope, 0),
                 unavailable(Provider::Codex, Health::Missing, 0),
@@ -667,7 +869,7 @@ mod tests {
         );
         snapshot.sources[1].availability = Availability::HelperFailed;
         assert_eq!(
-            project(&snapshot, UNIX_EPOCH, None)[0].health,
+            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
             Health::ClaudeHelperFailed
         );
         snapshot.sources[1].availability = Availability::Usable { expires_at: None };
@@ -677,7 +879,7 @@ mod tests {
             streak: 1,
         });
         assert_eq!(
-            project(&snapshot, UNIX_EPOCH, None)[0].health,
+            project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
             Health::Http(503)
         );
     }
@@ -739,7 +941,7 @@ mod tests {
         };
         snapshot.accounts[0].sources = snapshot.sources.iter().map(|s| s.locator.clone()).collect();
         for _ in 0..2 {
-            let rows: Vec<_> = project(&snapshot, at, None)
+            let rows: Vec<_> = project(&snapshot, at, &ReplyLimits::default())
                 .into_iter()
                 .filter(|row| row.provider == Provider::Codex)
                 .collect();

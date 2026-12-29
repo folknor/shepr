@@ -2,6 +2,22 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use shepr_agent::resume::{AgentSessionStartSource, UnrecognizedAgentSessionStartSource};
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeWindow {
+    pub used_percentage: f64,
+    pub resets_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeLimits {
+    pub pane_id: String,
+    pub source: String,
+    pub five_hour: Option<ClaudeWindow>,
+    pub seven_day: Option<ClaudeWindow>,
+}
+
 /// States an integration may report through `pane.report_agent`.
 /// `unknown` is a detector/presentation state, not a hook report action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

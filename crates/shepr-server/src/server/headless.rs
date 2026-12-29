@@ -1602,7 +1602,7 @@ impl HeadlessServer {
         &mut self,
         request: shepr_api::schema::AppRequest,
         respond_to: &std::sync::mpsc::Sender<shepr_api::error::ApiResult>,
-        evidence: Option<&shepr_mux::pane::ReportEvidence>,
+        evidence: Option<&crate::claude::ReportProof>,
     ) -> bool {
         let request_id = request.id.clone();
         let method = request.method.traits().name;

@@ -3618,3 +3618,22 @@ fn drive_hooks_validate_observation_replies_and_tagged_submissions() {
         .expect("run drive hooks");
     assert!(status.success());
 }
+
+#[test]
+fn claude_limits_command_is_silent_and_only_forwards_numeric_windows() {
+    let env = IsolatedEnv::new();
+    let home = unique_base(&env);
+    let config = home.join(".claude");
+    fs::create_dir_all(&config).expect("config");
+    env.set("HOME", &home);
+    install_target_for_test(Target::Claude).expect("install");
+    // host-program-ok: exercise the installed command with a local socket.
+    let status = shepr_test_support::command_in_scratch("python3", "claude-limits")
+        .arg("-I")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/claude_limits_test.py"))
+        .arg(config)
+        .arg(env.socket_root().join("limits"))
+        .status()
+        .expect("run limits");
+    assert!(status.success());
+}

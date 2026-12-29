@@ -85,12 +85,12 @@ pub(super) struct RequiredJsonField {
     /// Install supplies this only when absent; an existing value is preserved.
     /// Status therefore checks presence, not the value's type or contents.
     pub(super) key: &'static str,
-    pub(super) default_number: u64,
+    pub(super) default: fn() -> Value,
 }
 
 impl RequiredJsonField {
     pub(super) fn value(self) -> Value {
-        Value::from(self.default_number)
+        (self.default)()
     }
 }
 

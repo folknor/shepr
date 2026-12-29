@@ -97,6 +97,7 @@ impl ReportProbe {
     fn capture(request: &AppRequest, stream: &LocalStream, accepted: Instant) -> Option<Self> {
         use crate::schema::AppMethod;
         let (pane, session) = match &request.method {
+            AppMethod::PaneClaudeLimits(p) => (&p.pane_id, false),
             AppMethod::PaneReportAgent(p) => (&p.pane_id, false),
             AppMethod::PaneReportAgentSession(p) => (&p.pane_id, true),
             AppMethod::DriveObserve(p) => (&p.pane_id, false),
@@ -856,6 +857,7 @@ mod tests {
     async fn report_probes_pin_the_peer_after_ingress_and_share_the_accept_deadline() {
         for (method, params) in [
             ("pane.report_agent", serde_json::json!({"state":"working"})),
+            ("pane.claude_limits", serde_json::json!({})),
             ("pane.report_agent_session", serde_json::json!({})),
             (
                 "drive.observe",

@@ -19,7 +19,9 @@ pub(super) fn duration(seconds: u64) -> String {
 /// and identifiers never participate in a label.
 pub(super) fn distinguish(reading: &Reading, index: usize, mut label: String) -> String {
     let window = &reading.windows[index];
-    let same = |w: &Window| w.scope == window.scope && w.seconds == window.seconds;
+    let same = |w: &Window| {
+        w.inactive == window.inactive && w.scope == window.scope && w.seconds == window.seconds
+    };
     let earlier = reading.windows[..index].iter().filter(|w| same(w)).count();
     if earlier > 0 || reading.windows[index + 1..].iter().any(same) {
         if !label.is_empty() {
@@ -43,6 +45,11 @@ pub fn limit(reading: &Reading, index: usize) -> Limit {
         Some(s) => format!("{scope} {}", duration(s)).trim_start().to_owned(),
         None if scope.is_empty() => "Limit".to_owned(),
         None => scope.to_owned(),
+    };
+    let label = if window.inactive {
+        format!("{label} (inactive)")
+    } else {
+        label
     };
     let reset = match window.remaining_minutes(reading.minute) {
         None => "?".into(),
@@ -75,6 +82,7 @@ pub fn master_accounts(accounts: &[Account]) -> Vec<shepr_api::schema::master::A
                 .windows
                 .iter()
                 .enumerate()
+                .filter(|(_, w)| !w.inactive)
                 .map(|(index, w)| {
                     let detail = limit(r, index);
                     shepr_api::schema::master::Limit {

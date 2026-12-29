@@ -261,3 +261,53 @@ async fn live_owner_state_reaches_arbitration() {
     server.app.shutdown_pane_runtime(pane);
     assert!(server.app.shut_down_pane_runtimes(WAIT).is_empty());
 }
+
+#[tokio::test]
+async fn claude_limits_bind_a_scrubbed_reporter_to_the_actual_exec_login() {
+    let env = IsolatedEnv::new();
+    env.set(EnvVar::ClaudeOauthToken, "fixture-owner");
+    env.remove(EnvVar::AnthropicApiKey);
+    let mut server = setup(&env);
+    server.app.set_test_shell(env.path().join("claude"));
+    let geometry = server.app.headless_spawn_geometry();
+    assert_eq!(
+        server.app.create_default_workspace(geometry),
+        crate::app::DefaultWorkspace::Created
+    );
+    let pane = server.app.state().ws(0).tree().root();
+    let target = server
+        .app
+        .test_runtime(pane)
+        .report_target()
+        .expect("target");
+    for expected in [true, false, false] {
+        let msg = timeout(WAIT, server.api_request_rx.recv())
+            .await
+            .expect("report")
+            .expect("request");
+        assert!(matches!(msg.request.method, AppMethod::PaneClaudeLimits(_)));
+        let (proof, login) = msg
+            .probe
+            .expect("peer")
+            .run(|peer, session, _| {
+                target.probe_with(
+                    peer,
+                    session,
+                    Instant::now() + WAIT,
+                    crate::claude::pane_login,
+                )
+            })
+            .await
+            .expect("probe");
+        assert_eq!(
+            login,
+            expected.then(|| shepr_usage::Generation::external_claude(b"fixture-owner")),
+            "{proof:?}"
+        );
+        msg.respond_to
+            .send(Ok(ResponseResult::Ok {}))
+            .expect("reply");
+    }
+    server.app.shutdown_pane_runtime(pane);
+    assert!(server.app.shut_down_pane_runtimes(WAIT).is_empty());
+}

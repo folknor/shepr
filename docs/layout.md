@@ -239,11 +239,10 @@ These tags are display hints. Only verified identities merge across
 machines. Changing logins or disconnecting can change the names.
 
 A highlighted ! marks a login problem such as an expired login or a
-failed token command, even if another host has a reading. A Claude login
-on speilegg that relies on limits from replies appears once Master has
-seen a figure. Its age tells you when Master last saw that window. It
-disappears at reset. Other hosts using a reply-only login have no limits.
-Open "No limits" for the reason.
+failed token command, even if another host has a reading. Shared headings count hosts. Limits marked
+inactive appear only in details. Claude token logins appear in the widget
+once a matching pane or Master reply supplies a figure. Each window shows
+the age of its own observation and disappears at reset.
 SSH login and restart prompts are separate.
 
 ## Presentation

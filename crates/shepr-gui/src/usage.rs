@@ -31,7 +31,7 @@ fn notice(a: &Account) -> Option<(&'static str, bool)> {
         Health::InvalidFile | Health::Unreadable | Health::LoggedOut => "! Login",
         Health::Missing => "Sign in",
         Health::Pending => "Checking",
-        Health::AwaitingReply => "After Master reply",
+        Health::AwaitingReply => "Awaiting limits",
         Health::Current if a.reading.missing_percent_reason().is_some() => "No limits",
         Health::Current if a.hosts.iter().any(|(_, h)| *h != Health::Current) => "Check host",
         Health::Current => return None,
@@ -43,7 +43,7 @@ fn notice(a: &Account) -> Option<(&'static str, bool)> {
 fn explanation(health: Health) -> String {
     let advice = match health {
         Health::AwaitingReply => {
-            return "This login does not report limits by itself. Figures appear when shepr sees them in the next Claude reply to Master.".into();
+            return "This login does not report limits by itself. Figures appear when shepr sees them in a matching Claude pane or Master reply.".into();
         }
         Health::MissingProfileScope => "Use a login with user:profile for limits.",
         Health::ClaudeHelperFailed => {
@@ -173,7 +173,7 @@ fn summary(a: &Account, style: Style) -> Div {
                         .text_size(px(style.small.into()))
                         .font_weight(FontWeight::BOLD)
                         .overflow_hidden()
-                        .child(a.label.clone()),
+                        .child(a.compact_label()),
                 )
                 .when_some(notice(a), |d, (label, alert)| {
                     d.child(
@@ -456,12 +456,13 @@ mod tests {
                 windows: vec![],
             },
         };
-        assert_eq!(notice(&a), Some(("After Master reply", false)));
-        assert!(explanation(Health::AwaitingReply).contains("next Claude reply"));
+        assert_eq!(notice(&a), Some(("Awaiting limits", false)));
+        assert!(explanation(Health::AwaitingReply).contains("matching Claude pane"));
         a.reading.health = Health::Current;
         a.hosts.push(("two".into(), Health::Current));
         assert_eq!(notice(&a), Some(("No limits", false)));
         a.reading.windows.push(Window {
+            inactive: false,
             reply_at: None,
             scope: shepr_protocol::usage::Scope::Main,
             seconds: Some(18000),

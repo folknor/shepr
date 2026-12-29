@@ -52,6 +52,7 @@ mod tests {
                 observed_at: Some(3600),
                 minute: 60,
                 windows: vec![crate::usage::Window {
+                    inactive: false,
                     reply_at: None,
                     scope: crate::usage::Scope::Main,
                     seconds: Some(18000),

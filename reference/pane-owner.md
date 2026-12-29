@@ -72,6 +72,32 @@ positive change so a successor displaces the old recovery candidate
 even if it has already exited. Absence alone preserves recovery after
 a group kill.
 
+## Claude reply limits
+
+The release status line sends `pane.claude_limits` with pane, source and
+only numeric five-hour and seven-day usage and reset pairs. Claude can
+strip OAuth from the command environment. Under the report probe lock,
+require a sole owning Claude, check the reporter's CLAUDE_PID against
+it, read the owner's exec environment and recheck the process. Refuse
+workers, background sessions, conflicting authentication or configuration
+directories and any inconsistent peer token. Recheck the applied and
+published tenure as for state reports. No token or generation travels
+in the request or the client reading.
+
+The command checks for settings overrides and a saved login touched
+since launch because /login can change authentication in memory. This
+assumes an ordinary local Claude launch with stable settings and login
+files. A switch invisible to both process and file evidence cannot be
+identified. Restart Claude after changing authentication.
+
+Master's private launcher and the owner probe supply the same local
+generation key. Project cached windows only on an exact external match.
+Never merge those accounts between hosts or replace saved-login HTTP
+readings. Each period expires independently. With no reply ordering
+across panes, keep the greatest use per reset and ignore older resets.
+Equal redraws preserve age. A fresh Master reply can confirm the same
+level again. The cache is bounded and memory only.
+
 ## Drive
 
 | Record | Binding |

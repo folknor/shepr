@@ -43,6 +43,26 @@ impl App {
         owner
     }
 
+    pub(in crate::app::api) fn handle_claude_limits(
+        &self,
+        params: shepr_api::schema::ClaudeLimits,
+        evidence: Option<&ReportEvidence>,
+        login: Option<shepr_usage::Generation>,
+    ) -> shepr_api::error::ApiResult {
+        let pane = self.json_pane(&params.pane_id)?;
+        let owner = self.report_owner(pane, evidence);
+        let (Some(ReportOwner(shepr_agent::Agent::Claude)), Some(login), Some(usage)) =
+            (owner, login, &self.usage)
+        else {
+            return failure(ApiErrorCode::InvalidAgent, "no owning Claude login");
+        };
+        if params.source != "shepr:claude" {
+            return failure(ApiErrorCode::InvalidAgent, "invalid Claude source");
+        }
+        usage.limits.status(login, params, self.clock.wall_now);
+        Ok(ResponseResult::Ok {})
+    }
+
     pub(in crate::app::api) fn handle_pane_report_agent(
         &mut self,
         params: PaneReportAgentParams,

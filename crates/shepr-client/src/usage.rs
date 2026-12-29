@@ -210,6 +210,7 @@ pub fn scope_label(scope: Scope) -> &'static str {
         Scope::Gemini => "Gemini",
         Scope::ThirdParty => "Claude/GPT",
         Scope::Opus => "Opus",
+        Scope::Fable => "Fable",
         Scope::Sonnet => "Sonnet",
         Scope::Other => "Other",
     }
@@ -235,6 +236,42 @@ mod tests {
             assert_eq!(title, "Codex reset");
             assert_eq!(when, expected);
         }
+    }
+
+    #[test]
+    fn inactive_fable_is_detail_only_and_warnings_do_not_inflate_host_count() {
+        let mut reading = claude(Some(1));
+        reading.health = Health::Current;
+        reading.windows.push(Window {
+            scope: Scope::Fable,
+            seconds: Some(604800),
+            remaining_percent: Some(100),
+            reset_at: None,
+            inactive: true,
+            reply_at: None,
+        });
+        let mut account = merge(
+            [
+                ("one", std::slice::from_ref(&reading)),
+                ("two", std::slice::from_ref(&reading)),
+            ]
+            .into_iter(),
+        )
+        .remove(0);
+        assert!(!account.listed());
+        assert_eq!(limit(&reading, 0).name, "Fable 7d (inactive)");
+        assert!(
+            master_accounts(std::slice::from_ref(&account))
+                .iter()
+                .all(|a| a.windows.is_empty())
+        );
+        account.hosts.push(("one".into(), Health::Expired));
+        assert_eq!(account.compact_label(), "Claude (2 hosts)");
+        account.reading.windows[0].inactive = false;
+        let Standing::Figures(rows) = account.standing() else {
+            panic!("active")
+        };
+        assert_eq!(rows[0].tag, "Fable week");
     }
 
     fn claude(id: Option<u8>) -> Reading {
@@ -270,6 +307,7 @@ mod tests {
         desk.health = Health::Current;
         desk.observed_at = Some(120);
         desk.windows.push(Window {
+            inactive: false,
             reply_at: Some(120),
             scope: Scope::Main,
             seconds: Some(18000),
@@ -397,6 +435,7 @@ mod limit_tests {
                     seconds: Some(seconds),
                     remaining_percent: Some(1),
                     reset_at: None,
+                    inactive: false,
                     reply_at: None,
                 })
                 .collect(),
@@ -420,6 +459,7 @@ mod limit_tests {
     #[test]
     fn scoped_budget_expires_without_claiming_a_refill() {
         let w = Window {
+            inactive: false,
             reply_at: None,
             scope: shepr_protocol::usage::Scope::Sonnet,
             seconds: Some(604800),
@@ -470,6 +510,7 @@ mod limit_tests {
                 observed_at: Some(60),
                 minute: 10,
                 windows: vec![Window {
+                    inactive: false,
                     reply_at: Some(300),
                     scope: Scope::Main,
                     seconds: Some(18000),

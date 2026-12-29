@@ -115,13 +115,17 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
             duration: Some(duration),
             used_percent: percent(block.get("utilization")),
             resets_at: reset(block.get("resets_at")),
-            is_active: None,
+            is_active: block.get("is_active").and_then(Value::as_bool),
             legacy: true,
         });
     }
     // Older responses can carry weekly model limits alongside the
     // overall budget. Never duplicate a modern model window.
-    for (key, model) in [("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")] {
+    for (key, model) in [
+        ("seven_day_opus", "Opus"),
+        ("seven_day_sonnet", "Sonnet"),
+        ("seven_day_fable", "Fable"),
+    ] {
         let Some(block) = object.get(key).filter(|value| value.is_object()) else {
             continue;
         };
@@ -141,7 +145,7 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
             duration: Some(SEVEN_DAYS),
             used_percent: percent(block.get("utilization")),
             resets_at: reset(block.get("resets_at")),
-            is_active: None,
+            is_active: block.get("is_active").and_then(Value::as_bool),
             legacy: true,
         });
     }

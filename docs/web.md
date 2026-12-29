@@ -77,7 +77,9 @@ Tap Usage to see subscription limits across connected machines. Each
 verified account appears once with its reporting hosts. Each bar shows
 the percentage left for that window. Amber means 10% or less remains.
 The reporting machine supplies the reset countdown. A question mark
-means the percentage is unknown, including after a reset.
+means the percentage is unknown, including after a reset. Usage includes
+limits marked inactive, such as a Fable week, and accounts still waiting
+for a Claude reply. Each reply figure ages and expires independently.
 
 An upcoming reset announced on [Codex Resets](https://codex-resets.com)
 appears above the accounts with a countdown when a time is available.

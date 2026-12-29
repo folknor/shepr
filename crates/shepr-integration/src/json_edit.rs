@@ -656,7 +656,7 @@ pub(crate) fn install_claude_settings(
             shepr_agent::IntegrationTarget::Claude,
             super::registration::HookEventPolicy::CLAUDE,
         )?,
-        &[],
+        super::registry::CLAUDE_REQUIRED_JSON_FIELDS,
         "Claude settings",
     )
 }
@@ -856,6 +856,7 @@ mod tests {
         let (settings_path, hook_path) = paths();
         let input = concat!(
             "{\r\n",
+            "    \"statusLine\": null,\r\n",
             "    \"zeta\" : {\"escaped\":\"\\u0061\", \"number\":1e+02},\r\n",
             "    \"hooks\" : {\r\n",
             "        \"Notification\" : [{\"matcher\":\"keep\",\"hooks\":[]}]\r\n",
@@ -868,6 +869,7 @@ mod tests {
 
         assert!(updated.starts_with(concat!(
             "{\r\n",
+            "    \"statusLine\": null,\r\n",
             "    \"zeta\" : {\"escaped\":\"\\u0061\", \"number\":1e+02},\r\n",
             "    \"hooks\" : {\r\n",
             "        \"Notification\" : [{\"matcher\":\"keep\",\"hooks\":[]}],\r\n",
@@ -936,8 +938,17 @@ mod tests {
         ];
 
         for (input, expected) in cases {
+            let preserve = |text: &str| {
+                text.replacen(
+                    '{',
+                    r#"{"statusLine":{"type":"command","command":"echo keep"},"#,
+                    1,
+                )
+            };
+            let input = preserve(input);
+            let expected = preserve(&expected);
             assert_eq!(
-                install_for_test(input, settings_path, hook_path).expect("test precondition"),
+                install_for_test(&input, settings_path, hook_path).expect("test precondition"),
                 expected
             );
         }
@@ -990,7 +1001,7 @@ mod tests {
         let timeout = super::super::HOOK_TIMEOUT.as_secs();
         let stop = crate::claude_drive_hook("release");
         let input = format!(
-            "{{\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"hooks\":[{{\"timeout\":{timeout},\"command\":{command},\"type\":\"command\"}}],\"matcher\":\"{matcher}\"}}]}},\"escaped\":\"\\u0061\"}}  \r\n\r\n"
+            "{{\"statusLine\":false,\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"hooks\":[{{\"timeout\":{timeout},\"command\":{command},\"type\":\"command\"}}],\"matcher\":\"{matcher}\"}}]}},\"escaped\":\"\\u0061\"}}  \r\n\r\n"
         );
 
         let updated =
@@ -1008,7 +1019,7 @@ mod tests {
         let timeout = super::super::HOOK_TIMEOUT.as_secs();
         let stop = crate::claude_drive_hook("release");
         let input = format!(
-            "{{\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"matcher\":\"{matcher}\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":{timeout},\"disabled\":true}}]}}]}}}}"
+            "{{\"statusLine\":false,\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"matcher\":\"{matcher}\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":{timeout},\"disabled\":true}}]}}]}}}}"
         );
 
         let updated =

@@ -473,6 +473,10 @@ define_methods! {
             mutates_ui: false,
             routine: false,
         };
+        PaneClaudeLimits(ClaudeLimits) => "pane.claude_limits" {
+            mutates_ui: true,
+            routine: true,
+        };
         PaneReportAgent(PaneReportAgentParams) => "pane.report_agent" {
             mutates_ui: true,
             routine: true,

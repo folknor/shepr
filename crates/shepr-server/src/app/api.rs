@@ -83,7 +83,7 @@ impl App {
         &mut self,
         request: shepr_api::schema::AppRequest,
         start_geometry: super::SpawnGeometry,
-        evidence: Option<&shepr_mux::pane::ReportEvidence>,
+        evidence: Option<&crate::claude::ReportProof>,
     ) -> Outcome {
         let (response, view_changed) = self.observe_projection_change(|app| {
             app.handle_api_request_after_internal_events_drained(request, start_geometry, evidence)
@@ -98,11 +98,16 @@ impl App {
         &mut self,
         request: shepr_api::schema::AppRequest,
         start_geometry: super::SpawnGeometry,
-        evidence: Option<&shepr_mux::pane::ReportEvidence>,
+        evidence: Option<&crate::claude::ReportProof>,
     ) -> ApiResult {
         use shepr_api::schema::AppMethod;
 
+        let login = evidence.and_then(|(_, login)| *login);
+        let evidence = evidence.map(|(proof, _)| proof);
         match request.method {
+            AppMethod::PaneClaudeLimits(params) => {
+                self.handle_claude_limits(params, evidence, login)
+            }
             AppMethod::Master(_) => Err(shepr_api::error::ApiError::new(
                 shepr_api::error::ApiErrorCode::ServerUnavailable,
                 "master requires the headless dispatcher",

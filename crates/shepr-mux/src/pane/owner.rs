@@ -190,14 +190,26 @@ impl ReportTarget {
             && Instant::now() < deadline
     }
 
-    /// The connection service bounds the outer wait. A timed-out blocking
-    /// job keeps both guards until the read actually returns.
     pub async fn probe(
         &self,
         peer: Option<ProcessHandle>,
         session: bool,
         deadline: Instant,
     ) -> Option<ReportEvidence> {
+        self.probe_with(peer, session, deadline, |_, _| None::<()>)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    /// The connection service bounds the outer wait. A timed-out blocking
+    /// job keeps both guards until the read actually returns.
+    pub async fn probe_with<T: Send + 'static>(
+        &self,
+        peer: Option<ProcessHandle>,
+        session: bool,
+        deadline: Instant,
+        inspect: impl Fn(&ReportEvidence, ProcessInstance) -> Option<T> + Copy + Send + 'static,
+    ) -> Option<(ReportEvidence, Option<T>)> {
         static REPORTS: Semaphore = Semaphore::const_new(REPORT_PROBE_CONCURRENCY);
         let peer = peer.map(Arc::new);
         let mut attempts = 0;
@@ -218,14 +230,14 @@ impl ReportTarget {
             let peer = peer.clone();
             if let Some(job) = self
                 .start(&REPORTS, move |probe| {
-                    target.read(probe, peer.as_deref(), deadline)
+                    target.read(probe, peer.as_deref(), deadline, inspect)
                 })
                 .await
             {
-                let evidence = job.await.ok()??;
+                let (evidence, extra) = job.await.ok()??;
                 attempts += 1;
                 if !evidence.retry(session, attempts) {
-                    return Some(evidence);
+                    return Some((evidence, extra));
                 }
             }
             tokio::time::sleep(REPORT_PROBE_RETRY).await;
@@ -251,12 +263,13 @@ impl ReportTarget {
         }))
     }
 
-    fn read(
+    fn read<T>(
         &self,
         probe: Probe<'_>,
         peer: Option<&ProcessHandle>,
         deadline: Instant,
-    ) -> Option<ReportEvidence> {
+        inspect: impl FnOnce(&ReportEvidence, ProcessInstance) -> Option<T>,
+    ) -> Option<(ReportEvidence, Option<T>)> {
         if !self.live(deadline) {
             return None;
         }
@@ -271,14 +284,21 @@ impl ReportTarget {
         // clock-io-ok: stamp ownership under the same lock as detector ticks.
         let now = Instant::now();
         let (result, finding) = probe.scan(self.root, now, instance, || self.live(deadline))?;
-        Some(ReportEvidence {
+        let mut evidence = ReportEvidence {
             observation: result.observation,
             peer: if peer?.confirmed_live() {
                 finding.unwrap_or(Peer::Undecided)
             } else {
                 Peer::Gone
             },
-        })
+        };
+        let extra = instance
+            .filter(|_| self.live(deadline) && peer.is_some_and(ProcessHandle::confirmed_live))
+            .and_then(|p| inspect(&evidence, p));
+        if !peer?.confirmed_live() {
+            evidence.peer = Peer::Gone;
+        }
+        self.live(deadline).then_some((evidence, extra))
     }
 }
 
@@ -381,7 +401,8 @@ mod tests {
             b.start(&POOL, move |probe| other.read(
                 probe,
                 Some(&ProcessHandle::open(other.root).expect("peer")),
-                deadline
+                deadline,
+                |_, _| None::<()>
             ))
             .await
             .expect("other pane")

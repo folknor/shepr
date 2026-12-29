@@ -19,6 +19,15 @@ pub const MASTER: &str = "--exec-master";
 pub(crate) const NO_EXTERNAL_LOGIN: [u8; 32] = [0; 32];
 pub const LAUNCH: &str = "--exec-claude";
 
+/// Kept outside the loggable mux evidence. Only status reports inspect a login.
+pub(crate) type ReportProof = (
+    shepr_mux::pane::ReportEvidence,
+    Option<shepr_usage::Generation>,
+);
+
+mod pane_login;
+pub(crate) use pane_login::pane_login;
+
 fn directory() -> Option<PathBuf> {
     read_path(EnvVar::ClaudeConfigDir)
         .ok()

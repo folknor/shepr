@@ -56,6 +56,7 @@ fn tag(window: &Window) -> String {
         Scope::Gemini => "Gem",
         Scope::ThirdParty => "3p",
         Scope::Opus => "Opus",
+        Scope::Fable => "Fable",
         Scope::Sonnet => "Sonnet",
         Scope::Other => "other",
     };
@@ -68,20 +69,35 @@ fn tag(window: &Window) -> String {
 }
 
 impl Account {
+    pub fn compact_label(&self) -> String {
+        // Each additional sample represents one distinct machine. A host
+        // can also have several login warnings in hosts.
+        let count = self.other_samples.len() + 1;
+        if count > 1 {
+            format!("{} ({count} hosts)", self.label)
+        } else {
+            self.label.clone()
+        }
+    }
+
     /// The machine warnings are separate: an account can have figures from one machine and
     /// a broken login on another.
     pub fn standing(&self) -> Standing {
         let reading = &self.reading;
+        let active = reading.windows.iter().filter(|w| !w.inactive).count();
         let verified = reading.identity.is_some();
         match reading.health {
             // Windows outlive a failure, so only a current reading may show its figures.
-            Health::Current if !reading.windows.is_empty() => Standing::Figures(
+            Health::Current if active == 0 && !reading.windows.is_empty() => Standing::Nothing,
+            Health::Current if active > 0 => Standing::Figures(
                 reading
                     .windows
                     .iter()
                     .enumerate()
+                    .filter(|(_, window)| !window.inactive)
                     .map(|(index, window)| {
-                        let several = reading.windows.len() > 1 || window.scope != Scope::Main;
+                        let several =
+                            active > 1 || window.scope != Scope::Main || window.reply_at.is_some();
                         Figure {
                             left: window.left(reading.minute),
                             tag: if several {
@@ -114,7 +130,6 @@ impl Account {
             | Health::Pending
             | Health::Missing
             | Health::InstallAgy
-            | Health::NoReplySource
             | Health::AwaitingReply
             | Health::ApiKey
             | Health::MissingProfileScope => Standing::Nothing,

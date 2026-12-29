@@ -36,7 +36,24 @@ enum PresenceDirectory {
 const NO_REQUIRED_JSON_FIELDS: &[RequiredJsonField] = &[];
 const CURSOR_REQUIRED_JSON_FIELDS: &[RequiredJsonField] = &[RequiredJsonField {
     key: "version",
-    default_number: 1,
+    default: || 1.into(),
+}];
+
+pub(super) const CLAUDE_REQUIRED_JSON_FIELDS: &[RequiredJsonField] = &[RequiredJsonField {
+    key: "statusLine",
+    default: || {
+        serde_json::json!({
+            "type": "command",
+            "command": r#"{
+    dir="${CLAUDE_CONFIG_DIR:-${HOME:?}/.claude}"
+    case "$dir" in
+        /*) if [ "${SHEPR_BUILD_PROFILE:-}" = release ] && [ -n "${SHEPR_PANE_ID:-}" ] && [ -z "${HRAFNAR_WORKER_RUN:-}" ]; then
+            /usr/bin/timeout -s KILL 0.6s /usr/bin/python3 -I -S "$dir/hooks/shepr-limits.py"
+        fi ;;
+    esac
+} >/dev/null 2>&1 || :"#
+        })
+    },
 }];
 
 const fn spec_for(target: Target) -> &'static IntegrationSpec {
@@ -76,7 +93,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 shape: JsonShape::Nested(super::HOOK_TIMEOUT),
                 artifact_role: ArtifactRole::Settings,
                 document_description: "Claude settings",
-                required_fields: NO_REQUIRED_JSON_FIELDS,
+                required_fields: CLAUDE_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::CLAUDE,
             },
             primary_asset: ManagedAsset {
@@ -85,7 +102,12 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 executable: true,
                 role: Some(ArtifactRole::Hook),
             },
-            additional_assets: &[],
+            additional_assets: &[ManagedAsset {
+                contents: super::CLAUDE_LIMITS_ASSET,
+                path: &["hooks", "shepr-limits.py"],
+                executable: false,
+                role: None,
+            }],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
         Target::Codex => &IntegrationSpec {
@@ -932,6 +954,13 @@ mod registration_tests {
         fs::create_dir_all(path.parent().expect("test precondition")).expect("test precondition");
         let asset = integration_asset(target).expect("integration asset");
         fs::write(path, asset).expect("test precondition");
+        if target == Target::Claude {
+            fs::write(
+                path.with_file_name("shepr-limits.py"),
+                super::super::CLAUDE_LIMITS_ASSET,
+            )
+            .expect("limits");
+        }
     }
 
     fn state(target: IntegrationTarget, hook: &Path) -> IntegrationStatusKind {
@@ -1015,7 +1044,7 @@ mod registration_tests {
         let command = hook_command(IntegrationTarget::Claude, Some("session"));
         let matcher = super::super::registration::claude_session_start_matcher();
         let write = |session_start: serde_json::Value| {
-            let settings = serde_json::json!({ "hooks": { "SessionStart": session_start, "Stop": crate::claude_drive_hook("release") } });
+            let settings = serde_json::json!({ "statusLine":null, "hooks": { "SessionStart": session_start, "Stop": crate::claude_drive_hook("release") } });
             fs::write(&settings_path, settings.to_string()).expect("test precondition");
         };
 

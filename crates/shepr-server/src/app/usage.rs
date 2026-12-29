@@ -144,7 +144,7 @@ impl App {
             user_agent: format!("shepr/{}", env!("CARGO_PKG_VERSION")),
             registry: Some(self.paths.usage_sources_path()),
         };
-        // A Master reply shows its limits only once the credential reader has
+        // A Claude reply shows its limits only once the credential reader has
         // listed the account, so a new snapshot has to wake the loop as well
         // as a new reply. Accepted: a failed or slow login helper is not run
         // again until the next credential read, which can delay the first
@@ -282,11 +282,7 @@ impl App {
                     reset
                 });
                 let mut readings = if usage.worker.running() {
-                    readings::project(
-                        &usage.latest,
-                        self.clock.wall_now,
-                        self.master_session.as_ref().map(|_| &usage.limits),
-                    )
+                    readings::project(&usage.latest, self.clock.wall_now, &usage.limits)
                 } else {
                     readings::WORKER_FAILED[1..].to_vec()
                 };

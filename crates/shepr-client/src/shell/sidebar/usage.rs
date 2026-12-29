@@ -116,7 +116,7 @@ fn entry(account: &Account, width: u16) -> Option<Entry> {
         Standing::Nothing => return None,
     };
     Some(Entry {
-        name: fit(account, account.label.clone(), width),
+        name: fit(account, account.compact_label(), width),
         rows,
     })
 }
@@ -313,6 +313,7 @@ mod tests {
             observed_at: Some(at),
             health: Health::Current,
             windows: vec![Window {
+                inactive: false,
                 reply_at: None,
                 scope: Scope::Main,
                 seconds: Some(604800),
@@ -386,7 +387,6 @@ mod tests {
         let quiet = [
             Health::Missing,
             Health::InstallAgy,
-            Health::NoReplySource,
             Health::AwaitingReply,
             Health::ApiKey,
             Health::MissingProfileScope,
@@ -409,7 +409,7 @@ mod tests {
                 20,
             ),
             [
-                "Codex||",
+                "Codex (2 hosts)||",
                 "81%||2h",
                 "Cl speilegg: sign in||",
                 "Co speilegg: sign in||",
@@ -440,7 +440,7 @@ mod tests {
         r.health = Health::Expired;
         assert_eq!(
             planned(&[("a", &[r]), ("b", &[sample(1, 400)])], 24, 9),
-            ["Codex||", "updating||", "Codex a: sign in||"]
+            ["Codex (2 hosts)||", "updating||", "Codex a: sign in||"]
         );
     }
 
@@ -451,6 +451,7 @@ mod tests {
         r.provider = Provider::Claude;
         r.windows[0].reply_at = Some(60);
         r.windows.push(Window {
+            inactive: false,
             reply_at: Some(600),
             seconds: Some(18000),
             remaining_percent: Some(9),

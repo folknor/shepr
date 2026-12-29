@@ -19,7 +19,7 @@ use crate::source::Provider;
 pub struct Generation([u8; 32]);
 
 impl Generation {
-    /// For the private Master launcher pipe only. Never a client identity.
+    /// Host-local matching for Master and pane replies only. Never a client identity.
     pub fn external_claude(token: &[u8]) -> Self {
         generation(
             Provider::Claude,

@@ -54,6 +54,7 @@ pub fn claude_drive_hook(profile: &str) -> serde_json::Value {
 }
 
 const CLAUDE_HOOK_INSTALL_NAME: &str = SHELL_HOOK_INSTALL_NAME;
+const CLAUDE_LIMITS_ASSET: &str = include_str!("claude_limits.py");
 const CLAUDE_HOOK_ASSET: &str = include_str!("assets/claude/shepr-agent-state.sh");
 const CODEX_HOOK_INSTALL_NAME: &str = "shepr-codex-state.sh";
 const CODEX_HOOK_ASSET: &str = include_str!("assets/codex/shepr-agent-state.sh");

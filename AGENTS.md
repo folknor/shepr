@@ -161,7 +161,16 @@ the current pane owner must be the only recognised agent between the socket
 peer and the pane root, inclusive. A change of tenure invalidates in-flight
 reports even when the same process regains ownership. Every hook does
 nothing when `HRAFNAR_WORKER_RUN` is nonempty: hrafnar sets it on every harness
-run, and a worker is never its pane's agent. Dev servers install none
+run, and a worker is never its pane's agent.
+
+Claude's silent status command is installed only into an absent statusLine.
+It sends only the pane and source and numeric limits. Require the same
+sole Claude owner and tenure, reject workers and conflicting logins, and
+match its exec token to the meter's external generation on this host only.
+Never send a credential-derived value to a client or another host. Saved
+login figures come only from HTTP. Never prompt to measure usage. Keep
+each reply window's age and reset. Inactive limits belong only in details.
+Dev servers install none
 and rely on screen detection, so dev panes have no reported session ids,
 hook-only states or agent resume. Drive uses inline Python for
 Claude Stop (process-local in dev) and Codex notify (both profiles). A drive offer

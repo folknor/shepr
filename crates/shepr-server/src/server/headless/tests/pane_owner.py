@@ -50,6 +50,23 @@ def stop(reply, text, origin):
     raise AssertionError("no probe evidence")
 
 
+if name == "claude" and len(sys.argv) == 1:
+    child = dict(os.environ, CLAUDE_PID=str(os.getpid()))
+    child.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    for overrides in ({}, {"HRAFNAR_WORKER_RUN": "1"}, {"CLAUDE_PID": "1"}):
+        subprocess.run(["/usr/bin/python3", "-I", "-c", r"""
+import json, os, socket
+with socket.socket(socket.AF_UNIX) as api:
+    api.connect(os.environ["SHEPR_SOCKET_PATH"])
+    params = dict(pane_id=os.environ["SHEPR_PANE_ID"], source="shepr:claude",
+                  seven_day=dict(used_percentage=95, resets_at=1798614000))
+    api.sendall((json.dumps(dict(id="limits",method="pane.claude_limits", params=params)) + "\n").encode())
+    api.recv(1024)
+"""], env=dict(child, **overrides), check=True)
+    time.sleep(15)
+    sys.exit()
+
+
 if name == "codex" and len(sys.argv) == 1:
     assert "result" in report("", "codex", agent_session_id="thread", state="working", seq=time.monotonic_ns())
     time.sleep(15)

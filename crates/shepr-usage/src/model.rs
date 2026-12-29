@@ -134,7 +134,7 @@ pub struct ClaudeLimit {
     /// Percent used; `None` when missing or invalid, never zero by default.
     pub used_percent: Option<f64>,
     pub resets_at: Option<SystemTime>,
-    /// `is_active` as reported; its meaning is unverified.
+    /// Provider semantics are unverified. By owner choice, false means details only.
     pub is_active: Option<bool>,
     /// Filled from a legacy top-level block because `limits[]` lacked it.
     pub legacy: bool,
