@@ -49,7 +49,19 @@ function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolea
     const socket = net.createConnection(socketPath!);
     socket.on("error", () => finish(false));
     socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-    socket.on("data", () => finish(true));
+    let reply = "";
+    socket.on("data", (chunk) => {
+      reply += chunk;
+      if (reply.length > 4096) return finish(false);
+      const end = reply.indexOf("\n");
+      if (end < 0) return;
+      try {
+        const answer = JSON.parse(reply.slice(0, end));
+        finish(answer.id === request.id && answer.result?.type === "ok" && !answer.error);
+      } catch {
+        finish(false);
+      }
+    });
     socket.on("end", () => finish(false));
     timeout = setTimeout(() => finish(false), timeoutMs);
     timeout.unref?.();

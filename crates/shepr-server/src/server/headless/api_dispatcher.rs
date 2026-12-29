@@ -53,7 +53,7 @@ impl super::HeadlessServer {
                     );
                 }
                 server.refresh_app_clock();
-                changed |= server.finish_api_request(request, &reply, evidence);
+                changed |= server.finish_api_request(request, &reply, evidence.as_ref());
                 if changed {
                     server.mark_view_changed();
                 }

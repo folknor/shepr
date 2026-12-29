@@ -9,8 +9,6 @@ pub mod ownership;
 pub mod pane_owner;
 mod title_activity;
 
-pub use limits::PARKED_START_LIFETIME;
-
 use shepr_agent::{
     AGENT_EXECUTABLE_SUFFIXES, Agent, AgentState, normalized_agent_lookup_name, parse_agent_label,
 };

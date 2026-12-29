@@ -181,12 +181,6 @@ fn unapplied_hook_report_text(report: &UnappliedHookReport) -> String {
         UnappliedHookOutcome::Parked {
             awaiting: ParkedHookAwaiting::SessionStart,
         } => "parked awaiting a session start".to_owned(),
-        UnappliedHookOutcome::Parked {
-            awaiting: ParkedHookAwaiting::Process { expires_in_ms },
-        } => format!(
-            "parked awaiting process evidence (expires in {:.1}s)",
-            seconds(expires_in_ms)
-        ),
         UnappliedHookOutcome::Rejected { reason } => format!("rejected ({reason})"),
     };
     let kind = match report.report {
@@ -503,14 +497,9 @@ mod tests {
         };
         report.seq = None;
         report.session_ref = None;
-        report.outcome = UnappliedHookOutcome::Parked {
-            awaiting: ParkedHookAwaiting::Process {
-                expires_in_ms: 41_000,
-            },
-        };
         assert_eq!(
             unapplied_hook_report_text(&report),
-            "parked awaiting process evidence (expires in 41.0s): session start (startup) \
+            "rejected (out_of_order): session start (startup) \
              from shepr:codex, 3.2s ago"
         );
     }

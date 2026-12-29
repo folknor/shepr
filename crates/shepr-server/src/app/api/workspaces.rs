@@ -345,7 +345,7 @@ mod tests {
         assert!(app.terminal_runtimes.get(&pane_id).is_some());
 
         let public_id = app.state.pane(pane_id).expect("live pane").public_id();
-        app.handle_pane_report_agent_session(shepr_api::schema::PaneReportAgentSessionParams {
+        app.test_report_session(shepr_api::schema::PaneReportAgentSessionParams {
             pane_id: public_id.to_string(),
             source: "shepr:claude".into(),
             seq: Some(1),

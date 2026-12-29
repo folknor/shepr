@@ -1,6 +1,5 @@
 //! A test seam: an [`App`] holding one pane, driven only through the report
-//! handlers the API dispatches `pane.report_agent` and
-//! `pane.report_agent_session` to.
+//! handlers for attributed state and session reports.
 //!
 //! Test-only. The agent integration contract test replays whole hook requests
 //! through the real handlers rather than a copy of their dispatch. The `App`
@@ -9,7 +8,7 @@
 //! state.
 
 // This harness intentionally exercises App's real API dispatch. Ownership's
-// pure transition tests live in shepr-agent; this seam covers server wiring.
+// pure transition tests live in shepr-detect; this seam covers server wiring.
 
 use std::path::Path;
 
@@ -64,9 +63,19 @@ impl AgentReportHarness {
         let root_path = shepr_core::absolute_path::AbsolutePath::new(root)
             .map_err(|_| "test root is not absolute".to_owned())?;
         let mut terminal = TerminalState::new(root_path.clone());
-        terminal
-            .ownership_mut()
-            .set_detected_agent_process_at(agent, at.monotonic);
+        terminal.observe_owner(shepr_mux::pane::OwnerObservation {
+            runtime: shepr_mux::events::RuntimeGeneration::alloc(),
+            revision: 1,
+            tenure: 1,
+            observed_at: at.monotonic,
+            owner: Some(shepr_detect::pane_owner::AgentProcess {
+                agent,
+                process: shepr_platform::ProcessInstance {
+                    pid: shepr_platform::Pid::new(42).expect("test pid"),
+                    start_ticks: 1,
+                },
+            }),
+        });
         app.test_state_mut()
             .test_push_workspace(Workspace::test_from_pane(
                 crate::test_support::next_fixture_workspace_id(),
@@ -104,13 +113,10 @@ impl AgentReportHarness {
     ) -> Result<(), ApiError> {
         self.app.set_clock(app_clock(at));
         match request.method {
-            Method::PaneReportAgent(params) => {
-                self.app.handle_pane_report_agent(params).map(|_| ())
+            Method::PaneReportAgent(params) => self.app.test_report_state(params).map(|_| ()),
+            Method::PaneReportAgentSession(params) => {
+                self.app.test_report_session(params).map(|_| ())
             }
-            Method::PaneReportAgentSession(params) => self
-                .app
-                .handle_pane_report_agent_session(params)
-                .map(|_| ()),
             method => Err(ApiError::new(
                 ApiErrorCode::InvalidRequest,
                 format!("expected an agent-report request, got {method:?}"),

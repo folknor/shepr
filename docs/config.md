@@ -885,7 +885,11 @@ shows the agent and its directory. Click **Resume** or press Enter in the
 focused pane to open its conversation. **Close pane** (Ctrl+Del) closes the pane
 and leaves the conversation on disk. If the session is unknown, Enter
 opens a **New shell** instead. Release servers learn session IDs from
-agent hooks. Dev servers do not install hooks.
+agent hooks. The server accepts state and session reports only when it can
+identify the pane owner as the only recognised agent on the reporting process's
+line back to the pane root. A nested agent cannot select its session this way.
+If the server cannot confirm ownership in time, the report is lost unless
+the hook retries. Dev servers do not install hooks.
 
 At startup a release server checks for each supported agent's config
 directory (the parent of the extension directory for extension loaders).

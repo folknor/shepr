@@ -33,12 +33,13 @@ const stateWaiters: Array<() => void> = [];
 let importCounter = 0;
 let holdConnections = false;
 let failConnections = false;
+let refuseSelection = false;
 const connections: Array<() => void> = [];
 
 mock.module("node:net", () => ({
   default: {
     createConnection(_path: string, onConnect: () => void) {
-      const handlers = new Map<string, () => void>();
+      const handlers = new Map<string, (chunk?: string) => void>();
       const client = {
         destroyed: false,
         write(input: string) {
@@ -49,17 +50,23 @@ mock.module("node:net", () => ({
             stateWaiters.shift()?.();
           }
           requestWaiters.shift()?.();
-          queueMicrotask(() => client.emit("data"));
+          const response = refuseSelection && request.method === "pane.report_agent_session"
+            ? { id: request.id, error: { code: "invalid_agent" } }
+            : { id: request.id, result: { type: "ok" } };
+          queueMicrotask(() => {
+            client.emit("data", "{");
+            client.emit("data", JSON.stringify(response).slice(1) + "\n");
+          });
         },
         setTimeout() {},
-        on(event: string, handler: () => void) {
+        on(event: string, handler: (chunk?: string) => void) {
           handlers.set(event, handler);
         },
         destroy() {
           client.destroyed = true;
         },
-        emit(event: string) {
-          handlers.get(event)?.();
+        emit(event: string, chunk?: string) {
+          handlers.get(event)?.(chunk);
         },
       };
       if (holdConnections) connections.push(onConnect);
@@ -78,6 +85,7 @@ beforeEach(() => {
   stateWaiters.length = 0;
   holdConnections = false;
   failConnections = false;
+  refuseSelection = false;
   connections.length = 0;
   process.env.SHEPR_BUILD_PROFILE = "release";
   process.env.SHEPR_ENV = "1";
@@ -816,6 +824,59 @@ test("V2 settles a connection that never completes", async () => {
   await advanceTimers(SOCKET_WAIT_MS);
   expect(connections.length).toBeGreaterThan(1);
   dispose();
+});
+
+test("V2 retries refused selections even after state was acknowledged", async () => {
+  refuseSelection = true;
+  const plugin = await loadPlugin();
+  const tui = v2Api();
+  activeDisposers.push(await plugin.setup(tui.api));
+  await flushReports();
+  for (const delay of SELECTION_RETRY_DELAYS_MS) {
+    await advanceTimers(delay + 2 * ROUTE_POLL_INTERVAL_MS);
+  }
+  expect(states().at(-1)).toBe("idle");
+  requests.length = 0;
+  refuseSelection = false;
+  await advanceTimers(RETRY_WAIT_MS + ROUTE_POLL_INTERVAL_MS);
+  expect(requests[0]).toMatchObject({ method: "pane.report_agent_session" });
+  expect(states()).toEqual(["idle"]);
+  requests.length = 0;
+  await advanceTimers(RETRY_WAIT_MS * 2);
+  expect(requests).toEqual([]);
+});
+
+test("V2 retains a failed final state across a route change between polls", async () => {
+  const plugin = await loadPlugin();
+  const tui = v2Api();
+  activeDisposers.push(await plugin.setup(tui.api));
+  await flushReports();
+  for (const delay of SELECTION_RETRY_DELAYS_MS) {
+    await advanceTimers(delay + 2 * ROUTE_POLL_INTERVAL_MS);
+  }
+  requests.length = 0;
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await flushReports();
+  holdConnections = true;
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await flushReports();
+  expect(connections).toHaveLength(1);
+  // Offset the retry timer from the route poll so neither trip home
+  // starts a new generation that would itself send the latest state.
+  await advanceTimers(ROUTE_POLL_INTERVAL_MS / 2);
+  tui.home();
+  connections.shift()?.();
+  await flushReports();
+  expect(states()).toEqual(["working"]);
+  holdConnections = false;
+  tui.select("a");
+  await advanceTimers(RETRY_WAIT_MS - 1);
+  tui.home();
+  await advanceTimers(1);
+  expect(states()).toEqual(["working"]);
+  tui.select("a");
+  await advanceTimers(RETRY_WAIT_MS + ROUTE_POLL_INTERVAL_MS);
+  expect(states()).toEqual(["working", "idle"]);
 });
 
 test("V2 resends the latest state after a failed delivery", async () => {

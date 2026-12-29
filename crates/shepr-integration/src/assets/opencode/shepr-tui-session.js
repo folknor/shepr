@@ -52,7 +52,7 @@ function seedSeq() {
 }
 
 // Delivers one report: a state report, or with no `state` the selection of
-// `sessionID` as the pane's session. Settles true once the server answers and
+// `sessionID` as the pane's session. Settles true on a matching success and
 // false when it did not, so the caller can retry.
 function requestOnce(sessionID, state, seq, isCurrent = () => true) {
   const { paneId, socketPath } = paneEndpoint();
@@ -95,7 +95,19 @@ function requestOnce(sessionID, state, seq, isCurrent = () => true) {
     // connecting still settles and cannot block later reports behind the queue.
     timer = setTimeout(() => settle(false), SOCKET_WAIT_MS);
     timer.unref?.();
-    client.on("data", () => settle(true));
+    let reply = "";
+    client.on("data", (chunk) => {
+      reply += chunk;
+      if (reply.length > 4096) return settle(false);
+      const end = reply.indexOf("\n");
+      if (end < 0) return;
+      try {
+        const answer = JSON.parse(reply.slice(0, end));
+        settle(answer.id === request.id && answer.result?.type === "ok" && !answer.error);
+      } catch {
+        settle(false);
+      }
+    });
     client.on("error", () => settle(false));
     client.on("end", () => settle(false));
     client.on("close", () => settle(false));
@@ -511,6 +523,7 @@ function setup(api) {
   const dispatch = publicationQueue();
   let retryIndex = 0;
   let nextSelectionAt = 0;
+  let selectionFailed = false;
   let state = STATE.idle;
   let retryTimer;
   const sessions = new Map();
@@ -542,8 +555,13 @@ function setup(api) {
     const revision = generation;
     const isCurrent = () => !disposed && revision === generation && !!sessionID && current() === sessionID;
     dispatch(revision, value === undefined, async () => {
-      if (!isCurrent()) return;
-      const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : nextReportSeq(), isCurrent);
+      const delivered = isCurrent() && await requestOnce(
+        sessionID, value, value === undefined ? undefined : nextReportSeq(), isCurrent,
+      );
+      // A transient route change can disappear before the next poll.
+      // Only a new generation or disposal cancels this delivery retry.
+      if (disposed || revision !== generation || !sessionID) return;
+      if (value === undefined) selectionFailed = !delivered;
       if (!delivered) scheduleStateRetry();
     });
   }
@@ -555,6 +573,8 @@ function setup(api) {
     if (disposed || retryTimer) return;
     retryTimer = setTimeout(() => {
       retryTimer = undefined;
+      // An acknowledged state can still be waiting for its selection.
+      if (selectionFailed) enqueue(undefined);
       publish();
     }, RETRY_WAIT_MS);
     retryTimer.unref?.();
@@ -622,6 +642,7 @@ function setup(api) {
       generation += 1;
       retryIndex = 0;
       nextSelectionAt = 0;
+      selectionFailed = false;
       blockers.clear();
       blockerChanges.clear();
       if (id) {

@@ -1602,14 +1602,15 @@ impl HeadlessServer {
         &mut self,
         request: shepr_api::schema::AppRequest,
         respond_to: &std::sync::mpsc::Sender<shepr_api::error::ApiResult>,
-        // Admission still uses the existing session and drive rules.
-        _evidence: Option<shepr_mux::pane::ReportEvidence>,
+        evidence: Option<&shepr_mux::pane::ReportEvidence>,
     ) -> bool {
         let request_id = request.id.clone();
         let method = request.method.traits().name;
         let mut changed = self.sync_pending_terminal_titles();
         let geometry = self.drive_start_geometry();
-        let outcome = self.app.handle_api_request_with_render(request, geometry);
+        let outcome = self
+            .app
+            .handle_api_request_with_render(request, geometry, evidence);
         changed |= outcome.view_changed;
         shepr_api::send_api_response(respond_to, &request_id, method, outcome.response);
 

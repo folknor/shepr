@@ -258,7 +258,6 @@ pub struct HookSessionPolicy {
     pub state_requires_session_ref: bool,
     pub state_requires_current_session: bool,
     pub unsequenced_selection: bool,
-    pub foreground_takeover: bool,
 }
 
 impl HookSessionPolicy {
@@ -268,23 +267,14 @@ impl HookSessionPolicy {
         state_requires_session_ref: false,
         state_requires_current_session: false,
         unsequenced_selection: false,
-        foreground_takeover: true,
     };
     // Claude's SessionStart sources are this list plus `startup`, and the
     // integration's hook matcher is built from it (shepr-integration's
     // `registration`), so the
     // sources Claude reports and the sources that replace stay one list.
-    // `startup` reports a new process, which may be a nested `claude` the
-    // pane's own agent runs, so it cannot replace a live session. The
-    // detector releases the previous session on exit or a changed identified
-    // process group before accepting replacement presence. A relaunch's
-    // startup that arrives before that process evidence is held by ownership
-    // (shepr-detect's `ReplacementStart`) and admitted once the detector
-    // reports the exit and the replacement within their windows; unconfirmed,
-    // it is lost rather than applied. The same holds for every agent that
-    // leaves `startup` out of its replacements. Every
-    // other source puts a different session id in the pane's
-    // own process: `--fork-session` and `/branch` switch the pane into the
+    // Startup can name the first session of a tenure. A subsequent
+    // startup cannot replace it. Other sources change the session in the
+    // pane process. Both `--fork-session` and `/branch` switch it into the
     // fork (Claude Code reported these as `resume` before it added `fork`).
     // The payload does not say which kind of fork it is: a `/fork` background
     // copy, which leaves the original in the pane, and a conversation moved to
@@ -297,9 +287,6 @@ impl HookSessionPolicy {
     // supervisor's own, so a `fork` that reaches this policy came from the
     // pane's own process. Panes scrub both variables, so a server started
     // from inside a background session does not silence its panes' hooks.
-    // A nested `claude -p --resume` reports `resume` and would replace the
-    // pane's session too. No hook asset reports for a worker hrafnar runs
-    // (`HRAFNAR_WORKER_RUN`). One started any other way is not recognised.
     const CLAUDE: Self = Self {
         replacement_starts: &[
             resume::AgentSessionStartSource::Resume,
@@ -320,11 +307,6 @@ impl HookSessionPolicy {
         state_requires_current_session: true,
         ..Self::DEFAULT
     };
-    // Kimi and Mastracode list `Startup` as a replacement without the nested
-    // process guard Codex, OMP and Claude have. A `kimi` or `mastracode` that
-    // one of these agents launched from inside the pane would replace the
-    // pane's root session. Accepted: neither agent is known to spawn itself,
-    // and a guard needs an environment marker neither one sets.
     const MASTRACODE: Self = Self {
         replacement_starts: &[resume::AgentSessionStartSource::Startup],
         state_requires_session_ref: true,
@@ -355,7 +337,6 @@ impl HookSessionPolicy {
             resume::AgentSessionStartSource::New,
             resume::AgentSessionStartSource::Load,
         ],
-        foreground_takeover: false,
         ..Self::DEFAULT
     };
     const OMP: Self = Self {

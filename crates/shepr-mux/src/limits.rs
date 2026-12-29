@@ -6,7 +6,6 @@ use std::time::Duration;
 // publication holds. crates/shepr-detect/src/limits.rs owns hook arbitration
 // windows and manifest complexity bounds; the bundled manifests own each agent's sampled
 // regions (top/bottom line depths), because those depend on its screen layout.
-// The parked-start window is coupled to this cadence by the assertion below.
 
 // Process probe scheduling: when the detector looks at the pane's process tree.
 
@@ -22,11 +21,6 @@ pub(crate) const PROCESS_RECHECK_IDENTIFIED: Duration = Duration::from_secs(5);
 /// Recheck cadence for an unidentified process after acquisition settles.
 /// This allows late-starting agents to be found without frequent /proc scans.
 pub(crate) const PROCESS_RECHECK_UNIDENTIFIED: Duration = Duration::from_secs(30);
-// A parked agent start must outlive several unidentified rechecks, so a
-// process the acquisition window missed is still attributed by a later probe.
-const _: () = assert!(
-    shepr_detect::PARKED_START_LIFETIME.as_secs() >= 4 * PROCESS_RECHECK_UNIDENTIFIED.as_secs()
-);
 
 /// Total fast-to-slow acquisition window after a pane starts.
 pub(crate) const PROCESS_ACQUISITION_WINDOW: Duration = Duration::from_secs(8);

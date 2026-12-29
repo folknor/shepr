@@ -151,18 +151,7 @@ pub enum UnappliedHookOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParkedHookAwaiting {
-    /// Held until a session start of its agent arrives. A parked state report
-    /// with no parked start waits here with no lifetime; process evidence
-    /// alone never promotes it.
     SessionStart,
-    /// Held until process evidence for its agent arrives, within the lifetime
-    /// of the parked start: a session start, or a state report riding one.
-    Process {
-        /// How long after the explain request the parked start it waits on
-        /// (its own, or the one it rides) expires, by the server's monotonic
-        /// clock; 0 once it has.
-        expires_in_ms: u64,
-    },
 }
 
 impl UnappliedHookReport {
@@ -198,13 +187,6 @@ impl UnappliedHookReport {
                 UnappliedHookDisposition::Parked(Awaiting::SessionStart) => {
                     UnappliedHookOutcome::Parked {
                         awaiting: ParkedHookAwaiting::SessionStart,
-                    }
-                }
-                UnappliedHookDisposition::Parked(Awaiting::Process { expires_at }) => {
-                    UnappliedHookOutcome::Parked {
-                        awaiting: ParkedHookAwaiting::Process {
-                            expires_in_ms: millis(expires_at.saturating_duration_since(now)),
-                        },
                     }
                 }
                 UnappliedHookDisposition::Rejected(reason) => {
@@ -423,39 +405,6 @@ mod tests {
             })
         );
 
-        let parked = UnappliedHookReport::from_ownership(
-            &unapplied(
-                shepr_detect::ownership::HookReportKind::SessionStart(
-                    shepr_agent::resume::ReportedSessionStart::Known(
-                        shepr_agent::resume::AgentSessionStartSource::Startup,
-                    ),
-                ),
-                shepr_detect::ownership::UnappliedHookDisposition::Parked(
-                    shepr_detect::ownership::ParkedHookAwaiting::Process {
-                        expires_at: received + std::time::Duration::from_millis(45_000),
-                    },
-                ),
-                received,
-            ),
-            now,
-        );
-        let json = serde_json::to_value(&parked).expect("encode report");
-        assert_eq!(
-            json["report"],
-            serde_json::json!({ "kind": "session_start", "start_source": "startup" })
-        );
-        assert_eq!(
-            json["outcome"],
-            serde_json::json!({
-                "kind": "parked",
-                "awaiting": { "kind": "process", "expires_in_ms": 43_500 },
-            })
-        );
-        assert_eq!(
-            serde_json::from_value::<UnappliedHookReport>(json).expect("decode report"),
-            parked
-        );
-
         let awaiting_start = UnappliedHookReport::from_ownership(
             &unapplied(
                 shepr_detect::ownership::HookReportKind::State(AgentState::Working),
@@ -473,25 +422,13 @@ mod tests {
                 "awaiting": { "kind": "session_start" },
             })
         );
-        // Only a process wait has a lifetime, and it cannot be read without one.
-        assert!(
-            serde_json::from_value::<UnappliedHookOutcome>(serde_json::json!({
-                "kind": "parked",
-                "awaiting": { "kind": "process" },
-            }))
-            .is_err(),
-            "a process wait needs its expiry"
-        );
-
         let omitted = UnappliedHookReport::from_ownership(
             &unapplied(
                 shepr_detect::ownership::HookReportKind::SessionStart(
                     shepr_agent::resume::ReportedSessionStart::Omitted,
                 ),
-                shepr_detect::ownership::UnappliedHookDisposition::Parked(
-                    shepr_detect::ownership::ParkedHookAwaiting::Process {
-                        expires_at: received,
-                    },
+                shepr_detect::ownership::UnappliedHookDisposition::Rejected(
+                    HookRejection::MissingSession,
                 ),
                 received,
             ),
@@ -501,14 +438,6 @@ mod tests {
             omitted.report,
             UnappliedHookReportKind::SessionStart { start_source: None }
         );
-        // A start already past its expiry when read counts down no further.
-        assert_eq!(
-            omitted.outcome,
-            UnappliedHookOutcome::Parked {
-                awaiting: ParkedHookAwaiting::Process { expires_in_ms: 0 },
-            }
-        );
-
         let explain = hook_explanation(
             "codex",
             AgentState::Working,

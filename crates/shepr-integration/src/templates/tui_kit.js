@@ -34,7 +34,7 @@ function seedSeq() {
 }
 
 // Delivers one report: a state report, or with no `state` the selection of
-// `sessionID` as the pane's session. Settles true once the server answers and
+// `sessionID` as the pane's session. Settles true on a matching success and
 // false when it did not, so the caller can retry.
 function requestOnce(sessionID, state, seq, isCurrent = () => true) {
   const { paneId, socketPath } = paneEndpoint();
@@ -77,7 +77,19 @@ function requestOnce(sessionID, state, seq, isCurrent = () => true) {
     // connecting still settles and cannot block later reports behind the queue.
     timer = setTimeout(() => settle(false), SOCKET_WAIT_MS);
     timer.unref?.();
-    client.on("data", () => settle(true));
+    let reply = "";
+    client.on("data", (chunk) => {
+      reply += chunk;
+      if (reply.length > 4096) return settle(false);
+      const end = reply.indexOf("\n");
+      if (end < 0) return;
+      try {
+        const answer = JSON.parse(reply.slice(0, end));
+        settle(answer.id === request.id && answer.result?.type === "ok" && !answer.error);
+      } catch {
+        settle(false);
+      }
+    });
     client.on("error", () => settle(false));
     client.on("end", () => settle(false));
     client.on("close", () => settle(false));

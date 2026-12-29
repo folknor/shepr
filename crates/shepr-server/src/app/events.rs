@@ -647,13 +647,6 @@ impl App {
         .enveloped(pane_id, runtime)
     }
 
-    pub(crate) fn test_owner_exit(&mut self, pane_id: PaneId, agent: Agent, now: Instant) {
-        for (owner, tenure) in [(Some(agent), 1), (None, 2)] {
-            let event = self.test_owner_event(pane_id, owner, tenure, now);
-            self.handle_internal_event(event);
-        }
-    }
-
     /// The death of `pane_id` as its current test runtime reports it. Panics
     /// if the pane has no runtime.
     pub(crate) fn test_pane_death(
@@ -885,16 +878,15 @@ mod runtime_generation_tests {
         )
         .expect("official identity");
         let now = app.clock.now;
-        let terminal = app.state.terminal_mut(pane_id);
-        terminal
+        app.insert_idle_test_runtime(pane_id);
+        let event = app.test_owner_event(pane_id, Some(Agent::Codex), 1, now);
+        app.handle_internal_event(event);
+        app.state
+            .terminal_mut(pane_id)
             .ownership_mut()
             .set_persisted_agent_session(session.clone());
-        terminal
-            .ownership_mut()
-            .set_detected_agent_process_at(shepr_agent::Agent::Codex, now);
-        let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(20, 5, b"");
-        app.insert_test_runtime(pane_id, runtime);
-        app.test_owner_exit(pane_id, Agent::Codex, now);
+        let event = app.test_owner_event(pane_id, None, 2, now);
+        app.handle_internal_event(event);
         // The agent is released at once ...
         assert_eq!(
             app.state

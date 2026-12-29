@@ -98,7 +98,11 @@ function configureIntegrationEnvironment(recordingSocketPath: string) {
   process.env.SHEPR_PANE_ID = "test:p1";
 }
 
-async function startRecordingServer(name: string): Promise<unknown[]> {
+function successReply(input: string) {
+  return JSON.stringify({ id: JSON.parse(input).id, result: { type: "ok" } }) + "\n";
+}
+
+async function startRecordingServer(name: string, refuseFirst = false): Promise<unknown[]> {
   const directory = await createAssetScratchDir(name);
   activeScratchDirs.push(directory);
   const recordingSocketPath = join(directory, "s.sock");
@@ -117,7 +121,11 @@ async function startRecordingServer(name: string): Promise<unknown[]> {
       }
       requests.push(JSON.parse(input.slice(0, newline)));
       signalProgress();
-      socket.end("{}\n");
+      if (refuseFirst && requests.length === 1) {
+        socket.end(JSON.stringify({ id: JSON.parse(input).id, error: { code: "invalid_agent" } }) + "\n");
+      } else {
+        socket.end(successReply(input));
+      }
     });
   });
   server = recordingServer;
@@ -265,6 +273,18 @@ test("OMP ignores nested sessions launched inside another OMP shell", async () =
   ));
 });
 
+test("Pi retries a refused selection before sending state", async () => {
+  const requests = await startRecordingServer("pi-refusal", true);
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/shepr-agent-state.ts");
+  install(pi);
+  await handlers.get("session_start")?.({ reason: "startup" }, piContext(() => true));
+  await waitFor(() => requests.length >= 3);
+  expect(requests[0]).toMatchObject({ method: "pane.report_agent_session" });
+  expect(requests[1]).toEqual(requests[0]);
+  expect(requests[2]).toMatchObject({ method: "pane.report_agent" });
+});
+
 test("Pi reports idle only after the agent settles", async () => {
   const requests = await startRecordingServer("pi-settled");
   const { handlers, pi } = createExtensionHarness();
@@ -384,11 +404,11 @@ test("Pi reports the session before state and does not refresh it on agent start
       const request = JSON.parse(input.slice(0, newline));
       requests.push(request);
       if (isRecord(request) && request.method === "pane.report_agent_session") {
-        acknowledgeSessionReport = () => socket.end("{}\n");
+        acknowledgeSessionReport = () => socket.end(successReply(input));
         signalProgress();
         return;
       }
-      socket.end("{}\n");
+      socket.end(successReply(input));
       signalProgress();
     });
   });
@@ -485,7 +505,7 @@ async function startDroppedFirstResponseServer(name: string) {
       }
       deliveredRequests.push(request);
       signalProgress();
-      socket.end("{}\n");
+      socket.end(successReply(input));
     });
   });
   server = recordingServer;

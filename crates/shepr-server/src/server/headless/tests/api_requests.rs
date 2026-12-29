@@ -79,7 +79,7 @@ async fn report_completion_reconciles_the_watch_even_after_the_queue_spent_the_b
             .expect("applied");
         assert_eq!(published.runtime, applied.runtime);
         assert!(applied.revision >= published.revision);
-        assert!(answer.await.expect("client").is_ok());
+        assert!(answer.await.expect("client").is_err());
     }
     shutdown_test_runtimes(&mut server);
 }

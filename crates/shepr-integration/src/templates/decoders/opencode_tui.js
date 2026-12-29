@@ -408,6 +408,7 @@ function setup(api) {
   const dispatch = publicationQueue();
   let retryIndex = 0;
   let nextSelectionAt = 0;
+  let selectionFailed = false;
   let state = STATE.idle;
   let retryTimer;
   const sessions = new Map();
@@ -439,8 +440,13 @@ function setup(api) {
     const revision = generation;
     const isCurrent = () => !disposed && revision === generation && !!sessionID && current() === sessionID;
     dispatch(revision, value === undefined, async () => {
-      if (!isCurrent()) return;
-      const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : nextReportSeq(), isCurrent);
+      const delivered = isCurrent() && await requestOnce(
+        sessionID, value, value === undefined ? undefined : nextReportSeq(), isCurrent,
+      );
+      // A transient route change can disappear before the next poll.
+      // Only a new generation or disposal cancels this delivery retry.
+      if (disposed || revision !== generation || !sessionID) return;
+      if (value === undefined) selectionFailed = !delivered;
       if (!delivered) scheduleStateRetry();
     });
   }
@@ -452,6 +458,8 @@ function setup(api) {
     if (disposed || retryTimer) return;
     retryTimer = setTimeout(() => {
       retryTimer = undefined;
+      // An acknowledged state can still be waiting for its selection.
+      if (selectionFailed) enqueue(undefined);
       publish();
     }, RETRY_WAIT_MS);
     retryTimer.unref?.();
@@ -519,6 +527,7 @@ function setup(api) {
       generation += 1;
       retryIndex = 0;
       nextSelectionAt = 0;
+      selectionFailed = false;
       blockers.clear();
       blockerChanges.clear();
       if (id) {

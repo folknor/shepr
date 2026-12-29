@@ -78,8 +78,8 @@ impl App {
         let now = self.clock.now;
         let last_unapplied_hook_report = terminal
             .ownership()
-            .last_unapplied_hook_report(now)
-            .map(|report| UnappliedHookReport::from_ownership(&report, now));
+            .last_unapplied_hook_report()
+            .map(|report| UnappliedHookReport::from_ownership(report, now));
         let ownership = terminal.ownership();
         let owner = ownership.state_owner();
         let Some(agent) = ownership.effective_agent().or(ownership.detected_agent()) else {

@@ -83,9 +83,10 @@ impl App {
         &mut self,
         request: shepr_api::schema::AppRequest,
         start_geometry: super::SpawnGeometry,
+        evidence: Option<&shepr_mux::pane::ReportEvidence>,
     ) -> Outcome {
         let (response, view_changed) = self.observe_projection_change(|app| {
-            app.handle_api_request_after_internal_events_drained(request, start_geometry)
+            app.handle_api_request_after_internal_events_drained(request, start_geometry, evidence)
         });
         Outcome {
             response,
@@ -97,6 +98,7 @@ impl App {
         &mut self,
         request: shepr_api::schema::AppRequest,
         start_geometry: super::SpawnGeometry,
+        evidence: Option<&shepr_mux::pane::ReportEvidence>,
     ) -> ApiResult {
         use shepr_api::schema::AppMethod;
 
@@ -113,9 +115,9 @@ impl App {
             AppMethod::ServerSummary(_) => Ok(self.server_summary()),
             AppMethod::DetectCapture(target) => self.handle_detect_capture(&target),
             AppMethod::DetectExplain(target) => self.handle_detect_explain(&target),
-            AppMethod::PaneReportAgent(params) => self.handle_pane_report_agent(params),
+            AppMethod::PaneReportAgent(params) => self.handle_pane_report_agent(params, evidence),
             AppMethod::PaneReportAgentSession(params) => {
-                self.handle_pane_report_agent_session(params)
+                self.handle_pane_report_agent_session(params, evidence)
             }
         }
     }
@@ -255,6 +257,7 @@ impl App {
             self.handle_api_request_after_internal_events_drained(
                 request,
                 self.headless_spawn_geometry(),
+                None,
             ),
         )
     }
@@ -505,11 +508,11 @@ mod tests {
         let workspace = shepr_mux::workspace::Workspace::test_new("stale-agent-exit");
         let pane_id = workspace.tree().root();
         app.state.test_set_workspaces(vec![workspace]);
-        let terminal = app.state.terminal_mut(pane_id);
-        terminal.set_detected_state(Some(Agent::Codex), AgentState::Working);
-        // The detector drops an observation older than the last one it took,
-        // so the probe is stamped after the detection seeded above.
+        app.insert_idle_test_runtime(pane_id);
         let observed_at = std::time::Instant::now();
+        let event = app.test_owner_event(pane_id, Some(Agent::Codex), 1, observed_at);
+        app.handle_internal_event(event);
+        let terminal = app.state.terminal_mut(pane_id);
         terminal
             .ownership_mut()
             .set_hook_report_at(
@@ -526,8 +529,8 @@ mod tests {
 
         // An official hook's state does not outlive its process: the exit
         // releases it at once, even though the report came after the probe.
-        app.insert_idle_test_runtime(pane_id);
-        app.test_owner_exit(pane_id, Agent::Codex, observed_at);
+        let event = app.test_owner_event(pane_id, None, 2, observed_at);
+        app.handle_internal_event(event);
 
         let terminal = app.state.terminal(pane_id).expect("test precondition");
         assert_eq!(terminal.ownership().state(), AgentState::Idle);

@@ -1,28 +1,10 @@
 use super::schedule::{ProbeFinding, ProbeScheduleDecision};
 use super::state::{DetectorState, TickContext};
-use crate::limits::{
-    AGENT_STARTUP_GRACE_WINDOW, PROCESS_ACQUISITION_FAST_RECHECK, PROCESS_RECHECK_ACTIVE_AGENT,
-    PROCESS_RECHECK_IDENTIFIED, PROCESS_RECHECK_NO_AGENT,
-};
+use crate::limits::AGENT_STARTUP_GRACE_WINDOW;
 use crate::pane::{OwnerObservation, owner::ProbeResult};
 use shepr_agent::Agent;
 use shepr_detect::Detection;
 use shepr_platform::Pgid;
-
-// A relaunch's session start can reach the server before the probe that sees
-// the new process group. Ownership holds such a start until this module
-// reports the old process's exit and then the replacement's presence, each
-// within a window of the one before.
-// Loss opens acquisition even within one group. Allow one tick of
-// scheduling slack beyond the fast recheck.
-const _: () = assert!(
-    shepr_detect::ownership::REPLACEMENT_START_EXIT_WINDOW.as_millis()
-        >= PROCESS_RECHECK_IDENTIFIED.as_millis() + PROCESS_RECHECK_ACTIVE_AGENT.as_millis()
-);
-const _: () = assert!(
-    shepr_detect::ownership::REPLACEMENT_START_PRESENCE_GAP.as_millis()
-        >= PROCESS_ACQUISITION_FAST_RECHECK.as_millis() + PROCESS_RECHECK_NO_AGENT.as_millis()
-);
 
 pub(in crate::pane) struct AgentProcessChange {
     pub(in crate::pane) previous_agent: Option<Agent>,

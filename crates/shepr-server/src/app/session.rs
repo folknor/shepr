@@ -2114,7 +2114,7 @@ mod tests {
         }
 
         fn release_agent(app: &mut App, pane_id: shepr_core::layout::PaneId) {
-            app.test_owner_exit(pane_id, Agent::Claude, app.clock.now);
+            app.handle_internal_event(app.test_owner_event(pane_id, None, 2, app.clock.now));
         }
 
         #[test]
@@ -2371,12 +2371,10 @@ mod tests {
                 AgentSessionRef::id("group-killed").expect("session id"),
             )
             .expect("official session");
-            let now = app.clock.now;
-            let terminal = app.state.terminal_mut(pane_id);
-            terminal
-                .ownership_mut()
-                .set_detected_agent_process_at(Agent::Claude, now);
-            terminal
+            let owner = app.test_owner_event(pane_id, Some(Agent::Claude), 1, app.clock.now);
+            app.handle_internal_event(owner);
+            app.state
+                .terminal_mut(pane_id)
                 .ownership_mut()
                 .set_persisted_agent_session(session.clone());
             (app, pane_id, session)

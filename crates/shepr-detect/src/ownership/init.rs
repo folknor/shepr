@@ -11,12 +11,11 @@ impl AgentOwnership {
             hook_authority: None,
             restore_seed: None,
             persisted_agent_session: None,
-            hook_sources: HashMap::new(),
+            history: HookHistory::default(),
             state: AgentState::Unknown,
             last_agent_state_change_seq: None,
             process_evidence: AgentProcessEvidence::default(),
             checkpoint_candidate: None,
-            replacement_start: None,
             last_unapplied_hook_report: None,
             pane_ended: false,
         }

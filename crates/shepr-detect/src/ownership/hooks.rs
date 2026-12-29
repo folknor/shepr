@@ -82,60 +82,14 @@ impl AgentOwnership {
         outcome
     }
 
-    /// The last parked or rejected report, while no later report from its
-    /// source has applied, as it stands at `now` on the server's monotonic
-    /// clock.
-    ///
-    /// A parked record is judged here against what its source still holds
-    /// (`HookSourceState::parked_awaiting`), not against the outcome it was
-    /// admitted with. Several transitions drop a parked report or start
-    /// without touching the record: a process exit consumes both, a start for
-    /// another session discards a report for a different one, and a parked
-    /// start's expiry is only applied when process evidence for its agent
-    /// arrives. Each of those leaves the record reading as gone here, exactly
-    /// as the source now stands, so a report that can no longer be promoted
-    /// is never shown as parked. A start held for a relaunch
-    /// (`ReplacementStart`) lives beside the source record rather than in it,
-    /// and is judged against that hold and its deadline the same way.
-    pub fn last_unapplied_hook_report(&self, now: Instant) -> Option<UnappliedHookReport> {
-        let last = self.last_unapplied_hook_report.as_ref()?;
-        let held = self.replacement_start.as_ref().filter(|held| {
-            matches!(last.kind, HookReportKind::SessionStart(_))
-                && held.origin.source() == last.origin.source()
-                && held.seq == last.seq
-                && last.session_ref.as_ref() == Some(held.session.session_ref())
-        });
-        let disposition = match (last.rejection, held) {
-            (Some(reason), _) => UnappliedHookDisposition::Rejected(reason),
-            // A held relaunch start awaits the detector's exit, then the
-            // replacement's presence, each by its own deadline.
-            (None, Some(held)) => {
-                let expires_at = held.deadline();
-                if now > expires_at {
-                    return None;
-                }
-                UnappliedHookDisposition::Parked(ParkedHookAwaiting::Process { expires_at })
-            }
-            (None, None) => UnappliedHookDisposition::Parked(
-                self.hook_sources
-                    .get(last.origin.source())?
-                    .parked_awaiting(last.kind, last.seq, last.session_ref.as_ref(), now)?,
-            ),
-        };
-        Some(UnappliedHookReport {
-            origin: last.origin,
-            kind: last.kind,
-            seq: last.seq,
-            session_ref: last.session_ref.clone(),
-            received: last.received,
-            disposition,
-        })
+    pub fn last_unapplied_hook_report(&self) -> Option<&UnappliedHookReport> {
+        self.last_unapplied_hook_report.as_ref()
     }
 
     /// An unapplied outcome replaces the record; an applied one clears a
     /// record of the same source, whose report the new one supersedes.
     fn record_hook_outcome(&mut self, report: UnappliedHookReportDraft, outcome: &HookOutcome) {
-        let rejection = match outcome {
+        let disposition = match outcome {
             HookOutcome::Applied(_) => {
                 if self
                     .last_unapplied_hook_report
@@ -146,26 +100,27 @@ impl AgentOwnership {
                 }
                 return;
             }
-            HookOutcome::Parked => None,
-            HookOutcome::Rejected(reason) => Some(*reason),
+            HookOutcome::Parked => {
+                UnappliedHookDisposition::Parked(ParkedHookAwaiting::SessionStart)
+            }
+            HookOutcome::Rejected(reason) => UnappliedHookDisposition::Rejected(*reason),
         };
-        self.last_unapplied_hook_report = Some(UnappliedHookRecord {
+        self.last_unapplied_hook_report = Some(UnappliedHookReport {
             origin: report.origin,
             kind: report.kind,
             seq: report.seq,
             session_ref: report.session_ref,
             received: report.received,
-            rejection,
+            disposition,
         });
     }
 
-    /// Process evidence promoted a parked report or start of `source`: the
-    /// parked record it left is resolved.
-    pub(super) fn resolve_parked_hook_report(&mut self, source: &shepr_agent::AgentSource) {
+    pub(super) fn reset_history(&mut self) {
+        self.history = HookHistory::default();
         if self
             .last_unapplied_hook_report
             .as_ref()
-            .is_some_and(|last| last.rejection.is_none() && last.origin.source() == source)
+            .is_some_and(|last| matches!(last.disposition, UnappliedHookDisposition::Parked(_)))
         {
             self.last_unapplied_hook_report = None;
         }

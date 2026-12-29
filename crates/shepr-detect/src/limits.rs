@@ -65,30 +65,6 @@ pub(crate) const MAX_REGION_LINE_COUNT: usize = u16::MAX as usize;
 /// the same way; this threshold covers a step the clock has since caught up
 /// on.
 pub(crate) const HOOK_SEQUENCE_REANCHOR_AFTER: Duration = Duration::from_secs(5);
-/// How long a parked hook start stays available to attribute a process.
-///
-/// The mux rechecks an unidentified process on a fixed interval, including
-/// when the foreground group remains unchanged, and its limits assert that
-/// this attribution window spans several such intervals: room for scheduling
-/// delay without keeping an identity available indefinitely for an
-/// unrelated future process. No PID is supplied by either input, so this bounds
-/// temporal attribution rather than proving identity. Both ends are monotonic
-/// `Instant`s, so a wall-clock step cannot expire or extend a start.
-pub const PARKED_START_LIFETIME: Duration = Duration::from_secs(120);
-/// How long after a start held for a relaunch arrives (ownership's
-/// `ReplacementStart`) the detector may report the exit of the process it was
-/// refused against. A changed foreground group normally triggers the next
-/// probe. Within a group we wait for the identified-process recheck, and
-/// the mux asserts that this window covers that recheck and one tick. Longer
-/// widens the time in which a nested run's startup, followed by the user
-/// quitting and relaunching the agent, can win over the relaunch's own.
-pub const REPLACEMENT_START_EXIT_WINDOW: Duration = Duration::from_secs(6);
-/// How soon after that exit the replacement process's presence must be
-/// observed for the held start to be admitted. One probe can see both. If the successor
-/// has yet to appear, the gap covers a fast recheck plus one tick. A
-/// relaunch typed at the shell takes longer than this, and its own startup
-/// then arrives after the exit, where it needs no hold.
-pub const REPLACEMENT_START_PRESENCE_GAP: Duration = Duration::from_secs(2);
 /// Maximum stale lifecycle sessions remembered per hook source, bounding
 /// deduplication memory while retaining recent reports.
 pub(crate) const MAX_STALE_FULL_LIFECYCLE_HOOK_SESSIONS_PER_SOURCE: usize = 64;

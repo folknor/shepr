@@ -1026,8 +1026,7 @@ exec(sys.argv.pop(1))
                 "session_start_source": start, "seq": seq,
             }))
             .expect("hook report");
-            app.handle_pane_report_agent_session(report)
-                .expect("reported");
+            app.test_report_session(report).expect("reported");
             assert_eq!(
                 app.drive_identity(pane),
                 Some((Agent::Codex, id.to_owned()))
@@ -1062,8 +1061,7 @@ exec(sys.argv.pop(1))
             "session_start_source": "startup", "seq": 1,
         }))
         .expect("hook report");
-        app.handle_pane_report_agent_session(report)
-            .expect("reported");
+        app.test_report_session(report).expect("reported");
         assert_eq!(
             app.drive_identity(pane),
             Some((Agent::Claude, "by-hand".to_owned()))
@@ -1113,8 +1111,7 @@ exec(sys.argv.pop(1))
             "session_start_source": "startup", "seq": 1,
         }))
         .expect("hook report");
-        app.handle_pane_report_agent_session(report)
-            .expect("reported");
+        app.test_report_session(report).expect("reported");
         assert_eq!(
             app.drive_identity(pane).map(|(agent, _)| agent),
             Some(Agent::Codex)

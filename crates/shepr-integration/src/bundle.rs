@@ -594,7 +594,7 @@ fn hook_assets_share_one_envelope() {
     let allowed_timers = [
         "setTimeout(() => {\n      idleTimer = undefined;\n      publishState();\n    }, idleDebounceMs)",
         "setTimeout(() => {\n      retryTimer = undefined;\n      retryHoldActive = false;\n      failureBlocked = true;\n      publishState();\n    }, retryGraceMs)",
-        "setTimeout(() => {\n      retryTimer = undefined;\n      publish();\n    }, RETRY_WAIT_MS)",
+        "setTimeout(() => {\n      retryTimer = undefined;\n      // An acknowledged state can still be waiting for its selection.\n      if (selectionFailed) enqueue(undefined);\n      publish();\n    }, RETRY_WAIT_MS)",
         "setInterval(syncSelection, ROUTE_POLL_INTERVAL_MS)",
     ];
     let timer_call =

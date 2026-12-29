@@ -31,103 +31,65 @@ impl AgentOwnership {
         {
             return HookOutcome::Rejected(HookRejection::InvalidSession);
         }
-        let source = *origin.source();
-        // Codex turn reports carry the id of the session they belong to. One
-        // for another session than the current one (a late Stop from a session
-        // that /new or /resume replaced) must not overwrite this session's state.
-        if policy.state_requires_current_session
-            && let Some(incoming) = session_ref.as_ref()
-            && self
-                .current_session_identity_for_persistence()
-                .is_some_and(|current| origin.owns(&current) && current.session_ref() != incoming)
-        {
+
+        if let Err(reason) = self.check_origin(&origin) {
+            return HookOutcome::Rejected(reason);
+        }
+        let previous_session = self.current_session_identity_for_persistence();
+        let current = previous_session
+            .as_ref()
+            .map(shepr_agent::resume::PersistedAgentSession::session_ref);
+        let session_ref = session_ref.or_else(|| current.cloned());
+        let differs = current.is_some() && current != session_ref.as_ref();
+        if policy.state_requires_current_session && differs {
             return HookOutcome::Rejected(HookRejection::ReplacedSession);
         }
-        // Partial-state hooks have no process identity: after an exit a late
-        // turn report from the old process is indistinguishable from an early
-        // report by its successor. Keep the exit guard until detector presence
-        // confirms the replacement. Process-group tracking closes the missed
-        // relaunch case, but cannot replay a report already refused here.
-        if !origin.is_full_lifecycle()
-            && self
-                .process_evidence
-                .exit()
-                .is_some_and(|exit| origin.agent() == exit.agent)
-        {
-            return HookOutcome::Rejected(HookRejection::ProcessExited);
-        }
-        if self.origin_conflicts_with_detected_agent(&origin) {
-            return HookOutcome::Rejected(HookRejection::DetectedAgentConflict);
-        }
-        let owner_conflicts = self.current_session_owner_conflicts(&origin);
-        let foreground_takeover_allowed = owner_conflicts
-            && self.foreground_agent_confirms_hook_authority_takeover(&origin, &session_ref);
-        if owner_conflicts && !foreground_takeover_allowed {
-            return HookOutcome::Rejected(HookRejection::OwnerConflict);
-        }
-        // Absence of a session ref means "state for the current generation",
-        // never "forget the session". Only a same-owner anchor may be inherited.
-        let session_ref = session_ref.or_else(|| {
-            self.current_session_identity_for_persistence()
-                .filter(|session| origin.owns(session))
-                .map(|session| session.session_ref().clone())
-        });
-        let session_ref = session_ref.map(|session_ref| {
-            if origin.is_full_lifecycle() {
-                session_ref
-            } else {
-                self.conflicting_same_owner_session_ref(
-                    &origin,
-                    &session_ref,
-                    ReportedSessionStart::Omitted,
-                )
-                .unwrap_or(session_ref)
-            }
-        });
-        let reanchor_sequence = match self.route_full_lifecycle_hook_report(
-            &origin,
+        let authority = HookAuthority {
+            origin,
             state,
-            &session_ref,
-            seq,
-            sample,
-        ) {
-            FullLifecycleHookReportRoute::Accept { reanchor_sequence } => reanchor_sequence,
-            FullLifecycleHookReportRoute::Ignore(reason) => return HookOutcome::Rejected(reason),
-            FullLifecycleHookReportRoute::Pending => return HookOutcome::Parked,
+            reported_at: now,
+            session_ref,
         };
-        if !reanchor_sequence && !self.hook_report_order_allows(&source, seq, sample) {
+        if origin.is_full_lifecycle() {
+            let Some(incoming) = authority.session_ref.as_ref() else {
+                return HookOutcome::Rejected(HookRejection::MissingSession);
+            };
+            if self.history.retired.contains(incoming) {
+                return HookOutcome::Rejected(HookRejection::RetiredSession);
+            }
+            if differs && self.restore_seed.is_none() {
+                return HookOutcome::Rejected(HookRejection::CrossTalk);
+            }
+            // The process is attributed. Its state still needs a session
+            // start unless this identity is already anchored.
+            if current.is_none() || differs {
+                let Some(value) = seq else {
+                    return HookOutcome::Rejected(HookRejection::MissingSequence);
+                };
+                if !self.history.order_allows(seq, sample)
+                    || self
+                        .history
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.sequence.supersedes(value, now, sample.wall))
+                {
+                    return HookOutcome::Rejected(HookRejection::OutOfOrder);
+                }
+                self.history.pending = Some(PendingState {
+                    authority,
+                    sequence: HookSequence::new(value, sample),
+                });
+                return HookOutcome::Parked;
+            }
+        }
+        if !self.history.order_allows(seq, sample) {
             return HookOutcome::Rejected(HookRejection::OutOfOrder);
         }
-
         let previous_agent = self.effective_agent();
         let previous_state = self.state;
-        let previous_session = self.current_session_identity_for_persistence();
-        if foreground_takeover_allowed {
-            self.suppress_current_full_lifecycle_hook_authority(
-                FullLifecycleHookSuppressionReason::HookClear,
-                now,
-            );
-        }
-        let event = HookSourceEvent::CommitReport {
-            authority: HookAuthority {
-                origin,
-                state,
-                reported_at: now,
-                session_ref,
-            },
-            seq,
-            sample,
-            reanchor: reanchor_sequence,
-        };
-        let effect = if seq.is_some() || self.hook_sources.contains_key(&source) {
-            self.hook_sources
-                .entry(source)
-                .or_default()
-                .transition(event)
-        } else {
-            HookSourceState::default().transition(event)
-        };
-        self.apply_source_effect(effect);
+        self.history.pending = None;
+        self.history.sequence = seq.map(|value| HookSequence::new(value, sample));
+        self.apply_source_effect(AuthorityEffect::Set(authority), None);
         // A committed report naming a session (its own or one inherited
         // above) is a selection, even of the same identity again.
         if self

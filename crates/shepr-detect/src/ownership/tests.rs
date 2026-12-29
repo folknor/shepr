@@ -1,4 +1,5 @@
 use super::*;
+use shepr_agent::AgentSource;
 use shepr_agent::resume::PersistedAgentSession;
 use std::time::Duration;
 
@@ -106,25 +107,6 @@ fn anchor_full_lifecycle_session(
 }
 
 #[test]
-fn hook_sequence_drops_stragglers_until_an_explicit_generation_reset() {
-    let mut terminal = test_terminal();
-    let t0 = Instant::now();
-    assert!(terminal.accept_hook_report_at("shepr:kimi", Some(1_000), t0));
-    for delay in [
-        Duration::from_millis(50),
-        Duration::from_secs(5),
-        Duration::from_secs(10),
-    ] {
-        assert!(!terminal.accept_hook_report_at("shepr:kimi", Some(999), t0 + delay));
-        assert!(!terminal.accept_hook_report_at("shepr:kimi", Some(1_000), t0 + delay));
-    }
-    assert!(terminal.accept_hook_report_at("shepr:pi", Some(5), t0));
-    terminal.clear_hook_report_sequence("shepr:kimi");
-    assert!(terminal.accept_hook_report_at("shepr:kimi", Some(10), t0 + Duration::from_secs(10)));
-    assert!(!terminal.accept_hook_report_at("shepr:kimi", Some(10), t0 + Duration::from_secs(11)));
-}
-
-#[test]
 fn hook_authority_overrides_fallback_for_same_agent() {
     let mut terminal = test_terminal();
     terminal.set_detected_state_at(Some(Agent::Pi), AgentState::Idle, Instant::now());
@@ -147,38 +129,6 @@ fn hook_authority_overrides_fallback_for_same_agent() {
     assert_eq!(terminal.fallback_state, AgentState::Unknown);
     assert_eq!(terminal.effective_agent(), Some(Agent::Pi));
     assert_eq!(terminal.state, AgentState::Working);
-}
-
-#[test]
-fn process_exit_suppresses_only_full_lifecycle_sources() {
-    for (agent, source, label, full_lifecycle) in [
-        (Agent::Claude, "shepr:claude", "claude", false),
-        (Agent::Codex, "shepr:codex", "codex", false),
-        (Agent::Pi, "shepr:pi", "pi", true),
-    ] {
-        let mut terminal = test_terminal();
-        let session_ref = if full_lifecycle {
-            shepr_agent::resume::AgentSessionRef::path(test_session_path("exit.jsonl"))
-        } else {
-            shepr_agent::resume::AgentSessionRef::id(format!("{label}-exit"))
-        }
-        .expect("test precondition");
-        anchor_full_lifecycle_session(&mut terminal, agent, source, session_ref);
-
-        terminal.confirmed_detection_for_test(
-            Some(agent),
-            AgentState::Idle,
-            false,
-            true,
-            Instant::now() + Duration::from_millis(1),
-        );
-
-        assert_eq!(
-            terminal.suppressed_hook_source(source).is_some(),
-            full_lifecycle,
-            "{label}"
-        );
-    }
 }
 
 #[test]
@@ -296,7 +246,7 @@ fn session_only_state_reports_keep_identity_without_owning_state() {
             "{agent}"
         );
 
-        let sources = terminal.hook_sources.clone();
+        let sources = terminal.history.clone();
         for (incoming, seq) in [(None, 11), (Some(session_ref.clone()), 9)] {
             assert!(
                 terminal
@@ -310,7 +260,7 @@ fn session_only_state_reports_keep_identity_without_owning_state() {
                     .is_none(),
                 "{agent}"
             );
-            assert_eq!(terminal.hook_sources, sources, "{agent}");
+            assert_eq!(terminal.history, sources, "{agent}");
             assert!(terminal.hook_authority().is_none(), "{agent}");
             assert_eq!(
                 terminal
@@ -615,9 +565,7 @@ fn pi_startup_preserves_persisted_session_without_live_authority() {
         Instant::now(),
     );
 
-    // Held for a relaunch the detector might confirm, but never applied
-    // without one.
-    assert_eq!(startup, Some(AgentOwnershipMutation::default()));
+    assert!(startup.is_none());
     assert_eq!(
         terminal.current_session_identity_for_persistence(),
         Some(
@@ -668,13 +616,7 @@ fn pi_non_replacement_reports_preserve_full_lifecycle_authority() {
             Instant::now(),
         );
 
-        // A `startup` is held for a relaunch the detector might confirm
-        // (parked, changing nothing); the other sources are refused.
-        if reason == Some("startup") {
-            assert_eq!(session_report, Some(AgentOwnershipMutation::default()));
-        } else {
-            assert!(session_report.is_none());
-        }
+        assert!(session_report.is_none());
         assert!(working.is_none());
         assert_eq!(terminal.state, AgentState::Idle);
         assert_eq!(
@@ -787,9 +729,7 @@ fn late_full_lifecycle_hook_with_same_session_after_process_exit_does_not_reacqu
         now + Duration::from_millis(2),
     );
 
-    assert!(late.is_some_and(
-        |mutation| mutation.effective_state_change.is_none() && !mutation.session_ref_changed
-    ));
+    assert!(late.is_none());
     assert!(terminal.hook_authority.is_none());
     assert_eq!(terminal.state, AgentState::Idle);
 }
@@ -844,7 +784,6 @@ fn live_full_lifecycle_hook_rejects_different_session_ref_for_same_source() {
 
     assert!(follow_up.is_some());
     assert_eq!(terminal.state, AgentState::Idle);
-    assert!(terminal.suppressed_hook_source("shepr:pi").is_none());
 }
 
 #[test]
@@ -920,345 +859,6 @@ fn fresh_detected_process_keeps_old_session_suppressed_after_process_exit() {
 }
 
 #[test]
-fn rapid_restart_replays_reports_that_arrive_before_process_evidence() {
-    let mut terminal = test_terminal();
-    let session_path = test_session_path("reports-before-process-evidence.jsonl");
-    let now = Instant::now();
-    terminal.set_detected_state_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        now - Duration::from_millis(1),
-    );
-    terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(session_path.clone()),
-        Some(1000),
-        now,
-    );
-    terminal.confirmed_detection_for_test(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        true,
-        now + Duration::from_millis(1),
-    );
-
-    let lower_sequence = terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Idle,
-        shepr_agent::resume::AgentSessionRef::path(session_path.clone()),
-        Some(1001),
-        now + Duration::from_millis(2),
-    );
-    let missing_sequence = terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Idle,
-        shepr_agent::resume::AgentSessionRef::path(session_path.clone()),
-        None,
-        now + Duration::from_millis(3),
-    );
-    let buffered_working = terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(session_path.clone()),
-        Some(2001),
-        now + Duration::from_millis(4),
-    );
-    let startup = terminal.set_agent_session_ref_for_session_start(
-        "shepr:pi",
-        shepr_agent::resume::AgentSessionRef::path(session_path),
-        Some(2000),
-        Some("startup"),
-        now + Duration::from_millis(4),
-    );
-    assert!(startup.is_some());
-    assert!(lower_sequence.is_some());
-    assert!(missing_sequence.is_none());
-    assert!(buffered_working.is_some());
-    assert!(!terminal.full_lifecycle_hook_authority_active());
-
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        false,
-        now + Duration::from_millis(5),
-    );
-
-    assert!(terminal.full_lifecycle_hook_authority_active());
-    assert_eq!(terminal.state, AgentState::Working);
-}
-
-#[test]
-fn process_exit_discards_unclaimed_buffered_state_from_that_generation() {
-    let mut terminal = test_terminal();
-    let old_session = test_session_path("buffered-exit-old.jsonl");
-    let shared_session = test_session_path("buffered-exit-shared.jsonl");
-    anchor_full_lifecycle_session(
-        &mut terminal,
-        Agent::Pi,
-        "shepr:pi",
-        shepr_agent::resume::AgentSessionRef::path(old_session.clone()).expect("test precondition"),
-    );
-    let now = Instant::now();
-    terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(old_session),
-        Some(1000),
-        now,
-    );
-    terminal.confirmed_detection_for_test(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        true,
-        now + Duration::from_millis(1),
-    );
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        false,
-        now + Duration::from_millis(2),
-    );
-    terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(shared_session.clone()),
-        Some(500),
-        now + Duration::from_millis(3),
-    );
-
-    terminal.confirmed_detection_for_test(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        true,
-        now + Duration::from_millis(4),
-    );
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        false,
-        now + Duration::from_millis(5),
-    );
-    terminal
-        .set_agent_session_ref_for_session_start(
-            "shepr:pi",
-            shepr_agent::resume::AgentSessionRef::path(shared_session),
-            Some(100),
-            Some("startup"),
-            now + Duration::from_millis(6),
-        )
-        .expect("new generation session claim");
-
-    assert!(terminal.hook_authority.is_none());
-    assert_eq!(terminal.state, AgentState::Idle);
-}
-
-#[test]
-fn queued_fresh_process_evidence_uses_process_exit_observation_time() {
-    let mut terminal = test_terminal();
-    let session_path = test_session_path("queued-after-process-exit.jsonl");
-    let process_exit_at = Instant::now() - Duration::from_secs(1);
-    terminal.set_detected_state_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        process_exit_at - Duration::from_millis(2),
-    );
-    terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(session_path.clone()),
-        Some(1000),
-        process_exit_at - Duration::from_millis(1),
-    );
-    terminal.confirmed_detection_for_test(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        true,
-        process_exit_at,
-    );
-
-    terminal.set_detected_state_with_screen_signals_at(
-        None,
-        AgentState::Unknown,
-        false,
-        false,
-        process_exit_at + Duration::from_millis(1),
-    );
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        false,
-        process_exit_at + Duration::from_millis(2),
-    );
-    let startup = terminal.set_agent_session_ref_for_session_start(
-        "shepr:pi",
-        shepr_agent::resume::AgentSessionRef::path(session_path),
-        Some(2000),
-        Some("startup"),
-        Instant::now(),
-    );
-
-    assert!(startup.is_some());
-}
-
-#[test]
-fn different_session_after_process_exit_waits_for_fresh_process_evidence() {
-    let mut terminal = test_terminal();
-    let old_session = test_session_path("old-before-process-exit.jsonl");
-    let new_session = test_session_path("new-after-process-exit.jsonl");
-    let now = Instant::now();
-    terminal.set_detected_state_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        now - Duration::from_millis(1),
-    );
-    terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(old_session),
-        Some(1000),
-        now,
-    );
-    terminal.confirmed_detection_for_test(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        true,
-        now + Duration::from_millis(1),
-    );
-
-    let early_new = terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(new_session.clone()),
-        Some(500),
-        now + Duration::from_millis(2),
-    );
-
-    assert!(early_new.is_some());
-    assert!(terminal.hook_authority.is_none());
-
-    terminal.set_detected_state_with_screen_signals_at(
-        None,
-        AgentState::Unknown,
-        false,
-        false,
-        now + Duration::from_millis(3),
-    );
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Pi),
-        AgentState::Unknown,
-        false,
-        false,
-        now + Duration::from_millis(4),
-    );
-    let fresh_new = terminal.set_agent_session_ref_for_session_start(
-        "shepr:pi",
-        shepr_agent::resume::AgentSessionRef::path(new_session),
-        Some(400),
-        Some("startup"),
-        now + Duration::from_millis(5),
-    );
-
-    assert!(fresh_new.is_some());
-    assert!(terminal.hook_authority.is_some());
-    assert_eq!(terminal.state, AgentState::Working);
-}
-
-#[test]
-fn missing_session_after_process_exit_waits_for_fresh_process_evidence() {
-    let mut terminal = test_terminal();
-    let old_session = test_session_path("old-before-nosession-process-exit.jsonl");
-    let now = Instant::now();
-    terminal.set_detected_state_at(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        now - Duration::from_millis(1),
-    );
-    terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(old_session),
-        Some(1000),
-        now,
-    );
-    terminal.confirmed_detection_for_test(
-        Some(Agent::Pi),
-        AgentState::Idle,
-        false,
-        true,
-        now + Duration::from_millis(1),
-    );
-
-    let early_without_session = terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        None,
-        Some(500),
-        now + Duration::from_millis(2),
-    );
-
-    assert!(early_without_session.is_none());
-    assert!(terminal.hook_authority.is_none());
-
-    terminal.set_detected_state_with_screen_signals_at(
-        None,
-        AgentState::Unknown,
-        false,
-        false,
-        now + Duration::from_millis(3),
-    );
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Pi),
-        AgentState::Unknown,
-        false,
-        false,
-        now + Duration::from_millis(4),
-    );
-    let fresh_without_session = terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        None,
-        Some(500),
-        now + Duration::from_millis(5),
-    );
-    assert!(fresh_without_session.is_none());
-    assert!(terminal.hook_authority.is_none());
-
-    terminal
-        .set_agent_session_ref_for_session_start(
-            "shepr:pi",
-            shepr_agent::resume::AgentSessionRef::path(test_session_path(
-                "fresh-after-nosession-process-exit.jsonl",
-            )),
-            Some(600),
-            Some("startup"),
-            now + Duration::from_millis(5),
-        )
-        .expect("fresh root session should claim the process generation");
-    let child_update = terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Working,
-        shepr_agent::resume::AgentSessionRef::path(test_session_path(
-            "fresh-after-nosession-process-exit.jsonl",
-        )),
-        Some(601),
-        now + Duration::from_millis(6),
-    );
-
-    assert!(child_update.is_some());
-    assert_eq!(terminal.state, AgentState::Working);
-}
-
-#[test]
 fn mastracode_session_start_replaces_current_root_session() {
     let mut terminal = test_terminal();
     terminal.set_detected_state_at(Some(Agent::Mastracode), AgentState::Idle, Instant::now());
@@ -1321,9 +921,7 @@ fn omp_reacquires_full_lifecycle_hook_after_process_exit_with_fresh_process_and_
         Some(500),
         now + Duration::from_millis(2),
     );
-    assert!(stale.is_some_and(
-        |mutation| mutation.effective_state_change.is_none() && !mutation.session_ref_changed
-    ));
+    assert!(stale.is_none());
     assert!(terminal.hook_authority.is_none());
 
     terminal.set_detected_state_with_screen_signals_at(
@@ -2146,13 +1744,7 @@ fn different_same_agent_session_ref_is_ignored_until_current_session_clears() {
     );
 
     assert!(mutation.is_none());
-    assert_eq!(
-        terminal
-            .hook_sources
-            .get(&bundled_source("shepr:claude"))
-            .and_then(HookSourceState::sequence_value),
-        Some(20)
-    );
+    assert_eq!(terminal.history.sequence.map(|s| s.value), Some(20));
     assert_eq!(
         terminal
             .persisted_agent_session
@@ -2430,79 +2022,6 @@ fn opencode_server_resume_does_not_replace_existing_session_ref() {
 }
 
 #[test]
-fn opencode_tui_selection_anchors_after_process_detection() {
-    let mut terminal = test_terminal();
-    let startup_selection = terminal.set_agent_session_ref_for_session_start(
-        "shepr:opencode",
-        shepr_agent::resume::AgentSessionRef::id("opencode-startup-selection"),
-        None,
-        Some("select"),
-        Instant::now(),
-    );
-    assert!(startup_selection.is_some());
-    assert_eq!(
-        terminal
-            .suppressed_hook_source("shepr:opencode")
-            .and_then(|suppressed| suppressed
-                .pending_start
-                .as_ref()
-                .map(PersistedAgentSession::session_ref))
-            .map(shepr_agent::resume::AgentSessionRef::value_str),
-        Some("opencode-startup-selection")
-    );
-
-    terminal.set_detected_state_at(Some(Agent::OpenCode), AgentState::Idle, Instant::now());
-    assert_eq!(
-        terminal
-            .persisted_agent_session
-            .as_ref()
-            .map(|session| session.session_ref().value_str()),
-        Some("opencode-startup-selection")
-    );
-    assert!(terminal.suppressed_hook_source("shepr:opencode").is_none());
-
-    terminal
-        .hook_sources
-        .entry(bundled_source("shepr:opencode"))
-        .or_default()
-        .transition(HookSourceEvent::Release(
-            FullLifecycleHookSuppressionReason::AwaitingProcess,
-            SuppressedFullLifecycleHookReport {
-                agent: Agent::OpenCode,
-                session_ref: None,
-                observed_at: Instant::now(),
-                pending_start: None,
-                pending_replacement_report: None,
-            },
-        ));
-    let selected = terminal
-        .set_agent_session_ref_for_session_start(
-            "shepr:opencode",
-            shepr_agent::resume::AgentSessionRef::id("opencode-reselected"),
-            None,
-            Some("select"),
-            Instant::now(),
-        )
-        .expect("local TUI selection should reconcile generation suppression");
-
-    assert!(selected.session_ref_changed);
-    assert!(terminal.suppressed_hook_source("shepr:opencode").is_none());
-    assert_eq!(
-        terminal
-            .persisted_agent_session
-            .as_ref()
-            .map(|session| session.session_ref().value_str()),
-        Some("opencode-reselected")
-    );
-    assert!(
-        !terminal
-            .hook_sources
-            .get(&bundled_source("shepr:opencode"))
-            .is_some_and(|record| record.sequence_value().is_some())
-    );
-}
-
-#[test]
 fn opencode_child_prompt_reports_with_root_id_preserve_lifecycle_authority() {
     let mut terminal = test_terminal();
     let root =
@@ -2586,7 +2105,6 @@ fn opencode_tui_selection_reanchors_full_lifecycle_authority() {
         Instant::now(),
     );
     assert!(attached.is_none());
-    assert!(terminal.suppressed_hook_source("shepr:opencode").is_none());
 
     let selected = terminal
         .set_agent_session_ref_for_session_start(
@@ -2600,14 +2118,7 @@ fn opencode_tui_selection_reanchors_full_lifecycle_authority() {
 
     assert!(selected.session_ref_changed);
     assert!(terminal.hook_authority.is_none());
-    assert!(terminal.suppressed_hook_source("shepr:opencode").is_none());
-    assert_eq!(
-        terminal
-            .hook_sources
-            .get(&bundled_source("shepr:opencode"))
-            .and_then(HookSourceState::sequence_value),
-        None
-    );
+    assert_eq!(terminal.history.sequence.map(|s| s.value), None);
     assert_eq!(
         terminal
             .persisted_agent_session
@@ -2634,7 +2145,7 @@ fn opencode_tui_selection_reanchors_full_lifecycle_authority() {
         Some(&selected_session)
     );
 
-    let ordered_generation = terminal.hook_sources.clone();
+    let ordered_generation = terminal.history.clone();
     assert!(
         terminal
             .set_agent_session_ref_for_session_start(
@@ -2646,7 +2157,7 @@ fn opencode_tui_selection_reanchors_full_lifecycle_authority() {
             )
             .is_some()
     );
-    assert_eq!(terminal.hook_sources, ordered_generation);
+    assert_eq!(terminal.history, ordered_generation);
     assert!(
         terminal
             .set_hook_authority_with_session_ref(
@@ -2705,7 +2216,6 @@ fn opencode_tui_selection_reanchors_full_lifecycle_authority() {
             .map(PersistedAgentSession::session_ref),
         Some(&final_session)
     );
-    assert!(terminal.suppressed_hook_source("shepr:opencode").is_none());
 }
 
 #[test]
@@ -2814,7 +2324,13 @@ fn foreground_agent_session_replaces_stale_different_owner_session_ref() {
             )
             .expect("test session should be valid"),
         );
-        terminal.set_detected_state_at(Some(Agent::Claude), AgentState::Idle, Instant::now());
+        terminal.change_owner(
+            Some(Agent::Codex),
+            Some(Agent::Claude),
+            2,
+            false,
+            Instant::now(),
+        );
 
         let mutation = terminal
             .set_agent_session_ref_for_session_start(
@@ -2933,16 +2449,7 @@ fn foreground_agent_session_replaces_stale_different_owner_hook_authority() {
             now + Duration::from_millis(1),
         )
         .expect("initial hook authority should be accepted");
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Codex),
-        AgentState::Idle,
-        false,
-        false,
-        // Activating the opencode authority withdrew the screen verdict at the
-        // hook's report time, so an older observation would be refused.
-        now + Duration::from_millis(1),
-    );
-
+    terminal.change_owner(Some(Agent::OpenCode), Some(Agent::Codex), 2, false, now);
     let mutation = terminal
         .set_agent_session_ref_for_session_start(
             "shepr:codex",
@@ -2975,9 +2482,11 @@ fn foreground_agent_session_replaces_stale_different_owner_hook_authority() {
     );
     assert!(late_old_session.is_none());
 
-    terminal.set_detected_state_at(
+    terminal.change_owner(
+        Some(Agent::Codex),
         Some(Agent::OpenCode),
-        AgentState::Idle,
+        3,
+        false,
         now + Duration::from_millis(4),
     );
     terminal
@@ -3319,41 +2828,17 @@ fn unsequenced_hook_report_is_ignored_after_source_uses_sequence() {
     assert_eq!(terminal.state, AgentState::Working);
 }
 
-#[test]
-fn same_sequence_from_different_sources_is_independent() {
-    let mut terminal = test_terminal();
-    // clock-io-ok: synthetic observations for report ordering.
-    let now = Instant::now();
-    assert!(terminal.accept_hook_report_at("shepr:pi", Some(20), now));
-    assert!(terminal.accept_hook_report_at("shepr:kimi", Some(19), now));
-    assert!(!terminal.accept_hook_report_at("shepr:pi", Some(19), now));
-    assert_eq!(
-        terminal.hook_sources[&bundled_source("shepr:kimi")].sequence_value(),
-        Some(19)
-    );
-    assert_eq!(
-        terminal.hook_sources[&bundled_source("shepr:pi")].sequence_value(),
-        Some(20)
-    );
-}
-
 /// Stale session identities per official source keep only the newest ones.
 #[test]
 fn stale_full_lifecycle_sessions_are_capped_per_source() {
     let mut terminal = test_terminal();
     let total = MAX_STALE_FULL_LIFECYCLE_HOOK_SESSIONS_PER_SOURCE + 3;
     for index in 0..total {
-        terminal
-            .hook_sources
-            .entry(bundled_source("shepr:codex"))
-            .or_default()
-            .transition(HookSourceEvent::Retire(StaleFullLifecycleHookSession {
-                agent: Agent::Codex,
-                session_ref: shepr_agent::resume::AgentSessionRef::id(format!("session-{index}"))
-                    .expect("test precondition"),
-            }));
+        terminal.history.retire(
+            shepr_agent::resume::AgentSessionRef::id(format!("session-{index}")).expect("id"),
+        );
     }
-    let sessions = terminal.hook_sources[&bundled_source("shepr:codex")].stale_sessions();
+    let sessions = &terminal.history.retired;
     assert_eq!(
         sessions.len(),
         MAX_STALE_FULL_LIFECYCLE_HOOK_SESSIONS_PER_SOURCE
@@ -3365,16 +2850,8 @@ fn stale_full_lifecycle_sessions_are_capped_per_source() {
         total - MAX_STALE_FULL_LIFECYCLE_HOOK_SESSIONS_PER_SOURCE
     ))
     .expect("test precondition");
-    assert!(
-        sessions
-            .last()
-            .is_some_and(|last| last.session_ref == newest)
-    );
-    assert!(
-        sessions
-            .first()
-            .is_some_and(|first| first.session_ref == oldest_kept)
-    );
+    assert!(sessions.last().is_some_and(|last| *last == newest));
+    assert!(sessions.first().is_some_and(|first| *first == oldest_kept));
 }
 
 #[test]
@@ -3466,7 +2943,7 @@ fn refused_session_replacement_preserves_authority_and_source_ordering() {
         Some(10),
         Instant::now(),
     );
-    let sources = terminal.hook_sources.clone();
+    let sources = terminal.history.clone();
     let authority = terminal.hook_authority.clone();
     assert!(
         terminal
@@ -3479,7 +2956,7 @@ fn refused_session_replacement_preserves_authority_and_source_ordering() {
             )
             .is_none()
     );
-    assert_eq!(terminal.hook_sources, sources);
+    assert_eq!(terminal.history, sources);
     assert_eq!(terminal.hook_authority, authority);
     assert!(
         terminal
@@ -3506,7 +2983,7 @@ fn invalid_session_kind_another_source_and_a_missing_session_do_not_change_arbit
         Some(10),
         Instant::now(),
     );
-    let sources = terminal.hook_sources.clone();
+    let sources = terminal.history.clone();
     let authority = terminal.hook_authority.clone();
     let invalid = shepr_agent::resume::AgentSessionRef::path(test_session_path("invalid-kind"));
     assert!(
@@ -3553,7 +3030,7 @@ fn invalid_session_kind_another_source_and_a_missing_session_do_not_change_arbit
             )
             .is_none()
     );
-    assert_eq!(terminal.hook_sources, sources);
+    assert_eq!(terminal.history, sources);
     assert_eq!(terminal.hook_authority, authority);
     assert_eq!(terminal.state, AgentState::Working);
 }
@@ -3574,7 +3051,7 @@ fn older_pending_report_returns_none_without_changing_the_generation() {
     assert!(pending.effective_state_change.is_none());
     assert!(!pending.session_ref_changed);
     assert!(terminal.hook_authority.is_none());
-    let sources = terminal.hook_sources.clone();
+    let sources = terminal.history.clone();
     assert!(
         terminal
             .set_hook_authority_with_session_ref(
@@ -3586,7 +3063,7 @@ fn older_pending_report_returns_none_without_changing_the_generation() {
             )
             .is_none()
     );
-    assert_eq!(terminal.hook_sources, sources);
+    assert_eq!(terminal.history, sources);
 }
 
 #[test]
@@ -3646,10 +3123,21 @@ fn hook_ledger_uses_injected_clock_pair_and_tolerates_small_wall_reversal() {
     let monotonic = Instant::now();
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
     let sample = HookClockSample { monotonic, wall };
-    assert!(terminal.accept_hook_report_at("shepr:kimi", Some(1_000), sample));
+    let mut accept = |seq, clock| {
+        matches!(
+            terminal.report_hook_outcome_at(
+                codex_origin(),
+                AgentState::Working,
+                shepr_agent::resume::AgentSessionRef::id("test"),
+                seq,
+                clock
+            ),
+            HookOutcome::Applied(_)
+        )
+    };
+    assert!(accept(Some(1_000), sample));
     // Ten seconds of silence with matching clocks never reopens ordering.
-    assert!(!terminal.accept_hook_report_at(
-        "shepr:kimi",
+    assert!(!accept(
         Some(999),
         HookClockSample {
             monotonic: monotonic + Duration::from_secs(10),
@@ -3660,11 +3148,10 @@ fn hook_ledger_uses_injected_clock_pair_and_tolerates_small_wall_reversal() {
         monotonic: monotonic + Duration::from_millis(100),
         wall: wall - Duration::from_millis(100),
     };
-    assert!(terminal.accept_hook_report_at("shepr:kimi", Some(999), stepped));
+    assert!(accept(Some(999), stepped));
     // Validation and commit use the same injected samples, so a duplicate
     // remains a duplicate immediately after re-anchoring.
-    assert!(!terminal.accept_hook_report_at(
-        "shepr:kimi",
+    assert!(!accept(
         Some(999),
         HookClockSample {
             monotonic: stepped.monotonic + Duration::from_millis(100),
@@ -3691,8 +3178,8 @@ fn a_rejected_report_is_kept_until_a_later_one_from_its_source_applies() {
         HookOutcome::Rejected(HookRejection::MissingSession)
     );
     assert_eq!(
-        terminal.last_unapplied_hook_report(t0),
-        Some(UnappliedHookReport {
+        terminal.last_unapplied_hook_report(),
+        Some(&UnappliedHookReport {
             origin: codex_origin(),
             kind: HookReportKind::State(AgentState::Working),
             seq: Some(3),
@@ -3711,10 +3198,7 @@ fn a_rejected_report_is_kept_until_a_later_one_from_its_source_applies() {
         HookClockSample::from(t0 + Duration::from_millis(1)),
     );
     assert!(matches!(applied, HookOutcome::Applied(_)), "{applied:?}");
-    assert_eq!(
-        terminal.last_unapplied_hook_report(t0 + Duration::from_millis(1)),
-        None
-    );
+    assert_eq!(terminal.last_unapplied_hook_report(), None);
 
     // A straggler behind the applied sequence is recorded with what it was.
     let straggler_sample = HookClockSample::from(t0 + Duration::from_millis(2));
@@ -3727,7 +3211,7 @@ fn a_rejected_report_is_kept_until_a_later_one_from_its_source_applies() {
     );
     assert_eq!(straggler, HookOutcome::Rejected(HookRejection::OutOfOrder));
     let last = terminal
-        .last_unapplied_hook_report(straggler_sample.monotonic)
+        .last_unapplied_hook_report()
         .expect("the straggler is recorded");
     assert_eq!(last.kind, HookReportKind::State(AgentState::Idle));
     assert_eq!(last.seq, Some(4));
@@ -3763,7 +3247,7 @@ fn an_applied_report_from_another_source_keeps_the_rejection() {
     assert!(matches!(outcome, HookOutcome::Applied(_)), "{outcome:?}");
     assert_eq!(
         terminal
-            .last_unapplied_hook_report(t0 + Duration::from_millis(1))
+            .last_unapplied_hook_report()
             .map(|last| last.disposition),
         Some(UnappliedHookDisposition::Rejected(
             HookRejection::MissingSession
@@ -3771,93 +3255,6 @@ fn an_applied_report_from_another_source_keeps_the_rejection() {
     );
 }
 
-#[test]
-fn a_parked_start_is_recorded_until_process_evidence_promotes_it() {
-    let mut terminal = test_terminal();
-    let t0 = Instant::now();
-    let kimi = ReportOrigin::parse("shepr:kimi").expect("test origin");
-    let start = ReportedSessionStart::Known(AgentSessionStartSource::Startup);
-
-    let outcome = terminal.report_session_start_outcome_at(
-        &kimi,
-        shepr_agent::resume::AgentSessionRef::id("kimi-root"),
-        Some(10),
-        start,
-        t0,
-    );
-    assert_eq!(outcome, HookOutcome::Parked);
-    let parked = terminal
-        .last_unapplied_hook_report(t0)
-        .expect("the parked start is recorded");
-    assert_eq!(parked.kind, HookReportKind::SessionStart(start));
-    assert_eq!(
-        parked.disposition,
-        UnappliedHookDisposition::Parked(ParkedHookAwaiting::Process {
-            expires_at: t0 + crate::limits::PARKED_START_LIFETIME,
-        })
-    );
-    assert!(terminal.persisted_agent_session().is_none());
-
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Kimi),
-        AgentState::Idle,
-        false,
-        false,
-        t0 + Duration::from_millis(1),
-    );
-    assert!(
-        terminal.persisted_agent_session().is_some(),
-        "process evidence promotes the parked start"
-    );
-    assert_eq!(
-        terminal.last_unapplied_hook_report(t0 + Duration::from_millis(1)),
-        None
-    );
-}
-
-#[test]
-fn an_expired_parked_start_is_no_longer_recorded_as_parked() {
-    let mut terminal = test_terminal();
-    let t0 = Instant::now();
-    let kimi = ReportOrigin::parse("shepr:kimi").expect("test origin");
-    let start = ReportedSessionStart::Known(AgentSessionStartSource::Startup);
-
-    let outcome = terminal.report_session_start_outcome_at(
-        &kimi,
-        shepr_agent::resume::AgentSessionRef::id("kimi-root"),
-        Some(10),
-        start,
-        t0,
-    );
-    assert_eq!(outcome, HookOutcome::Parked);
-    let deadline = t0 + crate::limits::PARKED_START_LIFETIME;
-    let expired = deadline + Duration::from_nanos(1);
-    assert!(terminal.last_unapplied_hook_report(deadline).is_some());
-    // No process observation has applied the expiry yet; the read alone
-    // judges it.
-    assert_eq!(terminal.last_unapplied_hook_report(expired), None);
-
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Kimi),
-        AgentState::Idle,
-        false,
-        false,
-        expired,
-    );
-    assert!(
-        terminal.persisted_agent_session().is_none(),
-        "an expired start is not promoted"
-    );
-    // The observation forgot the start's instant, so the record itself must
-    // be gone, not merely filtered.
-    assert_eq!(terminal.last_unapplied_hook_report(expired), None);
-    assert_eq!(terminal.last_unapplied_hook_report(t0), None);
-}
-
-/// A full-lifecycle hook governs only while the detector reports its agent
-/// with no exit recorded, so the detector observations it overrides never
-/// change the detected agent, and a start for that agent finds its process
-/// present and is settled when it is admitted, not left for an observation.
 #[test]
 fn a_governing_hook_overrides_observations_without_moving_the_detected_agent() {
     let mut terminal = test_terminal();
@@ -3908,29 +3305,9 @@ fn a_governing_hook_overrides_observations_without_moving_the_detected_agent() {
         "the start is settled at admission"
     );
     assert_eq!(
-        terminal.last_unapplied_hook_report(now + Duration::from_millis(3)),
+        terminal.last_unapplied_hook_report(),
         None,
         "nothing is left parked"
-    );
-}
-
-#[test]
-fn a_rejection_is_not_aged_out_by_a_parked_start_lifetime() {
-    let mut terminal = test_terminal();
-    let t0 = Instant::now();
-    terminal.report_hook_outcome_at(
-        codex_origin(),
-        AgentState::Working,
-        None,
-        Some(1),
-        HookClockSample::from(t0),
-    );
-    assert!(
-        terminal
-            .last_unapplied_hook_report(
-                t0 + crate::limits::PARKED_START_LIFETIME + Duration::from_secs(1)
-            )
-            .is_some()
     );
 }
 
@@ -3942,9 +3319,9 @@ fn kimi_root() -> Option<shepr_agent::resume::AgentSessionRef> {
     shepr_agent::resume::AgentSessionRef::id("kimi-root")
 }
 
-fn parked_disposition(terminal: &AgentOwnership, now: Instant) -> Option<UnappliedHookDisposition> {
+fn parked_disposition(terminal: &AgentOwnership) -> Option<UnappliedHookDisposition> {
     terminal
-        .last_unapplied_hook_report(now)
+        .last_unapplied_hook_report()
         .map(|last| last.disposition)
 }
 
@@ -3971,7 +3348,7 @@ fn a_parked_report_an_exit_consumed_is_no_longer_recorded_as_parked() {
     // The process is present, but process evidence never promotes a report:
     // it waits for a start of its session.
     assert_eq!(
-        parked_disposition(&terminal, reported_at),
+        parked_disposition(&terminal),
         Some(UnappliedHookDisposition::Parked(
             ParkedHookAwaiting::SessionStart
         ))
@@ -3986,50 +3363,7 @@ fn a_parked_report_an_exit_consumed_is_no_longer_recorded_as_parked() {
         exited_at,
     );
     // The exit consumed the pending report; nothing can promote it now.
-    assert_eq!(terminal.last_unapplied_hook_report(exited_at), None);
-}
-
-#[test]
-fn a_report_riding_a_parked_start_awaits_process_evidence_until_the_start_expires() {
-    let mut terminal = test_terminal();
-    let t0 = Instant::now();
-    assert_eq!(
-        terminal.report_session_start_outcome_at(
-            &kimi_origin(),
-            kimi_root(),
-            Some(10),
-            ReportedSessionStart::Known(AgentSessionStartSource::Startup),
-            t0,
-        ),
-        HookOutcome::Parked
-    );
-    let reported_at = t0 + Duration::from_millis(1);
-    assert_eq!(
-        terminal.report_hook_outcome_at(
-            kimi_origin(),
-            AgentState::Working,
-            kimi_root(),
-            Some(11),
-            HookClockSample::from(reported_at),
-        ),
-        HookOutcome::Parked
-    );
-    let last = terminal
-        .last_unapplied_hook_report(reported_at)
-        .expect("the parked report is recorded");
-    assert_eq!(last.kind, HookReportKind::State(AgentState::Working));
-    assert_eq!(
-        last.disposition,
-        UnappliedHookDisposition::Parked(ParkedHookAwaiting::Process {
-            expires_at: t0 + crate::limits::PARKED_START_LIFETIME,
-        })
-    );
-    assert_eq!(
-        terminal.last_unapplied_hook_report(
-            t0 + crate::limits::PARKED_START_LIFETIME + Duration::from_nanos(1)
-        ),
-        None
-    );
+    assert_eq!(terminal.last_unapplied_hook_report(), None);
 }
 
 #[test]
@@ -4073,44 +3407,7 @@ fn a_report_then_an_older_start_with_the_process_present_promotes_both_at_once()
         .expect("the report rode the start");
     assert_eq!(authority.state, AgentState::Working);
     assert_eq!(authority.session_ref, kimi_root());
-    assert_eq!(terminal.last_unapplied_hook_report(started_at), None);
-}
-
-#[test]
-fn first_presence_sampled_before_a_report_still_promotes_the_start_after_it() {
-    // A fresh pane: the report arrives before its start, and both before the
-    // detector's first tick that sees the agent, which was stamped before
-    // either hook was applied.
-    let mut terminal = test_terminal();
-    let reported_at = Instant::now();
-    assert_eq!(
-        terminal.report_hook_outcome_at(
-            kimi_origin(),
-            AgentState::Working,
-            kimi_root(),
-            Some(10),
-            HookClockSample::from(reported_at),
-        ),
-        HookOutcome::Parked
-    );
-    assert_eq!(
-        terminal.report_session_start_outcome_at(
-            &kimi_origin(),
-            kimi_root(),
-            Some(11),
-            ReportedSessionStart::Known(AgentSessionStartSource::Startup),
-            reported_at + Duration::from_secs(1),
-        ),
-        HookOutcome::Parked
-    );
-    terminal.set_detected_agent_process_at(Agent::Kimi, reported_at - Duration::from_millis(1));
-    assert_eq!(
-        terminal
-            .current_session_identity_for_persistence()
-            .map(|session| session.session_ref().clone()),
-        kimi_root(),
-        "the first presence tick promotes the parked start"
-    );
+    assert_eq!(terminal.last_unapplied_hook_report(), None);
 }
 
 #[test]
@@ -4143,7 +3440,7 @@ fn a_parked_report_reanchors_its_order_after_a_backwards_clock_step() {
         HookOutcome::Parked
     );
     let last = terminal
-        .last_unapplied_hook_report(stepped.monotonic)
+        .last_unapplied_hook_report()
         .expect("the newer report is recorded");
     assert_eq!(last.seq, Some(999));
     assert_eq!(
@@ -4164,94 +3461,6 @@ fn a_parked_report_reanchors_its_order_after_a_backwards_clock_step() {
         ),
         HookOutcome::Rejected(HookRejection::OutOfOrder)
     );
-}
-
-/// Parks a recognized kimi start with seq 1000 while the process is absent and
-/// returns its sample.
-fn park_kimi_start_at_seq_1000(terminal: &mut AgentOwnership) -> HookClockSample {
-    let started = HookClockSample::from(Instant::now());
-    assert_eq!(
-        terminal.report_session_start_outcome_at(
-            &kimi_origin(),
-            kimi_root(),
-            Some(1_000),
-            ReportedSessionStart::Known(AgentSessionStartSource::Startup),
-            started,
-        ),
-        HookOutcome::Parked
-    );
-    started
-}
-
-#[test]
-fn a_report_no_newer_than_a_pending_start_is_refused_on_arrival() {
-    // Nothing a parked start's promotion would carry is parked: a report at or
-    // below the start's seq, with no clock step, is out of order on arrival.
-    let mut terminal = test_terminal();
-    let started = park_kimi_start_at_seq_1000(&mut terminal);
-    for (seq, after) in [(1_000, 1), (999, 2)] {
-        let at = Duration::from_millis(after);
-        assert_eq!(
-            terminal.report_hook_outcome_at(
-                kimi_origin(),
-                AgentState::Working,
-                kimi_root(),
-                Some(seq),
-                HookClockSample {
-                    monotonic: started.monotonic + at,
-                    wall: started.wall + at,
-                },
-            ),
-            HookOutcome::Rejected(HookRejection::OutOfOrder),
-            "seq {seq}"
-        );
-    }
-    let last = terminal
-        .last_unapplied_hook_report(started.monotonic)
-        .expect("the refusal is recorded");
-    assert_eq!(
-        last.disposition,
-        UnappliedHookDisposition::Rejected(HookRejection::OutOfOrder)
-    );
-}
-
-#[test]
-fn a_report_after_a_backwards_clock_step_rides_the_start_it_followed() {
-    // The wall clock stepped back between a parked start and the next report,
-    // so the reporter's seq went down. The source's ordering rule admitted the
-    // report as the newer one; promotion must carry it, not drop it as older.
-    let mut terminal = test_terminal();
-    let started = park_kimi_start_at_seq_1000(&mut terminal);
-    let stepped = HookClockSample {
-        monotonic: started.monotonic + Duration::from_millis(100),
-        wall: started.wall - Duration::from_millis(100),
-    };
-    assert_eq!(
-        terminal.report_hook_outcome_at(
-            kimi_origin(),
-            AgentState::Working,
-            kimi_root(),
-            Some(999),
-            stepped,
-        ),
-        HookOutcome::Parked
-    );
-    assert_eq!(
-        parked_disposition(&terminal, stepped.monotonic),
-        Some(UnappliedHookDisposition::Parked(
-            ParkedHookAwaiting::Process {
-                expires_at: started.monotonic + crate::limits::PARKED_START_LIFETIME,
-            }
-        ))
-    );
-
-    terminal.set_detected_agent_process_at(Agent::Kimi, stepped.monotonic);
-    let authority = terminal
-        .hook_authority()
-        .expect("the report rode the promoted start");
-    assert_eq!(authority.state, AgentState::Working);
-    assert_eq!(authority.session_ref, kimi_root());
-    assert_eq!(terminal.last_unapplied_hook_report(stepped.monotonic), None);
 }
 
 #[test]
@@ -4370,8 +3579,7 @@ fn startup_source() -> ReportedSessionStart {
 }
 
 /// A pane whose detector holds a live `agent` process at `now`, with `old` as
-/// the pane's session and no hook authority: a restored identity, or a
-/// screen-owned agent's own startup.
+/// its confirmed session and no hook authority.
 fn running_agent_with_session(
     agent: Agent,
     old: &shepr_agent::resume::AgentSessionRef,
@@ -4392,8 +3600,7 @@ fn current_session_ref(terminal: &AgentOwnership) -> Option<shepr_agent::resume:
         .map(|session| session.session_ref().clone())
 }
 
-/// A screen-owned agent (Claude) and a full-lifecycle one (Pi, whose restored
-/// path is the same case as a live one), each with an old and a new session.
+/// A screen-owned agent and a full-lifecycle agent with path sessions.
 fn relaunch_rows() -> Vec<(
     Agent,
     shepr_agent::resume::AgentSessionRef,
@@ -4413,338 +3620,6 @@ fn relaunch_rows() -> Vec<(
                 .expect("session path"),
         ),
     ]
-}
-
-#[test]
-fn a_relaunch_startup_that_beats_the_exit_is_admitted_with_the_replacement() {
-    for (agent, old, new) in relaunch_rows() {
-        let now = Instant::now();
-        let mut terminal = running_agent_with_session(agent, &old, now);
-        let origin = ReportOrigin::official(agent).expect("official integration");
-        // `claude; claude`: the new process's startup reaches the server
-        // before the probe that sees the new process group.
-        let received = now + Duration::from_millis(10);
-        assert_eq!(
-            terminal.report_session_start_outcome_at(
-                &origin,
-                Some(new.clone()),
-                Some(10),
-                startup_source(),
-                received,
-            ),
-            HookOutcome::Parked,
-            "{agent}"
-        );
-        assert_eq!(current_session_ref(&terminal), Some(old.clone()), "{agent}");
-        assert_eq!(
-            terminal
-                .last_unapplied_hook_report(received)
-                .map(|report| report.disposition),
-            Some(UnappliedHookDisposition::Parked(
-                ParkedHookAwaiting::Process {
-                    expires_at: received + REPLACEMENT_START_EXIT_WINDOW,
-                }
-            )),
-            "{agent}"
-        );
-
-        // That probe reports the old process's exit, which clears its session,
-        // and the next one the replacement process.
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(agent),
-            AgentState::Idle,
-            false,
-            true,
-            now + Duration::from_millis(300),
-        );
-        assert_eq!(current_session_ref(&terminal), None, "{agent}");
-        let presence =
-            terminal.set_detected_agent_process_at(agent, now + Duration::from_millis(600));
-
-        assert!(presence.session_ref_changed, "{agent}");
-        assert_eq!(current_session_ref(&terminal), Some(new), "{agent}");
-        assert!(terminal.replacement_start.is_none(), "{agent}");
-        assert!(
-            terminal
-                .last_unapplied_hook_report(now + Duration::from_millis(600))
-                .is_none(),
-            "{agent}"
-        );
-    }
-}
-
-#[test]
-fn a_fresh_pi_before_the_restored_one_was_identified_takes_the_pane() {
-    // A restored Pi path, and a detector that has not identified any process
-    // yet: the restored Pi quit early and a fresh one started. Its startup
-    // parks for process evidence, which the first presence supplies.
-    let (agent, restored, fresh) = relaunch_rows().remove(1);
-    let now = Instant::now();
-    let mut terminal = test_terminal();
-    let origin = ReportOrigin::official(agent).expect("official Pi");
-    terminal.set_persisted_agent_session(
-        PersistedAgentSession::new(*origin.source(), restored.clone()).expect("test session"),
-    );
-    assert_eq!(
-        terminal.report_session_start_outcome_at(
-            &origin,
-            Some(fresh.clone()),
-            Some(10),
-            startup_source(),
-            now + Duration::from_millis(10),
-        ),
-        HookOutcome::Parked
-    );
-    assert_eq!(current_session_ref(&terminal), Some(restored));
-    terminal.set_detected_agent_process_at(agent, now + Duration::from_millis(500));
-    assert_eq!(current_session_ref(&terminal), Some(fresh));
-}
-
-#[test]
-fn a_full_lifecycle_relaunch_carries_its_reports_parked_after_the_exit() {
-    let (agent, old, new) = relaunch_rows().remove(1);
-    let now = Instant::now();
-    let mut terminal = running_agent_with_session(agent, &old, now);
-    terminal.set_hook_authority_at(
-        "shepr:pi",
-        AgentState::Idle,
-        Some(old.clone()),
-        Some(5),
-        now + Duration::from_millis(1),
-    );
-    let origin = ReportOrigin::official(agent).expect("official Pi");
-    assert_eq!(
-        terminal.report_session_start_outcome_at(
-            &origin,
-            Some(new.clone()),
-            Some(10),
-            startup_source(),
-            now + Duration::from_millis(10),
-        ),
-        HookOutcome::Parked
-    );
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(agent),
-        AgentState::Idle,
-        false,
-        true,
-        now + Duration::from_millis(300),
-    );
-    // A report of the relaunch's session between the exit and the presence
-    // waits for a start, which the held one then supplies.
-    assert_eq!(
-        terminal.report_hook_outcome_at(
-            origin,
-            AgentState::Working,
-            Some(new.clone()),
-            Some(11),
-            HookClockSample::from(now + Duration::from_millis(350)),
-        ),
-        HookOutcome::Parked
-    );
-    terminal.set_detected_agent_process_at(agent, now + Duration::from_millis(600));
-
-    assert_eq!(current_session_ref(&terminal), Some(new.clone()));
-    assert!(terminal.full_lifecycle_hook_authority_active());
-    assert_eq!(terminal.state, AgentState::Working);
-    assert!(
-        terminal
-            .set_hook_authority_at(
-                "shepr:pi",
-                AgentState::Idle,
-                Some(new),
-                Some(12),
-                now + Duration::from_millis(700),
-            )
-            .is_some()
-    );
-    assert_eq!(terminal.state, AgentState::Idle);
-}
-
-#[test]
-fn a_nested_startup_is_never_admitted_without_a_relaunch() {
-    for (agent, old, nested) in relaunch_rows() {
-        let now = Instant::now();
-        let mut terminal = running_agent_with_session(agent, &old, now);
-        let origin = ReportOrigin::official(agent).expect("official integration");
-        let received = now + Duration::from_millis(10);
-        assert_eq!(
-            terminal.report_session_start_outcome_at(
-                &origin,
-                Some(nested),
-                Some(10),
-                startup_source(),
-                received,
-            ),
-            HookOutcome::Parked,
-            "{agent}"
-        );
-        // The pane's own agent keeps running in its process group: the
-        // detector reports it present, never gone, until the window ends.
-        terminal.set_detected_agent_process_at(agent, now + Duration::from_secs(1));
-        assert!(terminal.replacement_start.is_some(), "{agent}");
-        let late = received + REPLACEMENT_START_EXIT_WINDOW + Duration::from_millis(1);
-        assert_eq!(terminal.last_unapplied_hook_report(late), None, "{agent}");
-        terminal.set_detected_agent_process_at(agent, late);
-        assert!(terminal.replacement_start.is_none(), "{agent}");
-        assert_eq!(current_session_ref(&terminal), Some(old), "{agent}");
-
-        // A later quit and relaunch does not bring the nested session back.
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(agent),
-            AgentState::Idle,
-            false,
-            true,
-            late + Duration::from_secs(1),
-        );
-        terminal.set_detected_agent_process_at(agent, late + Duration::from_millis(1300));
-        assert_eq!(current_session_ref(&terminal), None, "{agent}");
-    }
-}
-
-#[test]
-fn a_relaunch_the_detector_confirms_too_late_loses_its_session() {
-    let exit_window = REPLACEMENT_START_EXIT_WINDOW;
-    let gap = REPLACEMENT_START_PRESENCE_GAP;
-    // (exit after the start, presence after the exit)
-    for (exit_after, presence_after) in [
-        (
-            exit_window + Duration::from_millis(1),
-            Duration::from_millis(300),
-        ),
-        (Duration::from_millis(300), gap + Duration::from_millis(1)),
-    ] {
-        for (agent, old, new) in relaunch_rows() {
-            let now = Instant::now();
-            let mut terminal = running_agent_with_session(agent, &old, now);
-            let origin = ReportOrigin::official(agent).expect("official integration");
-            let received = now + Duration::from_millis(10);
-            terminal.report_session_start_outcome_at(
-                &origin,
-                Some(new),
-                Some(10),
-                startup_source(),
-                received,
-            );
-            let exited_at = received + exit_after;
-            terminal.set_detected_state_with_screen_signals_at(
-                Some(agent),
-                AgentState::Idle,
-                false,
-                true,
-                exited_at,
-            );
-            terminal.set_detected_agent_process_at(agent, exited_at + presence_after);
-            // The old session is gone with its process; the unconfirmed one
-            // is never installed in its place.
-            assert_eq!(current_session_ref(&terminal), None, "{agent}");
-            assert!(terminal.replacement_start.is_none(), "{agent}");
-        }
-    }
-}
-
-#[test]
-fn a_later_start_from_the_source_supersedes_a_held_one() {
-    let now = Instant::now();
-    let old = shepr_agent::resume::AgentSessionRef::id("claude-old").expect("session id");
-    let mut terminal = running_agent_with_session(Agent::Claude, &old, now);
-    let origin = ReportOrigin::official(Agent::Claude).expect("official Claude");
-    for (seq, id) in [(10, "claude-nested"), (11, "claude-relaunch")] {
-        assert_eq!(
-            terminal.report_session_start_outcome_at(
-                &origin,
-                shepr_agent::resume::AgentSessionRef::id(id),
-                Some(seq),
-                startup_source(),
-                now + Duration::from_millis(seq),
-            ),
-            HookOutcome::Parked
-        );
-    }
-    for (seq, id) in [(10, "delayed"), (11, "duplicate"), (12, "")] {
-        assert!(matches!(
-            terminal.report_session_start_outcome_at(
-                &origin,
-                shepr_agent::resume::AgentSessionRef::id(id),
-                Some(seq),
-                startup_source(),
-                now + Duration::from_millis(20 + seq),
-            ),
-            HookOutcome::Rejected(_)
-        ));
-    }
-    terminal.set_detected_state_with_screen_signals_at(
-        Some(Agent::Claude),
-        AgentState::Idle,
-        false,
-        true,
-        now + Duration::from_millis(300),
-    );
-    terminal.set_detected_agent_process_at(Agent::Claude, now + Duration::from_millis(600));
-    assert_eq!(
-        current_session_ref(&terminal),
-        shepr_agent::resume::AgentSessionRef::id("claude-relaunch")
-    );
-}
-
-#[test]
-fn only_a_startup_against_a_live_process_is_held() {
-    let now = Instant::now();
-    let old = shepr_agent::resume::AgentSessionRef::id("claude-old").expect("session id");
-    let origin = ReportOrigin::official(Agent::Claude).expect("official Claude");
-    // An omitted or unknown start source is no process start.
-    for source in [
-        ReportedSessionStart::Omitted,
-        ReportedSessionStart::Unrecognized,
-    ] {
-        let mut terminal = running_agent_with_session(Agent::Claude, &old, now);
-        assert_eq!(
-            terminal.report_session_start_outcome_at(
-                &origin,
-                shepr_agent::resume::AgentSessionRef::id("claude-other"),
-                Some(10),
-                source,
-                now + Duration::from_millis(10),
-            ),
-            HookOutcome::Rejected(HookRejection::ReplacedSession)
-        );
-        assert!(terminal.replacement_start.is_none());
-    }
-    // With no live process held, nothing can confirm a relaunch.
-    let mut terminal = test_terminal();
-    terminal.set_persisted_agent_session(
-        PersistedAgentSession::new(*origin.source(), old.clone()).expect("test session"),
-    );
-    assert_eq!(
-        terminal.report_session_start_outcome_at(
-            &origin,
-            shepr_agent::resume::AgentSessionRef::id("claude-other"),
-            Some(10),
-            startup_source(),
-            now + Duration::from_millis(10),
-        ),
-        HookOutcome::Rejected(HookRejection::ReplacedSession)
-    );
-    assert!(terminal.replacement_start.is_none());
-}
-
-#[test]
-fn the_pane_ending_discards_a_held_relaunch_start() {
-    let now = Instant::now();
-    let old = shepr_agent::resume::AgentSessionRef::id("claude-old").expect("session id");
-    let mut terminal = running_agent_with_session(Agent::Claude, &old, now);
-    let origin = ReportOrigin::official(Agent::Claude).expect("official Claude");
-    terminal.report_session_start_outcome_at(
-        &origin,
-        shepr_agent::resume::AgentSessionRef::id("claude-new"),
-        Some(10),
-        startup_source(),
-        now + Duration::from_millis(10),
-    );
-    terminal.set_pane_process_exit_at(true, now + Duration::from_millis(20));
-    assert!(terminal.replacement_start.is_none());
-    // The checkpoint keeps what the pane held when it died.
-    assert_eq!(current_session_ref(&terminal), Some(old));
 }
 
 #[test]
@@ -4848,30 +3723,6 @@ fn process_exit_older_than_detector_presence_cannot_release_live_authority() {
 }
 
 #[test]
-fn one_ordered_change_admits_a_parked_relaunch_at_the_exit_instant() {
-    for (agent, old, new) in relaunch_rows() {
-        let now = Instant::now();
-        let mut ownership = running_agent_with_session(agent, &old, now);
-        let origin = ReportOrigin::official(agent).expect("official");
-        assert_eq!(
-            ownership.report_session_start_outcome_at(
-                &origin,
-                Some(new.clone()),
-                Some(10),
-                startup_source(),
-                now,
-            ),
-            HookOutcome::Parked
-        );
-        let change = ownership.change_owner(Some(agent), Some(agent), 2, false, now);
-        assert!(change.session_ref_changed);
-        assert_eq!(current_session_ref(&ownership), Some(new), "{agent}");
-        assert_eq!(ownership.effective_agent(), Some(agent));
-        assert!(ownership.checkpoint_candidate.is_none());
-    }
-}
-
-#[test]
 fn only_the_first_matching_owner_can_inherit_the_restore_seed() {
     let now = Instant::now();
     let session = PersistedAgentSession::new(
@@ -4900,7 +3751,7 @@ fn only_the_first_matching_owner_can_inherit_the_restore_seed() {
             ownership.persisted_agent_session(),
             inherits.then_some(&session)
         );
-        assert!(ownership.restore_seed.is_none());
+        assert_eq!(ownership.restore_seed.is_some(), inherits);
     }
 }
 
@@ -4927,7 +3778,7 @@ fn a_successor_invalidates_the_candidate_even_if_its_exit_is_all_that_arrives() 
 }
 
 #[test]
-fn first_presence_discards_foreign_early_sessions_even_after_a_later_hook() {
+fn first_presence_discards_any_history_from_before_the_tenure() {
     let start = Instant::now();
     let probe = start + Duration::from_secs(1);
     let later = probe + Duration::from_secs(1);
@@ -4956,7 +3807,7 @@ fn first_presence_discards_foreign_early_sessions_even_after_a_later_hook() {
                     .expect("early session");
             }
             assert_eq!(current_session_ref(&ownership), Some(session.clone()));
-            let expected = (agent == Agent::Codex).then_some(session);
+            let expected = None;
             ownership.change_owner(None, Some(agent), 1, false, probe);
             assert_eq!(ownership.effective_agent(), Some(agent));
             assert_eq!(current_session_ref(&ownership), expected);
@@ -4965,5 +3816,178 @@ fn first_presence_discards_foreign_early_sessions_even_after_a_later_hook() {
             ownership.change_owner(Some(agent), None, 2, false, later);
             assert_eq!(current_session_ref(&ownership), None);
         }
+    }
+}
+
+#[test]
+fn first_known_start_can_supersede_only_an_unconfirmed_seed() {
+    for (agent, old, new) in relaunch_rows() {
+        let now = Instant::now();
+        let origin = ReportOrigin::official(agent).expect("origin");
+        for confirm in [true, false] {
+            let mut terminal = test_terminal();
+            terminal.seed_restore(origin.session(old.clone()).expect("seed"));
+            terminal.change_owner(None, Some(agent), 1, false, now);
+            if confirm {
+                assert!(matches!(
+                    terminal.report_session_start_outcome_at(
+                        &origin,
+                        Some(old.clone()),
+                        Some(10),
+                        startup_source(),
+                        now
+                    ),
+                    HookOutcome::Applied(_)
+                ));
+            }
+            let result = terminal.report_session_start_outcome_at(
+                &origin,
+                Some(new.clone()),
+                Some(11),
+                startup_source(),
+                now,
+            );
+            if confirm {
+                assert_eq!(
+                    result,
+                    HookOutcome::Rejected(HookRejection::ReplacedSession)
+                );
+                assert_eq!(current_session_ref(&terminal), Some(old.clone()));
+            } else {
+                assert!(matches!(result, HookOutcome::Applied(_)));
+                assert_eq!(current_session_ref(&terminal), Some(new.clone()));
+            }
+            // Replacement never borrows the previous tenure's rejected start
+            // or its ordering, even within one detector tick.
+            terminal.change_owner(Some(agent), Some(agent), 2, false, now);
+            assert_eq!(current_session_ref(&terminal), None);
+            assert!(matches!(
+                terminal.report_session_start_outcome_at(
+                    &origin,
+                    Some(new.clone()),
+                    Some(1),
+                    startup_source(),
+                    now
+                ),
+                HookOutcome::Applied(_)
+            ));
+        }
+    }
+}
+
+#[test]
+fn inherited_identity_survives_only_for_the_exit_checkpoint() {
+    let now = Instant::now();
+    for identified in [true, false] {
+        let mut terminal = test_terminal();
+        let seed = kimi_origin()
+            .session(kimi_root().expect("id"))
+            .expect("seed");
+        terminal.seed_restore(seed.clone());
+        if identified {
+            terminal.change_owner(None, Some(Agent::Kimi), 1, false, now);
+            terminal.change_owner(Some(Agent::Kimi), None, 2, false, now);
+            assert_eq!(terminal.persisted_agent_session(), None);
+        }
+        terminal.set_pane_process_exit_at(true, now);
+        assert_eq!(terminal.persisted_agent_session(), Some(&seed));
+    }
+}
+
+#[test]
+fn pending_state_requires_a_matching_older_start_in_its_own_tenure() {
+    for (skipped, seq, other, applies) in [
+        (false, 9, false, true),
+        (false, 10, false, false),
+        (false, 11, false, false),
+        (false, 9, true, false),
+        (true, 9, false, false),
+    ] {
+        let mut terminal = test_terminal();
+        let now = Instant::now();
+        let origin = kimi_origin();
+        let old = shepr_agent::resume::AgentSessionRef::id("old").expect("id");
+        terminal.seed_restore(origin.session(old.clone()).expect("seed"));
+        terminal.change_owner(None, Some(Agent::Kimi), 1, false, now);
+        assert_eq!(
+            terminal.report_hook_outcome_at(
+                origin,
+                AgentState::Working,
+                kimi_root(),
+                Some(10),
+                now.into()
+            ),
+            HookOutcome::Parked
+        );
+        if skipped {
+            terminal.change_owner(Some(Agent::Kimi), Some(Agent::Kimi), 3, true, now);
+        }
+        let first = if other { Some(old) } else { kimi_root() };
+        assert!(matches!(
+            terminal.report_session_start_outcome_at(
+                &origin,
+                first,
+                Some(seq),
+                startup_source(),
+                now
+            ),
+            HookOutcome::Applied(_)
+        ));
+        if other {
+            assert!(matches!(
+                terminal.report_session_start_outcome_at(
+                    &origin,
+                    kimi_root(),
+                    Some(10),
+                    startup_source(),
+                    now
+                ),
+                HookOutcome::Applied(_)
+            ));
+        }
+        assert_eq!(terminal.full_lifecycle_hook_authority_active(), applies);
+        assert_eq!(terminal.last_unapplied_hook_report(), None);
+    }
+}
+
+#[test]
+fn unsequenced_selection_carries_matching_state_and_reselection_keeps_its_order() {
+    let mut terminal = test_terminal();
+    let now = Instant::now();
+    let origin = ReportOrigin::official(Agent::OpenCode).expect("origin");
+    let id = shepr_agent::resume::AgentSessionRef::id("selected");
+    terminal.change_owner(None, Some(Agent::OpenCode), 1, false, now);
+    assert_eq!(
+        terminal.report_hook_outcome_at(
+            origin,
+            AgentState::Working,
+            id.clone(),
+            Some(10),
+            now.into()
+        ),
+        HookOutcome::Parked
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            terminal.report_session_start_outcome_at(
+                &origin,
+                id.clone(),
+                None,
+                ReportedSessionStart::Known(AgentSessionStartSource::Select),
+                now
+            ),
+            HookOutcome::Applied(_)
+        ));
+        assert_eq!(terminal.state(), AgentState::Working);
+        assert_eq!(
+            terminal.report_hook_outcome_at(
+                origin,
+                AgentState::Idle,
+                id.clone(),
+                Some(9),
+                now.into()
+            ),
+            HookOutcome::Rejected(HookRejection::OutOfOrder)
+        );
     }
 }
