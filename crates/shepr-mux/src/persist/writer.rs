@@ -48,9 +48,35 @@ fn session_clear_failed(path: &Path, err: &str) {
     );
 }
 
+// A failed publication can retry against a different link target or a
+// replacement at the same name. Reuse a durable copy only for that version.
+#[derive(PartialEq, Eq)]
+struct BackupSource {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl BackupSource {
+    fn observe(path: &Path) -> io::Result<Option<Self>> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(Self {
+                device: meta.dev(),
+                inode: meta.ino(),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Shared by autosave, pane-exit checkpoints, and shutdown.
 pub(super) struct SessionWriter {
     path: PathBuf,
+    preserved: Option<BackupSource>,
     backup_policy: SessionBackupPolicy,
     _lease: super::lock::DataDirLease,
     /// The session file's and the newest snapshot's layouts, which the
@@ -67,6 +93,7 @@ impl SessionWriter {
         let path = files::session_path(lease.directory());
         Self {
             path,
+            preserved: None,
             backup_policy,
             _lease: lease,
             snapshot_fingerprints: SnapshotState::default(),
@@ -86,9 +113,24 @@ impl SessionWriter {
         if self.backup_policy != SessionBackupPolicy::PreserveExisting {
             return Ok(());
         }
+        let source = BackupSource::observe(&self.path);
+        if let Ok(Some(version)) = &source
+            && self.preserved.as_ref() == Some(version)
+        {
+            return Ok(());
+        }
         match preserve_existing(&self.path, now) {
-            Ok(true) => self.backup_policy = SessionBackupPolicy::NoBackupNeeded,
-            Ok(false) => {}
+            Ok(copied) => {
+                // Let recovery classify source errors first. A missing file
+                // also needs a second look if it appeared during the copy.
+                let source = source.map_err(SaveError::Io)?;
+                if copied != source.is_some() || BackupSource::observe(&self.path)? != source {
+                    return Err(SaveError::Io(io::Error::other(
+                        "session changed during backup",
+                    )));
+                }
+                self.preserved = source;
+            }
             // Either way nothing is written before the copy exists. Only a
             // cause the operator must fix ends saving for this boot.
             Err(error) => {
@@ -157,6 +199,7 @@ impl SessionWriter {
                 return Err(SaveError::Io(err));
             }
         };
+        self.preserved = None;
         self.snapshot_fingerprints.remember_current(snapshot);
         self.backup_policy = SessionBackupPolicy::NoBackupNeeded;
         recovery::finish_snapshot(
@@ -191,6 +234,9 @@ impl SessionWriter {
         }
         recovery::preserve_snapshot(&self.path, now, &mut self.snapshot_fingerprints);
         let result = clear(&self.path);
+        if result.is_ok() {
+            self.preserved = None;
+        }
         match result {
             Ok(files::ClearOutcome::Durable) => {
                 self.snapshot_fingerprints.forget_current();
@@ -739,6 +785,22 @@ mod tests {
         writer.clear_for_test().expect("clear");
         assert!(!writer.path.try_exists().expect("test stat"));
         assert_eq!(backups(&writer), vec![b"late layout".to_vec()]);
+    }
+
+    #[test]
+    fn failed_clear_rechecks_a_retargeted_session_link() {
+        let mut writer = writer(true);
+        for name in ["first", "second"] {
+            std::fs::write(writer.path.with_file_name(name), name).expect("source");
+            std::os::unix::fs::symlink(name, &writer.path).expect("session link");
+            writer
+                .clear_with_operation(SystemTime::now(), |_| Err(io::Error::other("failed clear")))
+                .expect_err("failed clear");
+            std::fs::remove_file(&writer.path).expect("unlink");
+        }
+        let mut copies = backups(&writer);
+        copies.sort();
+        assert_eq!(copies, vec![b"first".to_vec(), b"second".to_vec()]);
     }
 
     #[test]

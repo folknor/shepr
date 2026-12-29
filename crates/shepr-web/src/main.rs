@@ -80,9 +80,17 @@ struct App {
     config: Arc<ValidatedClientConfig>,
 }
 
+fn matches_build(uri: &axum::http::Uri) -> bool {
+    uri.query()
+        .is_some_and(|page| shepr_protocol::builds_match(shepr_protocol::BUILD_ID, page))
+}
+
 async fn asset(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     if !app.d.accepts(&headers, false) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if (uri.path().ends_with(".js") || uri.path().ends_with(".css")) && !matches_build(&uri) {
+        return StatusCode::CONFLICT.into_response();
     }
     let (mime, body) = match uri.path() {
         "/" => ("text/html", include_str!("assets/index.html")),
@@ -110,17 +118,37 @@ async fn asset(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http:
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        body,
+        body.replace("__BUILD__", shepr_protocol::BUILD_ID),
     )
         .into_response()
 }
 async fn upgrade(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
     if !app.d.accepts(&headers, true) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !matches_build(&uri) {
+        return ws.on_upgrade(|mut socket| async move {
+            let close = Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 4001,
+                reason: "Reload shepr".into(),
+            }));
+            // Finish the close handshake even if the page already sent a poll.
+            let _closed = tokio::time::timeout(limits::WRITE, async {
+                socket.send(close).await?;
+                while let Some(frame) = socket.recv().await {
+                    if matches!(frame?, Message::Close(_)) {
+                        break;
+                    }
+                }
+                Ok::<_, axum::Error>(())
+            })
+            .await;
+        });
     }
     ws.max_message_size(limits::MESSAGE)
         .max_frame_size(limits::MESSAGE)

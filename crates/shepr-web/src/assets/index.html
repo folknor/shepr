@@ -7,11 +7,13 @@
 <title>shepr</title>
 <link rel="manifest" href="/app.webmanifest">
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
-<link rel="stylesheet" href="/style.css">
-<link rel="stylesheet" href="/fleet.css">
-<script type="module" src="/app.js"></script>
+<link rel="stylesheet" href="/style.css?__BUILD__">
+<link rel="stylesheet" href="/fleet.css?__BUILD__">
+<script type="module" src="/app.js?__BUILD__"></script>
 </head>
 <body>
+<aside id="stale" hidden>Update available. Copy drafts and transcripts before reloading.
+<button id="reload">Reload</button></aside>
 <header>
   <nav>
     <button aria-controls="master" aria-pressed="true">Master</button>
@@ -22,7 +24,7 @@
 <aside id="warning" role="alert" hidden></aside>
 <aside id="uncertain" role="alert" hidden>Delivery unknown. Check the transcript before sending again.<button id="checked">Checked</button></aside>
 <main id="master">
-  <div class="toolbar"><span id="status" role="status">Connecting to speilegg...</span>
+  <div class="toolbar"><span id="status" role="status">Connecting to speilegg... Reload if this persists.</span>
     <button id="session" disabled>New session</button>
     <button id="interrupt" hidden>Interrupt</button>
   </div>

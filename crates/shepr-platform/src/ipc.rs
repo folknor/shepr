@@ -977,13 +977,15 @@ pub fn peer_description(stream: &LocalStream) -> Option<String> {
     }
 }
 
-/// The command name in `/proc/<pid>/stat`: the text between the first `(` and
-/// the last `)`, since the name itself may contain parentheses.
 fn process_comm(pid: libc::pid_t) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let open = stat.find('(')?;
-    let close = stat.rfind(')')?;
-    stat.get(open + 1..close).map(str::to_owned)
+    let pid = crate::Pid::new(u32::try_from(pid).ok()?)?;
+    crate::process::StatRecord::read(pid, diagnostic_comm).ok()
+}
+
+/// The command name for a diagnostic. A process chooses its own, control
+/// characters included, so they are escaped.
+fn diagnostic_comm(record: &crate::process::StatRecord<'_>) -> Option<String> {
+    Some(record.comm.escape_debug().to_string())
 }
 
 fn peer_uid(stream: &LocalStream) -> io::Result<libc::uid_t> {
@@ -1153,6 +1155,15 @@ pub fn restrict_socket_permissions(path: &Path, mode: u32) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn peer_name_stays_on_one_line() {
+        let pid = crate::Pid::new(32).expect("pid");
+        let raw = b"32 ((x)\n\xff) S";
+        let name = crate::process::StatRecord::project(pid, raw, diagnostic_comm).expect("name");
+        assert_eq!(name, "(x)\\n\u{fffd}");
+        assert!(crate::process::StatRecord::project(pid, b"33 (x) S", diagnostic_comm).is_none());
+    }
 
     fn startup_lock_path_for_test(socket_path: &Path) -> PathBuf {
         socket_path

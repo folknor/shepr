@@ -14,7 +14,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DIRECTORY: &str = ".gemini/antigravity-cli";
@@ -190,6 +191,9 @@ pub struct Probe {
     pub runtime: PathBuf,
     pub path: OsString,
     pub unified: bool,
+    /// Development fixtures only: a stray development setting must never
+    /// spend a real login, so only a synthetic login file is ever queried.
+    pub synthetic_only: bool,
 }
 
 struct FileLogin {
@@ -229,6 +233,9 @@ impl Probe {
 
     fn run(&self, file: Option<&FileLogin>, deadline: Instant) -> Result<Sample, Problem> {
         static BUDGET: ChildBudget = ChildBudget::new("agy-usage", 1);
+        if self.synthetic_only && !file.is_some_and(|login| login.bytes.0.starts_with(b"fixture")) {
+            return Err(Problem::SignIn);
+        }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -343,19 +350,17 @@ impl Probe {
     // Drop a switched file's figures promptly, but never launch another
     // query before the cadence expires. Desktop switches are observable
     // only through the next agy invocation and its own fresh log.
-    fn poll(&self, cache: &mut Option<Cache>) -> Option<Result<Sample, Problem>> {
-        let Ok(file) = self.login() else {
-            return Some(Err(Problem::Failed));
-        };
+    fn validate(&self, cache: &mut Option<Cache>) -> io::Result<Option<Result<Sample, Problem>>> {
+        let file = self.login()?;
         let key = file.as_ref().map(FileLogin::key);
         if let Some(previous) = cache
             && Instant::now() < previous.due
         {
             if previous.file != key {
                 previous.file = key;
-                return Some(Err(Problem::Changed));
+                return Ok(Some(Err(Problem::Changed)));
             }
-            return None;
+            return Ok(None);
         }
         let result = self.run(
             file.as_ref(),
@@ -374,29 +379,57 @@ impl Probe {
             file: key,
             due: Instant::now() + USAGE_POLL_CADENCE,
         });
-        Some(match self.login() {
+        Ok(Some(match self.login() {
             Ok(now) if now.as_ref().map(FileLogin::key) == key => result,
             Ok(_) => Err(Problem::Changed),
             Err(_) => Err(Problem::Failed),
-        })
+        }))
     }
 
     pub fn start(self) -> io::Result<Worker> {
         let (wake, ticks) = mpsc::sync_channel(1);
         let (send, results) = mpsc::channel();
+        let activation = Arc::new(AtomicU64::new(1));
+        let current = Arc::clone(&activation);
         std::thread::Builder::new()
             .name("agy-usage".into())
             .spawn(move || {
                 let mut cache = None;
+                let mut validated = Err(Problem::Changed);
+                let mut checked_epoch = 0;
                 while ticks.recv().is_ok() {
-                    if let Some(result) = self.poll(&mut cache)
-                        && send.send(result).is_err()
-                    {
+                    // Coalesce a queued wake with the latest attachment.
+                    let epoch = current.load(Ordering::Acquire);
+                    if epoch % 2 == 0 {
+                        continue;
+                    }
+                    if epoch != checked_epoch {
+                        // Desktop identity cannot be checked without running agy.
+                        if cache
+                            .as_ref()
+                            .is_some_and(|entry: &Cache| entry.file.is_none())
+                        {
+                            validated = Err(Problem::Changed);
+                        }
+                        checked_epoch = epoch;
+                    }
+                    let result = match self.validate(&mut cache) {
+                        // A failed login check leaves the previous sample available
+                        // for validation on the next tick, without another query.
+                        Err(_) => Err(Problem::Failed),
+                        Ok(Some(result)) => {
+                            validated = result.map(Arc::new);
+                            validated.clone()
+                        }
+                        Ok(None) => validated.clone(),
+                    };
+                    if send.send((epoch, result)).is_err() {
                         break;
                     }
                 }
             })?;
         Ok(Worker {
+            activation,
             wake,
             results,
             latest: Err(Problem::Changed),
@@ -404,21 +437,37 @@ impl Probe {
     }
 }
 
+type Reading = Result<Arc<Sample>, Problem>;
+
 pub struct Worker {
+    activation: Arc<AtomicU64>,
     wake: mpsc::SyncSender<()>,
-    results: mpsc::Receiver<Result<Sample, Problem>>,
-    latest: Result<Sample, Problem>,
+    results: mpsc::Receiver<(u64, Reading)>,
+    latest: Reading,
 }
 
 impl Worker {
-    pub fn tick(&mut self) -> Result<&Sample, Problem> {
-        if let Ok(result) = self.results.try_recv() {
-            self.latest = result;
+    pub fn set_active(&mut self, active: bool) {
+        let epoch = self.activation.load(Ordering::Relaxed);
+        if active != (epoch % 2 == 1) {
+            self.activation.store(epoch + 1, Ordering::Release);
+            self.latest = Err(Problem::Changed);
         }
-        if let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+    }
+
+    pub fn tick(&mut self) -> Result<&Sample, Problem> {
+        let epoch = self.activation.load(Ordering::Acquire);
+        while let Ok((generation, result)) = self.results.try_recv() {
+            if generation == epoch {
+                self.latest = result;
+            }
+        }
+        if epoch % 2 == 1
+            && let Err(mpsc::TrySendError::Disconnected(_)) = self.wake.try_send(())
+        {
             return Err(Problem::Failed);
         }
-        self.latest.as_ref().map_err(|e| *e)
+        self.latest.as_deref().map_err(|e| *e)
     }
 }
 
@@ -427,6 +476,53 @@ mod tests {
     use super::*;
     use shepr_test_support::fixture::{Step, stand_in};
     use shepr_test_support::{IsolatedEnv, ScratchDir};
+
+    impl Probe {
+        fn poll(&self, cache: &mut Option<Cache>) -> Option<Result<Sample, Problem>> {
+            self.validate(cache).unwrap_or(Some(Err(Problem::Failed)))
+        }
+    }
+
+    #[test]
+    fn fixture_mode_never_queries_a_real_login() {
+        let env = IsolatedEnv::new();
+        let scratch = ScratchDir::new("agy-synthetic");
+        let mut probe = desktop_probe(&env, &scratch);
+        probe.synthetic_only = true;
+        let deadline = Instant::now();
+        assert_eq!(probe.run(None, deadline).err(), Some(Problem::SignIn));
+        let real = FileLogin {
+            name: LEGACY,
+            bytes: SecretBuffer(b"real".to_vec()),
+        };
+        assert_eq!(
+            probe.run(Some(&real), deadline).err(),
+            Some(Problem::SignIn)
+        );
+    }
+
+    #[test]
+    fn detach_discards_completed_and_pending_checks() {
+        let (wake, ticks) = mpsc::sync_channel(1);
+        let (send, results) = mpsc::channel();
+        let mut worker = Worker {
+            activation: Arc::new(AtomicU64::new(1)),
+            wake,
+            results,
+            latest: Err(Problem::Locked),
+        };
+        assert_eq!(worker.tick().err(), Some(Problem::Locked));
+        worker.set_active(false);
+        ticks.recv().expect("queued");
+        let old = 1;
+        assert_ne!(old, worker.activation.load(Ordering::Acquire));
+        send.send((old, Err(Problem::Install)))
+            .expect("late completion");
+        worker.set_active(true);
+        assert_eq!(worker.tick().err(), Some(Problem::Changed));
+        ticks.recv().expect("new check");
+        assert_eq!(worker.activation.load(Ordering::Acquire), 3);
+    }
 
     #[test]
     fn quota_families_and_managed_accounts() {
@@ -465,6 +561,7 @@ mod tests {
             runtime: scratch.to_path_buf(),
             path: env.home().into_os_string(),
             unified: true,
+            synthetic_only: false,
         };
         let dir = env.home().join(DIRECTORY);
         fs::create_dir_all(&dir).expect("profile");
@@ -485,6 +582,13 @@ mod tests {
             original
         );
         assert!(probe.poll(&mut cache).is_none());
+        let saved = dir.join("saved-login");
+        fs::rename(dir.join(UNIFIED), &saved).expect("hold login");
+        fs::create_dir(dir.join(UNIFIED)).expect("unreadable login");
+        assert!(probe.validate(&mut cache).is_err());
+        fs::remove_dir(dir.join(UNIFIED)).expect("remove obstruction");
+        fs::rename(saved, dir.join(UNIFIED)).expect("restore login");
+        assert!(matches!(probe.validate(&mut cache), Ok(None)));
         fs::remove_file(dir.join(MARKER)).expect("switch");
         assert!(matches!(
             probe.poll(&mut cache),
@@ -506,6 +610,7 @@ mod tests {
             runtime: scratch.to_path_buf(),
             path: env.home().into_os_string(),
             unified: true,
+            synthetic_only: false,
         }
     }
 

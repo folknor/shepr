@@ -54,7 +54,9 @@ impl App {
                     agent = %origin.agent(),
                     reported_start_source = source.as_str(),
                     seq = ?params.seq,
-                    session_ref = ?session_ref,
+                    session_ref_kind = ?session_ref
+                        .as_ref()
+                        .map(shepr_agent::resume::AgentSessionRef::kind),
                     "agent integration reported an unknown session start source; \
                      recording the session without letting it replace one"
                 );

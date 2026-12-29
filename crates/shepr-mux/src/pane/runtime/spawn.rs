@@ -374,7 +374,7 @@ impl PaneLauncher {
             ));
         }
         let resume_identity = resume_session_ref.map(|session_ref| {
-            crate::pane::detect::ResumeDetectionIdentity::new(public_id, session_ref.clone())
+            crate::pane::detect::ResumeDetectionIdentity::new(public_id, session_ref.kind())
         });
         let launch_env = PaneLaunchEnv::new(self.handles.socket_path.clone(), public_id);
         let (host_terminal_theme, host_terminal_appearance) = match presentation {
@@ -403,8 +403,7 @@ impl PaneLauncher {
             cols,
             scrollback,
             launch_kind,
-            cwd,
-            std::path::Path::new(self.inherited_command.program()),
+            std::path::Path::new(cmd.program()),
         );
 
         let terminal = prepare_terminal(
@@ -454,7 +453,6 @@ impl PaneLauncher {
                     pane = %pane_id,
                     public_pane_id = %public_id,
                     kind = ?launch_kind,
-                    cwd = %cwd.display(),
                     stage = failure.stage,
                     error = %failure.source,
                     "failed to start pane"

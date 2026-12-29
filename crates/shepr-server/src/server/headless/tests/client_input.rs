@@ -159,7 +159,7 @@ async fn client_shell_input_targets_runtime_without_server_shell_classification(
 }
 
 #[tokio::test]
-async fn client_shell_hidden_pane_rejects_presses_but_accepts_releases() {
+async fn client_shell_hidden_pane_rejects_presses_and_unmatched_releases() {
     let mut server = test_headless_server();
     let visible = shepr_mux::workspace::Workspace::test_new("visible-input");
     let hidden = shepr_mux::workspace::Workspace::test_new("hidden-input");
@@ -218,8 +218,26 @@ async fn client_shell_hidden_pane_rejects_presses_but_accepts_releases() {
             events: vec![key(shepr_protocol::ClientKeyKind::Release)],
         })
     );
-    assert!(!input_rx.recv().await.expect("encoded release").is_empty());
+    assert!(input_rx.try_recv().is_err());
     assert_eq!(server.clients.foreground_client_id(), None);
+
+    let client_id = ClientId::test_new(11);
+    let visible_id = server.app.state().ws(0).id();
+    assert!(server.place_test_client_on_workspace(client_id, pane_id.workspace_id()));
+    server.test_handle_server_event(ServerEvent::ShellPaneInput {
+        client_id,
+        pane_id,
+        events: vec![key(shepr_protocol::ClientKeyKind::Press)],
+    });
+    assert!(!input_rx.try_recv().expect("visible press").is_empty());
+    assert!(server.place_test_client_on_workspace(client_id, &visible_id));
+    server.test_handle_server_event(ServerEvent::ShellPaneInput {
+        client_id,
+        pane_id,
+        events: vec![key(shepr_protocol::ClientKeyKind::Release)],
+    });
+    assert!(!input_rx.try_recv().expect("late release").is_empty());
+
     shutdown_test_runtimes(&mut server);
 }
 
@@ -799,6 +817,28 @@ fn client_page_key(
 }
 
 #[test]
+fn legacy_key_up_preserves_another_viewers_scroll_position() {
+    with_scrollback_test_runtime(b"", 3, |runtime, input_rx| {
+        let up = client_page_key(
+            shepr_protocol::ClientKeyCode::Char('x'),
+            crossterm::event::KeyModifiers::empty(),
+            shepr_protocol::ClientKeyKind::Release,
+        );
+        let change = apply_client_pane_input_events(runtime, &[up]).expect("legacy up");
+        assert!(!change.is_changed());
+        assert!(input_rx.try_recv().is_err());
+        assert_eq!(
+            runtime
+                .read()
+                .scroll_metrics()
+                .expect("history")
+                .offset_from_bottom,
+            3
+        );
+    });
+}
+
+#[test]
 fn client_plain_page_keys_scroll_shell_transcript_by_pane_height() {
     with_scrollback_test_runtime(b"", 0, |runtime, input_rx| {
         apply_client_pane_input_events(
@@ -946,7 +986,23 @@ fn client_shell_streams_focused_pane_report_all_demand() {
 #[tokio::test]
 async fn client_shell_release_cleanup_does_not_promote_and_survives_disconnect() {
     let mut server = test_headless_server();
-    let mut input_rx = install_focused_test_runtime(&mut server, b"\x1b[>3u");
+    let workspace = shepr_mux::workspace::Workspace::test_new("shared-release");
+    let target = workspace.tree().root();
+    let history = format!("{}\x1b[>3u", "line\r\n".repeat(80));
+    let (runtime, mut input_rx) =
+        shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
+            80,
+            24,
+            4096,
+            history.as_bytes(),
+            4,
+        );
+    server
+        .app
+        .test_state_mut()
+        .test_set_workspaces(vec![workspace]);
+    server.app.insert_test_runtime(target, runtime);
+    server.app.test_state_mut().seed_bookmark_index(Some(0));
     let pane_id = focused_test_pane(&server);
     for client_id in [1, 2] {
         server.insert_test_client(
@@ -1016,6 +1072,15 @@ async fn client_shell_release_cleanup_does_not_promote_and_survives_disconnect()
             .expect("second encoded press")
             .is_empty()
     );
+    // The other viewer is reading history when the sender leaves.
+    assert!(
+        server
+            .app
+            .pane_runtime(target)
+            .expect("runtime")
+            .scroll_up(2)
+            .is_changed()
+    );
     assert!(server.test_handle_server_event(ServerEvent::Disconnected {
         client_id: ClientId::test_new(1)
     }));
@@ -1025,6 +1090,17 @@ async fn client_shell_release_cleanup_does_not_promote_and_survives_disconnect()
             .await
             .expect("disconnect synthesized release")
             .is_empty()
+    );
+    assert_eq!(
+        server
+            .app
+            .pane_runtime(target)
+            .expect("runtime")
+            .read()
+            .scroll_metrics()
+            .expect("history")
+            .offset_from_bottom,
+        2
     );
     shutdown_test_runtimes(&mut server);
 }

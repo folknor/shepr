@@ -18,12 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## MST-070 - An unopenable conversation logs an error on every retry
-
-While a client polls, Master retries a conversation it cannot open about every
-ten seconds and logs an `ERROR` each time. Log when the reason changes. Found by
-reading, not observed.
-
 ## MST-008 - A deploy recheck cannot see changed uncommitted work
 
 The recheck before a deploy (shepr-server/src/app/master/deploy.rs) compares
@@ -328,64 +322,6 @@ Put the 16384-byte order rule and 8192-event Turns bound in shepr-api/src/schema
 **Hygiene hunt, master-server.**
 
 * readings.rs warning uses <= 10, as do shepr-gui/src/usage.rs and shepr-web/src/assets/app.js. shepr-client/src/usage/summary.rs uses USAGE_LOW_PERCENT. docs/drive.md repeats it. Share the threshold and boundary fixtures across 9, 10 and 11, missing and expired. Schema Limit.left accepts up to 255 and accounts allow arbitrary strings and list sizes within the outer request. No percentage, control or aggregate projection checks precede warning, which repeats the account name per low window. One long name with many short windows can multiply the request into an enormous advisory. Bound projected text and validate typed percentages at ingress. Test expansion and keep unknown values unknown.
-
-## MST-045 - The unchanged-limits shortcut can keep a stale unknown-machine list
-
-**Hygiene hunt, master-server.**
-
-* Readings::attach computes unknown_machines from labels only for a full snapshot. elapsed compares accounts alone and returns zero for two empty sets. Changing configured machines with identical readings can therefore reuse an obsolete unknown list. Cache the labels too or send unknown_machines every time. Session choices overwrite current with the choosing client's accounts. Held stores only text so the original submitting snapshot is lost even without restart. Clarify the issuing-client wording in docs/drive.md or retain the intended snapshot. Test two clients with different accounts and a held order across restart.
-
-**Hygiene hunt, usage.**
-
-- Master app/master/readings.rs elapsed compares only the displayed account fields. New login
-  with the same label, host, health and figures is indistinguishable. attach also skips
-  recomputing unknown_machines on the shortcut because delivered stores only accounts, though
-  app/master/mod.rs obtains routes.labels afresh and separately sends machines. A changed
-  configured list can leave the prior unknown list obsolete. The comment promising detection of
-  every new sample or membership change is stronger than the data permits. Compare a complete
-  redacted snapshot including unknown membership, or send it each time. Test equal-looking
-  replacements and changed routes. Keep the existing relative-to-last-full semantics in
-  master/process.rs.
-
-**Design hunt, usage.**
-
-*Master compresses only part of the evidence it delivers*
-
-High confidence in the omitted input, medium in operational impact. In shepr-server/src/app/master/readings.rs attach computes unknown_machines from routes.labels and current hosts only after the elapsed shortcut. delivered contains only accounts. app/master/mod.rs records only readings.current in process::Call.snapshot and installs it on completion. routes.rs labels filters refused machines and checks a mapping for that route. If accounts are unchanged and the next order has a different list of unobserved machines, elapsed can return zero while the full unknown list has changed. model_input still supplies the new machines, so a model could recompute the difference. The shortcut is not an exact reconstruction of the full object as advertised.
-
-Use an internal LimitsSnapshot with accounts and the derived unknown labels. Construct it from typed route labels before JSON encoding, compare the entire snapshot modulo clock advance and remember exactly the full snapshot sent on successful completion. Keep the last full snapshot as baseline across successive deltas. Extend sidebar_snapshots_cover_unknown_hosts_and_only_repeat_changes with unchanged accounts and changed labels, empty accounts, and two successive deltas. Keep the existing reset on new session and compaction.
-
-**Design hunt, master-server.**
-
-- **Limits snapshot identity.** readings.rs attach derives unknown_machines from configured labels and accounts but elapsed and delivered compare only accounts. With identical accounts and a newly configured unmeasured machine between turns, the delta can claim unchanged even though the full snapshot differs. The owner row still has fresh machines. Bind the baseline to the full projection, invalidate on mapping changes, and use a typed full-or-elapsed result rather than checking extra.get("limits") in advance. Schema Limit.left accepts 101 through 255 and hosts are bare label/health tuples. Use a bounded percentage, named host readings and minutes distinct from Unix seconds. The low-limit warning is appropriately advisory.
-
-## MST-046 - Low-limit warnings quote ages frozen at submission
-
-**Hygiene hunt, master-server.**
-
-* Readings are frozen at submission and warning renders age and remaining percentage unchanged even after other approvals and waits. shepr-client/src/usage/master.rs suppresses due windows only when projecting them. A reset may have passed by the next start. Timestamp the projection and age it at warning time, or label the age as of submission. Service::complete clears delivered on compaction but only Owner/Recovered calls attach readings. A compacted call can lose them for the remainder of this turn. Test a delayed batch and compaction before a follow-up.
-
-**Hygiene hunt, usage.**
-
-- Master readings.current is set by Say and Session. warning later prints "seen N min ago" from
-  that frozen payload when an Approval or Running event is recorded. A long model turn or
-  earlier steps can pass a reset or stale boundary without advancing age. docs/drive.md
-  describes an order snapshot, which is appropriate, but the advisory reads as live. Record
-  receipt time and advance or qualify the warning as of submission. Test a delayed batch and
-  expired window without extra provider calls. The API schema accepts raw names, u8 percentages
-  and host health combinations. A trusted caller can still send 101, contradictory fields or
-  huge names. Validate the semantic shape once at ingress and bound advisory output. Do not
-  derive authority from any of these figures.
-
-**Design hunt, usage.**
-
-Separately, current is captured from Say or Session, not continually refreshed. warning uses those original ages and countdowns when a start is proposed. After a long batch a 'seen 1 min ago' advisory may be considerably older or past reset. If preserving order-time evidence, say the age was at submission or advance it by elapsed server time since receipt and withdraw due figures. Do not query providers from Master or change the requested target.
-
-## MST-047 - Reported model, effort and compaction values outlive their model
-
-**Hygiene hunt, master-server.**
-
-* process::reported updates model and effort independently. summary sets compact_at only for true and never clears a prior threshold on false. response clears only used at compact_boundary. Status falls back to the entire previous report for the same model with missing used, masking newer effort or compaction data. A new model without effort can inherit the old effort. Track model-specific samples and clear dependent values on identity change. Test model switch with omitted effort, repeated summaries and partial live reports. app/usage/readings.rs uses MASTER_ACTIVE * 2 to evict cached windows. That name in server limits.rs looks like a session count, but its consumer bounds reply windows and independently enumerates two durations. Rename and derive the multiplier from the duration table.
 
 ## MST-048 - The Claude launcher drops lookup errors and shares one helper budget
 

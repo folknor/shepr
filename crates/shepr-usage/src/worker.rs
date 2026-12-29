@@ -44,7 +44,7 @@ use crate::{claude_api, codex_api};
 /// The blocking operations the worker delegates. Production uses the real
 /// filesystem and straumr; tests stand a double in.
 pub(crate) trait UsageIo: Send + Sync + 'static {
-    fn read(&self, locator: &SourceLocator) -> ReadResult;
+    fn read(&self, locator: &SourceLocator, deadline: Instant) -> ReadResult;
     fn fetch(&self, request: Request) -> Outcome;
 }
 
@@ -54,13 +54,21 @@ pub(crate) struct SystemIo {
 }
 
 impl UsageIo for SystemIo {
-    fn read(&self, locator: &SourceLocator) -> ReadResult {
-        let file = crate::reader::read_source(locator);
-        if locator.provider == Provider::Claude {
-            let login = (self.config.claude_login)(&locator.directory, file.active_login());
-            return file.with_login(login);
+    fn read(&self, locator: &SourceLocator, deadline: Instant) -> ReadResult {
+        let read = || crate::reader::read_source(locator);
+        if locator.provider != Provider::Claude || self.config.fixture_port.is_some() {
+            return read();
         }
-        file
+        let mut file = None;
+        let login = (self.config.claude_login)(
+            &locator.directory,
+            &mut || file.get_or_insert_with(read).active_login(),
+            deadline,
+        );
+        if matches!(login, crate::ClaudeLogin::File) {
+            return file.unwrap_or_else(read);
+        }
+        ReadResult::Missing.with_login(login)
     }
 
     fn fetch(&self, request: Request) -> Outcome {
@@ -131,12 +139,16 @@ impl ControlShared {
     }
 }
 
+/// Resolve inherited credentials before asking the reader for saved state.
+pub type ClaudeSelector =
+    fn(&std::path::Path, &mut dyn FnMut() -> crate::SavedLogin, Instant) -> crate::ClaudeLogin;
+
 /// What the server configures.
 pub struct UsageConfig {
     /// Private development endpoint, only for synthetic credentials.
     pub fixture_port: Option<std::num::NonZeroU16>,
     /// Runs on a bounded reader, with the directory and saved login status.
-    pub claude_login: fn(&std::path::Path, bool) -> crate::ClaudeLogin,
+    pub claude_login: ClaudeSelector,
     /// The honest User-Agent sent with every request (`shepr/<version>`).
     pub user_agent: String,
     /// Where remembered sources live; `None` remembers nothing across runs.
@@ -207,15 +219,18 @@ impl UsageWorker {
 
     /// Whether any client is attached. Inactive means no reads and no
     /// requests; the last snapshot stays readable.
-    pub fn set_active(&self, active: bool) {
-        {
+    /// Returns the activation required of subsequent snapshots.
+    pub fn set_active(&self, active: bool) -> u64 {
+        let activation = {
             let mut control = self.control.lock();
             control.active = Some(active);
             if active {
                 control.activations += 1;
             }
-        }
+            control.activations
+        };
         self.signal();
+        activation
     }
 
     fn signal(&self) {
@@ -1123,6 +1138,7 @@ impl Worker {
             let io = Arc::clone(&self.io);
             let events = self.events.clone();
             let read_locator = locator.clone();
+            let deadline = now + self.timing.read_deadline;
             let started = std::thread::Builder::new()
                 .name("usage-read".into())
                 .spawn(move || {
@@ -1140,7 +1156,7 @@ impl Worker {
                             })
                             .ok();
                     }));
-                    let result = io.read(&read_locator);
+                    let result = io.read(&read_locator, deadline);
                     events
                         .send(Event::ReadDone {
                             locator: read_locator,
@@ -1188,19 +1204,13 @@ impl Worker {
         now: Instant,
         wall: SystemTime,
     ) -> Option<&Credential> {
-        if self.rejected.contains(generation) || self.denied.contains(generation) {
-            return None;
-        }
         self.sources.values().find_map(|source| {
             let credential = source.credential.as_ref()?;
-            let fresh = source.reconciled_epoch == self.epoch
-                && !source.unconfirmed
-                && source.failing_since.is_none()
-                && !source.readers_exhausted
-                && !source.stalled(now, &self.timing);
             (credential.generation == generation
-                && fresh
-                && credential.expires_at.is_none_or(|expiry| wall < expiry))
+                && matches!(
+                    self.availability(source, now, wall),
+                    Availability::Usable { .. }
+                ))
             .then_some(credential)
         })
     }
@@ -1415,9 +1425,19 @@ impl Worker {
             return;
         }
         match outcome {
+            // Nothing was sent, so this is no provider's verdict on the login.
+            Outcome::Refused(_) => {
+                self.failed(
+                    &pending.job,
+                    FailureClass::Transport,
+                    RetryAfter::None,
+                    now,
+                    wall,
+                );
+            }
             // Credential-specific refusals mark that generation only, never
             // the account: another generation of it may still be fine.
-            Outcome::Refused(_) | Outcome::Status { status: 403, .. } => {
+            Outcome::Status { status: 403, .. } => {
                 let held = self.held_generations();
                 self.denied.insert(generation, &held);
             }
@@ -1689,7 +1709,11 @@ impl Worker {
             .sources
             .iter()
             .map(|(locator, source)| {
-                let account = source.credential.as_ref().and_then(|credential| {
+                let credential = source
+                    .credential
+                    .as_ref()
+                    .filter(|_| source.reconciled_epoch == self.epoch);
+                let account = credential.and_then(|credential| {
                     self.generations
                         .get(&credential.generation)
                         .and_then(|state| state.account(credential.generation))
@@ -1698,9 +1722,7 @@ impl Worker {
                     locator: locator.clone(),
                     origin: source.origin,
                     availability: self.availability(source, now, wall),
-                    identity_health: source
-                        .credential
-                        .as_ref()
+                    identity_health: credential
                         .and_then(|credential| self.generations.get(&credential.generation))
                         .filter(|state| matches!(state.identity, Identity::Pending))
                         .map(|state| state.identity_health.clone()),
@@ -1734,6 +1756,7 @@ impl Worker {
         UsageSnapshot {
             incarnation: 0,
             revision: 0,
+            activation: self.seen_activations,
             accounts,
             sources,
             registry: self.registry_health,
@@ -1741,6 +1764,9 @@ impl Worker {
     }
 
     fn availability(&self, source: &SourceState, now: Instant, wall: SystemTime) -> Availability {
+        if source.reconciled_epoch != self.epoch {
+            return Availability::NotYetRead;
+        }
         // Persistence is the failing streak's grace in active time, whatever
         // the current read is doing.
         let persistent = source.failing_since.is_some_and(|since| {

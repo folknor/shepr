@@ -1,12 +1,12 @@
-import {render} from './chat.js';
-import {fleet} from './fleet.js';
-import {microphone} from './audio.js';
+import {render} from './chat.js?__BUILD__';
+import {fleet} from './fleet.js?__BUILD__';
+import {microphone} from './audio.js?__BUILD__';
 
 const $ = id => document.getElementById(id);
 const history = $('history'), events = $('events'), draft = $('draft');
 let socket, timer, reading, pending, summary, first = 0, end = 0, online = false;
 let follow, last, navigation = 0, expired, held, correction, sequence = 0;
-let reviewed = false;
+let proposal;
 const voice = microphone(send, warn, controls);
 const panes = fleet($('fleet'), send, voice.record, voice.cancel, text => voice.review(text, false));
 const bound = () => ({id:summary.id, revision:summary.revision});
@@ -64,7 +64,7 @@ function controls() {
   draft.readOnly = pending?.op === 'say';
   $('keep').disabled = draft.readOnly;
   for (const button of events.querySelectorAll('button[data-revision]')) {
-    button.disabled = !!busy || !reviewed || button.dataset.revision !== String(end) || summary.state !== 'blocked';
+    button.disabled = !!busy || !canDecide() || button.dataset.revision !== String(end) || summary.state !== 'blocked';
   }
 }
 function revokeFollow() {
@@ -112,13 +112,16 @@ function entry(event, time, revision) {
       card.append(node('b',title));
       if (event.task != null) card.append(detail);
       if (revision === summary.revision && summary.state === 'blocked') {
+        const marker = node('div', 'End of proposal');
+        card.append(marker);
+        proposal = {marker, revision};
         for (const approve of [false,true]) {
           const b = node('button', approve ? 'Approve' : 'Deny');
           b.dataset.revision = revision;
           b.disabled = true;
-          b.onclick = () => {
-            if (reviewed && revision === summary.revision && summary.state === 'blocked') act('decide',{approve});
-          };
+          onTurn(b, () => {
+            if (canDecide() && revision === summary.revision && summary.state === 'blocked') act('decide',{approve});
+          });
           card.append(b);
         }
       }
@@ -132,9 +135,25 @@ function entry(event, time, revision) {
   else card.append(event.text ?? event.message ?? '');
   return card;
 }
+function canDecide() {
+  if (!visible() || !proposal || proposal.revision !== summary.revision ||
+      end !== summary.revision || summary.state !== 'blocked') return false;
+  const rect = proposal.marker.getBoundingClientRect();
+  const box = history.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const top = viewport?.offsetTop ?? 0;
+  const bottom = top + (viewport?.height ?? innerHeight);
+  if (!history.clientHeight || !rect.height || !rect.width ||
+      rect.top < Math.max(box.top, top) || rect.bottom > Math.min(box.bottom, bottom)) return false;
+  const x = rect.left + rect.width / 2;
+  // Hit testing snaps to device pixels, so sample clear of the marker's edges.
+  return [rect.top + 2, rect.bottom - 2].every(y => document.elementFromPoint(x,y) === proposal.marker);
+}
+new ResizeObserver(position).observe(history);
+window.visualViewport?.addEventListener('resize', position);
+window.visualViewport?.addEventListener('scroll', position);
 function position() {
-  $('latest').hidden = latest();
-  if (visible() && latest() && summary?.state === 'blocked' && end === summary.revision) reviewed = true;
+  $('latest').hidden = !!proposal || latest();
   controls();
 }
 history.onscroll = () => {
@@ -178,8 +197,8 @@ function update(msg) {
     last = follow = null;
   }
   if (msg.start !== end) return schedule();
-  if (msg.reset || summary?.revision !== msg.conversation.revision) {
-    reviewed = false;
+  if (msg.reset || summary?.id !== msg.conversation.id || summary?.revision !== msg.conversation.revision) {
+    proposal = null;
     events.querySelectorAll('button[data-revision]').forEach(b => b.remove());
   }
   summary = msg.conversation;
@@ -202,10 +221,10 @@ function update(msg) {
   $('status').textContent = 'speilegg / ' + ({idle:'Idle',working:'Working',blocked:'Blocked'})[summary.state];
   $('status').dataset.state = summary.state;
   document.title = summary.state === 'blocked' ? 'Approval required | shepr' : 'shepr';
-  if (tail && visible()) {
+  if (tail && visible() && (!proposal || msg.events.length)) {
     history.scrollTop = history.scrollHeight;
     const approval = events.lastElementChild;
-    if (!reviewed && last?.kind === 'approval' && approval.offsetHeight > history.clientHeight) {
+    if (proposal && last?.kind === 'approval' && approval.offsetHeight > history.clientHeight) {
       approval.scrollIntoView({block:'start'});
     }
   }
@@ -315,8 +334,10 @@ function unavailable(reason) {
   warn(reason);
   controls();
 }
+$('reload').onclick = () => location.reload();
 function connect() {
-  const ws = socket = new WebSocket(new URL('/ws',location.href).href.replace(/^http/,'ws'));
+  if (!$('stale').hidden) return;
+  const ws = socket = new WebSocket(new URL('/ws?__BUILD__',location.href).href.replace(/^http/,'ws'));
   ws.onopen = () => schedule();
   ws.onmessage = e => {
     if (ws !== socket) return;
@@ -338,6 +359,13 @@ function connect() {
     panes.offline();
     $('codex-reset').hidden = true;
     $('accounts').textContent = 'Waiting for readings...';
+    if (event.code === 4001) {
+      panes.recover();
+      $('stale').hidden = false;
+      warn('');
+      $('status').textContent = 'Reload required';
+      return;
+    }
     setTimeout(() => { if (!socket && !document.hidden) connect(); },1500);
   }
   // A pong proves nothing about an individual command. Retire the socket
@@ -367,21 +395,25 @@ function select(view) {
 $('checked').onclick = () => { $('uncertain').hidden = true; controls(); };
 for (const tab of tabs) tab.onclick = () => select(tab.getAttribute('aria-controls'));
 // Keep a touch that spans a status update bound to the displayed turn.
-function onTurn(id, action) {
-  const button = $(id);
+function onTurn(button, action) {
   let started;
-  button.onpointerdown = () => { started = target(); };
+  const turn = () => JSON.stringify([target(), voice.busy(), button.disabled]);
+  button.onpointerdown = () => { started = turn(); };
+  button.onkeydown = event => {
+    if (event.key === 'Enter' || event.key === ' ') started = undefined;
+  };
   button.onpointercancel = () => { started = null; };
   button.onclick = event => {
-    if (event.detail && started && started !== target()) warn('Master changed. Review the current turn.');
+    const accessible = !event.detail && !event.pointerType && started === undefined;
+    if (!accessible && started !== turn()) warn('Master changed. Review the current turn.');
     else action();
-    started = null;
+    started = undefined;
   };
 }
-onTurn('session', () => act('session',{new:true}));
-onTurn('continue', () => act('session',{new:false}));
-onTurn('interrupt', () => act('interrupt'));
-onTurn('send', () => act('say',{text:draft.value}));
+onTurn($('session'), () => act('session',{new:true}));
+onTurn($('continue'), () => act('session',{new:false}));
+onTurn($('interrupt'), () => act('interrupt'));
+onTurn($('send'), () => act('say',{text:draft.value}));
 $('older').onclick = () => {
   read('earlier',{id:summary.id,before:first});
 };
@@ -395,14 +427,14 @@ $('keep').onclick = () => {
   controls();
 };
 function target() {
-  return JSON.stringify([summary?.id,summary?.revision,summary?.state,draft.value,visible(),navigation]);
+  return JSON.stringify([summary?.id,summary?.revision,summary?.state,held,expired,draft.value,visible(),navigation]);
 }
-$('record').onclick = () => {
+onTurn($('record'), () => {
   // The same button stops a recording, whose target includes the navigation
   // count. Only a new recording revokes.
   if (!voice.busy() && summary?.state !== 'blocked') revokeFollow();
   const token = target();
-  const decision = reviewed && latest() && last?.kind === 'approval' && last.action.drive !== 'publish';
+  const decision = canDecide() && last?.kind === 'approval' && last.action.drive !== 'publish';
   voice.record($('record'), target, text => {
     const id = ++sequence;
     function deliver(words) {
@@ -417,7 +449,7 @@ $('record').onclick = () => {
       if (summary.state === 'blocked') {
         // A name match can turn "project yes" into "yes".
         const answer = text.trim().toLowerCase().replace(/[.!,]+$/,'');
-        if (!decision || !latest() || !['yes','ja','no','nei'].includes(answer)
+        if (!decision || !canDecide() || !['yes','ja','no','nei'].includes(answer)
           || !act('decide',{approve:['yes','ja'].includes(answer)})) voice.review(text);
       } else {
         draft.value = words;
@@ -429,11 +461,14 @@ $('record').onclick = () => {
     send({type:'fleet',op:'names',id,text});
     setTimeout(() => deliver(text),1000);
   });
-};
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) abort('Recording interrupted. Nothing sent.');
-  else if (!socket) connect();
-  else schedule();
+  else {
+    position();
+    if (!socket) connect();
+    else schedule();
+  }
 });
 window.addEventListener('pagehide', () => { abort('Page closed.'); socket?.close(); });
 setInterval(() => { if (!document.hidden) send({type:'ping'}); },12000);

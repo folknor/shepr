@@ -23,21 +23,22 @@ pub struct Process {
     pub resident: Option<u64>,
 }
 
+use crate::process::StatRecord;
+use crate::{Pid, ProcessInstance};
+
 struct Stat {
-    start: u64,
+    instance: ProcessInstance,
     ticks: u64,
     pages: u64,
 }
 
-fn stat(line: &str) -> Option<Stat> {
-    // comm can contain spaces, parentheses and newlines. Fields start at 3.
-    let mut fields = line.rsplit_once(')')?.1.split_ascii_whitespace();
-    let user: u64 = fields.nth(11)?.parse().ok()?;
-    let ticks = user.checked_add(fields.next()?.parse().ok()?)?;
-    let start = fields.nth(6)?.parse().ok()?;
-    let pages = fields.nth(1)?.parse().ok()?;
+fn stat(record: &StatRecord<'_>) -> Option<Stat> {
+    let (ticks, pages) = record.cpu_and_pages()?;
     Some(Stat {
-        start,
+        instance: ProcessInstance {
+            pid: record.pid,
+            start_ticks: record.start_ticks()?,
+        },
         ticks,
         pages,
     })
@@ -56,7 +57,7 @@ fn process(previous: &mut Option<Stat>, current: Option<Stat>, seconds: f64) -> 
         )
     };
     let percent = old
-        .filter(|p| p.start == now.start && hz > 0 && seconds > 0.)
+        .filter(|p| p.instance == now.instance && hz > 0 && seconds > 0.)
         .and_then(|p| now.ticks.checked_sub(p.ticks))
         .map(|delta| 100. * delta as f64 / hz as f64 / seconds);
     Process {
@@ -69,32 +70,30 @@ fn process(previous: &mut Option<Stat>, current: Option<Stat>, seconds: f64) -> 
 
 struct Server {
     socket: (u64, u64),
-    pid: i32,
-    start: u64,
+    instance: ProcessInstance,
 }
 fn server_stat(server: &mut Option<Server>, path: &Path) -> Option<Stat> {
     let meta = fs::metadata(path).ok()?;
     let socket = (meta.dev(), meta.ino());
     if let Some(s) = server
         && socket == s.socket
-        && let Some(now) = read(s.pid)
-        && now.start == s.start
+        && let Some(now) = read(s.instance.pid)
+        && now.instance == s.instance
     {
         return Some(now);
     }
     let stream =
         crate::ipc::connect_trusted_local_stream_within(path, crate::limits::METER_CONNECT).ok()?;
     let pid = crate::ipc::peer_credentials(stream.as_raw_fd()).ok()?.pid;
-    let now = read(pid)?;
+    let now = read(Pid::new(u32::try_from(pid).ok()?)?)?;
     *server = Some(Server {
         socket,
-        pid,
-        start: now.start,
+        instance: now.instance,
     });
     Some(now)
 }
-fn read(pid: i32) -> Option<Stat> {
-    stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+fn read(pid: Pid) -> Option<Stat> {
+    StatRecord::read(pid, stat).ok()
 }
 
 #[derive(Default)]
@@ -125,16 +124,10 @@ impl Sampler {
             .map_or(0., |t| now.duration_since(t).as_secs_f64());
         let gui = process(
             &mut self.gui,
-            fs::read_to_string("/proc/self/stat")
-                .ok()
-                .and_then(|s| stat(&s)),
+            Pid::new(std::process::id()).and_then(read),
             seconds,
         );
-        let previous = self.server.as_ref().map(|s| s.pid);
         let local = socket.and_then(|path| server_stat(&mut self.server, path));
-        if previous != self.server.as_ref().map(|s| s.pid) {
-            self.server_previous = None;
-        }
         let server = process(&mut self.server_previous, local, seconds);
         let mut gpu = self
             .nvidia
@@ -154,19 +147,25 @@ mod tests {
     use super::*;
     #[test]
     fn cpu_requires_continuity() {
-        let sample = || stat("32 (a ) b) S 1 2 3 4 5 6 7 8 9 10 12 8 0 0 0 0 0 0 44 0 512");
+        let pid = Pid::new(32).expect("pid");
+        let raw = b"32 (a (x)\n\xff) S 1 2 3 4 5 6 7 8 9 10 12 8 0 0 0 0 0 0 44 0 512";
+        let sample = || StatRecord::project(pid, raw, stat);
+        let other = Pid::new(33).expect("other pid");
+        assert!(StatRecord::project(other, raw, stat).is_none());
         let mut prev = None;
         assert!(process(&mut prev, sample(), 1.).percent.is_none());
         let p = prev.as_mut().expect("valid stat");
-        assert_eq!((p.ticks, p.pages, p.start), (20, 512, 44));
+        assert_eq!((p.ticks, p.pages, p.instance.start_ticks), (20, 512, 44));
         p.ticks = 0;
         assert!(
             process(&mut prev, sample(), 1.)
                 .percent
                 .is_some_and(|n| n > 0.)
         );
-        prev.as_mut().expect("stat").start += 1;
+        prev.as_mut().expect("stat").instance.pid = other;
         assert!(process(&mut prev, sample(), 1.).percent.is_none());
-        assert!(stat("1 (x) S").is_none());
+        prev.as_mut().expect("stat").instance.start_ticks += 1;
+        assert!(process(&mut prev, sample(), 1.).percent.is_none());
+        assert!(StatRecord::project(pid, b"32 (x) S", stat).is_none());
     }
 }

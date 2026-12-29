@@ -121,7 +121,7 @@ impl Listening {
         voice: Voice,
         language: Language,
         wake: Option<Wake>,
-        phrases: Vec<Phrase>,
+        phrases: PhraseSet,
         busy: bool,
     ) -> Result<Self> {
         let mut monitor = Monitor::new(Arc::clone(&voice.engine), language, phrases)?;
@@ -537,7 +537,7 @@ mod tests {
             voice,
             Language::NORWEGIAN,
             Some(wake),
-            vec![Phrase::new(1, scope, "stopp")?],
+            PhraseSet::new(vec![Phrase::new(1, scope, "stopp")?])?,
             busy,
         )
     }
@@ -591,7 +591,7 @@ mod tests {
             l.voice.clone(),
             Language::NORWEGIAN,
             None,
-            vec![Phrase::new(17, Scope::Busy, &text)?],
+            PhraseSet::new(vec![Phrase::new(17, Scope::Busy, &text)?])?,
             true,
         )?;
         scoped.command(Command::Room(Some(7)), &mut |_| {})?;
@@ -613,7 +613,7 @@ mod tests {
             l.voice,
             Language::NORWEGIAN,
             None,
-            vec![Phrase::new(17, Scope::Dictating, &text)?],
+            PhraseSet::new(vec![Phrase::new(17, Scope::Dictating, &text)?])?,
             false,
         )?;
         held.command(Command::Room(Some(7)), &mut |_| {})?;
@@ -655,7 +655,13 @@ mod tests {
         let wake = Wake::load(&path, Probability::new(f32::MIN_POSITIVE), |_| {
             Err(std::io::Error::other("unexpected sidecar"))
         })?;
-        let mut listener = Listening::new(voice, Language::NORWEGIAN, Some(wake), vec![], false)?;
+        let mut listener = Listening::new(
+            voice,
+            Language::NORWEGIAN,
+            Some(wake),
+            PhraseSet::new(vec![])?,
+            false,
+        )?;
         let speech = clip("short-east")?;
         for block in speech.chunks(320) {
             listener.push(block, &mut |e| assert!(matches!(e, Event::Level(..))))?;

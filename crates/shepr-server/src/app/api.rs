@@ -78,12 +78,14 @@ impl App {
         (result, !self.state.shell_projection_is_current(before))
     }
 
+    /// `start_geometry` sizes the workspace a drive start creates.
     pub(crate) fn handle_api_request_with_render(
         &mut self,
         request: shepr_api::schema::AppRequest,
+        start_geometry: super::SpawnGeometry,
     ) -> Outcome {
         let (response, view_changed) = self.observe_projection_change(|app| {
-            app.handle_api_request_after_internal_events_drained(request)
+            app.handle_api_request_after_internal_events_drained(request, start_geometry)
         });
         Outcome {
             response,
@@ -94,6 +96,7 @@ impl App {
     fn handle_api_request_after_internal_events_drained(
         &mut self,
         request: shepr_api::schema::AppRequest,
+        start_geometry: super::SpawnGeometry,
     ) -> ApiResult {
         use shepr_api::schema::AppMethod;
 
@@ -103,7 +106,7 @@ impl App {
                 "master requires the headless dispatcher",
             )),
             AppMethod::DriveList(_) => Ok(self.drive_list()),
-            AppMethod::DriveStart(params) => self.drive_start(params, None),
+            AppMethod::DriveStart(params) => self.drive_start(params, None, start_geometry),
             AppMethod::DrivePrompt(params) => self.drive_prompt(&params),
             AppMethod::DriveRead(target) => self.drive_read(&target.pane_id),
             AppMethod::DriveObserve(report) => self.drive_observe(report),
@@ -249,7 +252,10 @@ impl App {
         let id = request.id.clone();
         shepr_api::error::encode_result(
             id,
-            self.handle_api_request_after_internal_events_drained(request),
+            self.handle_api_request_after_internal_events_drained(
+                request,
+                self.headless_spawn_geometry(),
+            ),
         )
     }
 

@@ -830,3 +830,26 @@ for (const integration of integrations) {
     });
   }
 }
+
+for (const reason of ["startup", "reload"]) {
+  test(`Pi drops a queued old state across ${reason} while a write stalls`, async () => {
+    jest.useFakeTimers();
+    const { attemptedRequests, deliveredRequests } = await startDroppedFirstResponseServer("pi-switch");
+    const { handlers, pi } = createExtensionHarness();
+    const { default: install } = await importFresh("./pi/shepr-agent-state.ts");
+    install(pi);
+    const start = handlers.get("session_start");
+    await start?.({ reason: "startup" }, piContext(() => true));
+    await waitFor(() => requestStates(attemptedRequests).length === 1);
+    handlers.get("agent_start")?.({}, piContext(() => false));
+    const next = piContext(() => true);
+    next.sessionManager.getSessionId = () => "second";
+    const switched = start?.({ reason }, next);
+    jest.advanceTimersByTime(SOCKET_WAIT_MS);
+    await switched;
+    await waitFor(() => requestStates(deliveredRequests).length >= 2);
+    expect(requestStates(deliveredRequests)).toEqual(["idle", "idle"]);
+    const last = deliveredRequests.at(-1);
+    expect(isRecord(last) && isRecord(last.params) && last.params.agent_session_id).toBe("second");
+  });
+}

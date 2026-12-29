@@ -642,8 +642,8 @@ impl Desktop {
         if self.voice.listener.active() {
             self.configure(c, true, cx);
         } else {
-            self.voice.choices = c;
-            self.voice.save_choices();
+            let previous = std::mem::replace(&mut self.voice.choices, c);
+            self.voice.save_choices(&previous);
         }
     }
 
@@ -658,7 +658,6 @@ impl Desktop {
         let Ok(list) = phrases(&v.choices.rows) else {
             return;
         };
-        let phrase = list[i].clone();
         let control = Arc::new(Control::default());
         v.panel.trial = Some(Arc::clone(&control));
         v.panel.heard = "Listening privately. Press again to finish.".into();
@@ -666,11 +665,20 @@ impl Desktop {
         if v.listener.active() {
             v.listener.send(Command::Try(Arc::clone(&control), tx));
         } else {
+            let lease = match v.listener.microphone() {
+                Ok(lease) => lease,
+                Err(error) => {
+                    v.panel.trial = None;
+                    v.panel.heard = error;
+                    return;
+                }
+            };
             let voice = v.worker.prepare(v.choices.model.clone());
             let device = v.device.source.clone();
             let language = v.choices.language();
             let trial = Arc::clone(&control);
             std::thread::spawn(move || {
+                let _lease = lease;
                 let mut engine = match voice.recv_timeout(crate::limits::SPEECH_SETUP) {
                     Ok(Ok(engine)) => engine,
                     Ok(Err(error)) => {
@@ -703,7 +711,7 @@ impl Desktop {
                     p.heard = match reply {
                         Ok(Outcome::Text(text)) => format!(
                             "{}. Heard {}",
-                            if phrase.matches(&text) {
+                            if list.matches(i, &text) {
                                 "Match"
                             } else {
                                 "No match"

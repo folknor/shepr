@@ -18,12 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## SRV-056 - Failed client handshakes log at a noisy level
-
-A handshake that fails is now logged as a warning. A client of another build that
-keeps retrying can fill the log with it. Log ordinary refusals quietly and keep
-warnings for resource failures. Found by reading, not observed.
-
 ## SRV-010 - A full control lane can still cut off a shutdown notice
 
 Shutdown now ends each connection with one terminal barrier under the shared
@@ -40,30 +34,6 @@ reply sender in ApiRequestMessage (shepr-api/src/lib.rs) gives no advance signal
 of that, so this needs a deadline or cancellation carried with the request. The
 lookup timeout can also leave a filesystem thread running until its work
 returns.
-
-## SRV-005 - Drive workspaces start at the headless size despite an attached client
-
-**Defect hunt, server-core.**
-
-*Drive-created workspaces skip the sole presenter's geometry*
-
-High confidence in the discrepancy. The visible effect depends on whether
-another geometry event intervenes.
-
-The rule above workspace_geometry_source in server/headless/client_views.rs
-explicitly sizes every workspace for a sole presenter, including hidden
-ones, so switching to one never resizes it. app/drive.rs drive_start always
-passes headless_spawn_geometry to create_workspace_with_agent. Creation
-records that geometry immediately. Neither dispatch_api_request nor the
-profile_start completion reapplies the rule after the insertion. The
-automatic-workspace helper returns early for a nonempty session, and
-settle_workspace_geometry_before_plan sees an existing area.
-
-With one large window attached, start a drive agent while viewing another
-workspace. It can draw at the configured headless dimensions with no cell
-size until navigation resizes it, rewrapping output. A screen flip or other
-geometry settlement can mask this. Choose initial geometry for a new hidden
-workspace using the presenter rule before spawning, for both launch paths.
 
 ## SRV-012 - Client queue accounting is a convention
 
@@ -136,87 +106,6 @@ Keep control priority and the coalesced wake when room is requested.
   with two clients and an in-flight write. A slow client must never block
   the other's progress.
 
-## SRV-015 - Held presses accumulate for the life of a connection
-
-**Hygiene hunt, server-core.**
-
-* server/clients.rs track_shell_input retains presses without generated
-  text per public pane and key or button. There is no lifetime cap or
-  pane removal cleanup. The whole map drains only on deactivation or
-  removal. A peer missing releases can accumulate entries across closed
-  panes and distinct character codes for the life of a connection. On
-  departure headless.rs walks every stale entry. Prune with pane removal,
-  bind to runtime generation, and cap live press identities per connection.
-  Test repeated create, press, close without detaching and exercise the cap.
-
-## SRV-016 - Release obligations ignore whether a press was delivered
-
-**Hygiene hunt, server-core.**
-
-* Both visible input and off-view releases in headless.rs apply_server_event
-  update that map before PTY admission. A refused press can create a
-  synthetic release, and a refused release forgets a successful press.
-  The off-view filter checks event kind, not a matching held press.
-  apply_key in server/pane_input.rs can even reset scroll before discovering
-  a release has no encoding. release_client_shell_inputs discards the
-  resulting SurfaceChange and omits the known public pane id from its
-  warning. Have the input router return a per-event disposition and
-  update the release obligation with actual admission. Require a matching
-  obligation for off-view cleanup and propagate scroll changes. Test
-  press and release failures separately, unmatched releases and a second
-  viewer scrolled back on disconnect.
-
-**Design hunt, server-core.**
-
-The map of held presses keys by public pane and press identity and repeats
-the target in ClientShellHeldInput. Its value admits any input event. Give
-it a release-only value, a single target and the RuntimeGeneration observed
-at acquisition. Drop a release for a different runtime. The non-viewer
-branch in apply_server_event admits any release-shaped event according to
-client_pane_input_releases_press, while track_shell_input independently
-matches Key Release and Mouse Up to remove an entry. They agree on shape,
-but removal need not find a press for forwarding to occur. One classifier
-on the event should return the press identity and phase. Keep legitimate
-late releases after navigation. I did not prove a normal user can replace a
-running pane while holding a press.
-
-There is a second observable distinction. Tracking runs before queueing.
-A rejected Down can create a teardown Up, and a rejected Up erases the lease.
-apply_key also resets scrollback before it discovers that an encoded release
-is empty. If a client disconnects while another viewer has scrolled back,
-the synthetic release can move that shared viewport. Teardown ignores the
-returned SurfaceChange, unlike both normal input branches. Track actual
-delivery per event and feed all changes, including partial failure, to one
-viewer invalidation path. Check a full queue and a release with legacy key
-encoding. Decide explicitly which releases should reset scrollback.
-
-## SRV-017 - Scroll charging and its refusal are described wrongly
-
-**Hygiene hunt, server-core.**
-
-* The charge in shepr-protocol/limits.rs expanded_event_count says each
-  vertical scroll line expands to an event. pane_input::apply_scroll
-  actually sends one wheel report or one alternate-scroll encoding, or
-  applies the line count once to local history. Charging conservatively
-  may be intended. Document the distinction. On TooManyEvents the
-  transport logs events.len(), which can be 1 for 4097 lines, without
-  the expanded count or limit. Raw vector overflow instead reaches
-  FramingError::Codec through the bounded serde field, generally debug.
-  Preserve the typed charge and limit at refusal, and test one large
-  scroll and many small events with captured diagnostics.
-
-## SRV-018 - A failed input batch repeats one message thousands of times
-
-**Hygiene hunt, server-core.**
-
-* PaneInputFailures::fmt joins every individual failure. A batch of
-  4096 dropped keys can repeat the same sentence 4096 times in one warn
-  from report_client_shell_input_failures. Only backpressure reaches a
-  shell notice. A closed actor or encoding failure is log-only. Count by
-  operation and cause, report partial delivery with pane id and keep
-  input out of the error type. Test a full batch against a closed and a
-  saturated sender, with a bound on log length.
-
 ## SRV-019 - An unreadable pane is reported as unchanged
 
 **Hygiene hunt, server-core.**
@@ -284,21 +173,6 @@ both loop comparisons. I did not establish a stale mouse mode on screen.
   and test palette-first, no reports, explicit then background, and
   foreground change. Keep theme persistence independent of appearance.
 
-## SRV-023 - A released agent can leave a pending arrival label
-
-**Hygiene hunt, server-core.**
-
-* app/state/actions/events.rs update_terminal_state computes left as
-  had_agent && !has_agent && terminal.set_agent_label(None). Removal
-  from agent_arrivals therefore depends on whether clearing the label
-  changed it. Arrival followed by release before labeling can leave a
-  stale pending arrival. This is a conditional invariant, not a confirmed
-  wrong label on screen. Split the transition from the label mutation,
-  cancel pending arrivals on every departure and test two state updates
-  before app/events.rs label_arrived_agents. Also keep pane removal
-  cleanup in app/state/actions/workspace.rs forget_removed_panes tested
-  against all auxiliary maps.
-
 ## SRV-024 - Exhausted counters wrap in some places and saturate in others
 
 **Hygiene hunt, server-core.**
@@ -314,21 +188,6 @@ both loop comparisons. I did not establish a stale mouse mode on screen.
   the counter types, inject one allocator per required lifetime and test
   the last two values. A rule against raw counters in identity definitions
   is feasible. Do not make request ids unique only inside one view.
-
-## SRV-025 - A refused Git refresh forgets that discovery is owed
-
-**Hygiene hunt, server-core.**
-
-* app/git_refresh.rs start_git_status_refresh_if_due consumes
-  git_identity_refresh_requested and advances last_git_repo_discovery_refresh
-  before worker.refresh accepts. A failed worker start schedules a normal
-  retry at 1500 ms, but a cached cwd can keep its old key until the next
-  five-minute discovery. A lost or abandoned discovery also uses finish
-  without remembering its discovery intent. A changed cwd without a
-  matching key still gets discovered. Move the discovery debt into the
-  in-flight state, clear on successful reconciliation and retain on failed
-  admission or loss. Test a cached cwd with a replaced checkout and one
-  refused worker start. No live Git failure was induced.
 
 ## SRV-026 - Unreachable duplicate guards around workspaces
 
@@ -659,27 +518,6 @@ will consume a result.
   identical output for sequences with joiners, variation selectors,
   combining marks and CJK at every narrow width. Current server tests
   cover CJK.
-
-## SRV-043 - Logs record commands, session ids and personal paths
-
-**Hygiene hunt, server-core.**
-
-* app/agent_resume.rs logs the entire shell command at info.
-  app/pane_launch.rs fail_agent_resume logs a reconstructed command
-  and session_ref at warn. The reconstruction can differ from what
-  was sent because Claude launch rewriting happens only on the start
-  path. logging.rs workspace_created and workspace_renamed emit cwd
-  and free-form names, bootstrap.rs seed_startup_workspace_if_empty even
-  logs an ignored cwd and pane_launch.rs logs both fallback paths.
-  These are private identifiers and project data, not proof of a leaked
-  password. Prefer public pane/workspace id, agent, stage and result.
-  Keep any essential path detail in deliberate operator diagnostics.
-  Test log output with sentinel names, paths and session ids, and
-  extend the structured log checker to restrict command/session fields.
-
-**Hygiene hunt, panes-persist.**
-
-33. **Resume diagnostics contain session data.** app/agent_resume.rs logs the full command at INFO before even attempting the shell. app/pane_launch.rs logs command and session_ref at WARN. mux/pane/detect/publish.rs logs the saved reference again on expiry. References can be paths or conversation ids. mux/pane/logging.rs, pane/launch_status.rs and app/pane_launch.rs repeat requested or actual personal directories on normal launches. Prefer public pane, generation, agent, reference kind and stage in ordinary logs. Restrict full paths to actionable failures and keep manual commands on the pane. Add sentinel log tests and extend the structured-log check for raw command and session fields. No real credentials inspected or established.
 
 ## SRV-044 - Panic and usage errors print unbounded private text
 

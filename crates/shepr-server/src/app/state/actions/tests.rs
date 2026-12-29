@@ -727,6 +727,10 @@ fn an_arriving_agent_is_labelled_after_its_directory_beside_the_given_name() {
             observed_at: Instant::now(),
         });
     };
+    detect(&mut state, Some(Agent::Claude));
+    detect(&mut state, None);
+    assert!(state.drain_agent_arrivals().is_empty());
+
     let shown = |state: &AppState| {
         state
             .terminal(pane_id)
@@ -933,11 +937,32 @@ fn pane_swap_direction_mutates_hidden_layout_while_zoomed_through_endpoint() {
 }
 
 #[test]
+fn closing_a_workspace_discards_pending_labels_and_authority_for_all_its_panes() {
+    let mut state = app_with_workspaces(&["first", "second"]);
+    let id = state.ws(0).id();
+    let root = state.ws(0).tree().root();
+    let split = state.test_split_workspace(0, Direction::Horizontal);
+    let survivor = state.ws(1).tree().root();
+    for pane in [root, split, survivor] {
+        state.agent_arrivals.insert(pane);
+        state.lifecycle_authority_dirty.insert(pane);
+    }
+    state.close_workspace(&id).expect("first workspace");
+    assert_eq!(state.drain_agent_arrivals(), vec![survivor]);
+    assert_eq!(state.lifecycle_authority_dirty.len(), 1);
+    assert!(state.lifecycle_authority_dirty.contains(&survivor));
+}
+
+#[test]
 fn close_pane_removes_from_workspace() {
     let mut state = app_with_workspaces(&["test"]);
     let closed = state.test_split_workspace(0, Direction::Horizontal);
     assert_eq!(state.ws(0).tree().len(), 2);
+    state.agent_arrivals.insert(closed);
+    state.lifecycle_authority_dirty.insert(closed);
     assert!(state.remove_pane(closed).is_some());
+    assert!(!state.agent_arrivals.contains(&closed));
+    assert!(!state.lifecycle_authority_dirty.contains(&closed));
     assert_eq!(state.ws(0).tree().len(), 1);
 }
 

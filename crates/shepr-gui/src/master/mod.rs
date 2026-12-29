@@ -39,6 +39,7 @@ struct Chat {
     draft: String,
     decision_revision: Option<usize>,
     painted_session: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    session_obscured: std::rc::Rc<std::cell::Cell<bool>>,
     review_page: std::cell::Cell<usize>,
     review_last: std::cell::Cell<usize>,
     painted_approval: std::rc::Rc<std::cell::Cell<Option<usize>>>,
@@ -87,6 +88,7 @@ impl Chat {
         // after reopening chat or replacing a conversation at the same revision.
         self.painted_review = Default::default();
         self.painted_session = Default::default();
+        self.session_obscured = Default::default();
         self.painted_approval = Default::default();
     }
 
@@ -775,8 +777,27 @@ impl Master {
         true
     }
 
+    fn session_shortcut(&mut self, new: bool) {
+        let revision = self.chat.end;
+        let obscured = self.chat.painted_session.get() != Some(revision);
+        self.chat.session_obscured.set(obscured);
+        if !obscured {
+            let id = self.chat.id.clone();
+            self.choose_session(&id, revision, new);
+        }
+    }
+
+    pub(crate) fn session_hint(&self) -> Option<String> {
+        (self.chat.session_obscured.get()
+            && self.chat.painted_session.get().is_none()
+            && self.runtime.expired
+            && self.chat.latest())
+        .then(|| "Show the full session choice first. Try enlarging the window.".into())
+    }
+
     pub(super) fn key(&mut self, k: &Keystroke, repeat: bool, cx: &mut Context<'_, Desktop>) {
         let chat = &mut self.chat;
+        chat.session_obscured.set(false);
         let m = k.modifiers;
         match k.key.as_str() {
             "1" | "2"
@@ -787,9 +808,7 @@ impl Master {
                     && self.runtime.expired
                     && chat.latest() =>
             {
-                let id = chat.id.clone();
-                let revision = chat.end;
-                self.choose_session(&id, revision, k.key == "2");
+                self.session_shortcut(k.key == "2");
             }
             "pageup" | "pagedown" if chat.state() == State::Blocked => {
                 chat.turn_page(k.key == "pagedown");
@@ -1227,6 +1246,25 @@ mod tests {
             assert!(m.chat.draft.is_empty());
             assert!(!m.speech("stale", revision, text));
             assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn clipped_session_shortcuts_explain_the_refusal_without_sending() {
+        for new in [false, true] {
+            let mut m = master();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            m.tx = tx;
+            m.runtime.expired = true;
+            m.session_shortcut(new);
+            assert!(m.session_hint().is_some());
+            assert!(rx.try_recv().is_err());
+            m.chat.painted_session.set(Some(0));
+            assert!(m.session_hint().is_none());
+            m.session_shortcut(new);
+            assert!(
+                matches!(rx.try_recv(), Ok(Command::Session { new: value, .. }) if value == new)
+            );
         }
     }
 

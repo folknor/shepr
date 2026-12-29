@@ -421,6 +421,7 @@ fn launch_install_covers_present_agents_only() {
     let home = base.join("home");
     let claude_dir = home.join(".claude");
     let pi_agent_dir = home.join(".pi/agent");
+    // An empty leftover config tree counts even without an executable.
     fs::create_dir_all(&claude_dir).expect("test precondition");
     fs::create_dir_all(&pi_agent_dir).expect("test precondition");
     env.set("HOME", &home);
@@ -440,14 +441,21 @@ fn launch_install_covers_present_agents_only() {
     assert!(!home.join(".codex").stat_is_dir());
     assert!(!home.join(".factory").stat_is_dir());
 
-    // A current install is not rewritten: the hook keeps its inode.
+    // A config tree created between launches is picked up on the next pass.
+    // The already current Claude hook keeps its inode.
     let hook = claude_dir.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME);
     let inode = |path: &Path| {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(path).expect("stat hook").ino()
     };
     let before = inode(&hook);
+    fs::create_dir_all(home.join(".codex")).expect("agent first run");
+    assert_eq!(
+        status_of(Target::Codex),
+        IntegrationStatusKind::NotInstalled
+    );
     install_present_integrations(&paths);
+    assert_eq!(status_of(Target::Codex), IntegrationStatusKind::Current);
     assert_eq!(inode(&hook), before);
 
     // A registration the user removed is put back.
@@ -1745,8 +1753,8 @@ fn opencode_family_plugins_keep_child_sessions_off_the_pane() {
         ("kilo", KILO_PLUGIN_ASSET),
     ] {
         for needle in [
-            "childSessions.set(info.id, info.parentID)",
-            "if (sessionID && childSessions.has(sessionID))",
+            "childSessions.set(info.id, info.parentID || null)",
+            "if (sessionID && rootSessionOf(sessionID) !== sessionID)",
             "CHILD_EVENT_STATES.get(type)",
             "status?.type",
         ] {
@@ -2045,21 +2053,19 @@ fn session_required_state_hooks_match_the_descriptor_policy() {
                 .expect("session-required state reports have an integration"),
         )
         .expect("integration has a bundled asset");
-        let Some(start) = asset.find("function sendState(") else {
+        let Some(start) = asset.find("function queueState(") else {
             panic!("{} has no state sender", agent.label());
         };
         let send_state = &asset[start..];
-        let guard = send_state
-            .find("if (!currentSessionRef()) {")
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} can send state without its session reference",
-                    agent.label()
-                )
-            });
+        let guard = send_state.find("if (!sessionRef) {").unwrap_or_else(|| {
+            panic!(
+                "{} can send state without its session reference",
+                agent.label()
+            )
+        });
         let send = send_state
-            .find("return sendRequest(")
-            .unwrap_or_else(|| panic!("{} has no state request", agent.label()));
+            .find("queuedState = {")
+            .unwrap_or_else(|| panic!("{} has no queued state", agent.label()));
         assert!(
             guard < send,
             "{} sends before checking its session reference",

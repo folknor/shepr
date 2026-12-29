@@ -41,7 +41,7 @@ impl FakeIo {
 }
 
 impl UsageIo for FakeIo {
-    fn read(&self, locator: &SourceLocator) -> ReadResult {
+    fn read(&self, locator: &SourceLocator, _deadline: Instant) -> ReadResult {
         if self.external && locator.provider == Provider::Claude {
             return ReadResult::Missing
                 .with_login(crate::ClaudeLogin::Token(b"test-external".to_vec()));
@@ -589,11 +589,11 @@ impl SlowIo {
 }
 
 impl UsageIo for SlowIo {
-    fn read(&self, locator: &SourceLocator) -> ReadResult {
+    fn read(&self, locator: &SourceLocator, deadline: Instant) -> ReadResult {
         self.reads.fetch_add(1, Ordering::SeqCst);
         let delay = self.delay_ms.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(delay));
-        self.inner.read(locator)
+        self.inner.read(locator, deadline)
     }
     fn fetch(&self, request: Request) -> Outcome {
         self.inner.fetch(request)
@@ -719,7 +719,15 @@ fn a_quick_off_and_on_still_rereads_credentials() {
     let reads = io.reads.load(Ordering::SeqCst);
     // Coalesced into one control read, but the activation still counts.
     worker.set_active(false);
-    worker.set_active(true);
+    io.delay_ms.store(500, Ordering::SeqCst);
+    let activation = worker.set_active(true);
+    wait_for(&worker, "activation before reconciliation", |snapshot| {
+        snapshot.activation == activation
+            && snapshot.accounts.is_empty()
+            && snapshot.sources.iter().all(|source| {
+                source.account.is_none() && source.availability == Availability::NotYetRead
+            })
+    });
     let deadline = Instant::now() + Duration::from_secs(30);
     while io.reads.load(Ordering::SeqCst) == reads {
         assert!(Instant::now() < deadline, "the activation forced no read");
@@ -734,9 +742,9 @@ fn an_idle_active_worker_does_not_spin() {
         reads: std::sync::atomic::AtomicUsize,
     }
     impl UsageIo for CountingIo {
-        fn read(&self, locator: &SourceLocator) -> ReadResult {
+        fn read(&self, locator: &SourceLocator, deadline: Instant) -> ReadResult {
             self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.read(locator)
+            self.inner.read(locator, deadline)
         }
         fn fetch(&self, request: Request) -> Outcome {
             self.inner.fetch(request)

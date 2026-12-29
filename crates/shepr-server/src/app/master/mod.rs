@@ -160,11 +160,20 @@ async fn opened(
     directory: &std::path::Path,
     requests: &mut mpsc::Receiver<Request>,
 ) -> Option<History> {
+    let mut last_error = None;
     loop {
         let error = match History::open(directory) {
             Ok(history) => return Some(history),
             Err(error) => error,
         };
+        let message = error.to_string();
+        if last_error.as_ref() != Some(&message) {
+            shepr_platform::structured_log!(
+                ERROR, event = persist.master, outcome = Error,
+                path = %directory.display(), error = %message, "cannot open Master conversation"
+            );
+            last_error = Some(message);
+        }
         // Clients show the text of an invalid request, and rightly read it as
         // proof that nothing was sent.
         let reason = format!(
@@ -344,15 +353,7 @@ impl Service {
                             |rx| {
                                 let call = rx.borrow();
                                 let previous = &self.history.session().report;
-                                if !call.compacted
-                                    && (call.report.model.is_none()
-                                        || (call.report.model == previous.model
-                                            && call.report.used.is_none()))
-                                {
-                                    previous.clone()
-                                } else {
-                                    call.report.clone()
-                                }
+                                call.live_report(previous)
                             },
                         ),
                     },
@@ -392,11 +393,12 @@ impl Service {
                     Event::Continued
                 };
                 if let Some(text) = self.history.held().map(str::to_owned) {
-                    self.readings.current = self.history.held_accounts(history::now());
+                    self.readings
+                        .receive(self.history.held_accounts(history::now()));
                     self.history.stage(choice);
                     (revision, Event::Owner { text })
                 } else {
-                    self.readings.current = accounts;
+                    self.readings.receive(accounts);
                     (revision, choice)
                 }
             }
@@ -489,12 +491,12 @@ impl Service {
                     return Ok(invalid("stale conversation"));
                 }
                 if expired {
-                    self.history.hold(text, accounts)?;
+                    self.history.hold(text, readings::usable(accounts))?;
                     return Ok(Ok(ResponseResult::MasterPage(
                         self.history.page(revision, String::new())?,
                     )));
                 }
-                self.readings.current = accounts;
+                self.readings.receive(accounts);
                 (revision, Event::Owner { text })
             }
             Command::Decide {
@@ -819,8 +821,13 @@ impl Service {
                 .summary()
                 .revision
                 .saturating_sub(session.cursor);
-            let readings = matches!(context.last(), Some(Event::Owner { .. } | Event::Recovered))
-                .then(|| self.readings.clone());
+            // A compaction drops the delivered limits, so the next call repeats
+            // them. After a restart there are none to repeat, and an empty
+            // list would tell the model that every machine is unknown.
+            let lost = self.readings.received.is_some() && self.readings.delivered.is_none();
+            let readings = (lost
+                || matches!(context.last(), Some(Event::Owner { .. } | Event::Recovered)))
+            .then(|| self.readings.clone());
             let (report, rx) = watch::channel(process::Call {
                 id: resume.clone(),
                 ..Default::default()
@@ -855,7 +862,8 @@ impl Service {
                     if let Some(readings) = readings {
                         readings.attach(&mut extra, &labels, resume.is_none());
                         if extra.get("limits").is_some() {
-                            report.send_modify(|r| r.snapshot = Some(readings.current));
+                            let snapshot = (readings.current, labels.clone());
+                            report.send_modify(|r| r.snapshot = Some(snapshot));
                         }
                     }
                     let input = model_input(&context, count, recovering, Ok(labels), &extra)?;

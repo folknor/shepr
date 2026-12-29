@@ -158,6 +158,12 @@ impl PaneStartFailure {
             Self::DirectoryUnreadable { .. } => {
                 "Pane directory cannot be read. Fix its access, then close this pane and open a new one."
             }
+            Self::ShellStartFailed {
+                program: Some(program),
+                ..
+            } if program.is_relative() => {
+                "Could not start the agent. Check the executable and PATH on the server."
+            }
             Self::ShellStartFailed { .. } => {
                 "Could not start the pane shell. Check the shell executable and [terminal].default_shell in server.toml. Config changes take effect at the next server launch."
             }

@@ -18,12 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TUI-057 - Navigate mode jumps to the top when a machine's action changes
+## TUI-015 - Commands and their continuations are still separate values
 
-If the action offered by a machine changes while it is selected in Navigate
-mode, the selection is no longer valid and the next arrow key starts again from
-the top of the list. Enter correctly refuses. Keep the position. Found by
-reading, not observed.
+shepr-client/src/shell/ledger.rs checks each pane continuation against its
+command and reply at runtime, so an answer for another pane is refused. The type
+still lets any command be submitted with any continuation, feature handlers
+decode replies themselves, and clipboard completion lives in the central match.
+Letting each feature request own both its command and its pending work would make
+the wrong pair impossible to write. This is design work, not a known defect.
 
 ## TUI-038 - Saving sidebar preferences blocks the input loop
 
@@ -110,54 +112,6 @@ shell/state.rs ClientShellInput::merge preserves order within requests and actio
 Keep coalescible invalidations separate from a sequence of ordered effects. Give the batch builder the current pane and charge, and close it on an ordering boundary. Restrict Shown(ClientMessage) to messages that can actually use that route. Make detach and any deliberate phase priorities explicit. Test the effect trace at the host/hub boundary, including a command between two keys and queued copy input behind a timeout. No extra server acknowledgement is necessary to preserve local order.
 
 The clock also has two sources. client_loop/mod.rs handle_event sets shell.now, as do handle_host_input and WindowSession::dispatch. ClientLoop::step calls reconcile(loop_now) before waiting, and reconcile can present and service Master without setting shell.now. shell/view/mod.rs commit_frame starts notice lifetimes and records composition using shell.now. terminal_output.rs note_refused_output schedules retries from that field. A pre-wait composition can therefore use the prior event's sample, especially after slow host work. Supply one turn context to reconcile, dispatch, timers and commit, or update the stored clock at every entry and remove the duplicate arguments. Test with widely separated synthetic samples.
-
-## TUI-015 - Replies are not tied to the pane that was asked
-
-**Hygiene hunt, tui-shell.**
-
-* shell/navigation/actions.rs request_selection_copy supplies a pane to
-  PaneSelectionRead but Work::SelectionCopy in shell/ledger.rs retains none.
-  Any nonempty PaneSelectionReply with the right request and boot gets copied.
-  shell/input/word_selection.rs checks the returned pane for the same command,
-  shell/input/mouse.rs fails a mismatched scroll, and shell/copy/keys.rs ignores
-  mismatched motion/search results then replays keys. answer_request already
-  cleared timeout suppression before those checks. CommandKind::accepts_reply
-  in crates/shepr-protocol/src/command.rs, Work::accepts_reply and decode_reply
-  check variant shape at three stages. Bind expected subject and decoded reply
-  type to the submitted command and check once before success effects. Inject
-  right-id wrong-pane replies for each continuation. No evidence that the
-  current server intentionally emits one.
-
-**Design hunt, tui-shell.**
-
-*Make the command and its continuation one value*
-
-High confidence in the design gap. I found no evidence that a normal server sends a foreign selection.
-
-shell/ledger.rs submit accepts any EndpointCommand beside any Work. Ledger::open keeps CommandKind and Work separately. The command-to-wire-result contract belongs to shepr-protocol/src/command.rs CommandKind::accepts_reply. Work::accepts_reply contains a second table for selection, scroll, motion and search, followed by decode_reply using the protocol's TryFrom implementations. The two checks serve different purposes today because nothing proves the command was paired with the right consumer. Plain and Focus accept any command-compatible success. A construction error is detected late or silently loses the feature reaction.
-
-There is a real difference in what counts as success. answer_request calls notices.command_succeeded before the feature checks the returned pane. answer_pane_scroll, complete_word_selection_row and complete_copy_motion/search compare IDs. Work::SelectionCopy drops the requested pane altogether and uses PaneSelectionReply { text, .. }. A right-shaped foreign success can clear timeout suppression, and in the latter case copy unrelated text.
-
-Make feature request constructors own the command parameters and derive both the wire command and pending work from them. Save the expected pane with a selection request. Decode and correlate once before reporting success, then pass a typed result to the feature. Retain generation, boot, ticket and row checks where they protect different things. Keep Ledger's one-shot take and Rollback's restricted borrows. Move the feature-specific completions, especially clipboard handling, out of this central match. Test a valid reply variant with the wrong pane for each kind of read.
-
-## TUI-016 - Text editors accept unlimited input
-
-**Hygiene hunt, tui-shell.**
-
-* TextEditor::insert in crates/shepr-termio/src/text_editor.rs normalizes text
-  without a total limit. shell/copy/keys.rs insert_copy_search_text, overlays/
-  rename.rs, help.rs and navigator.rs, and master/input.rs can accumulate
-  successive pastes without bound. Pane input charge checks in shell/input/mod.rs
-  run after editor routing. Copy search already has a 4096 byte server limit
-  (crates/shepr-server/src/app/api/panes/copy.rs and limits.rs). Master checks
-  only at submission, while Draft::wrap builds all lines on each edit. Add
-  purpose-specific byte budgets at insertion and command construction, preserving
-  existing text and reporting excess. Keep recovered unknown orders separately
-  so recovery cannot silently truncate them. Test repeated and multibyte pastes.
-
-**Hygiene hunt, terminal.**
-
-- **The editor has no aggregate bound.** shepr-termio/src/text_editor.rs insert normalizes into another String, appends and rescans graphemes from the start in repair_caret. Repeated small inputs can grow text indefinitely with quadratic cumulative caret work. The kill buffer can retain a second large string through clear. A per-message pane budget does not constrain this. Give each editor a destination-owned total byte budget and a typed full result that callers surface. Decide whether clear across a draft boundary should retain yank. Test incremental typing, paste, replace-on-type and yank against small budgets. I did not audit every editor's later submission checks.
 
 ## TUI-017 - Word selection assumes grapheme width equals grid width
 
@@ -562,20 +516,6 @@ terminal_setup.rs HostMouseMode and HostMouseInputProbe split the applied shepr_
   priority and workspace attention ordering in status.rs is explicitly
   intentional. I found no independent defect in conditional sidebar token
   evaluation, scroll-lane ticket handling or the list reveal calculations.
-
-## TUI-049 - Scroll targets are recomputed at four sites without a correction limit
-
-**Design hunt, tui-shell.**
-
-*Scroll intent, confirmation and rebasing need one owner*
-
-High confidence in repeated arithmetic and the absence of a correction bound. I did not measure sustained output behavior.
-
-The inverse of shepr-term/src/scroll.rs ScrollMetrics::viewport_top_row is reimplemented in shell/copy/mod.rs CopySession::offset_for_top and surface_presented, shell/input/scroll_lanes.rs ScrollLanes::answered, and shell/input/mouse.rs answer_pane_scroll. They agree on subtracting the history origin and saturating against the maximum. answered clamps the pinned top, then the mouse handler recomputes the offset even when answered has already returned the correction. ScrollLanes::shown separately clamps the target to the retained interval.
-
-The request starts as usize with zero meaning follow live output. ScrollLane stores two options for target and top plus a queued offset in ScrollFlight. A nonzero out-of-range request still needs the server clamp. An absolute pin can survive after the visible target clears. The comment on answered promises one rebased correction. sent preserves top, and every subsequent mismatching answer can return Next(Some(offset)) again. If output moves the bottom on every round trip and no surface satisfies the pin, there is no one-correction limit.
-
-Give ScrollMetrics a clamped conversion from AbsRow to viewport and bottom offset. Let ScrollLanes own live, absolute and awaiting-clamp destinations and return a final dispatch value. Decide explicitly whether corrections are bounded or track until shown. Test two consecutive misses and a newer queued drag during correction alongside the existing eviction and surface-before-answer cases. Keep ListScroll separate for top-based chrome lists.
 
 ## TUI-050 - Menus offer actions that execution would refuse
 

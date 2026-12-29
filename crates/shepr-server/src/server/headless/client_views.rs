@@ -221,6 +221,13 @@ impl HeadlessServer {
             });
         let mut changed = false;
         for client in self.clients.values_mut() {
+            client.retain_live_presses(|target, generation| {
+                self.app
+                    .state()
+                    .resolve_pane(target)
+                    .and_then(|pane| self.app.pane_runtime(pane.id()))
+                    .is_some_and(|runtime| runtime.generation() == generation)
+            });
             changed |= client.shell_state_mut().location.reconcile(&topology);
         }
         if changed {
@@ -279,6 +286,18 @@ impl HeadlessServer {
                     .map(|(&client_id, _)| client_id)
                     .min()
             })
+    }
+
+    /// The geometry a drive start creates its workspace in. A sole presenting
+    /// client sizes every workspace, hidden ones included (see
+    /// `workspace_geometry_source`), so its agent starts at the size it keeps.
+    /// With several presenting nobody views the new workspace yet and the rule
+    /// names no one, so it starts at the headless size, as with none.
+    pub(super) fn drive_start_geometry(&self) -> SpawnGeometry {
+        let mut presenting = self.clients.presenting().map(|(&client_id, _)| client_id);
+        let sole = presenting.next().filter(|_| presenting.next().is_none());
+        sole.and_then(|client_id| self.client_geometry(client_id))
+            .unwrap_or_else(|| self.app.headless_spawn_geometry())
     }
 
     /// The one function that creates a workspace nobody asked for: the

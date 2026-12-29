@@ -50,7 +50,12 @@ impl HeadlessServer {
             .await;
             let done = Completion::new(slot, move |server| {
                 let result = match result {
-                    Ok((p, Ok(profile))) => server.app.drive_start(p, Some(profile)),
+                    // Clients come and go during the lookup, so the size is
+                    // chosen now.
+                    Ok((p, Ok(profile))) => {
+                        let geometry = server.drive_start_geometry();
+                        server.app.drive_start(p, Some(profile), geometry)
+                    }
                     Ok((_, Err(reason))) => {
                         Err(ApiError::new(ApiErrorCode::InvalidRequest, reason))
                     }

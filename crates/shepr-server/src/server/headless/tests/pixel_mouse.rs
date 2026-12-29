@@ -191,21 +191,23 @@ async fn disconnect_after_resize_releases_at_the_current_cell_origin() {
     if let shepr_protocol::ClientPaneInputEvent::Mouse { kind, .. } = &mut press {
         *kind = shepr_protocol::ClientMouseKind::Down(shepr_protocol::ClientMouseButton::Left);
     }
-    send_pane_input(&mut server, 7, vec![press.clone()]);
+    send_pane_input(&mut server, 7, vec![press]);
     assert_eq!(
         input_rx.try_recv().expect("press"),
         Bytes::from_static(b"\x1b[<0;21;22M")
     );
     // A previous runtime's release must never reach the current child.
-    if let shepr_protocol::ClientPaneInputEvent::Mouse { kind, .. } = &mut press {
-        *kind = shepr_protocol::ClientMouseKind::Up(shepr_protocol::ClientMouseButton::Left);
-    }
     let stale = crate::server::clients::ClientShellHeldInput {
         generation: shepr_mux::events::RuntimeGeneration::alloc(),
-        target: focused_test_pane(&server),
-        release: press,
+        release: crate::server::clients::ShellRelease::Mouse(
+            shepr_protocol::ClientMouseButton::Left,
+            shepr_protocol::ClientMousePosition::Cell { column: 2, row: 1 },
+            shepr_protocol::WireModifiers::NONE,
+        ),
+        pressed: 0,
     };
-    server.release_client_shell_inputs(ClientId::test_new(7), vec![stale]);
+    let target = focused_test_pane(&server);
+    server.release_client_shell_inputs(ClientId::test_new(7), vec![(target, stale)]);
     assert!(input_rx.try_recv().is_err());
     // Only the cell pitch changes, which moves no view until the PTY follows.
     server.test_handle_server_event(ServerEvent::ShellResize {

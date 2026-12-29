@@ -18,6 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## NET-019 - The reconnect promise leaves out bridge cleanup and scheduling
+
+SSH commands reserve time for their cleanup, but the inequality in
+shepr-client/src/limits.rs that backs the stated retry interval covers the work
+budget alone. Bridge teardown, the wait for a blocking worker, applying its
+event and synchronous metadata IO come on top. Either count them, or say that
+the interval is a cadence and not a bound.
+
 ## NET-069 - Warnings from a successful remote stop are discarded
 
 A stop that succeeds on another machine can still print a warning, for example
@@ -28,22 +36,6 @@ about a running deploy. shepr-remote/src/server_lifecycle.rs drops it, so
 
 A server started over SSH drops its ready notice. shepr-remote/src/host.rs
 cannot print it into the preamble, and there is no other channel to the client.
-
-## NET-019 - Retry budgets leave out cleanup time
-
-**Hygiene hunt, client-remote.**
-
-- **The retry budget omits cleanup.** R/limits.rs plus L/limits.rs and shepr-api/limits.rs give
-  10 + 5 + 2 + 2 + 1 = 20 seconds for one command and 28 for automatic attachment. C/limits.rs
-  asserts 28 < 30. R/process.rs can add two sequential 500 ms drains and a 50 ms poll,
-  R/bridge.rs has separate polling, 250 ms grace and drains, and synchronous metadata IO is
-  outside those waits. E/supervisor.rs waits for spawn_blocking to return and the event to be
-  applied. The inequality cannot prove the stated retry promise. R/server_lifecycle.rs
-  stop_remote_server_with_ssh explicitly replaces the remaining attempt budget, too. Pass one
-  deadline with reserved cleanup time to the worker, give drains a shared end, and distinguish
-  automatic retry cadence from operator and watch lifetimes. Inject time and delays at each
-  phase and assert end-to-end elapsed bounds. No test can guarantee scheduling or a responsive
-  filesystem.
 
 ## NET-020 - Per-machine work assumes threads can always start
 
@@ -74,56 +66,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   SSH_CLEANUP. Make the registry session-owned, close admission, claim each cleanup once and
   release the lock before IO. Put the default grace in R/limits.rs. Test a blocked remover, late
   registration and simultaneous owner drop.
-
-## NET-022 - A leftover askpass socket blocks stale-directory cleanup
-
-**Hygiene hunt, client-remote.**
-
-- **Askpass is invisible to stale-directory cleanup.** R/ssh_paths.rs declares a single regular
-  file called config. R/ssh.rs prompt_socket puts askpass next to it. G/login.rs separately
-  unlinks that socket, ignoring the result. After a crash with the socket present,
-  shepr-platform/owned_runtime.rs contents_owned rejects the directory on every sweep. Give the
-  login socket its own registered socket directory or describe both typed entries to the same
-  owner. Test a dead owner with both entries, and retain unrelated contents. The private runtime
-  tree is the right location.
-
-## NET-023 - One SSH command borrows another's evidence that the host was reached
-
-**Hygiene hunt, client-remote.**
-
-- **One SSH invocation borrows another's evidence.** R/ssh.rs RemoteSsh.established_session is
-  set by any non-255 exit before normalization and never reset by set_attempt_deadline.
-  command_failed can treat a silent 255 on a fresh connection as a link loss based on an earlier
-  command. R/fleet.rs DriveReceiver::send even passes true directly. R/bridge.rs and
-  R/machine_ssh.rs wait_for_server deliberately require the marker on this invocation. The same
-  silent failure thus means Offline on one path and unrecognized on another. Have the common
-  runner return per-invocation marker evidence with the exit and captures. Test success, master
-  disappearance, silent new failure and marked silent failure through all three paths. Existing
-  ssh/tests.rs and bridge/tests.rs test the classifier given the boolean.
-
-**Design hunt, client-remote.**
-
-*SSH exit evidence has two incompatible lifetimes*
-
-High confidence. R/bridge.rs bridge_connection records this invocation's output marker. R/machine_ssh.rs wait_for_server looks for that marker in this child's stdout. Both use ssh_bridge_exit_error_with_session. A silent SSH-owned 255 after that marker is a link failure. The machine_ssh tests a_silent_255_uses_evidence_from_this_bridge_not_cached_verification and server_wait_uses_its_own_output_marker_for_a_silent_255 exercise this distinction.
-
-R/ssh.rs RemoteSsh::sh_output_with_timeout instead latches established_session on any prior non-255 exit. It survives set_attempt_deadline and new child processes. normalize_remote_stdout consumes the marker without returning whether it was found. command_failed independently implements the silent-255 rule. R/discovery.rs path lookup, known locations and client status, R/server_lifecycle.rs server status and stop, and R/fleet.rs overview_of use the latch. DriveReceiver::send passes literal true.
-
-Thus a first command that emits the marker then dies silently with 255 can be Unrecognized. A later command that never reaches the shell after a previous success can be Link. Sharing a control path does not establish that a particular child reached the host. R/failure.rs turns those into TargetUntrusted versus NothingLearned, affecting whether discovery resumes, as well as Repair versus Offline. Drive discards most of the diagnostic afterward.
-
-Return a completed invocation with exit, marker observation and bounded output. Classify its exit once in R/failure.rs before adding context. Preserve the remote bridge's explicit failure record and the 254 ambiguity. Remove the caller-provided bool and transport latch. Test both orderings with the same fake SSH transport, plus a failed command with startup noise and no marker.
-
-## NET-024 - A timed out command loses the marker that proves login succeeded
-
-**Hygiene hunt, client-remote.**
-
-- **Timeout classification ignores positive evidence.** R/ssh.rs command_timeout and
-  classify_command_timeout mark a full command timeout as possible authentication. R/process.rs
-  drops captured output on timeout, including the wrapper marker printed before running status.
-  R/preflight.rs can consequently offer a login after authentication already succeeded and the
-  remote command hung. Track marker arrival independently of the tail buffer, preserve it on
-  timeout and classify a marked timeout as command failure. Test both sides of the marker and a
-  short remaining attempt.
 
 ## NET-025 - Recognising a refused login depends on English stderr
 

@@ -311,10 +311,6 @@ impl History {
                     }
                 });
             if result.is_err() {
-                shepr_platform::structured_log!(
-                    ERROR, event = persist.master, outcome = Error,
-                    path = %path.display(), offset = offset, "invalid Master journal record"
-                );
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unreadable record at byte {offset} of {}", path.display()),
@@ -432,6 +428,9 @@ impl History {
                 .reset_minutes
                 .zip(minutes)
                 .map(|(reset, n)| reset.saturating_sub(n));
+            if window.reset_minutes == Some(0) {
+                window.left = None;
+            }
         }
         accounts
     }

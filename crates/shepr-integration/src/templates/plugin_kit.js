@@ -6,9 +6,12 @@ const METHOD_STATE = "@METHOD_STATE@";
 const START = @START_JS@;
 const SOCKET_WAIT_MS = @SOCKET_WAIT_MS@;
 const STATE = @STATES_JS@;
+const MAX_SESSIONS = @TUI_MAX_RETAINED@;
 @SEQ_UNITS_NOTE@
 let reportSeq = Date.now() * 1000;
-let requestChain = Promise.resolve();
+let draining;
+let pendingSession;
+let pendingState;
 
 // Only a release pane of a shepr server has anything to report to.
 function reportingEnabled() {
@@ -25,11 +28,38 @@ function nextReportSeq() {
   return reportSeq;
 }
 
-// Reports go out one at a time so they reach shepr in sequence order.
+// A new session supersedes pending work. Keep its start ahead of its
+// latest state, without chaining one write per concurrent callback.
 function request(method, params) {
-  const pending = requestChain.then(() => requestOnce(method, params));
-  requestChain = pending.catch(() => {});
-  return pending;
+  const id = params.agent_session_id;
+  if (method === METHOD_SESSION) {
+    if (pendingState?.agent_session_id !== id) pendingState = undefined;
+    pendingSession = params;
+  } else if (!pendingSession || pendingSession.agent_session_id === id) {
+    pendingState = params;
+  }
+  // Concurrent host callbacks must not each await the stalled socket.
+  if (draining) return Promise.resolve();
+  draining = drain();
+  return draining;
+}
+
+async function drain() {
+  try {
+    while (pendingSession || pendingState) {
+      const session = pendingSession;
+      const params = session ?? pendingState;
+      if (session) pendingSession = undefined;
+      else pendingState = undefined;
+      try {
+        await requestOnce(session ? METHOD_SESSION : METHOD_STATE, params);
+      } catch {
+        // A synchronous connection failure must not strand newer reports.
+      }
+    }
+  } finally {
+    draining = undefined;
+  }
 }
 
 function requestOnce(method, params) {

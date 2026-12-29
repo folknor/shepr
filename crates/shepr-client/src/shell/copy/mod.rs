@@ -180,10 +180,7 @@ impl CopySession {
 
     /// The scroll offset that puts `top` at the top of the viewport.
     fn offset_for_top(&self, top: shepr_term::AbsRow) -> usize {
-        let from_origin = top.0.saturating_sub(self.scroll.history_origin.0);
-        self.scroll
-            .max_offset_from_bottom
-            .saturating_sub(usize::try_from(from_origin).unwrap_or(usize::MAX))
+        self.scroll.with_top(top).offset_from_bottom
     }
 
     /// Clamps the cursor into the top-left `visible` (columns, rows) of the viewport, the
@@ -297,10 +294,7 @@ pub(in crate::shell) fn surface_presented(
         } else {
             // Preserve the optimistic absolute viewport while the requested scroll
             // is outstanding; retaining its bottom offset would drift on new output.
-            scroll.max_offset_from_bottom.saturating_sub(
-                usize::try_from(top.0.saturating_sub(scroll.history_origin.0))
-                    .unwrap_or(usize::MAX),
-            )
+            scroll.with_top(top).offset_from_bottom
         };
         session.scroll = scroll.with_offset(offset);
         let retained_cursor_row = session.retained_row(session.cursor.row);

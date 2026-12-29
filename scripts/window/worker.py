@@ -196,6 +196,19 @@ def step(spec):
         raise ValueError("unknown step " + op)
 
 
+def refusal():
+    """The message of the error window the GUI starts when it cannot continue.
+    That window serves no tree, and /proc here holds only this instance."""
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args = path.read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if args[1:2] == [b"show-error"] and len(args) > 2:
+            return args[2].decode(errors="replace")
+    return None
+
+
 def initialize():
     global window, gui
     mocks.setup(scenario)
@@ -217,6 +230,8 @@ def initialize():
     while True:
         if gui.poll() is not None:
             raise RuntimeError(f"GUI exited {gui.returncode}")
+        if message := refusal():
+            raise RuntimeError(message)
         try:
             tree = inspect()
         except subprocess.CalledProcessError as e:

@@ -345,7 +345,12 @@ impl HelpOverlay {
         if self.search_focused {
             let command = help_command_for_search(key);
             if command == Some(HelpCommand::Edit) || command.is_none() {
-                let edit = self.query.handle_key(key);
+                let edit = self
+                    .query
+                    .handle_key_with_limit(key, shepr_protocol::MAX_SEARCH_TEXT_BYTES);
+                if edit == shepr_termio::text_editor::EditOutcome::Full {
+                    return OverlayEffect::EditorFull;
+                }
                 if edit.is_handled() {
                     if edit.changed() {
                         self.scroll = 0;

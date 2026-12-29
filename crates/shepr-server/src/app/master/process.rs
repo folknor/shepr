@@ -241,14 +241,52 @@ pub(super) fn prepare(
 
 #[derive(Default, Clone)]
 pub(super) struct Call {
-    pub snapshot: Option<Vec<shepr_api::schema::master::Account>>,
+    pub snapshot: Option<super::readings::Snapshot>,
     pub report: ProcessReport,
+    /// Only the init row has named the model.
+    pub initial_model: bool,
     pub id: Option<String>,
     pub compacted: bool,
     pub refused: bool,
     pub missing_result: bool,
     pub replayed: bool,
     pub finished: bool,
+}
+
+impl Call {
+    fn initialized(&mut self, row: &Value) {
+        reported(&mut self.report, row);
+        self.initial_model = self.report.model.is_some();
+    }
+
+    /// The first response's name for the model supersedes the init row's,
+    /// which is no switch: the effort the process reported still holds.
+    fn responded(&mut self, message: &Value) {
+        let initial = self.initial_model.then(|| self.report.effort.clone());
+        let before = self.report.model.clone();
+        reported(&mut self.report, message);
+        if message["model"].is_string() && message["model"] != "<synthetic>" {
+            self.initial_model = false;
+        }
+        if self.report.model != before && self.report.effort.is_none() {
+            self.report.effort = initial.flatten();
+        }
+    }
+
+    pub(super) fn live_report(&self, previous: &ProcessReport) -> ProcessReport {
+        let mut live = self.report.clone();
+        if !self.compacted && (live.model.is_none() || live.model == previous.model) {
+            live.model = live.model.or_else(|| previous.model.clone());
+            live.used = live.used.or(previous.used);
+            live.window = live.window.or(previous.window);
+            live.effort = live.effort.or_else(|| previous.effort.clone());
+            if live.auto_compact.is_none() {
+                live.auto_compact = previous.auto_compact;
+                live.compact_at = previous.compact_at;
+            }
+        }
+        live
+    }
 }
 
 // Claude Code has one fixed sentence for a conversation it does not hold.
@@ -415,6 +453,7 @@ fn summary(report: &mut ProcessReport, data: &Value) {
         return;
     }
     report.auto_compact = data["isAutoCompactEnabled"].as_bool();
+    report.compact_at = None;
     if report.auto_compact == Some(true) {
         report.compact_at = data["autoCompactThreshold"].as_u64().filter(|v| *v > 0);
     }
@@ -426,8 +465,13 @@ fn reported(report: &mut ProcessReport, row: &Value) {
             .as_str()
             .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
     };
-    if let Some(model) = field("model").filter(|s| *s != "<synthetic>") {
-        report.model = Some(model.into());
+    if let Some(model) = field("model").filter(|s| *s != "<synthetic>")
+        && report.model.as_deref() != Some(model)
+    {
+        *report = ProcessReport {
+            model: Some(model.into()),
+            ..Default::default()
+        };
     }
     if let Some(level) = field("effort").or_else(|| field("effortLevel")) {
         report.effort = Some(level.into());
@@ -491,6 +535,8 @@ async fn response(
             Some("system") if row["subtype"] == "compact_boundary" => report.send_modify(|r| {
                 r.compacted = true;
                 r.report.used = None;
+                r.report.auto_compact = None;
+                r.report.compact_at = None;
             }),
             Some("control_response") if row["response"]["request_id"] == "shepr-context" => {
                 if row["response"]["subtype"] == "success" {
@@ -499,14 +545,14 @@ async fn response(
                 stdin.take();
             }
             Some("system") if row["subtype"] == "init" => {
-                report.send_modify(|r| reported(&mut r.report, &row));
+                report.send_modify(|r| r.initialized(&row));
             }
             Some("assistant") => report.send_modify(|r| {
-                reported(&mut r.report, &row["message"]);
+                r.responded(&row["message"]);
                 r.report.used = usage(&row["message"]["usage"]);
             }),
             Some("stream_event") if row["event"]["type"] == "message_start" => {
-                report.send_modify(|r| reported(&mut r.report, &row["event"]["message"]));
+                report.send_modify(|r| r.responded(&row["event"]["message"]));
             }
             // The owner accepts old or missing figures. Never prompt Claude
             // just to measure limits because that spends the usage we measure.
@@ -1019,6 +1065,30 @@ mod tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+    #[test]
+    fn reports_follow_model_and_latest_summary() {
+        let mut call = Call::default();
+        reported(&mut call.report, &json!({"model":"a","effort":"low"}));
+        call.report.used = Some(100);
+        summary(
+            &mut call.report,
+            &json!({"isAutoCompactEnabled":true,"autoCompactThreshold":200}),
+        );
+        let previous = call.report.clone();
+        call.report.used = None;
+        reported(&mut call.report, &json!({"effort":"high"}));
+        summary(&mut call.report, &json!({"isAutoCompactEnabled":false}));
+        let live = call.live_report(&previous);
+        assert_eq!(live.used, Some(100));
+        assert_eq!(live.effort.as_deref(), Some("high"));
+        assert_eq!(live.compact_at, None);
+        reported(&mut call.report, &json!({"model":"b"}));
+        let live = call.live_report(&previous);
+        assert_eq!(live.used, None);
+        assert_eq!(live.effort, None);
+        assert_eq!(live.auto_compact, None);
+    }
+
     #[tokio::test]
     async fn compaction_and_model_switch_use_the_last_matching_assistant_and_window() {
         let stream=[

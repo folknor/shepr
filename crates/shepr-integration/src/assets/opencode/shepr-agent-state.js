@@ -1,5 +1,5 @@
 // installed by shepr
-// managed by shepr; every release shepr server launch on this host rewrites this file.
+// managed by shepr; release servers repair missing or outdated integrations at startup.
 // add custom hooks/plugins beside this file instead of editing it.
 
 import net from "node:net";
@@ -10,6 +10,7 @@ const METHOD_STATE = "pane.report_agent";
 const START = { startup: "startup", resume: "resume", select: "select" };
 const SOCKET_WAIT_MS = 500;
 const STATE = { working: "working", blocked: "blocked", idle: "idle" };
+const MAX_SESSIONS = 4096;
 // Seqs are microseconds since the epoch plus one per report, while the shell
 // and Python hooks send nanoseconds. The units never meet: shepr orders seqs
 // per source string, and every JavaScript reporter under one source uses this
@@ -20,7 +21,9 @@ const STATE = { working: "working", blocked: "blocked", idle: "idle" };
 // last accepted report or has fallen seconds behind monotonic time. Silence alone
 // never permits re-anchoring.
 let reportSeq = Date.now() * 1000;
-let requestChain = Promise.resolve();
+let draining;
+let pendingSession;
+let pendingState;
 
 // Only a release pane of a shepr server has anything to report to.
 function reportingEnabled() {
@@ -37,11 +40,38 @@ function nextReportSeq() {
   return reportSeq;
 }
 
-// Reports go out one at a time so they reach shepr in sequence order.
+// A new session supersedes pending work. Keep its start ahead of its
+// latest state, without chaining one write per concurrent callback.
 function request(method, params) {
-  const pending = requestChain.then(() => requestOnce(method, params));
-  requestChain = pending.catch(() => {});
-  return pending;
+  const id = params.agent_session_id;
+  if (method === METHOD_SESSION) {
+    if (pendingState?.agent_session_id !== id) pendingState = undefined;
+    pendingSession = params;
+  } else if (!pendingSession || pendingSession.agent_session_id === id) {
+    pendingState = params;
+  }
+  // Concurrent host callbacks must not each await the stalled socket.
+  if (draining) return Promise.resolve();
+  draining = drain();
+  return draining;
+}
+
+async function drain() {
+  try {
+    while (pendingSession || pendingState) {
+      const session = pendingSession;
+      const params = session ?? pendingState;
+      if (session) pendingSession = undefined;
+      else pendingState = undefined;
+      try {
+        await requestOnce(session ? METHOD_SESSION : METHOD_STATE, params);
+      } catch {
+        // A synchronous connection failure must not strand newer reports.
+      }
+    }
+  } finally {
+    draining = undefined;
+  }
 }
 
 function requestOnce(method, params) {
@@ -110,9 +140,11 @@ function reportState(state, sessionID) {
 // would mark the pane idle while the root is still working. Only a child's
 // prompts for the user (blocked) and the replies to them (working) are
 // forwarded, attributed to the root session.
-// Retire ancestry on session.deleted. Do not evict live ancestry by age or
-// size: a later prompt from that child would otherwise claim the pane as a
-// root session. A hard cap needs an authoritative ancestry lookup first.
+// After losing ancestry only explicit session payloads can establish roots.
+// An unseen id could belong to any discarded child, and a child taken for a
+// root would show its state as the pane's. So such a session stays unreported
+// until its next created or updated event, which names its parent or none.
+let ancestryLost = false;
 const childSessions = new Map();
 const CHILD_EVENT_STATES = new Map([
   ["permission.asked", STATE.blocked],
@@ -133,19 +165,25 @@ function sessionIDFromProperties(properties) {
 
 // A session payload names its parent when it is a subagent's.
 function trackChildSession(info) {
-  if (typeof info?.id === "string" && info.id && typeof info.parentID === "string" && info.parentID) {
-    childSessions.set(info.id, info.parentID);
+  if (typeof info?.id !== "string" || !info.id) return;
+  if (childSessions.size >= MAX_SESSIONS && !childSessions.has(info.id)) {
+    childSessions.clear();
+    ancestryLost = true;
   }
+  if (!info.parentID && childSessions.get(info.id)) return;
+  childSessions.set(info.id, info.parentID || null);
 }
 
-function rootSessionOf(sessionID) {
-  let rootSessionID = sessionID;
+function rootSessionOf(id) {
   const seen = new Set();
-  while (childSessions.has(rootSessionID) && !seen.has(rootSessionID)) {
-    seen.add(rootSessionID);
-    rootSessionID = childSessions.get(rootSessionID);
+  while (childSessions.has(id)) {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const parent = childSessions.get(id);
+    if (parent === null) return id;
+    id = parent;
   }
-  return rootSessionID;
+  if (!ancestryLost) return id;
 }
 
 const SESSION_STATE_BY_STATUS = new Map([
@@ -238,7 +276,7 @@ export const SheprAgentStatePlugin = async () => {
 
   return {
     "chat.message": async ({ sessionID }) => {
-      if (sessionID && childSessions.has(sessionID)) {
+      if (sessionID && rootSessionOf(sessionID) !== sessionID) {
         return;
       }
       // Event-bus session events are server-global. The local chat hook is the
@@ -247,7 +285,10 @@ export const SheprAgentStatePlugin = async () => {
         reportedLocalSessionID = sessionID;
         // This recognized start anchors the first local identity; later
         // session events for it re-send it (`reportSessionOf`).
-        await reportSession(sessionID, LOCAL_START_SOURCE);
+        const started = reportSession(sessionID, LOCAL_START_SOURCE);
+        // Queue both before yielding so an old callback cannot re-enter after a switch.
+        await Promise.all([started, reportRootState(STATE.working, sessionID)]);
+        return;
       }
       await reportRootState(STATE.working, sessionID);
     },
@@ -261,10 +302,11 @@ export const SheprAgentStatePlugin = async () => {
         return;
       }
       trackChildSession(properties.info);
-      if (sessionID && childSessions.has(sessionID)) {
+      if (sessionID && rootSessionOf(sessionID) !== sessionID) {
         const state = CHILD_EVENT_STATES.get(type);
-        if (state) {
-          await reportRootState(state, rootSessionOf(sessionID));
+        const root = rootSessionOf(sessionID);
+        if (state && root) {
+          await reportRootState(state, root);
         }
         return;
       }

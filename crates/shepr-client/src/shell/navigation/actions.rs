@@ -169,7 +169,7 @@ impl ClientShellState {
                     col: cursor.col,
                 },
             }),
-            Work::SelectionCopy,
+            Work::SelectionCopy { pane_id },
             outcome,
         );
     }
@@ -301,6 +301,10 @@ impl ClientShellState {
             | shepr_protocol::NoticeKind::PaneResuming { .. } => (
                 NoticeCode::PaneInputDropped,
                 "Pane input dropped".to_owned(),
+            ),
+            shepr_protocol::NoticeKind::PaneInputRefused { .. } => (
+                NoticeCode::PaneInputDropped,
+                "Pane input refused".to_owned(),
             ),
             shepr_protocol::NoticeKind::LimitExceeded(error) => match error.limit.kind() {
                 shepr_protocol::LimitKind::InputPayloadBytes => {

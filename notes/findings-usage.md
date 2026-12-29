@@ -18,6 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## USE-051 - A corrupt login can stop a working one of the same account
+
+A login token with characters that cannot go into a header now counts as a
+transport failure of the account (shepr-usage/src/transport.rs, worker.rs).
+Before, only that login was marked. A second, working login of the same account
+is then not tried until the backoff passes. Mark the login without calling it
+denied by the provider. Found by reading, not observed.
+
 ## USE-002 - Usage readings still carry a whole-minute clock
 
 The server withdraws expired and stale figures to the second, but the wire keeps
@@ -95,37 +103,6 @@ and the absence of an event.
   warning, and test two panes sharing a directory with different login modes using synthetic
   evidence.
 
-## USE-018 - Any unreadable saved login looks the same as none, and helper errors blur
-
-**Hygiene hunt, usage.**
-
-- reader.rs active_login turns missing, unreadable, malformed, unsupported and expired into the
-  same false value. Both active_claude_login and SystemIo::read feed this to server claude.rs
-  login. With a helper configured, a transient read error or owner refusal can select a
-  different login and with_login replaces the file error. Inherited credentials take priority in
-  login, yet SystemIo reads the file first, so even an explicit token can wait behind a hung
-  mount. docs/config.md describes a missing or expired login. Pass a typed saved-login result
-  and evaluate it lazily after explicit credentials. Test each failure with a counting fake
-  helper and an inherited token.
-- server claude.rs login calls config claude.rs token_command at time of use, including each
-  applicable meter reread. read_to_string has no size or regular-file bound. Every read error
-  and invalid TOML becomes no command, while wrong field types, duplicate matching hosts and
-  blank commands can become HelperFailed. Missing file, permission failure and typo deserve
-  distinct outcomes. Validate the optional global selector once per configuration generation,
-  keep token output dynamic, share selection with the private launcher and keep syntax text out
-  of diagnostics. Test invalid and unreadable global files and deliberately disabled host
-  overrides. The server helper budget of four seconds assumes usage's five-second read deadline,
-  with file and config reads outside that budget. Derive the subdeadline from the actual read
-  deadline and test a slow selection.
-
-**Hygiene hunt, master-server.**
-
-* claude.rs login resolves explicit OAuth, API key, active file and then the hrafnar helper on each invocation. shepr-config/src/claude.rs token_command rereads XDG config and hostname and deliberately treats unreadable or syntactically broken config as absent. A malformed setting in a readable file is noticed only if fallback is needed. projects.rs hrafnar repeats the path and short-host matching with ASCII case folding versus Unicode lowercasing in helper selection. Use one global registry locator and host selector. Validate the helper setting separately from live credential freshness, and make late refresh and failure policy visible. Test a bad helper hidden by a currently active file. Preserve the documented optional-file behavior.
-
-**Hygiene hunt, agents-host.**
-
-- **Selection depends on ambient inputs at use.** config/claude.rs token_command re-resolves XDG, HOME and host_names and select splits host keys at a dot again alongside platform/host.rs HostNames. _hosts uses Unicode lowercasing while config/machine.rs MachineLabel::same_name uses ASCII. Two FQDN entries sharing a short name cause the same generic error as a wrong value type. Even a file with just defaults requires a hostname. Pass the resolved path and host identity into the loader, keep credential refresh live, and return safe typed reasons for ambiguity, unavailable host and malformed helper. Test the same hostname table through selection and host parsing. docs/config.md intentionally allows late reads of this external file. I would keep that separate from the one-time shepr TOML load.
-
 ## USE-019 - Only some credential readers check file ownership
 
 **Hygiene hunt, usage.**
@@ -153,31 +130,6 @@ and the absence of an event.
   credentials.rs, claude_api.rs and codex_api.rs, and test empty scopes, mixed-case mode,
   invalid routing, malformed claims and blank identifiers. The correct provider defaults need
   contract evidence.
-
-## USE-021 - A bad development port silently disables all meters
-
-**Hygiene hunt, usage.**
-
-- In server app/usage.rs start_usage_tracking a malformed or refused SHEPR_DEV_USAGE_PORT
-  returns early without a log, disabling all meters. WORKER_FAILED advises checking the log. A
-  well-formed fixture port affects both HTTP paths but leaves agy and the login helper live.
-  transport::fetch refuses a non-fixture bearer locally as InvalidHeaderValue, which
-  worker::fetch_done records as denied like a remote 403. The window harness separately isolates
-  HOME and PATH in scripts/window/mocks.py. Represent fixture mode explicitly, reject bad
-  initialization with a sanitized cause and distinguish local refusal from provider denial. Test
-  the entire dev adapter with fake IO. Keep the release branch that ignores the override.
-
-## USE-023 - Reattaching can briefly show the previous login
-
-**Hygiene hunt, usage.**
-
-- The same predicates are split among credential_for_generation, availability, read_done,
-  expire_failed_reads and build_snapshot. An old activation epoch blocks requests while
-  availability can still say Usable. server service_usage sets active asynchronously and
-  immediately samples the previous snapshot, so a fast reattach can briefly show the old login
-  as current until a later projection. Publish a reconciled activation number and derive
-  availability and request eligibility together. Test reattach after a login switch with the
-  reader blocked.
 
 ## USE-024 - Backoff streaks and job priority can starve work
 
@@ -329,19 +281,6 @@ High confidence in the code paths. I would keep agy's process and desktop setup 
   unsupported output, missing identity and command failures, test renamed and localized
   fixtures, and keep raw logs and emails out of diagnostics. Verify supported versions with
   captured fixtures. No local test can guarantee a future CLI contract.
-
-## USE-034 - A cached agy result can hide a readable login
-
-**Hygiene hunt, usage.**
-
-- Probe::poll uses a one-slot wake and queued results. Worker::tick returns the last result
-  before the requested login check completes, including on reattach. A transient login IO error
-  publishes Failed without changing cache.due. When the same file becomes readable, poll can
-  return None until the old cadence expires, leaving Failed displayed. A queued wake can also
-  run after detach. Separate validation of a cached sample from query cadence and pass an
-  activation generation. Test a switch while detached, a transient read error and a pending wake
-  at detach. The unsized result channel alone is not evidence of unbounded growth here, since
-  each tick consumes before offering one wake.
 
 ## USE-035 - Request target, version and encoding rules are built twice
 

@@ -9,12 +9,13 @@ impl super::HeadlessServer {
             self.reject_api_request_for_shutdown(&msg);
             return false;
         }
-        // No socket method changes topology, moves focus or changes geometry.
-        // The topology changes this path can still reach settle themselves:
-        // a pane death drained before the request runs
-        // (`handle_admitted_pane_death`) and the automatic workspace created
-        // after it (`create_automatic_workspace`) each reconcile client
-        // locations, reapply geometry and sync pane focus.
+        // No socket method moves focus or changes the geometry of a workspace
+        // that exists. A drive start appends a workspace already sized by
+        // `drive_start_geometry`. The other topology changes this path can
+        // still reach settle themselves: a pane death drained before the
+        // request runs (`handle_admitted_pane_death`) and the automatic
+        // workspace created after it (`create_automatic_workspace`) each
+        // reconcile client locations, reapply geometry and sync pane focus.
         self.dispatch_api_request(msg)
     }
 

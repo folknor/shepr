@@ -22,27 +22,28 @@ use crate::pane::launch::LaunchKind;
 use crate::pane::process_probe::ProcessProbeResult;
 use crate::pane::terminal::AgentDetectionInputs;
 use shepr_agent::Agent;
-use shepr_agent::resume::AgentSessionRef;
+use shepr_agent::resume::AgentSessionRefKind;
 use shepr_detect::Detection;
 use shepr_platform::Pgid;
 
 /// Resume details needed to explain an absence hold expiring in the detector.
 /// The internal pane id is already owned by the runtime; logs use the stable
-/// public pane identity and the saved session reference.
+/// public pane identity. The session value is private and stays out of them, so
+/// the detector gets only the kind of reference it was.
 #[derive(Debug, Clone)]
 pub(in crate::pane) struct ResumeDetectionIdentity {
     pub(super) public_pane_id: shepr_protocol::PublicPaneId,
-    pub(super) session_ref: AgentSessionRef,
+    pub(super) session_ref_kind: AgentSessionRefKind,
 }
 
 impl ResumeDetectionIdentity {
     pub(in crate::pane) fn new(
         public_pane_id: shepr_protocol::PublicPaneId,
-        session_ref: AgentSessionRef,
+        session_ref_kind: AgentSessionRefKind,
     ) -> Self {
         Self {
             public_pane_id,
-            session_ref,
+            session_ref_kind,
         }
     }
 }

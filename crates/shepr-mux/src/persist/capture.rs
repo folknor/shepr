@@ -150,28 +150,32 @@ pub struct PendingCwds {
         HashMap<SavedPaneRef, PaneId>,
         tokio::sync::oneshot::Sender<CapturedLayout>,
     )>,
-    probes: Vec<(SavedPaneRef, crate::pane::PaneCwdProbe)>,
+    probes: HashMap<SavedPaneRef, crate::pane::PaneCwdProbe>,
 }
 
 impl PendingCwds {
     /// Reads every probe and stores the best result in `snapshot`.
     pub fn resolve(self, snapshot: &mut SessionSnapshot) {
-        for (saved, probe) in self.probes {
-            let Some(cwd) = probe.read() else {
-                continue;
-            };
-            // A probe reads a live observation; one that is not absolute is
-            // not saved, and the pane keeps its best known cwd.
-            let Ok(cwd) = AbsolutePath::new(cwd) else {
-                continue;
-            };
-            if let Some(pane) = snapshot
-                .workspaces
-                .get_mut(saved.workspace)
-                .and_then(|workspace| workspace.layout.pane_mut(saved.pane))
-            {
-                pane.cwd = cwd;
-            }
+        if self.probes.is_empty() {
+            return;
+        }
+        for (workspace, saved) in snapshot.workspaces.iter_mut().enumerate() {
+            saved.layout.visit_panes_mut(&mut |pane| {
+                let key = SavedPaneRef {
+                    workspace,
+                    pane: pane.public_number,
+                };
+                // A probe reads a live observation. One that is not absolute is
+                // not saved, and the pane keeps its best known cwd.
+                if let Some(cwd) = self
+                    .probes
+                    .get(&key)
+                    .and_then(crate::pane::PaneCwdProbe::read)
+                    && let Ok(cwd) = AbsolutePath::new(cwd)
+                {
+                    pane.cwd = cwd;
+                }
+            });
         }
     }
 }
@@ -222,7 +226,6 @@ fn capture_deferred_with_workspace_capture(
     let mut cwds = PendingCwds::default();
     let mut pane_ids = HashMap::new();
     let mut captured = Vec::with_capacity(workspaces.len());
-    let mut captured_ids = Vec::with_capacity(workspaces.len());
     for workspace in workspaces.iter() {
         // Capture fails as a whole on inconsistency, so this is also the
         // workspace's position in the set.
@@ -234,14 +237,9 @@ fn capture_deferred_with_workspace_capture(
             &mut cwds,
             &mut pane_ids,
         )?;
-        captured_ids.push(workspace.id());
         captured.push(saved);
     }
-    // The bookmark is a position in the set; the snapshot names it by where
-    // that workspace was saved.
-    let active = workspaces
-        .bookmark()
-        .and_then(|bookmark| captured_ids.iter().position(|id| *id == bookmark));
+    let active = workspaces.bookmark_index();
     let snapshot = SessionSnapshot {
         version: SNAPSHOT_VERSION,
         host_theme: host_theme.into(),
@@ -282,7 +280,7 @@ fn capture_workspace(
         let runtime = terminal_runtimes.get(&pane);
         let cwd = crate::workspace::save_cwd(runtime, terminal);
         if let Some(runtime) = runtime {
-            cwds.probes.push((pane_ref, runtime.cwd_probe()));
+            cwds.probes.insert(pane_ref, runtime.cwd_probe());
         }
         let agent_session = terminal
             .ownership()
@@ -333,7 +331,7 @@ fn capture_pending_cwds_for_snapshot(
             };
             let pane = pane_ids.get(&saved)?;
             if let Some(runtime) = terminal_runtimes.get(pane) {
-                cwds.probes.push((saved, runtime.cwd_probe()));
+                cwds.probes.insert(saved, runtime.cwd_probe());
             }
         }
     }

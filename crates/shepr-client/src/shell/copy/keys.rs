@@ -473,8 +473,12 @@ impl ClientShellState {
                     .as_mut()
                     .and_then(|copy_mode| copy_mode.search.as_mut())
                     .and_then(|search| search.prompt.as_mut())
+                    && prompt
+                        .query
+                        .handle_key_with_limit(key, shepr_protocol::MAX_SEARCH_TEXT_BYTES)
+                        == shepr_termio::text_editor::EditOutcome::Full
                 {
-                    prompt.query.handle_key(key);
+                    self.editor_full(outcome);
                 }
             }
         }
@@ -551,6 +555,11 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
     ) {
         if query.is_empty() {
+            return;
+        }
+        if query.as_str().len() > shepr_protocol::MAX_SEARCH_TEXT_BYTES {
+            self.receive_paste_rejection("Search exceeds the text limit".into());
+            outcome.repaint = true;
             return;
         }
         self.dispatch_copy_operation(

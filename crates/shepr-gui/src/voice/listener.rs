@@ -4,7 +4,7 @@ use super::*;
 use crate::input::commands::{LOCAL, TRANSCRIPT};
 use shepr_platform::ipc::{FlockLock, LockWait, acquire_flock_lock};
 use shepr_voice::{
-    Command, Event, Listening, Phrase, Probability, Scope, ThresholdSource, Voice, Wake,
+    Command, Event, Listening, Phrase, PhraseSet, Probability, Scope, ThresholdSource, Voice, Wake,
 };
 use std::{io, path::Path, sync::mpsc, thread};
 use tokio::sync::mpsc as queue;
@@ -47,6 +47,9 @@ fn filename(name: &str, ext: &str) -> bool {
 impl Choices {
     pub(super) fn load(problems: &mut Vec<String>) -> Self {
         let (device, english) = preferences::load(problems);
+        Self::speech(device, english, problems)
+    }
+    fn speech(device: Device, english: bool, problems: &mut Vec<String>) -> Self {
         let mut c = Self {
             model: "nb-whisper-small-q5_0.bin".into(),
             word: String::new(),
@@ -56,26 +59,67 @@ impl Choices {
             device,
             english,
         };
+        // One phrase that cannot be used must not cost the owner every other
+        // choice. The rows before it win, as they did when phrases could
+        // still clash. Name it, since the next save writes the list without.
+        let mut ignored = Vec::new();
         if let Some((model, word, cutoff, pane, rows)) = preferences::read(
             "speech.json",
             |b| {
-                let data: (String, String, u8, bool, Vec<Row>) = serde_json::from_slice(b).ok()?;
-                (filename(&data.0, ".bin")
-                    && (data.1.is_empty() || filename(&data.1, ".onnx"))
-                    && (1..=100).contains(&data.2)
-                    && phrases(&data.4).is_ok())
-                .then_some(data)
+                let mut data: (String, String, u8, bool, Vec<Row>) =
+                    serde_json::from_slice(b).ok()?;
+                if !filename(&data.0, ".bin")
+                    || !(data.1.is_empty() || filename(&data.1, ".onnx"))
+                    || !(1..=100).contains(&data.2)
+                {
+                    return None;
+                }
+                for row in std::mem::take(&mut data.4) {
+                    data.4.push(row);
+                    if let Err(why) = phrases(&data.4)
+                        && let Some((_, text, ..)) = data.4.pop()
+                    {
+                        ignored.push(format!("Ignored the saved phrase {text:?}. {why}"));
+                    }
+                }
+                Some(data)
             },
             problems,
         ) {
             (c.model, c.word, c.cutoff, c.pane, c.rows) = (model, word, cutoff, pane, rows);
         }
+        problems.extend(ignored);
         c
     }
-    fn save(&self) -> io::Result<()> {
+    fn save(&self, previous: &Self) -> io::Result<()> {
+        let _guard = acquire_flock_lock(&preferences::path("speech.lock")?, LockWait::UntilFree)?;
+        // The live setup must keep the values its engine was prepared with.
+        // Merge only on disk, using the last choices displayed in this window.
+        let mut current = Self::speech(self.device.clone(), self.english, &mut Vec::new());
+        if self.model != previous.model {
+            current.model.clone_from(&self.model);
+        }
+        if self.word != previous.word {
+            current.word.clone_from(&self.word);
+        }
+        if self.cutoff != previous.cutoff {
+            current.cutoff = self.cutoff;
+        }
+        if self.pane != previous.pane {
+            current.pane = self.pane;
+        }
+        if self.rows != previous.rows {
+            current.rows.clone_from(&self.rows);
+        }
         preferences::write(
             "speech.json",
-            &serde_json::to_vec(&(&self.model, &self.word, self.cutoff, self.pane, &self.rows))?,
+            &serde_json::to_vec(&(
+                current.model,
+                current.word,
+                current.cutoff,
+                current.pane,
+                current.rows,
+            ))?,
         )
     }
     pub(super) fn language(&self) -> Language {
@@ -86,7 +130,7 @@ impl Choices {
         }
     }
 }
-pub(super) fn phrases(rows: &[Row]) -> Result<Vec<Phrase>, String> {
+pub(super) fn phrases(rows: &[Row]) -> Result<PhraseSet, String> {
     let mut result = Vec::<Phrase>::new();
     for (id, text, when, action) in rows {
         let scope = *[Scope::Always, Scope::Busy, Scope::Dictating]
@@ -99,16 +143,9 @@ pub(super) fn phrases(rows: &[Row]) -> Result<Vec<Phrase>, String> {
         if action.starts_with("interrupt") {
             p.bind_to_work();
         }
-        if result
-            .iter()
-            .enumerate()
-            .any(|(j, q)| q.id == *id || q.matches(text) || p.matches(&rows[j].1))
-        {
-            return Err("That phrase or a repetition is already in use.".into());
-        }
         result.push(p);
     }
-    Ok(result)
+    PhraseSet::new(result).map_err(|e| e.to_string())
 }
 fn manifest(bytes: &[u8]) -> io::Result<Option<Probability>> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -218,6 +255,12 @@ pub(super) struct Listener {
     pub levels: Option<tokio::sync::watch::Sender<meter::Levels>>,
 }
 impl Listener {
+    pub(super) fn microphone(&mut self) -> Result<Arc<FlockLock>, String> {
+        let lease = self.lease.upgrade().map_or_else(lock, Ok)?;
+        self.lease = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
     pub(super) fn load(problems: &mut Vec<String>) -> Self {
         let enabled = preferences::read("listening", |b| serde_json::from_slice(b).ok(), problems)
             .unwrap_or(false);
@@ -398,11 +441,8 @@ impl Desktop {
             return;
         }
         let lease = if on {
-            match l.lease.upgrade().map_or_else(lock, Ok) {
-                Ok(f) => {
-                    l.lease = Arc::downgrade(&f);
-                    Some(f)
-                }
+            match l.microphone() {
+                Ok(f) => Some(f),
                 Err(e) => {
                     l.error = e;
                     return;
@@ -633,14 +673,14 @@ impl Desktop {
                     v.device = c.device.clone();
                     v.english = c.english;
                     v.missing = fallback;
-                    v.choices = c;
+                    let previous = std::mem::replace(&mut v.choices, c);
                     v.listener.override_value = threshold;
                     if run.lease.is_some() {
                         v.listener.run = Some(run);
                         v.names.wake = None;
                     }
                     if changed {
-                        v.save_choices();
+                        v.save_choices(&previous);
                     }
                     if mic {
                         self.remember_voice(true, cx);
@@ -860,8 +900,8 @@ impl Desktop {
     }
 }
 impl Dictation {
-    pub(super) fn save_choices(&mut self) {
-        if let Err(e) = self.choices.save() {
+    pub(super) fn save_choices(&mut self, previous: &Choices) {
+        if let Err(e) = self.choices.save(previous) {
             self.listener.error = format!("Could not save speech settings. {e}");
         }
     }
@@ -968,8 +1008,12 @@ mod tests {
     fn one_listener_and_separate_preferences() -> Result<(), String> {
         let env = shepr_test_support::IsolatedEnv::new();
         env.set("XDG_STATE_HOME", env.path().join("state"));
-        let lease = lock()?;
-        assert!(lock().is_err());
+        let mut owner = Listener::load(&mut vec![]);
+        let mut other = Listener::load(&mut vec![]);
+        let lease = owner.microphone()?;
+        let capture = owner.microphone()?;
+        drop(capture);
+        assert!(other.microphone().is_err());
         drop(lease);
         drop(lock()?);
         let mut issues = vec![];
@@ -981,9 +1025,31 @@ mod tests {
         assert!(!Listener::load(&mut issues).enabled);
         let mut c = Choices::load(&mut issues);
         assert!(c.rows.is_empty() && !c.pane && c.word.is_empty());
+        let original = c.clone();
         c.rows.push((7, "stopp".into(), 2, "cancel".into()));
-        c.save().map_err(|e| e.to_string())?;
+        c.save(&original).map_err(|e| e.to_string())?;
         assert_eq!(Choices::load(&mut issues).rows, c.rows);
+        let mut other = original.clone();
+        other.pane = true;
+        other.save(&original).map_err(|e| e.to_string())?;
+        let merged = Choices::load(&mut issues);
+        assert!(merged.pane);
+        assert_eq!(merged.rows, c.rows);
+        // Saved before these two counted as one utterance.
+        preferences::write(
+            "speech.json",
+            br#"["m.bin","w.onnx",70,true,[[1,"go go",0,"cancel"],[2,"go go go",1,"send"],[3,"stopp",2,"send"]]]"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let kept = Choices::load(&mut issues);
+        assert_eq!(
+            (kept.word.as_str(), kept.cutoff, kept.pane),
+            ("w.onnx", 70, true)
+        );
+        assert_eq!(kept.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("go go go"));
+        issues.clear();
         preferences::write("speech.json", b"[]").map_err(|e| e.to_string())?;
         assert!(Choices::load(&mut issues).rows.is_empty());
         assert_eq!(issues.len(), 1);

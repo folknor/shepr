@@ -25,23 +25,40 @@ impl From<PathWalkFailure> for std::io::Error {
 #[derive(Clone, Debug, Default)]
 pub struct MountTable {
     entries: Vec<(PathBuf, String)>,
+    partial: bool,
 }
 
 impl MountTable {
     pub fn read() -> std::io::Result<Self> {
-        Ok(Self::from_mountinfo(&std::fs::read_to_string(
-            "/proc/self/mountinfo",
-        )?))
+        Ok(Self::from_bytes(&std::fs::read("/proc/self/mountinfo")?))
     }
 
     /// Builds a snapshot from the Linux mountinfo format.
     pub fn from_mountinfo(text: &str) -> Self {
+        Self::from_bytes(text.as_bytes())
+    }
+
+    fn from_bytes(text: &[u8]) -> Self {
+        let mut partial = false;
         let entries = text
-            .lines()
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
             .filter_map(|line| {
-                let fields: Vec<_> = line.split_ascii_whitespace().collect();
-                let device = fields.get(2)?.to_string();
-                let encoded = fields.get(4)?.as_bytes();
+                let mut fields = line.split(|byte| *byte == b' ');
+                let device = fields.nth(2).and_then(|raw| std::str::from_utf8(raw).ok());
+                let encoded = fields.nth(1);
+                let (Some(device), Some(encoded)) = (device, encoded) else {
+                    partial = true;
+                    return None;
+                };
+                if !encoded.starts_with(b"/")
+                    || !device.split_once(':').is_some_and(|(major, minor)| {
+                        major.parse::<u32>().is_ok() && minor.parse::<u32>().is_ok()
+                    })
+                {
+                    partial = true;
+                    return None;
+                }
                 // The kernel escapes space, tab, newline and backslash in a mount
                 // point as a backslash and three octal digits.
                 let mut decoded = Vec::new();
@@ -67,10 +84,13 @@ impl MountTable {
                         index += 1;
                     }
                 }
-                Some((PathBuf::from(std::ffi::OsString::from_vec(decoded)), device))
+                Some((
+                    PathBuf::from(std::ffi::OsString::from_vec(decoded)),
+                    device.to_owned(),
+                ))
             })
             .collect();
-        Self { entries }
+        Self { entries, partial }
     }
 
     /// Whether `path` and `parent` are on different filesystems, using the
@@ -79,8 +99,12 @@ impl MountTable {
     /// filesystems; a btrfs subvolume reached without its own mount reports a
     /// distinct `st_dev` that mountinfo does not show, so it is no boundary
     /// here. Nothing is stat'ed, so a hung mount cannot block the answer.
-    /// `None` means this snapshot has no mount covering one path.
+    /// An omitted row could hide a deeper mount anywhere. Treat a partial
+    /// snapshot as unknown for both discovery and stall quarantine.
     pub fn is_filesystem_boundary(&self, path: &Path, parent: &Path) -> Option<bool> {
+        if self.partial {
+            return None;
+        }
         Some(self.device_for(path)? != self.device_for(parent)?)
     }
 
@@ -107,6 +131,9 @@ impl MountTable {
         roots: &[PathBuf],
         mounts: &[PathBuf],
     ) -> bool {
+        if self.partial {
+            return roots.iter().any(|root| path.starts_with(root));
+        }
         roots.iter().any(|root| {
             mounts.contains(root)
                 || (!self.entries.iter().any(|(mount, _)| mount == root) && path.starts_with(root))
@@ -122,6 +149,9 @@ impl MountTable {
     /// The matching mount's aliases and whether this snapshot covered `path`.
     /// A missing covering mount returns the coarse `/` fallback with `false`.
     pub fn stall_paths_with_coverage(&self, path: &Path) -> (Vec<PathBuf>, bool) {
+        if self.partial {
+            return (vec![PathBuf::from("/")], false);
+        }
         let Some((_, device)) = self
             .entries
             .iter()
@@ -146,6 +176,23 @@ impl MountTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_bytes_survive_and_missing_rows_make_boundaries_unknown() {
+        let data = b"1 0 8:1 / / rw - ext4 root rw\n2 1 8:2 / /x\xff rw - ext4 other rw\n";
+        let path = PathBuf::from(std::ffi::OsString::from_vec(b"/x\xff".to_vec()));
+        let table = MountTable::from_bytes(data);
+        assert_eq!(
+            table.is_filesystem_boundary(&path, Path::new("/")),
+            Some(true)
+        );
+        let partial = MountTable::from_bytes(&[data.as_slice(), b"short\n"].concat());
+        assert_eq!(partial.is_filesystem_boundary(&path, Path::new("/")), None);
+        assert_eq!(
+            partial.stall_paths_with_coverage(&path),
+            (vec![PathBuf::from("/")], false)
+        );
+    }
 
     #[test]
     fn nested_mount_is_independent_of_quarantined_parent() {

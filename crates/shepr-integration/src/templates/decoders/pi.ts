@@ -46,10 +46,11 @@ export default function (pi) {
       return;
     }
     rootSession = true;
-    updateSessionRef(ctx);
+    const generation = updateSessionRef(ctx);
     const startSource = sessionStartSource(event?.reason);
     if (startSource !== undefined) {
       await reportSession(startSource);
+      if (generation !== sessionGeneration) return;
     }
     // A reload can replace this extension mid-run without emitting another agent_start.
     agentActive = ctx?.isIdle?.() === false;

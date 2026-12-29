@@ -125,12 +125,16 @@ const SSH_STATUS_COMMAND_GRACE: Duration = Duration::from_secs(1);
 /// `MAX_RETRY_DELAY`), so this shrinks when the round trip grows.
 pub(crate) const SSH_ATTEMPT_SLACK: Duration = Duration::from_secs(8);
 
-/// The longest one connection attempt to a configured machine may run: one cold
+/// The work budget for one connection attempt to a configured machine: one cold
 /// SSH round trip plus [`SSH_ATTEMPT_SLACK`]. The client's per-attempt deadline
 /// and the startup check of every machine both take it from here, so the two
 /// cannot drift apart.
 pub const SSH_CONNECTION_ATTEMPT_BUDGET: Duration =
     SSH_COMMAND_TIMEOUT.saturating_add(SSH_ATTEMPT_SLACK);
+
+/// Reserve one shared pipe drain and cancellation of both polling readers.
+pub(crate) const COMMAND_CLEANUP_RESERVE: Duration =
+    PIPE_DRAIN_GRACE.saturating_add(SSH_CHILD_PROCESS_POLL_INTERVAL.saturating_mul(2));
 
 // Both operator modes re-verify a cached executable. If it no longer matches,
 // resolution can run the two discovery commands and probe each candidate.

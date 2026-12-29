@@ -193,6 +193,7 @@ fn ssh_failure_output_wins_over_a_stdin_write_error() {
     use std::os::unix::process::ExitStatusExt as _;
 
     let failure = Output {
+        reached_shell: false,
         status: std::process::ExitStatus::from_raw(255 << 8),
         stdout: Vec::new(),
         stderr: b"user@host: Permission denied (publickey).".to_vec(),
@@ -202,7 +203,7 @@ fn ssh_failure_output_wins_over_a_stdin_write_error() {
         failure,
     )
     .expect("ssh failure output is retained");
-    let error = command_failed("remote SSH connection failed", &output, false);
+    let error = command_failed("remote SSH connection failed", &output);
     assert!(
         SshFailureDiagnostic::from_error(&error).ssh_class()
             == Some(SshFailureClass::Authentication),
@@ -210,6 +211,7 @@ fn ssh_failure_output_wins_over_a_stdin_write_error() {
     );
 
     let success = Output {
+        reached_shell: false,
         status: std::process::ExitStatus::from_raw(0),
         stdout: Vec::new(),
         stderr: Vec::new(),
@@ -227,11 +229,12 @@ fn silent_ssh_failure_uses_link_policy_only_after_a_remote_result() {
     use std::os::unix::process::ExitStatusExt as _;
 
     let output = Output {
+        reached_shell: false,
         status: std::process::ExitStatus::from_raw(SSH_OWN_FAILURE_EXIT_CODE << 8),
         stdout: Vec::new(),
         stderr: Vec::new(),
     };
-    let first = command_failed("remote SSH connection failed", &output, false);
+    let first = command_failed("remote SSH connection failed", &output);
     assert_eq!(
         SshFailureDiagnostic::from_error(&first).ssh_class(),
         Some(SshFailureClass::Unrecognized)
@@ -242,7 +245,11 @@ fn silent_ssh_failure_uses_link_policy_only_after_a_remote_result() {
             .needs_attention()
     );
 
-    let established = command_failed("remote SSH connection failed", &output, true);
+    let output = Output {
+        reached_shell: true,
+        ..output
+    };
+    let established = command_failed("remote SSH connection failed", &output);
     assert_eq!(
         SshFailureDiagnostic::from_error(&established).ssh_class(),
         Some(SshFailureClass::Link)
@@ -541,12 +548,12 @@ fn an_attempt_deadline_shortens_and_then_refuses_commands() {
     let now = Instant::now();
     ssh.set_attempt_deadline(now + Duration::from_secs(2));
     let timeout = ssh.command_timeout(now).expect("time is left");
-    assert_eq!(timeout.duration, Duration::from_secs(2));
+    assert_eq!(timeout.deadline.duration_since(now), Duration::from_secs(2));
     assert!(!timeout.authentication_candidate);
 
     ssh.set_attempt_deadline(now + SSH_COMMAND_TIMEOUT + Duration::from_secs(5));
     let timeout = ssh.command_timeout(now).expect("a round trip fits");
-    assert_eq!(timeout.duration, SSH_COMMAND_TIMEOUT);
+    assert_eq!(timeout.deadline.duration_since(now), SSH_COMMAND_TIMEOUT);
     assert!(timeout.authentication_candidate);
 
     ssh.set_attempt_deadline(now);

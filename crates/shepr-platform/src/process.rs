@@ -151,9 +151,21 @@ pub struct ProcStat {
     pub start_ticks: u64,
 }
 
-impl ProcStat {
-    /// Read a bounded stat record, validating its pid against the proc path.
-    pub fn read(pid: Pid) -> std::io::Result<Self> {
+/// One `/proc/<pid>/stat` record, split so that each reader asks only for the
+/// fields it needs. The name is a kernel byte string and not necessarily
+/// UTF-8, so it is decoded lossily. Every other field is ASCII.
+pub(crate) struct StatRecord<'a> {
+    pub(crate) pid: Pid,
+    pub(crate) comm: &'a str,
+    fields: std::str::SplitAsciiWhitespace<'a>,
+}
+
+impl<'a> StatRecord<'a> {
+    /// Reads a bounded record and checks its pid against the proc path.
+    pub(crate) fn read<T>(
+        pid: Pid,
+        project: impl FnOnce(&StatRecord<'_>) -> Option<T>,
+    ) -> std::io::Result<T> {
         use std::io::Read;
 
         // limits-exempt: proc stat has a short comm and a fixed set of integer fields.
@@ -164,21 +176,58 @@ impl ProcStat {
         if bytes.len() as u64 > MAX_STAT_BYTES {
             return Err(invalid_stat());
         }
-        // comm is a kernel byte string, not necessarily UTF-8. All fields we
-        // interpret are ASCII; preserve best-effort display of the name.
-        let stat = Self::parse(&String::from_utf8_lossy(&bytes)).ok_or_else(invalid_stat)?;
-        if stat.pid != pid {
-            return Err(invalid_stat());
+        Self::project(pid, &bytes, project).ok_or_else(invalid_stat)
+    }
+
+    pub(crate) fn project<T>(
+        pid: Pid,
+        bytes: &[u8],
+        project: impl FnOnce(&StatRecord<'_>) -> Option<T>,
+    ) -> Option<T> {
+        let text = String::from_utf8_lossy(bytes);
+        let record = StatRecord::parse(&text)?;
+        if record.pid != pid {
+            return None;
         }
-        Ok(stat)
+        project(&record)
+    }
+
+    fn parse(record: &'a str) -> Option<Self> {
+        let open = record.find('(')?;
+        let close = record.rfind(')')?;
+        Some(Self {
+            pid: Pid::new(record.get(..open)?.trim().parse().ok()?)?,
+            comm: record.get(open + 1..close)?,
+            fields: record.get(close + 1..)?.split_ascii_whitespace(),
+        })
+    }
+
+    pub(crate) fn start_ticks(&self) -> Option<u64> {
+        // Fields after comm begin at 3. Starttime is field 22.
+        self.fields.clone().nth(19)?.parse().ok()
+    }
+
+    pub(crate) fn cpu_and_pages(&self) -> Option<(u64, u64)> {
+        let mut fields = self.fields.clone();
+        // utime and stime are fields 14 and 15, rss is field 24.
+        let user: u64 = fields.nth(11)?.parse().ok()?;
+        let ticks = user.checked_add(fields.next()?.parse().ok()?)?;
+        Some((ticks, fields.nth(8)?.parse().ok()?))
+    }
+}
+
+impl ProcStat {
+    pub fn read(pid: Pid) -> std::io::Result<Self> {
+        StatRecord::read(pid, Self::from_record)
     }
 
     pub fn parse(record: &str) -> Option<Self> {
-        let open = record.find('(')?;
-        let close = record.rfind(')')?;
-        let pid = Pid::new(record.get(..open)?.trim().parse().ok()?)?;
-        let comm = record.get(open + 1..close)?.to_owned();
-        let mut fields = record.get(close + 1..)?.split_whitespace();
+        Self::from_record(&StatRecord::parse(record)?)
+    }
+
+    fn from_record(record: &StatRecord<'_>) -> Option<Self> {
+        let start_ticks = record.start_ticks()?;
+        let mut fields = record.fields.clone();
         let code = fields.next()?;
         let mut chars = code.chars();
         let state = ProcState::from_code(chars.next()?)?;
@@ -200,11 +249,9 @@ impl ProcStat {
             value if value > 0 => Some(Pgid::new(u32::try_from(value).ok()?)?),
             _ => return None,
         };
-        // tpgid is field 8; starttime is field 22.
-        let start_ticks = fields.nth(13)?.parse().ok()?;
         Some(Self {
-            pid,
-            comm,
+            pid: record.pid,
+            comm: record.comm.to_owned(),
             state,
             parent,
             process_group,
@@ -720,6 +767,21 @@ mod reap_tests {
 #[cfg(test)]
 mod stat_tests {
     use super::*;
+
+    #[test]
+    fn projections_share_byte_decoding_and_pid_validation() {
+        let mut bytes = record("S")
+            .replace("name with ) (parens)", "(a)\nX")
+            .into_bytes();
+        bytes[9] = 0xff;
+        let pid = Pid::new(123).expect("pid");
+        let stat = StatRecord::project(pid, &bytes, ProcStat::from_record).expect("job");
+        assert_eq!(stat.comm, "(a)\n\u{fffd}");
+        assert!(
+            StatRecord::project(Pid::new(124).expect("pid"), &bytes, ProcStat::from_record)
+                .is_none()
+        );
+    }
 
     fn record(state: &str) -> String {
         // Fields 9-21 differ from starttime to catch off-by-one offsets.

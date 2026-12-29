@@ -41,6 +41,8 @@ pub(crate) enum Outcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
+    /// A development endpoint is set and the token is not a synthetic one.
+    NonFixtureCredential,
     /// A header value holds a control character or is not ASCII.
     InvalidHeaderValue,
 }
@@ -145,7 +147,7 @@ pub(crate) fn fetch(
             .strip_prefix(b"fixture-")
             .is_some_and(|id| !id.is_empty() && id.iter().all(u8::is_ascii_digit))
         {
-            return Outcome::Refused(Refusal::InvalidHeaderValue);
+            return Outcome::Refused(Refusal::NonFixtureCredential);
         }
         local = format!("http://127.0.0.1:{port}/{}", request.url);
         (local.as_str(), SchemePolicy::HttpsOrLoopback)

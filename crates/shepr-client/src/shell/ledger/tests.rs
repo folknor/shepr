@@ -276,13 +276,19 @@ fn a_dropped_request_runs_its_rollback_and_sends_nothing() {
                 let mut out = ClientShellInput::default();
                 assert_eq!(
                     s.submit(
-                        EndpointCommand::PaneFocus(shepr_protocol::command::PaneTarget {
-                            pane_id: test_pane_id("w1:p1"),
-                        }),
+                        if kind == 1 {
+                            selection_read()
+                        } else {
+                            EndpointCommand::PaneFocus(shepr_protocol::command::PaneTarget {
+                                pane_id: test_pane_id("w1:p1"),
+                            })
+                        },
                         if kind == 0 {
                             Work::Plain
                         } else {
-                            Work::SelectionCopy
+                            Work::SelectionCopy {
+                                pane_id: test_pane_id("w1:p1"),
+                            }
                         },
                         &mut out,
                     ),
@@ -316,35 +322,101 @@ fn a_dropped_request_runs_its_rollback_and_sends_nothing() {
 
 #[test]
 fn answering_a_request_twice_applies_it_once() {
+    check_selection_answer("w1:p1", 1);
+}
+
+#[test]
+fn a_foreign_selection_never_reaches_the_clipboard() {
+    check_selection_answer("w1:p2", 0);
+}
+
+fn selection_read() -> EndpointCommand {
+    EndpointCommand::PaneSelectionRead(shepr_protocol::command::PaneSelectionReadParams {
+        pane_id: test_pane_id("w1:p1"),
+        anchor: shepr_protocol::command::PaneTextPoint {
+            row: shepr_term::AbsRow(0),
+            col: 0,
+        },
+        cursor: shepr_protocol::command::PaneTextPoint {
+            row: shepr_term::AbsRow(0),
+            col: 1,
+        },
+    })
+}
+
+fn check_selection_answer(pane: &str, writes: usize) {
     let mut s = ready_shell();
     let mut out = ClientShellInput::default();
     assert_eq!(
         s.submit(
-            EndpointCommand::PaneSelectionRead(shepr_protocol::command::PaneSelectionReadParams {
-                pane_id: test_pane_id("w1:p1"),
-                anchor: shepr_protocol::command::PaneTextPoint {
-                    row: shepr_term::AbsRow(0),
-                    col: 0,
-                },
-                cursor: shepr_protocol::command::PaneTextPoint {
-                    row: shepr_term::AbsRow(0),
-                    col: 1,
-                },
-            }),
-            Work::SelectionCopy,
+            selection_read(),
+            Work::SelectionCopy {
+                pane_id: test_pane_id("w1:p1")
+            },
             &mut out,
         ),
         Submitted::Opened
     );
     let id = request_id(&out.actions).to_owned();
     let reply = EndpointReply::PaneSelection {
-        pane_id: test_pane_id("w1:p1"),
+        pane_id: test_pane_id(pane),
         text: "text".into(),
     };
-    assert_eq!(answer(&mut s, &id, Ok(reply.clone())).actions.len(), 1);
+    assert_eq!(answer(&mut s, &id, Ok(reply.clone())).actions.len(), writes);
     let duplicate = answer(&mut s, &id, Ok(reply));
     assert!(duplicate.actions.is_empty());
     assert!(!duplicate.repaint);
+}
+
+#[test]
+fn foreign_copy_answers_finish_without_applying_the_reply() {
+    let mut s = copy_shell();
+    let foreign = test_pane_id("w1:p2");
+    let cursor = s.copy.as_ref().expect("copy session").cursor;
+    let motion = s.handle_input_bytes(b"w");
+    let reply = EndpointReply::PaneCopyMotion {
+        pane_id: foreign,
+        cursor: shepr_protocol::command::PaneTextPoint {
+            row: cursor.row,
+            col: cursor.col.saturating_add(1),
+        },
+    };
+    let _ = answer(&mut s, request_id(&motion.actions), Ok(reply));
+    assert!(!s.copy_in_flight());
+    assert_eq!(s.copy.as_ref().expect("copy session").cursor, cursor);
+    assert!(s.notices.visible().is_some());
+
+    let mut s = copy_shell();
+    let id = copy_search(&mut s);
+    let mut reply = crate::shell::tests::copy_search_result(Vec::new(), None);
+    let EndpointReply::PaneCopySearch { pane_id, .. } = &mut reply else {
+        panic!("expected search result");
+    };
+    *pane_id = foreign;
+    let _ = answer(&mut s, &id, Ok(reply));
+    assert!(!s.copy_in_flight());
+    assert!(s.notices.visible().is_some());
+}
+
+#[test]
+fn foreign_scroll_and_word_answers_end_their_own_flights() {
+    let mut s = copy_shell();
+    let id = start_scroll(&mut s, 3);
+    let mut reply = scroll_reply(3);
+    let EndpointReply::PaneInfo { pane } = &mut reply else {
+        panic!("expected scroll result");
+    };
+    pane.pane_id = test_pane_id("w1:p2");
+    let _ = answer(&mut s, &id, Ok(reply));
+    assert!(s.scroll_lanes.is_idle());
+
+    let id = start_word(&mut s);
+    let reply = EndpointReply::PaneSelection {
+        pane_id: test_pane_id("w1:p2"),
+        text: "foreign".into(),
+    };
+    assert!(answer(&mut s, &id, Ok(reply)).actions.is_empty());
+    assert!(s.mouse_selection.word_gesture.is_none());
 }
 
 #[test]
@@ -505,13 +577,19 @@ fn only_state_changing_requests_show_the_interruption_notice_and_only_when_they_
                 1 => Work::Focus {
                     highlight: s.ledger.ticket(),
                 },
-                _ => Work::SelectionCopy,
+                _ => Work::SelectionCopy {
+                    pane_id: test_pane_id("w1:p1"),
+                },
             };
             assert_eq!(
                 s.submit(
-                    EndpointCommand::PaneFocus(shepr_protocol::command::PaneTarget {
-                        pane_id: test_pane_id("w1:p1"),
-                    }),
+                    if kind == 2 {
+                        selection_read()
+                    } else {
+                        EndpointCommand::PaneFocus(shepr_protocol::command::PaneTarget {
+                            pane_id: test_pane_id("w1:p1"),
+                        })
+                    },
                     work,
                     &mut out,
                 ),

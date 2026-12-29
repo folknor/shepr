@@ -1368,6 +1368,21 @@ fn navigate_enter_rejects_a_replacement_machine_action() {
     assert!(state.handle_input_bytes(b"\r").actions.is_empty());
 }
 
+#[test]
+fn a_changed_machine_offer_keeps_its_row_for_movement() {
+    let (mut state, remote) = state_with_remote();
+    state.set_endpoint_status(&remote, EndpointFailureStatus::Reconnecting);
+    state.set_machine_state(&remote, crate::shell::MachineState::NotRunning);
+    state.compose(100, 28).expect("test precondition");
+    enter_navigation(&mut state);
+    preview_key(&mut state, b"\x1b[B");
+    let selected = state.mode.preview().cloned().expect("machine entry");
+    state.set_machine_state(&remote, crate::shell::MachineState::NeedsLogin);
+    assert!(!state.navigation_target_valid(&selected));
+    preview_key(&mut state, b"\x1b[A");
+    assert_selected(&state, &ClientEndpointId::Local, "w1");
+}
+
 /// Navigate mode steps onto a machine's Connect entry in its place among the workspaces,
 /// highlights it, and Enter on it connects that machine, as a click on the entry does.
 #[test]

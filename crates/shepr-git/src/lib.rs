@@ -150,6 +150,7 @@ pub enum GitReadError {
         cwd: PathBuf,
         arguments: Vec<String>,
         status: Option<i32>,
+        cause: Option<&'static str>,
     },
     /// The Git child could not be polled, waited for, or killed.
     Process { cwd: PathBuf, reason: GitIoError },
@@ -193,11 +194,18 @@ impl std::fmt::Display for GitReadError {
                 cwd,
                 arguments,
                 status,
-            } => write!(
-                formatter,
-                "git {arguments:?} failed in {} with status {status:?}",
-                cwd.display()
-            ),
+                cause,
+            } => {
+                write!(
+                    formatter,
+                    "git {arguments:?} failed in {} with status {status:?}",
+                    cwd.display()
+                )?;
+                if let Some(reason) = cause {
+                    write!(formatter, " ({reason})")?;
+                }
+                Ok(())
+            }
             Self::Process { cwd, reason } => {
                 write!(
                     formatter,

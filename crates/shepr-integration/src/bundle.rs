@@ -384,7 +384,7 @@ fn common_facts(spec: &AssetSpec) -> Vec<(&'static str, String)> {
 
 fn js_header() -> &'static str {
     "// installed by shepr\n\
-     // managed by shepr; every release shepr server launch on this host rewrites this file.\n\
+     // managed by shepr; release servers repair missing or outdated integrations at startup.\n\
      // add custom hooks/plugins beside this file instead of editing it.\n"
 }
 
@@ -492,7 +492,7 @@ fn opencode_v2_tui_entrypoint_is_managed_generated_asset() {
         .expect("the v2 TUI entrypoint has a spec");
     let asset = render(spec);
     assert!(asset.contains(
-        "// managed by shepr; every release shepr server launch on this host rewrites this file."
+        "// managed by shepr; release servers repair missing or outdated integrations at startup."
     ));
     assert!(asset.ends_with("export { default } from \"../shepr-tui-session.js\";\n"));
 }

@@ -219,6 +219,9 @@ pub(crate) const DRIVE_IO: Duration = Duration::from_secs(3);
 
 /// Mark cached usage stale after two missed polling cycles.
 pub(crate) const USAGE_STALE_SECONDS: u64 = 12 * 60;
+/// Accounts whose limits, as read from Claude's replies, are kept. A changed
+/// login counts as another account until its last figures reset.
+pub(crate) const REPLY_LIMIT_ACCOUNTS: usize = 8;
 
 // Master sessions. Limit a single model or drive call and the chain of
 // automatic observations it may trigger before returning to the owner.
@@ -240,7 +243,6 @@ pub(crate) const DEPLOY_CHUNK: usize = 8192;
 pub(crate) const DEPLOY_POLL: Duration = Duration::from_millis(500);
 pub(crate) const MASTER_OUTPUT: usize = shepr_api::MASTER_REPORT_BYTES;
 pub(crate) const MASTER_STREAM_LINE: u64 = 2 * 1024 * 1024;
-pub(crate) const MASTER_ACTIVE: usize = 8;
 
 /// Short fallback after a refused native resume.
 pub(crate) const MASTER_RECAP_CHARS: usize = 400;
@@ -289,3 +291,8 @@ pub(crate) const MASTER_REOPEN: Duration = Duration::from_secs(10);
 pub(crate) const MASTER_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) const INTERRUPT_HINT_LINES: usize = 12;
+
+/// Unreleased keys and buttons remembered for one client, across all panes.
+/// Nobody holds this many: reaching it means the host terminal loses releases.
+/// A new press then takes the oldest one's place (`route_shell_input`).
+pub(crate) const MAX_HELD_INPUTS: usize = 256;

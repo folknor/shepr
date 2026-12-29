@@ -59,9 +59,6 @@ fn admit_hook_outcome(
         .last_unapplied_hook_report(now)
         .filter(|report| report.origin.source() == source);
     let seq = report.as_ref().and_then(|report| report.seq);
-    let session_ref = report
-        .as_ref()
-        .and_then(|report| report.session_ref.as_ref());
     match &outcome {
         shepr_detect::ownership::HookOutcome::Applied(_) => {}
         shepr_detect::ownership::HookOutcome::Parked => {
@@ -75,7 +72,6 @@ fn admit_hook_outcome(
                     ?kind,
                     %source,
                     seq = ?seq,
-                    session_ref = ?session_ref,
                     "hook report parked until a session start of its agent"
                 ),
                 Some(ParkedHookAwaiting::Process { expires_at }) => tracing::debug!(
@@ -83,7 +79,6 @@ fn admit_hook_outcome(
                     ?kind,
                     %source,
                     seq = ?seq,
-                    session_ref = ?session_ref,
                     expires_in = ?expires_at.saturating_duration_since(now),
                     "hook report parked until process evidence for its agent"
                 ),
@@ -94,7 +89,6 @@ fn admit_hook_outcome(
                     ?kind,
                     %source,
                     seq = ?seq,
-                    session_ref = ?session_ref,
                     "hook report parked behind a start that cannot carry it"
                 ),
             }
@@ -108,7 +102,6 @@ fn admit_hook_outcome(
                     %source,
                     error = %reason,
                     seq = ?seq,
-                    session_ref = ?session_ref,
                     "bundled agent integration report violated its contract"
                 );
             } else {
@@ -118,7 +111,6 @@ fn admit_hook_outcome(
                     %source,
                     rejection = %reason,
                     seq = ?seq,
-                    session_ref = ?session_ref,
                     "hook report rejected"
                 );
             }
@@ -228,11 +220,11 @@ impl AppState {
                     .ownership()
                     .hook_authority()
                     .filter(|authority| authority.origin.agent() != agent)
-                    .map(|authority| (authority.origin, authority.session_ref.clone()));
+                    .map(|authority| authority.origin);
                 let mutation = terminal
                     .ownership_mut()
                     .set_detected_agent_process_at(agent, observed_at);
-                if let Some((origin, session_ref)) = withdrawn_authority
+                if let Some(origin) = withdrawn_authority
                     && terminal
                         .ownership()
                         .hook_authority()
@@ -244,7 +236,6 @@ impl AppState {
                         previous_agent = %origin.agent(),
                         detected_agent = %agent,
                         source = %origin.source(),
-                        session_ref = ?session_ref,
                         "screen detection withdrew hook authority after identifying another agent"
                     );
                 }
@@ -357,7 +348,10 @@ impl AppState {
                 .is_some_and(|mutation| mutation.agent_released)
                 .then(|| terminal.ownership().unchanged_effective_state_change());
             let has_agent = terminal.ownership().effective_agent().is_some();
-            let left = had_agent && !has_agent && terminal.set_agent_label(None);
+            let left = had_agent && !has_agent;
+            if left {
+                terminal.set_agent_label(None);
+            }
             let kind_changed = saved_kind != terminal.agent_for_persistence();
             (
                 mutation,

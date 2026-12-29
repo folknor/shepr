@@ -401,6 +401,16 @@ impl LayoutSnapshot {
         panes
     }
 
+    pub(super) fn visit_panes_mut(&mut self, visit: &mut impl FnMut(&mut PaneSnapshot)) {
+        match self {
+            Self::Pane(pane) => visit(pane),
+            Self::Split { first, second, .. } => {
+                first.visit_panes_mut(visit);
+                second.visit_panes_mut(visit);
+            }
+        }
+    }
+
     /// The pane saved under `number`, to refine it in place.
     pub fn pane_mut(&mut self, number: PanePublicNumber) -> Option<&mut PaneSnapshot> {
         match self {

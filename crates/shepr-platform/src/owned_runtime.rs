@@ -18,14 +18,16 @@ enum DirectoryContent {
 }
 
 /// The layout of one family of owned runtime directories: the name prefix a
-/// directory carries before its collision token, and the one entry it holds
-/// besides the owner marker. Creation, release and dead-owner sweeping all
-/// read this one description, so they cannot disagree about it.
+/// directory carries before its collision token, the one entry it holds besides
+/// the owner marker, and a socket some of them also hold. Creation, release and
+/// dead-owner sweeping all read this one description, so they cannot disagree
+/// about it.
 #[derive(Clone, Copy)]
 pub struct DirectoryKind {
     name_prefix: &'static str,
     content_name: &'static str,
     content: DirectoryContent,
+    optional_socket: Option<&'static str>,
 }
 
 impl DirectoryKind {
@@ -34,6 +36,7 @@ impl DirectoryKind {
         name_prefix: ".s",
         content_name: "s",
         content: DirectoryContent::Socket,
+        optional_socket: None,
     };
 
     /// A family of directories named `name_prefix` plus a 16 digit hex token,
@@ -43,6 +46,15 @@ impl DirectoryKind {
             name_prefix,
             content_name,
             content: DirectoryContent::RegularFile,
+            optional_socket: None,
+        }
+    }
+
+    /// This family, where a directory may also hold a socket named `name`.
+    pub const fn with_optional_socket(self, name: &'static str) -> Self {
+        Self {
+            optional_socket: Some(name),
+            ..self
         }
     }
 
@@ -67,10 +79,19 @@ impl DirectoryKind {
         directory.join(self.content_name)
     }
 
+    /// The path of the optional socket, for a kind that declares one.
+    fn optional_socket_path(self, directory: &Path) -> Option<PathBuf> {
+        self.optional_socket.map(|name| directory.join(name))
+    }
+
     fn content_is_owned(self, name: &OsStr, metadata: &fs::Metadata) -> bool {
+        let is_socket = metadata.file_type().is_socket();
+        if self.optional_socket.is_some_and(|socket| name == socket) {
+            return is_socket;
+        }
         name == OsStr::new(self.content_name)
             && match self.content {
-                DirectoryContent::Socket => metadata.file_type().is_socket(),
+                DirectoryContent::Socket => is_socket,
                 DirectoryContent::RegularFile => metadata.is_file(),
             }
     }
@@ -300,6 +321,11 @@ pub(crate) fn remove_file(path: &Path) -> bool {
 
 fn release(path: &Path, kind: DirectoryKind, owner: Option<ProcessIdentity>) {
     if !remove_file(&kind.content_path(path)) {
+        return;
+    }
+    if let Some(socket) = kind.optional_socket_path(path)
+        && !remove_file(&socket)
+    {
         return;
     }
     let marker = marker_path(path);
@@ -555,6 +581,49 @@ mod tests {
                     retained.display()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_declared_socket_is_swept_and_anything_else_there_is_not() {
+        let kind = TEST_FILES.with_optional_socket("prompt");
+        let scratch = shepr_test_support::ScratchDir::new("owned-runtime-socket");
+        fs::set_permissions(
+            scratch.path(),
+            fs::Permissions::from_mode(crate::limits::PRIVATE_DIRECTORY_MODE),
+        )
+        .expect("private parent");
+        let live = ProcessIdentity::current().expect("current identity").tag();
+        let (_, rest) = live.split_once('-').expect("identity fields");
+        let dead = format!("{:08x}-{rest}", i32::MAX);
+        let fixture = |token| {
+            let path = private_fixture(
+                scratch.path(),
+                &literal_directory_name("shepr-test-", token),
+                Some(dead.as_str()),
+            );
+            fs::write(path.join("config"), "Host *\n").expect("fixture config");
+            path
+        };
+        let bind = |path: PathBuf| {
+            drop(
+                std::os::unix::net::UnixListener::bind(shepr_test_support::socket_route(path))
+                    .expect("fixture socket"),
+            );
+        };
+        let crashed = fixture(1);
+        bind(crashed.join("prompt"));
+        let without = fixture(2);
+        let misnamed = fixture(3);
+        bind(misnamed.join("other"));
+        let not_a_socket = fixture(4);
+        fs::write(not_a_socket.join("prompt"), "").expect("file in the socket's place");
+        OwnedRuntimeEntry::sweep_directory(scratch.path(), kind);
+        for swept in [crashed, without] {
+            assert!(!swept.try_exists().expect("stat swept entry"));
+        }
+        for retained in [misnamed, not_a_socket] {
+            assert!(retained.join("config").try_exists().expect("stat config"));
         }
     }
 

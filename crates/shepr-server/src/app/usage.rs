@@ -54,6 +54,7 @@ pub(crate) struct UsageTracking {
     panes: HashMap<PaneId, PaneDiscovery>,
     sent: Option<Vec<DiscoveredSource>>,
     active: Option<bool>,
+    activation: u64,
     /// Scan threads alive, stuck or invalidated ones included; a slot frees
     /// only when its thread delivers its completion.
     scans_alive: usize,
@@ -133,9 +134,25 @@ impl App {
                     Ok(None) => None,
                     Ok(Some(value)) => match value.parse::<std::num::NonZeroU16>() {
                         Ok(port) => Some(port),
-                        Err(_) => return,
+                        Err(_) => {
+                            shepr_platform::structured_log!(
+                                WARN,
+                                event = usage.dev_port,
+                                outcome = Invalid,
+                                "the development usage port is not a port number; usage tracking is off"
+                            );
+                            return;
+                        }
                     },
-                    Err(_) => return,
+                    Err(_) => {
+                        shepr_platform::structured_log!(
+                            WARN,
+                            event = usage.dev_port,
+                            outcome = Invalid,
+                            "the development usage port cannot be read; usage tracking is off"
+                        );
+                        return;
+                    }
                 }
             }
         };
@@ -185,6 +202,7 @@ impl App {
                         .as_str(),
                     "" | "1" | "true" | "on"
                 ),
+                synthetic_only: fixture_port.is_some(),
             }
             .start()
             .ok()
@@ -207,6 +225,7 @@ impl App {
             panes: HashMap::new(),
             sent: None,
             active: None,
+            activation: 0,
             scans_alive: 0,
             live: HashMap::new(),
             next_attempt: 0,
@@ -229,8 +248,13 @@ impl App {
         };
         if usage.active != Some(active) {
             usage.active = Some(active);
-            usage.worker.set_active(active);
+            usage.activation = usage.worker.set_active(active);
+            if let Some(agy) = &mut usage.agy {
+                agy.set_active(active);
+            }
             if active {
+                usage.latest = Arc::new(UsageSnapshot::default());
+                usage.readings.clear();
                 usage.next_snapshot_read = now;
             }
         }
@@ -245,8 +269,9 @@ impl App {
         if (active && usage.refresh.take()) || now >= usage.next_snapshot_read {
             usage.next_snapshot_read = now + USAGE_SNAPSHOT_READ_INTERVAL;
             let snapshot = usage.worker.snapshot();
-            if (snapshot.incarnation, snapshot.revision)
-                != (usage.latest.incarnation, usage.latest.revision)
+            if snapshot.activation == usage.activation
+                && (snapshot.incarnation, snapshot.revision)
+                    != (usage.latest.incarnation, usage.latest.revision)
             {
                 log_snapshot(&snapshot);
                 usage.latest = snapshot;

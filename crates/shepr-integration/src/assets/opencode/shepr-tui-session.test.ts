@@ -859,3 +859,36 @@ test("V1 deletion tombstones retire with a fresh context at their limit", async 
   expect(tui.calls.filter((call) => call === "status").length).toBe(2);
   expect(states().at(-1)).toBe("idle");
 });
+
+test("V2 bounds lagging replies and publishes the latest state after a stalled selection", async () => {
+  // Each reply reconciles every retained one, so the shipped budget is too slow
+  // to fill here. Run the same plugin with a small one.
+  const limit = 8;
+  const installedRoot = await createAssetScratchDir("opencode-v2-bound");
+  activeScratchDirs.push(installedRoot);
+  const bounded = join(installedRoot, "shepr-tui-session.js");
+  const budget = `const MAX_RETAINED_EVENTS = ${assetTiming(TUI_SOURCE, "MAX_RETAINED_EVENTS")};`;
+  expect(TUI_SOURCE).toContain(budget);
+  await writeFile(bounded, TUI_SOURCE.replace(budget, `const MAX_RETAINED_EVENTS = ${limit};`));
+  const plugin = await loadPlugin(pathToFileURL(bounded).href);
+  const tui = v2Api();
+  holdConnections = true;
+  activeDisposers.push(await plugin.setup(tui.api));
+  await flushReports();
+  // The host cache lags every reply, so none of them converges.
+  const replied = Array.from({ length: limit }, (_, i) => String(i));
+  tui.permissions.set("a", ["old", ...replied].map((id) => ({ id })));
+  for (const requestID of ["old", ...replied]) {
+    tui.emit("permission.replied", { sessionID: "a", requestID });
+  }
+  expect(connections).toHaveLength(1);
+  holdConnections = false;
+  connections.shift()?.();
+  await flushReports();
+  // Overflow reconciles against the host snapshot, which still lists "old".
+  expect(states()).toEqual(["blocked"]);
+  tui.permissions.set("a", []);
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});

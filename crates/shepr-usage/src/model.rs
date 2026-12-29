@@ -13,6 +13,7 @@ use crate::source::{Provider, SourceLocator, SourceOrigin};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageSnapshot {
     pub incarnation: u64,
+    pub activation: u64,
     pub revision: u64,
     pub accounts: Vec<AccountView>,
     pub sources: Vec<SourceView>,

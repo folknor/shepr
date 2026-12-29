@@ -78,6 +78,8 @@ type AgentState = @STATE_UNION@;
 type QueuedState = {
   state: AgentState;
   seq: number;
+  generation: number;
+  sessionRef: Record<string, unknown>;
 };
 
 const STATE = @STATES_JS@;
@@ -96,7 +98,11 @@ function isAbsoluteSessionPath(file: unknown): file is string {
   return typeof file === "string" && path.posix.isAbsolute(file);
 }
 
-function updateSessionRef(ctx: any): void {
+let sessionGeneration = 0;
+
+function updateSessionRef(ctx: any): number {
+  sessionGeneration += 1;
+  queuedState = undefined;
   try {
     const file = ctx?.sessionManager?.getSessionFile?.();
     currentAgentSessionPath = isAbsoluteSessionPath(file) ? file : undefined;
@@ -110,16 +116,7 @@ function updateSessionRef(ctx: any): void {
   } catch {
     currentAgentSessionId = undefined;
   }
-}
-
-function withSessionRef(params: Record<string, unknown>): Record<string, unknown> {
-  if (currentAgentSessionPath) {
-    return { ...params, agent_session_path: currentAgentSessionPath };
-  }
-  if (currentAgentSessionId) {
-    return { ...params, agent_session_id: currentAgentSessionId };
-  }
-  return params;
+  return sessionGeneration;
 }
 
 function currentSessionRef(): Record<string, unknown> | undefined {
@@ -152,20 +149,21 @@ function reportSession(sessionStartSource?: string): Promise<void> {
   });
 }
 
-function sendState(state: AgentState, seq = nextReportSeq()): Promise<void> {
-  if (!currentSessionRef()) {
+function sendState({ state, seq, sessionRef, generation }: QueuedState): Promise<void> {
+  if (generation !== sessionGeneration) {
     return Promise.resolve();
   }
 
   return sendRequest({
     id: `${source}:${seq}`,
     method: METHOD_STATE,
-    params: withSessionRef({
+    params: {
+      ...sessionRef,
       pane_id: paneId,
       source,
       state,
       seq,
-    }),
+    },
   });
 }
 
@@ -173,7 +171,11 @@ let sendInFlight = false;
 let queuedState: QueuedState | undefined;
 
 function queueState(state: AgentState): void {
-  queuedState = { state, seq: nextReportSeq() };
+  const sessionRef = currentSessionRef();
+  if (!sessionRef) {
+    return;
+  }
+  queuedState = { state, seq: nextReportSeq(), sessionRef, generation: sessionGeneration };
   if (!sendInFlight) {
     void drainStateQueue();
   }
@@ -189,7 +191,7 @@ async function drainStateQueue(): Promise<void> {
     while (queuedState) {
       const next = queuedState;
       queuedState = undefined;
-      await sendState(next.state, next.seq);
+      await sendState(next);
     }
   } finally {
     sendInFlight = false;

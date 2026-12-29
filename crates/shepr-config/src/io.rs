@@ -18,12 +18,53 @@ fn normalize_utf8_bom(content: &str) -> String {
         .to_owned()
 }
 
-fn read_optional_config(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(normalize_utf8_bom(&content))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+/// The whole text of an opened file, or an error if it is longer than `limit`
+/// bytes. A cut text could still parse, and mean something else.
+fn read_whole(file: std::fs::File, limit: u64) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read as _};
+
+    let mut content = String::new();
+    file.take(limit + 1).read_to_string(&mut content)?;
+    if content.len() as u64 > limit {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("the file is larger than {limit} bytes"),
+        ));
     }
+    Ok(content)
+}
+
+/// The text of another program's registry, `None` when it cannot be used whole:
+/// absent, not a regular file, too large or not UTF-8. Its readers treat all
+/// of these as an unusable source.
+pub(crate) fn read_registry(file: &Path) -> Option<String> {
+    let file = shepr_platform::open_regular_file(file).ok()?.ok()?;
+    read_whole(file, crate::limits::MAX_REGISTRY_BYTES).ok()
+}
+
+/// `None` only when nothing has the file's name. A link to a missing file is
+/// an owner's mistake or a dotfiles tree that is not mounted yet: defaults in
+/// its place would start with machines, keys or a shell other than those
+/// configured, and any other config problem fails the launch too.
+fn read_optional_config(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
+
+    let file = match shepr_platform::open_regular_file(path) {
+        Ok(result) => result.map_err(Error::other)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return match path.symlink_metadata() {
+                Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(None),
+                Err(other) => Err(other),
+                Ok(_) => Err(Error::new(
+                    ErrorKind::NotFound,
+                    "it is a link to a file that does not exist",
+                )),
+            };
+        }
+        Err(err) => return Err(err),
+    };
+    let content = read_whole(file, crate::limits::MAX_CONFIG_BYTES)?;
+    Ok(Some(normalize_utf8_bom(&content)))
 }
 
 /// One role's config file, read and deserialized but not yet validated. A
@@ -359,6 +400,28 @@ mod tests {
     use shepr_core::env::EnvVar;
 
     use super::*;
+
+    #[test]
+    fn optional_config_distinguishes_absence_from_invalid_files() {
+        let scratch = shepr_test_support::ScratchDir::new("bounded-config");
+        let path = scratch.path().join("config.toml");
+        let target = scratch.path().join("target");
+        assert!(read_optional_config(&path).expect("missing").is_none());
+        std::os::unix::fs::symlink(&target, &path).expect("link");
+        let dangling = read_optional_config(&path).expect_err("dangling link");
+        assert!(dangling.to_string().contains("a link to a file"));
+        let cap = usize::try_from(crate::limits::MAX_CONFIG_BYTES).expect("size");
+        std::fs::write(&target, vec![b' '; cap]).expect("at limit");
+        let content = read_optional_config(&path).expect("read").expect("file");
+        assert_eq!(content.len(), cap);
+        std::fs::write(&target, vec![b' '; cap + 1]).expect("oversize");
+        assert!(read_optional_config(&path).is_err());
+        std::fs::remove_file(&target).expect("remove file");
+        // A directory stands in for every other kind that is not a file. The
+        // reader refuses them all before opening, which its own tests hold.
+        std::fs::create_dir(&target).expect("directory");
+        assert!(read_optional_config(&path).is_err());
+    }
 
     fn client_config_file(paths: &AppPaths) -> PathBuf {
         paths

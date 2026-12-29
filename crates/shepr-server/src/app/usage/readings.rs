@@ -91,7 +91,10 @@ impl Refresh {
     }
 }
 
-/// In-memory only. At most two windows per launch generation, including
+/// The periods Claude's replies report, by name and length in seconds.
+const REPLY_PERIODS: [(&str, u64); 2] = [("five_hour", 18000), ("seven_day", 604800)];
+
+/// In-memory only. At most one window per period and launch generation, including
 /// replies that arrive before the credential reader or while detached.
 #[derive(Clone, Default)]
 pub(in crate::app) struct ReplyLimits(std::sync::Arc<ReplyCache>);
@@ -124,7 +127,7 @@ impl ReplyLimits {
         let Some(at) = epoch(now) else { return };
         // As in t3code's claudeUsageLimits.ts (MIT), only stream events
         // use fractions. get_usage and direct responses use percentages.
-        for (kind, seconds) in [("five_hour", 18000), ("seven_day", 604800)] {
+        for (kind, seconds) in REPLY_PERIODS {
             let parse = |v: &serde_json::Value| {
                 let fraction = v["utilization"].as_f64()?;
                 let reset = v["resetsAt"].as_u64()?;
@@ -156,7 +159,7 @@ impl ReplyLimits {
                     && !(entry.digest == digest && entry.window.seconds == Some(seconds))
             });
             cache.push(ReplyWindow { digest, window });
-            if cache.len() > crate::limits::MASTER_ACTIVE * 2 {
+            if cache.len() > crate::limits::REPLY_LIMIT_ACCOUNTS * REPLY_PERIODS.len() {
                 cache.remove(0);
             }
             self.0.refresh.request();

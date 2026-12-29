@@ -18,13 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## AGT-075 - A Git failure no longer says why
-
-Git's stderr is deliberately kept out of errors, logs and the cache, because it
-can hold private values. Common causes such as dubious ownership of a checkout
-now show only an exit status. Recognise a few fixed causes and name them without
-passing text through. Found by reading, not observed.
-
 ## AGT-007 - Several agents still install a hook of the same file name
 
 Claude and Copilot both install hooks/shepr-agent-state.sh with different bytes.
@@ -106,12 +99,6 @@ Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLoca
 
 - **Four unreachable shell recipes.** command.rs explicitly supplies Pi, Omp, Opencode and Kilo arms solely for exhaustiveness. Its targets_without_a_registered_command_have_no_hook_events test and registry.rs registration kinds explain why. The unused Opencode recipe already ignores OPENCODE_CONFIG_DIR, which opencode_dir honors. No live Opencode failure inferred. Give only command registrations a directory recipe and make hook_command require one. This deletes all four copies and makes the gate structural.
 
-## AGT-020 - A directory's existence is the whole agent check
-
-**Hygiene hunt, agents-host.**
-
-- **A directory is the entire presence probe.** integration/actions.rs install_if_present and registry.rs agent_present use directories, including parent directories for extension loaders. A newly installed agent with no directory is skipped until a later server launch. A leftover directory can still get updates. Status Current skips writes despite templates/shell_hook.sh and the JS/TS asset banners promising every launch rewrites them. Document presence and repair semantics, change the generated banner at its source and pin absent, leftover and unchanged cases in installer tests. Do not create an absent agent tree just to detect it.
-
 ## AGT-021 - Installer locks and assets do not cover shared files
 
 **Hygiene hunt, agents-host.**
@@ -123,18 +110,6 @@ Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLoca
 **Hygiene hunt, agents-host.**
 
 - **The generated copies have an owner, the transport still has several.** integration/bundle.rs renders agent facts, API methods, state names, environment gates and limits into assets that must work independently inside other runtimes. bundled_assets_are_current, every_asset_with_a_decoder_is_generated and hook_assets_share_one_envelope check these copies. scripts/check_agent_asset_tests.py runs Bun fixtures. Keep this gate. templates/hook_kit.py sets a per-operation timeout, reads once and ignores errors. plugin_kit.js settles on data, error, close or timeout alike. extension_kit.ts retries once on transport failure, and tui_kit.js treats any data as successful delivery. A partial line or JSON refusal counts as an answer even where a decoder retries until delivery. Best effort and a clean hook exit are intentional. Share a bounded response parser and deadline policy per runtime and use cross-runtime traces for split replies, refusal, EOF and timeout. Separate transport completion from application acceptance. No retry of an ambiguous drive send.
-
-## AGT-027 - A queued agent state can be sent with the next session's id
-
-**Hygiene hunt, agents-host.**
-
-- **"Latest state" lacks its session.** templates/extension_kit.ts queueState stores only state and seq while drainStateQueue awaits the previous send. sendState later reads mutable currentAgentSessionId/Path. decoders/pi.ts session_start updates those before awaiting reportSession. A queued A state can be constructed with B's identity if the session changes mid-send. Sequence arbitration may reject it, but it is already misattributed. Capture session and generation in the queued value and discard obsolete generations. Test a held socket write, second state and session change before the first settles, including reload without a start report.
-
-## AGT-028 - Plugin session maps and queues can grow without limit
-
-**Hygiene hunt, agents-host.**
-
-- **Session state can grow with the event stream.** templates/opencode_family.js childSessions depends on deletion events. rootSessionOf terminates a cycle by returning a member, and missing ancestry reads as a root. decoders/opencode_tui.js second implementation keeps sessions until deletion or disposal and blockerChanges until cache agreement or selection change. Its enqueue appends a promise per publication behind a slow socket. plugin_kit.js requestChain has the same risk with concurrent callbacks. The hydration event limit does not bound these structures. Use authoritative rehydration or unknown ancestry on overflow, never promote an evicted child. Coalesce pending state per generation while preserving session boundaries. Test missing deletes, cyclic parents, permanently lagging cache and event bursts against a stalled socket. Actual callback concurrency depends on the host.
 
 ## AGT-029 - Reporter sequences assume clocks only move forward
 
@@ -165,12 +140,6 @@ Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLoca
 **Hygiene hunt, agents-host.**
 
 - **Manifest policy extends into Rust.** detect/manifest.rs current_codex_prompt_start, codex_block_marker_line, agent_prompt_row, claude_prompt_box_bounds and is_horizontal_rule own glyphs, whitespace, the three-character decorated rule threshold and composer shape outside manifests/claude.toml and codex.toml. A manifest refresh alone cannot update these recognizers. A changed composer can preserve ordinary state matching while losing prompt evidence for server/pane_input.rs. Keep the stricter prompt check, name structural thresholds, gate changes with paired state and composer evidence from the same relevant captures. No new manifest behavior proposed. I found no operator-controlled panic in bundled_manifest's panic branches. They take embedded inputs and the bundled tests validate them.
-
-## AGT-034 - Startup config files are read without limits
-
-**Hygiene hunt, agents-host.**
-
-- **Unbounded startup files.** config/io.rs read_optional_config uses read_to_string directly. A FIFO can hang launch, a large file is read, copied by normalize_utf8_bom, parsed and cloned for ignored-key collection, and a dangling symlink gets the missing-file default. config/claude.rs token_command has the same unlimited read for hrafnar during launch or usage sampling. Use the platform pinned regular-file reader used by integration/file_ops.rs with format-specific caps and explicit dangling-link semantics. Test FIFO, broken link and cap plus one under ScratchDir. Keep the documented no-override behavior for a missing, unreadable or syntactically broken optional hrafnar file.
 
 ## AGT-035 - Master overrides are checked only when read from TOML
 
@@ -271,26 +240,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 **Hygiene hunt, agents-host.**
 
 - **Clock injection stops at the worker.** git/status.rs git_status_snapshot samples Instant directly, config.rs builds read_at at several sites and tests elapsed internally, worker.rs samples progress while abandon_stalled takes an external now. runner.rs has a clock seam and server scheduling already passes now. Give cache decisions and progress the same clock source, leave wall IO deadlines at the boundary and extend brokkr.toml's clock rule to Git. Test retry and stall thresholds without real sleeps.
-
-## AGT-053 - One unusual mount name loses the whole mount table
-
-**Hygiene hunt, agents-host.**
-
-- **Mount parsing assumes UTF-8 before decoding paths.** platform/mounts.rs MountTable::read reads all of /proc/self/mountinfo as a String, then from_mountinfo decodes octal bytes into OsString. A single literal non-UTF-8 name loses the whole table. Malformed short rows instead disappear through filter_map. git/access.rs explicitly logs degraded discovery and coarse quarantine on read failure. mounts.rs also notes that unmounted btrfs subvolumes can differ in st_dev without a separate mount entry. Parse bytes with explicit partial coverage and test invalid bytes and omitted coverage. The device approximation is a deliberate tradeoff to avoid blocking stat. Keep that limitation visible and treat uncertain boundaries as unknown where possible.
-
-## AGT-054 - Process stat records have three parsers
-
-**Hygiene hunt, agents-host.**
-
-- **Three proc stat readers.** platform/process.rs ProcStat::read caps bytes, checks pid and uses lossy comm decoding. ipc.rs process_comm and meters/mod.rs read and Sampler::sample read UTF-8 strings separately with their own field parsing. A non-UTF-8 comm loses the peer name and CPU sample despite valid numeric fields. Factor one bounded byte record with optional typed projections for diagnostics and CPU/RSS. Test invalid bytes, nested parentheses, newlines and PID mismatch at every adapter. Escape control characters when a peer name goes into diagnostic text.
-
-**Design hunt, agents-host.**
-
-*The same stat record has three parsers. High confidence*
-
-shepr-platform/src/process.rs ProcStat::read and parse bound the read, check the pid and decode comm lossily. ipc.rs process_comm and meters/mod.rs read and stat require the whole record to be UTF-8. All three locate the end of comm, and two count fields to starttime. They agree on ordinary input. A non-UTF-8 comm can erase a CPU sample even when every numeric field is present. The meter's process function compares only start ticks between samples. Server already holds a pid too. Two different servers started in one tick can be compared if the selected socket changes.
-
-Share a bounded byte record reader with named field access. Let IPC select comm, observation select job fields, and metering select CPU and RSS without requiring unrelated fields. Key previous CPU counters by ProcessInstance. Keep the additional PID namespace proof in process_identity.rs for persistent runtime markers. That is a stronger question than sampling a process in the current view.
 
 ## AGT-055 - Partial process information looks like absence
 

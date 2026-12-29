@@ -281,6 +281,7 @@ impl App {
         &mut self,
         params: DriveStart,
         profile: Option<LaunchProfile>,
+        geometry: super::SpawnGeometry,
     ) -> ApiResult {
         if params.profile.as_deref() != profile.as_ref().map(|p| p.name.as_str())
             || params
@@ -304,11 +305,7 @@ impl App {
             session.agent.executable().to_owned()
         };
         let outcome = self
-            .create_workspace_with_agent(
-                &cwd,
-                self.headless_spawn_geometry(),
-                Some((&program, args)),
-            )
+            .create_workspace_with_agent(&cwd, geometry, Some((&program, args)))
             .map_err(|_| {
                 ApiError::new(ApiErrorCode::ServerUnavailable, "cannot create agent pane")
             })?;

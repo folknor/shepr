@@ -18,6 +18,11 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## WEB-064 - A decided proposal still says where it ends
+
+After Approve or Deny on the phone, the line "End of proposal" stays on the card
+in the history although its buttons are gone. Seen in the browser scenarios.
+
 ## WEB-061 - Phone dictation safeguards lack browser coverage outside Master orders
 
 The phone decides a spoken approval from the uncorrected transcript, and a
@@ -59,18 +64,6 @@ dictation or an approval.
   an old navigation can cancel a new recording. These are observable
   consequences of the shared flags.
 
-## WEB-016 - An old page can reconnect to a new build
-
-**Hygiene hunt, web-chat.**
-
-- main.rs uses no browser build handshake. no-store protects new fetches.
-  A page open through a deploy reconnects its old JS directly to the new
-  /ws, and separate module or worklet fetches can cross a restart. The ping
-  check in master.rs covers only web binary to pane server. Bind the embedded
-  page and module set to BUILD_ID and refuse a stale socket before commands,
-  offering reload with draft recovery. Test two fixture build IDs. No legacy
-  decoding is needed.
-
 ## WEB-017 - Browser messages are untyped on both sides
 
 **Hygiene hunt, web-chat.**
@@ -94,32 +87,6 @@ High confidence. main.rs Browser::receive removes type by mutating a Value. mast
 
 Use a web-only, tagged inbound enum with strict per-operation payloads and explicit host and pane destinations. Make outbound events typed projections, including optional rendered draft, routing evidence and causes. Build the limited action view directly from Action::description and the candidate policy. Keep the narrow API allowlist and do not expose private deployment output. Serialize once at the socket edge. In JS, dispatch by subsystem to a Master controller, a pane controller and a recording controller. app.js currently owns reconnect, read scheduling, receipt knowledge, transcript DOM, approval review, navigation, dictation and usage cards. Put DOM and scroll measurements at the edges of those controllers. Test message ordering using fake timers and a scripted transport, retaining scripts/web for actual rendering and device integration.
 
-## WEB-018 - Approval review is inferred from scrolling
-
-**Hygiene hunt, web-chat.**
-
-- Review is inferred in position() from latest() (within 48 px), blocked
-  state and end, with no requirement for an actual visible proposal element
-  or positive history height. update() scrolls to the bottom first and only
-  rewinds if the article itself exceeds the client height. A short viewport,
-  a keyboard or overlays can leave zero usable height or the bottom tolerance
-  can cover unseen lines. Buttons remember reviewed across scrolling, voice
-  checks latest at start and finish. Use a revision-bound rendered proposal
-  and visible end marker with nonzero viewport, separate from sticky scrolling.
-  Test on short viewports, resize, tab changes and revision replacement.
-
-## WEB-019 - Presses can act on a turn that replaced the one pressed
-
-**Hygiene hunt, web-chat.**
-
-- onTurn captures a target at pointerdown for Send, Interrupt and session
-  choices. Record captures at click. A turn changing under a sustained press
-  can start recording against the replacement. Approval buttons are rebuilt
-  for each revision, but onTurn also accepts a click with no captured start
-  or detail zero. Distinguish accessible activation from a canceled pointer
-  sequence. Exercise down, update, up for every persistent control, including
-  Record. Confirm device event ordering in a browser fixture.
-
 ## WEB-020 - A disabled button stands in for a verified frame
 
 **Hygiene hunt, web-chat.**
@@ -129,18 +96,6 @@ Use a web-only, tagged inbound enum with strict per-operation payloads and expli
   success, view.verified and select('fleet') are distinct steps. Use an
   explicit opening state resolved by a matching text response, with a final
   view identity check. Test selection and manual navigation during opening.
-
-## WEB-023 - An old pane draft can be offered to a new runtime
-
-**Hygiene hunt, web-chat.**
-
-- Draft keys in fleet.js inspect are [machine, boot, pane_id]. The server
-  additionally checks runtime generation, which fleet.rs learns on first
-  text but omits from the browser response. Reopening the same pane after a
-  runtime change can offer the old draft to the replacement. Keep that text
-  as a labeled old draft and associate editable drafts with the verified
-  runtime. Test a changed generation on one boot. No automatic paste on open
-  was found.
 
 ## WEB-024 - Browser drafts and pending input have no limit
 

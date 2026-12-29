@@ -91,9 +91,12 @@ impl PtyCommand {
         self
     }
 
-    /// The executable path used for `execve`, independent of the child's `SHELL` value.
+    /// The requested executable name or path, independent of the child's `SHELL` value.
     pub fn program(&self) -> &OsStr {
-        self.program.path().as_os_str()
+        match &self.agent {
+            Some((name, _)) => OsStr::new(name),
+            None => self.program.path().as_os_str(),
+        }
     }
 
     /// Set a registered value; arbitrary inherited names belong to the snapshot.
@@ -487,6 +490,7 @@ mod tests {
         cmd.cwd(&abs("/project"));
         let text = "--option\n$(echo hi)";
         cmd.agent("claude", vec!["--".into(), text.into()]);
+        assert_eq!(cmd.program(), OsStr::new("claude"));
         let spec = cmd.launch_spec(Some(OsStr::new("/home"))).expect("launch");
         assert_eq!(candidate_paths(&spec), vec![Path::new("/project")]);
         assert_eq!(

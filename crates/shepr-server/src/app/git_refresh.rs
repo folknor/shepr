@@ -28,6 +28,7 @@ pub(crate) struct GitRefreshScheduler {
     last_git_repo_discovery_refresh: Instant,
     refresh: RefreshPhase,
     git_identity_refresh_requested: bool,
+    discovering: bool,
     /// While a refresh is in flight, when the loop next wakes to ask the
     /// worker whether that refresh was lost or has stalled.
     lost_refresh_check_at: Instant,
@@ -43,6 +44,7 @@ impl GitRefreshScheduler {
             last_git_repo_discovery_refresh: now,
             refresh: RefreshPhase::Idle,
             git_identity_refresh_requested: false,
+            discovering: false,
             lost_refresh_check_at: now,
             worker: shepr_git::GitStatusWorker::new(move |outcome| {
                 // Fails only once the app dropped its event receiver, which
@@ -89,10 +91,10 @@ impl GitRefreshScheduler {
                 "git status worker stopped without publishing an accepted refresh; \
                  scheduling the next refresh on a new worker"
             );
-            self.finish(now);
+            self.finish(now, false);
         }
         if self.is_in_flight() && self.worker.abandon_stalled(now) {
-            self.finish(now);
+            self.finish(now, false);
         }
         if self.is_in_flight() && now >= self.lost_refresh_check_at {
             self.lost_refresh_check_at = lost_refresh_check_after(now);
@@ -108,7 +110,26 @@ impl GitRefreshScheduler {
         self.next_git_remote_status_refresh = now;
     }
 
-    pub(crate) fn finish(&mut self, now: Instant) {
+    fn record_admission(&mut self, now: Instant, discovery: bool, accepted: bool) {
+        if accepted {
+            self.discovering = discovery;
+            self.git_identity_refresh_requested = false;
+            self.refresh = RefreshPhase::InFlight;
+            self.lost_refresh_check_at = lost_refresh_check_after(now);
+        } else {
+            self.git_identity_refresh_requested |= discovery;
+            self.next_git_remote_status_refresh = refresh_deadline_after(now);
+        }
+    }
+
+    pub(crate) fn finish(&mut self, now: Instant, published_statuses: bool) {
+        if std::mem::take(&mut self.discovering) {
+            if published_statuses {
+                self.last_git_repo_discovery_refresh = now;
+            } else {
+                self.git_identity_refresh_requested = true;
+            }
+        }
         let due_again = self.refresh == RefreshPhase::InFlightThenDue;
         self.refresh = RefreshPhase::Idle;
         if due_again {
@@ -157,10 +178,6 @@ impl App {
             return;
         }
 
-        self.git_refresh.git_identity_refresh_requested = false;
-        if refresh_repo_discovery {
-            self.git_refresh.last_git_repo_discovery_refresh = now;
-        }
         // The in-flight phase ends with `GitStatusRefreshed`, which
         // the worker publishes once for every refresh it accepts, a
         // panicking one included, or by `observe_worker` when the worker
@@ -168,15 +185,11 @@ impl App {
         // accepts nothing, so the flag stays clear and the next refresh is
         // scheduled here. Otherwise one bad refresh would stop Git status
         // updates for the rest of the process.
-        match self.git_refresh.worker.refresh(targets) {
-            Ok(()) => {
-                self.git_refresh.refresh = RefreshPhase::InFlight;
-                self.git_refresh.lost_refresh_check_at = lost_refresh_check_after(now);
-            }
-            Err(err) => {
-                shepr_platform::structured_log!(WARN, event = git.worker_start, outcome = Error, error = %err, "failed to start the git status worker");
-                self.git_refresh.next_git_remote_status_refresh = refresh_deadline_after(now);
-            }
+        let result = self.git_refresh.worker.refresh(targets);
+        self.git_refresh
+            .record_admission(now, refresh_repo_discovery, result.is_ok());
+        if let Err(err) = result {
+            shepr_platform::structured_log!(WARN, event = git.worker_start, outcome = Error, error = %err, "failed to start the git status worker");
         }
     }
 
@@ -320,6 +333,35 @@ mod tests {
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].known_key, None);
+    }
+
+    #[test]
+    fn refused_and_lost_discovery_retry_without_the_old_checkout_hint() {
+        let mut app = test_app(&shepr_config::ServerConfig::default());
+        let cwd = PathBuf::from("/repo/nested");
+        let mut ws = Workspace::test_at(Some("test"), &cwd);
+        admit_cached_identity(&mut ws, &cwd, PathBuf::from("/repo"));
+        app.state.test_push_workspace(ws);
+        let now = Instant::now();
+        app.request_git_identity_refresh(now);
+        app.git_refresh.record_admission(now, true, false);
+        assert_eq!(
+            app.git_refresh.refresh_due_at(),
+            Some(refresh_deadline_after(now))
+        );
+        assert!(
+            app.workspace_git_refresh_targets(false)[0]
+                .known_key
+                .is_some()
+        );
+        let discovery = app.git_refresh.git_identity_refresh_requested;
+        assert_eq!(
+            app.workspace_git_refresh_targets(discovery)[0].known_key,
+            None
+        );
+        app.git_refresh.record_admission(now, discovery, true);
+        app.git_refresh.finish(now, false);
+        assert!(app.git_refresh.git_identity_refresh_requested);
     }
 
     #[test]

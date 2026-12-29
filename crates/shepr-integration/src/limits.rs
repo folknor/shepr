@@ -55,9 +55,8 @@ pub(crate) const TUI_SELECTION_RETRIES: &[Duration] = &[
     Duration::from_millis(400),
     Duration::from_secs(1),
 ];
-/// Most events an unhydrated OpenCode TUI session context buffers, and most
-/// deletion tombstones any context keeps, before it is replaced by a fresh one
-/// that takes a new snapshot. Bounds memory while hydration keeps failing.
+/// Per-collection retention budget for OpenCode and Kilo event history.
+/// A stalled cache or missing deletions must not retain the full event stream.
 #[cfg(test)]
 pub(crate) const TUI_MAX_RETAINED_EVENTS: usize = 4096;
 /// Delay Idle across a quick OMP turn transition.

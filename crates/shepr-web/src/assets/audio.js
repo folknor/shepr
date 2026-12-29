@@ -110,7 +110,7 @@ export function microphone(send, notify, changed) {
       const context = r.context = new AudioContext();
       await context.resume();
       if (!valid(r)) return;
-      await context.audioWorklet.addModule('/pcm.js');
+      await context.audioWorklet.addModule('/pcm.js?__BUILD__');
       if (!valid(r)) return;
       const stream = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1}});
       if (!valid(r)) {

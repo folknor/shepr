@@ -29,11 +29,7 @@ pub(crate) fn remote_server_status(
     let script = crate::discovery::candidate_command(remote_shepr, &remote_shepr.command(&args));
     let output = ssh.sh_output(&script)?;
     if !output.status.success() {
-        return Err(command_failed(
-            "remote server status failed",
-            &output,
-            ssh.has_established_session(),
-        ));
+        return Err(command_failed("remote server status failed", &output));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -148,8 +144,8 @@ fn stop_for_restart(
 /// `ServerStopExit::NoServer` when the observed server was already gone by the
 /// time its stop request ran.
 ///
-/// `ssh` is the machine's transport; the stop's own timeout replaces any
-/// attempt deadline it carries.
+/// `ssh` is the machine's transport; the stop must fit both its own timeout and
+/// the remaining operator budget.
 pub(crate) fn stop_remote_server_with_ssh(
     ssh: &RemoteSsh,
     executable: &RemoteExecutable,
@@ -159,18 +155,14 @@ pub(crate) fn stop_remote_server_with_ssh(
         expected_boot: boot_id,
     }
     .args();
-    let output = ssh.sh_output_within(&executable.command(&args), REMOTE_STOP_SSH_TIMEOUT)?;
+    let output = ssh.stop_output(&executable.command(&args), REMOTE_STOP_SSH_TIMEOUT)?;
     if output.status.success() {
         return Ok(StopOutcome::Stopped);
     }
     if let Some(exit) = output.status.code().and_then(ServerStopExit::from_code) {
         return Ok(exit.outcome());
     }
-    Err(command_failed(
-        "remote server stop failed",
-        &output,
-        ssh.has_established_session(),
-    ))
+    Err(command_failed("remote server stop failed", &output))
 }
 
 #[cfg(test)]

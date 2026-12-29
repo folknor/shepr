@@ -30,59 +30,11 @@ one is not known.
 
 * The launch coordinator orders its two lifecycle messages, but the child watcher does not wait for the reader to drain final PTY output. A final clipboard write can also lose its runtime generation if pane removal wins. I did not establish how often this happens. Waiting unconditionally for EOF would be unsafe when a descendant retains the slave.
 
-## PAN-013 - Launch failures name the wrong program or error
-
-**Defect hunt, panes-persist.**
-
-* In shepr-pty/backend.rs the child reports only the last execve errno. If an earlier PATH entry contains the agent without execute permission and subsequent entries are absent, the failure becomes ENOENT. In shepr-mux/pane/runtime/spawn.rs the start log also takes the inherited shell program even for a direct agent launch. These can mislead launch diagnosis. I did not check every log consumer.
-
-**Hygiene hunt, panes-persist.**
-
-25. **Drive can blame the configured shell for a missing agent.** app/drive.rs passes an executable through app/creation.rs create_workspace_with_agent with LaunchKind::Fresh. PTY/command.rs PtyCommand::agent changes the exec targets, but program() still returns the shell. mux/pane/runtime/spawn.rs uses that accessor for LaunchStatus.program and logs the inherited shell. pane/launch_status.rs converts ExecFailed to ShellStartFailed. mux/terminal/state/mod.rs then advises checking default_shell. An absent Codex can thus implicate a working shell. Carry a typed executable and launch purpose from planning through status and guidance. Test a valid shell with a missing agent and verify the diagnostic names the agent without arguments.
-
-27. **An earlier actionable exec error can disappear.** PTY/backend.rs run_child continues on EACCES, ENOENT and ENOTDIR and reports the last errno. A nonexecutable candidate followed by missing files reads as missing. The shell resolver above collects candidate problems. Preserve the first meaningful failure and candidate index in the stack-only child protocol, resolving display paths in the parent. Test an inaccessible first entry followed by an absent last one.
-
-**Design hunt, panes-persist.**
-
-*Give launch a single executable and directory policy*
-
-High confidence. Direct agent failures can name the wrong executable and tell the owner to fix a working shell.
-
-- shepr-server/app/creation.rs::create_workspace_with_agent submits Fresh for both shell and direct agent. shepr-mux/pane/launch.rs::LaunchKind::requires_cwd says Fresh can fall back. pane/runtime/spawn.rs::PaneLauncher::shell_command applies that rule. shepr-pty/command.rs::PtyCommand::agent independently forces required cwd for direct exec. The actual strict project behavior is right. LaunchKind alone gives the wrong answer.
-- PaneLauncher::launch_inner accepts kind, optional session reference and optional program/args separately. It checks a missing resume reference at runtime. PaneLaunchRequest, launch_agent and launch_agent_resume partially encode those choices again. DetectorState::new and with_resume_identity in pane/detect/state.rs receive separate inputs for the hold and the identity it describes.
-- PtyCommand::launch_spec uses agent PATH candidates, while program() still returns the shell. pane/runtime/spawn.rs logs inherited_command.program() and PtySetup::start records cmd.program() for status. shepr-pty/backend.rs reports an exec errno. pane/launch_status.rs::settle turns it into ShellStartFailed with that shell path. terminal/state/mod.rs::guidance points to default_shell. shepr-pty/launch.rs::LaunchStatusReader::accept also turns a typed child SetupFailed into ExecFailed with an embedded error before this mapping. app/drive.rs::drive_read exposes only Failed.
-
-Use a mux launch intent with FreshShell, RestoredShell, Resume(plan) and DirectAgent(program, args). Lower it once to an executable description and a required or fallback directory request, and derive the detector seed and settlement context there. Keep SHELL as environment data. Preserve setup stage, directory failure, executable failure and observation loss separately. Report the requested agent name when PATH search failed. backend.rs currently keeps the last errno, so an earlier EACCES can also disappear under a later ENOENT. Decide search failure precedence there. Test a good shell plus missing agent, setup failure before chdir, and strict agent cwd versus fallback shell cwd.
-
-## PAN-014 - Saved directories are resolved by repeated tree walks
-
-**Defect hunt, panes-persist.**
-
-* PendingCwds::resolve walks the tree from its root for every probe through LayoutSnapshot::pane_mut. This is quadratic per workspace even on a balanced tree. A flat representation would also let the worker address each captured leaf directly. I did not benchmark it.
-
-**Design hunt, panes-persist.**
-
-persist/capture.rs uses SavedPaneRef { workspace: usize, pane } for both deferred probes and the side map of live IDs. SessionBundle exposes the probes and snapshot independently. CapturedLayout::new also accepts arbitrary pairings. PendingCwds::resolve walks a workspace tree by number for each probe and skips unmatched leaves. Capture additionally builds captured_ids to rediscover a bookmark index already maintained by workspace/set.rs::bookmark_index. Restore uses another usize for a compacted workspace position in UnsizedLaunch and RestoredLaunch and remaps the original index in plan_restore. Original and compacted indices are different domains.
-
-Build a private captured tree with each leaf's durable record, live ID and optional probe together. Resolve it in one traversal, project the file schema at the writer boundary and return resolved checkpoint evidence as in finding 1. For clean live captures use PublicPaneId where an external key is needed. For raw damaged files keep positions until duplicate workspace IDs have been resolved. Capture currently fails as a unit, so it can use bookmark_index directly. This also removes repeated linear pane_mut searches. I did not benchmark large layouts.
-
 ## PAN-015 - Restore launches every saved pane without a budget
 
 **Hygiene hunt, panes-persist.**
 
 3. **A file size limit is not a restore resource budget.** mux/persist/restore.rs plan_restore collects all plans and launches, then SessionRestorePlan::launch attempts every plain pane before serving. Each can allocate a terminal, fork and start an actor and tasks. A large valid flat list can saturate memory, fds or process limits, including when failing launches leave placeholders. WorkspaceSet::restored in mux/workspace/set.rs also checks each insertion against prior workspaces. Limit counts on both admission and load, and bound concurrent launch work. Keep excess panes explicitly unstarted and preserve the original. Test with small injected limits and a counting launcher. Host-dependent impact.
-
-## PAN-018 - A backup can protect a different file than the one replaced
-
-**Hygiene hunt, panes-persist.**
-
-6. **Backup and replacement can refer to different files.** mux/persist/writer.rs clears PreserveExisting immediately after the backup succeeds, even if publication then fails. persist/files.rs SessionPath::resolve follows the link again for each operation. A retargeted link or operator replacement between attempts can cause an unpreserved file to be replaced or cleared. Even without a retry, the lease is for the data directory, not a shared external target. The sweep_staging_leftovers comment acknowledges multiple roots can point there. Conditional on external changes or overlapping roots. Bind a backup receipt to the observed target identity and check it at replacement, or restrict publication to one leased location. Test retargeting after a failed publish and two roots sharing a target.
-
-## PAN-019 - Recovery folders behind a symlink may belong to another writer
-
-**Hygiene hunt, panes-persist.**
-
-7. **Recovery directory ownership is assumed.** mux/persist/files.rs sweep_staging_leftovers deliberately skips a symlinked session target's parent, but read_dir follows a symlink at session-snapshots or session-backups. It then unlinks every regular file matching shepr_platform::publish_file::is_staging_name. persist/recovery.rs also creates and prunes there. An aliased directory may belong to a different live writer. Keep recovery writes, cleanup and pruning in dedicated directories owned by this data lease under shepr_paths, verifying the directories themselves or leasing the resolved directories. Test a symlink to another scratch writer with a live staging name. I found no ordinary write into build output or an unrelated tool cache. The aliased-directory case depends on host layout.
 
 ## PAN-020 - Recovery history ignores replaced sessions and names
 

@@ -27,14 +27,28 @@ pub enum ClaudeLogin {
     ApiKey,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedLogin {
+    Current,
+    AbsentOrExpired,
+    Unavailable,
+}
+
 impl ReadResult {
-    pub(crate) fn active_login(&self) -> bool {
+    pub(crate) fn active_login(&self) -> SavedLogin {
         let expiry = match self {
             Self::Parsed(ParsedCredentials::Usable(c)) => c.expires_at,
             Self::Parsed(ParsedCredentials::MissingProfileScope(expiry)) => *expiry,
-            _ => return false,
+            Self::Missing | Self::Parsed(ParsedCredentials::LoggedOut) => {
+                return SavedLogin::AbsentOrExpired;
+            }
+            _ => return SavedLogin::Unavailable,
         };
-        expiry.is_none_or(|t| t > std::time::SystemTime::now())
+        if expiry.is_none_or(|t| t > std::time::SystemTime::now()) {
+            SavedLogin::Current
+        } else {
+            SavedLogin::AbsentOrExpired
+        }
     }
 
     pub(crate) fn with_login(self, login: ClaudeLogin) -> Self {
@@ -48,7 +62,7 @@ impl ReadResult {
 }
 
 /// Check the same file and expiry that the meter uses before launching Claude.
-pub fn active_claude_login(directory: std::path::PathBuf) -> bool {
+pub fn active_claude_login(directory: std::path::PathBuf) -> SavedLogin {
     read_source(&SourceLocator {
         provider: crate::Provider::Claude,
         directory,
@@ -103,7 +117,7 @@ mod tests {
             (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:profile"]}}"#.as_slice(), true),
         ] {
             let parsed=crate::credentials::parse(Provider::Claude,bytes).expect("fixture");
-            assert_eq!(ReadResult::Parsed(parsed).active_login(),active);
+            assert_eq!(ReadResult::Parsed(parsed).active_login() == SavedLogin::Current, active);
         }
     }
 
@@ -114,6 +128,10 @@ mod tests {
             provider: Provider::Codex,
             directory: scratch.join("codex"),
         };
+        assert_eq!(
+            read_source(&locator).active_login(),
+            SavedLogin::AbsentOrExpired
+        );
         assert!(matches!(read_source(&locator), ReadResult::Missing));
 
         std::fs::create_dir(&locator.directory).expect("directory");
@@ -123,6 +141,10 @@ mod tests {
             read_source(&locator),
             ReadResult::Failed(ReadFailure::NotJson)
         ));
+        assert_eq!(
+            read_source(&locator).active_login(),
+            SavedLogin::Unavailable
+        );
 
         std::fs::remove_file(&path).expect("remove");
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
@@ -132,6 +154,10 @@ mod tests {
             read_source(&locator),
             ReadResult::Failed(ReadFailure::NotAcceptable)
         ));
+        assert_eq!(
+            read_source(&locator).active_login(),
+            SavedLogin::Unavailable
+        );
     }
 
     #[test]

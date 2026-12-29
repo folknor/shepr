@@ -14,7 +14,7 @@ impl AppState {
         if !workspace.set_name(name) {
             return Some(ViewMutation::Unchanged);
         }
-        crate::logging::workspace_renamed(&workspace.id(), workspace.name());
+        crate::logging::workspace_renamed(&workspace.id());
         self.mark_session_dirty();
         self.mark_shell_projection_dirty();
         Some(ViewMutation::Metadata)

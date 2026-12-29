@@ -649,6 +649,17 @@ impl Desktop {
             }
             return;
         };
+        let standalone = if self.voice.listener.active() {
+            None
+        } else {
+            match self.voice.listener.microphone() {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    self.voice.notify_briefly(error, cx);
+                    return;
+                }
+            }
+        };
         let route = self.route(&target);
         let prompt = self.refresh(route.as_ref(), cx);
         let control = wake.unwrap_or_else(|| Arc::new(Control::with_prompt(prompt)));
@@ -679,7 +690,7 @@ impl Desktop {
             master_key,
             ending: false,
         });
-        if self.voice.listener.active() {
+        let Some(lease) = standalone else {
             if !woke {
                 // A paused room refuses presses. Resume it first, or a press
                 // before the next render or level would be cancelled.
@@ -691,11 +702,11 @@ impl Desktop {
                 self.voice.recording = None;
             }
             return;
-        }
-        let mut rx = self
-            .voice
-            .worker
-            .start(Arc::clone(&token), device.clone(), language, levels);
+        };
+        let mut rx =
+            self.voice
+                .worker
+                .start(Arc::clone(&token), device.clone(), language, lease, levels);
 
         cx.spawn(async move |this, cx| {
             if held {

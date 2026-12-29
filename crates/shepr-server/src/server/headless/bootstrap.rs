@@ -361,8 +361,9 @@ fn seed_startup_workspace_if_empty(
 
     if !app.state().workspaces().is_empty() {
         shepr_platform::structured_log!(
-            INFO, event = workspace.startup, outcome = Skipped,
-            cwd = %cwd.display(),
+            INFO,
+            event = workspace.startup,
+            outcome = Skipped,
             "restored session already has workspaces; ignoring startup cwd"
         );
         return;
@@ -373,10 +374,15 @@ fn seed_startup_workspace_if_empty(
     let geometry = app.headless_spawn_geometry();
     match app.create_workspace(&cwd, geometry) {
         Ok(_) => {
-            shepr_platform::structured_log!(INFO, event = workspace.startup, outcome = Ok, cwd = %cwd.display(), "created startup workspace");
+            shepr_platform::structured_log!(
+                INFO,
+                event = workspace.startup,
+                outcome = Ok,
+                "created startup workspace"
+            );
         }
         Err(err) => {
-            shepr_platform::structured_log!(WARN, event = workspace.startup, outcome = Error, cwd = %cwd.display(), error = %err, "failed to create startup workspace");
+            shepr_platform::structured_log!(WARN, event = workspace.startup, outcome = Error, error = %err, "failed to create startup workspace");
         }
     }
 }

@@ -18,13 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## VOX-015 - Two windows can overwrite each other's speech preferences
+## VOX-057 - A speech file lost while a window is open is saved back with defaults
 
-speech.json is saved as one file from the window's own copy
-(shepr-gui/src/voice/preferences.rs), so an edit in one window replaces an
-unrelated edit made in another since it was read. docs/config.md says that only
-changed values are written. The terminal client merges changed fields under a
-lock for its sidebar preferences.
+If speech.json is deleted or damaged while a window is open, the next save of
+that window merges its change into defaults, so settings it still holds in
+memory are written as defaults. Merge into the last known values instead. Two
+windows that edit phrases at once still replace each other's list. Found by
+reading, not observed.
 
 ## VOX-025 - Consecutive jobs of one agent share an interrupt identity
 
@@ -44,28 +44,6 @@ The window tells the audio listener about changed work from its render callback
 between two renders is not seen, so a check bound to the earlier work is not
 invalidated. Publishing work changes from the display and Master state updates
 instead would close it.
-
-## VOX-010 - The microphone lease covers only continuous listening
-
-**Defect hunt, voice.**
-
-*The microphone lease covers only continuous listening*
-
-High confidence. AGENTS.md says one window at a time holds the microphone. voice/listener.rs configure takes listener.lock only when on. A second window denied that lock still has listener.active() false. Its begin_voice uses Worker::start and its panel.rs try_phrase opens a standalone Voice::record. Neither takes the lease. Both windows can process the same speech, including the first window's background commands during a private trial in the second. Two standalone captures can also overlap. The narrower continuous-only guarantee in reference/voice/README.md is implemented. Apply the same ownership rule to every actual capture, preserving same-window handover.
-
-**Hygiene hunt, voice.**
-
-- **Exclusive ownership is narrower than the microphone.** Only G/listener.rs configure(on) takes listener.lock per GUI state root. G/worker.rs Work::Record and G/panel.rs try_phrase without an active listener both call Voice::record without that lease. Another window can hold or try over a continuous run, and separate profiles have separate locks. Replacement shares the lease and opens the candidate stream before retiring the old one, intentionally allowing two opens in that window. docs/config.md and reference/voice describe continuous exclusivity, AGENTS.md asks for one window holding the microphone. Make every capture entry require a window lease, choose its scope explicitly, permit candidate overlap only for that owner. Test two windows and failure during handover with a fake stream.
-
-**Design hunt, voice.**
-
-*Put the lease on capture, including private capture (high)*
-
-GUI/listener.rs lock and Desktop::configure acquire listener.lock only for an enabled listener. Run retains the lease through join and can share it with its replacement. GUI/mod.rs begin_voice with no active listener goes through GUI/worker.rs Work::Record to Voice::record. GUI/panel.rs try_phrase with no active listener prepares a Voice and starts another thread calling record. Neither obtains the lock. Both reach audio/microphone.rs open just as Listening::run does.
-
-A window refused the listener lock can still open a hold or a private trial while another window listens. Even though the trial reply channel is private, the other recognizer can independently hear the trial. Whether simultaneous streams work depends on the sound server. Within a window, can_start also ignores a pending listener. Ready rejects a conflicting recording only after the new stream has opened.
-
-Give one desktop capture owner the lease for the lifetime of any stream, including discovery through shutdown. Require a lease to start a standalone capture or a listener, route holds and trials through an existing listener, and explicitly coordinate replacement within the owning window. Keep file location and lock policy in the desktop adapter. Session::push for already supplied audio needs no lease. Extend GUI/listener.rs one_listener_and_separate_preferences with fake opens for listener versus trial, listener versus hold, two standalone windows and a pending replacement. Check that a refused path never opens the device.
 
 ## VOX-016 - A reconnected microphone is not picked up again
 
@@ -308,16 +286,6 @@ The action and condition decisions also have several owners.
 - GUI/listener.rs Row is (u64, String, usize, String). WHEN, phrases, GUI/panel.rs Item::When and Item::Save and listener_event encode scope by position or literal 1 and 2. audio/phrases.rs Scope::active answers the basic scope question again. Capture and execution both need checks, using the same predicate plus live execution constraints.
 - shepr-gui/src/input/commands.rs `LOCAL` and `TRANSCRIPT` already own voice eligibility. GUI/listener.rs actions adds cancel and send, phrases checks membership, listener_event repeats the table lookup, classifies interrupts by string prefix and passes a string to local_command. Work::available and interrupt_work independently select Master versus agent. Their current explicit and combined choices agree, including no fallback to hidden Master. Work::available("") is also used for any busy work. The table flags are a good allowlist. The prefix and wildcard routing would silently classify a new action.
 - Replace the tuple with a stable PhraseId, source spelling, Scope and SpokenAction parsed at the preference boundary. Keep the allowable window commands in the command registry and use a closed interrupt selector with one resolve(work) returning the pinned target or an unavailable reason. Dispatch that target directly. Keep a private trial reply incapable of invoking the action dispatcher.
-
-## VOX-049 - Repeated phrases can match two entries
-
-**Design hunt, voice.**
-
-*Compile the accepted phrase language once (high)*
-
-GUI/listener.rs phrases and audio/phrases.rs Monitor::new both reject duplicate ids and phrases where one matches the other. They agree and both miss overlapping repetitions. Phrase::accepts permits one through four copies. "go go" and "go go go" pass the pairwise test. Six occurrences match both, as three copies of the first or two of the second. Monitor::check takes the first active match. Changing row order can select a different action. Existing tests cover a simple doubled phrase.
-
-Have audio construct a validated PhraseSet by inserting all four normalized forms per phrase into a lookup keyed by accepted utterance. Reject collisions, preserving the current across-scope uniqueness rule. Use it for preference load, editing, monitor construction and trial classification. A trial currently runs full dictation and Phrase::matches, while live monitoring uses segmentation, Cleaner and a special busy "stopp" peak pass. A trial match demonstrates a text match only. Either describe that limit or replay the live classifier privately with a selected context and no action sink.
 
 ## VOX-050 - Phrase detector geometry is inline and can go out of step
 

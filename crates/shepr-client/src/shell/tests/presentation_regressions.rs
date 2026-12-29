@@ -26,6 +26,13 @@ fn client_presentation_regression_server_notice_titles_follow_the_notice_kind() 
             "Pane input dropped",
         ),
         (
+            shepr_protocol::NoticeKind::PaneInputRefused {
+                pane_id: test_pane_id("w1:p1"),
+                events: 2,
+            },
+            "Pane input refused",
+        ),
+        (
             shepr_protocol::NoticeKind::LimitExceeded(shepr_protocol::LimitExceeded::new(
                 shepr_protocol::Limit::new(shepr_protocol::LimitKind::InputPayloadBytes, 10),
                 20,

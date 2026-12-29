@@ -1,6 +1,6 @@
 #!/bin/sh
 # installed by shepr
-# managed by shepr; every release shepr server launch on this host rewrites this file.
+# managed by shepr; release servers repair missing or outdated integrations at startup.
 # add custom hooks beside this file instead of editing it.
 
 set -eu

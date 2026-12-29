@@ -113,6 +113,9 @@ pub(super) fn start(
     });
     let worker = std::thread::Builder::new().spawn(move || {
         let result = connect(grid, rx, &updates, &config).map_err(|error| error.to_string());
+        if let Err(error) = &result {
+            updates.send_modify(|d| d.offline(error.clone(), false));
+        }
         shepr_remote::release_ssh_resources_before_exit(crate::limits::SSH_CLEANUP);
         updates.send_modify(|d| d.detached = true);
         result
@@ -501,6 +504,27 @@ impl Display {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn failure_clears_reset_and_split_feedback() {
+        let mut display = Display {
+            codex_reset: Some(shepr_protocol::usage::CodexReset {
+                banked: true,
+                minutes: Some(10),
+            }),
+            split_cursor: Some(shepr_protocol::PaneSurfaceSplitDirection::Horizontal),
+            startup: "notice".into(),
+            ..Default::default()
+        };
+        display.offline("lost connection".into(), false);
+        assert_eq!(display.startup, "notice");
+        assert_eq!(display.status, "lost connection");
+        assert!(display.destination().is_none());
+        assert!(display.accounts.is_empty());
+        assert!(display.codex_reset.is_none());
+        assert!(display.split_cursor.is_none());
+        assert!(!display.reattach);
+    }
 
     #[test]
     fn queued_input_cannot_authorize_an_attach() {

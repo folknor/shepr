@@ -405,10 +405,13 @@ impl ClientShellState {
         if targets.is_empty() {
             return;
         }
-        let current = self
-            .mode
-            .preview()
-            .and_then(|selected| targets.iter().position(|target| target == selected));
+        let current = self.mode.preview().and_then(|selected| {
+            // Movement follows the row. Enter still validates the displayed offer.
+            targets.iter().position(|target| {
+                target == selected
+                    || (selected.is_machine_entry() && target.location == selected.location)
+            })
+        });
         let Some(next) = crate::shell::navigation::aggregate_navigation::cycle_index(
             targets.len(),
             current,

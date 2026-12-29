@@ -130,7 +130,9 @@ impl View {
                     self.evidence = None;
                     self.runtime = Some(runtime);
                     self.revision = Some(revision);
-                    Some(json!({"type":"fleet","op":"text","view":view,"text":text}))
+                    Some(
+                        json!({"type":"fleet","op":"text","runtime":runtime.to_string(),"view":view,"text":text}),
+                    )
                 }
                 // Also a first answer: a pane inside a synchronized update has
                 // no text to show for a moment. The next refresh asks again,

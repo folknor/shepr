@@ -498,7 +498,16 @@ impl MachineSshConnector {
         }
         let metadata_cache = SshMetadataCache::new(&self.paths, &self.target);
         let target = self.target.clone();
-        let (ssh, probe) = self.transport(deadline)?;
+        // The bridge handshake has its own caller deadline. Reserve teardown
+        // for automatic discovery even if the final command uses all its time.
+        let discovery_deadline = if mode == ConnectMode::Attach {
+            deadline
+                .checked_sub(crate::limits::COMMAND_CLEANUP_RESERVE)
+                .ok_or_else(attempt_deadline_passed)?
+        } else {
+            deadline
+        };
+        let (ssh, probe) = self.transport(discovery_deadline)?;
 
         if mode != ConnectMode::Attach {
             // The installed pair can change while the client is running. Verify

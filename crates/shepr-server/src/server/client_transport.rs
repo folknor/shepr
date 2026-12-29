@@ -49,16 +49,33 @@ impl shepr_api::ClientProtocolHandler for ClientTransportHandler {
             &self.stop_signal,
             Arc::clone(&self.wake),
         ) {
-            shepr_platform::structured_log!(
-                WARN,
-                event = connection.transport,
-                outcome = Error,
-                ?client_id,
-                %error,
-                "client transport failed"
-            );
+            log_transport_error(client_id, &error);
         }
     }
+}
+
+// A writer thread that cannot start can also return WouldBlock. Keep the
+// setup failure visible unless the peer left or its deadline ran out.
+fn log_transport_error(client_id: ClientId, error: &io::Error) {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+    ) {
+        debug!(?client_id, %error, "client left during transport setup");
+        return;
+    }
+    shepr_platform::structured_log!(
+        WARN,
+        event = connection.transport,
+        outcome = Error,
+        ?client_id,
+        %error,
+        "client transport failed"
+    );
 }
 
 fn write_endpoint_rejection(
@@ -155,9 +172,22 @@ pub(crate) enum ServerEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputEventLimit {
     WithinLimits,
-    TooManyEvents,
+    TooManyEvents { expanded: usize, limit: usize },
     PasteTooLarge { size: usize },
     InputPayloadTooLarge { size: usize },
+}
+
+fn log_event_overflow(client_id: ClientId, raw_events: usize, expanded: usize, limit: usize) {
+    shepr_platform::structured_log!(
+        WARN,
+        event = connection.input_batch,
+        outcome = Oversized,
+        ?client_id,
+        raw_events,
+        expanded,
+        limit,
+        "oversized targeted pane input batch, closing"
+    );
 }
 
 /// Charges a received batch with the same `InputBatchCharge` the client
@@ -167,7 +197,10 @@ enum InputEventLimit {
 fn pane_input_event_limit(events: &[ClientPaneInputEvent]) -> InputEventLimit {
     let charge = InputBatchCharge::of_events(events);
     if !charge.events_fit() {
-        return InputEventLimit::TooManyEvents;
+        return InputEventLimit::TooManyEvents {
+            expanded: charge.expanded_events(),
+            limit: shepr_protocol::MAX_INPUT_EVENT_BATCH,
+        };
     }
     if charge.bytes_fit() {
         return InputEventLimit::WithinLimits;
@@ -211,7 +244,24 @@ fn handle_client_handshake(
     let hello = match shepr_api::read_client_handshake(&mut stream, deadline) {
         Ok(shepr_api::ClientHandshakeOutcome::Hello(message)) => message,
         Ok(shepr_api::ClientHandshakeOutcome::Foreign(peer)) => {
-            shepr_platform::structured_log!(WARN, event = connection.handshake, outcome = Refused, ?client_id, build_id = %peer.build_id, "rejecting client from another build");
+            shepr_platform::structured_log!(
+                DEBUG,
+                event = connection.handshake,
+                outcome = Refused,
+                ?client_id,
+                build_id = %peer.build_id,
+                "rejecting client from another build"
+            );
+            return Ok(());
+        }
+        Ok(shepr_api::ClientHandshakeOutcome::Silent(
+            shepr_api::ClientHandshakeSilence::Preamble(
+                shepr_protocol::preamble::PreambleError::Io(error),
+            )
+            | shepr_api::ClientHandshakeSilence::Hello(shepr_protocol::FramingError::Io(error)),
+        ))
+        | Err(error) => {
+            log_transport_error(client_id, &error);
             return Ok(());
         }
         Ok(shepr_api::ClientHandshakeOutcome::Silent(
@@ -226,7 +276,7 @@ fn handle_client_handshake(
             )),
         )) => {
             shepr_platform::structured_log!(
-                WARN,
+                DEBUG,
                 event = connection.handshake,
                 outcome = Oversized,
                 ?client_id,
@@ -244,16 +294,12 @@ fn handle_client_handshake(
         }
         Ok(shepr_api::ClientHandshakeOutcome::NotShepr) => {
             shepr_platform::structured_log!(
-                WARN,
+                DEBUG,
                 event = connection.handshake,
                 outcome = Invalid,
                 ?client_id,
                 "rejecting client connection without a shepr preamble"
             );
-            return Ok(());
-        }
-        Err(error) => {
-            debug!(?client_id, %error, "client left before the build-identity preamble");
             return Ok(());
         }
     };
@@ -528,15 +574,8 @@ fn client_read_loop_with_endpoint_controls(
                         pane_id,
                         events,
                     },
-                    InputEventLimit::TooManyEvents => {
-                        shepr_platform::structured_log!(
-                            WARN,
-                            event = connection.input_batch,
-                            outcome = Oversized,
-                            ?client_id,
-                            count = events.len(),
-                            "oversized targeted pane input batch, closing"
-                        );
+                    InputEventLimit::TooManyEvents { expanded, limit } => {
+                        log_event_overflow(client_id, events.len(), expanded, limit);
                         send_client_disconnected(server_event_tx, client_id);
                         break;
                     }
@@ -1467,6 +1506,24 @@ mod tests {
     }
 
     #[test]
+    fn handshake_disconnects_are_quiet_and_writer_exhaustion_warns() {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = crate::server::log_capture::Capture(Arc::clone(&logs));
+        tracing::subscriber::with_default(capture, || {
+            let client = ClientId::test_new(1);
+            log_transport_error(client, &io::ErrorKind::BrokenPipe.into());
+            log_transport_error(client, &io::ErrorKind::WouldBlock.into());
+        });
+        let logs = logs.lock().expect("capture");
+        assert_eq!(
+            logs.iter()
+                .filter(|log| log.contains("client transport failed"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn pane_input_limits_charge_scroll_repeats() {
         let oversized_scroll = ClientPaneInputEvent::Mouse {
             kind: shepr_protocol::ClientMouseKind::ScrollUp,
@@ -1474,10 +1531,36 @@ mod tests {
             modifiers: shepr_protocol::WireModifiers::NONE,
             lines: u16::try_from(MAX_INPUT_EVENT_BATCH + 1).unwrap_or(u16::MAX),
         };
-        assert_eq!(
-            pane_input_event_limit(&[oversized_scroll]),
-            InputEventLimit::TooManyEvents
-        );
+        let refusal = InputEventLimit::TooManyEvents {
+            expanded: MAX_INPUT_EVENT_BATCH + 1,
+            limit: MAX_INPUT_EVENT_BATCH,
+        };
+
+        let mut small =
+            vec![ClientPaneInputEvent::TextCommit(String::new()); MAX_INPUT_EVENT_BATCH];
+        small[0] = ClientPaneInputEvent::Mouse {
+            kind: shepr_protocol::ClientMouseKind::ScrollDown,
+            position: shepr_protocol::ClientMousePosition::Cell { column: 0, row: 0 },
+            modifiers: shepr_protocol::WireModifiers::NONE,
+            lines: 2,
+        };
+        for events in [vec![oversized_scroll], small] {
+            let reason = pane_input_event_limit(&events);
+            assert_eq!(reason, refusal);
+            let InputEventLimit::TooManyEvents { expanded, limit } = reason else {
+                panic!("expected event refusal");
+            };
+            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let capture = crate::server::log_capture::Capture(Arc::clone(&logs));
+            tracing::subscriber::with_default(capture, || {
+                log_event_overflow(ClientId::test_new(1), events.len(), expanded, limit);
+            });
+            let logs = logs.lock().expect("capture");
+            assert_eq!(logs.len(), 1);
+            assert!(logs[0].contains(&format!("raw_events={}", events.len())));
+            assert!(logs[0].contains(&format!("expanded={expanded}")));
+            assert!(logs[0].contains(&format!("limit={limit}")));
+        }
     }
 
     #[test]

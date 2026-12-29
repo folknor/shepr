@@ -422,6 +422,20 @@ async fn automatic_creation_with_no_presenting_client_is_headless_with_no_contro
 }
 
 #[tokio::test]
+async fn a_drive_start_is_sized_for_the_sole_presenting_client() {
+    let mut server = test_headless_server();
+    let headless = server.app.headless_spawn_geometry();
+    assert_eq!(server.drive_start_geometry(), headless);
+    server.insert_test_client(4, non_presenting_client(4));
+    assert_eq!(server.drive_start_geometry(), headless);
+    let _sole = presenting_client(&mut server, 5, (90, 28));
+    assert_eq!(server.drive_start_geometry().area, Rect::new(0, 0, 90, 28));
+    let _second = presenting_client(&mut server, 6, (70, 20));
+    assert_eq!(server.drive_start_geometry(), headless);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
 async fn the_loop_creates_nothing_for_a_session_no_client_looks_at() {
     let mut server = test_headless_server();
 

@@ -10,6 +10,7 @@ pub enum EditOutcome {
     Unhandled,
     Handled,
     Changed,
+    Full,
 }
 
 impl EditOutcome {
@@ -116,6 +117,20 @@ impl TextEditor {
     }
 
     pub fn insert(&mut self, text: &str) -> bool {
+        self.try_insert(text, usize::MAX).changed()
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        if self.replace_on_type {
+            0
+        } else {
+            self.text.len()
+        }
+    }
+
+    /// Refuse the whole edit before touching the suggestion, caret or kill buffer.
+    pub fn try_insert(&mut self, text: &str, limit: usize) -> EditOutcome {
+        let room = limit.saturating_sub(self.used_bytes());
         let mut normalized = String::new();
         let newline = if self.multiline { '\n' } else { ' ' };
         let mut chars = text.chars().peekable();
@@ -132,9 +147,12 @@ impl TextEditor {
                 ch if !ch.is_control() => normalized.push(ch),
                 _ => {}
             }
+            if normalized.len() > room {
+                return EditOutcome::Full;
+            }
         }
         if normalized.is_empty() {
-            return false;
+            return EditOutcome::Handled;
         }
         let content_changed = !self.replace_on_type || self.text != normalized;
         if self.replace_on_type {
@@ -143,7 +161,11 @@ impl TextEditor {
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
         self.repair_cursor();
-        content_changed
+        if content_changed {
+            EditOutcome::Changed
+        } else {
+            EditOutcome::Handled
+        }
     }
 
     fn previous(&self) -> usize {
@@ -210,6 +232,14 @@ impl TextEditor {
     }
 
     pub fn handle_key(&mut self, key: &shepr_term::key::TerminalKey) -> EditOutcome {
+        self.handle_key_with_limit(key, usize::MAX)
+    }
+
+    pub fn handle_key_with_limit(
+        &mut self,
+        key: &shepr_term::key::TerminalKey,
+        limit: usize,
+    ) -> EditOutcome {
         if key.kind == KeyEventKind::Release {
             return EditOutcome::Unhandled;
         }
@@ -217,7 +247,6 @@ impl TextEditor {
             return EditOutcome::Unhandled;
         }
         let previous_len = self.text.len();
-        let mut content_changed = false;
         let shepr_term::key::KeyChord { code, modifiers } = key.chord().normalized();
         // Explicit text from the host is authoritative, including AltGr/composition.
         if let Some(text) = key
@@ -225,65 +254,64 @@ impl TextEditor {
             .as_deref()
             .filter(|text| !text.is_empty())
         {
-            content_changed = self.insert(text);
+            return self.try_insert(text, limit);
+        }
+        let ctrl = modifiers == KeyModifiers::CONTROL;
+        let alt = modifiers == KeyModifiers::ALT;
+        let plain = modifiers.is_empty();
+        let movement = match code {
+            KeyCode::Left if plain => Some(self.previous()),
+            KeyCode::Char('b') if ctrl => Some(self.previous()),
+            KeyCode::Right if plain => Some(self.next()),
+            KeyCode::Char('f') if ctrl => Some(self.next()),
+            KeyCode::Home if plain => Some(0),
+            KeyCode::Char('a') if ctrl => Some(0),
+            KeyCode::End if plain => Some(self.text.len()),
+            KeyCode::Char('e') if ctrl => Some(self.text.len()),
+            KeyCode::Char('b') if alt => Some(self.word_boundary(true)),
+            KeyCode::Char('f') if alt => Some(self.word_boundary(false)),
+            _ => None,
+        };
+        if let Some(position) = movement {
+            self.cursor = position;
+            self.replace_on_type = false;
         } else {
-            let ctrl = modifiers == KeyModifiers::CONTROL;
-            let alt = modifiers == KeyModifiers::ALT;
-            let plain = modifiers.is_empty();
-            let movement = match code {
-                KeyCode::Left if plain => Some(self.previous()),
-                KeyCode::Char('b') if ctrl => Some(self.previous()),
-                KeyCode::Right if plain => Some(self.next()),
-                KeyCode::Char('f') if ctrl => Some(self.next()),
-                KeyCode::Home if plain => Some(0),
-                KeyCode::Char('a') if ctrl => Some(0),
-                KeyCode::End if plain => Some(self.text.len()),
-                KeyCode::Char('e') if ctrl => Some(self.text.len()),
-                KeyCode::Char('b') if alt => Some(self.word_boundary(true)),
-                KeyCode::Char('f') if alt => Some(self.word_boundary(false)),
-                _ => None,
-            };
-            if let Some(position) = movement {
-                self.cursor = position;
-                self.replace_on_type = false;
-            } else {
-                match code {
-                    KeyCode::Backspace | KeyCode::Char('h')
-                        if code == KeyCode::Backspace && plain
-                            || code == KeyCode::Char('h') && ctrl =>
-                    {
-                        if self.replace_on_type {
-                            self.clear();
-                        } else {
-                            self.remove(self.previous(), self.cursor, false);
-                        }
+            match code {
+                KeyCode::Backspace | KeyCode::Char('h')
+                    if code == KeyCode::Backspace && plain
+                        || code == KeyCode::Char('h') && ctrl =>
+                {
+                    if self.replace_on_type {
+                        self.clear();
+                    } else {
+                        self.remove(self.previous(), self.cursor, false);
                     }
-                    KeyCode::Delete if plain => self.remove(self.cursor, self.next(), false),
-                    KeyCode::Char('d') if ctrl => self.remove(self.cursor, self.next(), false),
-                    KeyCode::Char('u') if ctrl => self.remove(0, self.cursor, true),
-                    KeyCode::Char('k') if ctrl => self.remove(self.cursor, self.text.len(), true),
-                    KeyCode::Char('w') if ctrl => {
-                        self.remove(self.word_boundary(true), self.cursor, true);
-                    }
-                    KeyCode::Backspace if ctrl || alt => {
-                        self.remove(self.word_boundary(true), self.cursor, true);
-                    }
-                    KeyCode::Char('d') if alt => {
-                        self.remove(self.cursor, self.word_boundary(false), true);
-                    }
-                    KeyCode::Char('y') if ctrl => {
-                        content_changed = self.insert(&self.killed.clone());
-                    }
-                    KeyCode::Char(_) if modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
-                        if let Some(ch) = crate::input::keybind_help_text_char(key) {
-                            content_changed = self.insert(&ch.to_string());
-                        }
-                    }
-                    _ => return EditOutcome::Unhandled,
                 }
+                KeyCode::Delete if plain => self.remove(self.cursor, self.next(), false),
+                KeyCode::Char('d') if ctrl => self.remove(self.cursor, self.next(), false),
+                KeyCode::Char('u') if ctrl => self.remove(0, self.cursor, true),
+                KeyCode::Char('k') if ctrl => self.remove(self.cursor, self.text.len(), true),
+                KeyCode::Char('w') if ctrl => {
+                    self.remove(self.word_boundary(true), self.cursor, true);
+                }
+                KeyCode::Backspace if ctrl || alt => {
+                    self.remove(self.word_boundary(true), self.cursor, true);
+                }
+                KeyCode::Char('d') if alt => {
+                    self.remove(self.cursor, self.word_boundary(false), true);
+                }
+                KeyCode::Char('y') if ctrl => {
+                    return self.try_insert(&self.killed.clone(), limit);
+                }
+                KeyCode::Char(_) if modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                    if let Some(ch) = crate::input::keybind_help_text_char(key) {
+                        return self.try_insert(&ch.to_string(), limit);
+                    }
+                }
+                _ => return EditOutcome::Unhandled,
             }
         }
-        if content_changed || self.text.len() != previous_len {
+        if self.text.len() != previous_len {
             EditOutcome::Changed
         } else {
             EditOutcome::Handled
@@ -385,6 +413,20 @@ mod tests {
             let mut empty = TextEditor::default();
             key(&mut empty, code, modifiers);
         }
+    }
+
+    #[test]
+    fn edits_are_atomic_at_the_byte_limit() {
+        let mut editor = TextEditor::new("suggestion", true);
+        assert_eq!(editor.try_insert("中x", 3), EditOutcome::Full);
+        assert_eq!(editor.as_str(), "suggestion");
+        assert_eq!(editor.try_insert("中", 3), EditOutcome::Changed);
+        assert_eq!(editor.try_insert("x", 3), EditOutcome::Full);
+        key(&mut editor, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        editor.try_insert("x", 3);
+        let yank = TerminalKey::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(editor.handle_key_with_limit(&yank, 3), EditOutcome::Full);
+        assert_eq!(editor.as_str(), "x");
     }
 
     #[test]

@@ -78,25 +78,41 @@ impl Phrase {
     pub fn bind_to_work(&mut self) {
         self.work_bound = true;
     }
+}
 
-    pub fn matches(&self, text: &str) -> bool {
-        self.accepts(&normalize(text))
+/// Each accepted utterance identifies one row even across different scopes.
+pub struct PhraseSet {
+    entries: Vec<Phrase>,
+    forms: std::collections::HashMap<String, usize>,
+}
+
+impl PhraseSet {
+    pub fn new(entries: Vec<Phrase>) -> Result<Self> {
+        let mut ids = std::collections::HashSet::new();
+        let mut forms = std::collections::HashMap::new();
+        for (index, phrase) in entries.iter().enumerate() {
+            ensure!(ids.insert(phrase.id), "Duplicate phrase id");
+            let mut words = phrase.words.clone();
+            for copies in 1..=4 {
+                if copies > 1 {
+                    words.push(' ');
+                    words.push_str(&phrase.words);
+                }
+                ensure!(
+                    forms.insert(words.clone(), index).is_none(),
+                    "That phrase or a repetition is already in use."
+                );
+            }
+        }
+        Ok(Self { entries, forms })
     }
 
-    fn accepts(&self, mut heard: &str) -> bool {
-        for _ in 0..4 {
-            if heard == self.words {
-                return true;
-            }
-            let Some(rest) = heard
-                .strip_prefix(&self.words)
-                .and_then(|s| s.strip_prefix(' '))
-            else {
-                return false;
-            };
-            heard = rest;
-        }
-        false
+    pub fn matches(&self, row: usize, text: &str) -> bool {
+        self.forms.get(&normalize(text)) == Some(&row)
+    }
+
+    fn lookup(&self, words: &str) -> Option<&Phrase> {
+        self.forms.get(words).map(|&index| &self.entries[index])
     }
 }
 
@@ -104,7 +120,7 @@ struct Decoder {
     engine: Arc<Engine>,
     cleaner: Cleaner,
     greedy: PreparedOptions,
-    phrases: Vec<Phrase>,
+    phrases: PhraseSet,
 }
 
 // One running check. Of the room only the newest waits behind it. Checks of
@@ -318,19 +334,7 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    pub(super) fn new(
-        engine: Arc<Engine>,
-        language: Language,
-        phrases: Vec<Phrase>,
-    ) -> Result<Self> {
-        for (i, p) in phrases.iter().enumerate() {
-            ensure!(
-                !phrases[..i]
-                    .iter()
-                    .any(|q| q.id == p.id || q.accepts(&p.words) || p.accepts(&q.words)),
-                "duplicate phrase or id"
-            );
-        }
+    pub(super) fn new(engine: Arc<Engine>, language: Language, phrases: PhraseSet) -> Result<Self> {
         let cleaner = Cleaner::new(
             &engine,
             Policy {
@@ -397,6 +401,7 @@ impl Monitor {
         let dictating = self.recording.is_some();
         self.decoder
             .phrases
+            .entries
             .iter()
             .any(|p| p.scope.active(self.busy || dictating, dictating))
     }
@@ -466,7 +471,7 @@ impl Monitor {
             p.scope.active(busy, dictating) && (!p.work_bound || fresh)
                 || (review && p.scope == Scope::Busy)
         };
-        if !self.decoder.phrases.iter().any(eligible) {
+        if !self.decoder.phrases.entries.iter().any(eligible) {
             return;
         }
         if !busy
@@ -480,12 +485,7 @@ impl Monitor {
         }
         let audio: Vec<_> = window.flat_map(|f| f.samples).collect();
         let decoder = Arc::clone(&self.decoder);
-        let peak = if (busy || review)
-            && decoder
-                .phrases
-                .iter()
-                .any(|p| p.words == "stopp" && eligible(p))
-        {
+        let peak = if (busy || review) && decoder.phrases.lookup("stopp").is_some_and(eligible) {
             self.peak(start, threshold)
         } else {
             None
@@ -500,10 +500,9 @@ impl Monitor {
                     .transcribe(&decoder.engine, &audio, cancel, &mut |_| {})
                     .map_err(|_| anyhow::anyhow!("phrase decode failed"))?;
                 let words = normalize(&text);
-                let active = || decoder.phrases.iter().filter(|p| eligible(p));
                 let revision = if fresh { work } else { work.saturating_sub(1) };
                 let matched = |p: &Phrase| (p.id, p.work_bound.then_some(revision));
-                if let Some(p) = active().find(|p| p.accepts(&words)) {
+                if let Some(p) = decoder.phrases.lookup(&words).filter(|p| eligible(p)) {
                     return Ok(Some(matched(p)));
                 }
                 // Never reinterpret a known confusable or extract an order
@@ -514,7 +513,11 @@ impl Monitor {
                     && decode_peak(&decoder, &peak, cancel)
                         .map_err(|_| anyhow::anyhow!("syllable decode failed"))?
                 {
-                    return Ok(active().find(|p| p.words == "stopp").map(matched));
+                    return Ok(decoder
+                        .phrases
+                        .lookup("stopp")
+                        .filter(|p| eligible(p))
+                        .map(matched));
                 }
                 Ok(None)
             }),
@@ -813,12 +816,21 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_repetitions_across_scopes() -> Result<()> {
+        let short = Phrase::new(1, Scope::Busy, "Go, go!")?;
+        let long = Phrase::new(2, Scope::Always, "go go go")?;
+        assert!(PhraseSet::new(vec![short.clone(), long.clone()]).is_err());
+        assert!(PhraseSet::new(vec![long, short]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn exact_words_only() -> Result<()> {
         let p = Phrase::new(4, Scope::Always, "Snu, på Øya! Æ")?;
-        assert!(p.matches("snu PÅ øya æ. Snu på Øya æ!"));
-        let p = Phrase::new(1, Scope::Busy, "stopp")?;
+        assert!(PhraseSet::new(vec![p])?.matches(0, "snu PÅ øya æ. Snu på Øya æ!"));
+        let p = PhraseSet::new(vec![Phrase::new(1, Scope::Busy, "stopp")?])?;
         for text in ["STopP!", "stopp, stopp", "Stopp stopp stopp stopp"] {
-            assert!(p.matches(text));
+            assert!(p.matches(0, text));
         }
         for text in [
             "stopp stopp stopp stopp stopp",
@@ -829,7 +841,7 @@ mod tests {
             "stå opp",
             "stopp nå",
         ] {
-            assert!(!p.matches(text));
+            assert!(!p.matches(0, text));
         }
         Ok(())
     }

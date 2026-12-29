@@ -109,10 +109,10 @@ pub(in crate::shell) enum Work {
     /// A command whose answer needs no shell state.
     Plain,
     /// A focus command. A workspace highlight installed for it holds `highlight`.
-    Focus {
-        highlight: Ticket,
+    Focus { highlight: Ticket },
+    SelectionCopy {
+        pane_id: shepr_protocol::PublicPaneId,
     },
-    SelectionCopy,
     PaneScroll {
         pane_id: shepr_protocol::PublicPaneId,
         flight: Ticket,
@@ -172,15 +172,53 @@ pub(crate) enum DropReason {
     Reset,
 }
 impl Work {
-    fn accepts_reply(&self, reply: &EndpointReply) -> bool {
-        match self {
-            Self::Plain | Self::Focus { .. } => true,
-            Self::SelectionCopy | Self::WordSelection { .. } => {
-                matches!(reply, EndpointReply::PaneSelection { .. })
+    fn matches_command(&self, command: &EndpointCommand) -> bool {
+        match (self, command) {
+            (Self::Plain | Self::Focus { .. }, _) => true,
+            (
+                Self::SelectionCopy { pane_id } | Self::WordSelection { pane_id, .. },
+                EndpointCommand::PaneSelectionRead(params),
+            ) => *pane_id == params.pane_id,
+            (Self::PaneScroll { pane_id, .. }, EndpointCommand::PaneScroll(params)) => {
+                *pane_id == params.pane_id
             }
-            Self::PaneScroll { .. } => matches!(reply, EndpointReply::PaneInfo { .. }),
-            Self::CopyMotion { .. } => matches!(reply, EndpointReply::PaneCopyMotion { .. }),
-            Self::CopySearch { .. } => matches!(reply, EndpointReply::PaneCopySearch { .. }),
+            (Self::CopyMotion { pane_id, .. }, EndpointCommand::PaneCopyMotion(params)) => {
+                *pane_id == params.pane_id
+            }
+            (Self::CopySearch { pane_id, .. }, EndpointCommand::PaneCopySearch(params)) => {
+                *pane_id == params.pane_id
+            }
+            _ => false,
+        }
+    }
+
+    // CommandKind owns the wire shape. Check the subject before clearing timeouts
+    // or handing the answer to a continuation.
+    fn accepts_reply(&self, reply: &EndpointReply) -> bool {
+        match (self, reply) {
+            (Self::Plain | Self::Focus { .. }, _) => true,
+            (
+                Self::SelectionCopy { pane_id } | Self::WordSelection { pane_id, .. },
+                EndpointReply::PaneSelection {
+                    pane_id: actual, ..
+                },
+            )
+            | (
+                Self::CopyMotion { pane_id, .. },
+                EndpointReply::PaneCopyMotion {
+                    pane_id: actual, ..
+                },
+            )
+            | (
+                Self::CopySearch { pane_id, .. },
+                EndpointReply::PaneCopySearch {
+                    pane_id: actual, ..
+                },
+            ) => pane_id == actual,
+            (Self::PaneScroll { pane_id, .. }, EndpointReply::PaneInfo { pane }) => {
+                *pane_id == pane.pane_id
+            }
+            _ => false,
         }
     }
     /// Whether losing it unanswered shows the interruption notice: commands that change
@@ -194,7 +232,7 @@ impl Work {
     /// request nor dispatch the queued work its caller may no longer have a connection for.
     fn dropped(self, parts: &mut Rollback<'_>) -> Repaint {
         match self {
-            Self::Plain | Self::SelectionCopy => Repaint::Needed,
+            Self::Plain | Self::SelectionCopy { .. } => Repaint::Needed,
             Self::Focus { highlight } => {
                 PendingWorkspaceHighlight::release(parts.highlight, highlight);
                 Repaint::Needed
@@ -248,7 +286,7 @@ impl Work {
                 decode_reply::<PaneInfoReply>(result),
                 outcome,
             ),
-            Self::SelectionCopy => match decode_reply::<PaneSelectionReply>(result) {
+            Self::SelectionCopy { .. } => match decode_reply::<PaneSelectionReply>(result) {
                 Ok(PaneSelectionReply { text, .. }) if !text.is_empty() => {
                     outcome
                         .actions
@@ -335,13 +373,16 @@ impl Work {
 impl ClientShellState {
     /// Opens a ledger entry for `command` at the current snapshot's boot and appends the
     /// endpoint action. `Refused` (and no entry) when the endpoint is not online or has no
-    /// snapshot.
+    /// snapshot, or the command does not match its continuation.
     pub(in crate::shell) fn submit(
         &mut self,
         command: EndpointCommand,
         work: Work,
         outcome: &mut ClientShellInput,
     ) -> Submitted {
+        if !work.matches_command(&command) {
+            return Submitted::Refused;
+        }
         if command.traits().changes_focus {
             outcome.repaint |= self.pending_workspace_highlight.take().is_some();
         }

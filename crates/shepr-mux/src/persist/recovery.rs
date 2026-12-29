@@ -611,6 +611,7 @@ fn visit_recovery_files(
     directory: &Path,
     mut visit: impl FnMut(RecoveryKey, PathBuf),
 ) -> io::Result<()> {
+    files::check_recovery_directory(directory)?;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if entry.file_type()?.is_file()

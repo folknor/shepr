@@ -131,7 +131,19 @@ impl Files {
         let slots = std::iter::once("previous.lua".to_owned())
             .chain((1..=7).map(|n| format!("undo-{n}.lua")));
         for slot in slots {
-            match read_source(&self.0.join(&slot)) {
+            // An incomplete check cannot justify consuming a newer step.
+            let path = self.0.join(&slot);
+            let blocked = |error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Undo blocked by {}: {error}. Retry or repair the file. To discard it, \
+                         move it aside and shift all older backups up one slot.",
+                        path.display()
+                    ),
+                )
+            };
+            match read_source(&path) {
                 Ok(None) => break,
                 Ok(Some(source)) => match check(&source) {
                     Ok(()) => return Ok((Some(source), skipped)),
@@ -141,14 +153,12 @@ impl Files {
                             .replace("layout.lua:", &format!("{slot}:"));
                         skipped.push(format!("Skipped {slot} ({message})"));
                     }
-                    Err(error) => {
-                        return Err(io::Error::other(format!("Checking {slot}: {error}")));
-                    }
+                    Err(error) => return Err(blocked(error)),
                 },
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     skipped.push(format!("Skipped {slot} ({error})"));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(blocked(error)),
             }
         }
         Ok((None, skipped))
@@ -800,7 +810,10 @@ mod tests {
                 Err(io::Error::other("busy"))
             })
             .expect_err("retry later");
-        assert!(error.to_string().contains("busy"));
+        let message = error.to_string();
+        assert!(message.contains("busy"));
+        assert!(message.contains("previous.lua"));
+        assert!(message.contains("Retry"));
         let (target, skipped) = files
             .find_backup(|source| {
                 if source == "newest" {
@@ -815,6 +828,17 @@ mod tests {
         assert_eq!(target.as_deref(), Some("older"));
         assert!(skipped[0].contains("previous.lua:1:6"));
         assert!(!skipped[0].contains("layout.lua:"));
+    }
+
+    #[test]
+    fn non_file_blocks_undo_with_recovery_guidance() {
+        let root = ScratchDir::new("layout-directory");
+        let files = Files(root.path().to_owned());
+        fs::create_dir(root.join("previous.lua")).expect("directory");
+        fs::write(root.join("undo-1.lua"), "older").expect("older");
+        let error = files.find_backup(|_| Ok(())).expect_err("blocked");
+        assert!(error.to_string().contains("previous.lua"));
+        assert!(error.to_string().contains("move it aside"));
     }
 
     #[test]

@@ -9,8 +9,13 @@ use shepr_platform::{DirectoryKind, PrivateDirError, RuntimeCreateError};
 use std::path::{Path, PathBuf};
 
 /// The managed SSH config directories: `shepr-ssh-` and a token, each holding
-/// one regular file named `config`.
-const SSH_CONFIG_DIRECTORY: DirectoryKind = DirectoryKind::regular_file("shepr-ssh-", "config");
+/// one regular file named `config`. A window login also binds its prompt socket
+/// there, which a crash leaves behind.
+const SSH_CONFIG_DIRECTORY: DirectoryKind =
+    DirectoryKind::regular_file("shepr-ssh-", "config").with_optional_socket(PROMPT_SOCKET);
+
+/// The socket a window login answers OpenSSH's questions on.
+pub(crate) const PROMPT_SOCKET: &str = "askpass";
 
 /// Crate-internal SSH setup error, separating policy refusals from operational
 /// failures before callers adapt it to the public `io::Error` boundary.

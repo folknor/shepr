@@ -162,8 +162,7 @@ impl DetectorState {
                 shepr_platform::structured_log!(
                     INFO, event = agent.resume_hold, outcome = Expired,
                     public_pane_id = %identity.public_pane_id,
-                    session_ref = %identity.session_ref.value_str(),
-                    session_ref_kind = ?identity.session_ref.kind(),
+                    session_ref_kind = ?identity.session_ref_kind,
                     "resumed agent was not detected before the pane absence hold expired"
                 );
             }

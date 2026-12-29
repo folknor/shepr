@@ -60,8 +60,9 @@ Shift then redirects it, the recording starts over with the new prompt.
 Trials and phrase checks receive no prompt. Only complete dictation goes to
 the owning server for name matching. The window bounds that wait at 400 ms
 and keeps the original on timeout. Normal release and approval checks still apply.
- An exclusive file lock beside speech.json
-keeps a second window from starting a continuous stream. Changing the word,
+An exclusive file lock beside speech.json
+keeps a second window from opening the microphone. Every capture holds it:
+continuous listening, a single press and a private trial. Changing the word,
 microphone, language, model or phrases prepares a replacement. The listening
 window retains its lease during the handover. The GUI checks the setup id,
 recording control and busy context again before handling an action. The alternative

@@ -576,9 +576,15 @@ unsafe fn run_child(plan: &ChildPlan<'_>) -> ! {
         // SAFETY: the fork copied these terminated strings and pointer arrays.
         // Unlike execvp, execve never hands an unrecognized file to a shell.
         unsafe { libc::execve(program, plan.argv.as_ptr(), envp.as_ptr()) };
-        error = errno();
-        if !matches!(error, libc::ENOENT | libc::ENOTDIR | libc::EACCES) {
-            break;
+        // A later miss cannot hide a denied candidate. Any other
+        // failure ends the search immediately and takes precedence.
+        match errno() {
+            libc::ENOENT | libc::ENOTDIR => {}
+            libc::EACCES => error = libc::EACCES,
+            fatal => {
+                error = fatal;
+                break;
+            }
         }
     }
     send_record(status, &launch::exec_failed_record(error));
@@ -962,6 +968,30 @@ mod tests {
         assert_eq!(spawned.cwd_candidates[1], scratch.path());
         spawned.child.kill().expect("kill the shell");
         spawned.child.wait().expect("reap the shell");
+    }
+
+    #[test]
+    fn a_later_path_miss_keeps_the_agent_permission_error() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let _guard = crate::locks::lock_auxiliary(pty_fd_test_lock());
+        let scratch = shepr_test_support::ScratchDir::new("agent-path");
+        std::fs::create_dir(scratch.path().join("agent")).expect("non-executable candidate");
+        // The agent replaces the shell, which therefore need not exist.
+        let shell = fixture::resolved_shell("/__shepr_missing_program__");
+        let mut cmd = PtyCommand::interactive_shell(&shell, false);
+        let paths = [scratch.path().to_owned(), scratch.path().join("missing")];
+        cmd.env(
+            shepr_core::env::EnvVar::Path,
+            std::env::join_paths(paths).expect("PATH"),
+        );
+        cmd.cwd(&shepr_core::absolute_path::AbsolutePath::new(scratch.path()).expect("absolute"));
+        cmd.agent("agent", vec![]);
+        let (mut spawned, records) = spawn_and_read_status(&cmd);
+        assert!(matches!(
+            records.last(),
+            Some(LaunchRecord::ExecFailed(libc::EACCES))
+        ));
+        spawned.child.wait().expect("reap the failed launch");
     }
 
     #[test]

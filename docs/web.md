@@ -22,6 +22,9 @@ stale. When a session expires, Continue or New session releases a held
 order once. Leave that order on the server. Do not send it again.
 
 The browser keeps drafts in the open page. A reload discards them.
+After shepr is updated, an open page stops and asks for a reload. Copy
+your drafts first. A pane draft whose pane has since restarted moves to
+the retained transcripts instead of the new pane's editor.
 The message box is locked from Send until the server answers. After a
 lost response, check the transcript before acknowledging the warning. Never repeat an order with unknown delivery.
 

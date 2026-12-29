@@ -75,6 +75,15 @@ impl ScrollMetrics {
         self.history_origin.saturating_add(self.viewport_start().0)
     }
 
+    /// Nearest retained viewport with this absolute top, including after eviction.
+    pub fn with_top(self, top: AbsRow) -> Self {
+        let start = top.0.saturating_sub(self.history_origin.0);
+        self.with_offset(
+            self.max_offset_from_bottom
+                .saturating_sub(usize::try_from(start).unwrap_or(usize::MAX)),
+        )
+    }
+
     pub fn absolute_row_at_viewport(self, row: ViewportRow) -> AbsRow {
         AbsRow::from_viewport_top(self.viewport_top_row(), row)
     }

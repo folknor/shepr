@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Index;
 
+use super::pane_input::{Admission, PaneInputError};
 use crate::app::HostAppearanceReport;
 use crate::server::outbox::ClientOutbox;
 use crate::server::render_stream::ClientRenderState;
@@ -114,6 +115,8 @@ pub(crate) struct ClientShellState {
     /// client pins a pane mouse gesture's drag and release to its original
     /// target even when the pointer crosses a pane boundary.
     held_inputs: HashMap<(shepr_protocol::PublicPaneId, ClientShellPressId), ClientShellHeldInput>,
+    /// Orders `held_inputs` by press.
+    next_press: u64,
     /// The workspace this connection views. Only this client's own navigation,
     /// and the settling of workspaces that appeared or vanished, move it.
     pub(crate) location: ClientShellLocation,
@@ -213,11 +216,11 @@ impl RenderTarget {
 pub(crate) enum ClientDeparture {
     SurfaceDeactivated {
         foreground_changed: bool,
-        held_inputs: Vec<ClientShellHeldInput>,
+        held_inputs: Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)>,
     },
     ConnectionRemoved {
         foreground_changed: bool,
-        held_inputs: Vec<ClientShellHeldInput>,
+        held_inputs: Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)>,
     },
 }
 
@@ -532,10 +535,95 @@ enum ClientShellPressId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShellRelease {
+    Key(ClientKeyCode, shepr_protocol::WireModifiers, Option<char>),
+    Mouse(
+        ClientMouseButton,
+        shepr_protocol::ClientMousePosition,
+        shepr_protocol::WireModifiers,
+    ),
+}
+
+impl ShellRelease {
+    pub(super) fn event(self) -> ClientPaneInputEvent {
+        match self {
+            Self::Key(code, modifiers, shifted_codepoint) => ClientPaneInputEvent::Key {
+                code,
+                modifiers,
+                kind: ClientKeyKind::Release,
+                shifted_codepoint,
+                generated_text: None,
+            },
+            Self::Mouse(button, position, modifiers) => ClientPaneInputEvent::Mouse {
+                kind: ClientMouseKind::Up(button),
+                position,
+                modifiers,
+                lines: 1,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClientShellHeldInput {
     pub(crate) generation: shepr_mux::events::RuntimeGeneration,
-    pub(crate) target: shepr_protocol::PublicPaneId,
-    pub(crate) release: ClientPaneInputEvent,
+    pub(crate) release: ShellRelease,
+    /// When it was pressed, in the connection's press order.
+    pub(crate) pressed: u64,
+}
+
+enum PressPhase {
+    Down(ShellRelease),
+    Drag(ShellRelease),
+    Up,
+}
+
+/// Where `event` stands in a press, `None` when it is part of none. A press
+/// that committed text gets no release from the client, so it opens none.
+fn press_phase(event: &ClientPaneInputEvent) -> Option<(ClientShellPressId, PressPhase)> {
+    match event {
+        ClientPaneInputEvent::Key {
+            code,
+            kind,
+            modifiers,
+            shifted_codepoint,
+            generated_text,
+        } => {
+            let phase = match kind {
+                ClientKeyKind::Press if generated_text.is_none() => PressPhase::Down(
+                    ShellRelease::Key(code.clone(), *modifiers, *shifted_codepoint),
+                ),
+                ClientKeyKind::Release => PressPhase::Up,
+                _ => return None,
+            };
+            Some((ClientShellPressId::Key(code.clone()), phase))
+        }
+        ClientPaneInputEvent::Mouse {
+            kind,
+            position,
+            modifiers,
+            ..
+        } => {
+            let (button, phase) = match kind {
+                ClientMouseKind::Down(button) => (
+                    *button,
+                    PressPhase::Down(ShellRelease::Mouse(*button, *position, *modifiers)),
+                ),
+                ClientMouseKind::Drag(button) => (
+                    *button,
+                    PressPhase::Drag(ShellRelease::Mouse(*button, *position, *modifiers)),
+                ),
+                ClientMouseKind::Up(button) => (*button, PressPhase::Up),
+                _ => return None,
+            };
+            Some((ClientShellPressId::Mouse(button), phase))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn releases_press(event: &ClientPaneInputEvent) -> bool {
+    matches!(press_phase(event), Some((_, PressPhase::Up)))
 }
 
 /// Which workspace one client views, with the index that workspace last had
@@ -688,111 +776,96 @@ impl ClientConnection {
         self.render_state.request_recompute();
     }
 
-    pub(crate) fn track_shell_input(
+    pub(super) fn retain_live_presses(
         &mut self,
-        target: &shepr_protocol::PublicPaneId,
-        generation: shepr_mux::events::RuntimeGeneration,
-        events: &[ClientPaneInputEvent],
+        live: impl Fn(&shepr_protocol::PublicPaneId, shepr_mux::events::RuntimeGeneration) -> bool,
     ) {
-        let shell = self.shell_state_mut();
-        for event in events {
-            match event {
-                // A press that committed text gets no release from the client,
-                // so only presses without generated text are held.
-                ClientPaneInputEvent::Key {
-                    code,
-                    modifiers,
-                    kind: ClientKeyKind::Press,
-                    shifted_codepoint,
-                    generated_text: None,
-                    ..
-                } => {
-                    shell.held_inputs.insert(
-                        (*target, ClientShellPressId::Key(code.clone())),
-                        ClientShellHeldInput {
-                            generation,
-                            target: *target,
-                            release: ClientPaneInputEvent::Key {
-                                code: code.clone(),
-                                modifiers: *modifiers,
-                                kind: ClientKeyKind::Release,
-                                shifted_codepoint: *shifted_codepoint,
-                                generated_text: None,
-                            },
-                        },
-                    );
-                }
-                ClientPaneInputEvent::Key {
-                    code,
-                    kind: ClientKeyKind::Release,
-                    ..
-                } => {
-                    shell
-                        .held_inputs
-                        .remove(&(*target, ClientShellPressId::Key(code.clone())));
-                }
-                ClientPaneInputEvent::Mouse {
-                    kind: ClientMouseKind::Down(button),
-                    position,
-                    modifiers,
-                    ..
-                }
-                | ClientPaneInputEvent::Mouse {
-                    kind: ClientMouseKind::Drag(button),
-                    position,
-                    modifiers,
-                    ..
-                } => {
-                    let id = (*target, ClientShellPressId::Mouse(*button));
-                    if matches!(
-                        event,
-                        ClientPaneInputEvent::Mouse {
-                            kind: ClientMouseKind::Down(_),
-                            ..
-                        }
-                    ) || shell
-                        .held_inputs
-                        .get(&id)
-                        .is_some_and(|held| held.generation == generation)
-                    {
-                        shell.held_inputs.insert(
-                            id,
-                            ClientShellHeldInput {
-                                generation,
-                                target: *target,
-                                release: ClientPaneInputEvent::Mouse {
-                                    kind: ClientMouseKind::Up(*button),
-                                    position: *position,
-                                    modifiers: *modifiers,
-                                    lines: 1,
-                                },
-                            },
-                        );
-                    }
-                }
-                ClientPaneInputEvent::Mouse {
-                    kind: ClientMouseKind::Up(button),
-                    ..
-                } => {
-                    shell
-                        .held_inputs
-                        .remove(&(*target, ClientShellPressId::Mouse(*button)));
-                }
-                ClientPaneInputEvent::Key {
-                    kind: ClientKeyKind::Press | ClientKeyKind::Repeat,
-                    ..
-                }
-                | ClientPaneInputEvent::TextCommit(_)
-                | ClientPaneInputEvent::Mouse { .. }
-                | ClientPaneInputEvent::Paste(_)
-                | ClientPaneInputEvent::Dictation(_) => {}
-            }
-        }
+        self.shell
+            .held_inputs
+            .retain(|(target, _), held| live(target, held.generation));
     }
 
-    pub(crate) fn drain_shell_held_inputs(&mut self) -> Vec<ClientShellHeldInput> {
-        let shell = self.shell_state_mut();
-        shell.held_inputs.drain().map(|(_, held)| held).collect()
+    /// Sends one event and keeps the release it owes. A refused send leaves
+    /// the previous obligation (including the last admitted drag position)
+    /// intact.
+    ///
+    /// A full record never refuses a press: the terminal that filled it by
+    /// losing releases could then type nothing more. The oldest entry goes
+    /// instead, as the one whose release is most surely lost. Accepted: were
+    /// it still held after all, its pane would not hear it go up.
+    pub(super) fn route_shell_input(
+        &mut self,
+        target: shepr_protocol::PublicPaneId,
+        generation: shepr_mux::events::RuntimeGeneration,
+        visible: bool,
+        event: &ClientPaneInputEvent,
+        send: impl FnOnce() -> Result<Admission, PaneInputError>,
+    ) -> Result<(), PaneInputError> {
+        let Some((id, phase)) = press_phase(event) else {
+            if visible {
+                send()?;
+            }
+            return Ok(());
+        };
+        let held = &mut self.shell.held_inputs;
+        let key = (target, id);
+        let matched = held
+            .get(&key)
+            .filter(|press| press.generation == generation)
+            .map(|press| press.pressed);
+        if matches!(phase, PressPhase::Up) {
+            if matched.is_some() {
+                // An up with no encoding finishes the gesture locally. A
+                // queue error propagates before the obligation is removed.
+                send()?;
+                held.remove(&key);
+            }
+            return Ok(());
+        }
+        if !visible {
+            return Ok(());
+        }
+        let owed = match phase {
+            PressPhase::Down(release) => {
+                let pressed = self.shell.next_press;
+                self.shell.next_press += 1;
+                Some((release, pressed))
+            }
+            PressPhase::Drag(release) => matched.map(|pressed| (release, pressed)),
+            PressPhase::Up => None,
+        };
+        if send()? == Admission::Sent
+            && let Some((release, pressed)) = owed
+        {
+            if held.len() >= crate::limits::MAX_HELD_INPUTS
+                && !held.contains_key(&key)
+                && let Some(oldest) = held
+                    .iter()
+                    .min_by_key(|(_, press)| press.pressed)
+                    .map(|(key, _)| key.clone())
+            {
+                held.remove(&oldest);
+            }
+            held.insert(
+                key,
+                ClientShellHeldInput {
+                    generation,
+                    release,
+                    pressed,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain_shell_held_inputs(
+        &mut self,
+    ) -> Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)> {
+        self.shell
+            .held_inputs
+            .drain()
+            .map(|((target, _), held)| (target, held))
+            .collect()
     }
 
     pub(crate) fn update_host_theme(
@@ -1042,10 +1115,95 @@ mod tests {
         ));
     }
 
+    fn track(
+        client: &mut ClientConnection,
+        target: &shepr_protocol::PublicPaneId,
+        generation: shepr_mux::events::RuntimeGeneration,
+        events: &[ClientPaneInputEvent],
+    ) {
+        for event in events {
+            client
+                .route_shell_input(*target, generation, true, event, || Ok(Admission::Sent))
+                .expect("accepted");
+        }
+    }
+
+    #[test]
+    fn rejected_down_and_up_leave_obligations_intact() {
+        let mut client = shell_client();
+        let target = shepr_protocol::PublicPaneId::new(
+            &crate::test_support::test_workspace_id("w1"),
+            shepr_protocol::PanePublicNumber::new(1).expect("nonzero"),
+        );
+        let generation = shepr_mux::events::RuntimeGeneration::alloc();
+        let key = |kind| ClientPaneInputEvent::Key {
+            code: ClientKeyCode::Enter,
+            modifiers: shepr_protocol::WireModifiers::NONE,
+            kind,
+            shifted_codepoint: None,
+            generated_text: None,
+        };
+        let refused = || {
+            Err(PaneInputError::Backpressure(
+                super::super::pane_input::InputKind::Key,
+            ))
+        };
+        let down = key(ClientKeyKind::Press);
+        let up = key(ClientKeyKind::Release);
+        assert!(
+            client
+                .route_shell_input(target, generation, true, &down, refused)
+                .is_err()
+        );
+        assert!(client.shell.held_inputs.is_empty());
+        track(&mut client, &target, generation, &[down]);
+        assert!(
+            client
+                .route_shell_input(target, generation, false, &up, refused)
+                .is_err()
+        );
+        assert_eq!(client.shell.held_inputs.len(), 1);
+        let replacement = shepr_mux::events::RuntimeGeneration::alloc();
+        client
+            .route_shell_input(target, replacement, false, &up, || panic!("wrong runtime"))
+            .expect("stale up");
+        client
+            .route_shell_input(target, generation, false, &up, || Ok(Admission::Sent))
+            .expect("late up");
+        assert!(client.shell.held_inputs.is_empty());
+    }
+
+    #[test]
+    fn a_full_press_record_takes_new_presses_and_forgets_the_oldest() {
+        let mut client = shell_client();
+        let generation = shepr_mux::events::RuntimeGeneration::alloc();
+        for number in 1..=crate::limits::MAX_HELD_INPUTS + 1 {
+            let target = shepr_protocol::PublicPaneId::new(
+                &crate::test_support::test_workspace_id("w1"),
+                shepr_protocol::PanePublicNumber::new(number).expect("nonzero"),
+            );
+            let down = ClientPaneInputEvent::Key {
+                code: ClientKeyCode::Enter,
+                modifiers: shepr_protocol::WireModifiers::NONE,
+                kind: ClientKeyKind::Press,
+                shifted_codepoint: None,
+                generated_text: None,
+            };
+            track(&mut client, &target, generation, &[down]);
+        }
+        let held = &client.shell.held_inputs;
+        assert_eq!(held.len(), crate::limits::MAX_HELD_INPUTS);
+        assert!(!held.keys().any(|(target, _)| target.to_string() == "w1:p1"));
+        assert!(held.keys().any(|(target, _)| target.to_string() == "w1:p2"));
+        client.retain_live_presses(|_, _| false);
+        assert!(client.drain_shell_held_inputs().is_empty());
+    }
+
     #[test]
     fn semantic_text_press_does_not_create_a_server_release_lease() {
         let mut client = shell_client();
-        client.track_shell_input(
+        track(
+            &mut client,
             &shepr_protocol::PublicPaneId::new(
                 &crate::test_support::test_workspace_id("w1"),
                 shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),
@@ -1073,7 +1231,8 @@ mod tests {
             shifted_codepoint: None,
             generated_text: None,
         };
-        client.track_shell_input(
+        track(
+            &mut client,
             &shepr_protocol::PublicPaneId::new(
                 &crate::test_support::test_workspace_id("w1"),
                 shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),
@@ -1089,9 +1248,9 @@ mod tests {
 
         let held = client.drain_shell_held_inputs();
         assert_eq!(held.len(), 1);
-        assert_eq!(held[0].target.to_string(), "w1:p1");
+        assert_eq!(held[0].0.to_string(), "w1:p1");
         assert_eq!(
-            held[0].release,
+            held[0].1.release.clone().event(),
             key(shepr_protocol::ClientKeyCode::Enter, ClientKeyKind::Release)
         );
     }

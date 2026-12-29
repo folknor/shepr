@@ -29,7 +29,8 @@ pub(super) enum PaneInputError {
     /// The PTY actor no longer accepts input (the pane is shutting down).
     Closed(InputKind),
     /// The input could not be encoded.
-    Other(String),
+    Encoding(InputKind),
+    UnacknowledgedDictation,
 }
 
 /// The kind of pane input a failure names, in place of what was typed.
@@ -65,17 +66,22 @@ impl std::fmt::Display for PaneInputError {
             Self::Closed(kind) => {
                 write!(f, "{} dropped: pane no longer accepts input", kind.label())
             }
-            Self::Other(message) => f.write_str(message),
+            Self::Encoding(kind) => write!(f, "failed to encode {}", kind.label()),
+            Self::UnacknowledgedDictation => f.write_str("dictation needs an acknowledged request"),
         }
     }
 }
 
-/// Every failure from one batch of pane input events. A batch is always
-/// applied to the end, so one failed event never swallows the events after it
-/// (a key or button release in particular).
+/// Failure counts by cause and operation from one batch of pane input events.
+/// A batch is always applied to the end, so one failed event never swallows
+/// the events after it (a key or button release in particular).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct PaneInputFailures {
-    errors: Vec<PaneInputError>,
+    errors: Vec<(PaneInputError, usize)>,
+    admitted: usize,
+    /// Events the sender has to repeat, refused for another reason than
+    /// backpressure.
+    refused: usize,
     changed: bool,
 }
 
@@ -90,22 +96,39 @@ impl PaneInputFailures {
 }
 
 impl PaneInputFailures {
+    fn record(&mut self, error: PaneInputError) {
+        if let Some((_, count)) = self.errors.iter_mut().find(|(cause, _)| *cause == error) {
+            *count += 1;
+        } else {
+            self.errors.push((error, 1));
+        }
+    }
+
+    /// Number of events worth telling the sender about that the pane refused
+    /// for another reason than a full queue.
+    pub(super) fn refused(&self) -> usize {
+        self.refused
+    }
+
     /// Number of events dropped because the PTY input queue was full.
     pub(super) fn dropped_for_backpressure(&self) -> usize {
         self.errors
             .iter()
-            .filter(|error| matches!(error, PaneInputError::Backpressure(_)))
-            .count()
+            .filter_map(|(error, count)| {
+                matches!(error, PaneInputError::Backpressure(_)).then_some(*count)
+            })
+            .sum()
     }
 }
 
 impl std::fmt::Display for PaneInputFailures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (index, error) in self.errors.iter().enumerate() {
+        write!(f, "{} admitted to PTY, ", self.admitted)?;
+        for (index, (error, count)) in self.errors.iter().enumerate() {
             if index > 0 {
                 f.write_str("; ")?;
             }
-            write!(f, "{error}")?;
+            write!(f, "{count} x {error}")?;
         }
         Ok(())
     }
@@ -157,7 +180,7 @@ fn apply_scroll(
     position: shepr_term::mouse::Position,
     modifiers: KeyModifiers,
     changed: &mut bool,
-) -> Result<(), PaneInputError> {
+) -> Result<Admission, PaneInputError> {
     let wheel_kind = match direction {
         ScrollDirection::Up => MouseEventKind::ScrollUp,
         ScrollDirection::Down => MouseEventKind::ScrollDown,
@@ -174,17 +197,14 @@ fn apply_scroll(
             let Some(bytes) =
                 runtime.encode_mouse_wheel_with_modes(modes, wheel_kind, position, modifiers)
             else {
-                // Only the wheel direction: this ends up in the server log.
-                return Err(PaneInputError::Other(format!(
-                    "failed to encode mouse wheel event: {wheel_kind:?}"
-                )));
+                return Err(PaneInputError::Encoding(InputKind::MouseWheel));
             };
             send_input(runtime, Bytes::from(bytes), InputKind::MouseWheel)?;
         }
         Some((modes, shepr_mux::pane::WheelRouting::AlternateScroll)) => {
             *changed |= runtime.scroll_reset().is_changed();
             let Some(bytes) = runtime.encode_alternate_scroll_with_modes(modes, wheel_kind) else {
-                return Ok(());
+                return Ok(Admission::Local);
             };
             send_input(runtime, Bytes::from(bytes), InputKind::AlternateScroll)?;
         }
@@ -195,9 +215,10 @@ fn apply_scroll(
                 ScrollDirection::Down => runtime.scroll_down(lines),
             }
             .is_changed();
+            return Ok(Admission::Local);
         }
     }
-    Ok(())
+    Ok(Admission::Sent)
 }
 
 /// Applies a batch of client pane input events in order.
@@ -217,18 +238,69 @@ pub(super) fn apply_host_pane_input_events(
     events: &[ClientPaneInputEvent],
     host: shepr_core::geometry::HostCell,
 ) -> Result<SurfaceChange, PaneInputFailures> {
+    route_batch(runtime, events, host, None)
+}
+
+pub(super) fn apply_shell_batch(
+    runtime: &shepr_mux::pane::PaneRuntime,
+    events: &[ClientPaneInputEvent],
+    host: shepr_core::geometry::HostCell,
+    client: &mut super::clients::ClientConnection,
+    target: shepr_protocol::PublicPaneId,
+    visible: bool,
+) -> Result<SurfaceChange, PaneInputFailures> {
+    route_batch(runtime, events, host, Some((client, target, visible)))
+}
+
+fn route_batch(
+    runtime: &shepr_mux::pane::PaneRuntime,
+    events: &[ClientPaneInputEvent],
+    host: shepr_core::geometry::HostCell,
+    mut shell: Option<(
+        &mut super::clients::ClientConnection,
+        shepr_protocol::PublicPaneId,
+        bool,
+    )>,
+) -> Result<SurfaceChange, PaneInputFailures> {
     let mut failures = PaneInputFailures::default();
     for event in events {
-        if let Err(error) =
-            apply_client_pane_input_event(runtime, event, host, &mut failures.changed)
-        {
-            failures.errors.push(error);
+        let mut send = || {
+            let admitted =
+                apply_client_pane_input_event(runtime, event, host, &mut failures.changed)?;
+            failures.admitted += usize::from(admitted != Admission::Local);
+            Ok(admitted)
+        };
+        let result = if let Some((client, target, visible)) = &mut shell {
+            client.route_shell_input(*target, runtime.generation(), *visible, event, send)
+        } else {
+            send().map(|_| ())
+        };
+        if let Err(error) = result {
+            if !matches!(error, PaneInputError::Backpressure(_)) && must_be_repeated(event) {
+                failures.refused += 1;
+            }
+            failures.record(error);
         }
     }
     if failures.errors.is_empty() {
         Ok(failures.surface_change())
     } else {
         Err(failures)
+    }
+}
+
+/// Whether losing `event` costs the sender something to do again. Releases,
+/// motion and the wheel do not count: the release of the Enter that ended a
+/// shell regularly arrives after the shell, and is no loss.
+fn must_be_repeated(event: &ClientPaneInputEvent) -> bool {
+    match event {
+        ClientPaneInputEvent::Key { .. } => !super::clients::releases_press(event),
+        ClientPaneInputEvent::TextCommit(_)
+        | ClientPaneInputEvent::Paste(_)
+        | ClientPaneInputEvent::Dictation(_) => true,
+        ClientPaneInputEvent::Mouse { kind, .. } => {
+            matches!(kind, shepr_protocol::ClientMouseKind::Down(_))
+        }
     }
 }
 
@@ -377,10 +449,17 @@ pub(super) fn dictate(
             && screen_state(agent, &input) != shepr_agent::AgentState::Blocked
     });
     if let Err(e) = runtime.try_send_dictation(text, revision.filter(|_| submit)) {
-        failures.errors.push(send_error(&e, InputKind::Paste));
+        failures.record(send_error(&e, InputKind::Paste));
         return Err(failures);
     }
     Ok(failures.surface_change())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    Local,
+    LegacyKey,
+    Sent,
 }
 
 fn apply_client_pane_input_event(
@@ -388,7 +467,7 @@ fn apply_client_pane_input_event(
     event: &ClientPaneInputEvent,
     host: shepr_core::geometry::HostCell,
     changed: &mut bool,
-) -> Result<(), PaneInputError> {
+) -> Result<Admission, PaneInputError> {
     match event {
         ClientPaneInputEvent::Key {
             code,
@@ -412,6 +491,7 @@ fn apply_client_pane_input_event(
                 Bytes::copy_from_slice(text.as_bytes()),
                 InputKind::Text,
             )
+            .map(|()| Admission::Sent)
         }
         ClientPaneInputEvent::Mouse {
             kind,
@@ -431,13 +511,11 @@ fn apply_client_pane_input_event(
         ClientPaneInputEvent::Dictation(_) => {
             // Only a pane.observe request is answered, and only an answer
             // lets the sender keep words that were refused.
-            Err(PaneInputError::Other(
-                "dictation needs an acknowledged request".into(),
-            ))
+            Err(PaneInputError::UnacknowledgedDictation)
         }
         ClientPaneInputEvent::Paste(text) => {
             *changed |= runtime.scroll_reset().is_changed();
-            send_paste(runtime, text.clone(), InputKind::Paste)
+            send_paste(runtime, text.clone(), InputKind::Paste).map(|()| Admission::Sent)
         }
     }
 }
@@ -446,7 +524,7 @@ fn apply_key(
     runtime: &shepr_mux::pane::PaneRuntime,
     key: TerminalKey,
     changed: &mut bool,
-) -> Result<(), PaneInputError> {
+) -> Result<Admission, PaneInputError> {
     let key_event = key.as_key_event();
     let input_modes = runtime.read().input_modes();
     if matches!(key_event.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -464,19 +542,36 @@ fn apply_key(
                 }
             }
         }
-        return Ok(());
+        return Ok(Admission::Local);
     }
 
-    *changed |= runtime.scroll_reset().is_changed();
+    // No release leaves history, here or for a button below. It ends a press
+    // that already did, so the owner scrolled since, or another viewer of the
+    // pane did, and lifting a finger must not lose their place. The sender
+    // may even have left the pane or disconnected.
+    if key_event.kind != KeyEventKind::Release {
+        *changed |= runtime.scroll_reset().is_changed();
+    }
     let bytes = if let Some(modes) = input_modes {
         runtime.encode_terminal_key_with_modes(key, modes)
     } else {
         runtime.encode_terminal_key(key)
     };
     if bytes.is_empty() {
-        return Ok(());
+        return Ok(Admission::Local);
     }
-    send_input(runtime, Bytes::from(bytes), InputKind::Key)
+    send_input(runtime, Bytes::from(bytes), InputKind::Key)?;
+    // Legacy presses have no matching report. A later mode switch must
+    // never turn one into a release for a different foreground program.
+    if input_modes.is_some_and(|modes| {
+        modes
+            .kitty_keyboard_flags()
+            .contains(shepr_term::KittyKeyboardFlags::REPORT_EVENT_TYPES)
+    }) {
+        Ok(Admission::Sent)
+    } else {
+        Ok(Admission::LegacyKey)
+    }
 }
 
 fn apply_mouse(
@@ -487,7 +582,7 @@ fn apply_mouse(
     lines: u16,
     host: shepr_core::geometry::HostCell,
     changed: &mut bool,
-) -> Result<(), PaneInputError> {
+) -> Result<Admission, PaneInputError> {
     let input_modes = runtime.read().input_modes();
     let position = match position {
         shepr_protocol::ClientMousePosition::Cell { column, row } => {
@@ -538,17 +633,17 @@ fn apply_mouse(
             .unwrap_or_default(),
     };
     if bytes.is_empty() {
-        return Ok(());
+        return Ok(Admission::Local);
     }
-    if kind != MouseEventKind::Moved {
+    if !matches!(kind, MouseEventKind::Moved | MouseEventKind::Up(_)) {
         *changed |= runtime.scroll_reset().is_changed();
     }
-    send_input(runtime, Bytes::from(bytes), InputKind::Mouse)
+    send_input(runtime, Bytes::from(bytes), InputKind::Mouse).map(|()| Admission::Sent)
 }
 
 #[cfg(test)]
 impl PaneInputFailures {
-    pub(super) fn errors(&self) -> &[PaneInputError] {
+    pub(super) fn errors(&self) -> &[(PaneInputError, usize)] {
         &self.errors
     }
 }
@@ -886,6 +981,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_batches_bound_failure_text_for_closed_and_full_queues() {
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(20, 5, 0, b"", 1);
+        let events = vec![
+            ClientPaneInputEvent::TextCommit("private".into());
+            shepr_protocol::MAX_INPUT_EVENT_BATCH
+        ];
+        for admitted in [1, 0] {
+            let failures = apply_client_pane_input_events(&runtime, &events).expect_err("rejected");
+            let log = failures.to_string();
+            assert!(log.len() < 128 && !log.contains("private"));
+            assert_eq!(failures.admitted, admitted);
+            assert_eq!(failures.errors[0].1, events.len() - admitted);
+            // Only the closed queue is a refusal, a full one has its own notice.
+            assert_eq!(
+                failures.refused(),
+                if admitted == 1 { 0 } else { events.len() }
+            );
+            if admitted == 1 {
+                rx.close();
+            }
+        }
+        let release = ClientPaneInputEvent::Mouse {
+            kind: shepr_protocol::ClientMouseKind::Up(shepr_protocol::ClientMouseButton::Left),
+            position: shepr_protocol::ClientMousePosition::Cell { column: 0, row: 0 },
+            modifiers: shepr_protocol::WireModifiers::NONE,
+            lines: 1,
+        };
+        runtime.test_process_pty_bytes(b"\x1b[?1000h\x1b[?1006h");
+        let failures = apply_client_pane_input_events(&runtime, &[release]).expect_err("closed");
+        assert_eq!(failures.refused(), 0, "a lost release needs no repeat");
+    }
+
+    #[tokio::test]
     async fn a_full_input_queue_reports_every_dropped_event_without_aborting_the_batch() {
         // Input queue capacity 4: the fifth and later sends find it full.
         let (runtime, mut input_rx) =
@@ -902,10 +1031,7 @@ mod tests {
         assert_eq!(failures.dropped_for_backpressure(), 2);
         assert_eq!(
             failures.errors(),
-            [
-                PaneInputError::Backpressure(InputKind::Text),
-                PaneInputError::Backpressure(InputKind::Text),
-            ]
+            [(PaneInputError::Backpressure(InputKind::Text), 2)]
         );
         for expected in ["a", "b", "c", "d"] {
             assert_eq!(

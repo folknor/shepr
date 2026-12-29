@@ -235,7 +235,9 @@ impl App {
         &mut self,
         outcome: shepr_git::RefreshOutcome<shepr_protocol::WorkspaceId>,
     ) -> bool {
-        self.git_refresh.finish(self.clock.now);
+        // A worker panic publishes an empty outcome even for a nonempty batch.
+        self.git_refresh
+            .finish(self.clock.now, !outcome.statuses.is_empty());
         for error in &outcome.new_read_errors {
             shepr_platform::structured_log!(WARN, event = git.read, outcome = Error, %error, "git status read failed");
         }

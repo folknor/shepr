@@ -1,17 +1,16 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::bridge::discard_remote_output_preamble;
 use crate::failure::{
     SshFailureDiagnostic, attempt_deadline_passed, local_setup_error, ssh_runtime_error,
 };
 use crate::limits::{SSH_COMMAND_TIMEOUT, SSH_KEEPALIVE};
 use crate::machine::SshTarget;
-use crate::process::wait_with_output_timeout;
+use crate::process::{CommandOutput as Output, wait_with_output_timeout};
 use crate::shell_command::{AccountShellCommand, PosixScript, posix_remote_output_command};
 use crate::ssh_paths::{
     SshControlKey, create_remote_ssh_config_dir, release_remote_ssh_config_dir,
@@ -227,9 +226,13 @@ pub struct SshAuthenticationCommand {
 }
 
 impl SshAuthenticationCommand {
-    /// The managed config lives in a fresh private directory per login.
+    /// The managed config lives in a fresh private directory per login. The
+    /// socket goes beside it, and the directory's cleanup covers both.
     pub fn prompt_socket(&self) -> PathBuf {
-        self._config.options.config_path.with_file_name("askpass")
+        self._config
+            .options
+            .config_path
+            .with_file_name(crate::ssh_paths::PROMPT_SOCKET)
     }
 }
 
@@ -301,10 +304,6 @@ fn authentication_command_with_config(
 pub(crate) struct RemoteSsh {
     target: SshTarget,
     managed_config: ManagedSshConfig,
-    /// Whether any command through this managed control socket returned a
-    /// remote exit. A later silent ssh-owned exit 255 can then be treated as
-    /// a lost link without weakening first-connection classification.
-    established_session: AtomicBool,
     /// Bounds commands launched by `sh_output`:
     /// each gets the shorter of its own timeout and the time left, and none
     /// starts once it has passed. A machine connection attempt sets it so
@@ -329,13 +328,8 @@ impl RemoteSsh {
         Ok(Self {
             target,
             managed_config,
-            established_session: AtomicBool::new(false),
             attempt_deadline: deadline,
         })
-    }
-
-    pub(crate) fn has_established_session(&self) -> bool {
-        self.established_session.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_attempt_deadline(&mut self, deadline: Instant) {
@@ -353,7 +347,7 @@ impl RemoteSsh {
         // A shorter command may be capped by time already spent in the attempt,
         // so its timeout alone is not enough evidence to offer foreground SSH.
         Ok(CommandTimeout {
-            duration: remaining.min(SSH_COMMAND_TIMEOUT),
+            deadline: deadline.min(now + SSH_COMMAND_TIMEOUT),
             authentication_candidate: remaining >= SSH_COMMAND_TIMEOUT,
         })
     }
@@ -378,29 +372,42 @@ impl RemoteSsh {
     pub(crate) fn sh_output(&self, script: &PosixScript) -> io::Result<Output> {
         // clock-io-ok: earlier SSH round trips may have used the attempt budget.
         let timeout = self.command_timeout(Instant::now())?;
-        self.sh_output_with_timeout(script, timeout.duration, timeout.authentication_candidate)
+        self.sh_output_until(script, timeout.deadline, timeout.authentication_candidate)
     }
 
     /// Runs `script` under `/bin/sh` on the remote host, giving the
     /// connection `timeout` instead of the round-trip budget. For a command that
-    /// legitimately runs longer than one round trip, such as a server stop.
+    /// legitimately runs longer than one round trip, such as drive receipt waiting.
     pub(crate) fn sh_output_within(
         &self,
         script: &PosixScript,
         timeout: Duration,
     ) -> io::Result<Output> {
-        self.sh_output_with_timeout(script, timeout, false)
+        // clock-io-ok: drive supplies its own receipt lifetime.
+        self.sh_output_until(script, Instant::now() + timeout, false)
     }
 
-    fn sh_output_with_timeout(
+    pub(crate) fn stop_output(
         &self,
         script: &PosixScript,
         timeout: Duration,
+    ) -> io::Result<Output> {
+        // clock-io-ok: operator restart shares its deadline with the stop.
+        let deadline = self.attempt_deadline.min(Instant::now() + timeout);
+        self.sh_output_until(script, deadline, false)
+    }
+
+    fn sh_output_until(
+        &self,
+        script: &PosixScript,
+        deadline: Instant,
         authentication_candidate: bool,
     ) -> io::Result<Output> {
         let script = posix_remote_output_command(script);
         // clock-io-ok: spawning and feeding ssh share the command budget.
-        let deadline = Instant::now() + timeout;
+        if Instant::now() >= deadline {
+            return Err(attempt_deadline_passed());
+        }
         let child = self
             .command()
             .arg(AccountShellCommand::posix_script_stdin().as_str())
@@ -410,23 +417,22 @@ impl RemoteSsh {
             .spawn()
             .map_err(|error| local_setup_error("could not start local ssh", error))?;
 
+        let reached_shell = Arc::new(AtomicBool::new(false));
         let (write_result, output) =
-            wait_with_output_timeout(child, script.as_str().as_bytes(), deadline)
-                .map_err(|error| classify_command_timeout(error, authentication_candidate))?;
-        if output
-            .status
-            .code()
-            .is_some_and(|code| code != crate::failure::SSH_OWN_FAILURE_EXIT_CODE)
-        {
-            self.established_session.store(true, Ordering::Release);
-        }
+            wait_with_output_timeout(child, script.as_str().as_bytes(), deadline, &reached_shell)
+                .map_err(|error| {
+                classify_command_timeout(
+                    error,
+                    authentication_candidate && !reached_shell.load(Ordering::Acquire),
+                )
+            })?;
         finish_ssh_command(write_result, output)
     }
 }
 
 #[derive(Debug)]
 struct CommandTimeout {
-    duration: Duration,
+    deadline: Instant,
     authentication_candidate: bool,
 }
 
@@ -446,33 +452,11 @@ fn classify_command_timeout(error: io::Error, authentication_candidate: bool) ->
 /// failed because ssh closed stdin; only surface the write error if ssh itself
 /// completed successfully.
 fn finish_ssh_command(write_result: io::Result<()>, output: Output) -> io::Result<Output> {
-    if !output.status.success() {
-        return normalize_remote_output(output);
+    if output.status.success() {
+        write_result
+            .map_err(|error| local_setup_error("could not write the local SSH command", error))?;
     }
-    write_result
-        .map_err(|error| local_setup_error("could not write the local SSH command", error))?;
-    normalize_remote_output(output)
-}
-
-fn normalize_remote_output(mut output: Output) -> io::Result<Output> {
-    normalize_remote_stdout(&mut output.stdout, output.status.success())?;
     Ok(output)
-}
-
-pub(crate) fn normalize_remote_stdout(
-    stdout: &mut Vec<u8>,
-    command_succeeded: bool,
-) -> io::Result<()> {
-    let consumed = {
-        let mut reader = io::Cursor::new(stdout.as_slice());
-        match discard_remote_output_preamble(&mut reader) {
-            Ok(()) => usize::try_from(reader.position()).unwrap_or(usize::MAX),
-            Err(_) if !command_succeeded => return Ok(()),
-            Err(err) => return Err(err),
-        }
-    };
-    stdout.drain(..consumed.min(stdout.len()));
-    Ok(())
 }
 
 /// Whether an ssh command may prompt the operator.
@@ -631,14 +615,9 @@ fn write_managed_ssh_config_at(
 ///
 /// The captured remote stderr becomes the diagnostic. `SshFailureDiagnostic`
 /// wraps it in `RemoteText` once, so line breaks remain readable and terminal
-/// control characters cannot affect local output. `established_session` is
-/// evidence from an earlier remote result on this transport; it changes only
-/// an empty ssh-owned exit 255 from unrecognized to a link loss.
-pub(crate) fn command_failed(
-    context: &str,
-    output: &Output,
-    established_session: bool,
-) -> io::Error {
+/// control characters cannot affect local output. Only this invocation's
+/// wrapper can prove that its shell ran. A shared master may have expired.
+pub(crate) fn command_failed(context: &str, output: &Output) -> io::Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
     let message = if stderr.is_empty() {
@@ -646,7 +625,7 @@ pub(crate) fn command_failed(
     } else {
         format!("{context}: {stderr}")
     };
-    let diagnostic = if established_session
+    let diagnostic = if output.reached_shell
         && stderr.is_empty()
         && crate::failure::SshExit::from_code(output.status.code())
             == crate::failure::SshExit::SshFailed
@@ -662,6 +641,23 @@ pub(crate) fn command_failed(
 /// the target quoted for a POSIX shell.
 pub fn ssh_check_command(target: &SshTarget) -> String {
     format!("ssh {}", target.shell_word())
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_remote_stdout(
+    stdout: &mut Vec<u8>,
+    command_succeeded: bool,
+) -> io::Result<()> {
+    let consumed = {
+        let mut reader = io::Cursor::new(stdout.as_slice());
+        match crate::bridge::discard_remote_output_preamble(&mut reader) {
+            Ok(()) => usize::try_from(reader.position()).unwrap_or(usize::MAX),
+            Err(_) if !command_succeeded => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    };
+    stdout.drain(..consumed.min(stdout.len()));
+    Ok(())
 }
 
 /// Managed options for a test that runs a stand-in `ssh`, with the config
@@ -701,7 +697,6 @@ impl RemoteSsh {
         Self {
             target,
             managed_config,
-            established_session: AtomicBool::new(false),
             attempt_deadline: deadline,
         }
     }

@@ -90,6 +90,7 @@ impl ClientShellState {
         let plain = key.modifiers.is_empty();
         let step = chat.painted.height.saturating_sub(1).max(1);
         outcome.repaint = true;
+        let limit = shepr_api::MAX_MASTER_ORDER_BYTES;
         match key.code {
             KeyCode::PageUp => chat.scroll(true, step),
             KeyCode::PageDown => chat.scroll(false, step),
@@ -107,10 +108,18 @@ impl ClientShellState {
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
             {
-                chat.draft.insert("\n");
+                if chat.draft.try_insert("\n", limit)
+                    == shepr_termio::text_editor::EditOutcome::Full
+                {
+                    self.editor_full(outcome);
+                }
             }
             KeyCode::Char('j') if ctrl => {
-                chat.draft.insert("\n");
+                if chat.draft.try_insert("\n", limit)
+                    == shepr_termio::text_editor::EditOutcome::Full
+                {
+                    self.editor_full(outcome);
+                }
             }
             KeyCode::F(6) if plain && key.kind == KeyEventKind::Press => {
                 chat.log.toggle_details();
@@ -140,7 +149,10 @@ impl ClientShellState {
                 chat.submit(KeyCode::Char('c'), accounts, targets);
             }
             _ => {
-                if chat.draft.handle_key(key).changed() {
+                let edit = chat.draft.handle_key_with_limit(key, limit);
+                if edit == shepr_termio::text_editor::EditOutcome::Full {
+                    self.editor_full(outcome);
+                } else if edit.changed() {
                     chat.warning.clear();
                 }
             }

@@ -25,6 +25,27 @@ pub(super) fn backup_directory(path: &Path) -> PathBuf {
     shepr_paths::session_backup_directory(data_dir)
 }
 
+/// Only a real child directory falls under the data directory lease.
+/// A link can point at a second writer's live staging files, or at copies that
+/// pruning would delete for it. So a linked one is refused, also for a backup
+/// that saving waits for, and the message says how to repair it. Writing
+/// through the link without ever cleaning up was the alternative, and would
+/// grow without a bound where nobody looks.
+pub(super) fn check_recovery_directory(directory: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(directory)?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!(
+                "{} must be a directory of its own, not a link or a file. \
+                 Move it aside and restart the server, which creates a new one",
+                directory.display()
+            ),
+        ))
+    }
+}
+
 /// Removes the staging files a server that exited mid-publication left in the
 /// data directory and its two recovery directories. Holding `lease` is what
 /// makes this safe: no other writer publishes in those directories, so every
@@ -47,6 +68,9 @@ pub(super) fn sweep_staging_leftovers(lease: &DataDirLease) {
 
     let mut removed = 0_usize;
     for directory in directories {
+        if directory != lease.directory() && check_recovery_directory(&directory).is_err() {
+            continue;
+        }
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -174,6 +198,14 @@ enum SessionPathState {
 /// directory syncs use that target's parent instead. With a symlinked session
 /// file, recovery copies can therefore remain in the data directory while the
 /// live file and its staging file are in the symlink target's directory.
+///
+/// Accepted: the lease covers the data directory and not a target outside it.
+/// Another program can replace the target between this inspection and the
+/// rename that publishes a save, and loses its content. Two data roots whose
+/// links share one target overwrite each other's layout in turn, last writer
+/// wins, each save still whole. Only the owner of these hosts can set up
+/// either, by linking the file there, and a lease on the target would bind no
+/// program but shepr.
 pub(super) struct SessionPath {
     requested: PathBuf,
     target: PathBuf,
@@ -698,7 +730,18 @@ mod tests {
         let staging_shaped_directory = lease.directory().join(".shepr-00000000000000aa-1.tmp");
         std::fs::create_dir(&staging_shaped_directory).expect("test precondition");
 
+        let other = shepr_test_support::ScratchDir::new("other-writer");
+        let live = other.path().join(".shepr-0123456789abcdef-3.tmp");
+        std::fs::write(&live, b"live").expect("live staging file");
+        let backups = backup_directory(&session_path(lease.directory()));
+        std::os::unix::fs::symlink(other.path(), &backups).expect("aliased backups");
+
         sweep_staging_leftovers(&lease);
+
+        assert!(live.try_exists().expect("stat"));
+        let refusal = check_recovery_directory(&backups).expect_err("linked");
+        assert!(refusal.to_string().contains(&backups.display().to_string()));
+        assert!(refusal.to_string().contains("Move it aside"));
 
         assert!(!leftover.try_exists().expect("stat"));
         assert!(!snapshot_leftover.try_exists().expect("stat"));

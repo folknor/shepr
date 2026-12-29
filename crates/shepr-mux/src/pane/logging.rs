@@ -6,15 +6,13 @@ pub(super) fn pane_spawn_started(
     cols: u16,
     scrollback: shepr_core::scrollback::ScrollbackBudget,
     kind: super::launch::LaunchKind,
-    cwd: &shepr_core::absolute_path::AbsolutePath,
-    shell: &std::path::Path,
+    program: &std::path::Path,
 ) {
     shepr_platform::structured_log!(
         INFO, event = pane.spawn, outcome = Started,
         pane = %pane_id,
         kind = ?kind,
-        cwd = %cwd.display(),
-        shell = %shell.display(),
+        program = %program.display(),
         rows,
         cols,
         scrollback_limit_bytes = scrollback.bytes(),

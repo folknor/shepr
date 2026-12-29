@@ -39,9 +39,9 @@ pub use model::{
     CodexGroupId, CodexMeasurement, CodexWindow, EndpointHealth, FailureClass, IdentityProblem,
     Measurement, Plan, ReadFailure, RegistryHealth, SourceView, UsageSnapshot,
 };
-pub use reader::{ClaudeLogin, active_claude_login};
+pub use reader::{ClaudeLogin, SavedLogin, active_claude_login};
 pub use schedule::retry_delay;
 pub use source::{
     DiscoveredSource, Provider, SourceLocator, SourceOrigin, Unresolved, resolve_config_directory,
 };
-pub use worker::{UsageConfig, UsageWorker};
+pub use worker::{ClaudeSelector, UsageConfig, UsageWorker};

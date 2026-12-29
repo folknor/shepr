@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { assetTiming } from "../../bun_test_support.ts";
 
+const source = await readFile(new URL("./shepr-agent-state.js", import.meta.url), "utf8");
+const sessionLimit = Number(assetTiming(source, "MAX_SESSIONS"));
 const originalEnvironment = {
   SHEPR_ENV: process.env.SHEPR_ENV,
   SHEPR_BUILD_PROFILE: process.env.SHEPR_BUILD_PROFILE,
@@ -11,6 +15,7 @@ const originalArgv = process.argv;
 
 const requests: unknown[] = [];
 const clients: FakeClient[] = [];
+let holdResponse = false;
 let importCounter = 0;
 
 type FakeClient = {
@@ -24,7 +29,7 @@ mock.module("node:net", () => ({
       const client = {
         write(input: string) {
           requests.push(JSON.parse(input.trim()));
-          queueMicrotask(() => client.emit("data"));
+          if (!holdResponse) queueMicrotask(() => client.emit("data"));
         },
         on(event: string, handler: () => void) {
           handlers.set(event, handler);
@@ -44,6 +49,7 @@ mock.module("node:net", () => ({
 beforeEach(() => {
   requests.length = 0;
   clients.length = 0;
+  holdResponse = false;
   process.env.SHEPR_BUILD_PROFILE = "release";
   process.env.SHEPR_ENV = "1";
   process.env.SHEPR_SOCKET_PATH = "test.sock";
@@ -196,4 +202,43 @@ test("deletion retires child ancestry before an id is reused", async () => {
     type: "permission.asked", properties: { sessionID: "reused" },
   } });
   expect(requests.map((request) => requestParam(request, "agent_session_id"))).toEqual(["reused"]);
+});
+
+test("cycles and lost child ancestry cannot claim the pane", async () => {
+  const plugin = await loadPlugin();
+  const child = (id: string, parentID: string) => plugin.event({ event: {
+    type: "session.created", properties: { info: { id, parentID } },
+  } });
+  const ask = (sessionID: string) => plugin.event({ event: {
+    type: "permission.asked", properties: { sessionID },
+  } });
+  await child("a", "b");
+  await child("b", "a");
+  await ask("a");
+  for (let index = 0; index <= sessionLimit; index++) await child(String(index), "root");
+  await ask("0");
+  await ask(String(sessionLimit));
+  expect(requests).toHaveLength(0);
+  await plugin.event({ event: { type: "session.updated", properties: { info: { id: "root" } } } });
+  await ask(String(sessionLimit));
+  expect(requests.map((r) => requestParam(r, "agent_session_id"))).toEqual(["root", "root"]);
+});
+
+test("a held write retains the next start and only its latest state", async () => {
+  const plugin = await loadPlugin();
+  holdResponse = true;
+  const event = (type: string, sessionID: string) => plugin.event({ event: {
+    type, properties: { sessionID },
+  } });
+  const first = event("session.created", "a");
+  await Promise.resolve();
+  const burst = [event("session.created", "b")];
+  for (let i = 0; i < 1000; i++) burst.push(event("permission.asked", "b"));
+  burst.push(event("session.idle", "b"));
+  burst.push(event("permission.asked", "a"));
+  holdResponse = false;
+  clients[0]?.emit("data");
+  await Promise.all([first, ...burst]);
+  expect(requests.map((r) => requestParam(r, "agent_session_id"))).toEqual(["a", "b", "b"]);
+  expect(requestParam(requests.at(-1), "state")).toBe("idle");
 });

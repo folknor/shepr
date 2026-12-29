@@ -238,15 +238,6 @@ impl ClientShellState {
                 if let ScrollAnswer::Next(Some(offset)) =
                     self.scroll_lanes.answered(pane_id, flight, pane.scroll)
                 {
-                    let offset = self.scroll_lanes.top(pane_id).zip(pane.scroll).map_or(
-                        offset,
-                        |(top, metrics)| {
-                            metrics.max_offset_from_bottom.saturating_sub(
-                                usize::try_from(top.0.saturating_sub(metrics.history_origin.0))
-                                    .unwrap_or(usize::MAX),
-                            )
-                        },
-                    );
                     self.dispatch_pane_scroll(*pane_id, offset, outcome);
                 }
                 Repaint::Unchanged

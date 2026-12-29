@@ -22,15 +22,11 @@ pub(crate) fn shutdown() {
 pub(crate) fn workspace_created(
     workspace_id: &shepr_protocol::WorkspaceId,
     root_pane_id: shepr_protocol::PublicPaneId,
-    cwd: &shepr_core::absolute_path::AbsolutePath,
-    name: &str,
 ) {
     shepr_platform::structured_log!(
         INFO, event = workspace.create, outcome = Ok,
         %workspace_id,
         public_pane_id = %root_pane_id,
-        cwd = %cwd.as_path().display(),
-        name,
         "workspace created"
     );
 }
@@ -51,10 +47,9 @@ pub(crate) fn workspace_closed(workspace_id: &shepr_protocol::WorkspaceId) {
     );
 }
 
-pub(crate) fn workspace_renamed(workspace_id: &shepr_protocol::WorkspaceId, name: &str) {
+pub(crate) fn workspace_renamed(workspace_id: &shepr_protocol::WorkspaceId) {
     shepr_platform::structured_log!(
         INFO, event = workspace.rename, outcome = Ok,
-        name,
         %workspace_id,
         "workspace renamed"
     );

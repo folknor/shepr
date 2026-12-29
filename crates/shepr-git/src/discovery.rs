@@ -582,6 +582,20 @@ pub(super) fn command_failed(cwd: &Path, args: &[&str], output: &Output) -> GitR
         cwd: cwd.to_path_buf(),
         arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
         status: output.status.code(),
+        // The runner sets LC_ALL=C. Only retain fixed labels, even in Debug
+        // and cache keys. Paths and config values can appear anywhere else.
+        cause: if output
+            .stderr
+            .starts_with(b"fatal: detected dubious ownership in repository at ")
+        {
+            Some("repository ownership check failed")
+        } else if output.stderr.starts_with(b"fatal: bad config line ") {
+            Some("invalid configuration syntax")
+        } else if output.stderr.starts_with(b"fatal: not a git repository") {
+            Some("repository unavailable")
+        } else {
+            None
+        },
     }
 }
 
@@ -970,6 +984,15 @@ mod tests {
             };
             command_failed(Path::new("/checkout"), &["config"], &output)
         };
+        let known = failure(
+            b"fatal: detected dubious ownership in repository at 'private-sentinel'".to_vec(),
+        );
+        assert!(
+            known
+                .to_string()
+                .contains("repository ownership check failed")
+        );
+        assert!(!format!("{known:?} {known}").contains("private-sentinel"));
         let first = failure(b"private-sentinel\nvolatile diagnostic".to_vec());
         assert_eq!(
             first,

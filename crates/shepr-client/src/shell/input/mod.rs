@@ -919,7 +919,7 @@ impl ClientShellState {
             .map(|prompt| prompt.query.len());
         let len = search.or_else(|| match self.overlay.as_ref()? {
             overlay if !overlay.accepts_modal_paste() => None,
-            Overlay::Rename(rename) => Some(rename.input().len()),
+            Overlay::Rename(rename) => Some(rename.input().used_bytes()),
             Overlay::Help(help) => Some(help.query().len()),
             Overlay::Navigator(navigator) => Some(navigator.query.len()),
             _ => None,
@@ -948,6 +948,12 @@ impl ClientShellState {
             outcome,
         );
         true
+    }
+
+    pub(in crate::shell) fn editor_full(&mut self, outcome: &mut ClientShellInput) {
+        if let Some((_, max)) = self.text_editor_room() {
+            self.refuse_text(format!("The text exceeds the {max} byte limit"), outcome);
+        }
     }
 
     fn refuse_text(&mut self, message: String, outcome: &mut ClientShellInput) {

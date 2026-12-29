@@ -491,7 +491,13 @@ impl Desktop {
             cx,
         );
         if !m.error.is_empty() {
-            root = root.child(div().text_color(rgb(style.blocked)).child(m.error.clone()));
+            root = root.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_color(rgb(style.blocked))
+                    .child(m.error.clone()),
+            );
         }
         let t = &m.chat;
         if !t.warning.is_empty() {
@@ -580,6 +586,7 @@ impl Desktop {
                 );
             }
             let painted = std::rc::Rc::clone(&t.painted_session);
+            let obscured = std::rc::Rc::clone(&t.session_obscured);
             root = root.child(
                 choice.child(bar).child(
                     gpui::canvas(
@@ -589,6 +596,11 @@ impl Desktop {
                                 && window.content_mask().bounds.intersect(&bounds) == bounds
                             {
                                 painted.set(Some(revision));
+                                // The hint was drawn before this frame could
+                                // show that the choice now fits.
+                                if obscured.replace(false) {
+                                    window.on_next_frame(|window, _| window.refresh());
+                                }
                             }
                         },
                     )

@@ -10,7 +10,7 @@ use shepr_platform::supervised::{
     ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
     run_supervised,
 };
-use shepr_usage::ClaudeLogin;
+use shepr_usage::{ClaudeLogin, SavedLogin};
 
 use crate::limits::{CLAUDE_HELPER_TIMEOUT, CLAUDE_TOKEN_BYTES, CLAUDE_TOKEN_MIN};
 
@@ -31,14 +31,13 @@ fn directory() -> Option<PathBuf> {
         })
 }
 
-fn helper(command: String, home: PathBuf) -> ClaudeLogin {
+fn helper(command: String, home: PathBuf, deadline: Instant) -> ClaudeLogin {
     // One reader per directory. Each private launcher has its own budget.
     static BUDGET: ChildBudget = ChildBudget::new("claude-login", 1);
     let run = SupervisedRun {
         budget: &BUDGET,
         extra_pipes: 0,
-        // clock-io-ok: bound the helper process and its pipes.
-        deadline: Instant::now() + CLAUDE_HELPER_TIMEOUT,
+        deadline,
         streams: vec![StreamSpec {
             stream: ChildStream::Stdout,
             cap: CLAUDE_TOKEN_BYTES,
@@ -68,7 +67,7 @@ fn helper(command: String, home: PathBuf) -> ClaudeLogin {
     ClaudeLogin::HelperFailed
 }
 
-fn login(active: impl FnOnce() -> bool) -> ClaudeLogin {
+fn login(active: impl FnOnce() -> SavedLogin, deadline: Instant) -> ClaudeLogin {
     let value = |key| read_os(key).ok().flatten().filter(|s| !s.is_empty());
     if let Some(token) = value(EnvVar::ClaudeOauthToken) {
         return ClaudeLogin::Token(token.into_vec());
@@ -76,22 +75,28 @@ fn login(active: impl FnOnce() -> bool) -> ClaudeLogin {
     if value(EnvVar::AnthropicApiKey).is_some() {
         return ClaudeLogin::ApiKey;
     }
-    if active() {
+    if active() != SavedLogin::AbsentOrExpired {
         return ClaudeLogin::File;
     }
     match shepr_config::claude::token_command() {
         Ok(None) => ClaudeLogin::File,
         Ok(Some(command)) => match read_path(EnvVar::Home) {
-            Ok(Some(home)) => helper(command, home),
+            // clock-io-ok: reading the saved login can use up the budget.
+            Ok(Some(home)) if Instant::now() < deadline => helper(command, home, deadline),
             _ => ClaudeLogin::HelperFailed,
         },
         Err(_) => ClaudeLogin::HelperFailed,
     }
 }
 
-pub(crate) fn meter(path: &Path, active: bool) -> ClaudeLogin {
+pub(crate) fn meter(
+    path: &Path,
+    active: &mut dyn FnMut() -> SavedLogin,
+    deadline: Instant,
+) -> ClaudeLogin {
     if directory().as_deref() == Some(path) {
-        login(|| active)
+        // clock-io-ok: bound the login read, the helper process and its pipes.
+        login(active, deadline.min(Instant::now() + CLAUDE_HELPER_TIMEOUT))
     } else {
         ClaudeLogin::File
     }
@@ -116,7 +121,11 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'s
     };
     let mut child = shepr_platform::child_command(program, &cwd);
     child.args(args);
-    let selected = login(|| directory().is_some_and(shepr_usage::active_claude_login));
+    let selected = login(
+        || directory().map_or(SavedLogin::Unavailable, shepr_usage::active_claude_login),
+        // clock-io-ok: bound the login read, the helper process and its pipes.
+        Instant::now() + CLAUDE_HELPER_TIMEOUT,
+    );
     if master {
         // Private prefix before exec, consumed before parsing any model output.
         // A warm child can predate a login change. Never re-run the helper
@@ -169,10 +178,31 @@ mod tests {
         };
         write(r#"test "$PWD" = "$HOME" && ! read x && printf %032d 1"#);
         let path = home.join(".claude");
-        assert!(matches!(meter(&home, true), ClaudeLogin::File));
-        assert!(matches!(meter(&home, false), ClaudeLogin::File));
-        assert!(matches!(meter(&path, true), ClaudeLogin::File));
-        assert!(matches!(meter(&path, false), ClaudeLogin::Token(t) if t.len() == 32));
+        let check =
+            |dir: &Path, saved| meter(dir, &mut || saved, Instant::now() + CLAUDE_HELPER_TIMEOUT);
+        assert!(matches!(
+            check(&home, SavedLogin::Current),
+            ClaudeLogin::File
+        ));
+        assert!(matches!(
+            check(&home, SavedLogin::AbsentOrExpired),
+            ClaudeLogin::File
+        ));
+        assert!(matches!(
+            check(&path, SavedLogin::Unavailable),
+            ClaudeLogin::File
+        ));
+        assert!(matches!(
+            meter(&path, &mut || SavedLogin::AbsentOrExpired, Instant::now()),
+            ClaudeLogin::HelperFailed
+        ));
+        assert!(matches!(
+            check(&path, SavedLogin::Current),
+            ClaudeLogin::File
+        ));
+        assert!(
+            matches!(check(&path, SavedLogin::AbsentOrExpired), ClaudeLogin::Token(t) if t.len() == 32)
+        );
         assert!(env.get(EnvVar::ClaudeOauthToken).is_none());
         for command in [
             "printf short",
@@ -181,11 +211,19 @@ mod tests {
             "printf %032d 1; echo extra; echo extra",
         ] {
             write(command);
-            assert!(matches!(meter(&path, false), ClaudeLogin::HelperFailed));
+            assert!(matches!(
+                check(&path, SavedLogin::AbsentOrExpired),
+                ClaudeLogin::HelperFailed
+            ));
         }
         env.set(EnvVar::AnthropicApiKey, "billing");
-        assert!(matches!(meter(&path, false), ClaudeLogin::ApiKey));
+        assert!(matches!(
+            check(&path, SavedLogin::AbsentOrExpired),
+            ClaudeLogin::ApiKey
+        ));
         env.set(EnvVar::ClaudeOauthToken, "explicit");
-        assert!(matches!(meter(&path, true), ClaudeLogin::Token(t) if t == b"explicit"));
+        assert!(
+            matches!(meter(&path, &mut || panic!("unexpected saved login read"), Instant::now()), ClaudeLogin::Token(t) if t == b"explicit")
+        );
     }
 }

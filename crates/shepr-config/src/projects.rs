@@ -157,7 +157,7 @@ impl Deployment {
 }
 
 fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Option<T> {
-    toml::from_str(&fs::read_to_string(file).ok()?).ok()
+    toml::from_str(&crate::io::read_registry(file)?).ok()
 }
 
 pub fn deployments(home: &Path) -> Option<BTreeMap<String, Deployment>> {

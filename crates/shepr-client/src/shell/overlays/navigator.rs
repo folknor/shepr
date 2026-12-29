@@ -681,7 +681,12 @@ impl NavigatorOverlay {
             _ => {}
         }
         if search_focused {
-            let edit = self.query.handle_key(key);
+            let edit = self
+                .query
+                .handle_key_with_limit(key, shepr_protocol::MAX_SEARCH_TEXT_BYTES);
+            if edit == shepr_termio::text_editor::EditOutcome::Full {
+                return OverlayEffect::EditorFull;
+            }
             if edit.is_handled() {
                 if edit.changed() {
                     self.filter = None;

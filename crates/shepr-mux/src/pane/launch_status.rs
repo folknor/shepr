@@ -222,22 +222,19 @@ async fn coordinate<Claim>(
     child_liveness.settle_launch(launched);
     progress.send_replace(LaunchProgress);
     if let LaunchOutcome::Launched {
-        cwd,
-        requested_cwd,
-        candidate_index,
-        ..
+        candidate_index, ..
     } = &settlement
     {
         shepr_platform::structured_log!(
             INFO, event = pane.launch, outcome = Ok,
             pane = %pane_id,
             kind = ?kind,
-            cwd = %cwd.as_path().display(),
-            requested_cwd = %requested_cwd.display(),
             cwd_candidate_index = *candidate_index,
             "pane launch settled"
         );
     }
+    // The failure names its directory or program: without them nobody can
+    // repair it.
     if let LaunchOutcome::Failed(failure) = &settlement {
         shepr_platform::structured_log!(WARN, event = pane.launch, outcome = Error, pane = %pane_id, error = %failure, "pane launch failed");
     }

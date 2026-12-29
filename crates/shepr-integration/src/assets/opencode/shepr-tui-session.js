@@ -1,5 +1,5 @@
 // installed by shepr
-// managed by shepr; every release shepr server launch on this host rewrites this file.
+// managed by shepr; release servers repair missing or outdated integrations at startup.
 // add custom hooks/plugins beside this file instead of editing it.
 
 import net from "node:net";
@@ -105,6 +105,37 @@ const REQUEST_WAIT_MS = 5000;
 const SELECTION_RETRY_DELAYS_MS = [100, 400, 1000];
 const MAX_RETAINED_EVENTS = 4096;
 
+// One active write and one pending selection/state pair for the latest view.
+function publicationQueue() {
+  let running = false;
+  let owner;
+  let selection;
+  let state;
+  async function drain() {
+    running = true;
+    while (selection || state) {
+      const send = selection ?? state;
+      if (selection) selection = undefined;
+      else state = undefined;
+      try {
+        await send();
+      } catch {
+        // A host callback can fail during disposal. Keep draining newer work.
+      }
+    }
+    running = false;
+  }
+  return (revision, select, send) => {
+    if (owner !== revision) {
+      owner = revision;
+      selection = state = undefined;
+    }
+    if (select) selection = send;
+    else state = send;
+    if (!running) void drain();
+  };
+}
+
 export default {
   id: "shepr.opencode.session-selection",
   // Keep this plain object dependency-free: V1 and V2 expose different SDK
@@ -119,7 +150,7 @@ async function tui(api) {
   let disposed = false;
   let context;
   let sequence = seedSeq();
-  let chain = Promise.resolve();
+  const dispatch = publicationQueue();
 
   function routeID() {
     const route = api.route.current;
@@ -170,6 +201,7 @@ async function tui(api) {
         if (ctx.deleted.has(id)) return;
         session = ctx.sessions.get(id) ?? session;
         if (session.id !== id) throw new Error("unexpected session identity");
+        if (ctx.sessions.size >= MAX_RETAINED_EVENTS) throw new Error("session ancestry limit");
         ctx.sessions.set(id, session);
       }
       if (!session.parentID) return id;
@@ -196,35 +228,38 @@ async function tui(api) {
   function publish(ctx, selection = false) {
     if (!current(ctx) || !ctx.selected) return;
     ctx.selectionPending ||= selection;
-    if (ctx.queued) return;
-    ctx.queued = true;
-    chain = chain.then(async () => {
-      ctx.queued = false;
-      const selected = ctx.selected;
-      const isCurrent = () => current(ctx) && !!selected && ctx.selected === selected &&
-        (ctx.settled || root(ctx, ctx.route) === selected);
-      if (!isCurrent()) return;
-      if (ctx.selectionPending) {
-        if (!await requestOnce(selected, undefined, undefined, isCurrent)) {
+    dispatch(ctx, false, async () => {
+      try {
+        await sendLatest(ctx);
+      } catch {
+        if (current(ctx)) {
+          ctx.lastState = undefined;
           ctx.retryAt = Date.now() + RETRY_WAIT_MS;
-          return;
         }
-        if (!isCurrent()) return;
-        ctx.selectionPending = false;
-        ctx.lastState = undefined;
-      }
-      const value = state(ctx);
-      if (value === undefined || value === ctx.lastState) return;
-      const delivered = await requestOnce(selected, value, ++sequence, isCurrent);
-      if (!isCurrent()) return;
-      ctx.lastState = delivered ? value : undefined;
-      if (!delivered) ctx.retryAt = Date.now() + RETRY_WAIT_MS;
-    }).catch(() => {
-      if (current(ctx)) {
-        ctx.lastState = undefined;
-        ctx.retryAt = Date.now() + RETRY_WAIT_MS;
       }
     });
+  }
+
+  async function sendLatest(ctx) {
+    const selected = ctx.selected;
+    const isCurrent = () => current(ctx) && !!selected && ctx.selected === selected &&
+      (ctx.settled || root(ctx, ctx.route) === selected);
+    if (!isCurrent()) return;
+    if (ctx.selectionPending) {
+      if (!await requestOnce(selected, undefined, undefined, isCurrent)) {
+        ctx.retryAt = Date.now() + RETRY_WAIT_MS;
+        return;
+      }
+      if (!isCurrent()) return;
+      ctx.selectionPending = false;
+      ctx.lastState = undefined;
+    }
+    const value = state(ctx);
+    if (value === undefined || value === ctx.lastState) return;
+    const delivered = await requestOnce(selected, value, ++sequence, isCurrent);
+    if (!isCurrent()) return;
+    ctx.lastState = delivered ? value : undefined;
+    if (!delivered) ctx.retryAt = Date.now() + RETRY_WAIT_MS;
   }
 
   function retire(ctx, route) {
@@ -342,6 +377,10 @@ async function tui(api) {
           !Array.isArray(permissions) || !Array.isArray(questions)) {
         throw new Error("incomplete session snapshot");
       }
+      if (Object.keys(statuses).length > MAX_RETAINED_EVENTS ||
+          permissions.length + questions.length > MAX_RETAINED_EVENTS) {
+        throw new Error("session snapshot limit");
+      }
       const messages = new Map();
       const blockers = new Map();
       let validated = true;
@@ -432,7 +471,9 @@ async function tui(api) {
     if (!ctx || ctx.settled) return;
     // Persistent failures cannot retain unbounded deltas or tombstones. A new
     // context aborts old reads and takes a fresh snapshot before reporting idle.
-    if (ctx.events.length >= MAX_RETAINED_EVENTS || ctx.deleted.size >= MAX_RETAINED_EVENTS) {
+    if (ctx.events.length >= MAX_RETAINED_EVENTS || ctx.deleted.size >= MAX_RETAINED_EVENTS ||
+        ctx.sessions.size >= MAX_RETAINED_EVENTS || ctx.errors.size >= MAX_RETAINED_EVENTS ||
+        ctx.statuses.size >= MAX_RETAINED_EVENTS || ctx.blockers.size >= MAX_RETAINED_EVENTS) {
       syncSelection(true);
       ctx = context;
       if (!ctx || ctx.settled) return;
@@ -461,7 +502,7 @@ function setup(api) {
   let selected;
   let generation = 0;
   let sequence = seedSeq();
-  let chain = Promise.resolve();
+  const dispatch = publicationQueue();
   let retryIndex = 0;
   let nextSelectionAt = 0;
   let state = STATE.idle;
@@ -469,7 +510,7 @@ function setup(api) {
   const sessions = new Map();
   let blockers = new Map();
   // Event callbacks may precede cache updates. Retain each delta until the
-  // cache reflects it, so late hydration cannot undo a reply or lose an ask.
+  // cache reflects it or the delta budget forces a fresh snapshot.
   const blockerChanges = new Map();
 
   function root(id) {
@@ -494,11 +535,11 @@ function setup(api) {
     const sessionID = selected;
     const revision = generation;
     const isCurrent = () => !disposed && revision === generation && !!sessionID && current() === sessionID;
-    chain = chain.then(async () => {
+    dispatch(revision, value === undefined, async () => {
       if (!isCurrent()) return;
       const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : ++sequence, isCurrent);
       if (!delivered) scheduleStateRetry();
-    }).catch(() => {});
+    });
   }
 
   // A dropped report must not strand the pane on a stale state once the
@@ -520,6 +561,12 @@ function setup(api) {
   function changeBlocker(id, kind, requestID, present) {
     if (typeof requestID !== "string") return;
     const key = `${kind}:${requestID}`;
+    if (blockerChanges.size >= MAX_RETAINED_EVENTS && !blockerChanges.has(key)) {
+      // Fall back to the host snapshot if deltas never converge.
+      blockerChanges.clear();
+      blockers.clear();
+      reconcileBlockers();
+    }
     blockerChanges.set(key, { id, kind, present });
     if (present) blockers.set(key, id);
     else blockers.delete(key);
@@ -528,8 +575,9 @@ function setup(api) {
   function reconcileBlockers() {
     const next = new Map();
     const hydrated = new Set();
-    const members = new Set([selected, ...api.data.session.family(selected), ...blockers.values()]);
+    const members = new Set([selected, ...blockers.values(), ...api.data.session.family(selected)]);
     for (const member of members) {
+      if (next.size >= MAX_RETAINED_EVENTS) break;
       if (root(member) !== selected) continue;
       for (const kind of ["permission", "form"]) {
         const items = api.data.session[kind].list(member);
@@ -540,7 +588,10 @@ function setup(api) {
           continue;
         }
         hydrated.add(`${kind}:${member}`);
-        for (const item of items) next.set(`${kind}:${item.id}`, member);
+        for (const item of items) {
+          next.set(`${kind}:${item.id}`, member);
+          if (next.size >= MAX_RETAINED_EVENTS) break;
+        }
       }
     }
     for (const [key, change] of blockerChanges) {
@@ -588,6 +639,7 @@ function setup(api) {
     const data = event.data;
     if (data == null) return;
     if (event.type === "session.created") {
+      if (sessions.size >= MAX_RETAINED_EVENTS) sessions.clear();
       sessions.set(data.sessionID, { id: data.sessionID, parentID: data.parentID });
     }
     if (event.type === "session.deleted") {

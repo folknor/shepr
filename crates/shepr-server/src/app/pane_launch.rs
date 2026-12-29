@@ -42,10 +42,8 @@ impl App {
                         WARN, event = pane.cwd, outcome = Fallback,
                         pane = %pane_id,
                         kind = ?kind,
-                        requested_cwd = %requested_cwd.display(),
-                        cwd = %cwd.as_path().display(),
                         cwd_candidate_index = candidate_index,
-                        error = %error,
+                        error_kind = ?error.kind(),
                         "pane launched in fallback working directory"
                     );
                 }
@@ -161,17 +159,12 @@ impl App {
         let pane = self.state.pane(pane_id);
         let public_id = pane.map(|pane| pane.public_id());
         let session = pane.and_then(|pane| pane.terminal().ownership().persisted_agent_session());
-        let command = pane
-            .and_then(|pane| pane.terminal().agent_resume().plan())
-            .map(shepr_agent::resume::AgentResumePlan::to_shell_command);
         shepr_platform::structured_log!(
             WARN, event = agent.resume, outcome = Unavailable,
-            command = command.as_deref(),
             workspace = ?public_id.map(|id| *id.workspace_id()),
             public_pane_id = ?public_id,
             pane = %pane_id,
             agent = ?session.map(shepr_agent::resume::PersistedAgentSession::agent),
-            session_ref = ?session.map(|session| session.session_ref().value_str()),
             error_kind = reason.as_str(),
             error = detail.map(tracing::field::display),
             "deferred agent resume failed; keeping the pane as a placeholder with its saved session"

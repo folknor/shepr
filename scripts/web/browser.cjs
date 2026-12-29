@@ -167,7 +167,7 @@ async function step(spec) {
                     if (msg.op === "open") {
                         WebSocket.prototype.send = send;
                         window.frame = () => dispatch.call(this, new MessageEvent("message", {
-                            data: JSON.stringify({type:"fleet", op:"text", view:msg.view, text:"Delayed pane"})
+                            data: JSON.stringify({type:"fleet", op:"text", runtime:"1", view:msg.view, text:"Delayed pane"})
                         }));
                         return;
                     }
@@ -188,7 +188,7 @@ async function step(spec) {
             return control("textbox=Message").waitFor();
         case "pane-transcripts":
             return page.evaluate(async () => {
-                const {fleet} = await import("/fleet.js");
+                const {fleet} = await import("/fleet.js" + new URL(document.querySelector("script[type=module]").src).search);
                 const root = document.createElement("div");
                 let request;
                 const client = fleet(root, msg => {
@@ -199,7 +199,7 @@ async function step(spec) {
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();
                 const view = request.view;
-                client.receive({op:"text", view, text:"ready"});
+                client.receive({op:"text", runtime:"1", view, text:"ready"});
                 [...root.querySelectorAll("button")].find(b => b.textContent === "Take over").click();
                 client.receive({...request});
                 const editor = root.querySelector("textarea");
@@ -223,9 +223,77 @@ async function step(spec) {
                     ![...cards].every(card => card.textContent.includes("spoken words")))
                     throw Error("Lost pane transcript or delivery status");
             });
+        case "build-binding":
+            return page.evaluate(async () => {
+                const build = new URL(document.querySelector("script[type=module]").src).search;
+                const other = build === "?1111111111111111" ? "?2222222222222222" : "?1111111111111111";
+                for (const path of ["/app.js", "/fleet.js", "/pcm.js"]) {
+                    if (!(await fetch(path + build)).ok || (await fetch(path + other)).status !== 409)
+                        throw Error("Mixed module builds at " + path);
+                }
+                const code = await new Promise(resolve => {
+                    const ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws" + other);
+                    ws.onmessage = () => resolve("received application data");
+                    ws.onclose = event => resolve(event.code);
+                });
+                if (code !== 4001) throw Error("Wrong stale page response " + code);
+            });
+        case "proposal-visibility":
+            await page.waitForFunction(() => !document.querySelector("button[data-revision]").disabled);
+            await page.evaluate(() => {
+                const history = document.getElementById("history");
+                history.style.flex = "0 0 0px";
+                history.style.padding = "0";
+                history.dispatchEvent(new Event("scroll"));
+                if (!document.querySelector("button[data-revision]").disabled) throw Error("Invisible approval");
+                history.removeAttribute("style");
+                history.scrollTop = history.scrollHeight;
+            });
+            await control("Usage").click();
+            await control("Master").click();
+            return page.waitForFunction(() => !document.querySelector("button[data-revision]").disabled).then(() => {});
+        case "turn-press":
+            await page.waitForFunction(() => !document.getElementById("send").disabled);
+            await page.evaluate(() => {
+                const send = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(data) {
+                    const msg = JSON.parse(data);
+                    if (msg.op !== "poll") return send.call(this, data);
+                    window.answerPoll = (state, expired) => this.dispatchEvent(new MessageEvent("message", {
+                        data: JSON.stringify({...msg, type:"poll", reset:true, start:0, events:[], expired,
+                            conversation:{id:crypto.randomUUID(), revision:0, state}})
+                    }));
+                    window.resumePoll?.();
+                };
+                window.showTurn = async name => {
+                    if (!window.answerPoll) {
+                        const poll = new Promise(resolve => { window.resumePoll = resolve; });
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        await poll;
+                    }
+                    const state = name === "interrupt" ? "working" : "idle";
+                    window.answerPoll(state, name === "continue");
+                    delete window.answerPoll;
+                    delete window.resumePoll;
+                };
+            });
+            for (const id of ["send", "session", "interrupt", "continue", "record"]) {
+                const button = page.locator("#" + id);
+                await page.evaluate(name => window.showTurn(name), id);
+                await page.waitForFunction(name => !document.getElementById(name).disabled, id);
+                await button.scrollIntoViewIfNeeded();
+                const box = await button.boundingBox();
+                await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+                await page.mouse.down();
+                await page.evaluate(name => window.showTurn(name), id);
+                await page.mouse.up();
+                await page.waitForFunction(() => document.getElementById("warning").textContent.includes("Master changed"));
+                await page.evaluate(() => { document.getElementById("warning").textContent = ""; });
+            }
+            return;
         case "paste-order":
             return page.evaluate(async () => {
-                const {fleet} = await import("/fleet.js");
+                const {fleet} = await import("/fleet.js" + new URL(document.querySelector("script[type=module]").src).search);
                 const root = document.createElement("div");
                 const sent = [];
                 const client = fleet(root, msg => {
@@ -235,7 +303,7 @@ async function step(spec) {
                 client.show();
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();
-                client.receive({op:"text", view:sent.at(-1).view, text:"ready"});
+                client.receive({op:"text", runtime:"1", view:sent.at(-1).view, text:"ready"});
                 const take = [...root.querySelectorAll("button")].find(b => b.textContent === "Take over");
                 take.click();
                 const first = sent.at(-1);
@@ -270,7 +338,16 @@ async function step(spec) {
 
                 client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p1"}]}]});
                 root.querySelector(".fleet-row").click();
-                client.receive({op:"text", view:sent.at(-1).view, text:"ready"});
+                client.receive({op:"text", runtime:"1", view:sent.at(-1).view, text:"ready"});
+                if (editor.value) throw Error("Accepted paste restored");
+                editor.value = "old runtime words";
+                editor.oninput();
+                [...root.querySelectorAll("button")].find(b => b.textContent === "Back").click();
+                root.querySelector(".fleet-row").click();
+                if (editor.value) throw Error("Unverified draft");
+                client.receive({op:"text", runtime:"2", view:sent.at(-1).view, text:"replacement"});
+                if (editor.value || !document.getElementById("pane-review").textContent.includes("old runtime words"))
+                    throw Error("Replacement inherited or lost the draft");
                 const original = window.setTimeout;
                 try {
                     let expire;

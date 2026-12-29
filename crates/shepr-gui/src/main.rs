@@ -552,7 +552,7 @@ impl Desktop {
         if self.master.open {
             let chat = self.chat(plan.panes.size, window.is_a11y_active(), cx);
             root = root.child(slot(plan.panes).child(self.chat_feedback(chat, feedback)));
-            if let Some(text) = message {
+            if let Some(text) = message.or_else(|| self.master.session_hint()) {
                 root = root.child(
                     div()
                         .absolute()
@@ -787,6 +787,8 @@ impl Desktop {
                 row = row.child(
                     div()
                         .id(label)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
                         .cursor_pointer()
                         .p_2()
                         .rounded_md()

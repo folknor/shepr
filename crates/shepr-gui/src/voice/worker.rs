@@ -29,6 +29,7 @@ enum Work {
     Adopt(String, Voice),
 }
 struct Job {
+    _lease: Arc<shepr_platform::ipc::FlockLock>,
     device: String,
     control: Arc<Control>,
     language: Language,
@@ -216,10 +217,12 @@ impl Worker {
         control: Arc<Control>,
         device: String,
         language: Language,
+        lease: Arc<shepr_platform::ipc::FlockLock>,
         levels: watch::Sender<super::meter::Levels>,
     ) -> watch::Receiver<Update> {
         let (progress, rx) = watch::channel(Update::Starting);
         drop(self.jobs.send(Work::Record(Job {
+            _lease: lease,
             device,
             control,
             language,

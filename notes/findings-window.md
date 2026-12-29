@@ -18,19 +18,16 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-078 - An error view lacks padding and two buttons lack a name
+## WIN-079 - Small slips around undo and the settings scenario
 
-The text "Can't open the saved conversation" in Master sits flush against the
-top and left edges of its pane. The Keep running and Restart buttons of the
-local restart question set an id but no role or accessible name, which
-scripts/window/README.md asks of controls. Seen in a private window.
-
-## WIN-077 - Undo is blocked by a backup that cannot be read
-
-Layout undo skips only scripts that are proven broken. A backup that is not a
-regular file, cannot be read or keeps timing out therefore blocks every older
-step until the owner moves it. Say which file it is and what to do. Found by
-reading, not observed.
+- An undo refused by an unreadable backup names the file path twice.
+- scripts/window/settings.py expects "Cannot load" and gets "Silero is missing",
+  because it seeds no speech models. Its later cases pass once that line is
+  adjusted.
+- In the window self-test, typing the Norwegian word blåbær as the very first
+  input of a new window lost the æ twice. Repeated typing was always right. It
+  may be the harness: check whether a key map change can race the first key in
+  the window itself before blaming xdotool.
 
 ## WIN-015 - The window infers Claude effort from the server's own settings
 
@@ -51,12 +48,6 @@ tests. Separately, live/command.rs and shepr-server/src/app/master/process.rs
 report whether windows accepted a saved layout through the exit status and
 prose, so a caller cannot tell saved, accepted and rejected apart.
 
-## WIN-066 - A very small window can make the session choice do nothing
-
-The session choice counts only once it has been painted. In a very small window
-that may never happen, and Ctrl+1 and Ctrl+2 then do nothing without a message.
-Say why the choice is not available. Found by reading, not observed.
-
 ## WIN-017 - The retired voice widget is still accepted
 
 **Defect hunt, window.**
@@ -66,12 +57,6 @@ Say why the choice is not available. Found by reading, not observed.
 **Hygiene hunt, window.**
 
 - **Retired Voice is still legal and can never draw.** shepr-layout/lib.rs Widget::Voice, decode.rs widget, layout.rs Plan::for_view and main.rs content accept then always hide it. The unknown-widget list and docs/layout.md omit it. legacy_voice_and_hidden_tabs_collapse_with_their_gaps and shepr-layout/tests/layout.rs duplicate-voice fixture explicitly exercise compatibility. This is live parsing for a dead slot, not proof no personal script still names it. Remove it and change the fixtures to rejection if dropping that compatibility. Derive the diagnostic names and a guide roster check from the accepted set.
-
-## WIN-019 - A failed session leaves old readings on screen
-
-**Hygiene hunt, window.**
-
-- **Partial teardown leaves stale readings.** session::start clears nav, surface, question and dialog but leaves parked, accounts, codex_reset and split_cursor. Display::destination explicitly falls back to parked. On an error while in Master there can still be a former destination and old usage after all machines disappear. main.rs only closes usage detail on an empty account list or a dialog/question. Rebuild a disconnected Display from an explicit set of retained fields. Test a parked session ending with a reset announcement and usage detail open.
 
 ## WIN-020 - Window action queues have no limit
 
@@ -270,12 +255,6 @@ Give the observation socket a typed request and result for tree and meters. Pres
 High confidence in inconsistent arithmetic. terminal.rs Grid::paint rounds logical origin times scale to a device pixel. main.rs Desktop::panes stores the original logical bounds origin separately from painted Surface. input.rs mouse subtracts that unsnapped origin, constructs a new Grid, floors the scaled delta and sends one-based x and y with self.grid. live/tree.rs snapshot multiplies the unsnapped origin by the current scale and reconstructs cell size from current settings. A device origin of 10.6 paints at 11. At the boundary 11 plus one cell this particular rounding direction still floors to the expected cell, but an origin of 10.4 paints at 10 and a pointer at 10 plus one cell floors to the previous cell. Fractional scaling can expose this. I did not measure compositor coordinates.
 
 Publish PaintedTerminal containing the exact snapped origin, scale, cell and frame extent alongside the displayed destination. Use it for hit testing, IME position and accessibility bounds. Keep the requested next HostGeometry separate. Reuse shepr-core geometry and the existing HostPixelExtent conversion in shepr-client/shell/window.rs native_input. Test fractional origins on both sides of half a pixel and a font change before the next frame. Keep terminal/palette.rs theme and indexed sharing the same palette, the per-cell advance discipline and the paint-time receipt. Those already have the right owners.
-
-## WIN-045 - Approval paint evidence can outlive its view
-
-**Hygiene hunt, window.**
-
-- **Paint evidence can outlive the view.** show_master(false) changes open and requests refresh but does not itself clear painted_approval. clear_page does that later in Master::update if still closed. main.rs content can also replace chat with a login dialog without calling review. speech_target checks open and the stored revision, not the current visible frame. Conditional risk during rapid transitions, since other recording checks can also intervene. Invalidate on leaving or obscuring review and grant a new token only on a visible paint. Test close and reopen before poll completion and login over a proposal. I did not test speech delivery.
 
 ## WIN-046 - Mutation answers wait behind transcript loading
 

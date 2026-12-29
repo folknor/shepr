@@ -32,7 +32,7 @@ export const SheprAgentStatePlugin = async () => {
 
   return {
     "chat.message": async ({ sessionID }) => {
-      if (sessionID && childSessions.has(sessionID)) {
+      if (sessionID && rootSessionOf(sessionID) !== sessionID) {
         return;
       }
       await reportState(STATE.working, sessionID);
@@ -47,10 +47,11 @@ export const SheprAgentStatePlugin = async () => {
         return;
       }
       trackChildSession(properties.info);
-      if (sessionID && childSessions.has(sessionID)) {
+      if (sessionID && rootSessionOf(sessionID) !== sessionID) {
         const state = CHILD_EVENT_STATES.get(type);
-        if (state) {
-          await reportState(state, rootSessionOf(sessionID));
+        const root = rootSessionOf(sessionID);
+        if (state && root) {
+          await reportState(state, root);
         }
         return;
       }

@@ -87,6 +87,12 @@ pub enum NoticeKind {
         pane_id: PublicPaneId,
         events: usize,
     },
+    /// The pane did not take the input for another reason than a full queue,
+    /// as when it is closing.
+    PaneInputRefused {
+        pane_id: PublicPaneId,
+        events: usize,
+    },
     /// The pane's shell is starting to resume a saved agent. Input now would
     /// run into the resume command.
     PaneResuming {
@@ -244,6 +250,13 @@ impl std::fmt::Display for NoticeKind {
                 write!(
                     f,
                     "Input to pane {pane_id} dropped ({events} {unit}): the pane has not yet read its earlier input"
+                )
+            }
+            Self::PaneInputRefused { pane_id, events } => {
+                let unit = if *events == 1 { "event" } else { "events" };
+                write!(
+                    f,
+                    "Input to pane {pane_id} was not delivered ({events} {unit}): the pane is closing or cannot take it"
                 )
             }
             Self::PaneResuming { pane_id, events } => {

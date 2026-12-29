@@ -49,7 +49,7 @@ export const SheprAgentStatePlugin = async () => {
 
   return {
     "chat.message": async ({ sessionID }) => {
-      if (sessionID && childSessions.has(sessionID)) {
+      if (sessionID && rootSessionOf(sessionID) !== sessionID) {
         return;
       }
       // Event-bus session events are server-global. The local chat hook is the
@@ -58,7 +58,10 @@ export const SheprAgentStatePlugin = async () => {
         reportedLocalSessionID = sessionID;
         // This recognized start anchors the first local identity; later
         // session events for it re-send it (`reportSessionOf`).
-        await reportSession(sessionID, LOCAL_START_SOURCE);
+        const started = reportSession(sessionID, LOCAL_START_SOURCE);
+        // Queue both before yielding so an old callback cannot re-enter after a switch.
+        await Promise.all([started, reportRootState(STATE.working, sessionID)]);
+        return;
       }
       await reportRootState(STATE.working, sessionID);
     },
@@ -72,10 +75,11 @@ export const SheprAgentStatePlugin = async () => {
         return;
       }
       trackChildSession(properties.info);
-      if (sessionID && childSessions.has(sessionID)) {
+      if (sessionID && rootSessionOf(sessionID) !== sessionID) {
         const state = CHILD_EVENT_STATES.get(type);
-        if (state) {
-          await reportRootState(state, rootSessionOf(sessionID));
+        const root = rootSessionOf(sessionID);
+        if (state && root) {
+          await reportRootState(state, root);
         }
         return;
       }

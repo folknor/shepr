@@ -262,6 +262,12 @@ mod tests {
         use shepr_mux::pane::{LaunchKind, LaunchOutcome};
         use std::time::Duration;
 
+        // The directory and the session below are the owner's, and neither
+        // belongs in a log that reports an ordinary launch or hook.
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _capture = tracing::subscriber::set_default(crate::server::log_capture::Capture(
+            std::sync::Arc::clone(&logs),
+        ));
         // A shell that stays up, so the launch settles as launched rather than
         // racing the child's exit into an unconfirmed settlement.
         let mut app = app();
@@ -337,7 +343,33 @@ mod tests {
         assert!(terminal.start_failure().is_none(), "no placeholder");
         assert_eq!(terminal.cwd().as_path(), fallback_cwd.as_path());
         assert!(app.terminal_runtimes.get(&pane_id).is_some());
+
+        let public_id = app.state.pane(pane_id).expect("live pane").public_id();
+        app.handle_pane_report_agent_session(shepr_api::schema::PaneReportAgentSessionParams {
+            pane_id: public_id.to_string(),
+            source: "shepr:claude".into(),
+            seq: Some(1),
+            agent_session_id: Some("private-session-sentinel".into()),
+            agent_session_path: None,
+            session_start_source: Some(shepr_agent::resume::AgentSessionStartSource::parse(
+                "unheard-of",
+            )),
+        })
+        .expect("the report is taken");
         shutdown_test_runtimes(&mut app);
+        let logs = logs.lock().expect("capture");
+        for expected in ["pane launch settled", "unknown session start source"] {
+            assert!(
+                logs.iter().any(|line| line.contains(expected)),
+                "{expected} missing from {logs:?}"
+            );
+        }
+        for private in ["directory-does-not-exist", "private-session-sentinel"] {
+            assert!(
+                !logs.iter().any(|line| line.contains(private)),
+                "{private} logged in {logs:?}"
+            );
+        }
     }
 
     #[tokio::test]

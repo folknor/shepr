@@ -59,12 +59,19 @@ fn checked(value: String) -> io::Result<String> {
 
 /// Read only on the host launching Claude, off the server event loop.
 /// Syntax errors can include source lines, so never forward them.
+///
+/// Read when a login is needed and not at startup, so a mistake in it shows
+/// only then. The file belongs to another program and changes while the server
+/// runs, so an early check would warn about a helper nobody may need and vouch
+/// for one that is edited later. The failure is not silent: the launch stops
+/// with its reason and the usage row names it.
 pub fn token_command() -> io::Result<Option<String>> {
     let root = env::xdg_config_home_with(|key| env::read_path(key).map_err(Into::into))?;
     let file = root.join("hrafnar/config.toml");
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(_) => return Ok(None),
+    // Optional external registry. A failed read supplies no override. Never
+    // parse a truncated prefix or include the parser diagnostic in a log.
+    let Some(text) = crate::io::read_registry(&file) else {
+        return Ok(None);
     };
     select(
         &text,

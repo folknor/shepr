@@ -20,7 +20,9 @@ pub use shepr_core::limits::MAX_TERMINAL_GRID_DIMENSION as MAX_SURFACE_DIMENSION
 /// this value: a longer list fails to decode before its events are
 /// materialized, and the server's expanded-count check still charges scroll
 /// lines. One configured scroll step also fits this budget
-/// because each scrolled line expands to one input event.
+/// because the budget charges each vertical line conservatively. The server
+/// applies the distance once to local history or sends one mouse report or
+/// alternate scroll encoding per wheel event.
 pub use shepr_core::limits::MAX_INPUT_EVENT_BATCH;
 
 // Exact source and build-profile fingerprint shared by the wire preamble and

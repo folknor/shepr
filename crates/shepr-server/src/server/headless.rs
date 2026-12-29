@@ -917,10 +917,12 @@ impl HeadlessServer {
     fn release_client_shell_inputs(
         &mut self,
         client_id: ClientId,
-        held_inputs: Vec<crate::server::clients::ClientShellHeldInput>,
+        held_inputs: Vec<(
+            shepr_protocol::PublicPaneId,
+            crate::server::clients::ClientShellHeldInput,
+        )>,
     ) {
-        for held in held_inputs {
-            let pane_id = held.target;
+        for (pane_id, held) in held_inputs {
             let Some(runtime_pane_id) = self
                 .app
                 .state()
@@ -941,17 +943,20 @@ impl HeadlessServer {
             // the pointer move within that cell. The exact pixel would need
             // the geometry of a client that can no longer correct it, and is
             // wrong after a resize. The release itself is what matters.
-            let result = apply_client_pane_input_events(runtime, &[held.release]);
+            let result = apply_client_pane_input_events(runtime, &[held.release.event()]);
+            if input_changed(&result) {
+                self.invalidate_pane_viewers(runtime_pane_id);
+            }
             if let Err(err) = result {
-                shepr_platform::structured_log!(WARN, event = connection.teardown_release, outcome = Error, ?client_id, error = %err, "client shell teardown release failed");
+                shepr_platform::structured_log!(WARN, event = connection.teardown_release, outcome = Error, ?client_id, pane_id = %pane_id, error = %err, "client shell teardown release failed");
             }
         }
     }
 
-    /// Logs a shell client's failed pane input and, when input was dropped
-    /// because the pane's PTY queue is full, tells that client. Losing
+    /// Logs a shell client's failed pane input and tells that client. Losing
     /// keystrokes or a paste silently is worse than a visible error: the user
-    /// would otherwise keep typing into a pane that is not reading.
+    /// would otherwise keep typing into a pane that is not reading. A batch
+    /// that met both causes names the refusal, which will not pass by itself.
     fn report_client_shell_input_failures(
         &mut self,
         client_id: ClientId,
@@ -959,19 +964,13 @@ impl HeadlessServer {
         failures: &crate::server::pane_input::PaneInputFailures,
     ) {
         shepr_platform::structured_log!(WARN, event = connection.input, outcome = Error, ?client_id, public_pane_id = %pane_id, error = %failures, "targeted client shell input failed");
-        let dropped = failures.dropped_for_backpressure();
-        if dropped == 0 {
-            return;
-        }
-        self.send_to_client(
-            client_id,
-            &ServerMessage::ClientShellError {
-                kind: shepr_protocol::NoticeKind::PaneInputDropped {
-                    pane_id: *pane_id,
-                    events: dropped,
-                },
-            },
-        );
+        let pane_id = *pane_id;
+        let kind = match (failures.refused(), failures.dropped_for_backpressure()) {
+            (0, 0) => return,
+            (0, events) => shepr_protocol::NoticeKind::PaneInputDropped { pane_id, events },
+            (events, _) => shepr_protocol::NoticeKind::PaneInputRefused { pane_id, events },
+        };
+        self.send_to_client(client_id, &ServerMessage::ClientShellError { kind });
     }
 
     fn remove_client_if_present(&mut self, client_id: ClientId) -> bool {
@@ -1503,7 +1502,7 @@ impl HeadlessServer {
                     // Losing a release costs the owner nothing to retype.
                     let lost = events
                         .iter()
-                        .filter(|event| !client_pane_input_releases_press(event))
+                        .filter(|event| !super::clients::releases_press(event))
                         .count();
                     if lost > 0 {
                         self.send_to_client(
@@ -1518,40 +1517,12 @@ impl HeadlessServer {
                     }
                     return;
                 }
-                if self.app.pane_runtime(runtime_pane_id).is_none() {
-                    return;
-                }
-                if !self.shell_client_views_pane(client_id, &workspace_id, runtime_pane_id) {
-                    let Some(runtime) = self.app.pane_runtime(runtime_pane_id) else {
-                        return;
-                    };
-                    let releases = events
-                        .into_iter()
-                        .filter(client_pane_input_releases_press)
-                        .collect::<Vec<_>>();
-                    if releases.is_empty() {
+                let visible =
+                    self.shell_client_views_pane(client_id, &workspace_id, runtime_pane_id);
+                if visible && client_pane_input_has_interaction(&events) {
+                    if self.app.pane_runtime(runtime_pane_id).is_none() {
                         return;
                     }
-                    if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.track_shell_input(&pane_id, runtime.generation(), &releases);
-                    }
-                    let result = super::pane_input::apply_host_pane_input_events(
-                        runtime, &releases, host_cell,
-                    );
-                    let scrolled = match &result {
-                        Ok(change) => change.is_changed(),
-                        Err(failures) => failures.surface_change().is_changed(),
-                    };
-                    if let Err(failures) = result {
-                        self.report_client_shell_input_failures(client_id, &pane_id, &failures);
-                    }
-                    if scrolled {
-                        self.invalidate_pane_viewers(runtime_pane_id);
-                    }
-                    return;
-                }
-                let interaction = client_pane_input_has_interaction(&events);
-                if interaction {
                     self.promote_client_to_foreground(client_id);
                     // Geometry settlement queues recomputes for this
                     // workspace's viewers directly.
@@ -1563,15 +1534,13 @@ impl HeadlessServer {
                 let Some(runtime) = self.app.pane_runtime(runtime_pane_id) else {
                     return;
                 };
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.track_shell_input(&pane_id, runtime.generation(), &events);
-                }
-                let result =
-                    super::pane_input::apply_host_pane_input_events(runtime, &events, host_cell);
-                let scrolled = match &result {
-                    Ok(change) => change.is_changed(),
-                    Err(failures) => failures.surface_change().is_changed(),
+                let Some(client) = self.clients.get_mut(&client_id) else {
+                    return;
                 };
+                let result = super::pane_input::apply_shell_batch(
+                    runtime, &events, host_cell, client, pane_id, visible,
+                );
+                let scrolled = input_changed(&result);
                 if let Err(failures) = result {
                     self.report_client_shell_input_failures(client_id, &pane_id, &failures);
                 }
@@ -1632,7 +1601,10 @@ impl HeadlessServer {
         let mut changed = self.drain_all_internal_events_with_forwarding();
         changed |= self.sync_pending_terminal_titles();
 
-        let outcome = self.app.handle_api_request_with_render(msg.request);
+        let geometry = self.drive_start_geometry();
+        let outcome = self
+            .app
+            .handle_api_request_with_render(msg.request, geometry);
         changed |= outcome.view_changed;
         shepr_api::send_api_response(&msg.respond_to, &request_id, method, outcome.response);
 
@@ -1692,23 +1664,19 @@ impl HeadlessServer {
     }
 }
 
-fn client_pane_input_releases_press(event: &shepr_protocol::ClientPaneInputEvent) -> bool {
-    matches!(
-        event,
-        shepr_protocol::ClientPaneInputEvent::Key {
-            kind: shepr_protocol::ClientKeyKind::Release,
-            ..
-        } | shepr_protocol::ClientPaneInputEvent::Mouse {
-            kind: shepr_protocol::ClientMouseKind::Up(_),
-            ..
-        }
-    )
+fn input_changed(
+    result: &Result<shepr_mux::workspace::SurfaceChange, super::pane_input::PaneInputFailures>,
+) -> bool {
+    match result {
+        Ok(change) => change.is_changed(),
+        Err(failures) => failures.surface_change().is_changed(),
+    }
 }
 
 fn client_pane_input_has_interaction(events: &[shepr_protocol::ClientPaneInputEvent]) -> bool {
     events
         .iter()
-        .any(|event| !client_pane_input_releases_press(event))
+        .any(|event| !super::clients::releases_press(event))
 }
 
 impl Drop for HeadlessServer {

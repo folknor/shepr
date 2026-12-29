@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::process::Output;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -52,6 +52,14 @@ impl PipeCapture {
     /// Keep the end of both streams. OpenSSH reports a refusal after any
     /// banner or setup warnings, even when those exceed the capture limit.
     pub(crate) fn spawn_tail(reader: impl Read + AsRawFd + Send + 'static, limit: usize) -> Self {
+        Self::spawn(reader, limit, None)
+    }
+
+    fn spawn(
+        reader: impl Read + AsRawFd + Send + 'static,
+        limit: usize,
+        marker: Option<Arc<AtomicBool>>,
+    ) -> Self {
         // Grows with the output: the stdout limit is 1 MiB and most commands
         // print a few lines, so reserving the limit up front would waste it.
         let captured = Arc::new(Mutex::new(VecDeque::new()));
@@ -62,7 +70,15 @@ impl PipeCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let reader = PipeReader::new(reader, Arc::clone(&stop));
         let worker = thread::spawn(move || {
-            let result = read_into(reader, &worker_captured, limit);
+            let result = if let Some(marker) = marker {
+                let mut reader = io::BufReader::with_capacity(SSH_PIPE_READ_BUFFER_BYTES, reader);
+                crate::bridge::discard_remote_output_preamble(&mut reader).and_then(|()| {
+                    marker.store(true, Ordering::Release);
+                    read_into(reader, &worker_captured, limit)
+                })
+            } else {
+                read_into(reader, &worker_captured, limit)
+            };
             drop(done_tx.send(result));
         });
         Self {
@@ -139,11 +155,22 @@ fn read_into(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CommandOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) reached_shell: bool,
+}
+
+/// `reached_shell` is set once this command's output marker arrives. It is the
+/// caller's, so a timeout, which returns no output, keeps that evidence.
 pub(crate) fn wait_with_output_timeout(
     child: std::process::Child,
     mut input: &[u8],
     deadline: Instant,
-) -> io::Result<(io::Result<()>, Output)> {
+    reached_shell: &Arc<AtomicBool>,
+) -> io::Result<(io::Result<()>, CommandOutput)> {
     let mut running = RunningCommand::new(child);
     let stdout = running
         .child
@@ -158,8 +185,12 @@ pub(crate) fn wait_with_output_timeout(
     // Discovery and status responses are small. Drain both pipes to avoid a
     // child blocking, but retain only bounded output from the remote host.
     running.stdout = Some(
-        PipeCapture::spawn_tail(stdout, SSH_STDOUT_CAPTURE_LIMIT)
-            .with_context(running.child.id(), "command stdout"),
+        PipeCapture::spawn(
+            stdout,
+            SSH_STDOUT_CAPTURE_LIMIT,
+            Some(Arc::clone(reached_shell)),
+        )
+        .with_context(running.child.id(), "command stdout"),
     );
     running.stderr = Some(
         PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT)
@@ -178,10 +209,8 @@ pub(crate) fn wait_with_output_timeout(
         // clock-io-ok: every write and child poll shares the spawn deadline.
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "SSH command timed out",
-            ));
+            kill_and_reap(&mut running.child, "SSH command");
+            break None;
         }
         if input.is_empty() {
             stdin = None;
@@ -208,7 +237,7 @@ pub(crate) fn wait_with_output_timeout(
             stdin = None;
         }
         if let Some(status) = running.child.try_wait()? {
-            break status;
+            break Some(status);
         }
         thread::sleep(SSH_CHILD_PROCESS_POLL_INTERVAL.min(remaining));
     };
@@ -221,17 +250,38 @@ pub(crate) fn wait_with_output_timeout(
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("SSH stderr capture missing"))?;
-    let stdout = stdout.finish(PIPE_DRAIN_GRACE)?;
-    let stderr = stderr.finish(PIPE_DRAIN_GRACE)?;
-    let output = Output {
+    // clock-io-ok: inherited descriptors share one drain window after reap.
+    let end = Instant::now() + PIPE_DRAIN_GRACE;
+    let stdout = stdout.finish(PIPE_DRAIN_GRACE);
+    let stderr = stderr.finish(end.saturating_duration_since(Instant::now()));
+    let Some(status) = status else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "SSH command timed out",
+        ));
+    };
+    let reached_shell = reached_shell.load(Ordering::Acquire);
+    let stdout = match stdout {
+        Ok(bytes) => bytes,
+        Err(_) if !status.success() && !reached_shell => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    if status.success() && !reached_shell {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "missing SSH output marker",
+        ));
+    }
+    let output = CommandOutput {
+        reached_shell,
         status,
         stdout,
-        stderr,
+        stderr: stderr?,
     };
     Ok((written, output))
 }
 
-/// Reaps the command and drains capture threads on every incomplete return.
+/// Reaps the command and stops its capture threads on every incomplete return.
 struct RunningCommand {
     child: std::process::Child,
     stdout: Option<PipeCapture>,
@@ -254,11 +304,9 @@ impl Drop for RunningCommand {
     fn drop(&mut self) {
         if self.armed {
             kill_and_reap(&mut self.child, "SSH command");
-            if let Some(stdout) = self.stdout.take() {
-                drop(stdout.finish(PIPE_DRAIN_GRACE));
-            }
-            if let Some(stderr) = self.stderr.take() {
-                drop(stderr.finish(PIPE_DRAIN_GRACE));
+            // Early local errors need no diagnostic. Cancel both readers now.
+            for capture in [&self.stdout, &self.stderr].into_iter().flatten() {
+                capture.stop.store(true, Ordering::Release);
             }
         }
     }
@@ -327,6 +375,52 @@ mod tests {
     }
 
     #[test]
+    fn marker_survives_payload_tail_eviction() {
+        let (reader, mut writer) = io::pipe().expect("pipe");
+        let marker = Arc::new(AtomicBool::new(false));
+        let capture = PipeCapture::spawn(reader, 3, Some(Arc::clone(&marker)));
+        writeln!(
+            writer,
+            "{}",
+            crate::shell_command::REMOTE_OUTPUT_READY_MARKER
+        )
+        .expect("marker");
+        writer.write_all(b"payload").expect("payload");
+        drop(writer);
+        assert_eq!(
+            capture.finish(Duration::from_secs(3)).expect("capture"),
+            b"oad"
+        );
+        assert!(marker.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn timeout_retains_only_the_current_commands_marker() {
+        for marked in [true, false] {
+            let prefix = if marked {
+                crate::shell_command::REMOTE_OUTPUT_READY_MARKER
+            } else {
+                "banner"
+            };
+            let mut command = fixture::command(&[
+                Step::Print(format!("{prefix}\n")),
+                Step::Sleep(Duration::from_secs(10)),
+            ]);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let marker = Arc::new(AtomicBool::new(false));
+            let error = wait_with_output_timeout(
+                command.spawn().expect("fixture"),
+                &[],
+                Instant::now() + Duration::from_secs(1),
+                &marker,
+            )
+            .expect_err("command hangs");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(marker.load(Ordering::Acquire), marked);
+        }
+    }
+
+    #[test]
     fn timeout_kills_the_child_even_when_stdin_is_full() {
         let mut command = fixture::command(&[
             Step::PrintErr("banner".repeat(16000)),
@@ -342,6 +436,7 @@ mod tests {
             command.spawn().expect("test precondition"),
             &vec![b'x'; 2 * 1024 * 1024],
             started + Duration::from_millis(25),
+            &Arc::new(AtomicBool::new(false)),
         )
         .expect_err("test precondition");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -358,7 +453,10 @@ mod tests {
                 sleep: Duration::from_secs(5),
                 held: Held::Stderr,
             },
-            Step::Print("out".into()),
+            Step::Print(format!(
+                "{}\nout",
+                crate::shell_command::REMOTE_OUTPUT_READY_MARKER
+            )),
             Step::PrintErr("err".into()),
         ]);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -370,8 +468,13 @@ mod tests {
         let process_group = libc::pid_t::try_from(child.id()).expect("fixture pid fits");
         let fixture_group = FixtureProcessGroupGuard(process_group);
         let started = Instant::now();
-        let (_, output) = wait_with_output_timeout(child, &[], started + Duration::from_secs(10))
-            .expect("the child itself exits immediately");
+        let (_, output) = wait_with_output_timeout(
+            child,
+            &[],
+            started + Duration::from_secs(10),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .expect("the child itself exits immediately");
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "waited on the background holder: {:?}",

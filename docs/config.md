@@ -8,7 +8,8 @@ shepr reads two TOML files.
 | `server.toml` | `shepr-server` | the pane shell and working directory, session restore, scrollbars and split divider drawing, scrollback |
 
 Every setting is optional. An empty or missing file means that program's
-defaults.
+defaults. Each file must resolve to a regular file of at most 1 MiB.
+A dangling file symlink fails the launch.
 
 ## Where the files live
 
@@ -173,6 +174,9 @@ window keeps the words for review instead of sending them.
 Try it records a private sample between Start trial and Finish trial.
 It shows the recognized wording and match without running any action.
 Going back discards it. This checks wording, not automatic segmentation.
+No two phrases may match the same words, counting up to four repetitions of
+each. A saved phrase that breaks this is ignored. Settings names it, and the
+next change to the speech choices saves the list without it.
 
 The listening switch and Names use `listening` and `names.json`. Other
 speech choices and phrases live together in `speech.json` beside the
@@ -883,6 +887,12 @@ and leaves the conversation on disk. If the session is unknown, Enter
 opens a **New shell** instead. Release servers learn session IDs from
 agent hooks. Dev servers do not install hooks.
 
+At startup a release server checks for each supported agent's config
+directory (the parent of the extension directory for extension loaders).
+A leftover directory still counts. The server skips absent directories
+until its next launch, leaves current integrations alone and attempts to
+repair missing or outdated ones. Installation failures go to the server log.
+
 No program starts in that pane until you choose. The choice is shared
 by all clients and can wait across restarts. While it waits, the pane
 refuses prompts and dictation.
@@ -901,7 +911,7 @@ paths.
 
 | Setting | Type | Default | What it does |
 |---|---|---|---|
-| `headless_cols` | integer | 120 | Width of the virtual terminal used while no client is attached. |
+| `headless_cols` | integer | 120 | Width of the virtual terminal used while no client is attached. A drive start uses it too, unless exactly one client is showing this server. |
 | `headless_rows` | integer | 40 | Height of the virtual terminal used while no client is attached. |
 
 Attached clients always use their own terminal size. Both values must be

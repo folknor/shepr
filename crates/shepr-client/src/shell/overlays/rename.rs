@@ -193,6 +193,16 @@ impl RenameOverlay {
         }
     }
 
+    fn edit(&mut self, key: &TerminalKey) -> OverlayEffect {
+        let edit = self
+            .input
+            .handle_key_with_limit(key, shepr_protocol::MAX_SEARCH_TEXT_BYTES);
+        if edit == shepr_termio::text_editor::EditOutcome::Full {
+            return OverlayEffect::EditorFull;
+        }
+        changed_if(edit.is_handled())
+    }
+
     pub(super) fn on_key(&mut self, key: &TerminalKey) -> OverlayEffect {
         if key.code == KeyCode::Enter {
             return self.save();
@@ -205,7 +215,7 @@ impl RenameOverlay {
             .as_deref()
             .is_some_and(|text| !text.is_empty())
         {
-            return changed_if(self.input.handle_key(key).is_handled());
+            return self.edit(key);
         }
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
             self.input.clear();
@@ -215,7 +225,7 @@ impl RenameOverlay {
             self.input.clear();
             return OverlayEffect::Changed;
         }
-        changed_if(self.input.handle_key(key).is_handled())
+        self.edit(key)
     }
 
     /// A left press anywhere but save and clear closes the prompt, the popup included.
@@ -244,6 +254,9 @@ impl RenameOverlay {
     fn save(&self) -> OverlayEffect {
         // An empty name is sent as none: the server names a workspace after its directory,
         // and clears a pane's custom name, the same as the context menu's Clear.
+        if self.input.len() > shepr_protocol::MAX_SEARCH_TEXT_BYTES {
+            return OverlayEffect::EditorFull;
+        }
         let trimmed = self.input.as_str().trim();
         let label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         OverlayEffect::Command(OverlayCommand::SaveRename {

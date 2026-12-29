@@ -167,6 +167,7 @@ pub(in crate::shell::overlays) enum OverlayEffect {
     Unchanged,
     /// Consumed; the overlay changed and the frame repaints.
     Changed,
+    EditorFull,
     /// Close the overlay and repaint.
     Close,
     /// Shell work; the overlay stays open unless the command closes it.
@@ -526,6 +527,7 @@ impl ClientShellState {
 
     fn apply_overlay_effect(&mut self, effect: OverlayEffect, outcome: &mut ClientShellInput) {
         match effect {
+            OverlayEffect::EditorFull => self.editor_full(outcome),
             OverlayEffect::Unchanged => {}
             OverlayEffect::Changed => outcome.repaint = true,
             OverlayEffect::Close => {

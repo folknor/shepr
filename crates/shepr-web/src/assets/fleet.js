@@ -125,7 +125,7 @@ export function fleet(root, send, record, cancel, review) {
     if (event && view) view.pasteFailed = false;
     editor.readOnly = [...pending.values()].some(x => x.kind === 'paste');
     paste.disabled = !editor.value || editor.readOnly;
-    if (view) {
+    if (view?.draft) {
       if (editor.value) drafts.set(view.draft, editor.value);
       else drafts.delete(view.draft);
     }
@@ -142,10 +142,22 @@ export function fleet(root, send, record, cancel, review) {
   }
   function retain(sent, status) {
     if (sent.kind !== 'dictation') return;
+    reviewCard(view.machine, view.pane, status, sent.text);
+  }
+  function reviewCard(machine, pane, status, text) {
     const card = el('section');
-    card.append(el('b', view.machine + ' / ' + view.pane + ' / ' + status),
-      el('pre', sent.text), button('Discard', () => card.remove()));
+    card.append(el('b', machine + ' / ' + pane + ' / ' + status),
+      el('pre', text), button('Discard', () => card.remove()));
     document.getElementById('pane-review').append(card);
+  }
+  function recoverDrafts(matches) {
+    for (const [id, text] of drafts) {
+      const [machine, boot, pane, runtime] = JSON.parse(id);
+      if (matches(machine, pane, id)) {
+        reviewCard(machine, pane, 'Old draft / ' + boot + ' / runtime ' + runtime, text);
+        drafts.delete(id);
+      }
+    }
   }
   function abandonInputs() {
     const unknown = pending.size > 0;
@@ -297,9 +309,9 @@ export function fleet(root, send, record, cancel, review) {
       warning.textContent = 'Pane unavailable. Check the fleet.';
       return false;
     }
-    view = {id:++serial, machine, pane:pane_id, take:0, verified:!link, draft:JSON.stringify([machine, m.boot, pane_id])};
+    view = {id:++serial, machine, pane:pane_id, take:0, verified:!link, boot:m.boot};
     caption.replaceChildren(el('b',machine), el('small',pane_id));
-    editor.value = drafts.get(view.draft) || '';
+    editor.value = '';
     editor.oninput();
     atEnd = true;
     view.openTimer = deadline('Pane request');
@@ -379,7 +391,19 @@ export function fleet(root, send, record, cancel, review) {
         screen.scrollTop = screen.scrollHeight;
         break;
       case 'text': {
+        if (!msg.runtime) return;
         clearTimeout(view.openTimer);
+        const key = JSON.stringify([view.machine, view.boot, view.pane, msg.runtime]);
+        if (!view.hasText) {
+          recoverDrafts((machine, pane, id) => machine === view.machine && pane === view.pane && id !== key);
+          view.draft = key;
+          editor.value = drafts.get(key) || '';
+          editor.oninput();
+        } else if (view.draft !== key) {
+          close();
+          warning.textContent = 'Pane restarted. Open it again.';
+          return;
+        }
         view.hasText = true;
         displayText(msg.text);
         if (!view.takeTimer) take.disabled = false;
@@ -412,6 +436,7 @@ export function fleet(root, send, record, cancel, review) {
   });
   return {
     receive, open,
+    recover: () => recoverDrafts(() => true),
     connections: () => new Map(machines.map(m => [m.label, {boot:m.boot, connection:m.connection}])),
     show() { if (view && !view.verified) close(); visible = true; renderList(); },
     hide() { visible = false; close(); },

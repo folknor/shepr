@@ -908,42 +908,7 @@ mod tests {
 
     #[test]
     fn competing_overflows_report_the_first_budget_once() {
-        use tracing::span::{Attributes, Id, Record};
-
-        #[derive(Default)]
-        struct Fields(String);
-
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!(" {}={value:?}", field.name()));
-            }
-        }
-
-        struct Capture(Arc<Mutex<Vec<String>>>);
-
-        impl tracing::Subscriber for Capture {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-
-            fn new_span(&self, _: &Attributes<'_>) -> Id {
-                Id::from_u64(1)
-            }
-
-            fn record(&self, _: &Id, _: &Record<'_>) {}
-
-            fn record_follows_from(&self, _: &Id, _: &Id) {}
-
-            fn event(&self, event: &tracing::Event<'_>) {
-                let mut fields = Fields::default();
-                event.record(&mut fields);
-                self.0.lock().expect("capture").push(fields.0);
-            }
-
-            fn enter(&self, _: &Id) {}
-
-            fn exit(&self, _: &Id) {}
-        }
+        use crate::server::log_capture::Capture;
 
         let queue = OutboxQueue::build(
             Some(ClientId::test_new(42)),

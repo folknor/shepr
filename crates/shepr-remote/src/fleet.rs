@@ -57,7 +57,7 @@ impl DriveReceiver {
             .sh_output_within(&script, wait + crate::limits::SSH_COMMAND_TIMEOUT)?;
         if !output.status.success() {
             // Shell diagnostics may contain parts of the request.
-            let error = command_failed("remote drive command failed", &output, true);
+            let error = command_failed("remote drive command failed", &output);
             if shepr_launch::EndpointFailure::from_error(&error).requires_authentication() {
                 return Err(io::Error::other(shepr_launch::EndpointFailure::ssh(
                     shepr_launch::SshFailureClass::Authentication,
@@ -96,12 +96,14 @@ pub fn stop_machine(
     paths: &shepr_paths::AppPaths,
     machine: &MachineConfig,
 ) -> io::Result<StopOutcome> {
-    let ssh = fleet_ssh(paths, machine)?;
+    let mut ssh = fleet_ssh(paths, machine)?;
     let (executable, overview) = read_status(&ssh)?;
     let boot_id = match stop_plan(&overview.server.state)? {
         StopPlan::Nothing => return Ok(StopOutcome::NoServer),
         StopPlan::Stop(boot_id) => boot_id,
     };
+    // clock-io-ok: fleet stop grants a fresh stop window after status.
+    ssh.set_attempt_deadline(Instant::now() + crate::limits::REMOTE_STOP_SSH_TIMEOUT);
     stop_remote_server_with_ssh(&ssh, &executable, &boot_id)
 }
 
@@ -181,11 +183,7 @@ fn overview_of(ssh: &RemoteSsh, candidate: &RemoteExecutable) -> io::Result<Stat
         } else {
             "remote shepr status failed"
         };
-        return Err(command_failed(
-            context,
-            &output,
-            ssh.has_established_session(),
-        ));
+        return Err(command_failed(context, &output));
     }
     parse_overview(&String::from_utf8_lossy(&output.stdout))
 }

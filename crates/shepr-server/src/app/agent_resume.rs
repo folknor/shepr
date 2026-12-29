@@ -70,7 +70,6 @@ impl App {
             public_pane_id = %public_id,
             pane = %pane_id,
             agent = plan.agent().label(),
-            command = %resume_command,
             "dispatching saved agent resume; command delivery does not confirm the agent resumed"
         );
         let runtime = match self.launch_agent_resume_pane(

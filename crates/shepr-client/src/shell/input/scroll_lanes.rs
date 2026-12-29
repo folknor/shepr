@@ -10,6 +10,7 @@ pub(in crate::shell) struct ScrollLanes(HashMap<PublicPaneId, ScrollLane>);
 struct ScrollLane {
     /// The offset the user last asked for, until a surface shows it.
     target: Option<usize>,
+    corrected: bool,
     /// Absolute identity survives output moving the bottom between answer and surface.
     top: Option<shepr_term::AbsRow>,
     flight: Option<ScrollFlight>,
@@ -32,6 +33,7 @@ impl ScrollLanes {
     /// Records `offset` as the target; queues it (latest wins) behind a flight.
     pub(super) fn want(&mut self, pane: &PublicPaneId, offset: usize) -> ScrollWant {
         let lane = self.0.entry(*pane).or_default();
+        lane.corrected = false;
         lane.target = Some(offset);
         lane.top = None;
         if let Some(flight) = lane.flight.as_mut() {
@@ -49,6 +51,7 @@ impl ScrollLanes {
             pane,
             ScrollLane {
                 target: Some(offset),
+                corrected: self.0.get(&pane).is_some_and(|lane| lane.corrected),
                 top,
                 flight: Some(ScrollFlight {
                     ticket: flight,
@@ -76,23 +79,28 @@ impl ScrollLanes {
             return ScrollAnswer::Stale;
         }
         let queued = lane.flight.take().and_then(|f| f.queued);
-        if queued.is_none()
-            && lane.target.is_some()
+        if let Some(offset) = queued {
+            let next = match (lane.top, confirmed) {
+                (Some(top), Some(metrics)) => metrics.with_top(top).offset_from_bottom,
+                _ => offset,
+            };
+            return ScrollAnswer::Next(Some(next));
+        }
+        if lane.target.is_some()
             && let Some(confirmed) = confirmed
         {
             if let Some(top) = lane.top {
-                let top = top.clamp(
-                    confirmed.history_origin,
-                    confirmed.with_offset(0).viewport_top_row(),
-                );
-                let offset = confirmed.max_offset_from_bottom.saturating_sub(
-                    usize::try_from(top.0.saturating_sub(confirmed.history_origin.0))
-                        .unwrap_or(usize::MAX),
-                );
-                lane.top = Some(top);
-                lane.target = Some(offset);
-                if confirmed.viewport_top_row() != top {
-                    return ScrollAnswer::Next(Some(offset));
+                let desired = confirmed.with_top(top);
+                lane.top = Some(desired.viewport_top_row());
+                lane.target = Some(desired.offset_from_bottom);
+                if confirmed.viewport_top_row() != desired.viewport_top_row() {
+                    if lane.corrected {
+                        // Accept the server's position after one miss on the correction.
+                        self.0.remove(pane);
+                        return ScrollAnswer::Next(None);
+                    }
+                    lane.corrected = true;
+                    return ScrollAnswer::Next(Some(desired.offset_from_bottom));
                 }
             } else {
                 lane.target = Some(confirmed.offset_from_bottom);
@@ -100,10 +108,10 @@ impl ScrollLanes {
                     (confirmed.offset_from_bottom != 0).then(|| confirmed.viewport_top_row());
             }
         }
-        if lane.target.is_none() && queued.is_none() {
+        if lane.target.is_none() {
             self.0.remove(pane);
         }
-        ScrollAnswer::Next(queued)
+        ScrollAnswer::Next(None)
     }
     /// Removes the whole lane (target, flight and queued offset) when `flight` is its
     /// flight. Returns whether it was.
@@ -140,9 +148,6 @@ impl ScrollLanes {
     }
     /// The absolute requested top, clamped to retained history when it is shown.
     /// An unanswered live-bottom request has no absolute top.
-    pub(in crate::shell) fn top(&self, pane: &PublicPaneId) -> Option<shepr_term::AbsRow> {
-        self.0.get(pane).and_then(|lane| lane.top)
-    }
     /// Pins a caller's absolute destination, so an answer that output moved off it gets
     /// a rebased correction. Copy-mode restore pins the row that was at the top when a
     /// scrolled-back pane entered copy mode.
@@ -166,13 +171,7 @@ impl ScrollLanes {
                     metrics.offset_from_bottom == target.min(metrics.max_offset_from_bottom)
                 })
             },
-            |top| {
-                metrics.viewport_top_row()
-                    == top.clamp(
-                        metrics.history_origin,
-                        metrics.with_offset(0).viewport_top_row(),
-                    )
-            },
+            |top| metrics.viewport_top_row() == metrics.with_top(top).viewport_top_row(),
         );
         if shown {
             lane.target = None;
@@ -222,6 +221,9 @@ impl ScrollLanes {
     }
     pub(in crate::shell) fn is_idle(&self) -> bool {
         self.0.is_empty()
+    }
+    fn top(&self, pane: &PublicPaneId) -> Option<shepr_term::AbsRow> {
+        self.0.get(pane).and_then(|lane| lane.top)
     }
 }
 #[cfg(test)]
@@ -325,6 +327,44 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_during_correction_has_its_own_correction_budget() {
+        let mut s = flying();
+        s.requested(&pane(), metrics(0, 10));
+        assert_eq!(
+            s.answered(&pane(), Ticket::fixture(1), Some(metrics(3, 14))),
+            ScrollAnswer::Next(Some(7)),
+        );
+        s.sent(pane(), Ticket::fixture(2), 7);
+        s.want(&pane(), 4);
+        s.requested(&pane(), metrics(7, 14));
+        assert_eq!(
+            s.answered(&pane(), Ticket::fixture(2), Some(metrics(7, 15))),
+            ScrollAnswer::Next(Some(5)),
+        );
+        s.sent(pane(), Ticket::fixture(3), 5);
+        assert_eq!(
+            s.answered(&pane(), Ticket::fixture(3), Some(metrics(5, 16))),
+            ScrollAnswer::Next(Some(6)),
+        );
+    }
+
+    #[test]
+    fn correction_stops_after_a_second_miss() {
+        let mut s = flying();
+        s.requested(&pane(), metrics(0, 10));
+        assert_eq!(
+            s.answered(&pane(), Ticket::fixture(1), Some(metrics(3, 14))),
+            ScrollAnswer::Next(Some(7)),
+        );
+        s.sent(pane(), Ticket::fixture(2), 7);
+        assert_eq!(
+            s.answered(&pane(), Ticket::fixture(2), Some(metrics(7, 15))),
+            ScrollAnswer::Next(None),
+        );
+        assert!(s.is_idle());
+    }
+
+    #[test]
     fn output_before_the_answer_rebases_a_stale_offset_to_the_requested_top() {
         let mut s = ScrollLanes::default();
         s.want(&pane(), 3);
@@ -379,10 +419,10 @@ mod tests {
         assert!(s.target(&pane()).is_none());
         assert_eq!(
             s.answered(&pane(), Ticket::fixture(1), Some(metrics(7, 14))),
-            ScrollAnswer::Next(Some(7)),
+            ScrollAnswer::Next(Some(11)),
         );
         assert_eq!(s.top(&pane()), Some(shepr_term::AbsRow(3)));
-        // Dispatch rebases row 3 to offset 11 in the answer's newer history.
+        // The lane rebased row 3 to offset 11 in the answer's newer history.
         s.sent(pane(), Ticket::fixture(2), 11);
         s.shown(&pane(), metrics(7, 14));
         assert_eq!(s.target(&pane()), Some(11));

@@ -321,7 +321,7 @@ impl App {
                 DefaultWorkspace::Created
             }
             Err(err) => {
-                shepr_platform::structured_log!(ERROR, event = workspace.create, outcome = Error, error = %err, cwd = %cwd.as_path().display(), "failed to create default workspace");
+                shepr_platform::structured_log!(ERROR, event = workspace.create, outcome = Error, error = %err, "failed to create default workspace");
                 DefaultWorkspace::Failed
             }
         }

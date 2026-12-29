@@ -152,14 +152,7 @@ impl App {
             ));
         };
         self.install_runtime(outcome.root_pane, runtime);
-        crate::logging::workspace_created(
-            &outcome.workspace_id,
-            public_id,
-            initial_cwd,
-            self.state
-                .workspace(&outcome.workspace_id)
-                .map_or("", |ws| ws.name()),
-        );
+        crate::logging::workspace_created(&outcome.workspace_id, public_id);
         Ok(outcome)
     }
 
