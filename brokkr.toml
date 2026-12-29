@@ -797,6 +797,7 @@ stage = "pre-clippy"
 # the run, before any test starts.
 [[script_check]]
 name = "skip-after-scopes"
+needs_lock = false
 command = "python3 scripts/check_skip_after_scopes.py"
 expect = "skip_after scopes ok"
 match = "last-line"
@@ -828,6 +829,7 @@ stage = "pre-clippy"
 
 [[script_check]]
 name = "structured-logs"
+needs_lock = false
 command = "python3 scripts/check_structured_logs.py"
 expect = "structured logs ok"
 match = "last-line"
@@ -846,6 +848,7 @@ stage = "pre-clippy"
 # finds them by name.
 [[script_check]]
 name = "dead-test-helpers"
+needs_lock = false
 command = "python3 scripts/check_dead_test_helpers.py"
 expect = "dead test helpers ok"
 match = "last-line"
