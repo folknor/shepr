@@ -1,5 +1,22 @@
 // The server binds a view to one connection and one runtime. A new socket,
 // selecting another pane, and hiding the page all release takeover.
+const capacity = __INPUT_LIMIT__;
+const namedKeys = new Set(__NAMED_KEYS__);
+const scalar = value => typeof value === 'string' && /^[^\p{Cc}\p{Cs}]$/u.test(value);
+
+// The phone allows one second for a round trip through the web observer.
+export function lookup(id, text, send, apply) {
+  let timer;
+  function deliver(words) {
+    clearTimeout(timer);
+    apply(words ?? text);
+  }
+  return {id, text, deliver, start() {
+    timer = setTimeout(() => deliver(text), 1000);
+    if (!send({id, text})) deliver(text);
+  }};
+}
+
 export function fleet(root, send, record, cancel, review) {
   let machines = [], visible = false, blocked = false, serial = 0;
   let unavailable = "";
@@ -104,20 +121,20 @@ export function fleet(root, send, record, cancel, review) {
   }
   keys.append(ctrl);
   for (const [label, name] of [['Esc','Escape'], ['Tab','Tab'], ['\u2190','ArrowLeft'],
-    ['\u2191','ArrowUp'], ['\u2193','ArrowDown'], ['\u2192','ArrowRight'], ['Del','Backspace'], ['Enter','Enter']]) {
+    ['\u2191','ArrowUp'], ['\u2193','ArrowDown'], ['\u2192','ArrowRight'], ['Backspace','Backspace'], ['Enter','Enter']]) {
     const b = button(label, () => key(name));
     if (name.startsWith('Arrow') || name === 'Backspace') b.setAttribute('aria-label', name);
     keys.append(b);
   }
   editor.addEventListener('beforeinput', event => {
-    if (ctrlPressed() && event.data?.length === 1 && event.cancelable) {
+    if (ctrlPressed() && scalar(event.data) && event.cancelable) {
       event.preventDefault();
       key(event.data);
     }
   });
   screen.onkeydown = event => {
     if (!active || event.metaKey || event.isComposing ||
-        ['Control','Alt','Shift'].includes(event.key)) return;
+        (!namedKeys.has(event.key) && !scalar(event.key))) return;
     event.preventDefault();
     key(event.key, {shift:event.shiftKey, ctrl:event.ctrlKey, alt:event.altKey});
   };
@@ -126,7 +143,13 @@ export function fleet(root, send, record, cancel, review) {
     editor.readOnly = [...pending.values()].some(x => x.kind === 'paste');
     paste.disabled = !editor.value || editor.readOnly;
     if (view?.draft) {
-      if (editor.value) drafts.set(view.draft, editor.value);
+      if (editor.value) {
+        if (!drafts.has(view.draft) && drafts.size >= 20) {
+          const oldest = drafts.keys().next().value;
+          recoverDrafts((machine, pane, id) => id === oldest);
+        }
+        drafts.set(view.draft, editor.value);
+      }
       else drafts.delete(view.draft);
     }
   };
@@ -174,6 +197,14 @@ export function fleet(root, send, record, cancel, review) {
     // retrying Paste starts a fresh attempt.
     const enter = kind === 'key' && fields.key === 'Enter';
     if (enter && view?.pasteFailed) return;
+    let used = pending.size;
+    for (const sent of pending.values()) used += sent.held.length;
+    if (used >= capacity) {
+      if (kind === 'paste' && view) view.pasteFailed = true;
+      if (kind === 'dictation') review(fields.text);
+      notice.textContent = 'Input queue full. Input not sent.';
+      return;
+    }
     if (kind === 'paste' && view) view.pasteFailed = false;
     // Hold Enter until its Paste has reached the queue. Disabling the key
     // instead would lose the common quick Paste, Enter. Keys after a held
@@ -217,10 +248,9 @@ export function fleet(root, send, record, cancel, review) {
         editor.oninput();
       } else input('dictation', {text:words});
     }
-    correction = {id, deliver, text};
+    correction = lookup(id, text, fields => post('names', fields), deliver);
     microphone.disabled = true;
-    post('names', {id, text});
-    setTimeout(() => deliver(text), 1000);
+    correction.start();
   }
   function release() {
     clearTimeout(view?.takeTimer);

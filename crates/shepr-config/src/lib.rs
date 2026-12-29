@@ -226,6 +226,34 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/config.md"),
         )
         .expect("read docs/config.md");
+        let effort_row = docs
+            .lines()
+            .find(|line| line.starts_with("| `master_effort`"))
+            .expect("documented Master effort");
+        let levels = effort_row.split('"').skip(1).step_by(2).collect::<Vec<_>>();
+        assert_eq!(levels, super::model::MASTER_EFFORTS);
+        let shell_section = docs
+            .split_once("**`default_shell`**")
+            .expect("documented pane shells")
+            .1
+            .split_once("Agent resume")
+            .expect("shell rationale")
+            .0;
+        let names = shell_section
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .skip(1)
+            .collect::<Vec<_>>();
+        assert_eq!(names, shepr_platform::POSIX_SHELL_NAMES);
+        let template = DEFAULT_SERVER_CONFIG.replace("\n# ", " ");
+        for allowed in [
+            super::model::MASTER_EFFORTS,
+            shepr_platform::POSIX_SHELL_NAMES,
+        ] {
+            let (last, rest) = allowed.split_last().expect("nonempty choices");
+            assert!(template.contains(&format!("{} or {last}", rest.join(", "))));
+        }
         for line in docs.lines() {
             let line = line.trim();
             if line == "# server.toml" {

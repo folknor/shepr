@@ -5,12 +5,14 @@ use shepr_protocol::PublicPaneId;
 use super::detection::DetectionExplanation;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SuccessResponse {
     pub id: String,
     pub result: ResponseResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorResponse {
     /// Absent when a refused or malformed request supplied no unambiguous text ID.
     /// An empty string is a caller-supplied ID and remains `Some`.

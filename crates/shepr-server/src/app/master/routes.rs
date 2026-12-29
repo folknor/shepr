@@ -114,7 +114,7 @@ impl Routes {
     fn checked(&self) -> io::Result<Mapping> {
         let mapping = current()?;
         if self.mapping.get_or_init(|| mapping.clone()) != &mapping {
-            return Err(io::Error::other(
+            return Err(super::failure(
                 "machine mapping changed, give a new order to check the destination",
             ));
         }

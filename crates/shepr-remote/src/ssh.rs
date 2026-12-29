@@ -91,52 +91,31 @@ struct ManagedSshConfig {
 
 struct ManagedSshConfigDirectory {
     path: PathBuf,
-    // Declared after `path` and dropped after `Drop::drop` has removed the directory,
-    // so the exit sweep only ever sees directories that still exist.
     _teardown: TeardownRegistration,
 }
 
 impl ManagedSshConfigDirectory {
-    fn new(path: PathBuf) -> Self {
-        let teardown = SSH_TEARDOWN.register(TeardownResource::Directory(path.clone()));
-        Self {
+    fn new(path: PathBuf) -> io::Result<Self> {
+        let teardown = SSH_TEARDOWN.register(directory_teardown(path.clone()))?;
+        Ok(Self {
             path,
             _teardown: teardown,
-        }
+        })
     }
 }
 
-impl Drop for ManagedSshConfigDirectory {
-    fn drop(&mut self) {
-        remove_managed_config_directory(&self.path);
-    }
-}
+/// Cleanup owed by an owner or by the process exit, whichever takes it first.
+type Teardown = Box<dyn FnOnce() + Send>;
 
-/// Removes a temporary ssh config directory. Absent is already removed: the
-/// exit sweep and an owner still dropping can both reach the same directory.
-/// Any other failure leaves the directory in the runtime directory, which is
-/// logged with its path; dead-owner sweeps retry conservative cleanup.
-fn remove_managed_config_directory(path: &Path) {
-    release_remote_ssh_config_dir(path);
-}
-
-/// Temporary SSH config directories awaiting owner or process-exit cleanup.
-pub(crate) enum TeardownResource {
-    Directory(PathBuf),
-}
-
-impl TeardownResource {
-    fn remove(&self) {
-        match self {
-            Self::Directory(path) => remove_managed_config_directory(path),
-        }
-    }
+fn directory_teardown(path: PathBuf) -> Teardown {
+    Box::new(move || release_remote_ssh_config_dir(&path))
 }
 
 /// Tracks temporary SSH config directories until their owners release them,
 /// so client finalization can clean up resources whose owners outlive the loop.
 pub(crate) struct TeardownRegistry {
-    pending: std::sync::Mutex<Vec<(u64, TeardownResource)>>,
+    pending: std::sync::Mutex<Vec<(u64, Option<Teardown>)>>,
+    closed: std::sync::atomic::AtomicBool,
     changed: std::sync::Condvar,
     next_id: std::sync::atomic::AtomicU64,
 }
@@ -154,21 +133,28 @@ impl TeardownRegistry {
     const fn new() -> Self {
         Self {
             pending: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::atomic::AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(u64, TeardownResource)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(u64, Option<Teardown>)>> {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn register(&'static self, resource: TeardownResource) -> TeardownRegistration {
+    fn register(&'static self, teardown: Teardown) -> io::Result<TeardownRegistration> {
+        let mut pending = self.lock();
+        if self.closed.load(Ordering::Relaxed) {
+            drop(pending);
+            teardown();
+            return Err(io::Error::other("SSH cleanup has started"));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().push((id, resource));
-        TeardownRegistration { registry: self, id }
+        pending.push((id, Some(teardown)));
+        Ok(TeardownRegistration { registry: self, id })
     }
 
     /// Gives owners that are already dropping up to `grace` to finish, then
@@ -177,6 +163,7 @@ impl TeardownRegistry {
         // clock-io-ok: the grace covers owners dropping on other threads.
         let deadline = Instant::now() + grace;
         let mut pending = self.lock();
+        self.closed.store(true, Ordering::Relaxed);
         while !pending.is_empty() {
             // clock-io-ok: condvar waits consume the grace period.
             let now = Instant::now();
@@ -188,8 +175,10 @@ impl TeardownRegistry {
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
-        for (_, resource) in pending.drain(..) {
-            resource.remove();
+        let remaining = std::mem::take(&mut *pending);
+        drop(pending);
+        for teardown in remaining.into_iter().filter_map(|(_, teardown)| teardown) {
+            teardown();
         }
     }
 }
@@ -201,6 +190,16 @@ pub(crate) struct TeardownRegistration {
 
 impl Drop for TeardownRegistration {
     fn drop(&mut self) {
+        let mut pending = self.registry.lock();
+        // An empty slot keeps the grace wait active during owner IO.
+        let Some((_, teardown)) = pending.iter_mut().find(|(id, _)| *id == self.id) else {
+            return;
+        };
+        let teardown = teardown.take();
+        drop(pending);
+        if let Some(teardown) = teardown {
+            teardown();
+        }
         let mut pending = self.registry.lock();
         pending.retain(|(id, _)| *id != self.id);
         drop(pending);
@@ -590,7 +589,7 @@ fn write_managed_ssh_config_at(
 ) -> io::Result<ManagedSshConfig> {
     let dir = ManagedSshConfigDirectory::new(
         create_remote_ssh_config_dir(runtime_dir).map_err(ssh_runtime_error)?,
-    );
+    )?;
     let path = remote_ssh_config_file_path(&dir.path);
     let mut contents = String::new();
     for include in MANAGED_SSH_CONFIG_INCLUDES {

@@ -18,10 +18,18 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WEB-064 - A decided proposal still says where it ends
+## WEB-025 - A full outgoing queue still ends the phone's connection
 
-After Approve or Deny on the phone, the line "End of proposal" stays on the card
-in the history although its buttons are gone. Seen in the browser scenarios.
+Admission is now separate for Master and fleet requests, with refusals shown.
+What remains: work shares one outgoing queue, and when it is full the socket is
+dropped, on a ping too. Outgoing saturation and audio overload have no browser
+or socket test.
+
+## WEB-026 - Name lookup fallbacks on the phone lack browser coverage
+
+Host and pane lookups have their own slots and always get an answer. What
+remains: no browser scenario covers a lookup that times out, a move to another
+pane during one, or a negative answer.
 
 ## WEB-061 - Phone dictation safeguards lack browser coverage outside Master orders
 
@@ -97,42 +105,6 @@ Use a web-only, tagged inbound enum with strict per-operation payloads and expli
   explicit opening state resolved by a matching text response, with a final
   view identity check. Test selection and manual navigation during opening.
 
-## WEB-024 - Browser drafts and pending input have no limit
-
-**Hygiene hunt, web-chat.**
-
-- fleet.js drafts has no size or lifetime bound beyond the page. pending and
-  its timers have a 10 s lifetime but no admission count. fleet.rs caps
-  pending at 20 after transport. The browser can enqueue many keys before
-  refusals arrive. Add client admission tied to the advertised capacity and
-  a bounded draft policy with explicit recovery before eviction. Test a long
-  sequence of removed panes and delayed input replies.
-
-## WEB-025 - One queue size and overload answer serves unrelated work
-
-**Hygiene hunt, web-chat.**
-
-- main.rs uses `OUTBOX` for both outgoing messages and inbound fleet actions,
-  a literal 1 for Master commands, and different overload responses for each
-  queue. A full Master or ping queue closes the connection, a fleet overflow
-  reports an error for the whole view (including name lookups), and audio
-  overload disconnects everything. A full queue on pane names can therefore
-  end takeover instead of using the words as heard. Split admission and
-  response budgets by operation, reserve control capacity and test each
-  saturation case. Keep incomplete recordings ineligible for finalization.
-
-## WEB-026 - Phone name lookups share one slot and drop misses
-
-**Hygiene hunt, web-chat.**
-
-- fleet.rs names and Browser::command share a single lookup slot for pane
-  and host. An invalid id is checked after dispatch, failed sends and
-  non-Match results produce no reply. Both app.js and fleet.js implement
-  their own correction token, timeout of 1000 ms and fallback. GUI NAME_WAIT
-  is 400 ms. Centralize the browser state machine, explicitly settle misses,
-  keep late replies harmless, document the separate phone budget and test
-  replacement, navigation, timeout and negative replies.
-
 ## WEB-027 - The phone shows machine labels meant for other clients
 
 **Hygiene hunt, web-chat.**
@@ -144,17 +116,6 @@ Use a web-only, tagged inbound enum with strict per-operation payloads and expli
   workspace from p.id.split(':'). Pass presentation labels and stable state
   kinds from the shared client, provide the fallback workspace there and
   test disconnected, unavailable-login, mismatched-build and unknown states.
-
-## WEB-028 - The phone and server disagree on supported keys
-
-**Hygiene hunt, web-chat.**
-
-- fleet.js screen.onkeydown consumes nearly every key before fleet.rs input
-  decides what it supports. Unsupported named keys turn into "Input not
-  queued". The soft Ctrl path tests one UTF-16 unit while Rust accepts one
-  scalar and the key row calls Backspace "Del". Share a supported-key table
-  with browser prevention logic and test unsupported, supplementary and
-  editing keys. Keep ordinary Paste and Dictation separate as they are now.
 
 ## WEB-029 - The audio packet format is defined twice and assumes the rate
 

@@ -31,7 +31,7 @@ pub(super) fn setup_terminal(
 ) -> io::Result<(TerminalGuard, HostTerminalWriter)> {
     let output_writer = HostTerminalWriter::from_stdout()?;
     let host_modes = HostModes::new(mouse_capture);
-    // Built before raw mode so a failure anywhere below still restores through Drop. Raw mode
+    // Drop handles setup failures once raw mode has succeeded. Raw mode
     // goes through crossterm; screen and mode writes use this writer directly rather than
     // `ratatui::init`, whose own panic hook would restore through `io::stdout()`.
     let mut terminal_guard = TerminalGuard {
@@ -39,15 +39,16 @@ pub(super) fn setup_terminal(
         buffered_host_input: Vec::new(),
         host_modes: host_modes.clone(),
         output_writer: output_writer.clone(),
-        restored: false,
+        restored: true,
         restore_state: restore_terminal_state,
     };
     // The runtime policy can retry a mode change while the event loop is live. Startup must
     // abort if raw mode, the alternate screen, or required input modes cannot be established;
     // the armed guard restores any setup changes that reached the host.
     crossterm::terminal::enable_raw_mode()?;
+    terminal_guard.restored = false;
     let mut output = output_writer.clone();
-    write_dec_mode(&mut output, shepr_term::DecMode::AlternateScreen, true)?;
+    host_modes.enter_screen(&mut output)?;
     // Seed the blitter's numeric cursor-shape cache with the host's default.
     output.write_all(shepr_termio::host_term::modes::HOST_CURSOR_SHAPE_DEFAULT_SEQUENCE)?;
     output.flush()?;
@@ -106,6 +107,25 @@ impl io::Write for HostTerminalWriter {
     fn flush(&mut self) -> io::Result<()> {
         let mut file = self.0.as_ref();
         file.flush()
+    }
+}
+
+/// The keyboard encoder commits its state after flushing. Distinguish an
+/// untouched host from an uncertain update without decoding its byte stream.
+struct KeyboardWrite<'a, W> {
+    output: &'a mut W,
+    started: bool,
+}
+
+impl<W: io::Write> io::Write for KeyboardWrite<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.output.write(bytes)?;
+        self.started |= count != 0;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
     }
 }
 
@@ -228,7 +248,18 @@ pub(super) fn write_terminal_restore_postlude(writer: &mut impl io::Write) -> io
     writer.flush()
 }
 
-/// Sets or resets one DEC private mode with a single write, then flushes.
+/// A complete control sequence can take effect even if the following flush fails.
+/// A short prefix cannot execute its final byte. Keep stack ownership across flush errors.
+fn acquire_sequence(
+    writer: &mut impl io::Write,
+    sequence: &[u8],
+    acquired: &AtomicBool,
+) -> io::Result<()> {
+    writer.write_all(sequence)?;
+    acquired.store(true, Ordering::Release);
+    writer.flush()
+}
+
 fn write_dec_mode(
     writer: &mut impl io::Write,
     mode: shepr_term::DecMode,
@@ -477,6 +508,7 @@ struct HostModesInner {
     state: Mutex<HostModesState>,
     restore_state: AtomicU8,
     window_title_written: AtomicBool,
+    screen: AtomicBool,
     title_stack_pushed: AtomicBool,
 }
 
@@ -501,6 +533,7 @@ impl HostModes {
                 }),
                 restore_state: AtomicU8::new(0),
                 window_title_written: AtomicBool::new(false),
+                screen: AtomicBool::new(false),
                 title_stack_pushed: AtomicBool::new(false),
             }),
         }
@@ -513,6 +546,12 @@ impl HostModes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn enter_screen(&self, writer: &mut impl io::Write) -> io::Result<()> {
+        let sequence =
+            shepr_term::seq::DecModeSequence::new(shepr_term::DecMode::AlternateScreen, true);
+        acquire_sequence(writer, sequence.as_bytes(), &self.inner.screen)
+    }
+
     fn record_keyboard_restore_state(&self, restore: KeyboardRestore) {
         self.inner
             .restore_state
@@ -521,10 +560,31 @@ impl HostModes {
             });
     }
 
-    fn record_keyboard_entry(&self) {
-        self.inner
-            .restore_state
-            .fetch_or(HostRestoreFlag::KittyKeyboardEntry.bit(), Ordering::AcqRel);
+    fn keyboard_write<W: io::Write>(
+        &self,
+        writer: &mut W,
+        pending: KeyboardRestore,
+        apply: impl FnOnce(&mut KeyboardWrite<'_, W>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let previous = HostRestoreMask(self.inner.restore_state.load(Ordering::Acquire));
+        self.record_keyboard_restore_state(KeyboardRestore {
+            kitty_entry: previous.contains(HostRestoreFlag::KittyKeyboardEntry)
+                || pending.kitty_entry,
+            modify_other_keys: previous.contains(HostRestoreFlag::ModifyOtherKeys)
+                || pending.modify_other_keys,
+        });
+        let mut output = KeyboardWrite {
+            output: writer,
+            started: false,
+        };
+        let result = apply(&mut output);
+        if result.is_err() && !output.started {
+            self.record_keyboard_restore_state(KeyboardRestore {
+                kitty_entry: previous.contains(HostRestoreFlag::KittyKeyboardEntry),
+                modify_other_keys: previous.contains(HostRestoreFlag::ModifyOtherKeys),
+            });
+        }
+        result
     }
 
     fn record_restore_flag(&self, flag: HostRestoreFlag) {
@@ -642,19 +702,13 @@ impl HostModes {
         update: HostKeyboardUpdate,
     ) -> io::Result<()> {
         let mut state = self.state();
-        // The restore mask is raised before the write and narrowed only when it
-        // succeeds (the report-all paths raise it and never narrow it), so a
-        // write that fails part way leaves it a superset of what shepr owns. The keyboard state
-        // helper does not update its own record on failure; restoration reads this mask, never
-        // that record. A transient mode write can be retried, while a permanent one ends the
-        // session, so either path restores every mode the write may have reached.
+        // A partial replacement can contain both a pop and a push. Only the
+        // encoder knows their boundaries. Keep the conservative mask on an
+        // uncertain write, and narrow it after a confirmed update.
         let pending = update.restore_state(&state.keyboard);
-        self.record_keyboard_restore_state(KeyboardRestore {
-            kitty_entry: state.keyboard.has_kitty_keyboard_entry() || pending.kitty_entry,
-            modify_other_keys: state.keyboard.modify_other_keys_active()
-                || pending.modify_other_keys,
+        let result = self.keyboard_write(writer, pending, |output| {
+            update.apply(output, &mut state.keyboard)
         });
-        let result = update.apply(writer, &mut state.keyboard);
         if result.is_ok() {
             self.record_keyboard_restore_state(KeyboardRestore {
                 kitty_entry: state.keyboard.has_kitty_keyboard_entry(),
@@ -692,12 +746,17 @@ impl HostModes {
         }
         // Report-all replaces the client's current entry. The helper tracks
         // whether that entry exists, so its first use never pops an outer one.
-        self.record_keyboard_entry();
-        shepr_termio::host_term::modes::set_host_kitty_keyboard_report_all(
-            writer,
-            &mut state.keyboard,
-            desired,
-        )?;
+        let pending = KeyboardRestore {
+            kitty_entry: true,
+            modify_other_keys: false,
+        };
+        self.keyboard_write(writer, pending, |output| {
+            shepr_termio::host_term::modes::set_host_kitty_keyboard_report_all(
+                output,
+                &mut state.keyboard,
+                desired,
+            )
+        })?;
         state.keyboard_report_all_active = desired;
         Ok(())
     }
@@ -710,8 +769,12 @@ impl HostModes {
         // Save the host's own title once, before the first write, so exit can
         // put it back (XTWINOPS 22/23; terminals without a title stack ignore
         // both and keep the "shepr" reset instead).
-        if !self.inner.title_stack_pushed.swap(true, Ordering::AcqRel) {
-            writer.write_all(shepr_termio::host_term::modes::HOST_WINDOW_TITLE_PUSH_SEQUENCE)?;
+        if !self.inner.title_stack_pushed.load(Ordering::Acquire) {
+            acquire_sequence(
+                writer,
+                shepr_termio::host_term::modes::HOST_WINDOW_TITLE_PUSH_SEQUENCE,
+                &self.inner.title_stack_pushed,
+            )?;
         }
         // Mark before writing so a partial write still gets a reset attempt.
         self.inner
@@ -758,16 +821,38 @@ impl HostModes {
             HostRestoreAction::Always(restore_window_title_stack::<W>),
         ];
         let mut first_error = None;
-        for restore in restores {
+        let labels = [
+            "modifyOtherKeys",
+            "kitty keyboard",
+            "colour reports",
+            "focus",
+            "paste",
+            "line wrap",
+            "mouse",
+            "title reset",
+            "title pop",
+        ];
+        for (restore, label) in restores.into_iter().zip(labels) {
             let Some(action) = restore.action(restore_state) else {
                 continue;
             };
             // Every action runs even after a failure; the first error wins.
             let result = action(self, writer);
-            first_error = first_error.or(result.err());
+            if let Err(error) = result {
+                shepr_platform::structured_log!(
+                    WARN, event = host_terminal.restore_action, outcome = Error,
+                    action = label, error = %error, "terminal cleanup failed"
+                );
+                first_error.get_or_insert(error);
+            }
         }
-        let flushed = writer.flush();
-        first_error = first_error.or(flushed.err());
+        if let Err(error) = writer.flush() {
+            shepr_platform::structured_log!(
+                WARN, event = host_terminal.restore_flush, outcome = Error,
+                error = %error, "terminal cleanup flush failed"
+            );
+            first_error.get_or_insert(error);
+        }
         first_error.map_or(Ok(()), Err)
     }
 }
@@ -854,21 +939,18 @@ fn restore_terminal_state(
     // Runs first so the kitty keyboard pop reaches the host before the screen
     // is torn down; a failure here leaves the host terminal encoding keys.
     let modes_result = host_modes.restore(writer);
-    if let Err(error) = &modes_result {
-        shepr_platform::structured_log!(
-            WARN, event = host_terminal.restore_modes, outcome = Error,
-            error = %error,
-            "failed to restore host terminal modes; keyboard protocol, mouse or paste modes may stay enabled"
-        );
-    }
-
-    // A guard whose setup failed before raw mode was entered has no saved
-    // mode, and crossterm then leaves the terminal as it is.
+    // Only a successful raw-mode call arms this guard.
     let raw_mode_result = crossterm::terminal::disable_raw_mode();
     if let Err(error) = &raw_mode_result {
         shepr_platform::structured_log!(WARN, event = host_terminal.restore_raw, outcome = Error, error = %error, "failed to restore host terminal raw mode");
     }
 
+    // Only raw mode was acquired if the screen sequence failed before its final byte.
+    if !host_modes.inner.screen.swap(false, Ordering::AcqRel) {
+        return modes_result.and(raw_mode_result);
+    }
+    // The host cannot portably report the previous cursor shape, visibility,
+    // wrap or reporting modes. Restore conventional shell defaults for these.
     let screen_result = write_dec_mode(writer, shepr_term::DecMode::AlternateScreen, false);
     if let Err(error) = &screen_result {
         shepr_platform::structured_log!(WARN, event = host_terminal.restore_screen, outcome = Error, error = %error, "failed to restore host terminal screen");
@@ -1197,6 +1279,74 @@ mod tests {
         assert!(fatal.guard(|| guard.restore()).is_none());
         assert!(fatal.is_latched());
         assert_eq!(PANICKING_RESTORES.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rejected_keyboard_push_does_not_pop_the_callers_entry() {
+        let modes = HostModes::new(false);
+        modes.set_pane_keyboard_report_all(true);
+        let mut writer = &mut [0_u8; 0][..];
+        assert!(
+            modes
+                .sync_shell_keyboard_report_all(&mut writer, false)
+                .is_err()
+        );
+        let mut restored = Vec::new();
+        modes.restore(&mut restored).expect("cleanup");
+        assert!(restored.is_empty());
+    }
+
+    #[test]
+    fn incomplete_screen_and_title_sequences_do_not_claim_an_outer_stack_entry() {
+        for sequence in [b"\x1b[?1049h".as_slice(), b"\x1b[22;0t"] {
+            for length in 0..sequence.len() {
+                let mut buffer = vec![0; length];
+                let mut writer = buffer.as_mut_slice();
+                let modes = HostModes::new(false);
+                let result = if sequence.ends_with(b"h") {
+                    modes.enter_screen(&mut writer)
+                } else {
+                    modes.write_window_title(&mut writer, Some("agent"))
+                };
+                assert!(result.is_err());
+                assert!(!modes.inner.screen.load(Ordering::Acquire));
+                let mut restored = Vec::new();
+                modes.restore(&mut restored).expect("cleanup");
+                assert!(restored.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_continues_after_two_failed_actions() {
+        struct FailTwice(usize, Vec<u8>);
+        impl io::Write for FailTwice {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                if self.0 <= 2 {
+                    return Err(io::Error::other(self.0.to_string()));
+                }
+                self.1.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let modes = HostModes::new(false);
+        modes.enable_focus_change(&mut Vec::new()).expect("focus");
+        modes
+            .enable_bracketed_paste(&mut Vec::new())
+            .expect("paste");
+        modes
+            .write_window_title(&mut Vec::new(), Some("agent"))
+            .expect("title");
+        let mut writer = FailTwice(0, Vec::new());
+        assert_eq!(
+            modes.restore(&mut writer).expect_err("cleanup").to_string(),
+            "1"
+        );
+        assert!(writer.1.ends_with(b"\x1b[23;0t"));
     }
 
     #[test]

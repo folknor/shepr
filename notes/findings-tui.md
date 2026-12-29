@@ -18,6 +18,21 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## TUI-058 - A program's oversized clipboard copy is dropped without a message
+
+A clipboard copy sent by a program in a pane is dropped above the 192 KiB limit,
+and the window harness showed no message. The owner then pastes older content
+believing the copy worked. Check what `docs/clipboard.md` promises, and whether
+the terminal client says anything.
+
+## TUI-028 - A partly written keyboard mode change leaves the depth unknown
+
+Terminal cleanup now undoes only steps that were completed, and a rejected
+keyboard write keeps the earlier ownership. What remains: the encoder in
+`crates/shepr-termio/src/host_term/modes.rs` commits its state after the flush
+and does not expose which pop and push steps were completed, so after a partial
+replacement the client cannot restore the exact stack depth. See also TRM-031.
+
 ## TUI-015 - Commands and their continuations are still separate values
 
 shepr-client/src/shell/ledger.rs checks each pane continuation against its
@@ -84,34 +99,6 @@ Two related representation problems:
   Settle them once on the pane description used to draw and emit metadata.
   Represent the card separately from child mouse demand. Cover a nonzero
   pane origin and clipped buttons where confusing the two actions matters.
-
-## TUI-014 - Keys, commands and pastes in one batch are reordered
-
-**Hygiene hunt, tui-shell.**
-
-* shell/state.rs ClientShellInput and merge keep two ordered vectors. In
-  shell_runtime.rs finish_client_shell_input all actions dispatch before all
-  requests and detach discards both. For instance a typed pane key followed by
-  a close command in one read can have the command sent first. A busy command
-  lane can reverse that ordering again. Conversely shell/input/mouse.rs middle
-  click emits focus then paste, but queued focus can lag the direct paste.
-  Paste is pane-addressed, so this alone does not show wrong-pane delivery.
-  Define ordering and cancellation explicitly in a single sequence of effects
-  with batching only across adjacent compatible input. Compare split and
-  combined reads with a free and blocked command lane. Decide and test what
-  detach should discard.
-
-**Design hunt, tui-shell.**
-
-*Make effect order and time explicit in the loop*
-
-High confidence in the ordering. I did not verify a user-visible reversal on a live transport.
-
-shell/state.rs ClientShellInput::merge preserves order within requests and actions separately. shell/input/events.rs push_target_event can merge pane events across an intervening action because it inspects only requests.last_mut(). shell_runtime.rs finish_client_shell_input gives detach precedence, translates restore choices, resizes, runs host work, dispatches all actions, processes clipboard writes, then sends requests. A key, an endpoint command and a second key for the same pane can become one pane batch behind the command. Copy replay and timer settlement can each produce a mix. This is a local ordering fact, independent of when the server actually executes a queued command.
-
-Keep coalescible invalidations separate from a sequence of ordered effects. Give the batch builder the current pane and charge, and close it on an ordering boundary. Restrict Shown(ClientMessage) to messages that can actually use that route. Make detach and any deliberate phase priorities explicit. Test the effect trace at the host/hub boundary, including a command between two keys and queued copy input behind a timeout. No extra server acknowledgement is necessary to preserve local order.
-
-The clock also has two sources. client_loop/mod.rs handle_event sets shell.now, as do handle_host_input and WindowSession::dispatch. ClientLoop::step calls reconcile(loop_now) before waiting, and reconcile can present and service Master without setting shell.now. shell/view/mod.rs commit_frame starts notice lifetimes and records composition using shell.now. terminal_output.rs note_refused_output schedules retries from that field. A pre-wait composition can therefore use the prior event's sample, especially after slow host work. Supply one turn context to reconcile, dispatch, timers and commit, or update the stored clock at every entry and remove the duplicate arguments. Test with widely separated synthetic samples.
 
 ## TUI-017 - Word selection assumes grapheme width equals grid width
 
@@ -289,38 +276,6 @@ Use an exhaustive command classification and typed delivery outcomes for unsent,
   primitive and publish input snapshots after completion. Quiesce that owner
   before restore, preserving the no-late-OSC invariant. Test blocked output,
   not just immediate io::Error, during quit and mode changes.
-
-## TUI-028 - Terminal restore undoes steps that never happened
-
-**Hygiene hunt, tui-shell.**
-
-* TerminalGuard is armed before enable_raw_mode. restore_terminal_state always
-  sends alternate-screen exit and cursor postlude, even on raw-mode failure
-  before alternate-screen entry was attempted. HostModes::write_window_title
-  likewise sets title_stack_pushed before attempting the push and can pop an
-  outer title on a zero-byte failure. Restore assumes a visible default cursor,
-  line wrap enabled and most input modes initially off. Terminals without a
-  title stack keep the "shepr" reset. Track acquired and uncertain stages
-  separately and test a writer failing before and partway through each step.
-  Document modes whose previous state cannot portably be recovered. HostModes::
-  restore tries every action but keeps only the first error without its action,
-  despite the outer comment about logging each failure. Label failures per
-  action and test two simultaneous failures while later cleanup still runs.
-
-## TUI-029 - Signals are registered after raw mode and unchecked
-
-**Hygiene hunt, tui-shell.**
-
-* launch.rs registers termination handling only after setup_terminal, which
-  includes a keyboard query with a 250 ms budget in raw mode. If registration
-  fails, the warning says restoration relies on Drop. Default signal termination
-  need not unwind. Install before changing the terminal and refuse or explicitly
-  degrade on failure. Test a quit during setup and registration failure via a
-  fake signal owner. Separately, crates/shepr-platform/src/host.rs
-  watch_terminal_resize_signal replaces process SIGWINCH handling, ignores
-  sigaction failure and never returns a restoration token. terminal_geometry.rs
-  resize_poll_loop still polls, but can miss same-size signals. Make signal
-  lifetime and installation results explicit, test polling-only operation.
 
 ## TUI-030 - Terminal size is probed twice and loses errors
 

@@ -127,22 +127,22 @@ impl ServerStopSignal {
         true
     }
 
-    /// Waits up to `timeout` for the final save result after [`Self::request`]
-    /// has been called; `None` when none was published in time. With a result
-    /// the caller owes an answer: it reports it with [`Self::stop_answered`]
-    /// once the answer is written or abandoned. Without one nothing is owed.
-    pub(crate) fn wait_for_final_save(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Option<Option<String>> {
-        let mut completion = match self.final_save.lock() {
-            Ok(completion) => completion,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        // Counted before the wait, so the result's publisher cannot see no
-        // answer owed between waking this waiter and its reading the result.
-        completion.unanswered += 1;
-        let (mut completion, _) =
+    /// Register before waking the loop, even if shutdown finishes before
+    /// the connection thread starts waiting.
+    pub(crate) fn reserve_answer(&self) -> StopAnswer<'_> {
+        self.final_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unanswered += 1;
+        StopAnswer(self)
+    }
+
+    fn wait_for_final_save(&self, timeout: std::time::Duration) -> Option<Option<String>> {
+        let completion = self
+            .final_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (completion, _) =
             match self
                 .final_save_ready
                 .wait_timeout_while(completion, timeout, |completion| !completion.completed)
@@ -150,39 +150,20 @@ impl ServerStopSignal {
                 Ok(waited) => waited,
                 Err(poisoned) => poisoned.into_inner(),
             };
-        if !completion.completed {
-            completion.unanswered = completion.unanswered.saturating_sub(1);
-            self.final_save_ready.notify_all();
-            return None;
-        }
-        Some(completion.error.clone())
+        completion.completed.then(|| completion.error.clone())
     }
 
-    /// Settles one answer owed since [`Self::wait_for_final_save`].
-    pub(crate) fn stop_answered(&self) {
+    fn stop_answered(&self) {
         let mut completion = match self.final_save.lock() {
             Ok(completion) => completion,
             Err(poisoned) => poisoned.into_inner(),
         };
-        completion.unanswered = completion.unanswered.saturating_sub(1);
+        completion.unanswered -= 1;
         self.final_save_ready.notify_all();
     }
 
-    /// Waits up to `timeout` for every stop request holding the final save
-    /// result to finish writing its answer, and says whether they all did. The
-    /// server calls this after [`Self::complete_final_save`] and before it
-    /// exits: an exit under an answer still being written would close the
-    /// connection unanswered, and the stopping client would read that as a
-    /// stop with no save failure to report.
-    ///
-    /// Accepted edge: a `server.stop` that arrives after this wait has run
-    /// (the socket stays bound until the server releases it, and the runtime
-    /// then gets a short shutdown timeout) reads the published result at once
-    /// and may be cut off mid-write by the exit. If the final save failed,
-    /// that second stopper sees a closed connection and counts the stop as
-    /// accepted without the failure. It needs a second operator, retry or
-    /// `stop --all` racing a local stop inside a window of milliseconds, and
-    /// the first stopper still gets the full answer, so it is not closed.
+    /// Give registered replies a bounded window to finish. A later stop
+    /// can still race exit and leave its client with an unconfirmed save.
     pub fn wait_for_stop_answers(&self, timeout: std::time::Duration) -> bool {
         let completion = match self.final_save.lock() {
             Ok(completion) => completion,
@@ -197,6 +178,20 @@ impl ServerStopSignal {
                 Err(poisoned) => poisoned.into_inner(),
             };
         completion.unanswered == 0
+    }
+}
+
+pub(crate) struct StopAnswer<'a>(&'a ServerStopSignal);
+
+impl StopAnswer<'_> {
+    pub(crate) fn wait(&self, timeout: std::time::Duration) -> Option<Option<String>> {
+        self.0.wait_for_final_save(timeout)
+    }
+}
+
+impl Drop for StopAnswer<'_> {
+    fn drop(&mut self) {
+        self.0.stop_answered();
     }
 }
 
@@ -240,10 +235,12 @@ mod tests {
         let signal = ServerStopSignal::default();
         assert!(signal.wait_for_stop_answers(std::time::Duration::ZERO));
 
+        let answer = signal.reserve_answer();
         signal.request(StopReason::EventLoopExit);
         signal.complete_final_save(Some("disk full".to_owned()));
+        assert!(!signal.wait_for_stop_answers(std::time::Duration::ZERO));
         assert_eq!(
-            signal.wait_for_final_save(std::time::Duration::ZERO),
+            answer.wait(std::time::Duration::ZERO),
             Some(Some("disk full".to_owned()))
         );
         assert!(
@@ -251,7 +248,7 @@ mod tests {
             "an answer holding the result is still owed"
         );
 
-        signal.stop_answered();
+        drop(answer);
         assert!(signal.wait_for_stop_answers(std::time::Duration::ZERO));
     }
 
@@ -259,7 +256,10 @@ mod tests {
     fn a_wait_with_no_result_in_time_gives_up_and_owes_no_answer() {
         let signal = ServerStopSignal::default();
         signal.request(StopReason::EventLoopExit);
-        assert_eq!(signal.wait_for_final_save(std::time::Duration::ZERO), None);
+        assert_eq!(
+            signal.reserve_answer().wait(std::time::Duration::ZERO),
+            None
+        );
         assert!(signal.wait_for_stop_answers(std::time::Duration::ZERO));
     }
 
@@ -268,16 +268,15 @@ mod tests {
         let signal = ServerStopSignal::default();
         assert!(signal.complete_unfinished_final_save("exited early"));
         assert_eq!(
-            signal.wait_for_final_save(std::time::Duration::ZERO),
+            signal.reserve_answer().wait(std::time::Duration::ZERO),
             Some(Some("exited early".to_owned()))
         );
-        signal.stop_answered();
 
         let signal = ServerStopSignal::default();
         signal.complete_final_save(None);
         assert!(!signal.complete_unfinished_final_save("exited early"));
         assert_eq!(
-            signal.wait_for_final_save(std::time::Duration::ZERO),
+            signal.reserve_answer().wait(std::time::Duration::ZERO),
             Some(None)
         );
     }

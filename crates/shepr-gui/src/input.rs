@@ -122,14 +122,18 @@ impl Desktop {
         None
     }
 
-    fn send_input(&self, event: WindowInput) {
+    fn send_input(&self, event: WindowInput, cx: &mut Context<'_, Self>) {
         if self.pane_input()
             && let Some(surface) = self.painted.borrow().as_ref()
+            && self
+                .actions
+                .send(Action::Dispatch(WindowAction::Host(
+                    surface.destination.clone(),
+                    event,
+                )))
+                .is_err()
         {
-            let _result = self.actions.send(Action::Dispatch(WindowAction::Host(
-                surface.destination.clone(),
-                event,
-            )));
+            cx.notify();
         }
     }
 
@@ -206,8 +210,8 @@ impl Desktop {
                     && !self.master.open
                     && let Some(key) = key(k, kind)
                 {
-                    self.send_input(WindowInput::Key(key.clone()));
-                    self.send_input(WindowInput::Key(key));
+                    self.send_input(WindowInput::Key(key.clone()), cx);
+                    self.send_input(WindowInput::Key(key), cx);
                 }
                 if self.master.open {
                     self.consumed_keys.insert(k.key.clone(), false);
@@ -339,7 +343,7 @@ impl Desktop {
                     .read_clipboard(gpui::ClipboardKind::Standard)
                     .and_then(|i| i.text())
             {
-                self.send_input(WindowInput::Paste(text));
+                self.send_input(WindowInput::Paste(text), cx);
             }
         } else if !self.marked.is_empty() && kind != Kind::Release {
             // Linux compose can deliver the final string as a key_char.
@@ -355,7 +359,7 @@ impl Desktop {
         {
             self.commit(text, cx);
         } else if let Some(key) = key(k, kind) {
-            self.send_input(WindowInput::Key(key));
+            self.send_input(WindowInput::Key(key), cx);
         }
         // Otherwise Linux GPUI also delivers key_char to the IME handler.
         cx.stop_propagation();
@@ -367,7 +371,7 @@ impl Desktop {
         position: Point<Pixels>,
         mods: Modifiers,
         window: &Window,
-        cx: &Context<'_, Self>,
+        cx: &mut Context<'_, Self>,
     ) {
         let (x, y) =
             Grid::new(window, self.settings.terminal()).pixels(position - self.origin.get());
@@ -377,14 +381,17 @@ impl Desktop {
         } else {
             None
         };
-        self.send_input(WindowInput::Mouse {
-            kind,
-            modifiers: modifiers(mods),
-            grid: self.grid,
-            x,
-            y,
-            primary,
-        });
+        self.send_input(
+            WindowInput::Mouse {
+                kind,
+                modifiers: modifiers(mods),
+                grid: self.grid,
+                x,
+                y,
+                primary,
+            },
+            cx,
+        );
     }
 
     pub(super) fn keys(&self, root: Div, cx: &Context<'_, Self>) -> Div {
@@ -405,6 +412,9 @@ impl Desktop {
         let mut root = self
             .keys(root, cx)
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, w, cx| {
+                if e.pressed_button.is_some() && e.pressed_button != this.pressed {
+                    return;
+                }
                 let kind = e
                     .pressed_button
                     .and_then(button)
@@ -421,7 +431,8 @@ impl Desktop {
                             .map(|v| f32::from(v) / height)
                     }
                 };
-                this.scroll += delta;
+                this.scroll.x += finite_scroll(delta.x);
+                this.scroll.y += finite_scroll(delta.y);
                 for (horizontal, positive, negative) in [
                     (false, Mouse::ScrollUp, Mouse::ScrollDown),
                     (true, Mouse::ScrollLeft, Mouse::ScrollRight),
@@ -486,7 +497,7 @@ impl Desktop {
         } else if self.master.open {
             self.master.commit(text);
         } else if !text.is_empty() {
-            self.send_input(WindowInput::Commit(text.to_owned()));
+            self.send_input(WindowInput::Commit(text.to_owned()), cx);
         }
         cx.notify();
     }
@@ -535,7 +546,7 @@ impl EntityInputHandler for Desktop {
                 self.master.paste(&text);
                 cx.notify();
             } else {
-                self.send_input(WindowInput::Paste(text));
+                self.send_input(WindowInput::Paste(text), cx);
             }
         }
     }
@@ -584,6 +595,15 @@ impl EntityInputHandler for Desktop {
         _: &mut Context<'_, Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+// Discard excess motion at the event boundary, keeping only sub-line carry.
+fn finite_scroll(lines: f32) -> f32 {
+    if lines.is_finite() {
+        lines.clamp(-16., 16.)
+    } else {
+        0.
     }
 }
 
@@ -662,5 +682,21 @@ mod tests {
         }
         k.key = "f36".into();
         assert!(key(&k, Kind::Press).is_none());
+    }
+
+    #[test]
+    fn scroll_outliers_have_a_fixed_step_budget() {
+        for (lines, kept) in [
+            (f32::MAX, 16.),
+            (f32::MIN, -16.),
+            (f32::NAN, 0.),
+            (f32::INFINITY, 0.),
+            (0.25, 0.25),
+        ] {
+            assert!(
+                (finite_scroll(lines) - kept).abs() < f32::EPSILON,
+                "{lines}"
+            );
+        }
     }
 }

@@ -70,18 +70,10 @@ pub(super) const CLIENT_STREAM_POLL_INTERVAL: Duration = Duration::from_millis(1
 /// The delay gives desktop helpers time to claim a selection.
 pub(super) const CLIPBOARD_OWNER_STARTUP_WAIT: Duration = Duration::from_millis(100);
 
-/// Read chunk size for bounded child output. It keeps reads efficient without
-/// tying memory to the cap.
-pub(super) const LIMITED_READ_BUFFER_BYTES: usize = 8 * 1024;
-
 /// Read chunk size for draining a directory watch's pending events. The
 /// events are only counted as one wake, so a small buffer read in a loop is
 /// enough.
 pub(super) const DIRECTORY_WATCH_READ_BYTES: usize = 4 * 1024;
-
-/// Bytes read past a bounded child-output buffer's cap. The smallest possible
-/// probe distinguishes exact-cap output from oversized output with minimal work.
-pub(super) const LIMITED_READ_OVERFLOW_PROBE_BYTES: usize = 1;
 
 /// Smallest positive timeout passed to poll for a deadline that has not elapsed.
 /// A positive minimum prevents sub-millisecond deadlines from turning into
@@ -91,6 +83,9 @@ pub(super) const MIN_POLL_TIMEOUT_MILLISECONDS: u128 = 1;
 /// Byte capacity for the fixed buffer used to read the Linux host name. It
 /// leaves margin over Linux's host-name limit and its terminating NUL.
 pub(super) const HOSTNAME_BUFFER_BYTES: usize = 256;
+
+/// Bound concurrent finite clipboard operations, including stuck cleanup.
+pub(super) const MAX_CLIPBOARD_HELPERS: usize = 8;
 
 /// Total deadline shared by every clipboard helper tried for one read or write.
 /// It bounds hung desktop helpers without holding a paste request

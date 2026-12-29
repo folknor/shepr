@@ -99,6 +99,8 @@ impl Gate {
 
     /// After a 429: the ladder step, lengthened by a positive Retry-After.
     pub(crate) fn throttled(&mut self, now: Instant, timing: &Timing, hint: RetryAfter) -> Backoff {
+        // Keep the throttle ladder until success, but a 429 breaks a run of errors.
+        self.failure_streak = 0;
         let step = usize::try_from(self.throttle_streak).unwrap_or(usize::MAX);
         let ladder = timing.throttle_ladder;
         let mut delay = ladder[step.min(ladder.len() - 1)];
@@ -159,7 +161,7 @@ fn add(now: Instant, delay: Duration) -> Instant {
 }
 
 /// A stable share of the cadence, up to its jitter percentage, chosen by the
-/// key so accounts spread out but each keeps its own offset.
+/// key to spread accounts locally. Hosts sharing a key can share an offset.
 fn jitter(timing: &Timing, key: &impl Hash) -> Duration {
     // SipHash with fixed keys: stable across runs, which is what spreading
     // needs; nothing here is security sensitive.
@@ -205,6 +207,19 @@ mod tests {
         assert_eq!(capped.retry_at, now + Duration::from_secs(60 * 60));
         gate.succeeded(now, &timing(), &1);
         assert!(!gate.in_backoff());
+    }
+
+    #[test]
+    fn alternating_errors_restart_failures_but_preserve_throttling() {
+        let mut now = Instant::now();
+        let mut gate = Gate::default();
+        for streak in 1..=3 {
+            let failure = gate.failed(now, &timing(), RetryAfter::None);
+            assert_eq!(failure.retry_at, now + timing().failure_start);
+            let throttle = gate.throttled(failure.retry_at, &timing(), RetryAfter::None);
+            assert_eq!(throttle.streak, streak);
+            now = throttle.retry_at;
+        }
     }
 
     #[test]

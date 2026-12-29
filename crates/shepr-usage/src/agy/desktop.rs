@@ -1,7 +1,7 @@
 //! A server can outlive the bus it inherited. Open the current user bus on
 //! each probe. Only agy speaks to Secret Service about items or credentials.
 use super::{Probe, Problem};
-use crate::limits::AGY_BUS_TIMEOUT;
+use crate::limits::{AGY_BUS_BYTES, AGY_BUS_TIMEOUT, AGY_CHILD_SLOTS};
 use shepr_platform::supervised::{
     ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
     run_supervised,
@@ -40,7 +40,7 @@ fn bus() -> String {
 
 impl Probe {
     pub(super) fn unlocked(&self, deadline: Instant) -> Result<(), Problem> {
-        static BUDGET: ChildBudget = ChildBudget::new("agy-lock-state", 1);
+        static BUDGET: ChildBudget = ChildBudget::new("agy-lock-state", AGY_CHILD_SLOTS);
         let mut command = shepr_platform::child_command("busctl", &self.runtime);
         command.env_clear().env("PATH", &self.path).args([
             "--address",
@@ -59,7 +59,7 @@ impl Probe {
                 deadline: deadline.min(Instant::now() + AGY_BUS_TIMEOUT),
                 streams: vec![StreamSpec {
                     stream: ChildStream::Stdout,
-                    cap: 32,
+                    cap: AGY_BUS_BYTES,
                     overflow: Overflow::Terminate,
                 }],
             },
@@ -86,7 +86,9 @@ impl Probe {
     ) -> Result<Proxy, Problem> {
         self.unlocked(deadline)?;
         let socket = root.join("bus");
-        let proxy = self.proxy(&socket).map_err(|_| Problem::Unreachable)?;
+        let proxy = self
+            .proxy(&socket, deadline)
+            .map_err(|_| Problem::Unreachable)?;
         command
             .env("HOME", &self.home)
             .env(
@@ -105,9 +107,8 @@ impl Probe {
     // object for interactive operations. Never allow Prompt.Prompt or portals
     // through, even during a renewal. Closing the ready fd also stops the
     // proxy if the server exits mid-query.
-    fn proxy(&self, socket: &Path) -> io::Result<Proxy> {
+    fn proxy(&self, socket: &Path, deadline: Instant) -> io::Result<Proxy> {
         let (ready, notify) = UnixStream::pair()?;
-        ready.set_read_timeout(Some(AGY_BUS_TIMEOUT))?;
         let mut command = shepr_platform::child_command("xdg-dbus-proxy", &self.runtime);
         command
             .env_clear()
@@ -141,6 +142,10 @@ impl Probe {
             ready,
         };
         drop(command);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        proxy
+            .ready
+            .set_read_timeout(Some(remaining.min(AGY_BUS_TIMEOUT)))?;
         proxy.ready.read_exact(&mut [0])?;
         Ok(proxy)
     }

@@ -275,10 +275,15 @@ pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> Cl
             None => Report::failed("unknown machine, use shepr drive list").render(label, false),
         },
         None => {
+            let fleet_rows = || on_every_machine(&fleet.machines, remote_row);
             let rows = std::thread::scope(|scope| {
-                let remote = scope.spawn(|| on_every_machine(&fleet.machines, remote_row));
+                let remote = std::thread::Builder::new().spawn_scoped(scope, fleet_rows);
                 let mut rows = vec![local(&paths, action).render(here, true)];
-                rows.extend(remote.join().expect("drive fleet worker"));
+                rows.extend(match remote {
+                    Ok(remote) => remote.join().expect("drive fleet worker"),
+                    // Without a thread the machines answer after this host.
+                    Err(_) => fleet_rows(),
+                });
                 rows
             });
             let error = rows.iter().any(|(_, error)| *error);

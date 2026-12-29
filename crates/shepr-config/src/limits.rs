@@ -1,3 +1,5 @@
+pub(crate) const DEFAULT_MASTER_SESSION_TTL_MINUTES: u32 = 55;
+
 /// Bound TOML parsing and the copies used to collect unknown keys.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 

@@ -94,7 +94,218 @@ pub(super) struct Display {
     pub clipboard: Option<Arc<std::sync::Mutex<Option<String>>>>,
 }
 
-pub(super) type Sender = mpsc::UnboundedSender<Action>;
+// Only wakeups cross the channel. Keep the bounded FIFO available to
+// producers so adjacent motion and geometry updates can replace one another.
+use crate::limits::{WINDOW_ACTION_BYTES as BYTES, WINDOW_ACTIONS as ACTIONS};
+
+#[derive(Default)]
+struct Queue {
+    items: std::collections::VecDeque<Action>,
+    bytes: usize,
+    refused: bool,
+    closing: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct Sender {
+    queue: Arc<std::sync::Mutex<Queue>>,
+    wake: mpsc::Sender<()>,
+}
+
+struct Receiver {
+    queue: Arc<std::sync::Mutex<Queue>>,
+    wake: mpsc::Receiver<()>,
+}
+
+fn channel() -> (Sender, Receiver) {
+    let queue = Arc::new(std::sync::Mutex::new(Queue::default()));
+    let (wake, rx) = mpsc::channel(1);
+    (
+        Sender {
+            queue: Arc::clone(&queue),
+            wake,
+        },
+        Receiver { queue, wake: rx },
+    )
+}
+
+impl Action {
+    fn bytes(&self) -> usize {
+        use shepr_client::WindowInput;
+        match self {
+            Self::Names(_, query, _) => match &query.operation {
+                names::Operation::Vocabulary { .. } => 0,
+                names::Operation::Match { text, triggers } => triggers.iter().fold(
+                    text.capacity().saturating_add(
+                        triggers.capacity() * std::mem::size_of::<(String, names::Kind)>(),
+                    ),
+                    |sum, (word, _)| sum.saturating_add(word.capacity()),
+                ),
+            },
+            Self::Speech(_, text, ..)
+            | Self::Master(_, text, _)
+            | Self::Decide(text, _)
+            | Self::Dispatch(WindowAction::Host(
+                _,
+                WindowInput::Commit(text) | WindowInput::Paste(text),
+            )) => text.capacity(),
+            Self::Dispatch(WindowAction::Host(_, WindowInput::Mouse { primary, .. })) => {
+                primary.as_ref().map_or(0, String::capacity)
+            }
+            Self::Dispatch(WindowAction::Host(_, WindowInput::Key(key))) => {
+                key.generated_text.as_ref().map_or(0, String::capacity)
+            }
+            _ => 0,
+        }
+    }
+
+    /// State the worker must learn. Losing it would leave a pane hidden, at the
+    /// wrong size or focused, or leave a program seeing a key or button held.
+    fn kept(&self) -> bool {
+        self.replaces(self)
+    }
+
+    /// Whether only the newer of two kept actions matters.
+    fn replaces(&self, old: &Self) -> bool {
+        match (self, old) {
+            (Self::Resize(_), Self::Resize(_))
+            | (Self::Panes(_), Self::Panes(_))
+            | (Self::Dispatch(WindowAction::Focus(_)), Self::Dispatch(WindowAction::Focus(_))) => {
+                true
+            }
+            (
+                Self::Dispatch(WindowAction::Host(to, input)),
+                Self::Dispatch(WindowAction::Host(old_to, old)),
+            ) => to == old_to && same_release(input, old),
+            _ => false,
+        }
+    }
+
+    fn motion(&self) -> Option<&WindowDestination> {
+        use shepr_client::WindowInput;
+        if let Self::Dispatch(WindowAction::Host(
+            dest,
+            WindowInput::Mouse {
+                kind: shepr_protocol::ClientMouseKind::Moved,
+                ..
+            },
+        )) = self
+        {
+            Some(dest)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether both release the same key or button.
+fn same_release(new: &shepr_client::WindowInput, old: &shepr_client::WindowInput) -> bool {
+    use shepr_client::WindowInput;
+    use shepr_protocol::{ClientKeyKind, ClientMouseKind};
+    let released = |kind| ClientKeyKind::from_host(kind) == ClientKeyKind::Release;
+    match (new, old) {
+        (WindowInput::Key(new), WindowInput::Key(old)) => {
+            new.code == old.code && released(new.kind) && released(old.kind)
+        }
+        (
+            WindowInput::Mouse {
+                kind: ClientMouseKind::Up(new),
+                ..
+            },
+            WindowInput::Mouse {
+                kind: ClientMouseKind::Up(old),
+                ..
+            },
+        ) => new == old,
+        _ => false,
+    }
+}
+
+impl Sender {
+    pub(super) fn clear_refusal(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.refused = false;
+        }
+    }
+
+    pub(super) fn refused(&self) -> bool {
+        self.queue.lock().is_ok_and(|q| q.refused)
+    }
+
+    pub(super) fn send(&self, action: Action) -> Result<(), ()> {
+        let mut q = self.queue.lock().map_err(|_| ())?;
+        if q.closing || self.wake.is_closed() {
+            q.refused = true;
+            return Err(());
+        }
+        if matches!(action, Action::Close) {
+            q.closing = true;
+        } else if let Some(last) = q.items.back()
+            && (matches!((last, &action), (Action::Resize(_), Action::Resize(_)))
+                || action.motion().is_some() && last.motion() == action.motion())
+            && let Some(old) = q.items.pop_back()
+        {
+            q.bytes -= old.bytes();
+        }
+        let bytes = action.bytes();
+        let full = q.items.len() >= ACTIONS;
+        if action.kept() {
+            if full
+                && let Some(at) = q.items.iter().position(|old| action.replaces(old))
+                && let Some(old) = q.items.remove(at)
+            {
+                q.bytes -= old.bytes();
+            }
+        } else if matches!(
+            action,
+            Action::Close | Action::Dispatch(WindowAction::Drawn(_))
+        ) {
+            // The worker composes no frame while it is stalled, so the receipts
+            // that can wait here are few. A lost one could stop a pane from drawing.
+        } else if full || bytes > BYTES.saturating_sub(q.bytes) {
+            // A refused paste is still on the clipboard.
+            q.refused = true;
+            return Err(());
+        }
+        q.bytes += bytes;
+        q.items.push_back(action);
+        // A full wake channel already guarantees a drain.
+        if let Err(mpsc::error::TrySendError::Closed(())) = self.wake.try_send(()) {
+            q.items.clear();
+            q.bytes = 0;
+            q.refused = true;
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+impl Receiver {
+    fn pop(&self) -> Option<Action> {
+        let mut q = self.queue.lock().ok()?;
+        let action = q.items.pop_front()?;
+        q.bytes -= action.bytes();
+        Some(action)
+    }
+
+    async fn recv(&mut self) -> Option<Action> {
+        loop {
+            if let Some(action) = self.pop() {
+                return Some(action);
+            }
+            self.wake.recv().await?;
+        }
+    }
+
+    fn blocking_recv(&mut self) -> Option<Action> {
+        loop {
+            if let Some(action) = self.pop() {
+                return Some(action);
+            }
+            self.wake.blocking_recv()?;
+        }
+    }
+}
 
 pub(super) fn start(
     grid: HostGeometry,
@@ -105,7 +316,7 @@ pub(super) fn start(
     watch::Receiver<Display>,
     std::io::Result<crate::Worker>,
 ) {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = channel();
     let (updates, display) = watch::channel(Display {
         status: "Connecting to the local server".into(),
         startup,
@@ -116,7 +327,7 @@ pub(super) fn start(
         if let Err(error) = &result {
             updates.send_modify(|d| d.offline(error.clone(), false));
         }
-        shepr_remote::release_ssh_resources_before_exit(crate::limits::SSH_CLEANUP);
+        shepr_remote::release_ssh_resources_before_exit(shepr_remote::SSH_CLEANUP_GRACE);
         updates.send_modify(|d| d.detached = true);
         result
     });
@@ -125,7 +336,7 @@ pub(super) fn start(
 
 fn connect(
     mut grid: HostGeometry,
-    mut actions: mpsc::UnboundedReceiver<Action>,
+    mut actions: Receiver,
     updates: &watch::Sender<Display>,
     config: &shepr_config::ValidatedClientConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -222,9 +433,7 @@ fn connect(
 
 // Drop queued input from the lost connection. Only the operator may
 // request another attach, and closing the window cancels the wait.
-fn wait_for_reattach(
-    actions: &mut mpsc::UnboundedReceiver<Action>,
-) -> Option<(HostGeometry, Panes)> {
+fn wait_for_reattach(actions: &mut Receiver) -> Option<(HostGeometry, Panes)> {
     loop {
         match actions.blocking_recv() {
             Some(Action::Reattach(grid, panes)) => return Some((grid, panes)),
@@ -249,7 +458,7 @@ fn keep_waiter<T>(
 
 async fn drive(
     session: &mut WindowSession,
-    actions: &mut mpsc::UnboundedReceiver<Action>,
+    actions: &mut Receiver,
     updates: &watch::Sender<Display>,
     config: &shepr_config::ValidatedClientConfig,
     mut panes: Panes,
@@ -527,8 +736,102 @@ mod recovery_tests {
     }
 
     #[test]
+    fn oversized_input_never_takes_a_slot() {
+        let (tx, mut rx) = channel();
+        let huge = String::with_capacity(BYTES + 1);
+        assert!(
+            tx.send(Action::Decide(huge, RestartDecision::Keep))
+                .is_err()
+        );
+        tx.send(Action::Panes(Panes::Visible))
+            .expect("still usable");
+        assert!(matches!(
+            rx.blocking_recv(),
+            Some(Action::Panes(Panes::Visible))
+        ));
+    }
+
+    #[test]
+    fn stalled_worker_reserves_close_and_rejects_after_drop() {
+        let (tx, mut rx) = channel();
+        for _ in 0..ACTIONS {
+            tx.send(Action::Dispatch(WindowAction::Focus(true)))
+                .expect("room");
+        }
+        assert!(
+            tx.send(Action::Decide(String::new(), RestartDecision::Keep))
+                .is_err()
+        );
+        assert!(tx.refused());
+        // State past the limit replaces its older value and is never refused.
+        for panes in [Panes::Hidden, Panes::Opening, Panes::Visible] {
+            tx.send(Action::Panes(panes)).expect("window state");
+            tx.send(Action::Dispatch(WindowAction::Focus(false)))
+                .expect("window state");
+        }
+        tx.send(Action::Close).expect("reserved");
+        for _ in 1..ACTIONS {
+            assert!(matches!(
+                rx.blocking_recv(),
+                Some(Action::Dispatch(WindowAction::Focus(_)))
+            ));
+        }
+        let rest = [rx.blocking_recv(), rx.blocking_recv()];
+        assert!(
+            rest.iter()
+                .any(|a| matches!(a, Some(Action::Panes(Panes::Visible))))
+        );
+        assert!(matches!(rx.blocking_recv(), Some(Action::Close)));
+        let (other, worker) = channel();
+        drop(worker);
+        assert!(other.send(Action::Close).is_err());
+    }
+
+    #[test]
+    fn only_releases_of_one_key_or_button_replace_each_other() {
+        use shepr_client::WindowInput;
+        use shepr_protocol::{ClientKeyCode, ClientKeyKind, ClientMouseButton, ClientMouseKind};
+        let key = |code: ClientKeyCode, kind: ClientKeyKind| {
+            WindowInput::Key(
+                shepr_term::key::TerminalKey::new(
+                    code.to_host(),
+                    shepr_protocol::WireModifiers::NONE.to_host(),
+                )
+                .with_kind(kind.to_host()),
+            )
+        };
+        let mouse = |kind| WindowInput::Mouse {
+            kind,
+            modifiers: shepr_protocol::WireModifiers::NONE,
+            grid: HostGeometry::new(
+                shepr_core::geometry::GridSize::clamped(80, 24),
+                shepr_core::geometry::HostCell::Unknown,
+            ),
+            x: 1,
+            y: 1,
+            primary: None,
+        };
+        let release = key(ClientKeyCode::Enter, ClientKeyKind::Release);
+        assert!(same_release(&release, &release));
+        assert!(!same_release(
+            &release,
+            &key(ClientKeyCode::Esc, ClientKeyKind::Release)
+        ));
+        let press = key(ClientKeyCode::Enter, ClientKeyKind::Press);
+        assert!(!same_release(&press, &press));
+        let up = mouse(ClientMouseKind::Up(ClientMouseButton::Left));
+        assert!(same_release(&up, &up));
+        assert!(!same_release(
+            &up,
+            &mouse(ClientMouseKind::Up(ClientMouseButton::Right))
+        ));
+        let down = mouse(ClientMouseKind::Down(ClientMouseButton::Left));
+        assert!(!same_release(&down, &down));
+    }
+
+    #[test]
     fn queued_input_cannot_authorize_an_attach() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = channel();
         tx.send(Action::Panes(Panes::Visible)).expect("visibility");
         tx.send(Action::Close).expect("close");
         assert!(wait_for_reattach(&mut rx).is_none());

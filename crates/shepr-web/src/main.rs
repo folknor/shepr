@@ -118,7 +118,18 @@ async fn asset(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http:
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        body.replace("__BUILD__", shepr_protocol::BUILD_ID),
+        body.replace("__BUILD__", shepr_protocol::BUILD_ID)
+            .replace("__INPUT_LIMIT__", &limits::PANE_INPUTS.to_string())
+            .replace(
+                "__NAMED_KEYS__",
+                &json!(
+                    fleet::NAMED_KEYS
+                        .iter()
+                        .map(|(name, _)| name)
+                        .collect::<Vec<_>>()
+                )
+                .to_string(),
+            ),
     )
         .into_response()
 }
@@ -158,7 +169,7 @@ async fn upgrade(
 async fn connection(mut socket: WebSocket, app: Arc<App>) {
     use tokio::time::{Instant, sleep_until, timeout};
     let (tx, mut output) = mpsc::channel::<Value>(limits::OUTBOX);
-    let (commands, mut inputs) = mpsc::channel::<Value>(1);
+    let (commands, mut inputs) = mpsc::channel::<Value>(limits::MASTER_REQUESTS);
     let api = shepr_api::client::ApiClient::local(app.config.paths());
     let replies = tx.clone();
     let (readings, accounts) = tokio::sync::watch::channel(Vec::new());
@@ -187,7 +198,7 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
             }
         }
     });
-    let (actions, requests) = mpsc::channel(limits::OUTBOX);
+    let (actions, requests) = mpsc::channel(limits::FLEET_REQUESTS);
     let mut fleet = tokio::spawn(fleet::run(
         requests,
         tx.clone(),
@@ -199,6 +210,7 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
         actions,
         tx,
         recording: None,
+        interrupted: None,
         models: Arc::clone(&app.models),
     };
     let mut deadline = Instant::now() + limits::IDLE;
@@ -242,17 +254,34 @@ struct Browser {
     actions: mpsc::Sender<Value>,
     tx: mpsc::Sender<Value>,
     recording: Option<audio::Recording>,
+    interrupted: Option<u32>,
     models: Arc<audio::Models>,
 }
 
 impl Browser {
+    fn interrupt_audio(&mut self) -> Result<()> {
+        let id = self.recording.take().context("no recording")?.id();
+        self.interrupted = Some(id);
+        self.tx.try_send(json!({
+            "type":"voice_error","id":id,"error":"Recording interrupted. Nothing sent."
+        }))?;
+        Ok(())
+    }
+
     // Nothing waits on a full queue. An interrupted audio stream must
     // never produce a final transcript or block an unrelated client.
     fn receive(&mut self, frame: Message) -> Result<()> {
         let raw = match frame {
             Message::Text(raw) => raw,
             Message::Binary(data) => {
-                return self.recording.as_mut().context("no recording")?.push(&data);
+                if self.interrupted.is_some() {
+                    return Ok(());
+                }
+                let recording = self.recording.as_mut().context("no recording")?;
+                if recording.push(&data).is_err() {
+                    self.interrupt_audio()?;
+                }
+                return Ok(());
             }
             Message::Ping(_) | Message::Pong(_) => return Ok(()),
             Message::Close(_) => bail!("closed"),
@@ -263,37 +292,60 @@ impl Browser {
                 msg.as_object_mut()
                     .context("expected command")?
                     .remove("type");
-                self.commands.try_send(msg)?;
+                if let Err(error) = self.commands.try_send(msg) {
+                    let mpsc::error::TrySendError::Full(request) = error else {
+                        bail!("Master stopped");
+                    };
+                    self.tx.try_send(json!({
+                        "type":"error","serial":request["serial"],"op":request["op"],
+                        "error":"Master busy. Request not sent."
+                    }))?;
+                }
             }
             Some("fleet") => {
-                if let Err(error) = self.actions.try_send(msg) {
-                    if matches!(error, mpsc::error::TrySendError::Closed(_)) {
-                        bail!("Fleet observer stopped");
-                    }
-                    let rejected = error.into_inner();
-                    if rejected["op"] == "names" {
-                        // Both editors fall back to the original words on timeout.
-                        return Ok(());
-                    }
-                    let view = rejected["view"].as_u64();
-                    self.tx.try_send(json!({"type":"fleet","op":"error","view":view,"error":"Fleet unavailable."}))?;
+                let reserve = match msg["op"].as_str() {
+                    Some("names") => limits::FLEET_REQUESTS - 2,
+                    Some("input") => limits::CONTROL_RESERVE,
+                    _ => 0,
+                };
+                if self.actions.is_closed() {
+                    bail!("Fleet observer stopped");
+                }
+                if self.actions.capacity() > reserve {
+                    self.actions.try_send(msg)?;
+                } else {
+                    let view = &msg["view"];
+                    let reply = match msg["op"].as_str() {
+                        Some("names") => fleet::miss(&msg),
+                        Some("input") => json!({
+                            "type":"fleet","op":"input","view":view,"id":msg["id"],
+                            "error":"Input queue full. Input not sent."
+                        }),
+                        _ => {
+                            json!({"type":"fleet","op":"error","view":view,"error":"Fleet unavailable."})
+                        }
+                    };
+                    self.tx.try_send(reply)?;
                 }
             }
             Some("record" | "stop" | "cancel") => {
                 let id = u32::try_from(msg["id"].as_u64().context("missing recording id")?)?;
                 if msg["type"] == "record" {
+                    self.interrupted = None;
                     self.recording = Some(audio::Recording::start(
                         id,
                         msg["language"] == "en",
                         Arc::clone(&self.models),
                         self.tx.clone(),
                     ));
+                } else if self.interrupted == Some(id) {
+                    return Ok(());
                 } else if msg["type"] == "stop" {
                     let count = msg["count"].as_u64().context("missing packet count")?;
-                    self.recording
-                        .as_mut()
-                        .context("no recording")?
-                        .stop(id, count)?;
+                    let recording = self.recording.as_mut().context("no recording")?;
+                    if recording.stop(id, count).is_err() {
+                        self.interrupt_audio()?;
+                    }
                 } else if self.recording.as_ref().is_some_and(|r| r.matches(id)) {
                     self.recording = None;
                 }
@@ -301,6 +353,45 @@ impl Browser {
             Some("ping") => self.tx.try_send(json!({"type":"pong"}))?,
             _ => bail!("unknown message"),
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod admission {
+    use super::*;
+
+    #[test]
+    fn busy_requests_leave_room_for_release() -> Result<()> {
+        let (actions, _requests) = mpsc::channel(limits::FLEET_REQUESTS);
+        let (commands, _inputs) = mpsc::channel(limits::MASTER_REQUESTS);
+        let (tx, mut replies) = mpsc::channel(4);
+        let mut browser = Browser {
+            actions,
+            commands,
+            tx,
+            recording: None,
+            interrupted: None,
+            models: Arc::default(),
+        };
+        let mut submit = |msg: Value| browser.receive(Message::Text(msg.to_string().into()));
+        for _ in 0..2 {
+            submit(json!({"type":"master","op":"poll","serial":7}))?;
+        }
+        assert_eq!(replies.try_recv()?["serial"], 7);
+        for _ in 0..3 {
+            submit(json!({"type":"fleet","op":"names","view":4,"id":5}))?;
+        }
+        let miss = replies.try_recv()?;
+        assert_eq!(miss["op"], "pane-names");
+        assert!(miss["text"].is_null());
+        for _ in 0..=limits::PANE_INPUTS {
+            submit(json!({"type":"fleet","op":"input","view":4,"id":6}))?;
+        }
+        assert_eq!(replies.try_recv()?["id"], 6);
+        submit(json!({"type":"fleet","op":"take","on":false,"view":4}))?;
+        assert!(replies.try_recv().is_err());
+        assert_eq!(browser.actions.capacity(), limits::CONTROL_RESERVE - 1);
         Ok(())
     }
 }

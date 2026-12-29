@@ -50,11 +50,6 @@ impl HeadlessServer {
             None
         };
         let change = self.clients.set_surface_active(client_id, active)?;
-        let ClientSurfaceChange {
-            changed,
-            foreground_changed,
-            departure,
-        } = change;
         let projection_revision = {
             let client = self.clients.get_mut(&client_id)?;
             let projection_revision = {
@@ -65,7 +60,7 @@ impl HeadlessServer {
                     // same-boot cached snapshot from the prior surface epoch.
                     shell.snapshot = None;
                 }
-                if !changed && !active {
+                if matches!(change, ClientSurfaceChange::AlreadyInactive) {
                     return Some(SurfaceActivation {
                         changed: false,
                         projection_revision: shell.projection_revision,
@@ -89,23 +84,22 @@ impl HeadlessServer {
             projection_revision
         };
 
-        if active {
-            self.refresh_client_view_keys();
-            if foreground_changed {
-                self.sync_host_theme_from_foreground();
+        match change {
+            ClientSurfaceChange::Activated { foreground_changed } => {
+                self.refresh_client_view_keys();
+                if foreground_changed {
+                    self.sync_host_theme_from_foreground();
+                }
+                self.claim_client_geometry(client_id, GeometryClaimReason::Activate);
+                self.sync_pane_focus();
             }
-            self.claim_client_geometry(client_id, GeometryClaimReason::Activate);
-        } else {
-            if let Some(departure) = departure {
+            ClientSurfaceChange::Deactivated(departure) => {
                 self.apply_client_departures(vec![(client_id, departure)]);
             }
-        }
-        // An inactive surface holds no pane focus; an active one does again.
-        if active {
-            self.sync_pane_focus();
+            ClientSurfaceChange::AlreadyInactive => unreachable!("returned before repaint"),
         }
         Some(SurfaceActivation {
-            changed: changed || active,
+            changed: true,
             projection_revision,
         })
     }

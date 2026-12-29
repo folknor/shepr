@@ -18,6 +18,15 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## SRV-019 - A failed or deferred pane read still looks unchanged
+
+A poisoned pane runtime now answers with an error. What remains: the terminal
+backend in `shepr-mux` folds an unchanged revision, a synchronized update in
+progress and a failed snapshot into one empty answer. A pane whose snapshots
+fail after a successful open leaves stale text on the phone with no sign of it.
+Telling them apart needs the mux read, the protocol's observer answer and
+`crates/shepr-web/src/fleet.rs` to change together, under the same lock.
+
 ## SRV-010 - A full control lane can still cut off a shutdown notice
 
 Shutdown now ends each connection with one terminal barrier under the shared
@@ -106,18 +115,6 @@ Keep control priority and the coalesced wake when room is requested.
   with two clients and an in-flight write. A slow client must never block
   the other's progress.
 
-## SRV-019 - An unreadable pane is reported as unchanged
-
-**Hygiene hunt, server-core.**
-
-* observe_pane maps None from shepr-mux/pane/terminal/backend.rs
-  observe_text to Unchanged. None covers equal revision, synchronization,
-  poisoned lock and terminal_recent_text failure, even on read(None)
-  for a first Follow. An unreadable pane can look current. Use
-  Result<Changed | Unchanged | Deferred, ReadError> and return an
-  explicit unavailable answer on failure. Test a first read during
-  synchronization and a failed snapshot separately.
-
 ## SRV-020 - Who sizes a workspace is written through three setters
 
 **Hygiene hunt, server-core.**
@@ -142,36 +139,6 @@ before and after to infer whether PTYs changed. resize_workspace_panes already
 knows whether full PaneGeometry changed. Return both facts directly. A
 pending cell-only resize flushed at identical recorded geometry can escape
 both loop comparisons. I did not establish a stale mouse mode on screen.
-
-## SRV-021 - A departing client reports ownership changes in two shapes
-
-**Hygiene hunt, server-core.**
-
-* Departure settlement is similarly split. ClientRegistry::set_surface_active
-  puts foreground_changed at the top level on activation, but on
-  deactivation sets that field false and carries the real change inside
-  departure. headless/surface_interest.rs must know which to use.
-  remove_client builds a different variant with identical fields, and
-  apply_client_departures immediately merges them. The current paths
-  handle that convention. Return an exhaustive transition enum carrying
-  ownership change once and a must-use settlement for releases, focus,
-  geometry and theme. Test a foreground departure with held buttons and
-  two different host palettes, including bulk reaping.
-
-## SRV-022 - Missing appearance evidence is handled two ways
-
-**Hygiene hunt, server-core.**
-
-* In clients.rs update_host_theme refuses to infer appearance over an
-  explicit report and set_host_appearance checks it again. The latter
-  can own precedence. In headless.rs sync_host_theme_from_foreground,
-  empty theme plus Unknown leaves the previous appearance, but a
-  palette-only report plus Unknown calls set_host_terminal_appearance_state
-  and can clear it. This is a real distinction between two kinds of
-  missing appearance evidence. I did not find a requirement choosing
-  either fallback. Define it in one host observation merge operation
-  and test palette-first, no reports, explicit then background, and
-  foreground change. Keep theme persistence independent of appearance.
 
 ## SRV-024 - Exhausted counters wrap in some places and saturate in others
 

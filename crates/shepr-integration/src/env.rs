@@ -188,28 +188,78 @@ fn omp_config_root(environment: &IntegrationEnvironment) -> InstallResult<PathBu
     Ok(home.join(config_dir))
 }
 
+/// Only agents that register shell commands have a portable directory recipe.
+pub(super) struct CommandDirectory {
+    pub(super) target: IntegrationTarget,
+    pub(super) variable: Option<EnvVar>,
+    pub(super) fallback: &'static str,
+}
+
+impl CommandDirectory {
+    pub(super) fn new(target: IntegrationTarget) -> InstallResult<Self> {
+        use IntegrationTarget::*;
+
+        let fallback = match target {
+            Claude => ".claude",
+            Codex => ".codex",
+            Kimi => ".kimi-code",
+            Copilot => ".copilot",
+            Devin => ".config",
+            Droid => ".factory",
+            Cursor => ".cursor",
+            Mastracode => ".mastracode",
+            AntigravityCli => ".gemini/config",
+            Grok => ".grok",
+            Pi | Omp | Opencode | Kilo => {
+                return Err(InstallError::ConfigShape(format!(
+                    "{target:?} registers no shell command"
+                )));
+            }
+        };
+        let variable = if target == Devin {
+            Some(EnvVar::XdgConfigHome)
+        } else {
+            target.agent().descriptor().config_dir_override
+        };
+        Ok(Self {
+            target,
+            variable,
+            fallback,
+        })
+    }
+
+    fn resolve(&self, environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
+        if self.target == IntegrationTarget::Devin {
+            return Ok(
+                shepr_core::env::xdg_config_home_with(|var| environment.path(var))?.join("devin"),
+            );
+        }
+        config_dir_from_env_or_home(environment, self.target.agent(), &[self.fallback])
+    }
+}
+
 pub(super) fn claude_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    config_dir_from_env_or_home(environment, Agent::Claude, &[".claude"])
+    CommandDirectory::new(IntegrationTarget::Claude)?.resolve(environment)
 }
 
 pub(super) fn codex_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    config_dir_from_env_or_home(environment, Agent::Codex, &[".codex"])
+    CommandDirectory::new(IntegrationTarget::Codex)?.resolve(environment)
 }
 
 pub(super) fn kimi_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    config_dir_from_env_or_home(environment, Agent::Kimi, &[".kimi-code"])
+    CommandDirectory::new(IntegrationTarget::Kimi)?.resolve(environment)
 }
 
 pub(super) fn copilot_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    config_dir_from_env_or_home(environment, Agent::GithubCopilot, &[".copilot"])
+    CommandDirectory::new(IntegrationTarget::Copilot)?.resolve(environment)
 }
 
 pub(super) fn devin_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    Ok(shepr_core::env::xdg_config_home_with(|variable| environment.path(variable))?.join("devin"))
+    CommandDirectory::new(IntegrationTarget::Devin)?.resolve(environment)
 }
 
 pub(super) fn droid_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    Ok(environment.home_dir()?.join(".factory"))
+    CommandDirectory::new(IntegrationTarget::Droid)?.resolve(environment)
 }
 
 fn agent_config_override(
@@ -273,24 +323,24 @@ pub(super) fn kilo_dir(environment: &IntegrationEnvironment) -> InstallResult<Pa
 }
 
 pub(super) fn cursor_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    config_dir_from_env_or_home(environment, Agent::Cursor, &[".cursor"])
+    CommandDirectory::new(IntegrationTarget::Cursor)?.resolve(environment)
 }
 
 pub(super) fn mastracode_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
-    Ok(environment.home_dir()?.join(".mastracode"))
+    CommandDirectory::new(IntegrationTarget::Mastracode)?.resolve(environment)
 }
 
 pub(super) fn antigravity_cli_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
     // Antigravity CLI discovers global customizations (hooks.json included)
     // from ~/.gemini/config; ~/.gemini/antigravity-cli holds runtime data and
     // is never read for hooks.
-    config_dir_from_env_or_home(environment, Agent::Antigravity, &[".gemini", "config"])
+    CommandDirectory::new(IntegrationTarget::AntigravityCli)?.resolve(environment)
 }
 
 pub(super) fn grok_dir(environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
     // The grok CLI honors GROK_HOME as its config home (config.toml,
     // auth.json, hooks/); mirror it so hook installs land where grok looks.
-    config_dir_from_env_or_home(environment, Agent::Grok, &[".grok"])
+    CommandDirectory::new(IntegrationTarget::Grok)?.resolve(environment)
 }
 
 fn expand_tilde_path_with_environment(

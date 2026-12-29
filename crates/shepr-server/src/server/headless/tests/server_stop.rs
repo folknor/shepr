@@ -20,7 +20,7 @@ const STOP_BUDGET: Duration = Duration::from_secs(5);
 #[test]
 fn an_idle_server_acts_on_server_stop_at_once() {
     let output = shepr_test_support::command_in_scratch(
-        std::env::current_exe().expect("test executable"),
+        shepr_platform::launch_executable().expect("test executable"),
         "idle-server-stop",
     )
     .args(["--exact", ENTRY_POINT, "--ignored", "--nocapture"])

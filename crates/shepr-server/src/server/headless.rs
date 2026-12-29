@@ -838,14 +838,12 @@ impl HeadlessServer {
         else {
             return false;
         };
-        if shell.host_terminal_theme.is_empty()
-            && shell.host_terminal_appearance == app::HostAppearanceReport::Unknown
-        {
-            return false;
-        }
+        // Palette and appearance arrive independently. Keep the last
+        // appearance until the foreground supplies evidence for it.
         let theme = shell.host_terminal_theme;
         let appearance = shell.host_terminal_appearance;
-        let mut changed = self.app.set_host_terminal_appearance_state(appearance);
+        let mut changed = appearance != app::HostAppearanceReport::Unknown
+            && self.app.set_host_terminal_appearance_state(appearance);
         if !theme.is_empty() && self.app.set_host_terminal_theme(theme) {
             // The theme colours pane cells: every client needs a full pass.
             self.mark_view_changed();
@@ -889,18 +887,8 @@ impl HeadlessServer {
         }
         let mut foreground_changed = false;
         for (client_id, departure) in departures {
-            let (changed, held_inputs) = match departure {
-                ClientDeparture::SurfaceDeactivated {
-                    foreground_changed,
-                    held_inputs,
-                }
-                | ClientDeparture::ConnectionRemoved {
-                    foreground_changed,
-                    held_inputs,
-                } => (foreground_changed, held_inputs),
-            };
-            foreground_changed |= changed;
-            self.release_client_shell_inputs(client_id, held_inputs);
+            foreground_changed |= departure.foreground_changed;
+            self.release_client_shell_inputs(client_id, departure.held_inputs);
         }
         if foreground_changed {
             self.sync_host_theme_from_foreground();

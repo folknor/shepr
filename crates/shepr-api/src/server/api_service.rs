@@ -5,7 +5,7 @@
 //! semantics, including the protocol-correct refusal of a connection over the
 //! limit.
 
-use std::io::{self, Write};
+use std::io;
 use std::time::Instant;
 
 use tracing::debug;
@@ -13,7 +13,7 @@ use tracing::debug;
 use super::client_protocol::{ClientGate, ConnectionAdmission, ConnectionSlot};
 use crate::limits::{
     BUSY_REQUEST_ID_TIMEOUT, FINAL_SAVE_ANSWER_TIMEOUT, INITIAL_REQUEST_READ_CHUNK_BYTES,
-    MAX_INITIAL_REQUEST_BYTES, ORDINARY_REQUEST_TIMEOUT, STREAM_WRITE_TIMEOUT,
+    MAX_INITIAL_REQUEST_BYTES, MAX_RESPONSE_BYTES, ORDINARY_REQUEST_TIMEOUT, STREAM_WRITE_TIMEOUT,
 };
 use crate::schema::{
     AppRequest, ErrorResponse, MethodRoute, MethodTraits, Request, ResponseResult, SocketMethod,
@@ -65,12 +65,6 @@ pub(super) fn send_busy_refusal(
     request_id: Option<&str>,
     admission: &ConnectionAdmission,
 ) {
-    // The refuser serves every refused peer in turn; an unbounded write to a
-    // stalled one would hold all the others.
-    if let Err(err) = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT)) {
-        debug!(error = %err, "api refusal write timeout unavailable; closing unanswered");
-        return;
-    }
     let response = ErrorResponse {
         id: request_id.map(str::to_owned),
         error: crate::error::ApiError::new(
@@ -109,10 +103,6 @@ pub(super) fn handle_connection(
     boot_id: &shepr_protocol::BootId,
     gate: &ClientGate,
 ) -> std::io::Result<()> {
-    // Every answer is a bounded write, so a stalled peer cannot hold a slot;
-    // a connection that cannot have that bound is closed unanswered.
-    stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT))?;
-
     let Some(line) = read_request_line_until(&mut stream, deadline)? else {
         return Ok(());
     };
@@ -157,10 +147,8 @@ pub(super) fn handle_connection(
     let peer = || shepr_platform::ipc::peer_description(&stream);
     let response = match route_request(request, server_stop, boot_id, gate, &peer) {
         Route::Immediate(response) => response,
-        Route::StopAnswer(response) => {
-            let written = finish_api_response(&mut stream, &request_id, method_traits, &response);
-            server_stop.stop_answered();
-            return written;
+        Route::StopAnswer(response, _answer) => {
+            return finish_api_response(&mut stream, &request_id, method_traits, &response);
         }
         Route::App(request) => {
             let Ok(app_slot) = app_requests.try_acquire() else {
@@ -198,6 +186,8 @@ fn finish_api_response(
     method: MethodTraits,
     response: &crate::error::EncodedApiResponse,
 ) -> std::io::Result<()> {
+    let refusal = oversized_answer(request_id, response.body.len(), MAX_RESPONSE_BYTES);
+    let response = refusal.as_ref().unwrap_or(response);
     // A client that hung up before its answer is not a server failure, but
     // the log must not claim the response's outcome for an answer nobody got.
     let outcome = match write_text_line(stream, &response.body) {
@@ -214,14 +204,31 @@ fn finish_api_response(
     Ok(())
 }
 
+/// What a caller gets instead of an answer over the limit. Closing the connection
+/// would leave it guessing whether the server failed.
+fn oversized_answer(
+    request_id: &str,
+    size: usize,
+    limit: usize,
+) -> Option<crate::error::EncodedApiResponse> {
+    (size > limit).then(|| {
+        error_response_json(
+            request_id,
+            crate::error::ApiErrorCode::SerializationError,
+            format!("the request ran, but its {size} byte answer is over the limit of {limit}"),
+        )
+    })
+}
+
 /// Where a parsed request is answered.
-enum Route {
+enum Route<'a> {
     /// By the connection thread, without the app loop.
     Immediate(crate::error::EncodedApiResponse),
-    /// An accepted stop's answer, carrying the final save result. The
-    /// connection thread settles it with `ServerStopSignal::stop_answered`
-    /// once written, so the server does not exit under it.
-    StopAnswer(crate::error::EncodedApiResponse),
+    /// Keep the reply registered through the socket write.
+    StopAnswer(
+        crate::error::EncodedApiResponse,
+        crate::stop::StopAnswer<'a>,
+    ),
     /// By the app loop.
     App(AppRequest),
 }
@@ -229,13 +236,13 @@ enum Route {
 /// Answers socket-routed controls on the connection thread, including while
 /// App is restoring or stalled. The schema generates the route split and the
 /// app method subset; this function performs each socket method's action.
-fn route_request(
+fn route_request<'a>(
     request: Request,
-    server_stop: &crate::ServerStopSignal,
+    server_stop: &'a crate::ServerStopSignal,
     boot_id: &shepr_protocol::BootId,
     gate: &ClientGate,
     peer: &dyn Fn() -> Option<String>,
-) -> Route {
+) -> Route<'a> {
     let Request { id, method } = request;
     let method = match method.into_route() {
         MethodRoute::Socket(SocketMethod::Ping(_)) => {
@@ -299,13 +306,13 @@ fn route_request(
     Route::App(AppRequest { id, method })
 }
 
-fn stop_server(
+fn stop_server<'a>(
     id: &str,
     expected_boot_id: Option<&shepr_protocol::BootId>,
     actual: &shepr_protocol::BootId,
-    server_stop: &crate::ServerStopSignal,
+    server_stop: &'a crate::ServerStopSignal,
     peer: &dyn Fn() -> Option<String>,
-) -> Route {
+) -> Route<'a> {
     // The conditional operation has its own method name because this request
     // crosses builds. A server that predates it rejects the method instead of
     // ignoring a guard and treating the request as an unconditional stop. A
@@ -328,11 +335,12 @@ fn stop_server(
         }
     }
     shepr_platform::structured_log!(INFO, event = server.stop, outcome = Accepted, request_id = id, boot_id = %actual, expected_boot_id = ?expected_boot_id, "server stop accepted");
+    let answer = server_stop.reserve_answer();
     server_stop.request(crate::StopReason::ApiStop { caller: peer() });
     // The answer waits for the final save so it can carry its result. The
     // server keeps its socket through that save, so the client would wait
     // that long for the socket to go anyway; its stop deadline covers both.
-    let Some(final_save_error) = server_stop.wait_for_final_save(FINAL_SAVE_ANSWER_TIMEOUT) else {
+    let Some(final_save_error) = answer.wait(FINAL_SAVE_ANSWER_TIMEOUT) else {
         // The result never came, so no save outcome is claimed either way: an
         // error answer ends the stop request, and the server's own log says
         // what became of the save.
@@ -349,9 +357,10 @@ fn stop_server(
         id: id.to_owned(),
         result: ResponseResult::ServerStopCompleted { final_save_error },
     };
-    Route::StopAnswer(crate::serialize_response_or_error_with_outcome(
-        id, &response,
-    ))
+    Route::StopAnswer(
+        crate::serialize_response_or_error_with_outcome(id, &response),
+        answer,
+    )
 }
 
 /// Reads the connection's one request line with blocking reads bounded by an
@@ -380,49 +389,18 @@ fn read_request_line_blocking(
     stream: &mut LocalStream,
     deadline: Instant,
 ) -> std::io::Result<Option<String>> {
-    use std::io::Read as _;
-
-    let mut reader = LocalStreamDeadlineReader::new(stream, deadline);
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; INITIAL_REQUEST_READ_CHUNK_BYTES];
-    loop {
-        let read = match reader.read(&mut chunk) {
-            Ok(read) => read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out reading api request",
-                ));
-            }
-            Err(err) => return Err(err),
-        };
-        if read == 0 {
-            return Ok(None);
-        }
-        let chunk = &chunk[..read];
-        let newline = chunk.iter().position(|byte| *byte == b'\n');
-        bytes.extend_from_slice(&chunk[..newline.map_or(read, |index| index + 1)]);
-        // The limit covers the line without its newline.
-        let line_len = bytes.len() - usize::from(newline.is_some());
-        if line_len > MAX_INITIAL_REQUEST_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "api request line is too large",
-            ));
-        }
-        if newline.is_some() {
-            return String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
-        }
-    }
+    let reader = LocalStreamDeadlineReader::new(stream, deadline);
+    let reader = io::BufReader::with_capacity(INITIAL_REQUEST_READ_CHUNK_BYTES, reader);
+    crate::line::read(reader, MAX_INITIAL_REQUEST_BYTES)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn write_text_line(stream: &mut LocalStream, value: &str) -> std::io::Result<()> {
-    stream.write_all(value.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()
+    // clock-io-ok: one write window includes the terminator and all retries.
+    let deadline = Instant::now() + STREAM_WRITE_TIMEOUT;
+    crate::line::write(stream, value, MAX_RESPONSE_BYTES, deadline)
 }
 
 fn write_text_line_allow_disconnect(stream: &mut LocalStream, value: &str) -> std::io::Result<()> {
@@ -534,12 +512,22 @@ mod tests {
     use super::*;
     use crate::schema::{AppMethod, Method};
     use shepr_test_support::ScratchDir;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn an_oversized_answer_becomes_an_explicit_error_for_its_request() {
+        assert!(oversized_answer("list", 10, 10).is_none());
+        let refusal = oversized_answer("list", 11, 10).expect("over the limit");
+        assert_eq!(refusal.outcome, crate::error::ApiLogOutcome::Error);
+        let answer: ErrorResponse = serde_json::from_str(&refusal.body).expect("error answer");
+        assert_eq!(answer.id.as_deref(), Some("list"));
+        assert!(answer.error.message.contains("11 byte"));
+    }
 
     fn running() -> crate::ServerStopSignal {
         crate::ServerStopSignal::default()
@@ -559,10 +547,7 @@ mod tests {
     ) -> crate::error::EncodedApiResponse {
         match route_request(request, server_stop, &this_boot(), gate, &|| None) {
             Route::Immediate(response) => response,
-            Route::StopAnswer(response) => {
-                server_stop.stop_answered();
-                response
-            }
+            Route::StopAnswer(response, _answer) => response,
             Route::App(request) => dispatch_to_app(request, api_tx).response,
         }
     }
@@ -706,10 +691,7 @@ mod tests {
             .expect("reader thread")
             .expect("test precondition")
             .expect("request line");
-        assert_eq!(
-            line,
-            "{\"id\":\"late\",\"method\":\"ping\",\"params\":{}}\n"
-        );
+        assert_eq!(line, "{\"id\":\"late\",\"method\":\"ping\",\"params\":{}}");
     }
 
     #[test]

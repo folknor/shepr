@@ -18,6 +18,32 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## NET-020 - Watches of stopped machines have no capacity of their own
+
+Fleet batches, preflight and the client helpers now survive a thread that cannot
+start. What remains: watches of stopped machines share capacity with other
+blocking work, so many of them could starve it, and spawn failure has no test.
+
+## NET-021 - The SSH directory sweep is process-wide and can block on removal
+
+Each directory is now cleaned once, outside the lock, and late registrations are
+refused. What remains: the registry belongs to the process instead of a session,
+and the grace period bounds only the owner's wait, so one filesystem removal
+that hangs still blocks its thread.
+
+## NET-026 - Bridge records still share stderr with shell output
+
+Bridge failures now need session evidence, the expected exit and one recognised
+record. What remains: diagnostics share stderr with the record, so a line printed
+after the marker that imitates one is still believed. A separate frame needs the
+bridge's producer and reader to change together.
+
+## NET-027 - A stop result over SSH is an exit code, not a record
+
+Reserved stop codes now need the command's own marker. What remains: between
+equal builds the result is still an exit code instead of a typed completion
+record written by the stop command.
+
 ## NET-019 - The reconnect promise leaves out bridge cleanup and scheduling
 
 SSH commands reserve time for their cleanup, but the inequality in
@@ -37,36 +63,6 @@ about a running deploy. shepr-remote/src/server_lifecycle.rs drops it, so
 A server started over SSH drops its ready notice. shepr-remote/src/host.rs
 cannot print it into the preamble, and there is no other channel to the client.
 
-## NET-020 - Per-machine work assumes threads can always start
-
-**Hygiene hunt, client-remote.**
-
-- **Per-machine concurrency assumes spare threads.** R/fleet.rs on_every_machine and
-  R/preflight.rs check_round use infallible scoped spawn per configured row. R/process.rs,
-  R/bridge.rs and R/relay.rs use thread::spawn for pipe workers. C/launch.rs
-  HostHelpers::spawn_threads does likewise. The validated machine list has no count bound I
-  found. Resource exhaustion panics, potentially after other fleet stops have started.
-  E/supervisor.rs uses the blocking pool for long-lived watches as well as connection work.
-  Enough watches can starve new attempts. Use fallible spawning with per-machine outcomes,
-  bounded concurrent short operations and independently pollable watches. Test injected spawn
-  failure and more waiting machines than short-operation slots. R/preflight.rs test-only
-  check_concurrently duplicates the production scheduling loop, so its parallelism tests cannot
-  enforce the production path. Inject the probe into one scheduler.
-
-## NET-021 - SSH directory teardown has two owners and holds a lock over IO
-
-**Hygiene hunt, client-remote.**
-
-- **Teardown has two owners and holds a global mutex across filesystem work.** R/ssh.rs
-  ManagedSshConfigDirectory::drop removes the directory before its registration drops.
-  TeardownRegistry::release_all drains and removes under the pending mutex after grace, even for
-  owners still alive. The same directory can be removed twice concurrently, registration can
-  arrive after the drain, and grace does not bound filesystem work. C/launch.rs and G/session.rs
-  independently supply one second from C/limits.rs SSH_RESOURCE_RELEASE_TIMEOUT and G/limits.rs
-  SSH_CLEANUP. Make the registry session-owned, close admission, claim each cleanup once and
-  release the lock before IO. Put the default grace in R/limits.rs. Test a blocked remover, late
-  registration and simultaneous owner drop.
-
 ## NET-025 - Recognising a refused login depends on English stderr
 
 **Hygiene hunt, client-remote.**
@@ -80,41 +76,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   classify raw evidence before adding display context, and require an operator for ambiguous
   pre-session refusals. Test unfamiliar, truncated and mixed diagnostics alongside known network
   errors. Text matching cannot prove the reason for every OpenSSH exit.
-
-## NET-026 - Shell noise and control records share a stream
-
-**Hygiene hunt, client-remote.**
-
-- **Shell noise and control records share a stream.** R/bridge.rs
-  classified_remote_bridge_failure accepts the first matching substring anywhere on a stderr
-  line, even before checking the process exit class. R/host.rs puts the class before potentially
-  long detail, while R/process.rs retains the tail. Noise can supply a false class or evict the
-  real one. R/discovery.rs json_records silently skips malformed newer responses in favor of
-  older parseable lines. parse_client_status_json even skips valid records lacking identity.
-  R/server_lifecycle.rs and R/fleet.rs use last_json_record without that extra rule. Preserve
-  tolerated banners, frame a single result separately from diagnostics and reject ambiguous
-  records. Test two results, a truncated final result, marker-like prose and oversized detail.
-  Do not change the raw preamble order.
-
-**Design hunt, client-remote.**
-
-*Keep SSH evidence typed until the final IO boundary*
-
-High confidence. R/failure.rs SshFailureDiagnostic::from_error recovers exact origin only for a direct downcast. Otherwise it infers origin from EndpointFailure::cause. For example RemoteCandidateMismatch and ordinary incompatibility both display as Incompatible. Losing the wrapper turns the former into RemoteCompatibility. R/failure/evidence.rs treats the former as invalidating an executable and the latter as InstallChanged. R/machine_ssh.rs observe_failure also checks cause separately to demote a verified executable to a hint. Local setup classification likewise uses direct downcasts in local_setup_error and is_launch_fatal_setup_error, while L/failure.rs EndpointFailure::from_error searches sources. These are fragile contracts for adding context. I did not find a current wrapper that demonstrably corrupts a candidate mismatch.
-
-Use a typed remote error carrying original evidence, public failure and optional IO kind. Let R/failure/evidence.rs answer cache disposition including recheck, discovery continuation and candidate rejection. Keep terminal-safe RemoteText at the display boundary. Project into EndpointFailure once when leaving the connector. Keep OpenSSH text recognition localized. For shepr's own errors, R/host.rs classified_bridge_failure renders a leading marker yet R/process.rs retains only the tail of stderr and R/bridge.rs scans it. A sufficiently long diagnostic can lose the classification. Retain the small record independently from the bounded tail.
-
-## NET-027 - A shell's own exit code can read as a stop result
-
-**Hygiene hunt, client-remote.**
-
-- **A shell result is assumed to be a stop result.** R/server_lifecycle.rs
-  stop_remote_server_with_ssh interprets exit 3 or 4 directly as replacement or no server.
-  R/ssh.rs normalize_remote_stdout permits a missing marker on nonzero exit. An account startup
-  script exiting 4 before the wrapper runs can therefore lead to a clean fleet stop row.
-  Conditional on the shell. Require evidence of command execution before decoding reserved stop
-  statuses, with a typed completion record for same-build peers and at least the wrapper marker
-  for cross-build peers. Exercise each code with and without a marker.
 
 ## NET-028 - The remote wrapper does not always reach its exit remapping
 

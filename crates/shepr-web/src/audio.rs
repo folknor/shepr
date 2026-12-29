@@ -85,6 +85,9 @@ impl Recording {
             let message = match result {
                 Ok(Outcome::Cancelled) => return,
                 Ok(Outcome::Text(text)) => json!({"type":"final","id":id,"text":text}),
+                Ok(Outcome::Refused) => {
+                    json!({"type":"voice_error","id":id,"error":"Recording could not start. Try again."})
+                }
                 Ok(Outcome::NoSpeech) => {
                     json!({"type":"voice_error","id":id,"error":"No speech detected."})
                 }
@@ -101,6 +104,11 @@ impl Recording {
             input: Some(tx),
         }
     }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
     pub(crate) fn matches(&self, id: u32) -> bool {
         self.id == id
     }

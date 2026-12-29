@@ -26,6 +26,7 @@ pub enum Event {
     /// Safe stage and cause only. Never include recognised words.
     Fault(&'static str, String),
     RoomPaused,
+    WakeRefused,
     Wake(Arc<Control>, u64),
     Phrase {
         id: u64,
@@ -261,10 +262,15 @@ impl Listening {
             || self.ending.len() >= MAX_RECORDINGS
             || !control.active()
         {
-            if let Some(reply) = trial {
-                drop(reply.send(Outcome::Cancelled));
+            let outcome = if control.cancelled() {
+                Outcome::Cancelled
             } else {
-                publish(Event::Finished(control, Outcome::Cancelled));
+                Outcome::Refused
+            };
+            if let Some(reply) = trial {
+                drop(reply.send(outcome));
+            } else {
+                publish(Event::Finished(control, outcome));
             }
             return Ok(());
         }
@@ -417,12 +423,16 @@ impl Listening {
         self.settle_release(publish)?;
         self.complete(false, publish)?;
         if self.active.is_none()
-            && self.ending.len() < MAX_RECORDINGS
             && let Some(offset) = edge
         {
-            self.start(Arc::default(), None, true, publish)?;
-            // Preserve even the fraction of a microphone block after the rise.
-            audio = &audio[offset..];
+            if self.ending.len() >= MAX_RECORDINGS {
+                // The phrase checks below still need this block.
+                publish(Event::WakeRefused);
+            } else {
+                self.start(Arc::default(), None, true, publish)?;
+                // Preserve even the fraction of a microphone block after the rise.
+                audio = &audio[offset..];
+            }
         }
 
         if let Some(a) = &mut self.active
@@ -739,6 +749,15 @@ mod tests {
     fn replay_overlapping_holds() -> Result<()> {
         let mut l = listener(Scope::Busy, false)?;
         l.command(Command::Room(Some(7)), &mut |_| {})?;
+        let released = Arc::new(Control::default());
+        released.finish();
+        let mut refused = false;
+        l.command(Command::Hold(Arc::clone(&released)), &mut |event| {
+            if let Event::Finished(control, Outcome::Refused) = event {
+                refused = Arc::ptr_eq(&released, &control);
+            }
+        })?;
+        assert!(refused);
         let speech = clip("short-east")?;
         let controls = [Arc::new(Control::default()), Arc::default(), Arc::default()];
         let (send, receive) = std::sync::mpsc::channel();
@@ -748,7 +767,7 @@ mod tests {
         let extra = Arc::new(Control::default());
         let mut publish = |event| match event {
             Event::Finished(control, Outcome::Text(_)) => finished.push(control),
-            Event::Finished(control, Outcome::Cancelled) => {
+            Event::Finished(control, Outcome::Refused) => {
                 assert!(Arc::ptr_eq(&extra, &control));
                 refused = true;
             }

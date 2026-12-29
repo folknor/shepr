@@ -157,9 +157,8 @@ pub(super) fn unavailable(
             }
             let row = machine_row(output, machine);
             if row["machine"] == *machine && row["outcome"] == "failed" {
-                let reason = row["error"].as_str().unwrap_or("no response");
                 return Some(answer(format!(
-                    "I couldn't complete that request on {machine} ({reason})."
+                    "I couldn't complete that request on {machine}. The last observation failed."
                 )));
             }
         }

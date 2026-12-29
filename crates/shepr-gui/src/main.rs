@@ -71,9 +71,17 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn reset_gesture(&mut self) {
+        self.scroll = Default::default();
+        self.pressed = None;
+    }
+
     fn sync_pane_focus(&mut self, active: bool) {
         let focused = active && self.pane_input();
         if self.pane_focused != focused {
+            if !focused {
+                self.reset_gesture();
+            }
             self.pane_focused = focused;
             let _result = self
                 .actions
@@ -161,9 +169,18 @@ impl Desktop {
                                 gpui::ClipboardItem::new_string(text),
                             );
                         }
-                        if display.surface.as_ref().map(|s| &s.destination)
-                            != this.display.surface.as_ref().map(|s| &s.destination)
-                        {
+                        let next = display.surface.as_ref().map(|s| &s.destination);
+                        let shown = this.display.surface.as_ref().map(|s| &s.destination);
+                        if next != shown {
+                            // A press can itself focus another pane or close a dialog.
+                            // Its drag and release still belong to the same server.
+                            let held = next
+                                .zip(shown)
+                                .is_some_and(|(next, shown)| next.same_connection(shown));
+                            if !held {
+                                this.pressed = None;
+                            }
+                            this.scroll = Default::default();
                             this.marked.clear();
                         }
                         for (&widget, handle) in &this.scrolls {
@@ -180,6 +197,7 @@ impl Desktop {
                             this.prefix = false;
                             this.consumed_keys.clear();
                             this.voice.dialog_changed(this.master.idle_for_speech());
+                            this.reset_gesture();
                             this.marked.clear();
                             this.painted.replace(None);
                         }
@@ -745,6 +763,21 @@ impl Desktop {
                 .p_3()
                 .bg(rgb(0x304353));
         }
+        let refused = self.actions.refused();
+        if refused {
+            messages = messages.child(
+                div()
+                    .id("input-refused")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.actions.clear_refusal();
+                        cx.notify();
+                    }))
+                    .child(
+                        "Window input refused. Check the pane before continuing. Click to dismiss.",
+                    ),
+            );
+        }
         if !d.status.is_empty() {
             messages = messages.child(d.status.clone());
         }
@@ -773,7 +806,7 @@ impl Desktop {
         if startup {
             messages = messages.child(self.notice(cx));
         }
-        if !d.status.is_empty() || startup {
+        if !d.status.is_empty() || startup || refused {
             root = root.child(messages);
         }
         if let Some(question) = &d.question {

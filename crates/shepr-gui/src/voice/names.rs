@@ -149,7 +149,7 @@ impl Desktop {
         let index = matches!(operation, Operation::Vocabulary { .. });
         let (tx, rx) = oneshot::channel();
         let until = Instant::now() + if index { VOICE_REPLY_WAIT } else { NAME_WAIT };
-        drop(self.actions.send(Action::Names(
+        let _result = self.actions.send(Action::Names(
             route.0.clone(),
             Query {
                 id,
@@ -157,7 +157,7 @@ impl Desktop {
                 operation,
             },
             tx,
-        )));
+        ));
         cx.spawn(async move |this, cx| {
             let timer = cx
                 .background_executor()

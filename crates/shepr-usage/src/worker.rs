@@ -386,6 +386,7 @@ enum GateKey {
 #[derive(Default)]
 struct HostState {
     in_flight: Option<u64>,
+    next_class: u8,
     /// No request starts before this (spacing, or a held slot's retry).
     not_before: Option<Instant>,
 }
@@ -398,6 +399,14 @@ enum Job {
 }
 
 impl Job {
+    fn class(&self) -> u8 {
+        match self {
+            Self::Identity(_) => 0,
+            Self::Usage(_) => 1,
+            Self::Profile(_) => 2,
+        }
+    }
+
     fn gate(&self) -> GateKey {
         match self {
             Self::Identity(generation) => GateKey::Identity(*generation),
@@ -488,6 +497,7 @@ struct Worker {
     generations: HashMap<Generation, GenerationState>,
     rejected: Tombstones,
     denied: Tombstones,
+    invalid_headers: Tombstones,
     gates: HashMap<GateKey, Gate>,
     gates_exhausted: bool,
     accounts: BTreeMap<AccountKey, AccountState>,
@@ -579,6 +589,7 @@ impl Worker {
             generations: HashMap::new(),
             rejected: Tombstones::default(),
             denied: Tombstones::default(),
+            invalid_headers: Tombstones::default(),
             gates: HashMap::new(),
             gates_exhausted: false,
             accounts: BTreeMap::new(),
@@ -983,6 +994,7 @@ impl Worker {
         let mut live = self.held_generations();
         self.rejected.trim(&live);
         self.denied.trim(&live);
+        self.invalid_headers.trim(&live);
         live.extend(self.pending.values().map(|pending| pending.generation));
         self.generations.retain(|generation, _| {
             live.contains(generation)
@@ -1249,7 +1261,7 @@ impl Worker {
         host: Host,
         now: Instant,
         wall: SystemTime,
-    ) -> Vec<(u8, Option<Instant>, Job, Generation)> {
+    ) -> Vec<(Option<Instant>, Job, Generation)> {
         let mut jobs = Vec::new();
         if host == Host::Anthropic {
             for (generation, state) in &self.generations {
@@ -1260,7 +1272,6 @@ impl Worker {
                 {
                     let key = GateKey::Identity(*generation);
                     jobs.push((
-                        0,
                         self.gate(&key).and_then(Gate::due_at),
                         Job::Identity(*generation),
                         *generation,
@@ -1279,7 +1290,6 @@ impl Worker {
                 continue;
             };
             jobs.push((
-                1,
                 self.usage_due(key, generation),
                 Job::Usage(key.clone()),
                 generation,
@@ -1287,7 +1297,6 @@ impl Worker {
             if matches!(key, AccountKey::Claude { .. }) {
                 let profile = GateKey::Profile(key.clone());
                 jobs.push((
-                    2,
                     self.gate(&profile).and_then(Gate::due_at),
                     Job::Profile(key.clone()),
                     generation,
@@ -1297,18 +1306,14 @@ impl Worker {
         jobs
     }
 
-    /// The most urgent due job for `host`: identity first, then usage, then
-    /// the routine profile refresh; within each, the longest overdue.
+    /// Rotate due classes per host, longest overdue first within a class.
     fn next_job(&self, host: Host, now: Instant, wall: SystemTime) -> Option<(Job, Generation)> {
-        let mut due: Vec<_> = self
-            .candidate_jobs(host, now, wall)
+        let next = self.hosts.get(&host).map_or(0, |state| state.next_class);
+        self.candidate_jobs(host, now, wall)
             .into_iter()
-            .filter(|(_, at, _, _)| at.is_none_or(|at| at <= now))
-            .collect();
-        due.sort_by_key(|(priority, at, _, _)| (*priority, *at));
-        due.into_iter()
-            .next()
-            .map(|(_, _, job, generation)| (job, generation))
+            .filter(|(at, _, _)| at.is_none_or(|at| at <= now))
+            .min_by_key(|(at, job, _)| (job.class() < next, job.class(), *at))
+            .map(|(_, job, generation)| (job, generation))
     }
 
     fn start_request(&mut self, host: Host, now: Instant, wall: SystemTime) {
@@ -1360,6 +1365,7 @@ impl Worker {
         // Spacing counts from the start, whatever the request turns out to be.
         state.not_before = Some(now + self.timing.host_spacing);
         if started.is_ok() {
+            state.next_class = job.class() + 1;
             state.in_flight = Some(attempt);
             self.pending.insert(
                 attempt,
@@ -1426,7 +1432,11 @@ impl Worker {
         }
         match outcome {
             // Nothing was sent, so this is no provider's verdict on the login.
-            Outcome::Refused(_) => {
+            Outcome::Refused(crate::transport::Refusal::InvalidHeaderValue) => {
+                let held = self.held_generations();
+                self.invalid_headers.insert(generation, &held);
+            }
+            Outcome::Refused(crate::transport::Refusal::NonFixtureCredential) => {
                 self.failed(
                     &pending.job,
                     FailureClass::Transport,
@@ -1676,7 +1686,7 @@ impl Worker {
                     continue;
                 }
                 let free_at = state.and_then(|state| state.not_before);
-                for (_, due, _, _) in self.candidate_jobs(host, now, wall) {
+                for (due, _, _) in self.candidate_jobs(host, now, wall) {
                     let start = match (due, free_at) {
                         (Some(due), Some(free)) => due.max(free),
                         (Some(at), None) | (None, Some(at)) => at,
@@ -1797,7 +1807,9 @@ impl Worker {
                 let Some(credential) = &source.credential else {
                     return Availability::NotYetRead;
                 };
-                if self.rejected.contains(credential.generation) {
+                if self.invalid_headers.contains(credential.generation) {
+                    Availability::Unsupported
+                } else if self.rejected.contains(credential.generation) {
                     Availability::Rejected
                 } else if self.denied.contains(credential.generation) {
                     Availability::Denied

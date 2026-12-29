@@ -8,7 +8,7 @@ fn terminal_resize_signal_is_recorded_once_per_delivery() {
     use std::process::Stdio;
 
     let mut child = shepr_test_support::command_in_scratch(
-        std::env::current_exe().expect("test executable"),
+        launch_executable().expect("test executable"),
         "terminal-resize-signal",
     );
     let status = child
@@ -38,7 +38,7 @@ fn terminal_resize_signal_subprocess_entry_point() {
         return;
     }
 
-    watch_terminal_resize_signal();
+    watch_terminal_resize_signal().expect("install SIGWINCH handler");
     assert!(!take_terminal_resize_signal());
 
     // SAFETY: raise(3) delivers SIGWINCH to this thread; the handler that

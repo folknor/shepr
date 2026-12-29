@@ -373,7 +373,7 @@ fn writable_directory_does_not_bypass_read_only_config() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("test precondition");
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o777)).expect("test precondition");
     let mut child = shepr_test_support::command_in_scratch(
-        std::env::current_exe().expect("test precondition"),
+        shepr_platform::launch_executable().expect("test precondition"),
         "config-read-only-child",
     );
     child
@@ -440,7 +440,9 @@ fn partial_write_errors_preserve_files_and_leave_no_staging_file() {
         Step::Ignore(Signal::Xfsz),
         Step::LimitFileSize(1024),
         Step::Exec(vec![
-            std::env::current_exe().expect("test precondition").into(),
+            shepr_platform::launch_executable()
+                .expect("test precondition")
+                .into(),
             "--exact".into(),
             "config_file::tests::partial_write_errors_preserve_files_and_leave_no_staging_file"
                 .into(),

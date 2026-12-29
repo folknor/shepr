@@ -22,7 +22,12 @@ extern "C" fn record_terminal_resize_signal(_signal: libc::c_int) {
 }
 
 /// Records SIGWINCH events that size polling can miss.
-pub fn watch_terminal_resize_signal() {
+///
+/// The handler stays for the life of the process. Nothing needs the previous
+/// disposition back: the one caller is the TUI, which exits after its watcher
+/// ends, the default action ignores this signal, and a child gets that default
+/// because `exec` resets a handled signal.
+pub fn watch_terminal_resize_signal() -> std::io::Result<()> {
     // SAFETY: sigaction is a plain C struct; all-zero is a valid value (no
     // flags, empty mask, SIG_DFL), and the fields that matter are set below.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -34,9 +39,13 @@ pub fn watch_terminal_resize_signal() {
     // action pointer is null, and the handler is async-signal-safe: it does
     // one atomic store and nothing else.
     unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut());
+        if libc::sigemptyset(&mut action.sa_mask) != 0
+            || libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut()) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
     }
+    Ok(())
 }
 
 /// Returns whether a terminal size change was signalled since the last call.
@@ -124,6 +133,10 @@ pub fn detach_server_daemon_command(command: &mut Command) {
 /// `current_exe()`, for anything that re-executes shepr or hands its path to
 /// another process: once an install replaces the binary, Linux reports the
 /// running inode as an unlinked path that nothing can execute.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the resolver the raw path is sealed behind"
+)]
 pub fn launch_executable() -> std::io::Result<PathBuf> {
     resolve_launch_executable(std::env::current_exe()?, is_regular_file)
 }

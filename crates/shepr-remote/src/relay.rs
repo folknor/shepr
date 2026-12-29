@@ -67,7 +67,7 @@ fn forward_remote_bridge_stdio_with_timeout(
     let mut socket_to_stdout = TrackedIo::new(stream.try_clone()?, Some(activity.clone()));
     let control = stream.try_clone()?;
     let mut stdin_to_socket = stream;
-    let _upload = std::thread::spawn(move || {
+    let _upload = std::thread::Builder::new().spawn(move || {
         let mut stdin = TrackedIo::new(std::io::stdin(), Some(activity.clone()));
         // The download side reports how the relay ended. A socket the server
         // closed (or the idle watchdog shut down) is an ordinary end for the
@@ -86,13 +86,13 @@ fn forward_remote_bridge_stdio_with_timeout(
         {
             shepr_platform::structured_log!(WARN, event = remote.bridge_half_close, outcome = Error, bridge_pid = std::process::id(), error = %err, "SSH bridge failed to half-close the server socket");
         }
-    });
-    let _download = std::thread::spawn(move || {
+    })?;
+    let _download = std::thread::Builder::new().spawn(move || {
         let result = copy_flush(&mut socket_to_stdout, &mut stdout);
         // The receiver is gone only after an idle expiry already returned,
         // and the process is ending then; the download result is moot.
         events.send(RelayEvent::Download(result)).ok();
-    });
+    })?;
     match relay.recv() {
         Ok(RelayEvent::Download(result)) => result.map(|()| RemoteBridgeOutcome::Closed),
         Ok(RelayEvent::Expired(idle_for)) => {

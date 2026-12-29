@@ -264,6 +264,10 @@ fn slot() -> &'static Slot {
     SLOT.get_or_init(acquire_slot)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a scratch tree is named after the test executable that owns it"
+)]
 fn acquire_slot() -> Slot {
     let exe = std::env::current_exe().unwrap_or_else(|error| {
         // Refusing is mandatory: a shared fallback name would let two

@@ -123,13 +123,13 @@ impl Desktop {
                 };
                 self.master.key(&editor_key, false, cx);
             }
-            "copy" => self.send_input(WindowInput::Copy),
+            "copy" => self.send_input(WindowInput::Copy, cx),
             "paste" => {
                 if let Some(text) = cx
                     .read_clipboard(gpui::ClipboardKind::Standard)
                     .and_then(|i| i.text())
                 {
-                    self.send_input(WindowInput::Paste(text));
+                    self.send_input(WindowInput::Paste(text), cx);
                 }
             }
             "language" => self.switch_language(cx),

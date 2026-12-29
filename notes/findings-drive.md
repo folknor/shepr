@@ -31,38 +31,6 @@ reading a partial manifest grammar. Custom install roots (`CARGO_HOME`) and the
 full build selection are not covered. Either the build tool publishes an install
 inventory, or shepr keeps a documented subset and says unknown outside it.
 
-## DRV-008 - The first accepted stop can miss the final save error
-
-**Defect hunt, drive-api.**
-
-*The first accepted stop can miss the final save error*
-
-Low likelihood, high confidence in the concurrency gap. `reference/session-save-shutdown.md` promises the attempted save error to every accepted stopper.
-
-In `crates/shepr-api/src/server/api_service.rs::stop_server`, the worker calls `server_stop.request` and only afterwards enters `wait_for_final_save`. The latter increments unanswered in `crates/shepr-api/src/stop.rs`. Deschedule the worker immediately after it wakes the app. A fast failing save and teardown can run through `wait_for_stop_answers` with zero unanswered. In `server/headless/lifecycle.rs::release_socket_after_save_observed`, a published result skips the fallback wait. The process can exit under the first worker. `crates/shepr-launch/src/stop.rs::send_stop_request` counts empty responses as accepted with no error, so the operator can see a clean stop.
-
-The comment on wait_for_stop_answers accepts a second stop arriving after the wait. This interleaving needs only the original stopper. Acquire a reply obligation before publishing the stop signal and release it on every exit, including timeout and abandoned write. A barrier between wake and wait would make the gap deterministic.
-
-**Hygiene hunt, drive-api.**
-
-- API/server/api_service.rs stop_server publishes server_stop.request before wait_for_final_save increments unanswered in API/stop.rs. A scheduler pause in between allows even the first stopper to miss wait_for_stop_answers. The comment there accepts a late second stopper but assumes the first is protected. Route::StopAnswer also relies on a later manual stop_answered call and saturating_sub hides imbalance. Register an answer guard before signalling, release on drop including timeout, and test a barrier between admission and wait. server/limits.rs STOP_ANSWER_WAIT is 1 second versus a 5-second stream write allowance. reference/session-save-shutdown.md promises an answer to every accepted stopper subject to bounds. Record the actual window. crates/shepr-launch/src/stop.rs treats empty responses and some IO failures as accepted pending disappearance, so a lost final-save error can be invisible. Preserve compatibility with an explicit bare ok separately from transport loss.
-
-**Design hunt, drive-api.**
-
-- **Stop completion, high confidence.** api/stop.rs FinalSaveCompletion has completed plus optional error, wait_for_final_save returns Option<Option<String>> and a successful wait increments a debt paid manually by api/server/api_service.rs handle_connection after Route::StopAnswer. Use Pending or Finished(Result<(), SaveError>) internally and return a guard that settles the unanswered count on drop. ConnectionSlot in api/server/client_protocol.rs is the local precedent. Keep timeout distinct from successful save and keep the older bare ok stop answer. This proposal does not close the late-second-stopper race described in wait_for_stop_answers.
-
-## DRV-009 - Socket writes do not enforce the overall deadline
-
-**Defect hunt, drive-api.**
-
-*Socket writes do not enforce the claimed overall deadline*
-
-Medium confidence on practical impact, high on mechanism. `crates/shepr-api/src/client.rs::request_value_until` documents one deadline across connect, write and read. `request_value_on_stream_until` sets a socket send timeout once before serialization. `write_request` uses write_all and a separate newline write. A partial write can return progress and the next write gets the original timeout again. The deadline reader only takes over after the request is sent. The server similarly sets a single write timeout in `server/api_service.rs` and uses multiple writes for a response. A slowly draining peer can hold a worker past the stated bound even though a completely stalled peer times out. Large detection responses are a plausible case. I did not measure socket buffer sizes. Use an absolute deadline through partial writes, as the reader already does.
-
-**Hygiene hunt, drive-api.**
-
-- API/client.rs request_value_on_stream_until sets a relative write timeout once, ignores InvalidInput from setting it and then write_request uses write_all twice and flush. API/server/api_service.rs write_text_line similarly uses per-write SO_SNDTIMEO. Repeated partial progress can outlive the advertised overall deadline, and the ignored option error leaves no write bound. The client read side already uses LocalStreamDeadlineReader. Use an absolute-deadline writer as in crates/shepr-platform/src/client_stream.rs, including refusal and newline. Test slow readers making partial progress and option failure. I did not measure actual socket capacity or provoke kernel errors.
-
 ## DRV-013 - Profiled and plain starts take different dispatch paths
 
 **Defect hunt, drive-api.**
@@ -267,22 +235,6 @@ Give each reader a typed partial result and source-specific diagnostics. Merge i
 **Design hunt, drive-api.**
 
 Two budgets deserve explicit treatment. shepr-launch/src/limits.rs allows a 60-second preview and 120 KiB cowbell output. server/limits.rs gives Master five seconds for MASTER_PREVIEW and 128 KiB for MASTER_OUTPUT. process.rs execute deliberately lets the preview child finish after the caller times out. That is a legitimate separation of cleanup and observation. However, the 8 KiB margin has no relationship to the unbounded catalog added by remote_row, or the second copy of selection.added in sync_also_includes. Budget the complete projected row and keep the classification even when supporting detail is too large.
-
-## DRV-039 - The Rust client reads unbounded, unterminated answers
-
-**Hygiene hunt, drive-api.**
-
-- API/client.rs read_json_line allocates until newline or EOF without a byte ceiling, accepts a complete value at EOF without newline and parses into Value. API/server/api_service.rs read_request_line_blocking requires newline and caps the line at the protocol's 1 MiB. hooks/drive_common.py requires newline and caps the acknowledgement. write_request has no preflight size check. Large requests can be closed with no correlated answer. Add a shared bounded line codec with explicit direction-specific caps, account for escaping and test EOF, maximum size and overflow on both ends. The server's assertion in API/limits.rs that ordinary answers are all bounded needs an actual aggregate bound, especially for drive.list.
-
-**Design hunt, drive-api.**
-
-There is a related framing asymmetry. integration/drive_common.py observe requires a newline and exact acknowledgment. api/server/api_service.rs read_request_line_blocking rejects EOF before newline. api/client.rs read_json_line accepts a complete JSON value terminated by EOF, and parse_response_value prefers an error if both branches exist. Decide the Rust response framing contract once, retaining any required cross-build fixtures, and test truncated and contradictory answers. I saw no evidence of a normal server emitting a contradictory answer.
-
-## DRV-040 - Duplicate or contradictory answer fields are not refused
-
-**Hygiene hunt, drive-api.**
-
-- API/schema.rs UniqueKeysValue protects request params from repeated keys. API/client.rs read_response_value first collapses duplicate keys into Value, then parse_response_value chooses error whenever an error field exists. API/schema/response.rs accepts extra envelope fields. A dual result/error can be classified as a definitive refusal and duplicate IDs can lose ambiguity. Python checks the exact success object but json.loads also collapses duplicates. Require one unambiguous envelope before classification and preserve the intentional idless refusal exception. Test duplicate id, duplicate acceptance, conflicting result/error and malformed idless success. Keep tolerant cross-build payload fields separate from envelope validation.
 
 ## DRV-041 - Equal API limits hide different decisions
 

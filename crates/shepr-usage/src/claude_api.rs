@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
+use crate::credentials::text;
 use crate::model::{ClaudeLimit, ClaudeMeasurement, Plan};
 
 pub(crate) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -27,14 +28,6 @@ pub(crate) struct Profile {
     pub(crate) account_uuid: Option<String>,
     pub(crate) organization_uuid: Option<String>,
     pub(crate) plan: Plan,
-}
-
-fn text(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
 }
 
 pub(crate) fn parse_profile(body: &Value) -> Option<Profile> {

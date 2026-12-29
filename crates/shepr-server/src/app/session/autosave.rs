@@ -7,7 +7,10 @@ use shepr_core::backoff::Backoff;
 pub(super) struct Autosave {
     debounce: Duration,
     retry: Backoff,
-    deadline: Option<Instant>,
+    max_age: Duration,
+    dirty_since: Option<Instant>,
+    debounce_at: Option<Instant>,
+    retry_at: Option<Instant>,
     /// Consecutive failed saves of any kind, for the backoff.
     failures: u32,
 }
@@ -15,47 +18,45 @@ pub(super) struct Autosave {
 impl Autosave {
     /// An autosave on the saver's policy: `debounce` after a mutation, and
     /// `retry` after each consecutive failed save.
-    pub(super) fn with_config(debounce: Duration, retry: Backoff) -> Self {
+    pub(super) fn with_config(debounce: Duration, max_age: Duration, retry: Backoff) -> Self {
         Self {
             debounce,
             retry,
-            deadline: None,
+            max_age,
+            dirty_since: None,
+            debounce_at: None,
+            retry_at: None,
             failures: 0,
         }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        // A failed write already needs a fresh capture. Further changes
+        // join that retry without shortening or extending its backoff.
+        self.retry_at.or(self.debounce_at)
     }
 
-    /// A session mutation was observed: the save is due after the configured debounce.
     pub(super) fn schedule(&mut self, now: Instant) {
-        self.deadline = Some(now + self.debounce);
+        let first = *self.dirty_since.get_or_insert(now);
+        self.debounce_at = Some((now + self.debounce).min(first + self.max_age));
     }
 
     pub(super) fn clear(&mut self) {
-        self.deadline = None;
+        self.dirty_since = None;
+        self.debounce_at = None;
+        self.retry_at = None;
     }
 
-    /// Counts the failure and arms the retry: the earlier of an existing
-    /// future deadline and the configured exponential delay, so persistent
-    /// storage failures do not re-capture and rewrite on every retry minimum.
-    /// Returns the failure count and the delay.
     pub(super) fn record_failure(&mut self, now: Instant) -> (u32, Duration) {
-        let failures_before = self.failures;
+        let delay = self.retry.delay_after(self.failures);
         self.failures = self.failures.saturating_add(1);
-        let delay = self.retry.delay_after(failures_before);
-        let retry = now + delay;
-        self.deadline = Some(
-            self.deadline
-                .filter(|d| *d > now)
-                .map_or(retry, |d| d.min(retry)),
-        );
+        self.retry_at = Some(now + delay);
         (self.failures, delay)
     }
 
     /// Resets the backoff; returns the failures it recovered from, if any.
     pub(super) fn record_success(&mut self) -> Option<u32> {
+        self.retry_at = None;
         let failures = std::mem::take(&mut self.failures);
         (failures > 0).then_some(failures)
     }
@@ -71,7 +72,11 @@ mod tests {
     impl Autosave {
         /// An autosave on the production policy constants.
         fn new() -> Self {
-            Self::with_config(SESSION_SAVE_DEBOUNCE, RETRY_BACKOFF)
+            Self::with_config(
+                SESSION_SAVE_DEBOUNCE,
+                crate::limits::SESSION_SAVE_MAX_AGE,
+                RETRY_BACKOFF,
+            )
         }
     }
 
@@ -80,7 +85,7 @@ mod tests {
         let now = Instant::now();
         let debounce = Duration::from_millis(17);
         let retry = Backoff::new(Duration::from_millis(3), Duration::from_millis(9));
-        let mut save = Autosave::with_config(debounce, retry);
+        let mut save = Autosave::with_config(debounce, debounce, retry);
         save.schedule(now);
         assert_eq!(save.deadline(), Some(now + debounce));
         save.clear();
@@ -121,14 +126,15 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_never_postpones_an_earlier_pending_deadline() {
+    fn mutations_on_either_side_of_failure_preserve_short_and_long_retries() {
         let now = Instant::now();
         let mut save = Autosave::new();
-        save.deadline = Some(now + Duration::from_millis(1));
-        save.record_failure(now);
-        assert_eq!(save.deadline(), Some(now + Duration::from_millis(1)));
-        save.deadline = Some(now);
-        save.record_failure(now);
-        assert_eq!(save.deadline(), Some(now + RETRY_BACKOFF.delay_after(1)));
+        for _ in 0..10 {
+            save.clear();
+            save.schedule(now);
+            let (_, delay) = save.record_failure(now);
+            save.schedule(now + Duration::from_millis(1));
+            assert_eq!(save.deadline(), Some(now + delay));
+        }
     }
 }

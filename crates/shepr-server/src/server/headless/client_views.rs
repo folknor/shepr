@@ -866,11 +866,7 @@ mod tests {
         // An inactive surface presents nothing: the other one is sole again.
         assert!(matches!(
             clients.set_surface_active(second, false),
-            Some(crate::server::clients::ClientSurfaceChange {
-                changed: true,
-                departure: Some(_),
-                ..
-            })
+            Some(crate::server::clients::ClientSurfaceChange::Deactivated(_))
         ));
         assert_eq!(
             workspace_geometry_source(&clients, &workspace_id),

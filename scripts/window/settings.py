@@ -165,7 +165,7 @@ def exercise():
         (saved / "speech.json").write_text(json.dumps([
             "nb-whisper-small-q5_0.bin", "absent.onnx", 50, False, [],
         ]))
-        run("text:Listening unavailable", "text:Cannot load", "shot:unavailable", "click:Stop listening")
+        run("text:Listening unavailable", "text:Silero is missing", "shot:unavailable", "click:Stop listening")
         run("text:Another window is listening", "shot:busy", "click:Stop listening", busy=True)
         (saved / "listening").write_text("false")
         (saved / "body-size").write_text("0")
@@ -286,7 +286,7 @@ def audio():
 
         steps = [
             "key:ctrl+shift+e", "until:Body font", "key:d", "click:Speech model",
-            "click:bad.bin", "text:Cannot load bad.bin", "still", "shot:rejected",
+            "click:bad.bin", "text:Check bad.bin", "still", "shot:rejected",
             "click:Wake word", "type:jarvis", "key:Return", "click:Wake destination",
             "click:Listen all the time", "text:Listening / Turn off",
             "key:Escape", "key:Escape", "text:Wake word /", "shot:wake",

@@ -359,7 +359,6 @@ fn common_facts(spec: &AssetSpec) -> Vec<(&'static str, String)> {
             "OMP_GRACE_MS",
             crate::limits::OMP_RETRY_GRACE.as_millis().to_string(),
         ),
-        ("SOURCE", spec.target.source().to_owned()),
         ("METHOD_SESSION", method_session().to_owned()),
         ("METHOD_STATE", method_state().to_owned()),
         (
@@ -379,6 +378,7 @@ fn common_facts(spec: &AssetSpec) -> Vec<(&'static str, String)> {
         ("EVENTS_BY_ACTION", by_action),
         ("EVENTS", py_tuple(&all)),
         ("SEQ_UNITS_NOTE", template("seq_units.txt")),
+        ("SOURCE", spec.target.source().to_owned()),
     ]
 }
 

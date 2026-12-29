@@ -18,13 +18,21 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## VOX-057 - A speech file lost while a window is open is saved back with defaults
+## VOX-058 - A recorded sentence appeared twice in one dictation
 
-If speech.json is deleted or damaged while a window is open, the next save of
-that window merges its change into defaults, so settings it still holds in
-memory are written as defaults. Merge into the last known values instead. Two
-windows that edit phrases at once still replace each other's list. Found by
-reading, not observed.
+In the window harness's audio settings scenario the recorded sentence was
+delivered twice in the pane. The replacement notice listed both together, which
+suggests one result holding the sentence twice, not two deliveries. It was not
+established whether the fixture, the capture or the transcription repeats it, or
+whether an earlier build does the same. `scripts/window/settings.py`,
+`shepr-voice` and `crates/shepr-gui/src/voice`.
+
+## VOX-024 - A stalled voice stream delays the overload answer
+
+Refused presses, trials and wakes are now reported as refusals, and the window
+counts pending presses against the recording limit. What remains: the listener's
+command channel has no bound, and while the audio stream is stalled a refusal
+waits for the next audio block or the stream timeout. `shepr-voice` listening.
 
 ## VOX-025 - Consecutive jobs of one agent share an interrupt identity
 
@@ -44,14 +52,6 @@ The window tells the audio listener about changed work from its render callback
 between two renders is not seen, so a check bound to the earlier work is not
 invalidated. Publishing work changes from the display and Master state updates
 instead would close it.
-
-## VOX-016 - A reconnected microphone is not picked up again
-
-**Defect hunt, voice.**
-
-*A missing microphone can remain on fallback indefinitely*
-
-High confidence. docs/layout.md promises another check on each recording. microphone::open resolves the preferred name once per stream. Continuous holds, wakes and trials reuse that stream and Listening::start merely repeats self.fallback. Reconnecting the named device does not restore it on the next press. Ready also sets v.missing before the first Progress::Recording, suppressing the ordinary one-time warning, though the indicator does show Default mic. Document the stream lifetime or re-evaluate between recordings without switching mid-utterance.
 
 ## VOX-022 - Foreground checks run blocking lookups on the server loop
 
@@ -76,12 +76,6 @@ Use a bounded asynchronous probe with a final check of the original target and r
 **Hygiene hunt, voice.**
 
 - **Late phrase behavior depends on the location of a recording in the GUI.** G/listener.rs accepts a match against finishing but only handles cancel there, returning before interrupt, navigation and other actions. Against the same released control still in recording it can run them. V/listening.rs complete deliberately waits for matching checks. A second press can therefore change the meaning of the first check. Define one action-by-phase table, test identical late matches with and without a subsequent hold. Never reassign a target.
-
-## VOX-024 - Listener overload looks like a cancellation
-
-**Hygiene hunt, voice.**
-
-- **Admission happens twice.** G/mod.rs can_start allows any new press behind an ending continuous recording. V/listening.rs command limits active plus finals to three, returning Finished(Cancelled) on overload, and push silently skips wake at capacity. The GUI treats refusal like intentional cancellation. Commands are drained only on a complete block, so rapid release before acceptance also disappears. Return a typed admission/refusal and show overload separately. Bound outstanding commands and test a stalled input and a fourth press.
 
 ## VOX-026 - Which agents and prompts take dictation is decided in several layers
 
@@ -164,12 +158,6 @@ There is a smaller disagreement at the text boundary. GUI/mod.rs single_line joi
 **Hygiene hunt, voice.**
 
 - **Unbounded real-time traffic.** G/listener.rs unbounded_channel carries one Event::Level per block even idle (50/s), ordered together with previews, actions and finals. Most levels are discarded at the window. Worker jobs and listening commands use unbounded std channels. G/names.rs refresh spawns a waiter and sends through shepr-gui/src/session.rs's unbounded action queue on route changes and starts. A stalled consumer can accumulate memory and stale actions. Move levels and previews to latest-value watches as in G/worker.rs, coalesce prompt refresh per route, bound reliable control and completion queues with explicit overload handling. Test paused consumers and ordering under saturation.
-
-## VOX-030 - Recovered dictations are kept without limit and buttons act on the newest
-
-**Hygiene hunt, voice.**
-
-- **Recovery intentionally grows.** G/mod.rs recover retains every undismissed text and most distinct errors in saved for the lifetime of the window. Only consecutive identical empty failures collapse. This matches docs/drive.md but repeated unavailable destinations can retain unlimited private text. Make the policy explicit with a byte meter and refuse further capture at a chosen budget until the owner clears results. Test preservation and avoid silently evicting drafts. G/bar.rs Copy text and close act on the current last item at click while Copy error captures the rendered error. Risk of acting on a newer item than shown. Bind all three to the rendered result id.
 
 ## VOX-031 - Voice policy reads the clock directly
 

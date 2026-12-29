@@ -1,11 +1,13 @@
 use super::*;
 
 /// OSC reports and save observations belong to one cwd arbitration state.
-/// Keep the locks separate: a /proc read never holds either, and callers that
-/// need both take reported before remembered.
+/// A /proc read holds no lock. Take reported before remembered when
+/// both are needed. The pending queue is always locked independently.
 #[derive(Default)]
 pub(super) struct PaneCwdState {
     pub(super) reported: Mutex<Option<ReportedCwd>>,
+    pending: Mutex<CwdValidation>,
+    retry_notification: AtomicBool,
     pub(super) remembered: Mutex<Option<PersistedCwd>>,
 }
 
@@ -146,46 +148,107 @@ pub(super) fn follow_cwd_from_groups(
     }
 }
 
-pub(super) fn publish_reported_cwd(
-    pane_id: PaneId,
-    child_liveness: &ChildLiveness,
-    cwd: std::path::PathBuf,
-    reported_cwd: &Mutex<Option<ReportedCwd>>,
-    events: &crate::events::EventSender,
-) {
-    let Some(cwd) = UsableCwd::new(cwd) else {
-        return;
-    };
-    // One readlink per OSC 7, sampled before taking the lock.
-    let shell_cwd_at_report = child_liveness.observe(readlink_process_cwd).flatten();
-    let mut last_reported = shepr_core::locks::lock_auxiliary(reported_cwd);
-    if let Some(last) = last_reported.as_mut()
-        && last.path == cwd.as_path()
-    {
-        // A repeated report is not a new event, but it is fresh evidence
-        // that the path is current wherever the shell now is.
-        last.shell_cwd_at_report = shell_cwd_at_report;
-        last.generation = last.generation.saturating_add(1);
-        return;
-    }
-    // The dedupe slot is updated only once the event is queued: if the shared
-    // channel is full, the next identical OSC 7 must retry instead of being
-    // swallowed as a duplicate of a report AppState never saw. Keep the lock
-    // through the nonblocking enqueue and store so concurrent publishers queue
-    // cwd changes in the same order they update the dedupe slot.
-    match events.try_send(crate::events::RuntimeEvent::TerminalCwdReported { cwd: cwd.clone() }) {
-        Ok(()) => {
-            let generation = last_reported
-                .as_ref()
-                .map_or(0, |last| last.generation.saturating_add(1));
-            *last_reported = Some(ReportedCwd {
-                path: cwd.into_path_buf(),
-                shell_cwd_at_report,
-                generation,
-            });
+struct CwdObservation {
+    path: std::path::PathBuf,
+    shell: Option<std::path::PathBuf>,
+}
+
+/// One validation in flight and one replaceable successor. Ticket order
+/// determines the newest pending observation. Intermediate paths (even
+/// usable ones followed by an invalid report) may be lost under load.
+#[derive(Default)]
+struct CwdValidation {
+    running: bool,
+    pending: Option<CwdObservation>,
+}
+
+impl CwdValidation {
+    fn submit(&mut self, observation: CwdObservation) -> Option<CwdObservation> {
+        if self.running {
+            self.pending = Some(observation);
+            return None;
         }
-        Err(err) => {
-            drop(last_reported);
+        self.running = true;
+        Some(observation)
+    }
+
+    fn advance(&mut self) -> Option<CwdObservation> {
+        let next = self.pending.take();
+        self.running = next.is_some();
+        next
+    }
+}
+
+impl PaneReadEffects {
+    pub(super) fn queue_cwd(&self, path: std::path::PathBuf) {
+        self.queue_with_validator(path, UsableCwd::new);
+    }
+
+    pub(super) fn queue_with_validator(
+        &self,
+        path: std::path::PathBuf,
+        mut validate: impl FnMut(std::path::PathBuf) -> Option<UsableCwd> + Send + 'static,
+    ) {
+        let observation = CwdObservation {
+            path,
+            shell: self.child_liveness.observe(readlink_process_cwd).flatten(),
+        };
+        let Some(mut current) =
+            shepr_core::locks::lock_auxiliary(&self.cwd.pending).submit(observation)
+        else {
+            return;
+        };
+        let state = Arc::downgrade(&self.cwd);
+        let events = self.events.clone();
+        let pane_id = self.pane_id;
+        self.rt.spawn_blocking(move || {
+            loop {
+                let usable = validate(current.path);
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                if let Some(cwd) = usable {
+                    state.publish(pane_id, cwd, current.shell, &events);
+                }
+                let Some(next) = shepr_core::locks::lock_auxiliary(&state.pending).advance() else {
+                    return;
+                };
+                current = next;
+            }
+        });
+    }
+}
+
+impl PaneCwdState {
+    pub(super) fn publish(
+        &self,
+        pane_id: PaneId,
+        cwd: UsableCwd,
+        shell_cwd_at_report: Option<std::path::PathBuf>,
+        events: &crate::events::EventSender,
+    ) {
+        let mut reported = shepr_core::locks::lock_auxiliary(&self.reported);
+        let repeated = reported
+            .as_ref()
+            .is_some_and(|last| last.path == cwd.as_path());
+        let generation = reported
+            .as_ref()
+            .map_or(0, |last| last.generation.saturating_add(1));
+        *reported = Some(ReportedCwd {
+            path: cwd.as_path().to_path_buf(),
+            shell_cwd_at_report,
+            generation,
+        });
+        // A full queue loses only the notification. Retry on the next
+        // valid observation, including an identical path.
+        if repeated && !self.retry_notification.load(Ordering::Relaxed) {
+            return;
+        }
+        let result = events.try_send(crate::events::RuntimeEvent::TerminalCwdReported { cwd });
+        self.retry_notification
+            .store(result.is_err(), Ordering::Relaxed);
+        drop(reported);
+        if let Err(err) = result {
             shepr_platform::structured_log!(
                 WARN, event = terminal.cwd_notify, outcome = Error,
                 pane = %pane_id,
@@ -278,5 +341,29 @@ impl PaneRuntime {
                 })
             })
             .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_validation_keeps_only_the_latest_successor() {
+        let mut queue = CwdValidation::default();
+        let report = |index| CwdObservation {
+            path: format!("/report/{index}").into(),
+            shell: Some(format!("/shell/{index}").into()),
+        };
+        let blocked = queue.submit(report(0)).expect("first worker");
+        for index in 1..=100 {
+            assert!(queue.submit(report(index)).is_none());
+        }
+        assert_eq!(blocked.path, report(0).path);
+        let next = queue.advance().expect("one pending report");
+        assert_eq!(next.path, report(100).path);
+        assert_eq!(next.shell, report(100).shell);
+        assert!(queue.advance().is_none());
+        assert!(queue.submit(report(101)).is_some());
     }
 }

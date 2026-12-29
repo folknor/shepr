@@ -44,6 +44,7 @@ pub(super) fn finish_client_shell_input<H>(
 where
     ClientState<H>: Host,
 {
+    // Detach cancels the entire unsubmitted read. Never wait for a lane on exit.
     if outcome.detach {
         hub.detach(&state.shell);
         return Ok(ShellInputDisposition::Detach);
@@ -59,22 +60,25 @@ where
         state.request_repaint();
     }
     state.before_dispatch(&outcome)?;
-    let dispatched = hub.dispatch(&mut state.shell, outcome.actions, now);
-    for bytes in dispatched.clipboard {
-        state.effect(HostEffect::Copy(bytes))?;
-    }
-    for request in outcome.requests {
+    let mut dirty = repaint;
+    for (run, request) in outcome.take_runs() {
+        let dispatched = hub.dispatch(&mut state.shell, run, now);
+        dirty |= dispatched.repaint.is_needed();
+        for bytes in dispatched.clipboard {
+            state.effect(HostEffect::Copy(bytes))?;
+        }
+        let Some(request) = request else { break };
         match request {
             shell::ClientShellRequest::HostTheme(update) => {
                 state.record_host_theme_update(&update);
                 hub.send_viewed(&ClientMessage::ClientShellHostTheme { update });
             }
             shell::ClientShellRequest::Shown(request) => {
-                hub.send_shown(&state.shell, &request);
+                hub.send_shown(&state.shell, request);
             }
         }
     }
-    if repaint || dispatched.repaint.is_needed() {
+    if dirty {
         state.mark_pane_dirty();
     }
     Ok(ShellInputDisposition::Continue)

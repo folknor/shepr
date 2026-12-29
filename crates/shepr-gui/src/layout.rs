@@ -17,7 +17,7 @@ pub(super) fn evaluate(source: &str, viewport: Viewport) -> Result<Layout, Strin
     reason = "logical viewport pixels, saturated at zero"
 )]
 pub(super) fn checked(source: &str, viewport: Viewport) -> std::io::Result<Layout> {
-    let worker = std::env::current_exe()?.with_file_name("shepr-layout");
+    let worker = shepr_platform::launch_executable()?.with_file_name("shepr-layout");
     shepr_layout::evaluate(
         &worker,
         source,

@@ -197,13 +197,13 @@ enum BridgeDownloadEnd {
 }
 
 impl BridgeDownload {
-    fn spawn(copy: impl FnOnce() -> io::Result<u64> + Send + 'static) -> Self {
+    fn spawn(copy: impl FnOnce() -> io::Result<u64> + Send + 'static) -> io::Result<Self> {
         let (result_tx, result) = mpsc::sync_channel(1);
-        let worker = thread::spawn(move || {
+        let worker = thread::Builder::new().spawn(move || {
             let result = copy();
             drop(result_tx.send(result));
-        });
-        Self { result, worker }
+        })?;
+        Ok(Self { result, worker })
     }
 
     /// A descendant can retain stdout. Cancel both pipe reads and stream
@@ -267,7 +267,7 @@ impl BridgeUpload {
             let stop = Arc::clone(&stop);
             let failed = Arc::clone(&failed);
             let client_closed = Arc::clone(&client_closed);
-            thread::spawn(move || {
+            thread::Builder::new().spawn(move || {
                 let result = copy_local_stream_to_writer(
                     stream,
                     &mut writer,
@@ -277,7 +277,7 @@ impl BridgeUpload {
                 );
                 failed.store(result.is_err(), Ordering::Release);
                 result
-            })
+            })?
         };
         Ok(Self {
             stop,
@@ -346,7 +346,7 @@ fn bridge_connection(
         child.child()?.stderr.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "ssh bridge stderr missing")
         })?;
-    let stderr_reader = PipeCapture::spawn_tail(child_stderr, SSH_STDERR_CAPTURE_LIMIT)
+    let stderr_reader = PipeCapture::spawn_tail(child_stderr, SSH_STDERR_CAPTURE_LIMIT)?
         .with_context(child.child()?.id(), "bridge stderr");
     let stream_to_child = stream.try_clone()?;
     stream.set_nonblocking(true)?;
@@ -383,6 +383,15 @@ fn bridge_connection(
         download_upload_stop.cancel();
         result
     });
+    let download = match download {
+        Ok(download) => download,
+        Err(error) => {
+            upload_stop.cancel();
+            kill_and_reap(&mut child, "ssh bridge");
+            drop(upload.join());
+            return Err(error);
+        }
+    };
 
     let mut stopped_at = None;
     let (status_result, child_exited) = loop {
@@ -522,7 +531,11 @@ fn ssh_bridge_exit_error_with_session(
 ) -> io::Error {
     let stderr = String::from_utf8_lossy(stderr);
     let stderr = stderr.trim();
-    if let Some(error) = classified_remote_bridge_failure(stderr) {
+    let failed = shepr_launch::process_status::ProcessStatus::Failed;
+    if established_session
+        && status.code() == Some(i32::from(failed.code()))
+        && let Some(error) = classified_remote_bridge_failure(stderr)
+    {
         return error;
     }
     let (failure, exit_status) = match SshExit::from_code(status.code()) {
@@ -570,17 +583,18 @@ fn ssh_bridge_exit_error_with_session(
 /// to infer an operator action: a remote of a build that writes no record, or
 /// a class this build does not know, stays an unclassified retry.
 fn classified_remote_bridge_failure(stderr: &str) -> Option<io::Error> {
-    for (index, line) in stderr.lines().enumerate() {
+    let mut records = stderr.lines().enumerate().filter_map(|(index, line)| {
         let line = line.trim();
-        // The remote CLI may add a presentation prefix; the marker itself is
-        // the failure record, so its position on the line is not significant.
-        let Some(marker) = line.find(BRIDGE_FAILURE_MARKER) else {
-            continue;
-        };
-        let token = &line[marker + BRIDGE_FAILURE_MARKER.len()..];
-        let Some(class) = shepr_launch::RemoteFailureClass::from_token(token) else {
-            continue;
-        };
+        let record = line.strip_prefix("error: ").unwrap_or(line);
+        record
+            .strip_prefix(BRIDGE_FAILURE_MARKER)
+            .map(|token| (index, token))
+    });
+    if let Some((index, token)) = records.next() {
+        if records.next().is_some() {
+            return None;
+        }
+        let class = shepr_launch::RemoteFailureClass::from_token(token)?;
         let detail = stderr
             .lines()
             .skip(index + 1)

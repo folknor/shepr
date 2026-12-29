@@ -102,10 +102,31 @@ pub(crate) fn meter(
     }
 }
 
+// limits-exempt: launcher status byte on the private Master pipe.
+pub(crate) const READY: u8 = 1;
+pub(crate) const MISSING: u8 = 2;
+// limits-exempt: launcher status byte on the private Master pipe.
+pub(crate) const LOGIN_FAILED: u8 = 3;
+pub(crate) const NO_DIRECTORY: u8 = 4;
+
+fn refused(master: bool, code: u8, reason: &'static str) -> &'static str {
+    if master {
+        use std::io::Write as _;
+        // stdout-handoff-ok: private launcher failure before exit.
+        let mut pipe = std::io::stdout().lock();
+        pipe.write_all(&[code]).and_then(|()| pipe.flush()).ok();
+    }
+    reason
+}
+
 /// Called by the daemon before starting any server machinery.
 pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'static str {
     let Ok(cwd) = std::env::current_dir() else {
-        return "cannot enter Claude working directory";
+        return refused(
+            master,
+            NO_DIRECTORY,
+            "cannot enter Claude working directory",
+        );
     };
     let mut paths: Vec<_> =
         std::env::split_paths(&read_os(EnvVar::Path).ok().flatten().unwrap_or_default())
@@ -117,7 +138,7 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'s
     let Some(program) = paths.iter().map(|p| p.join("claude")).find(|p| {
         shepr_platform::classify_executable(p) == shepr_platform::ExecutableStatus::Executable
     }) else {
-        return "cannot find Claude Code";
+        return refused(master, MISSING, "cannot find Claude Code");
     };
     let mut child = shepr_platform::child_command(program, &cwd);
     child.args(args);
@@ -128,18 +149,25 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'s
     );
     if master {
         // Private prefix before exec, consumed before parsing any model output.
-        // A warm child can predate a login change. Never re-run the helper
-        // to infer which credential that child received.
+        // Report the login selected for this call before handing off stdout.
         use std::io::Write as _;
         let digest = match &selected {
             ClaudeLogin::Token(bytes) => {
                 shepr_usage::Generation::external_claude(bytes).local_digest()
             }
+            ClaudeLogin::HelperFailed => {
+                return refused(master, LOGIN_FAILED, "Claude login failed");
+            }
             _ => NO_EXTERNAL_LOGIN,
         };
         // stdout-handoff-ok: private stream prefix followed by exec into Claude.
         let mut pipe = std::io::stdout().lock();
-        if pipe.write_all(&digest).and_then(|()| pipe.flush()).is_err() {
+        if pipe
+            .write_all(&[READY])
+            .and_then(|()| pipe.write_all(&digest))
+            .and_then(|()| pipe.flush())
+            .is_err()
+        {
             return "cannot report Master login";
         }
     }

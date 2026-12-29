@@ -49,7 +49,7 @@ async fn a_failed_health_pong_leaves_no_ghost_client() {
 #[test]
 fn closing_the_foreground_client_hands_foreground_over_at_the_reap() {
     let mut server = test_headless_server();
-    for id in [1, 2] {
+    for id in [1, 2, 3] {
         let outbox = ClientOutbox::test_buffered(Arc::clone(&server.outbox_wake), 16, 1024);
         server.insert_test_client(
             id,
@@ -93,6 +93,7 @@ fn closing_the_foreground_client_hands_foreground_over_at_the_reap() {
     );
     let epoch = server.view_epoch;
     server.clients[&ClientId::test_new(2)].outbox.close();
+    server.clients[&ClientId::test_new(3)].outbox.close();
     assert_eq!(
         server.clients.foreground_client_id(),
         Some(ClientId::test_new(2))

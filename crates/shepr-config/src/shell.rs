@@ -27,9 +27,11 @@ pub(crate) fn resolve_executable(
             };
         }
 
-        let mut problems = Vec::new();
+        let mut count = 0;
+        let mut first = None;
         if let Some(path) = path {
             for directory in std::env::split_paths(path) {
+                count += 1;
                 let candidate = cwd.join(directory).join(program_path);
                 let status = classify(&candidate);
                 match status {
@@ -37,19 +39,21 @@ pub(crate) fn resolve_executable(
                     ExecutableStatus::Directory
                     | ExecutableStatus::NotExecutable
                     | ExecutableStatus::Uninspectable(_) => {
-                        problems.push(candidate_problem(&candidate, status));
+                        first.get_or_insert_with(|| candidate_problem(program_path, status));
                     }
                     ExecutableStatus::Missing => {}
                 }
             }
-            problems.push(format!("no viable candidates found in PATH {path:?}"));
-        } else {
-            problems.push("PATH is not set".to_owned());
         }
-        return Err(spawn_error(
-            io::ErrorKind::NotFound,
-            format!("{}: {}", program_path.display(), problems.join("; ")),
-        ));
+        let detail = match (path, first) {
+            (None, _) => "PATH is not set".to_owned(),
+            (_, Some(reason)) => format!("{reason} (searched {count} PATH entries)"),
+            _ => format!(
+                "{} missing from {count} PATH entries",
+                program_path.display()
+            ),
+        };
+        return Err(spawn_error(io::ErrorKind::NotFound, detail));
     }
 
     match classify(program_path) {
@@ -105,6 +109,22 @@ fn spawn_error(kind: io::ErrorKind, mut detail: String) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_search_omits_private_directories() {
+        let path = "private:".repeat(1024);
+        let error = resolve_executable(
+            OsStr::new("bash"),
+            Some(OsStr::new(&path)),
+            Path::new("/work"),
+            |_| ExecutableStatus::NotExecutable,
+        )
+        .expect_err("no executable");
+        assert_eq!(
+            error.to_string(),
+            "unable to spawn bash exists but is not executable (searched 1025 PATH entries)"
+        );
+    }
 
     #[test]
     fn relative_program_with_slash_resolves_from_the_working_directory() {

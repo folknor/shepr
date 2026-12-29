@@ -47,9 +47,14 @@ fn filename(name: &str, ext: &str) -> bool {
 impl Choices {
     pub(super) fn load(problems: &mut Vec<String>) -> Self {
         let (device, english) = preferences::load(problems);
-        Self::speech(device, english, problems)
+        Self::speech(device, english, problems, None)
     }
-    fn speech(device: Device, english: bool, problems: &mut Vec<String>) -> Self {
+    fn speech(
+        device: Device,
+        english: bool,
+        problems: &mut Vec<String>,
+        fallback: Option<&Self>,
+    ) -> Self {
         let mut c = Self {
             model: "nb-whisper-small-q5_0.bin".into(),
             word: String::new(),
@@ -87,6 +92,8 @@ impl Choices {
             problems,
         ) {
             (c.model, c.word, c.cutoff, c.pane, c.rows) = (model, word, cutoff, pane, rows);
+        } else if let Some(previous) = fallback {
+            return previous.clone();
         }
         problems.extend(ignored);
         c
@@ -95,7 +102,12 @@ impl Choices {
         let _guard = acquire_flock_lock(&preferences::path("speech.lock")?, LockWait::UntilFree)?;
         // The live setup must keep the values its engine was prepared with.
         // Merge only on disk, using the last choices displayed in this window.
-        let mut current = Self::speech(self.device.clone(), self.english, &mut Vec::new());
+        let mut current = Self::speech(
+            self.device.clone(),
+            self.english,
+            &mut Vec::new(),
+            Some(previous),
+        );
         if self.model != previous.model {
             current.model.clone_from(&self.model);
         }
@@ -341,7 +353,10 @@ impl Desktop {
         } else if let Some((target, agent)) = work.agent {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let id = self.voice.request_id();
-            drop(self.actions.send(Action::Interrupt(target, agent, id, tx)));
+            let queued = self
+                .actions
+                .send(Action::Interrupt(target, agent, id, tx))
+                .is_ok();
             cx.spawn(async move |this, cx| {
                 let answer = tokio::select! {
                     r=rx=>r.ok(),
@@ -353,6 +368,7 @@ impl Desktop {
                         Some(r) => {
                             format!("Agent interrupt refused. {}", r.reason.unwrap_or_default())
                         }
+                        None if !queued => "Agent interrupt not sent".into(),
                         None => "Agent interrupt delivery unknown".to_string(),
                     };
                     d.voice.notify_briefly(message, cx);
@@ -672,7 +688,12 @@ impl Desktop {
                     v.worker.adopt(c.model.clone(), engine);
                     v.device = c.device.clone();
                     v.english = c.english;
-                    v.missing = fallback;
+                    if run.lease.is_some() && fallback && !v.missing {
+                        v.notify_briefly("Microphone unavailable. Using system default.", cx);
+                    }
+                    if run.lease.is_some() {
+                        v.missing = fallback;
+                    }
                     let previous = std::mem::replace(&mut v.choices, c);
                     v.listener.override_value = threshold;
                     if run.lease.is_some() {
@@ -893,6 +914,7 @@ impl Desktop {
                     _ => return,
                 }
             }
+            Event::WakeRefused => v.notify_briefly("Listener busy. Say the wake word again.", cx),
             Event::PhraseCheckSkipped => v.notify_briefly("Some phrase checks were skipped", cx),
             _ => return,
         }
@@ -1051,8 +1073,15 @@ mod tests {
         assert!(issues[0].contains("go go go"));
         issues.clear();
         preferences::write("speech.json", b"[]").map_err(|e| e.to_string())?;
-        assert!(Choices::load(&mut issues).rows.is_empty());
-        assert_eq!(issues.len(), 1);
+        let mut changed = kept.clone();
+        changed.cutoff = 80;
+        changed.save(&kept).map_err(|e| e.to_string())?;
+        let restored = Choices::load(&mut issues);
+        assert_eq!(restored.rows, kept.rows);
+        assert_eq!(restored.word, kept.word);
+        assert_eq!(restored.cutoff, 80);
+        assert!(restored.pane);
+        assert!(issues.is_empty());
         Ok(())
     }
 }

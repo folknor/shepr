@@ -536,21 +536,30 @@ fn a_rejection_outlives_the_credential_disappearing_and_returning() {
 
 #[test]
 fn a_403_from_an_old_generation_leaves_the_account_health_alone() {
+    check_generation_refusal(
+        Outcome::Status {
+            status: 403,
+            retry_after: RetryAfter::None,
+        },
+        &Availability::Denied,
+    );
+}
+
+#[test]
+fn invalid_headers_leave_another_login_usable_without_account_backoff() {
+    check_generation_refusal(
+        Outcome::Refused(crate::transport::Refusal::InvalidHeaderValue),
+        &Availability::Unsupported,
+    );
+}
+
+fn check_generation_refusal(outcome: Outcome, expected: &Availability) {
     let io = Arc::new(FakeIo::default());
     let first = source(Provider::Codex, "/srv/codex-a");
     let second = source(Provider::Codex, "/srv/codex-b");
     io.write(&first.locator, &codex_file("user-1", "acct-1", "a"));
     io.write(&second.locator, &codex_file("user-1", "acct-1", "b"));
-    io.respond(
-        codex_api::USAGE_URL,
-        vec![
-            Outcome::Status {
-                status: 403,
-                retry_after: RetryAfter::None,
-            },
-            codex_usage(4),
-        ],
-    );
+    io.respond(codex_api::USAGE_URL, vec![outcome, codex_usage(4)]);
     let worker = start(&io);
     worker.set_sources(vec![first, second]);
     worker.set_active(true);
@@ -567,7 +576,7 @@ fn a_403_from_an_old_generation_leaves_the_account_health_alone() {
         snapshot
             .sources
             .iter()
-            .any(|view| view.availability == Availability::Denied)
+            .any(|view| view.availability == *expected)
     );
 }
 

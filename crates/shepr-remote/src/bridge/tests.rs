@@ -144,7 +144,8 @@ fn bridge_download_drain_timeout_joins_and_shuts_down_the_stream() {
     let wake = shepr_platform::StreamWake::new().expect("wake");
     let (reader, mut writer) = std::io::pipe().expect("pipe");
     let mut pipe = crate::process::PipeReader::new(reader, Arc::clone(&connection_stop));
-    let download = BridgeDownload::spawn(move || io::copy(&mut pipe, &mut io::sink()));
+    let download =
+        BridgeDownload::spawn(move || io::copy(&mut pipe, &mut io::sink())).expect("download");
 
     let result = download
         .finish(Duration::from_millis(1), &connection_stop, &wake, &bridge)
@@ -655,7 +656,7 @@ fn remote_bridge_failures_need_attention_only_when_the_host_must_be_fixed() {
             &"shepr-server refused its configuration\n  invalid server.toml",
         );
         let stderr = format!("shepr: could not initialize file logging\nerror: {record}");
-        let error = ssh_bridge_exit_error(exit_status(1), stderr.as_bytes());
+        let error = ssh_bridge_exit_error_after_session(exit_status(1), stderr.as_bytes());
         let failure = EndpointFailure::from_error(&error);
         assert_eq!(failure.disposition(), disposition, "{class:?}");
         assert!(failure.to_string().contains("invalid server.toml"));
@@ -671,19 +672,50 @@ fn remote_bridge_failures_need_attention_only_when_the_host_must_be_fixed() {
         );
     }
 
-    // CLI stderr prefixes are presentation. A future spelling change must
-    // leave the marker record recognizable to the local bridge.
+    // Only the CLI error prefix or a standalone record carries a class.
     let record = classified_bridge_failure(
         RemoteFailureClass::Repair,
         io::ErrorKind::Other,
         &"shepr-server refused its configuration\n  invalid server.toml",
     );
-    for prefix in ["error: ", "shepr: ", "remote command: "] {
-        let error = ssh_bridge_exit_error(exit_status(1), format!("{prefix}{record}").as_bytes());
+    for prefix in ["error: ", ""] {
+        let error = ssh_bridge_exit_error_after_session(
+            exit_status(1),
+            format!("{prefix}{record}").as_bytes(),
+        );
         assert_eq!(
             EndpointFailure::from_error(&error).disposition(),
             FailureDisposition::Repair,
             "{prefix}"
+        );
+    }
+
+    let unmarked = ssh_bridge_exit_error(exit_status(1), record.to_string().as_bytes());
+    assert!(classified_remote_bridge_failure(&format!("prose about {record}")).is_none());
+    assert_ne!(
+        EndpointFailure::from_error(&unmarked).disposition(),
+        FailureDisposition::Repair
+    );
+    let long = classified_bridge_failure(
+        RemoteFailureClass::Repair,
+        io::ErrorKind::Other,
+        &"x".repeat(SSH_STDERR_CAPTURE_LIMIT * 2),
+    );
+    let diagnostic = format!("error: {long}");
+    assert!(diagnostic.len() < SSH_STDERR_CAPTURE_LIMIT);
+    assert!(classified_remote_bridge_failure(&diagnostic).is_some());
+
+    for (code, stderr) in [
+        (SSH_OWN_FAILURE_EXIT_CODE, format!("error: {record}")),
+        (1, format!("prose about {record}")),
+        (1, format!("{record}\n{record}")),
+    ] {
+        let error = ssh_bridge_exit_error_after_session(exit_status(code), stderr.as_bytes());
+        // The cause, since ssh's own unrecognised failure also asks for repair.
+        assert_ne!(
+            EndpointFailure::from_error(&error).cause(),
+            FailureCause::RemoteRepair,
+            "{stderr}"
         );
     }
 
@@ -709,7 +741,10 @@ fn remote_bridge_failures_need_attention_only_when_the_host_must_be_fixed() {
             launch_error.kind(),
             &launch_error,
         );
-        let error = ssh_bridge_exit_error(exit_status(1), format!("error: {record}").as_bytes());
+        let error = ssh_bridge_exit_error_after_session(
+            exit_status(1),
+            format!("error: {record}").as_bytes(),
+        );
         let failure = EndpointFailure::from_error(&error);
         assert_eq!(failure.disposition(), disposition, "{launch_error:?}");
         assert!(failure.to_string().contains(&launch_error.to_string()));
@@ -721,7 +756,7 @@ fn remote_bridge_failures_need_attention_only_when_the_host_must_be_fixed() {
         "server config was refused".to_owned(),
         format!("error: {marker}unknown\ninvalid server.toml"),
     ] {
-        let error = ssh_bridge_exit_error(exit_status(1), stderr.as_bytes());
+        let error = ssh_bridge_exit_error_after_session(exit_status(1), stderr.as_bytes());
         let failure = EndpointFailure::from_error(&error);
         assert_eq!(failure.cause(), FailureCause::Unclassified, "{stderr}");
         assert_eq!(failure.disposition(), FailureDisposition::Retry, "{stderr}");

@@ -77,6 +77,40 @@ fn client_shell_host_theme_follows_foreground_client() {
         g: 230,
         b: 220,
     };
+    let first = ClientId::test_new(1);
+    let second = ClientId::test_new(2);
+    server.clients.set_foreground_client_id(Some(second));
+    assert!(!server.sync_host_theme_from_foreground());
+    assert!(server.app.state().host_terminal_appearance_explicit());
+    server.test_handle_server_event(ServerEvent::ShellHostTheme {
+        client_id: second,
+        update: shepr_protocol::ClientHostThemeUpdate::PaletteColors(vec![(4, dark)]),
+    });
+    assert_eq!(
+        server.app.state().host_terminal_theme().palette[4],
+        Some(dark)
+    );
+    assert!(server.app.state().host_terminal_appearance_explicit());
+    server.clients.set_foreground_client_id(Some(first));
+    server.test_handle_server_event(ServerEvent::ShellHostTheme {
+        client_id: first,
+        update: shepr_protocol::ClientHostThemeUpdate::DefaultColor {
+            kind: shepr_protocol::ClientHostDefaultColorKind::Background,
+            color: light,
+        },
+    });
+    assert_eq!(
+        server.app.state().host_terminal_appearance(),
+        Some(shepr_term::host::HostAppearance::Dark)
+    );
+    assert!(server.app.state().host_terminal_appearance_explicit());
+    server.test_handle_server_event(ServerEvent::ShellHostTheme {
+        client_id: first,
+        update: shepr_protocol::ClientHostThemeUpdate::DefaultColor {
+            kind: shepr_protocol::ClientHostDefaultColorKind::Background,
+            color: dark,
+        },
+    });
     assert!(
         !server.test_handle_server_event(ServerEvent::ShellHostTheme {
             client_id: ClientId::test_new(2),

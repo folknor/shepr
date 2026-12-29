@@ -392,11 +392,10 @@ impl EndpointSupervisors {
                 let task_endpoint_id = endpoint_id.clone();
                 // The attempt owns the saved connector and hands it back with
                 // its event. A panicking attempt loses it, but a panic ends
-                // the whole client (see `fatal_panic`), so the join error
-                // below only has to report the attempt without one.
+                // the whole client (see `fatal_panic`), so that failure
+                // only has to report the attempt without one.
                 let reader_event_tx = event_tx.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let mut target = target;
+                let result = on_blocking_thread(target, move |mut target| {
                     let result = connect_once(
                         &mut target,
                         options,
@@ -408,21 +407,20 @@ impl EndpointSupervisors {
                     (target.into_saved_connector(), result)
                 })
                 .await;
+                let (connector, result) = match result {
+                    Ok(finished) => finished,
+                    Err((target, error)) => (
+                        target.and_then(AttemptTarget::into_saved_connector),
+                        Err(error),
+                    ),
+                };
                 let event = match result {
-                    Ok((connector, Ok(event))) => event.with_connector(connector),
-                    Ok((connector, Err(error))) => EndpointSupervisorEvent::Status {
+                    Ok(event) => event.with_connector(connector),
+                    Err(error) => EndpointSupervisorEvent::Status {
                         endpoint_id: task_endpoint_id,
                         generation,
                         failure: shepr_launch::EndpointFailure::from_error(&error),
                         connector,
-                    },
-                    Err(error) => EndpointSupervisorEvent::Status {
-                        endpoint_id: task_endpoint_id,
-                        generation,
-                        failure: shepr_launch::EndpointFailure::local_setup(format!(
-                            "endpoint connection task stopped unexpectedly: {error}"
-                        )),
-                        connector: None,
                     },
                 };
                 if !shutdown.load(Ordering::Acquire) {
@@ -736,7 +734,7 @@ fn connect_once(
 fn spawn_server_watch(
     endpoint_id: ClientEndpointId,
     generation: shepr_protocol::ConnectionGeneration,
-    mut connector: OwnedConnector,
+    connector: OwnedConnector,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
@@ -747,28 +745,20 @@ fn spawn_server_watch(
             return;
         }
         let task_endpoint_id = endpoint_id.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let result = connector
-                .wait_for_server(deadline, &cancel)
-                .map_err(|error| shepr_launch::EndpointFailure::from_error(&error));
-            (connector, result)
+        let (connector, result) = match on_blocking_thread(connector, move |mut connector| {
+            let result = connector.wait_for_server(deadline, &cancel);
+            (Some(connector), result)
         })
-        .await;
-        let event = match result {
-            Ok((connector, result)) => EndpointSupervisorEvent::Watched {
-                endpoint_id: task_endpoint_id,
-                generation,
-                result,
-                connector: Some(connector),
-            },
-            Err(error) => EndpointSupervisorEvent::Watched {
-                endpoint_id: task_endpoint_id,
-                generation,
-                result: Err(shepr_launch::EndpointFailure::local_setup(format!(
-                    "the wait for the machine's server stopped unexpectedly: {error}"
-                ))),
-                connector: None,
-            },
+        .await
+        {
+            Ok(finished) => finished,
+            Err((connector, error)) => (connector, Err(error)),
+        };
+        let event = EndpointSupervisorEvent::Watched {
+            endpoint_id: task_endpoint_id,
+            generation,
+            result: result.map_err(|error| shepr_launch::EndpointFailure::from_error(&error)),
+            connector,
         };
         if !shutdown.load(Ordering::Acquire) {
             // As for a connection attempt: a send fails only once the loop is gone.
@@ -778,6 +768,33 @@ fn spawn_server_watch(
                 .ok();
         }
     });
+}
+
+/// Runs one blocking job on its own thread. Tokio's pool panics when a thread cannot
+/// start, which would end the client. Here the job's input comes back with the error, so
+/// a machine keeps its connector and is retried. It comes back without one only when the
+/// job panicked.
+async fn on_blocking_thread<T: Send + 'static, R: Send + 'static>(
+    input: T,
+    job: impl FnOnce(T) -> R + Send + 'static,
+) -> Result<R, (Option<T>, io::Error)> {
+    let (give, take) = std::sync::mpsc::sync_channel(1);
+    let (finished, result) = tokio::sync::oneshot::channel();
+    let started = std::thread::Builder::new().spawn(move || {
+        if let Ok(input) = take.recv() {
+            // The receiver goes only with the runtime at exit.
+            finished.send(job(input)).ok();
+        }
+    });
+    if let Err(error) = started {
+        return Err((Some(input), error));
+    }
+    if let Err(std::sync::mpsc::SendError(input)) = give.send(input) {
+        return Err((Some(input), io::Error::other("the endpoint thread stopped")));
+    }
+    result
+        .await
+        .map_err(|_| (None, io::Error::other("the endpoint thread panicked")))
 }
 
 fn attempt_time_remaining(deadline: Instant) -> Result<Duration, std::io::Error> {

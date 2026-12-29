@@ -256,19 +256,19 @@ fn host_theme_update(event: &RawInputEvent) -> Option<shepr_protocol::ClientHost
 }
 
 fn push_host_theme_update(
-    requests: &mut Vec<ClientShellRequest>,
+    outcome: &mut ClientShellInput,
     update: shepr_protocol::ClientHostThemeUpdate,
 ) {
     if let shepr_protocol::ClientHostThemeUpdate::PaletteColors(colors) = &update
         && let Some(ClientShellRequest::HostTheme(
             shepr_protocol::ClientHostThemeUpdate::PaletteColors(pending),
-        )) = requests.last_mut()
+        )) = outcome.adjacent_request()
         && pending.len() + colors.len() <= shepr_core::limits::PALETTE_COLOR_COUNT
     {
         pending.extend_from_slice(colors);
         return;
     }
-    requests.push(ClientShellRequest::HostTheme(update));
+    outcome.push_request(ClientShellRequest::HostTheme(update));
 }
 
 impl ClientShellState {
@@ -361,7 +361,7 @@ impl ClientShellState {
             return;
         }
         if let Some(update) = host_theme_update(&event) {
-            push_host_theme_update(&mut outcome.requests, update);
+            push_host_theme_update(outcome, update);
         }
         match event {
             RawInputEvent::Key(key) => self.route_key(key, mode, outcome, accounting),

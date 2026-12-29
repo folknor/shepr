@@ -45,7 +45,7 @@ impl Master {
         }
         t.pending = self
             .tx
-            .send(Command::Session {
+            .try_send(Command::Session {
                 accounts: vec![],
                 id: t.id.clone(),
                 revision,
@@ -114,7 +114,7 @@ mod tests {
     fn commands_opened_before_or_after_a_waiting_order_requires_review() {
         for already_waiting in [true, false] {
             let mut m = master();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(4);
             m.tx = tx;
             let before = m.session_target();
             m.runtime.expired = true;
@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn commands_cannot_follow_a_replacement_conversation_or_revision() {
         let mut m = master();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         m.tx = tx;
         m.new_session(Some(("other".into(), 0)));
         m.new_session(Some(("chat".into(), 1)));

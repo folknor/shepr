@@ -48,8 +48,8 @@ pub use daemon::{
 pub use data_directory_lease::{DataDirectoryLease, DataDirectoryLeaseHeld, LeaseAcquireError};
 pub use dir_watch::{DirectoryWake, DirectoryWatch};
 pub use executable::{
-    ExecutableStatus, classify_executable, has_execute_access, is_pane_shell_name,
-    is_shell_process_name,
+    ExecutableStatus, POSIX_SHELL_NAMES, classify_executable, has_execute_access,
+    is_pane_shell_name, is_shell_process_name,
 };
 pub use file_stamp::FileStamp;
 pub use host::{
@@ -95,14 +95,10 @@ fn env_present(var: shepr_core::env::EnvVar) -> bool {
     })
 }
 
-// Shared helpers for sibling platform modules.
-use child_io::{LimitedRead, read_limited_reader};
-
 #[cfg(test)]
 use clipboard::{
     ClipboardCommand, clipboard_commands, read_clipboard_text_commands,
-    read_clipboard_text_with_command, read_clipboard_text_with_command_with_clock,
-    run_clipboard_command, run_clipboard_command_with_clock, write_clipboard_and_primary_with,
+    read_clipboard_text_with_command, run_clipboard_command, write_clipboard_and_primary_with,
 };
 #[cfg(test)]
 use config_file::write_config_temporary;

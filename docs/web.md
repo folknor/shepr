@@ -25,6 +25,10 @@ The browser keeps drafts in the open page. A reload discards them.
 After shepr is updated, an open page stops and asks for a reload. Copy
 your drafts first. A pane draft whose pane has since restarted moves to
 the retained transcripts instead of the new pane's editor.
+The page keeps 20 pane drafts in editors. Starting another moves the
+oldest to the retained transcripts for copying or explicit discard.
+Phone dictation waits up to one second for name corrections before
+using the words as heard.
 The message box is locked from Send until the server answers. After a
 lost response, check the transcript before acknowledging the warning. Never repeat an order with unknown delivery.
 

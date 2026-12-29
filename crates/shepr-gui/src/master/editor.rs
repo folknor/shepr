@@ -687,7 +687,7 @@ mod tests {
     #[test]
     fn oversized_paste_can_be_shortened_and_sent() {
         let mut m = master();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         m.tx = tx;
         m.paste(&"ø".repeat(8193));
         m.send();
@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn revision_is_part_of_history_and_sending_forgets_both_stacks() {
         let mut m = master();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         m.tx = tx;
         let show = |t: &mut Chat, revision| {
             t.end = revision;
@@ -727,7 +727,7 @@ mod tests {
         m.chat.replay(false);
         assert!(m.chat.draft.is_empty());
         let mut m = master();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         m.tx = tx;
         m.commit("order");
         m.paste(" later");

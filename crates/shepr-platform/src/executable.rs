@@ -16,7 +16,7 @@ pub fn has_execute_access(path: &Path) -> bool {
 /// How one candidate path for a program looks to this process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutableStatus {
-    /// `access(2)` permits executing the candidate.
+    /// A regular file with execute access.
     Executable,
     /// The candidate is a directory.
     Directory,
@@ -33,7 +33,9 @@ pub enum ExecutableStatus {
 pub fn classify_executable(path: &Path) -> ExecutableStatus {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => ExecutableStatus::Directory,
-        Ok(_) if has_execute_access(path) => ExecutableStatus::Executable,
+        Ok(metadata) if metadata.is_file() && has_execute_access(path) => {
+            ExecutableStatus::Executable
+        }
         Ok(_) => ExecutableStatus::NotExecutable,
         Err(error)
             if matches!(
@@ -51,16 +53,11 @@ pub fn classify_executable(path: &Path) -> ExecutableStatus {
 /// shell quoted as POSIX words (`shepr_core::shell_quote`), which only the
 /// POSIX family parses as written: nu has no `'\''` concatenation and csh
 /// expands `!` inside single quotes. So config validation admits these alone.
-const POSIX_SHELL_NAMES: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh"];
+pub const POSIX_SHELL_NAMES: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh"];
 
-/// Every shell detection recognises in a pane's process tree, as a process
-/// name: pane-shell recognition, the generic-runtime ranking and `-c`
-/// unwrapping. Each of these shells takes its command string as
-/// `-c <command>`. Wider than [`POSIX_SHELL_NAMES`] because an agent may be
-/// started through any shell inside a pane.
-const SHELL_NAMES: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "fish", "ksh", "mksh", "csh", "tcsh", "elvish", "xonsh", "nu",
-];
+/// Additional process names for detection and command unwrapping. An
+/// agent may start through one of these shells inside an existing pane.
+const EXTRA_SHELL_NAMES: &[&str] = &["fish", "csh", "tcsh", "elvish", "xonsh", "nu"];
 
 /// A process name (a path, or a login shell's `-`-prefixed argv0) reduced to
 /// the bare program name.
@@ -71,26 +68,32 @@ fn bare_program_name(name: &str) -> &str {
         .trim_start_matches('-')
 }
 
-/// Whether a process name names a shell from [`SHELL_NAMES`].
+/// Whether a process name names a shell from the pane or extra shell names.
 pub fn is_shell_process_name(name: &str) -> bool {
     let normalized = bare_program_name(name);
-    SHELL_NAMES
+    POSIX_SHELL_NAMES
         .iter()
+        .chain(EXTRA_SHELL_NAMES)
         .any(|shell| shell.eq_ignore_ascii_case(normalized))
 }
 
 /// Whether a program name names a shell a pane may run, from
 /// [`POSIX_SHELL_NAMES`].
 pub fn is_pane_shell_name(name: &str) -> bool {
-    let normalized = bare_program_name(name);
-    POSIX_SHELL_NAMES
-        .iter()
-        .any(|shell| shell.eq_ignore_ascii_case(normalized))
+    POSIX_SHELL_NAMES.contains(&name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_socket_is_rejected() {
+        let scratch = shepr_test_support::ScratchDir::new("shell-socket");
+        let path = scratch.socket_root().join("bash");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
+        assert_eq!(classify_executable(&path), ExecutableStatus::NotExecutable);
+    }
 
     #[test]
     fn shell_process_names_reject_exec_replacement_programs() {
@@ -104,8 +107,12 @@ mod tests {
 
     #[test]
     fn pane_shells_are_the_posix_family_only() {
+        for name in ["--BASH", "-bash", "BASH"] {
+            assert!(is_shell_process_name(name));
+            assert!(!is_pane_shell_name(name));
+        }
         for shell in POSIX_SHELL_NAMES {
-            assert!(SHELL_NAMES.contains(shell), "{shell} is also recognised");
+            assert!(is_shell_process_name(shell), "{shell} is also recognised");
             assert!(is_pane_shell_name(shell), "{shell}");
         }
         for shell in [

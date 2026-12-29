@@ -1,9 +1,7 @@
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-use serde::de::DeserializeOwned;
 
 use crate::limits::{ORDINARY_CONNECT_TIMEOUT, ORDINARY_RESPONSE_TIMEOUT};
 use crate::schema::{ErrorResponse, Request, ResponseResult, SuccessResponse};
@@ -210,26 +208,18 @@ fn request_value_on_stream_until(
     mut stream: TrustedServerStream,
     deadline: Instant,
 ) -> Result<serde_json::Value, ApiClientDeadlineError> {
-    // clock-io-ok: bounds the request write by the same deadline as its read.
-    let send_timeout = deadline.saturating_duration_since(Instant::now());
-    if send_timeout.is_zero() {
-        return Err(ApiClientDeadlineError::Request(ApiClientError::Io(
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for the shepr server to respond",
-            ),
-        )));
-    }
-    // Some local socket wrappers reject SO_SNDTIMEO; the deadline reader
-    // still bounds response reads in that case.
-    if let Err(error) = stream.set_write_timeout(Some(send_timeout))
-        && error.kind() != io::ErrorKind::InvalidInput
-    {
-        return Err(ApiClientDeadlineError::Request(error.into()));
-    }
-    write_request(&mut stream, request)
-        .map_err(normalize_socket_timeout)
+    let body = serde_json::to_string(request)
+        .map_err(ApiClientError::Json)
         .map_err(ApiClientDeadlineError::Request)?;
+    crate::line::write(
+        &mut stream,
+        &body,
+        crate::limits::MAX_INITIAL_REQUEST_BYTES,
+        deadline,
+    )
+    .map_err(ApiClientError::Io)
+    .map_err(normalize_socket_timeout)
+    .map_err(ApiClientDeadlineError::Request)?;
 
     let mut reader = BufReader::new(LocalStreamDeadlineReader::new(&mut stream, deadline));
     read_response_value(&mut reader, &request.id)
@@ -285,8 +275,7 @@ pub enum ApiClientError {
     Io(io::Error),
     Json(serde_json::Error),
     ErrorResponse(ErrorResponse),
-    /// No response bytes; session shutdown treats a server that closes after
-    /// receiving its stop request as having completed the request.
+    /// No response bytes. A lost stop reply leaves the final save unconfirmed.
     EmptyResponse,
     /// A successful response with a result variant other than the one asked for.
     /// Keep it distinct from transport and JSON errors so callers do not
@@ -358,30 +347,30 @@ impl From<serde_json::Error> for ApiClientError {
     }
 }
 
-fn write_request(
-    stream: &mut TrustedServerStream,
-    request: &Request,
-) -> Result<(), ApiClientError> {
-    stream.write_all(serde_json::to_string(request)?.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn read_json_line<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T, ApiClientError> {
-    let mut line = String::new();
-    let read = reader.read_line(&mut line)?;
-    if read == 0 || line.trim().is_empty() {
-        return Err(ApiClientError::EmptyResponse);
+fn validate_envelope(value: &serde_json::Value) -> Result<(), ApiClientError> {
+    if value.get("error").is_some() == value.get("result").is_some()
+        || value.as_object().is_none_or(|object| {
+            object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "id" | "error" | "result"))
+        })
+    {
+        return Err(ApiClientError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected one API result or error",
+        )));
     }
-    serde_json::from_str(&line).map_err(ApiClientError::Json)
+    Ok(())
 }
 
 fn read_response_value(
     reader: &mut impl BufRead,
     expected_id: &str,
 ) -> Result<serde_json::Value, ApiClientError> {
-    let value = read_json_line::<serde_json::Value>(reader)?;
+    let line = crate::line::read(reader, crate::limits::MAX_RESPONSE_BYTES)?
+        .ok_or(ApiClientError::EmptyResponse)?;
+    let crate::schema::UniqueKeysValue(value) = serde_json::from_slice(&line)?;
+    validate_envelope(&value)?;
     let response_id = value.get("id").and_then(serde_json::Value::as_str);
     // Each stream carries one request, so an idless refusal on that stream is
     // still its answer; responses naming another request remain invalid.
@@ -409,6 +398,23 @@ pub fn parse_response_value(value: serde_json::Value) -> Result<SuccessResponse,
 mod tests {
     use super::*;
     use crate::schema::{Method, PingParams};
+    use std::io::Write;
+
+    #[test]
+    fn ambiguous_or_incomplete_answers_cannot_confirm_a_request() {
+        for line in [
+            r#"{"id":"x","id":"x","result":{"type":"ok"}}"#,
+            r#"{"id":"x","result":{"accepted":false,"accepted":true}}"#,
+            r#"{"id":"x","result":{},"error":{"code":"endpoint_busy","message":"busy"}}"#,
+            r#"{"id":"x","result":{},"extra":true}"#,
+            r#"{"result":{"type":"ok"}}"#,
+        ] {
+            let wire = format!("{line}\n");
+            assert!(read_response_value(&mut wire.as_bytes(), "x").is_err());
+        }
+        let mut partial = br#"{"id":"x","result":{"type":"ok"}}"#.as_slice();
+        assert!(read_response_value(&mut partial, "x").is_err());
+    }
 
     #[test]
     fn an_expired_request_budget_cannot_connect() {
@@ -533,7 +539,9 @@ mod tests {
     #[test]
     fn an_error_without_a_request_id_is_still_the_connection_answer() {
         let mut reader = BufReader::new(
-            br#"{"id":null,"error":{"code":"endpoint_busy","message":"busy"}}"#.as_slice(),
+            br#"{"id":null,"error":{"code":"endpoint_busy","message":"busy"}}
+"#
+            .as_slice(),
         );
         let value = read_response_value(&mut reader, "ping").expect("idless refusal is answer");
         assert!(matches!(
@@ -548,7 +556,9 @@ mod tests {
     #[test]
     fn an_error_with_another_request_id_is_still_rejected() {
         let mut reader = BufReader::new(
-            br#"{"id":"other","error":{"code":"endpoint_busy","message":"busy"}}"#.as_slice(),
+            br#"{"id":"other","error":{"code":"endpoint_busy","message":"busy"}}
+"#
+            .as_slice(),
         );
         assert!(matches!(
             read_response_value(&mut reader, "ping"),

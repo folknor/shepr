@@ -160,9 +160,7 @@ impl ClientShellState {
                 let kind = *kind;
                 let color = *color;
                 next_theme = next_theme.with_color(kind, color);
-                if matches!(kind, shepr_term::host::DefaultColorKind::Background)
-                    && !self.host_terminal_appearance.is_explicit()
-                {
+                if matches!(kind, shepr_term::host::DefaultColorKind::Background) {
                     changed |= self
                         .set_host_appearance(HostAppearanceReport::Inferred(color.appearance()));
                 }
@@ -213,24 +211,17 @@ impl RenderTarget {
 /// State returned when a client stops presenting a pane surface or leaves the
 /// connection registry. Registry ownership and foreground arbitration are
 /// settled before the headless server applies these effects to panes.
-pub(crate) enum ClientDeparture {
-    SurfaceDeactivated {
-        foreground_changed: bool,
-        held_inputs: Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)>,
-    },
-    ConnectionRemoved {
-        foreground_changed: bool,
-        held_inputs: Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)>,
-    },
+#[must_use = "settle held input, focus, geometry and foreground theme"]
+pub(crate) struct ClientDeparture {
+    pub(crate) foreground_changed: bool,
+    pub(crate) held_inputs: Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)>,
 }
 
-/// What `set_surface_active` changed. Activation reports the foreground
-/// change here; deactivation reports it inside its departure, which exists
-/// only when the surface was presenting.
-pub(crate) struct ClientSurfaceChange {
-    pub(crate) changed: bool,
-    pub(crate) foreground_changed: bool,
-    pub(crate) departure: Option<ClientDeparture>,
+#[must_use = "apply the surface transition to the panes"]
+pub(crate) enum ClientSurfaceChange {
+    Activated { foreground_changed: bool },
+    Deactivated(ClientDeparture),
+    AlreadyInactive,
 }
 
 /// Pure client identity and ownership state for one headless server.
@@ -394,43 +385,38 @@ impl ClientRegistry {
         client_id: ClientId,
         active: bool,
     ) -> Option<ClientSurfaceChange> {
+        let client = self.connections.get_mut(&client_id)?;
         if active {
-            let client = self.connections.get_mut(&client_id)?;
-            let changed = !client.shell_state().is_surface_active();
             client.shell_state_mut().surface_active = true;
-            let foreground_changed = self.promote_to_foreground(client_id);
-            return Some(ClientSurfaceChange {
-                changed,
-                foreground_changed,
-                departure: None,
+            return Some(ClientSurfaceChange::Activated {
+                foreground_changed: self.promote_to_foreground(client_id),
             });
         }
-
-        let client = self.connections.get_mut(&client_id)?;
-        let changed = client.shell_state().is_surface_active();
-        if !changed {
-            return Some(ClientSurfaceChange {
-                changed: false,
-                foreground_changed: false,
-                departure: None,
-            });
+        if !client.shell_state().is_surface_active() {
+            return Some(ClientSurfaceChange::AlreadyInactive);
         }
         client.shell_state_mut().surface_active = false;
         let held_inputs = client.drain_shell_held_inputs();
+        Some(ClientSurfaceChange::Deactivated(
+            self.departure(client_id, held_inputs),
+        ))
+    }
+
+    fn departure(
+        &mut self,
+        client_id: ClientId,
+        held_inputs: Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)>,
+    ) -> ClientDeparture {
         self.remove_geometry_controllers_for(client_id);
         let foreground_changed = if self.foreground_client_id == Some(client_id) {
             self.promote_latest_remaining()
         } else {
             false
         };
-        Some(ClientSurfaceChange {
-            changed: true,
-            foreground_changed: false,
-            departure: Some(ClientDeparture::SurfaceDeactivated {
-                foreground_changed,
-                held_inputs,
-            }),
-        })
+        ClientDeparture {
+            foreground_changed,
+            held_inputs,
+        }
     }
 
     pub(crate) fn promote_latest_remaining(&mut self) -> bool {
@@ -450,16 +436,7 @@ impl ClientRegistry {
         // dropping the outbox cannot by itself end the transport lifetime.
         removed.outbox.close();
         let held_inputs = removed.drain_shell_held_inputs();
-        self.remove_geometry_controllers_for(client_id);
-        let foreground_changed = if self.foreground_client_id == Some(client_id) {
-            self.promote_latest_remaining()
-        } else {
-            false
-        };
-        Some(ClientDeparture::ConnectionRemoved {
-            foreground_changed,
-            held_inputs,
-        })
+        Some(self.departure(client_id, held_inputs))
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1029,34 +1006,42 @@ mod tests {
         assert!(!registry.claim_unowned_geometry(workspace_id, first_id));
         assert_eq!(registry.geometry_controller(&workspace_id), Some(first_id));
 
-        let Some(ClientSurfaceChange {
-            changed: true,
-            departure,
-            ..
-        }) = registry.set_surface_active(first_id, false)
+        let pane = shepr_protocol::PublicPaneId::new(
+            &workspace_id,
+            shepr_protocol::PanePublicNumber::new(1).expect("nonzero"),
+        );
+        track(
+            registry.get_mut(&first_id).expect("foreground"),
+            &pane,
+            shepr_mux::events::RuntimeGeneration::alloc(),
+            &[ClientPaneInputEvent::Mouse {
+                kind: ClientMouseKind::Down(shepr_protocol::ClientMouseButton::Left),
+                position: shepr_protocol::ClientMousePosition::Cell { column: 2, row: 1 },
+                modifiers: shepr_protocol::WireModifiers::NONE,
+                lines: 1,
+            }],
+        );
+        let Some(ClientSurfaceChange::Deactivated(departure)) =
+            registry.set_surface_active(first_id, false)
         else {
-            panic!("deactivating a presenting surface changes it");
+            panic!("expected a foreground departure");
         };
-        assert!(matches!(
-            departure,
-            Some(ClientDeparture::SurfaceDeactivated {
-                foreground_changed: true,
-                ..
-            })
-        ));
+        assert!(departure.foreground_changed);
+        assert_eq!(departure.held_inputs.len(), 1);
+        assert_eq!(departure.held_inputs[0].0, pane);
         assert_eq!(registry.geometry_controller(&workspace_id), None);
         assert!(!registry.promote_latest_remaining());
         assert_eq!(registry.foreground_client_id(), None);
         assert!(matches!(
             registry.remove_client(first_id),
-            Some(ClientDeparture::ConnectionRemoved {
+            Some(ClientDeparture {
                 foreground_changed: false,
                 ..
             })
         ));
         assert!(matches!(
             registry.remove_client(second_id),
-            Some(ClientDeparture::ConnectionRemoved {
+            Some(ClientDeparture {
                 foreground_changed: false,
                 ..
             })
@@ -1098,7 +1083,7 @@ mod tests {
 
         assert!(matches!(
             registry.remove_client(client_id),
-            Some(ClientDeparture::ConnectionRemoved { .. })
+            Some(ClientDeparture { .. })
         ));
         assert_eq!(
             reader_control.send(&shepr_protocol::ServerMessage::HealthPong),

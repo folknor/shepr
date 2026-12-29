@@ -131,6 +131,8 @@ with socket.socket(socket.AF_UNIX) as server:
     transcript.write_bytes(line(row) + line(notice))
     exchange(claude, stop, task, wake=True)
     for response in (b"", b'{"id":"claude-stop","result":{"type":"ok"}}',
+                     b'{"id":"x","id":"claude-stop","result":{"type":"ok"}}\n',
+                     b'{"id":"claude-stop","result":{"type":"x","type":"ok"}}\n',
                      line({"id": "codex-turn", "result": {"type": "ok"}}),
                      line({"id": "claude-stop", "result": {}}),
                      line({"id": "claude-stop", "result": {"type": "ok"}, "error": {}})):

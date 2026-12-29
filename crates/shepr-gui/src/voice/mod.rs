@@ -12,6 +12,7 @@ mod panel;
 mod worker;
 use devices::Device;
 
+use crate::limits::REVIEW_BYTES;
 use crate::{Action, Desktop, session::SpeechReply};
 use gpui::{Context, Div, Keystroke, prelude::*};
 use shepr_client::WindowDestination;
@@ -89,6 +90,7 @@ fn shortcut(d: &Desktop, k: &Keystroke) -> Option<Shortcut> {
 
 fn transcript(result: Result<Outcome, String>, heard: String) -> (String, Option<String>) {
     match result {
+        Ok(Outcome::Refused) => (heard, Some("Recording could not start. Try again.".into())),
         Ok(Outcome::Text(text)) => (single_line(&text), None),
         // A tentative preview is not evidence against a final silence result.
         Ok(Outcome::NoSpeech | Outcome::Cancelled) => (String::new(), None),
@@ -146,7 +148,7 @@ pub(super) struct Dictation {
     scroll: gpui::ScrollHandle,
     notice: Option<(String, gpui::Task<()>)>,
     // Only problems and drafts for review survive the recording.
-    saved: Vec<ResultText>,
+    saved: Vec<Arc<ResultText>>,
 }
 
 impl Dictation {
@@ -345,11 +347,22 @@ impl Dictation {
         {
             return;
         }
-        self.saved.push(ResultText {
+        self.saved.push(Arc::new(ResultText {
             text: std::mem::take(&mut self.text),
             problem,
             issue,
-        });
+        }));
+    }
+
+    fn review_bytes(&self) -> usize {
+        self.saved
+            .iter()
+            .map(|item| item.text.len() + item.problem.as_ref().map_or(0, String::len))
+            .sum()
+    }
+
+    fn discard(&mut self, displayed: &Arc<ResultText>) {
+        self.saved.retain(|item| !Arc::ptr_eq(item, displayed));
     }
 
     fn dismiss(&mut self) {
@@ -633,6 +646,20 @@ impl Desktop {
             self.voice.dismiss();
         }
         self.voice.notice = None;
+        if self.voice.review_bytes() >= REVIEW_BYTES {
+            self.voice
+                .notify_briefly("Clear saved results before dictating.", cx);
+            return;
+        }
+        // Count presses even before the listener receives its next audio block.
+        if wake.is_none()
+            && self.voice.finishing.len() + usize::from(self.voice.recording.is_some())
+                >= shepr_voice::MAX_RECORDINGS
+        {
+            self.voice
+                .notify_briefly("Listener busy. Try again shortly.", cx);
+            return;
+        }
         self.master.speaking();
         let (wake, target) = match wake {
             Some((control, target)) => (Some(control), Some(target)),
@@ -700,6 +727,8 @@ impl Desktop {
             self.voice.listener.levels = Some(levels);
             if !woke && !self.voice.listener.send(shepr_voice::Command::Hold(token)) {
                 self.voice.recording = None;
+                self.voice
+                    .notify_briefly("Listener stopped. Try again.", cx);
             }
             return;
         };
@@ -920,7 +949,7 @@ impl Desktop {
                     };
                     if let Some(result) = speech_review(text, reply) {
                         let _updated = this.update(cx, |d, cx| {
-                            d.voice.saved.push(result);
+                            d.voice.saved.push(Arc::new(result));
                             cx.notify();
                         });
                     }
@@ -1029,10 +1058,16 @@ mod tests {
         voice.picker = Some(vec![]);
         voice.dismiss();
         assert_eq!(voice.saved.len(), 2);
-        assert_eq!(voice.saved[1].text, "review");
+        let displayed = Arc::clone(&voice.saved[0]);
+        voice.discard(&displayed);
+        assert_eq!(voice.saved.len(), 1);
+        assert_eq!(voice.saved[0].text, "review");
         assert!(voice.text.is_empty());
+        voice.text = "a".repeat(REVIEW_BYTES);
+        voice.retain_result(None);
+        assert!(voice.review_bytes() >= REVIEW_BYTES);
         voice.dismiss();
-        assert_eq!(voice.saved[0].problem.as_deref(), Some("missing device"));
+        assert_eq!(voice.review_bytes(), "review".len());
         assert!(!voice.idle());
         voice.dismiss();
         assert!(voice.idle());

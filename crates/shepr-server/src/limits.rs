@@ -15,6 +15,9 @@ pub(crate) const CLAUDE_TOKEN_MIN: usize = 32;
 /// Coalesce ordinary session writes to avoid saving on every event.
 pub(crate) const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 
+/// Limit debounce postponement while layout mutations continue.
+pub(crate) const SESSION_SAVE_MAX_AGE: Duration = Duration::from_secs(30);
+
 /// How often every pane running Claude or Codex is scanned for the config
 /// directory its agent uses, while a client is attached. A change of a
 /// pane's agent triggers a scan at once.
@@ -238,6 +241,9 @@ pub(crate) const BZ_REASON_WORD: usize = 32;
 /// Linux refuses an argument of twice this. Bodies go over stdin instead.
 pub(crate) const BZ_ARGUMENT_BYTES: usize = 65_535;
 pub(crate) const MASTER_CONTEXT: usize = 256 * 1024;
+/// Largest new journal record, newline included, with room for JSON escaping and
+/// nested reports. Complete older records above it are still read.
+pub(crate) const MASTER_RECORD: usize = 64 * 1024 * 1024;
 /// Pipe read size.
 pub(crate) const DEPLOY_CHUNK: usize = 8192;
 pub(crate) const DEPLOY_POLL: Duration = Duration::from_millis(500);

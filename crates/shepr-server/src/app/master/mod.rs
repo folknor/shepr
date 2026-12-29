@@ -25,6 +25,25 @@ use shepr_api::schema::master::{ProcessReport, Runtime};
 type Request = (Command, Box<dyn FnOnce(ApiResult) + Send>);
 type Job = BoxFuture<'static, (Event, Vec<Action>)>;
 
+#[derive(Debug)]
+struct CallFailure(&'static str);
+
+impl std::fmt::Display for CallFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CallFailure {}
+
+fn failure(message: &'static str) -> io::Error {
+    io::Error::other(CallFailure(message))
+}
+
+fn safe_reason(error: &io::Error) -> Option<&'static str> {
+    error.get_ref()?.downcast_ref::<CallFailure>().map(|e| e.0)
+}
+
 pub(super) fn owns_master(host: Option<&shepr_platform::HostNames>) -> bool {
     host.is_some_and(|h| {
         h.short()
@@ -883,14 +902,25 @@ impl Service {
             };
             let (event, orders) = match result {
                 Ok(Ok(event)) => event,
-                Ok(Err(error)) => (
-                    Event::Fault {
-                        message: format!(
-                            "Master call failed ({error}). Any unconfirmed delivery remains unknown."
-                        ),
-                    },
-                    vec![],
-                ),
+                Ok(Err(error)) => {
+                    let phase = match context.last() {
+                        Some(Event::Running {
+                            action: Action::Start { .. } | Action::Prompt { .. },
+                        }) => "Could not confirm delivery",
+                        Some(Event::Running { .. }) => "Could not complete the tool call",
+                        _ => "Claude call failed",
+                    };
+                    let reason =
+                        safe_reason(&error).map_or_else(|| error.kind().to_string(), String::from);
+                    (
+                        Event::Fault {
+                            message: format!(
+                                "{phase} ({reason}). Any unconfirmed delivery remains unknown."
+                            ),
+                        },
+                        vec![],
+                    )
+                }
                 Err(_) => (
                     Event::Fault {
                         message: "Timed out. Any unconfirmed delivery remains unknown.".into(),

@@ -30,9 +30,11 @@ async fn run(location: &Location, program: &str, args: &[&str], cwd: &Path) -> i
         shepr_git::probe_environment(process.as_std_mut());
     }
     process.current_dir(cwd).args(args).stderr(Stdio::piped());
-    let task = process
-        .spawn()
-        .map_err(|_| problem("Required tool unavailable"))?;
+    let task = process.spawn().map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => super::failure("Tool or working directory missing"),
+        io::ErrorKind::PermissionDenied => super::failure("Tool launch denied"),
+        _ => super::failure("Tool launch failed"),
+    })?;
     collect(task).await
 }
 

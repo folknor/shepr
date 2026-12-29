@@ -457,6 +457,10 @@ pub fn main() -> std::process::ExitCode {
 }
 
 /// Runs the script and returns the code the process exits with.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fixture program finds its script beside its own executable"
+)]
 fn run_invocation() -> Result<i32, String> {
     let argv: Vec<OsString> = std::env::args_os().collect();
     let own = std::env::current_exe()
@@ -781,6 +785,10 @@ fn redirect_stdout(file: &std::fs::File) -> Result<(), String> {
 ///
 /// When the program is not there, naming how to build it.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fixture program is found beside the test executable"
+)]
 pub fn path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {

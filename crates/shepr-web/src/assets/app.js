@@ -1,5 +1,5 @@
 import {render} from './chat.js?__BUILD__';
-import {fleet} from './fleet.js?__BUILD__';
+import {fleet, lookup} from './fleet.js?__BUILD__';
 import {microphone} from './audio.js?__BUILD__';
 
 const $ = id => document.getElementById(id);
@@ -198,6 +198,7 @@ function update(msg) {
   }
   if (msg.start !== end) return schedule();
   if (msg.reset || summary?.id !== msg.conversation.id || summary?.revision !== msg.conversation.revision) {
+    proposal?.marker.remove();
     proposal = null;
     events.querySelectorAll('button[data-revision]').forEach(b => b.remove());
   }
@@ -456,10 +457,9 @@ onTurn($('record'), () => {
         act('say',{text:words});
       }
     }
-    correction = {id,text,deliver};
+    correction = lookup(id, text, fields => send({type:'fleet',op:'names',...fields}), deliver);
     controls();
-    send({type:'fleet',op:'names',id,text});
-    setTimeout(() => deliver(text),1000);
+    correction.start();
   });
 });
 document.addEventListener('visibilitychange', () => {

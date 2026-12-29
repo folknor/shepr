@@ -1,7 +1,10 @@
 //! agy owns Google OAuth. Isolate file renewals, and let agy alone use
 //! the desktop login through a noninteractive Secret Service connection.
 mod desktop;
-use crate::limits::{MAX_CREDENTIAL_FILE_BYTES, MAX_RESPONSE_BODY_BYTES, USAGE_POLL_CADENCE};
+use crate::limits::{
+    AGY_CHILD_SLOTS, AGY_LOG_BYTES, AGY_PROBE_TIMEOUT, AGY_STDERR_BYTES, AGY_STDOUT_BYTES,
+    MAX_CREDENTIAL_FILE_BYTES, USAGE_POLL_CADENCE,
+};
 use crate::secret::SecretBuffer;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -232,7 +235,7 @@ impl Probe {
     }
 
     fn run(&self, file: Option<&FileLogin>, deadline: Instant) -> Result<Sample, Problem> {
-        static BUDGET: ChildBudget = ChildBudget::new("agy-usage", 1);
+        static BUDGET: ChildBudget = ChildBudget::new("agy-usage", AGY_CHILD_SLOTS);
         if self.synthetic_only && !file.is_some_and(|login| login.bytes.0.starts_with(b"fixture")) {
             return Err(Problem::SignIn);
         }
@@ -294,12 +297,12 @@ impl Probe {
             streams: vec![
                 StreamSpec {
                     stream: ChildStream::Stdout,
-                    cap: 262144,
+                    cap: AGY_STDOUT_BYTES,
                     overflow: Overflow::Terminate,
                 },
                 StreamSpec {
                     stream: ChildStream::Stderr,
-                    cap: 16384,
+                    cap: AGY_STDERR_BYTES,
                     overflow: Overflow::Discard,
                 },
             ],
@@ -339,7 +342,7 @@ impl Probe {
             );
         }
         let buckets = decode(&report.streams[0].bytes)?;
-        let log = read(&log, MAX_RESPONSE_BODY_BYTES).ok();
+        let log = read(&log, AGY_LOG_BYTES).ok();
         Ok(Sample {
             identity: log.as_ref().and_then(|b| identity(&b.0)),
             buckets,
@@ -351,6 +354,7 @@ impl Probe {
     // query before the cadence expires. Desktop switches are observable
     // only through the next agy invocation and its own fresh log.
     fn validate(&self, cache: &mut Option<Cache>) -> io::Result<Option<Result<Sample, Problem>>> {
+        let deadline = Instant::now() + AGY_PROBE_TIMEOUT;
         let file = self.login()?;
         let key = file.as_ref().map(FileLogin::key);
         if let Some(previous) = cache
@@ -362,10 +366,7 @@ impl Probe {
             }
             return Ok(None);
         }
-        let result = self.run(
-            file.as_ref(),
-            Instant::now() + crate::limits::AGY_PROBE_TIMEOUT,
-        );
+        let result = self.run(file.as_ref(), deadline);
         if let Err(problem @ (Problem::Locked | Problem::Unreachable | Problem::Failed)) = result {
             shepr_platform::structured_log!(
                 WARN,
@@ -401,6 +402,10 @@ impl Probe {
                     // Coalesce a queued wake with the latest attachment.
                     let epoch = current.load(Ordering::Acquire);
                     if epoch % 2 == 0 {
+                        // Settle the wake, or the next attachment would wait on it.
+                        if send.send((epoch, Err(Problem::Changed))).is_err() {
+                            break;
+                        }
                         continue;
                     }
                     if epoch != checked_epoch {
@@ -432,6 +437,7 @@ impl Probe {
             activation,
             wake,
             results,
+            pending: None,
             latest: Err(Problem::Changed),
         })
     }
@@ -443,6 +449,8 @@ pub struct Worker {
     activation: Arc<AtomicU64>,
     wake: mpsc::SyncSender<()>,
     results: mpsc::Receiver<(u64, Reading)>,
+    // A blocked filesystem or proxy teardown keeps the only worker slot.
+    pending: Option<Instant>,
     latest: Reading,
 }
 
@@ -458,14 +466,20 @@ impl Worker {
     pub fn tick(&mut self) -> Result<&Sample, Problem> {
         let epoch = self.activation.load(Ordering::Acquire);
         while let Ok((generation, result)) = self.results.try_recv() {
+            self.pending = None;
             if generation == epoch {
                 self.latest = result;
             }
         }
-        if epoch % 2 == 1
-            && let Err(mpsc::TrySendError::Disconnected(_)) = self.wake.try_send(())
-        {
-            return Err(Problem::Failed);
+        if epoch % 2 == 1 {
+            if let Some(start) = self.pending {
+                if start.elapsed() >= AGY_PROBE_TIMEOUT {
+                    return Err(Problem::Timeout);
+                }
+            } else {
+                self.wake.try_send(()).map_err(|_| Problem::Failed)?;
+                self.pending = Some(Instant::now());
+            }
         }
         self.latest.as_deref().map_err(|e| *e)
     }
@@ -509,9 +523,12 @@ mod tests {
             activation: Arc::new(AtomicU64::new(1)),
             wake,
             results,
+            pending: None,
             latest: Err(Problem::Locked),
         };
         assert_eq!(worker.tick().err(), Some(Problem::Locked));
+        worker.pending = Some(Instant::now() - AGY_PROBE_TIMEOUT);
+        assert_eq!(worker.tick().err(), Some(Problem::Timeout));
         worker.set_active(false);
         ticks.recv().expect("queued");
         let old = 1;

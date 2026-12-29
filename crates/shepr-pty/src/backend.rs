@@ -288,7 +288,8 @@ pub fn spawn_pty(
     // dup2 onto 0-2 in the child must not start from one of those numbers:
     // dup2(fd, fd) would keep its close-on-exec flag.
     let slave = above_stdio(slave)?;
-    let ticket = service.next_ticket();
+    let status = service.reserve();
+    let ticket = status.ticket;
     let (address, address_len) = service.address();
     let plan = ChildPlan::new(&spec, slave.as_raw_fd(), address, address_len, ticket);
     let pid = fork_child(&plan)?;
@@ -317,9 +318,7 @@ pub fn spawn_pty(
             )));
         }
     };
-    // Registered right after the fork: a connection that arrives first waits
-    // for it.
-    let status = service.register(ticket, handle.process_id(), deliver);
+    service.register(&status, handle.process_id(), deliver);
     Ok(SpawnedPty {
         master_fd: master,
         child: PaneChild {
@@ -563,10 +562,12 @@ unsafe fn run_child(plan: &ChildPlan<'_>) -> ! {
         }
         child_exit(EXIT_LAUNCH_FAILED);
     };
-    send_record(
+    if !send_record(
         status,
         &launch::chdir_ok_record(u32::try_from(index).unwrap_or(u32::MAX), first_failure),
-    );
+    ) {
+        child_exit(EXIT_LAUNCH_FAILED);
+    }
     let Some(envp) = plan.envps.get(index) else {
         // Refuse an inconsistent pre-fork plan without unwinding in the child.
         child_exit(EXIT_LAUNCH_FAILED);

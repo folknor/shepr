@@ -614,6 +614,12 @@ fn an_interactive_detach_goes_to_the_shown_endpoint() {
         state,
         shell::ClientShellInput {
             detach: true,
+            requests: vec![shell::ClientShellRequest::Shown(
+                ClientMessage::ClientShellPaneInput {
+                    pane_id: crate::tests::test_pane_id("w1:p1"),
+                    events: vec![shepr_protocol::ClientPaneInputEvent::Paste("cancel".into())],
+                },
+            )],
             ..Default::default()
         },
         hub,

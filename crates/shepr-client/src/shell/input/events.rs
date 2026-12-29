@@ -40,7 +40,7 @@ pub(in crate::shell) fn push_target_event(
     if let Some(ClientShellRequest::Shown(ClientMessage::ClientShellPaneInput {
         pane_id: pending_pane,
         events,
-    })) = outcome.requests.last_mut()
+    })) = outcome.adjacent_request()
         && *pending_pane == target
     {
         let cached = request_index.is_some_and(|index| accounting.request_index == Some(index));
@@ -58,11 +58,9 @@ pub(in crate::shell) fn push_target_event(
             return;
         }
     }
-    outcome
-        .requests
-        .push(ClientShellRequest::Shown(target_event_message(
-            target, event,
-        )));
+    outcome.push_request(ClientShellRequest::Shown(target_event_message(
+        target, event,
+    )));
     if let Some(request_index) = outcome.requests.len().checked_sub(1) {
         accounting.record(request_index, event_charge);
     }
@@ -116,6 +114,28 @@ mod tests {
             position: shepr_protocol::ClientMousePosition::Cell { column: 0, row: 0 },
             modifiers: shepr_protocol::WireModifiers::NONE,
             lines,
+        }
+    }
+
+    #[test]
+    fn split_and_combined_reads_keep_the_same_command_boundary() {
+        let pane = crate::tests::test_pane_id("w1:p1");
+        for split in [false, true] {
+            let mut input = ClientShellInput::default();
+            let mut accounting = PaneInputBatchAccounting::default();
+            push_target_event(pane, scroll(1), &mut input, &mut accounting);
+            input
+                .actions
+                .push(crate::shell::ClientShellAction::ClipboardWrite(Vec::new()));
+            let mut later = ClientShellInput::default();
+            let next = if split { &mut later } else { &mut input };
+            push_target_event(pane, scroll(2), next, &mut accounting);
+            input.merge(later);
+            let runs: Vec<_> = input
+                .take_runs()
+                .map(|(actions, request)| (actions.len(), request.is_some()))
+                .collect();
+            assert_eq!(runs, [(0, true), (1, true), (0, false)]);
         }
     }
 

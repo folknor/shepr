@@ -176,7 +176,9 @@ In Commands, choose a microphone or switch dictation language. The window
 remembers both in `microphone.json` and `dictation-language` beside
 layout.lua. It follows the system default until you choose another input.
 If that input is absent, the window uses the default, tells you once and
-checks for the preferred microphone again on each recording.
+checks for the preferred microphone when it opens a stream. With listening
+off, each recording opens one. With listening on, holds, wakes and trials
+share the stream. Switch listening off and on to retry a reconnected input.
 
 "No speech" clears by itself. If a microphone fails, use Choose microphone
 on the error. Copy error copies the diagnostic and Copy text copies

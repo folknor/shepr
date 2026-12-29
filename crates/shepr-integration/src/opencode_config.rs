@@ -335,7 +335,9 @@ mod tests {
             Step::Ignore(Signal::Xfsz),
             Step::LimitFileSize(0),
             Step::Exec(vec![
-                std::env::current_exe().expect("test precondition").into(),
+                shepr_platform::launch_executable()
+                    .expect("test precondition")
+                    .into(),
                 "--exact".into(),
                 "opencode_config::tests::failed_cli_registration_preserves_existing_config".into(),
                 "--nocapture".into(),

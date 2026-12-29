@@ -820,11 +820,10 @@ mod tests {
 
         let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
         let (events, _event_rx) = mpsc::channel(1);
-        publish_reported_cwd(
+        runtime.cwd.publish(
             runtime.pane_id,
-            &runtime.child_liveness,
-            cwd.clone(),
-            &runtime.cwd.reported,
+            UsableCwd::new(cwd.clone()).expect("usable directory"),
+            None,
             &crate::events::EventSender::runtime(events, runtime.pane_id, runtime.generation),
         );
         assert_eq!(
@@ -861,24 +860,19 @@ mod tests {
             runtime.pane_id,
             runtime.generation,
         );
-        publish_reported_cwd(
+        runtime.cwd.publish(
             runtime.pane_id,
-            &runtime.child_liveness,
-            cwd.clone(),
-            &runtime.cwd.reported,
+            UsableCwd::new(cwd.clone()).expect("usable directory"),
+            None,
             &sender,
         );
-        assert!(
-            shepr_core::locks::lock_auxiliary(&runtime.cwd.reported).is_none(),
-            "an unsent report must not occupy the dedupe slot"
-        );
+        assert_eq!(runtime.reported_cwd(), Some(cwd.clone()));
 
         let _ = event_rx.recv().await.expect("drain filler event");
-        publish_reported_cwd(
+        runtime.cwd.publish(
             runtime.pane_id,
-            &runtime.child_liveness,
-            cwd.clone(),
-            &runtime.cwd.reported,
+            UsableCwd::new(cwd.clone()).expect("usable directory"),
+            None,
             &sender,
         );
         let Ok(AppEvent::Runtime { event, .. }) = event_rx.try_recv() else {
@@ -957,11 +951,10 @@ mod tests {
         });
 
         // The test runtime has no shell, so the fresh sample is unreadable.
-        publish_reported_cwd(
+        runtime.cwd.publish(
             runtime.pane_id,
-            &runtime.child_liveness,
-            cwd.clone(),
-            &runtime.cwd.reported,
+            UsableCwd::new(cwd.clone()).expect("usable directory"),
+            None,
             &crate::events::EventSender::runtime(events, runtime.pane_id, runtime.generation),
         );
 
@@ -1179,20 +1172,16 @@ mod tests {
         assert_eq!(timer.arm(later), Some(later), "a disarmed timer re-arms");
     }
 
-    /// A child that opens a synchronized update and then goes quiet still gets
-    /// its frame shown: the read arms the timeout task, which ticks the
-    /// terminal and requests the render with no further PTY bytes.
-    #[tokio::test]
-    async fn an_update_left_open_by_a_quiet_child_is_flushed_by_the_timeout_task() {
+    fn timer_fixture() -> (Arc<PaneReadEffects>, mpsc::Receiver<AppEvent>) {
         let pane_id = shepr_test_fixtures::fixed_pane_id(7);
         let terminal = Arc::new(PaneTerminal::new(shepr_vt::Terminal::new(
             shepr_core::geometry::PaneGeometry::cells_only(20, 5),
             shepr_core::scrollback::ScrollbackBudget::new(0),
         )));
-        let (events, mut events_rx) = mpsc::channel(8);
+        let (events, events_rx) = mpsc::channel(8);
         let effects = Arc::new(PaneReadEffects {
             pane_id,
-            terminal: Arc::clone(&terminal),
+            terminal,
             render_notify: Arc::new(Notify::new()),
             render_dirty: Arc::new(RenderSignal::new()),
             pty_render: PaneRenderSlot::default(),
@@ -1209,6 +1198,87 @@ mod tests {
             rt: tokio::runtime::Handle::current(),
             now: Arc::new(std::time::Instant::now),
         });
+
+        (effects, events_rx)
+    }
+
+    #[tokio::test]
+    async fn blocked_directory_validation_releases_later_timer_tickets() {
+        let (effects, mut events) = timer_fixture();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let scratch = crate::test_support::ScratchDir::new("deferred-cwd");
+        let expected = scratch.to_path_buf();
+        let mut started = Some(started);
+        effects.deferred_effect_order.reserve().apply(|| {
+            effects.queue_with_validator("/blocked".into(), move |path| {
+                if let Some(started) = started.take() {
+                    started.send(()).expect("test waits for validation");
+                    blocked
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("release validation");
+                    return None;
+                }
+                UsableCwd::new(path)
+            });
+        });
+        waiting.await.expect("validation started");
+        effects.apply_deferred(DeferredEffects {
+            ticket: effects.deferred_effect_order.reserve(),
+            default_color_generation: None,
+            reported_cwd: Some(expected.clone()),
+        });
+        release.send(()).expect("worker still blocked");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("pending validation runs")
+            .expect("cwd event");
+        let AppEvent::Runtime { event, .. } = event else {
+            panic!("expected runtime event");
+        };
+        let crate::events::RuntimeEvent::TerminalCwdReported { cwd } = *event else {
+            panic!("expected cwd report");
+        };
+        assert_eq!(cwd.as_path(), expected);
+    }
+
+    #[tokio::test]
+    async fn saturated_flush_slots_keep_one_timer_without_retaining_the_pane() {
+        let (effects, _events) = timer_fixture();
+        let slots = Arc::new(tokio::sync::Semaphore::new(0));
+        let weak = Arc::downgrade(&effects);
+        effects.arm_with_slots(std::time::Duration::ZERO, Arc::clone(&slots));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Arc::strong_count(&slots) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timer reached admission");
+        for _ in 0..100 {
+            effects.arm_with_slots(std::time::Duration::ZERO, Arc::clone(&slots));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(weak.weak_count(), 2, "one test probe and one armed task");
+        drop(effects);
+        assert!(weak.upgrade().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Arc::strong_count(&slots) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pane removal cancels admission while slots remain exhausted");
+    }
+
+    /// A child that opens a synchronized update and then goes quiet still gets
+    /// its frame shown: the read arms the timeout task, which ticks the
+    /// terminal and requests the render with no further PTY bytes.
+    #[tokio::test]
+    async fn an_update_left_open_by_a_quiet_child_is_flushed_by_the_timeout_task() {
+        let (effects, mut events_rx) = timer_fixture();
+        let terminal = &effects.terminal;
+        let pane_id = effects.pane_id;
 
         let begin = terminal.process_pty_bytes(pane_id, b"\x1b[?2026hframe\x1b]52;c;aGk=\x07");
         let RenderRequest::After(delay) = begin.render_request else {

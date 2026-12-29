@@ -2,7 +2,14 @@
 use std::time::Duration;
 
 pub(crate) const BLINK_STEP: Duration = Duration::from_millis(250);
-pub(crate) const SSH_CLEANUP: Duration = Duration::from_secs(1);
+/// Actions waiting for the session worker, and the text they hold. Window
+/// state, frame receipts and Close are always admitted.
+pub(crate) const WINDOW_ACTIONS: usize = 256;
+pub(crate) const WINDOW_ACTION_BYTES: usize = 8 * 1024 * 1024;
+/// One question from OpenSSH or one answer, without the reply's newline.
+pub(crate) const SSH_PROMPT_BYTES: usize = 4096;
+/// Moves a question or answer that is already there. Never the time to answer.
+pub(crate) const SSH_PROMPT_TRANSFER: Duration = Duration::from_secs(5);
 pub(crate) const WORKER_SHUTDOWN: Duration = Duration::from_millis(100);
 pub(crate) const LAYOUT_SETTLE: Duration = Duration::from_millis(60);
 pub(crate) const LAYOUT_POLL: Duration = Duration::from_millis(160);
@@ -46,6 +53,9 @@ pub(crate) const PROMPTS: usize = 8;
 pub(crate) const SPEECH_SETUP: Duration = Duration::from_secs(120);
 /// How soon a cancelled setup notices.
 pub(crate) const SPEECH_SETUP_POLL: Duration = Duration::from_millis(100);
+/// Saved words and diagnostics at which no new dictation starts. Results of
+/// recordings already underway are always kept.
+pub(crate) const REVIEW_BYTES: usize = 1024 * 1024;
 pub(crate) const SPEECH_HOLD: Duration = Duration::from_millis(200);
 pub(crate) const SPEECH_TAP: Duration = Duration::from_millis(350);
 

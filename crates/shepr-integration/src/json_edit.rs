@@ -403,7 +403,9 @@ pub(super) fn is_managed_hook_command(
     if target == Target::Claude && command.starts_with("# shepr:claude-drive\n") {
         return true;
     }
-    if expected_commands.iter().any(|expected| expected == command) {
+    if expected_commands.iter().any(|expected| expected == command)
+        || super::command::previous_registration(target, command)
+    {
         return true;
     }
     // Repair absolute registrations left by an earlier installer on this or

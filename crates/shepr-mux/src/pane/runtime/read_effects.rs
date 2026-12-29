@@ -17,8 +17,17 @@ fn synchronized_output_flush_slots() -> &'static std::sync::Arc<tokio::sync::Sem
 #[derive(Debug, Default)]
 pub(super) struct SyncTimeoutRender {
     /// The latest wake-up asked for, while a task is armed; `None` when no
-    /// task is sleeping.
+    /// task is sleeping or waiting for admission.
     pub(super) latest: Mutex<Option<std::time::Instant>>,
+    removed: Arc<Notify>,
+}
+
+impl Drop for SyncTimeoutRender {
+    fn drop(&mut self) {
+        // There is only one sleeper or waiter. Store a permit if removal
+        // races the interval between sleep and slot acquisition.
+        self.removed.notify_one();
+    }
 }
 
 impl SyncTimeoutRender {
@@ -290,13 +299,8 @@ impl PaneReadEffects {
     }
 
     pub(super) fn apply_deferred(&self, deferred: DeferredEffects) {
-        // This still blocks the PTY actor after the reply-order lock is
-        // released. Moving it off-thread needs a bounded queue ordered by
-        // ticket reservation, including timer flushes. OSC 10/11 scans /proc,
-        // and OSC 7 validates its path with stat, which can block on a remote
-        // mount. An unbounded queue behind one blocked operation could grow
-        // without limit; a bounded nonblocking queue needs a policy for
-        // coalescing or dropping cwd reports while retaining their order.
+        // Tickets serialize observation and enqueue, including timer
+        // reports. Directory validation holds neither a ticket nor a lock.
         deferred.ticket.apply(|| {
             if let Some(generation) = deferred.default_color_generation {
                 super::theme::resolve_default_color_owner(
@@ -307,13 +311,7 @@ impl PaneReadEffects {
                 );
             }
             if let Some(cwd) = deferred.reported_cwd {
-                publish_reported_cwd(
-                    self.pane_id,
-                    &self.child_liveness,
-                    cwd,
-                    &self.cwd.reported,
-                    &self.events,
-                );
+                self.queue_cwd(cwd);
             }
         });
     }
@@ -323,14 +321,36 @@ impl PaneReadEffects {
     /// update it never ends still gets its frame shown and its queries
     /// answered. One task per pane serves every read's request.
     pub(super) fn arm_sync_timeout(self: &Arc<Self>, delay: std::time::Duration) {
+        self.arm_with_slots(delay, Arc::clone(synchronized_output_flush_slots()));
+    }
+
+    pub(super) fn arm_with_slots(
+        self: &Arc<Self>,
+        delay: std::time::Duration,
+        slots: Arc<tokio::sync::Semaphore>,
+    ) {
         let Some(first_wake) = self.sync_timeout_render.arm((self.now)() + delay) else {
             return;
         };
         let effects = Arc::downgrade(self);
+        let removed = Arc::clone(&self.sync_timeout_render.removed);
         self.rt.spawn(async move {
             let mut wake_at = first_wake;
             loop {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)).await;
+                tokio::select! {
+                    () = removed.notified() => return,
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {}
+                }
+                // Keep the deadline armed throughout admission. A read can
+                // extend it while every slot is occupied, even for many
+                // successive updates. Waiting holds no pane reference.
+                let acquisition = tokio::select! {
+                    () = removed.notified() => return,
+                    permit = Arc::clone(&slots).acquire_owned() => permit,
+                };
+                let Ok(permit) = acquisition else {
+                    return;
+                };
                 let Some(current_effects) = effects.upgrade() else {
                     return;
                 };
@@ -340,21 +360,9 @@ impl PaneReadEffects {
                         drop(current_effects);
                     }
                     None => {
-                        // The weak reference keeps the pane alive only while
-                        // the timer is actively flushing, not while it sleeps
-                        // or waits for one of the bounded flush slots.
-                        drop(current_effects);
-                        let slots = std::sync::Arc::clone(synchronized_output_flush_slots());
-                        let Ok(permit) = slots.acquire_owned().await else {
-                            return;
-                        };
-                        let Some(current_effects) = effects.upgrade() else {
-                            return;
-                        };
                         // Once queued, this blocking flush cannot be aborted.
                         // Its permit bounds how many such closures can occupy
-                        // the shared pool, even if ordered work waits on a
-                        // slow filesystem. It may tick a detached terminal;
+                        // the shared pool. It may tick a detached terminal;
                         // late events are rejected by generation after removal.
                         tokio::task::spawn_blocking(move || {
                             let _permit = permit;

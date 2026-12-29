@@ -19,3 +19,8 @@ pub(crate) const PANE_INPUTS: usize = 20;
 /// a takeover and an input the same time, each on its own clock, since the
 /// socket itself can be what stopped answering.
 pub(crate) const READ: Duration = Duration::from_secs(10);
+
+// Leave room for takeover and close even with delayed pane input.
+pub(crate) const CONTROL_RESERVE: usize = 4;
+pub(crate) const FLEET_REQUESTS: usize = PANE_INPUTS + CONTROL_RESERVE + 2;
+pub(crate) const MASTER_REQUESTS: usize = 1;

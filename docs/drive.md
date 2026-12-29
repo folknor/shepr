@@ -239,6 +239,8 @@ window loses drafts and recovery copies.
 History lives on speilegg in `master/conversation.jsonl`. The older multi-chat file
 `master/events.jsonl` stays untouched and is no longer loaded. Finish any
 old deploy before switching builds.
+A new record can take up to 64 MiB. Larger complete records from older
+builds are still read. Opening the file discards an unfinished final record.
 If the file cannot be opened, Master stays off and says why in every client.
 The file is left as it is. Repair it, or move it to start an empty
 conversation. Neither needs a server restart.
@@ -495,7 +497,9 @@ even while finishing. Losing focus during capture ends it without sending.
 - Scroll the strip for long errors and recovery text. Copy takes only
   the words. Copy status (Copy err in a narrow window) takes the full
   diagnostic. Escape dismisses the latest result and reveals any earlier
-  one. Undismissed results last until the window closes.
+  one. Undismissed results last until the window closes. The strip counts
+  bytes of saved words and diagnostics. At 1 MiB, dismiss results to start
+  another dictation. Recordings already underway can still add results.
 
 For capture or input list
 failures look for `client.dictation` in

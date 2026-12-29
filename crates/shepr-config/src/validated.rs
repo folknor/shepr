@@ -123,7 +123,9 @@ impl ValidatedTerminalConfig {
     ) -> Result<Self, Vec<super::ConfigDiagnostic>> {
         let default_shell = match (config.default_shell.as_deref(), fixture_default_shell) {
             (None, Some(shell)) => Ok(shell),
-            (configured, _) => resolve_default_shell(configured, paths),
+            (configured, _) => {
+                ShellLaunch::capture(configured, paths).and_then(ShellLaunch::resolve)
+            }
         }
         .map_err(|error| {
             super::ConfigDiagnostic::path_at(
@@ -208,63 +210,78 @@ impl ValidatedTerminalConfig {
     }
 }
 
-/// The pane shell for this launch. An unset setting means `$SHELL`, and
-/// `/bin/sh` only when `SHELL` is unset or blank.
-///
-/// An inherited `SHELL` is held to the same standard as a configured shell:
-/// one that is unusable or not a shell shepr recognises fails the launch
-/// rather than falling back to `/bin/sh`. With `terminal.default_shell` unset
-/// (the default, and the only state with no config file), `SHELL` is the
-/// setting, so a bad value is a config problem like any other. A fallback
-/// would only have surfaced as a line in the server log, which the TUI never
-/// shows, while every pane silently opened a different shell than the
-/// operator's own; the fix is one line in either place, so the error names
-/// both.
-///
-/// Resolution stays in config validation rather than in server launch code so
-/// the validated config holds a `ResolvedShell`, not a raw string: a shell
-/// that cannot be used fails at config load, before the server starts.
-fn resolve_default_shell(
-    configured: Option<&str>,
-    paths: &AppPaths,
-) -> Result<ResolvedShell, String> {
-    let path = shepr_core::env::read_os(shepr_core::env::EnvVar::Path)
-        .map_err(|error| error.to_string())?;
-    // A relative shell or PATH entry resolves against the launch directory
-    // the paths captured, never a fresh read of this process's.
-    let cwd = paths.fallback_cwd();
+struct ShellLaunch<'a> {
+    configured: Option<&'a str>,
+    inherited: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+    cwd: &'a Path,
+}
 
-    if let Some(configured) = configured {
-        return resolve_recognized_shell(
-            OsStr::new(configured),
-            "configured shell",
-            path.as_deref(),
-            cwd,
-        );
+impl<'a> ShellLaunch<'a> {
+    fn capture(configured: Option<&'a str>, paths: &'a AppPaths) -> Result<Self, String> {
+        use shepr_core::env::{EnvVar, read_os};
+
+        let path = read_os(EnvVar::Path).map_err(|error| error.to_string())?;
+        let inherited = if configured.is_none() {
+            read_os(EnvVar::Shell)
+                .map_err(|error| error.to_string())?
+                .filter(|shell| !shell.is_empty())
+        } else {
+            None
+        };
+        Ok(Self {
+            configured,
+            inherited,
+            path,
+            cwd: paths.fallback_cwd(),
+        })
     }
 
-    let inherited = shepr_core::env::read_os(shepr_core::env::EnvVar::Shell)
-        .map_err(|error| error.to_string())?
-        .filter(|shell| !shell.is_empty());
-    if let Some(inherited) = inherited {
-        return resolve_recognized_shell(&inherited, "SHELL", path.as_deref(), cwd).map_err(
-            |error| {
-                format!(
-                    "{error}; no shell was configured, so panes use SHELL={}. \
-                     Set it to a POSIX shell, or fix SHELL",
-                    inherited.to_string_lossy()
-                )
-            },
-        );
-    }
+    /// The pane shell for this launch. An unset setting means `$SHELL`, and
+    /// `/bin/sh` only when `SHELL` is unset or blank.
+    ///
+    /// An inherited `SHELL` is held to the same standard as a configured shell:
+    /// one that is unusable or not a shell shepr recognises fails the launch
+    /// rather than falling back to `/bin/sh`. With `terminal.default_shell` unset
+    /// (the default, and the only state with no config file), `SHELL` is the
+    /// setting, so a bad value is a config problem like any other. A fallback
+    /// would only have surfaced as a line in the server log, which the TUI never
+    /// shows, while every pane silently opened a different shell than the
+    /// operator's own; the fix is one line in either place, so the error names
+    /// both.
+    ///
+    /// Resolution stays in config validation rather than in server launch code so
+    /// the validated config holds a `ResolvedShell`, not a raw string: a shell
+    /// that cannot be used fails at config load, before the server starts.
+    fn resolve(self) -> Result<ResolvedShell, String> {
+        if let Some(configured) = self.configured {
+            return resolve_recognized_shell(
+                OsStr::new(configured),
+                "configured shell",
+                self.path.as_deref(),
+                self.cwd,
+            );
+        }
 
-    // host-program-ok: production default shell when neither the config nor the environment names one
-    resolve_recognized_shell(
-        OsStr::new("/bin/sh"),
-        "the default shell",
-        path.as_deref(),
-        cwd,
-    )
+        if let Some(inherited) = self.inherited {
+            return resolve_recognized_shell(&inherited, "SHELL", self.path.as_deref(), self.cwd)
+                .map_err(|error| {
+                    format!(
+                        "{error}; no shell was configured, so panes use SHELL={}. \
+                         Set it to a POSIX shell, or fix SHELL",
+                        inherited.to_string_lossy()
+                    )
+                });
+        }
+
+        // host-program-ok: production default shell when neither the config nor the environment names one
+        resolve_recognized_shell(
+            OsStr::new("/bin/sh"),
+            "the default shell",
+            self.path.as_deref(),
+            self.cwd,
+        )
+    }
 }
 
 /// `source` names where `candidate` came from, so the error points at the
@@ -290,8 +307,9 @@ fn resolve_recognized_shell(
         {
             return Err(format!(
                 "{source} resolves to {}, which is not a POSIX shell shepr can run \
-                 panes in (sh, bash, dash, zsh, ksh or mksh)",
-                resolved.display()
+                 panes in ({})",
+                resolved.display(),
+                shepr_platform::POSIX_SHELL_NAMES.join(", ")
             ));
         }
         Ok(())
@@ -663,6 +681,24 @@ fn validate_server_with_fixture_default_shell(
             .map(BoundedGridSize::grid);
     let terminal = ValidatedTerminalConfig::parse(&config.terminal, &paths, fixture_default_shell);
     let mut diagnostics = Vec::new();
+    let session = &config.session;
+    let session_key = super::ConfigKeyPath::root().key("session");
+    if let Some(model) = &session.master_model
+        && let Err(reason) = super::model::check_master_model(model)
+    {
+        diagnostics.push(super::ConfigDiagnostic::validation(
+            session_key.clone().key("master_model"),
+            reason,
+        ));
+    }
+    if let Some(effort) = &session.master_effort
+        && let Err(reason) = super::model::check_master_effort(effort)
+    {
+        diagnostics.push(super::ConfigDiagnostic::validation(
+            session_key.key("master_effort"),
+            reason,
+        ));
+    }
     if headless_size.is_none() {
         diagnostics.push(super::ConfigDiagnostic::validation_related(
             super::ConfigKeyPath::root().key("server").key("headless_cols"),
@@ -909,6 +945,21 @@ mod tests {
     }
 
     #[test]
+    fn direct_session_overrides_follow_the_toml_rules() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let scratch = shepr_test_support::ScratchDir::new("session-overrides");
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
+            .expect("scratch roots fit a socket");
+        let mut config = ServerConfig::default();
+        config.session.master_model = Some("--help".into());
+        config.session.master_effort = Some("auto".into());
+        let errors = ValidatedServerConfig::validate(&config, paths).expect_err("bad overrides");
+        for key in ["session.master_model", "session.master_effort"] {
+            assert!(errors.iter().any(|error| error.to_string().contains(key)));
+        }
+    }
+
+    #[test]
     fn validation_reports_shell_and_new_cwd_errors_together() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("validated-config-multiple-path-errors");
@@ -1014,6 +1065,21 @@ mod tests {
     }
 
     #[test]
+    fn shell_resolution_uses_captured_environment_even_without_launch_cwd() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let scratch = shepr_test_support::ScratchDir::new("shell-snapshot");
+        let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+            .expect("scratch roots fit a socket");
+        let shell = shepr_test_support::fixture::stand_in(scratch.path(), "bash", &[]);
+        env.set("SHELL", "bash");
+        env.set("PATH", scratch.path());
+        let launch = ShellLaunch::capture(None, &paths).expect("capture launch");
+        env.set("SHELL", "fish");
+        env.set("PATH", "");
+        assert_eq!(launch.resolve().expect("captured shell").path(), shell);
+    }
+
+    #[test]
     fn shell_inputs_reject_surrounding_whitespace_without_trimming() {
         let env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("shell-whitespace");
@@ -1021,13 +1087,15 @@ mod tests {
             .expect("scratch roots fit a socket");
         for value in [" /bin/sh", "/bin/sh\t", " ", "\u{2003}/bin/sh"] {
             assert!(
-                resolve_default_shell(Some(value), &paths)
+                ShellLaunch::capture(Some(value), &paths)
+                    .and_then(ShellLaunch::resolve)
                     .expect_err("padded configured shell")
                     .contains("configured shell must not have surrounding whitespace")
             );
             env.set("SHELL", value);
             assert!(
-                resolve_default_shell(None, &paths)
+                ShellLaunch::capture(None, &paths)
+                    .and_then(ShellLaunch::resolve)
                     .expect_err("padded inherited shell")
                     .contains("SHELL must not have surrounding whitespace")
             );
@@ -1046,7 +1114,8 @@ mod tests {
         let paths = AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), Some(&scratch))
             .expect("scratch roots fit a socket");
         assert_eq!(
-            resolve_default_shell(None, &paths)
+            ShellLaunch::capture(None, &paths)
+                .and_then(ShellLaunch::resolve)
                 .expect("valid shell")
                 .path(),
             shell

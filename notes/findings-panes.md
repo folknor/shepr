@@ -66,12 +66,6 @@ one is not known.
 
 14. **Two duplicate-workspace policies.** mux/persist/restore.rs reserves all ids, reassigns duplicates, remaps bookmarks and records damage before launch. mux/workspace/set.rs WorkspaceSet::restored reserves again and drops a duplicate id or shared pane on insertion, logging only. mux/persist/open.rs builds the runtime registry independently from the plan's launches and computes its summary before that final set construction. A rejection there would leave runtime, bookmark, notice and set out of agreement. No ordinary saved input found that defeats the first check. Construct a validated set before launching, derive launches from accepted records and make a second loss impossible by signature. Test forced insertion refusal with no orphan runtime.
 
-## PAN-027 - The save debounce can erase or postpone a retry
-
-**Hygiene hunt, panes-persist.**
-
-16. **Debounce can erase a retry.** app/session/autosave.rs record_failure chooses an earlier existing future deadline, but schedule overwrites it. app/session.rs note_mutation calls schedule on every consumed change. A mutation can shift a 250 ms retry to five seconds, pull a long backoff forward, or keep pushing a save out under sustained changes. record_failure returns the nominal delay even when the stored deadline is earlier. finish_session_save logs that delay for checkpoints too, although the checkpoint machines govern their own retries. Separate dirty-since, debounce and failure deadlines, specify maximum unsaved age, and log the actual selected deadline. Test both orderings and continuous mutations with SavePolicyConfig.
-
 ## PAN-028 - Two checkpoint machines repeat retry arithmetic
 
 **Hygiene hunt, panes-persist.**
@@ -222,12 +216,6 @@ Keep argv structured to the last moment. shepr-agent/resume.rs::AgentResumePlan 
 
 34. **Opt-in OSC logging is content logging.** mux/pane/osc_debug.rs records OSC 0, 2 and 9 payloads at INFO with SHEPR_DEBUG_OSC_EVIDENCE. Removing control characters and limiting characters does not remove titles, notification text, paths or prompt fragments. A child can also produce many small records. The flag is registered and sampled at startup, but enabled() silently reads false before initialization. Document the content exposure, pass a startup setting to the terminal, default to metadata and rate-limit deliberate content capture. Test repeated private markers and omitted initialization. The debug body ceiling and the larger shepr-vt scanner ceiling serve different purposes.
 
-## PAN-042 - A child can outlive its launch status route
-
-**Hygiene hunt, panes-persist.**
-
-35. **A child can outlive its status route.** PTY/launch.rs Router::accept_loop_with expires a pending hello before polling it and Routes::prune drops parked channels without notifying a later registration. PTY/backend.rs run_child checks hello send but ignores the result of sending chdir_ok_record and proceeds to exec. If the parent is delayed after fork beyond the parked TTL, or the router stalls after accept and a hello is already queued, the channel can disappear before routing. mux/pane/launch_status.rs settle waits for delivery or child completion with a timeout only after completion. A live shell may therefore never settle, preventing detection or resume. Conditional interleaving. Reserve a ticket before fork, record explicit routing failure for that ticket and distinguish the bounded handshake from an intentionally unbounded chdir. Test late registration and a queued hello at expiry with injected time.
-
 ## PAN-043 - Early child setup errors look like an ordinary exit
 
 **Hygiene hunt, panes-persist.**
@@ -263,18 +251,6 @@ Keep argv structured to the last moment. shepr-agent/resume.rs::AgentResumePlan 
 **Hygiene hunt, panes-persist.**
 
 42. **The watcher duplicates an already duplicated pidfd.** mux/pane/child_watcher.rs spawn takes a duplicate for AsyncFd. After readiness PTY/backend.rs PaneChild::wait_pidfd clones the original again for shepr_platform::reap_pidfd. Under fd pressure this second allocation falls back to polling even with a registered readable descriptor. The initial duplication error includes pane and pid, later registration, readiness and wait errors omit both. Reap through the registered borrowed fd tied to the owned child and centralize fallback diagnostics. Test no additional allocation after readiness. The shared process identity itself is sound in the paths reviewed.
-
-## PAN-049 - Synchronised-output timers can pile up
-
-**Hygiene hunt, panes-persist.**
-
-43. **A timer permit bounds running work, not waiting tasks.** mux/pane/runtime/read_effects.rs SyncTimeoutRender::next_wake clears latest before arm_sync_timeout awaits a semaphore permit. With all eight flush slots stalled in deferred effects, subsequent synchronized updates can each arm another task for the same pane. Waiters retain a weak reference and cannot check it again until admitted. The PTY read path can keep expiring earlier updates itself. Keep one scheduled or waiting owner per pane through admission and recheck the latest deadline on handoff. Test many update cycles while all permits are held, including pane removal. Conditional on sustained pool saturation.
-
-## PAN-050 - A slow directory check can stop pane IO
-
-**Hygiene hunt, panes-persist.**
-
-44. **Filesystem checks can stop PTY IO.** mux/pane/runtime/read_effects.rs apply_deferred runs after the response-order lock, which protects other users of that lock, but still on the actor or a blocking flush worker. pane/runtime/cwd.rs publish_reported_cwd calls UsableCwd::new in mux/cwd.rs, which stats the reported directory. A stalled mount stops that actor from reading or writing and can hold later tickets. A full app channel also discards a valid report before updating the local cache. Use a bounded per-pane pending observation with sequence-aware coalescing and an explicit loss policy. Test a blocked stat, later timer effects and full notification queue. The source comment already identifies the ordering constraint.
 
 ## PAN-051 - Detection windows measure sampled time
 

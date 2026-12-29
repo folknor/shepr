@@ -55,7 +55,7 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            master_session_ttl_minutes: 55,
+            master_session_ttl_minutes: crate::limits::DEFAULT_MASTER_SESSION_TTL_MINUTES,
             master_approve_all: false,
             master_model: None,
             master_effort: None,
@@ -65,22 +65,30 @@ impl Default for SessionConfig {
 
 fn master_model<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let name = String::deserialize(d)?;
-    if name.is_empty() || name.starts_with('-') || !name.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(de::Error::custom(
-            "expected a Claude model alias or ID without spaces or a leading dash",
-        ));
-    }
+    check_master_model(&name).map_err(de::Error::custom)?;
     Ok(Some(name))
+}
+
+pub(super) fn check_master_model(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.starts_with('-') || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("expected a Claude model alias or ID without spaces or a leading dash");
+    }
+    Ok(())
 }
 
 fn master_effort<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let level = String::deserialize(d)?;
-    match level.as_str() {
-        "low" | "medium" | "high" | "xhigh" | "max" | "ultracode" => Ok(Some(level)),
-        _ => Err(de::Error::custom(
-            "expected low, medium, high, xhigh, max or ultracode",
-        )),
+    check_master_effort(&level).map_err(de::Error::custom)?;
+    Ok(Some(level))
+}
+
+pub(super) const MASTER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultracode"];
+
+pub(super) fn check_master_effort(level: &str) -> Result<(), String> {
+    if MASTER_EFFORTS.contains(&level) {
+        return Ok(());
     }
+    Err(format!("expected one of {}", MASTER_EFFORTS.join(", ")))
 }
 
 /// Validate `[ui]` sidebar bound configuration.

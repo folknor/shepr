@@ -18,13 +18,25 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## USE-051 - A corrupt login can stop a working one of the same account
+## USE-020 - Several malformed login fields have no stated meaning
 
-A login token with characters that cannot go into a header now counts as a
-transport failure of the account (shepr-usage/src/transport.rs, worker.rs).
-Before, only that login was marked. A second, working login of the same account
-is then not tried until the backoff passes. Mark the login without calling it
-denied by the provider. Found by reading, not observed.
+Blank account ids are refused. What remains is undecided behaviour that
+`docs/config.md` does not cover: empty or malformed scopes, an invalid expiry,
+mixed-case or unknown auth modes, a missing or malformed FedRAMP flag, extra JWT
+parts and which claim wins. Each currently falls back to a permissive default.
+
+## USE-024 - Usage scheduling under a lasting backlog is untested
+
+Throttling and transport failures no longer reset each other wrongly, and due
+jobs rotate per host. What remains: no test holds a sustained backlog to show
+that every kind of job is served.
+
+## USE-031 - Blocked setup or cleanup can hold agy's only slot forever
+
+The deadline now covers the login and the proxy. What remains: a synchronous
+spawn, the proxy teardown and filesystem work can block without limit, and the
+one worker slot stays taken until they return. Blocked setup, child and cleanup
+have no tests of their own.
 
 ## USE-002 - Usage readings still carry a whole-minute clock
 
@@ -113,37 +125,6 @@ and the absence of an event.
   for one provider and work for another. ReadFailure::NotAcceptable merges file type and
   ownership. Make the policy explicit in one bounded reader with separate refusal reasons. Test
   metadata using a fake owner and a nonregular scratch object.
-
-## USE-020 - Malformed credential fields fall back to permissive defaults
-
-**Hygiene hunt, usage.**
-
-- Usage credentials.rs parse_claude treats missing, malformed, empty and all-non-string scopes
-  alike. An explicit empty list still permits profile requests, while a nonempty list without
-  user:profile stops them. Invalid expiry becomes no known expiry. parse_codex uses
-  case-sensitive apikey without a token and case-insensitive with one, accepts unknown modes
-  with a token, and maps missing or malformed FedRAMP to false despite lib.rs saying missing
-  flags never become false. jwt_claims accepts a fourth component and compares unverified
-  strings selected independently from several claim namespaces. Whitespace-only IDs survive text
-  and can form a known account locally while model.rs fingerprint refuses to export it. Define
-  missing, invalid and supported cases per field, share the three copies of text in
-  credentials.rs, claude_api.rs and codex_api.rs, and test empty scopes, mixed-case mode,
-  invalid routing, malformed claims and blank identifiers. The correct provider defaults need
-  contract evidence.
-
-## USE-024 - Backoff streaks and job priority can starve work
-
-**Hygiene hunt, usage.**
-
-- Gate::throttled and failed increment independent streaks and reset neither until success. A
-  network failure, 429 and network failure count as two network failures despite the consecutive
-  wording in limits.rs. next_job gives all due identities priority over usage and all usage
-  priority over maintenance. Enough changing logins or slow jobs can starve lower classes.
-  Specify mixed streaks and fairness, then test alternating failures and a sustained backlog
-  with a fake clock. schedule::jitter uses only the account key and DefaultHasher, so concurrent
-  hosts with the same account get the same offset on a common build. It spreads different
-  accounts locally, with no fleet staggering guarantee. If fleet spreading matters include an
-  injected host salt and test it.
 
 ## USE-025 - Usage timing policy is partial and reads real clocks
 
@@ -241,19 +222,6 @@ High confidence in the code paths. I would keep agy's process and desktop setup 
   executable once per invocation for each helper, preserve the intentionally narrow environment
   and document prerequisites. Test relative-only PATH, absent helpers and launch failure. Keep
   host utility plumbing in platform.
-
-## USE-031 - The agy timeout does not cover the whole query
-
-**Hygiene hunt, usage.**
-
-- AGY_PROBE_TIMEOUT is described as the entire query. login happens before the deadline, proxy
-  readiness takes its own full AGY_BUS_TIMEOUT, raw spawn and Proxy::drop kill/wait are
-  synchronous, and log reads, rechecks and remove_dir_all can block outside the supervised
-  deadline. One stuck operation can stop all future agy updates. Pass remaining time through
-  setup, supervise proxy cleanup and surface a stalled probe without admitting unlimited
-  replacements. Use fake blocked setup, child and cleanup tests. ChildBudget and stdout/stderr
-  caps (1, 262144, 16384, bus 32) are inline despite the limits convention. Name them, and
-  separate the log read bound from the HTTP body bound.
 
 ## USE-032 - The private agy home can be left behind
 

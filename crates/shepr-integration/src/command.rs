@@ -1,45 +1,21 @@
 use std::path::Path;
 
+use super::env::CommandDirectory;
 use shepr_agent::IntegrationTarget as Target;
 
-/// Resolve the agent config root in the environment of the host running this
-/// command. Keep this aligned with the directory functions in `env.rs`.
-/// The shell that sets `hook_dir` for a registered command. It accepts a
-/// relative override, which `AgentIntegrationPaths` refuses for every agent
-/// but OMP, and resolves it from the agent's cwd. That cannot point a working
-/// registration at the wrong hook: a server that sees a relative override
-/// installs nothing, and an agent that alone sees one reads its config from a
-/// directory shepr never installed into, the environment mismatch
-/// `AgentIntegrationPaths` describes.
-///
-/// The Pi, OMP, OpenCode and Kilo arms only keep the match exhaustive: those
-/// targets load from a directory or their own config and register no command,
-/// which `targets_without_a_registered_command_have_no_hook_events` holds. The
-/// OMP arm still spells OMP's own `PI_CONFIG_DIR` rule, as `env.rs` resolves
-/// it: every value but a `~` form is joined beneath `$HOME`, one beginning
-/// with `/` included.
-fn directory_setup(target: Target) -> &'static str {
-    match target {
-        Target::Pi => {
-            "hook_dir=\"${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}\"; hook_dir=\"$hook_dir/extensions\""
-        }
-        Target::Omp => {
-            "hook_dir=${PI_CONFIG_DIR:-.omp}; case \"$hook_dir\" in /*) hook_dir=\"$HOME/${hook_dir#/}\" ;; \"~\") hook_dir=\"$HOME\" ;; \"~/\"*) hook_dir=\"$HOME/${hook_dir#\\~/}\" ;; *) hook_dir=\"$HOME/$hook_dir\" ;; esac; hook_dir=\"$hook_dir/agent/extensions\""
-        }
-        Target::Claude => "hook_dir=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"",
-        Target::Codex => "hook_dir=\"${CODEX_HOME:-$HOME/.codex}\"",
-        Target::Copilot => "hook_dir=\"${COPILOT_HOME:-$HOME/.copilot}\"",
-        Target::Devin => "hook_dir=\"${XDG_CONFIG_HOME:-$HOME/.config}/devin\"",
-        Target::Droid => "hook_dir=\"$HOME/.factory\"",
-        Target::Kimi => "hook_dir=\"${KIMI_CODE_HOME:-$HOME/.kimi-code}\"",
-        Target::Opencode => "hook_dir=\"${XDG_CONFIG_HOME:-$HOME/.config}/opencode\"",
-        Target::Kilo => "hook_dir=\"${XDG_CONFIG_HOME:-$HOME/.config}/kilo\"",
-        Target::Cursor => "hook_dir=\"${CURSOR_CONFIG_DIR:-$HOME/.cursor}\"",
-        Target::Mastracode => "hook_dir=\"$HOME/.mastracode\"",
-        Target::AntigravityCli => {
-            "hook_dir=\"${ANTIGRAVITY_CLI_CONFIG_DIR:-$HOME/.gemini/config}\""
-        }
-        Target::Grok => "hook_dir=\"${GROK_HOME:-$HOME/.grok}\"",
+impl CommandDirectory {
+    fn directory_setup(&self) -> String {
+        let fallback = format!("$HOME/{}", self.fallback);
+        let root = match self.variable {
+            Some(variable) => format!("${{{}:-{fallback}}}", variable.name()),
+            None => fallback,
+        };
+        let suffix = if self.target == Target::Devin {
+            "/devin"
+        } else {
+            ""
+        };
+        format!("hook_dir=\"{root}{suffix}\"")
     }
 }
 
@@ -52,17 +28,53 @@ fn directory_setup(target: Target) -> &'static str {
 /// commands with `sh -c`, and Codex with `$SHELL -lc`, which in a shepr pane is
 /// the pane shell config holds to the POSIX family; the other agents document
 /// their hooks as shell commands.
+pub(super) fn directory_command(directory: &CommandDirectory, action: Option<&str>) -> String {
+    registered_command(directory, action, true)
+}
+
+/// Concrete registrations name a known command target. Dynamic registrations
+/// validate the directory when reading the event policy.
 pub(crate) fn hook_command(target: Target, action: Option<&str>) -> String {
+    let directory = CommandDirectory::new(target).expect("command registration");
+    directory_command(&directory, action)
+}
+
+fn registered_command(
+    directory: &CommandDirectory,
+    action: Option<&str>,
+    validate: bool,
+) -> String {
+    let target = directory.target;
     let relative_path = super::registry::primary_asset_path(target).join("/");
+    // XDG paths are absolute already. Only agent overrides expand tilde.
+    let expand = r#"case "$hook_dir" in "~") hook_dir="$HOME" ;; "~/"*) hook_dir="$HOME/${hook_dir#\~/}" ;; esac; "#;
+    let setup = if validate {
+        let expansion = if target == Target::Devin { "" } else { expand };
+        format!(r#"{expansion}case "$hook_dir" in /*) ;; *) exit 1 ;; esac; "#)
+    } else {
+        expand.to_owned()
+    };
     let mut command = format!(
-        "{}; case \"$hook_dir\" in \"~\") hook_dir=\"$HOME\" ;; \"~/\"*) hook_dir=\"$HOME/${{hook_dir#\\~/}}\" ;; esac; exec sh \"$hook_dir/{relative_path}\"",
-        directory_setup(target)
+        "{}; {setup}exec sh \"$hook_dir/{relative_path}\"",
+        directory.directory_setup()
     );
+    if validate {
+        // An unset HOME must not turn the fallback into a path under /.
+        command = command.replace("$HOME", "${HOME:?}");
+    }
     if let Some(action) = action {
         command.push(' ');
         command.push_str(&shepr_core::shell_quote::quote(action));
     }
     command
+}
+
+pub(super) fn previous_registration(target: Target, command: &str) -> bool {
+    target.hook_events().iter().any(|event| {
+        let action = event.action.map(shepr_agent::IntegrationHookAction::as_str);
+        CommandDirectory::new(target)
+            .is_ok_and(|directory| registered_command(&directory, action, false) == command)
+    })
 }
 
 /// The absolute command format used by earlier installers, for recognizing
@@ -99,14 +111,13 @@ mod tests {
 
     #[test]
     fn targets_without_a_registered_command_have_no_hook_events() {
-        // `directory_setup` still has an arm for each of these only so that
-        // its match stays exhaustive; none can reach `hook_command`.
         for target in [
             IntegrationTarget::Pi,
             IntegrationTarget::Omp,
             IntegrationTarget::Opencode,
             IntegrationTarget::Kilo,
         ] {
+            assert!(super::CommandDirectory::new(target).is_err());
             assert!(target.hook_events().is_empty(), "{target:?}");
         }
     }
@@ -174,10 +185,32 @@ mod tests {
     }
 
     #[test]
-    fn hook_command_resolves_the_config_directory_on_the_host_that_runs_it() {
-        assert_eq!(
-            hook_command(IntegrationTarget::Claude, Some("session")),
-            "hook_dir=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"; case \"$hook_dir\" in \"~\") hook_dir=\"$HOME\" ;; \"~/\"*) hook_dir=\"$HOME/${hook_dir#\\~/}\" ;; esac; exec sh \"$hook_dir/hooks/shepr-agent-state.sh\" session"
-        );
+    fn relative_overrides_are_refused_by_installer_and_shell() {
+        for target in command_targets() {
+            let directory = super::CommandDirectory::new(target).expect("command");
+            let Some(variable) = directory.variable else {
+                continue;
+            };
+            let env = shepr_test_support::IsolatedEnv::new();
+            env.set(variable, "relative");
+            let paths = AgentIntegrationPaths::resolve();
+            assert!(crate::registry::target_path(&paths, target).is_err());
+            // host-program-ok: run the registration as the agent does
+            let status = shepr_test_support::command_in_scratch("sh", "relative-command")
+                .arg("-c")
+                .arg(hook_command(target, None))
+                .status()
+                .expect("run sh");
+            assert_eq!(status.code(), Some(1));
+        }
+    }
+
+    #[test]
+    fn recognizes_the_previous_host_relative_registration() {
+        let previous = "hook_dir=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"; case \"$hook_dir\" in \"~\") hook_dir=\"$HOME\" ;; \"~/\"*) hook_dir=\"$HOME/${hook_dir#\\~/}\" ;; esac; exec sh \"$hook_dir/hooks/shepr-agent-state.sh\" session";
+        assert!(super::previous_registration(
+            IntegrationTarget::Claude,
+            previous
+        ));
     }
 }

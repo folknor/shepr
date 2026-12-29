@@ -170,15 +170,13 @@ pub const SSH_RESTART_ATTEMPT_BUDGET: Duration = SSH_START_ATTEMPT_BUDGET
     .saturating_add(SSH_COMMAND_TIMEOUT)
     .saturating_add(REMOTE_STOP_SSH_TIMEOUT);
 
-/// How long the startup check of every configured machine may take in all. The
-/// checks run concurrently, so this is a bound on the whole phase, not per
-/// machine. It is the client's per-attempt connection budget.
+/// Each machine gets its connection budget when a worker becomes available.
 pub(crate) const PREFLIGHT_CHECK_BUDGET: Duration = SSH_CONNECTION_ATTEMPT_BUDGET;
 
 /// How long `shepr status --all` or `shepr stop --all` may spend finding a
 /// configured machine's `shepr` and reading its status: the same budget as one
-/// connection attempt. Machines are handled concurrently, so this bounds the
-/// whole status. A stop then gives its stop command [`REMOTE_STOP_SSH_TIMEOUT`].
+/// connection attempt. Larger fleets use multiple batches. A stop then
+/// gives its stop command [`REMOTE_STOP_SSH_TIMEOUT`].
 pub(crate) const FLEET_STATUS_BUDGET: Duration = SSH_CONNECTION_ATTEMPT_BUDGET;
 
 /// An SSH bridge must outlive several client heartbeat cycles while idle.
@@ -274,6 +272,12 @@ const _: () = assert!(
 // then fails as a connection error (Offline) rather than as a command that used
 // its whole budget, which reads as a possible authentication wait.
 const _: () = assert!(SSH_CONNECT_TIMEOUT.as_millis() < SSH_COMMAND_TIMEOUT.as_millis());
+
+/// Includes the caller, which can run the whole batch if workers are unavailable.
+pub(crate) const MAX_MACHINE_OPERATIONS: usize = 16;
+
+/// Default time for dropping SSH owners to finish before the process sweep.
+pub const SSH_CLEANUP_GRACE: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {

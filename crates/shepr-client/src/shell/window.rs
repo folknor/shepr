@@ -499,6 +499,12 @@ impl WindowDestination {
     pub fn reached(&self, target: &WindowTarget, pane: Option<PublicPaneId>) -> bool {
         self.terminal && &self.target == target && self.pane == pane
     }
+
+    /// Whether both name the same server and connection, whatever pane, dialog or
+    /// restore card each shows.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.target == other.target
+    }
 }
 
 /// Identity of the pane and connection shown when the window accepted input.

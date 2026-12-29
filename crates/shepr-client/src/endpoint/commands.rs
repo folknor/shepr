@@ -7,10 +7,12 @@ use shepr_protocol::command::{
 use shepr_protocol::{BootId, ClientMessage, ConnectionGeneration, RequestId};
 
 use super::{ClientEndpointId, EndpointRegistry, EndpointSendOutcome};
-use crate::limits::ENDPOINT_COMMAND_TIMEOUT;
+use crate::limits::{ENDPOINT_COMMAND_TIMEOUT, MAX_DELAYED_INPUT_BYTES};
 use crate::shell::{ClientShellEndpointError, ClientShellEndpointRequest};
 
 struct QueuedCommand {
+    /// Input behind this command waits for its wire send, never for its reply.
+    following: Vec<ClientMessage>,
     generation: ConnectionGeneration,
     boot_id: BootId,
     request: Box<ClientShellEndpointRequest>,
@@ -51,6 +53,8 @@ pub(crate) struct EndpointCommandCancellation {
 #[derive(Default)]
 struct EndpointCommandLane {
     queued: VecDeque<QueuedCommand>,
+    /// What the input behind every queued command costs (`input_bytes`).
+    delayed: usize,
     in_flight: Option<InFlightCommand>,
 }
 
@@ -75,25 +79,70 @@ impl EndpointCommands {
     ) -> EndpointCommandCancellation {
         let lane = self.lanes.entry(endpoint_id).or_default();
         let mut cancelled = EndpointCommandCancellation::default();
-        if let EndpointCommand::LayoutSetSplitRatio(params) = &request.command
-            && let Some(index) = lane.queued.iter().position(|queued| {
-                queued.generation == generation
-                    && queued.boot_id == boot_id
-                    && matches!(
-                        &queued.request.command,
-                        EndpointCommand::LayoutSetSplitRatio(older) if same_split(older, params)
-                    )
-            })
-            && let Some(superseded) = lane.queued.remove(index)
-        {
-            cancelled.unsent.push(superseded.request.id);
+        if let EndpointCommand::LayoutSetSplitRatio(params) = &request.command {
+            // Pane input observes every ratio preceding it, so only ratios after the last
+            // waiting input can go.
+            let after_input = lane
+                .queued
+                .iter()
+                .rposition(|queued| !queued.following.is_empty())
+                .map_or(0, |index| index + 1);
+            let superseded = lane
+                .queued
+                .iter()
+                .enumerate()
+                .skip(after_input)
+                .find(|(_, queued)| {
+                    queued.generation == generation
+                        && queued.boot_id == boot_id
+                        && matches!(
+                            &queued.request.command,
+                            EndpointCommand::LayoutSetSplitRatio(older) if same_split(older, params)
+                        )
+                })
+                .map(|(index, _)| index);
+            if let Some(superseded) = superseded.and_then(|index| lane.queued.remove(index)) {
+                cancelled.unsent.push(superseded.request.id);
+            }
         }
         lane.queued.push_back(QueuedCommand {
+            following: Vec::new(),
             generation,
             boot_id,
             request,
         });
         cancelled
+    }
+
+    pub(super) fn send_input(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        endpoints: &mut EndpointRegistry,
+        message: ClientMessage,
+    ) {
+        if let Some(lane) = self.lanes.get_mut(endpoint_id)
+            && let Some(command) = lane.queued.back_mut()
+        {
+            // The writer's rule for a full queue. Refusing only the excess would let an
+            // Enter through behind a paste that was dropped, or lose a key release.
+            let delayed = lane.delayed.saturating_add(input_bytes(&message));
+            if delayed > MAX_DELAYED_INPUT_BYTES {
+                endpoints.fail(
+                    endpoint_id,
+                    &std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        shepr_launch::EndpointFailure::backpressure(
+                            "too much pane input waited behind a command",
+                        ),
+                    ),
+                );
+                return;
+            }
+            lane.delayed = delayed;
+            command.following.push(message);
+        } else {
+            endpoints.send_to(endpoint_id, &message);
+        }
     }
 
     pub(crate) fn send_next(
@@ -102,12 +151,15 @@ impl EndpointCommands {
         endpoints: &mut EndpointRegistry,
         now: Instant,
     ) -> EndpointCommandCancellation {
-        let lane = self.lanes.entry(endpoint_id.clone()).or_default();
         let mut cancelled = EndpointCommandCancellation::default();
+        let Some(lane) = self.lanes.get_mut(endpoint_id) else {
+            return cancelled;
+        };
         if lane.in_flight.is_some() {
             return cancelled;
         }
         while let Some(queued) = lane.queued.pop_front() {
+            lane.delayed -= queued.following.iter().map(input_bytes).sum::<usize>();
             let ClientShellEndpointRequest { id, command } = *queued.request;
             if !endpoints.accepts(endpoint_id, queued.generation) {
                 cancelled.unsent.push(id);
@@ -122,6 +174,11 @@ impl EndpointCommands {
             if endpoints.send_to(endpoint_id, &message) != EndpointSendOutcome::Sent {
                 cancelled.possibly_sent.push(request_id);
                 continue;
+            }
+            for input in queued.following {
+                if endpoints.send_to(endpoint_id, &input) != EndpointSendOutcome::Sent {
+                    break;
+                }
             }
             lane.in_flight = Some(InFlightCommand {
                 key: RequestKey {
@@ -151,6 +208,7 @@ impl EndpointCommands {
         if let Some(command) = lane.in_flight.take() {
             cancelled.possibly_sent.push(command.key.request_id);
         }
+        lane.delayed = 0;
         cancelled
             .unsent
             .extend(lane.queued.drain(..).map(|command| command.request.id));
@@ -238,6 +296,17 @@ impl EndpointCommands {
     }
 }
 
+/// About what a pane input message takes on the wire.
+fn input_bytes(message: &ClientMessage) -> usize {
+    let ClientMessage::ClientShellPaneInput { events, .. } = message else {
+        return 0;
+    };
+    events
+        .iter()
+        .map(|event| std::mem::size_of_val(event) + event.text_bytes())
+        .sum()
+}
+
 /// Whether two ratio commands set the same split: the same workspace, and the same path at
 /// the same layout epoch (a topology change can put another split at a path).
 fn same_split(a: &LayoutSetSplitRatioParams, b: &LayoutSetSplitRatioParams) -> bool {
@@ -300,6 +369,7 @@ mod tests {
 
     fn queued(request_id: RequestId, position: u64, boot_id: BootId) -> QueuedCommand {
         QueuedCommand {
+            following: Vec::new(),
             generation: generation(position),
             boot_id,
             request: Box::new(ClientShellEndpointRequest {
@@ -338,6 +408,122 @@ mod tests {
                     .map(|command| command.request.id.clone())
                     .collect()
             })
+    }
+
+    #[test]
+    fn pane_input_follows_wire_order_even_when_an_earlier_reply_is_pending() {
+        for busy in [false, true] {
+            let transport = crate::tests::endpoints::RecordingTransport::default();
+            let mut endpoints = EndpointRegistry::new(transport.clone(), generation(1));
+            let mut commands = if busy {
+                commands_with_in_flight()
+            } else {
+                EndpointCommands::default()
+            };
+            let input = |text: &str| ClientMessage::ClientShellPaneInput {
+                pane_id: crate::tests::test_pane_id("w1:p1"),
+                events: vec![shepr_protocol::ClientPaneInputEvent::Paste(text.into())],
+            };
+            commands.send_input(&endpoint(), &mut endpoints, input("before"));
+            commands.enqueue(
+                endpoint(),
+                generation(1),
+                boot_a(),
+                ratio_request(Vec::new(), 0.4),
+            );
+            let now = Instant::now();
+            commands.send_next(&endpoint(), &mut endpoints, now);
+            commands.send_input(&endpoint(), &mut endpoints, input("after"));
+            if busy {
+                assert_eq!(transport.take(), vec![input("before")]);
+                commands
+                    .receive_response(
+                        &endpoint(),
+                        generation(1),
+                        &boot_a(),
+                        &request_a(),
+                        Ok(EndpointReply::Done),
+                    )
+                    .expect("earlier reply");
+                commands.send_next(&endpoint(), &mut endpoints, now);
+            }
+            let sent = transport.take();
+            if !busy {
+                assert_eq!(sent[0], input("before"));
+            }
+            let tail = if busy { &sent[..] } else { &sent[1..] };
+            assert!(matches!(
+                tail,
+                [
+                    ClientMessage::ClientShellEndpointRequest { .. },
+                    ClientMessage::ClientShellPaneInput { .. }
+                ]
+            ));
+            assert_eq!(tail[1], input("after"));
+        }
+    }
+
+    #[test]
+    fn typing_behind_a_stalled_command_is_kept_until_the_byte_bound() {
+        let transport = crate::tests::endpoints::RecordingTransport::default();
+        let mut endpoints = EndpointRegistry::new(transport.clone(), generation(1));
+        let mut commands = commands_with_in_flight();
+        commands.enqueue(
+            endpoint(),
+            generation(1),
+            boot_a(),
+            ratio_request(Vec::new(), 0.4),
+        );
+        let input = |text: String| ClientMessage::ClientShellPaneInput {
+            pane_id: crate::tests::test_pane_id("w1:p1"),
+            events: vec![shepr_protocol::ClientPaneInputEvent::TextCommit(text)],
+        };
+        // More events than one wire batch carries.
+        for _ in 0..5000 {
+            commands.send_input(&endpoint(), &mut endpoints, input("x".into()));
+        }
+        assert!(transport.take().is_empty());
+        assert!(endpoints.take_failures().is_empty());
+        let paste = input("x".repeat(MAX_DELAYED_INPUT_BYTES));
+        commands.send_input(&endpoint(), &mut endpoints, paste);
+        assert_eq!(endpoints.take_failures().len(), 1);
+        // The connection it waited for is gone, so nothing of it is sent.
+        commands
+            .receive_response(
+                &endpoint(),
+                generation(1),
+                &boot_a(),
+                &request_a(),
+                Ok(EndpointReply::Done),
+            )
+            .expect("late reply");
+        let cancelled = commands.send_next(&endpoint(), &mut endpoints, Instant::now());
+        assert_eq!(cancelled.unsent.len(), 1);
+        assert_eq!(commands.lanes[&endpoint()].delayed, 0);
+    }
+
+    #[test]
+    fn a_split_ratio_that_later_input_observes_is_kept() {
+        let transport = crate::tests::endpoints::RecordingTransport::default();
+        let mut endpoints = EndpointRegistry::new(transport, generation(1));
+        let mut commands = commands_with_in_flight();
+        let first = ratio_request(Vec::new(), 0.4);
+        let other = ratio_request(vec![shepr_core::layout::SplitBranch::Second], 0.3);
+        let newer = ratio_request(Vec::new(), 0.5);
+        let ids = [first.id.clone(), other.id.clone(), newer.id.clone()];
+        commands.enqueue(endpoint(), generation(1), boot_a(), first);
+        commands.enqueue(endpoint(), generation(1), boot_a(), other);
+        // The input sits behind another command, but it was typed after the first ratio too.
+        let input = ClientMessage::ClientShellPaneInput {
+            pane_id: crate::tests::test_pane_id("w1:p1"),
+            events: vec![shepr_protocol::ClientPaneInputEvent::Paste("x".into())],
+        };
+        commands.send_input(&endpoint(), &mut endpoints, input);
+        assert_eq!(
+            commands.enqueue(endpoint(), generation(1), boot_a(), newer),
+            EndpointCommandCancellation::default()
+        );
+        assert_eq!(queued_ids(&commands), ids);
     }
 
     #[test]

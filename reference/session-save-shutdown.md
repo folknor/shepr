@@ -8,7 +8,11 @@ allows.
 ## Layout saves
 
 The server notices layout changes in the event loop. Ordinary saves are
-debounced by `SESSION_SAVE_DEBOUNCE` (`crates/shepr-server/src/limits.rs`). The
+debounced by `SESSION_SAVE_DEBOUNCE` (`crates/shepr-server/src/limits.rs`).
+Continuing mutations can push that deadline only as far as
+`SESSION_SAVE_MAX_AGE` after the first observed mutation in the batch.
+A failure sets the ordinary retry deadline independently of mutations.
+Checkpoints take priority and an in-flight write can delay capture. The
 event loop captures the layout and submits it to the session persister, which
 normally serializes writes on its own thread. If that thread cannot be started,
 the persister logs the failure and runs writes inline, where filesystem work

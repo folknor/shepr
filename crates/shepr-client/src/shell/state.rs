@@ -120,6 +120,8 @@ pub(crate) struct ClientShellInput {
     pub(crate) resize: bool,
     pub(crate) query_host_appearance: bool,
     pub(crate) query_host_theme: bool,
+    // One ordered stream stored as runs. Each request follows this many actions.
+    pub(crate) actions_before_request: Vec<usize>,
     pub(crate) requests: Vec<ClientShellRequest>,
     pub(crate) actions: Vec<ClientShellAction>,
 }
@@ -131,6 +133,38 @@ pub(crate) enum ClientShellRequest {
 }
 
 impl ClientShellInput {
+    pub(in crate::shell) fn push_request(&mut self, request: ClientShellRequest) {
+        self.actions_before_request.push(self.actions.len());
+        self.requests.push(request);
+    }
+
+    pub(in crate::shell) fn adjacent_request(&mut self) -> Option<&mut ClientShellRequest> {
+        if self.actions_before_request.last() == Some(&self.actions.len()) {
+            return self.requests.last_mut();
+        }
+        None
+    }
+
+    /// Drain each run with the request that ends it. The final run also
+    /// pumps commands after a reply, even when it has no new actions.
+    pub(crate) fn take_runs(
+        &mut self,
+    ) -> impl Iterator<Item = (Vec<ClientShellAction>, Option<ClientShellRequest>)> + use<> {
+        let mut actions = std::mem::take(&mut self.actions).into_iter();
+        let mut positions = std::mem::take(&mut self.actions_before_request).into_iter();
+        let mut consumed = 0;
+        std::mem::take(&mut self.requests)
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .map(move |request| {
+                let end = positions.next().unwrap_or(consumed + actions.len());
+                let run = actions.by_ref().take(end - consumed).collect();
+                consumed = end;
+                (run, request)
+            })
+    }
+
     /// Folds a later outcome into this one, keeping request and action order.
     pub(crate) fn merge(&mut self, later: ClientShellInput) {
         self.detach |= later.detach;
@@ -139,6 +173,13 @@ impl ClientShellInput {
         self.query_host_appearance |= later.query_host_appearance;
         self.query_host_theme |= later.query_host_theme;
         self.full_redraw |= later.full_redraw;
+        let offset = self.actions.len();
+        self.actions_before_request.extend(
+            later
+                .actions_before_request
+                .into_iter()
+                .map(|count| count + offset),
+        );
         self.requests.extend(later.requests);
         self.actions.extend(later.actions);
     }
@@ -255,11 +296,9 @@ impl ClientShellState {
     /// The next endpoint activated gets this same focus baseline.
     pub(in crate::shell) fn report_focus(&mut self, focused: bool, outcome: &mut ClientShellInput) {
         self.outer_focused = Some(focused);
-        outcome
-            .requests
-            .push(ClientShellRequest::Shown(ClientMessage::ClientShellFocus {
-                focused,
-            }));
+        outcome.push_request(ClientShellRequest::Shown(ClientMessage::ClientShellFocus {
+            focused,
+        }));
     }
 
     /// Records the host cell after each resize and at startup.

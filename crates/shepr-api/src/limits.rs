@@ -46,6 +46,10 @@ pub(crate) const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// protocol's request-size limit.
 pub(crate) const MAX_INITIAL_REQUEST_BYTES: usize = shepr_protocol::MAX_INITIAL_REQUEST_BYTES;
 
+/// Aggregate encoded answer ceiling, excluding LF. Lists and detection
+/// captures can span many panes, independently of the request size.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Read chunk size for initial API request lines. A fixed chunk amortizes reads
 /// while keeping each stack buffer small and fixed.
 pub(crate) const INITIAL_REQUEST_READ_CHUNK_BYTES: usize = 8 * 1024;

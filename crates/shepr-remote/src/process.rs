@@ -51,7 +51,10 @@ pub(crate) struct PipeCapture {
 impl PipeCapture {
     /// Keep the end of both streams. OpenSSH reports a refusal after any
     /// banner or setup warnings, even when those exceed the capture limit.
-    pub(crate) fn spawn_tail(reader: impl Read + AsRawFd + Send + 'static, limit: usize) -> Self {
+    pub(crate) fn spawn_tail(
+        reader: impl Read + AsRawFd + Send + 'static,
+        limit: usize,
+    ) -> io::Result<Self> {
         Self::spawn(reader, limit, None)
     }
 
@@ -59,7 +62,7 @@ impl PipeCapture {
         reader: impl Read + AsRawFd + Send + 'static,
         limit: usize,
         marker: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    ) -> io::Result<Self> {
         // Grows with the output: the stdout limit is 1 MiB and most commands
         // print a few lines, so reserving the limit up front would waste it.
         let captured = Arc::new(Mutex::new(VecDeque::new()));
@@ -69,7 +72,7 @@ impl PipeCapture {
         let (done_tx, done) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let reader = PipeReader::new(reader, Arc::clone(&stop));
-        let worker = thread::spawn(move || {
+        let worker = thread::Builder::new().spawn(move || {
             let result = if let Some(marker) = marker {
                 let mut reader = io::BufReader::with_capacity(SSH_PIPE_READ_BUFFER_BYTES, reader);
                 crate::bridge::discard_remote_output_preamble(&mut reader).and_then(|()| {
@@ -80,14 +83,14 @@ impl PipeCapture {
                 read_into(reader, &worker_captured, limit)
             };
             drop(done_tx.send(result));
-        });
-        Self {
+        })?;
+        Ok(Self {
             stop,
             worker: Some(worker),
             captured,
             done,
             context: None,
-        }
+        })
     }
 
     pub(crate) fn with_context(mut self, child_pid: u32, pipe: &'static str) -> Self {
@@ -189,11 +192,11 @@ pub(crate) fn wait_with_output_timeout(
             stdout,
             SSH_STDOUT_CAPTURE_LIMIT,
             Some(Arc::clone(reached_shell)),
-        )
+        )?
         .with_context(running.child.id(), "command stdout"),
     );
     running.stderr = Some(
-        PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT)
+        PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT)?
             .with_context(running.child.id(), "command stderr"),
     );
     let mut stdin = running.child.stdin.take();
@@ -378,7 +381,7 @@ mod tests {
     fn marker_survives_payload_tail_eviction() {
         let (reader, mut writer) = io::pipe().expect("pipe");
         let marker = Arc::new(AtomicBool::new(false));
-        let capture = PipeCapture::spawn(reader, 3, Some(Arc::clone(&marker)));
+        let capture = PipeCapture::spawn(reader, 3, Some(Arc::clone(&marker))).expect("reader");
         writeln!(
             writer,
             "{}",
@@ -492,7 +495,7 @@ mod tests {
 
     fn capture_bytes(input: &[u8], limit: usize) -> PipeCapture {
         let (reader, mut writer) = std::io::pipe().expect("pipe");
-        let capture = PipeCapture::spawn_tail(reader, limit);
+        let capture = PipeCapture::spawn_tail(reader, limit).expect("reader");
         writer.write_all(input).expect("write fixture");
         capture
     }
@@ -501,7 +504,8 @@ mod tests {
     fn abandoned_captures_close_the_reader_before_the_writer_exits() {
         for finish in [true, false, true] {
             let (reader, mut writer) = std::io::pipe().expect("pipe");
-            let capture = PipeCapture::spawn_tail(reader, SSH_STDERR_CAPTURE_LIMIT);
+            let capture =
+                PipeCapture::spawn_tail(reader, SSH_STDERR_CAPTURE_LIMIT).expect("reader");
             if finish {
                 capture.finish(Duration::ZERO).expect("partial capture");
             } else {

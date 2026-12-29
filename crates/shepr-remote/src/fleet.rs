@@ -17,7 +17,7 @@ use shepr_api::schema::{ServerStatus, StatusOverviewJson};
 use shepr_launch::restart::StopOutcome;
 
 use crate::args::RemoteCliCommand;
-use crate::discovery::{candidate_command, installed_remote_shepr_candidates, last_json_record};
+use crate::discovery::{candidate_command, installed_remote_shepr_candidates, single_json_record};
 use crate::failure::{RemoteExit, SshExit, failure_evidence, remote_compatibility_error};
 use crate::limits::FLEET_STATUS_BUDGET;
 use crate::machine::{MachineConfig, RemoteExecutable};
@@ -107,26 +107,53 @@ pub fn stop_machine(
     stop_remote_server_with_ssh(&ssh, &executable, &boot_id)
 }
 
-/// Runs `operation` for every machine at once and returns the results in
-/// configuration order.
+/// Return rows in configuration order even when a worker cannot start.
 pub fn on_every_machine<T: Send>(
     machines: &[MachineConfig],
     operation: impl Fn(&MachineConfig) -> T + Sync,
 ) -> Vec<T> {
+    run_batch(machines.iter(), operation)
+}
+
+/// The caller also drains the queue, including when every spawn fails.
+pub(crate) fn run_batch<I: Send, T: Send>(
+    jobs: impl Iterator<Item = I>,
+    operation: impl Fn(I) -> T + Sync,
+) -> Vec<T> {
+    let jobs: std::collections::VecDeque<_> = jobs.enumerate().collect();
+    let count = jobs.len();
+    let queue = std::sync::Mutex::new(jobs);
+    let drain = || {
+        let mut rows = Vec::new();
+        loop {
+            let job = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front();
+            let Some((index, input)) = job else {
+                return rows;
+            };
+            rows.push((index, operation(input)));
+        }
+    };
     std::thread::scope(|scope| {
-        let operation = &operation;
-        let handles: Vec<_> = machines
-            .iter()
-            .map(|machine| scope.spawn(move || operation(machine)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
+        let mut workers = Vec::new();
+        for _ in 1..count.min(crate::limits::MAX_MACHINE_OPERATIONS) {
+            match std::thread::Builder::new().spawn_scoped(scope, drain) {
+                Ok(worker) => workers.push(worker),
+                Err(_) => break,
+            }
+        }
+        let mut rows = drain();
+        for worker in workers {
+            rows.extend(
+                worker
                     .join()
-                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })
-            .collect()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            );
+        }
+        rows.sort_unstable_by_key(|(index, _)| *index);
+        rows.into_iter().map(|(_, result)| result).collect()
     })
 }
 
@@ -188,10 +215,9 @@ fn overview_of(ssh: &RemoteSsh, candidate: &RemoteExecutable) -> io::Result<Stat
     parse_overview(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The last line of `stdout` that is a status overview: a login banner or
-/// other noise before it is skipped.
+/// The one status overview in `stdout`. Lines of anything else are skipped.
 fn parse_overview(stdout: &str) -> io::Result<StatusOverviewJson> {
-    last_json_record(stdout)
+    single_json_record(stdout)
         .ok_or_else(|| remote_compatibility_error("the remote shepr reported no status JSON"))
 }
 
@@ -224,6 +250,13 @@ fn stop_plan(state: &ServerStatus) -> io::Result<StopPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_larger_than_the_worker_limit_return_each_row_once() {
+        let count = crate::limits::MAX_MACHINE_OPERATIONS * 3;
+        let rows = run_batch(0..count, |index| index);
+        assert_eq!(rows, (0..count).collect::<Vec<_>>());
+    }
 
     fn executable(path: &str) -> RemoteExecutable {
         RemoteExecutable::parse(path).expect("test path")

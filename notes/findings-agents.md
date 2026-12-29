@@ -18,6 +18,27 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## AGT-029 - A new reporter process can repeat a sequence seed
+
+Reporters now share a counter across reloads in one JavaScript runtime. What
+remains: a fresh process or VM seeds from the clock, so after the clock steps
+back it can repeat or undercut an earlier sequence and its reports are ignored.
+An answer needs a reporter generation the server grants, in the report schema.
+
+## AGT-036 - A caller can still resolve a shell outside the allowed list
+
+The configured names, diagnostics and process detection share one list. What
+remains: the public `ResolvedShell::validate` takes a callback that lets a caller
+skip the policy. The test support and fixture crates use it and would need a
+named fixture constructor instead.
+
+## AGT-037 - Shell lookup captures its environment apart from the paths
+
+Shell resolution uses captured inputs and prints no directories. What remains:
+`PATH` and `SHELL` are captured while the config is validated, and the working
+directory at another moment, so the three need not belong together. One launch
+snapshot next to `AppPaths` would settle it.
+
 ## AGT-007 - Several agents still install a hook of the same file name
 
 Claude and Copilot both install hooks/shepr-agent-state.sh with different bytes.
@@ -87,18 +108,6 @@ High confidence. shepr-usage/src/source.rs resolve_config_directory establishes 
 
 Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLocator, credential reader and registry, allowing the core dependency in brokkr.toml and the usage manifest. Keep raw pane bytes and noncanonical symlinks. Have one provider definition for override variable, default and empty-value semantics, with separate actions for inventory and choosing the active directory. If a relative path is meaningful after chdir, resolve there explicitly and do not guess a pane cwd on the server. Keep validation at external entry points.
 
-## AGT-018 - Hook paths are resolved again in shell
-
-**Hygiene hunt, agents-host.**
-
-- **Two implementations of registered paths.** integration/command.rs directory_setup hardcodes shell variables, fallback directories and expansion alongside integration/env.rs and agent/lib.rs descriptors. The command has to travel in shared config and resolve on the executing host. registered_commands_run_under_sh_and_reach_the_installed_hook already compares good paths. A relative override is accepted in the shell while refused by the installer. An interactive-only override also bypasses the server's captured environment as env.rs explains. This can leave a valid registration executing a missing file. Generate shell and Rust from the same directory policy, test refusal paths and document which environment must see overrides in docs/config.md. A build cannot guarantee identical login environments.
-
-## AGT-019 - Four shell recipes can never run
-
-**Hygiene hunt, agents-host.**
-
-- **Four unreachable shell recipes.** command.rs explicitly supplies Pi, Omp, Opencode and Kilo arms solely for exhaustiveness. Its targets_without_a_registered_command_have_no_hook_events test and registry.rs registration kinds explain why. The unused Opencode recipe already ignores OPENCODE_CONFIG_DIR, which opencode_dir honors. No live Opencode failure inferred. Give only command registrations a directory recipe and make hook_command require one. This deletes all four copies and makes the gate structural.
-
 ## AGT-021 - Installer locks and assets do not cover shared files
 
 **Hygiene hunt, agents-host.**
@@ -110,12 +119,6 @@ Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLoca
 **Hygiene hunt, agents-host.**
 
 - **The generated copies have an owner, the transport still has several.** integration/bundle.rs renders agent facts, API methods, state names, environment gates and limits into assets that must work independently inside other runtimes. bundled_assets_are_current, every_asset_with_a_decoder_is_generated and hook_assets_share_one_envelope check these copies. scripts/check_agent_asset_tests.py runs Bun fixtures. Keep this gate. templates/hook_kit.py sets a per-operation timeout, reads once and ignores errors. plugin_kit.js settles on data, error, close or timeout alike. extension_kit.ts retries once on transport failure, and tui_kit.js treats any data as successful delivery. A partial line or JSON refusal counts as an answer even where a decoder retries until delivery. Best effort and a clean hook exit are intentional. Share a bounded response parser and deadline policy per runtime and use cross-runtime traces for split replies, refusal, EOF and timeout. Separate transport completion from application acceptance. No retry of an ambiguous drive send.
-
-## AGT-029 - Reporter sequences assume clocks only move forward
-
-**Hygiene hunt, agents-host.**
-
-- **Clock order is an assumption across reporter restarts.** templates/seq_units.txt describes microsecond JS seeds and nanosecond Python stamps. extension_kit.ts, plugin_kit.js and tui_kit.js actually start from Date.now() times 1000 and increment locally. A same-millisecond restart can repeat a sequence. detect/ownership/source.rs HookSequence::supersedes rejects equal or lower values absent reset or corroborated clock reversal. A dropped final state can persist for a retained source. The server correctly avoids comparing units directly. Test equal seeds with retained versus reset authority, then make the reporting generation explicit where possible. Test freeze and reversal through injected JS clocks as well as the existing Rust clock samples.
 
 ## AGT-030 - Process evidence is joined across different moments
 
@@ -140,40 +143,6 @@ Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLoca
 **Hygiene hunt, agents-host.**
 
 - **Manifest policy extends into Rust.** detect/manifest.rs current_codex_prompt_start, codex_block_marker_line, agent_prompt_row, claude_prompt_box_bounds and is_horizontal_rule own glyphs, whitespace, the three-character decorated rule threshold and composer shape outside manifests/claude.toml and codex.toml. A manifest refresh alone cannot update these recognizers. A changed composer can preserve ordinary state matching while losing prompt evidence for server/pane_input.rs. Keep the stricter prompt check, name structural thresholds, gate changes with paired state and composer evidence from the same relevant captures. No new manifest behavior proposed. I found no operator-controlled panic in bundled_manifest's panic branches. They take embedded inputs and the bundled tests validate them.
-
-## AGT-035 - Master overrides are checked only when read from TOML
-
-**Hygiene hunt, agents-host.**
-
-- **Validation depends on how the object arrived.** config/model.rs SessionConfig exposes model and effort as public Option<String> fields checked only by custom deserializers. config/validated.rs validate_server_with_fixture_default_shell simply clones them into ValidatedSessionConfig. An in-process caller can construct invalid values that the file path rejects. Make effort a closed enum and the model a validated type, or validate both at the common conversion. Test direct and TOML construction. Move the inline 55 minute default into config/limits.rs and derive allowed effort names for diagnostics and documentation from the enum.
-
-**Design hunt, agents-host.**
-
-*Serde alone validates Master overrides. High confidence*
-
-shepr-config/src/model.rs master_model and master_effort check the input but return String. A programmatic ServerConfig can supply an invalid string and ValidatedServerConfig::validate in validated.rs copies it through. ValidatedSessionConfig and shepr-server/src/app/master/mod.rs Location keep two swappable Option<String> fields until process.rs builds argv. The six effort names in default-server.toml agree with the parser. The TTL is minutes in a u32 renamed ttl, with zero interpreted in history.rs expired and multiplication into seconds there.
-
-Use a checked model argument, an effort enum with one spelling table and a disabled or positive duration expiry setting. Convert at the config boundary. Keep actual model and effort observed in responses open-ended. They are observations, distinct from requested overrides. The ordinary TOML launch already checks these strings. This finding concerns what subsequent code can construct.
-
-## AGT-036 - Which shells are allowed is stated in four places
-
-**Hygiene hunt, agents-host.**
-
-- **The shell contract spans four places.** platform/executable.rs POSIX_SHELL_NAMES is repeated in SHELL_NAMES, config/validated.rs resolve_recognized_shell's error, default-server.toml and docs/config.md. bare_program_name strips all leading dashes and folds case for both process recognition and file validation, so a file named --BASH can pass the same check as bash. classify_executable accepts any non-directory with X_OK, even a FIFO with execute bits. Such a candidate can pass launch validation and fail at exec. Use a regular-file check and separate exact configured names from login-process normalization. Derive diagnostics and the recognition superset from the allowlist, test every name and a nonregular candidate. A basename still cannot establish shell semantics.
-
-**Design hunt, agents-host.**
-
-*The pane shell proof is supplied by the caller. High confidence*
-
-shepr-core/src/shell.rs ResolvedShell::validate enforces absolute spelling but delegates the entire remaining proof to an arbitrary callback. shepr-config/src/validated.rs resolve_recognized_shell performs access via shell.rs resolve_executable first and supplies the basename check separately. Test fixtures deliberately pass a permissive callback. Both shepr-pty and shepr-config already depend on platform in their Cargo.toml files.
-
-Put the production shell constructor with platform/executable.rs, taking AbsolutePath and checking the admitted shell family and executable status. Leave PATH search, source-specific diagnostics and launch cwd in config. Retain a clearly named fixture seam for stand-ins. POSIX_SHELL_NAMES and SHELL_NAMES answer different questions, but the latter manually repeats every POSIX name and a test enforces inclusion. Define recognition as pane shells plus extra wrappers. Derive the diagnostic list in validated.rs from the same names. Keep access checks off the live pane launch loop.
-
-## AGT-037 - Shell validation reads the environment and prints PATH
-
-**Hygiene hunt, agents-host.**
-
-- **Validation reads ambient shell inputs and can print an entire PATH.** config/validated.rs resolve_default_shell gets PATH and `SHELL` in validation even though cwd and HOME are captured in AppPaths. config/shell.rs resolve_executable records each bad candidate then prints PATH again. A long PATH yields a long diagnostic disclosing private directory names. Take a launch snapshot and give the caller a count with the first useful cause and the input field. Test a long search list and a missing launch directory. core/shell.rs ResolvedShell::validate accepts an arbitrary success callback for fixtures. Restrict permissive constructors to fixtures with the existing fixture-seam text rule or put the validated constructor with the platform classifier.
 
 ## AGT-038 - Window bindings are strings with their own defaults
 
@@ -246,12 +215,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 **Hygiene hunt, agents-host.**
 
 - **Partial procfs is often indistinguishable from absence.** platform/proc_tree.rs process_task_ids and process_task_children return empty on unreadable task or children files. Missing procfs support, access restrictions and scan budget exhaustion can leave only the leader and miss a wrapper child. process_cwd also rejects a live directory literally ending in " (deleted)". private_file.rs reopens pinned files through /proc/self/fd, so a restricted proc mount can also refuse config reads. process.rs ProcessHandle::open hides pidfd failure while open_checked retains it, and platform/tests.rs expects pidfd_open on a live child. Preserve refusal of unsafe fallback. Surface a partial-scan flag and rate-limited capability diagnostic, and exercise unavailable proc and pidfd through injected adapters. Test the literal suffix ambiguity and keep unknown when identity cannot be proven.
-
-## AGT-056 - Clipboard helper deadlines leave out spawn and exit
-
-**Hygiene hunt, agents-host.**
-
-- **Clipboard deadlines omit spawn and reap.** platform/clipboard.rs read_selection_text_with_clock tries the next command even after expiry. The write path checks first. Both spawn synchronously and kill_and_reap waits without a deadline, so the two-second helper allowance cannot bound a stuck exec or uninterruptible child. Missing executable, invalid UTF-8, empty, oversized and timed out all become None. Reuse supervised.rs admission, deadline and background reap for finite helpers. Check the budget before each attempt and keep a private typed outcome for a final diagnostic without clipboard contents. Test expired fallback, failed spawn, oversized input and stuck cleanup. Preserve docs/clipboard.md's OSC 52 write fallback and local-only read policy.
 
 ## AGT-057 - Long-lived helper children have uneven ownership
 

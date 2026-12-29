@@ -171,7 +171,7 @@ pub(crate) struct Master {
     show_folder: bool,
     chat: Chat,
     error: String,
-    tx: mpsc::UnboundedSender<Command>,
+    tx: mpsc::Sender<Command>,
 }
 
 /// A poll and every follow-on read stay on the same server boot and
@@ -397,7 +397,10 @@ impl Master {
 
     fn refresh(&mut self) {
         self.navigate();
-        let _result = self.tx.send(Command::Status);
+        // Any queued request already wakes the poller.
+        if self.tx.capacity() == self.tx.max_capacity() {
+            let _result = self.tx.try_send(Command::Status);
+        }
     }
 
     fn update(&mut self, sent: Option<&str>, out: Poll) -> Refresh {
@@ -477,7 +480,7 @@ impl Master {
         }
     }
     pub(super) fn new(cx: &mut Context<'_, Desktop>) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
+        let (tx, mut rx) = mpsc::channel::<Command>(4);
         cx.spawn(async move |this, cx| {
             let mut mutation = None;
             loop {
@@ -669,7 +672,9 @@ impl Master {
         .then(|| (summary.id.clone(), summary.revision))
     }
     pub(crate) fn interrupt(&self, id: String, revision: usize) -> bool {
-        self.tx.send(Command::Interrupt { id, revision }).is_ok()
+        self.tx
+            .try_send(Command::Interrupt { id, revision })
+            .is_ok()
     }
     pub(crate) fn active_id(&self) -> Option<String> {
         self.chat.summary.as_ref().map(|c| c.id.clone())
@@ -696,7 +701,7 @@ impl Master {
         let Some(summary) = &t.summary else {
             return false;
         };
-        t.pending = self.tx.send(summary.decide(approve)).is_ok();
+        t.pending = self.tx.try_send(summary.decide(approve)).is_ok();
         t.pending
     }
 
@@ -758,7 +763,7 @@ impl Master {
         let revision = speech.unwrap_or(chat.end);
         if self
             .tx
-            .send(Command::Say {
+            .try_send(Command::Say {
                 accounts: vec![],
                 id: chat.id.clone(),
                 revision,
@@ -882,7 +887,7 @@ mod tests {
     use super::*;
 
     pub(super) fn master() -> Master {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(4);
         Master {
             open: true,
             chat: Chat {
@@ -903,10 +908,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeated_refreshes_leave_room_for_an_order() {
+        let mut m = master();
+        let (tx, mut rx) = mpsc::channel(4);
+        m.tx = tx;
+        for _ in 0..20 {
+            m.refresh();
+        }
+        m.commit("order");
+        m.send();
+        assert!(matches!(rx.try_recv(), Ok(Command::Status)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Say { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn missing_master_route_refuses_send_and_preserves_draft() {
         let mut m = master();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         m.tx = tx;
         m.commit("keep");
         m.send();
@@ -936,7 +956,7 @@ mod tests {
     fn offline_first_poll_keeps_typing_local_through_reconnect() {
         let mut m = master();
         m.chat = Chat::default();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         m.tx = tx;
         m.update(
             None,
@@ -999,7 +1019,7 @@ mod tests {
     fn recovered_answers_keep_their_words_and_original_proposal() {
         for uncertain in [false, true] {
             let mut m = master();
-            let (tx, _rx) = mpsc::unbounded_channel();
+            let (tx, _rx) = mpsc::channel(4);
             m.tx = tx;
             m.chat.summary.as_mut().expect("summary").state = State::Blocked;
             m.chat.painted_approval.set(Some(0));
@@ -1065,7 +1085,7 @@ mod tests {
     fn refused_and_ambiguous_messages_keep_subsequent_typing() {
         for (sent, uncertain) in [(false, false), (false, true), (true, false)] {
             let mut m = master();
-            let (tx, _rx) = mpsc::unbounded_channel();
+            let (tx, _rx) = mpsc::channel(4);
             m.tx = tx;
             m.commit("order");
             m.send();
@@ -1113,7 +1133,7 @@ mod tests {
     #[test]
     fn interrupt_pins_the_summary_even_when_the_chat_is_closed() {
         let mut m = master();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         m.tx = tx;
         assert!(m.working_revision().is_none());
         m.chat.summary = Some(Conversation {
@@ -1145,7 +1165,7 @@ mod tests {
     #[test]
     fn speech_uses_the_closed_chat_revision_and_leaves_existing_text_for_review() {
         let mut m = master();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         m.tx = tx;
         m.open = false;
         m.chat.summary = Some(Conversation {
@@ -1161,7 +1181,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         for before in [true, false] {
             let mut m = master();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(4);
             m.tx = tx;
             if before {
                 m.commit("typed ");
@@ -1180,7 +1200,7 @@ mod tests {
     fn speech_cannot_cross_a_revision_change() {
         for state in [State::Idle, State::Working, State::Blocked] {
             let mut m = master();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(4);
             m.tx = tx;
             let (id, revision) = m.speech_target().expect("chat");
             m.chat.summary = Some(Conversation {
@@ -1199,7 +1219,7 @@ mod tests {
     fn speech_answers_only_the_painted_proposal() {
         for (text, approve) in [("Yes.", true), ("ja", true), ("No!", false), ("nei", false)] {
             let mut m = master();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(4);
             m.tx = tx;
             {
                 let id = "chat";
@@ -1253,7 +1273,7 @@ mod tests {
     fn clipped_session_shortcuts_explain_the_refusal_without_sending() {
         for new in [false, true] {
             let mut m = master();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(4);
             m.tx = tx;
             m.runtime.expired = true;
             m.session_shortcut(new);
@@ -1302,7 +1322,7 @@ mod tests {
     #[test]
     fn decision_needs_the_same_generation_and_current_revision() {
         let mut m = master();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         m.tx = tx;
         let chat = |id: &str| Chat {
             id: id.into(),
@@ -1373,7 +1393,7 @@ mod expiry_tests {
     fn project_names_cannot_choose_a_session() {
         for words in ["continue", "new session"] {
             let mut m = super::tests::master();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(4);
             m.tx = tx;
             m.runtime.expired = true;
             m.runtime.held = Some("waiting".into());
@@ -1388,7 +1408,7 @@ mod expiry_tests {
     #[test]
     fn a_spoken_choice_that_was_not_on_screen_stays_in_the_draft() {
         let mut m = super::tests::master();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(4);
         m.tx = tx;
         m.runtime.expired = true;
         let (id, rev) = m.speech_target().expect("target");
@@ -1401,7 +1421,7 @@ mod expiry_tests {
     fn expiry_during_typing_or_speech_keeps_the_message_and_sends_one_choice() {
         for speech in [true, false] {
             let mut m = super::tests::master();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(4);
             m.tx = tx;
             let (id, rev) = m.speech_target().expect("target");
             if !speech {

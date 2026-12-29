@@ -19,7 +19,7 @@ const ENTRY_POINT: &str =
 fn run_server_refuses_a_busy_socket_or_data_dir_lease_as_already_running() {
     for held in ["socket", "data_dir"] {
         let output = shepr_test_support::command_in_scratch(
-            std::env::current_exe().expect("test executable"),
+            shepr_platform::launch_executable().expect("test executable"),
             "already-running",
         )
         .args(["--exact", ENTRY_POINT, "--ignored", "--nocapture"])

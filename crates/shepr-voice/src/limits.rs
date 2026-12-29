@@ -28,7 +28,7 @@ pub(super) const PEAK: usize = 21;
 pub(super) const RADIUS: usize = 4;
 pub(super) const SURROUNDINGS: usize = SPAN - (2 * RADIUS + 1);
 pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
-pub(super) const MAX_RECORDINGS: usize = 3;
+pub const MAX_RECORDINGS: usize = 3;
 /// Phrase checks of recordings that may wait behind the running one. Each
 /// holds up to `HISTORY` frames, and a final waits for its own checks.
 pub(super) const WAITING_CHECKS: usize = 4;

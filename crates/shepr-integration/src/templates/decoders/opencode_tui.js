@@ -1,5 +1,5 @@
 
-// Both lifecycle entries below seed their seq with `seedSeq` and add one per
+// Both lifecycle entries below share a counter and increment it once per
 // report. The server plugin, the only other reporter under this source, uses
 // the same unit and reports only for launch shapes that load no TUI plugin
 // (`ownsLocalLifecycle`); nothing else keeps the two apart. Selection reports
@@ -54,7 +54,6 @@ async function tui(api) {
 
   let disposed = false;
   let context;
-  let sequence = seedSeq();
   const dispatch = publicationQueue();
 
   function routeID() {
@@ -161,7 +160,7 @@ async function tui(api) {
     }
     const value = state(ctx);
     if (value === undefined || value === ctx.lastState) return;
-    const delivered = await requestOnce(selected, value, ++sequence, isCurrent);
+    const delivered = await requestOnce(selected, value, nextReportSeq(), isCurrent);
     if (!isCurrent()) return;
     ctx.lastState = delivered ? value : undefined;
     if (!delivered) ctx.retryAt = Date.now() + RETRY_WAIT_MS;
@@ -406,7 +405,6 @@ function setup(api) {
   let disposed = false;
   let selected;
   let generation = 0;
-  let sequence = seedSeq();
   const dispatch = publicationQueue();
   let retryIndex = 0;
   let nextSelectionAt = 0;
@@ -442,7 +440,7 @@ function setup(api) {
     const isCurrent = () => !disposed && revision === generation && !!sessionID && current() === sessionID;
     dispatch(revision, value === undefined, async () => {
       if (!isCurrent()) return;
-      const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : ++sequence, isCurrent);
+      const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : nextReportSeq(), isCurrent);
       if (!delivered) scheduleStateRetry();
     });
   }

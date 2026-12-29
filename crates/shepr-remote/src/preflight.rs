@@ -227,22 +227,21 @@ impl<'a> MachineSshPreflight<'a> {
         probes: &mut [MachineProbe],
         indices: &[usize],
     ) -> Vec<MachineCheck> {
-        let deadline = round_deadline();
-        std::thread::scope(|scope| {
-            let mut selected = indices.iter().copied().peekable();
-            let mut handles = Vec::with_capacity(indices.len());
-            for (index, (machine, probe)) in machines.iter().zip(probes.iter_mut()).enumerate() {
-                if selected.peek() == Some(&index) {
-                    selected.next();
-                    let paths = self.paths;
-                    handles.push(
-                        scope.spawn(move || {
-                            classify_check(probe.check(paths, &machine.ssh, deadline))
-                        }),
-                    );
+        let mut selected = indices.iter().copied().peekable();
+        let jobs = machines
+            .iter()
+            .zip(probes)
+            .enumerate()
+            .filter_map(|(index, pair)| {
+                if selected.peek() != Some(&index) {
+                    return None;
                 }
-            }
-            join_all(handles)
+                selected.next();
+                Some(pair)
+            });
+        let paths = self.paths;
+        crate::fleet::run_batch(jobs, |(machine, probe)| {
+            classify_check(probe.check(paths, &machine.ssh, check_deadline()))
         })
     }
 
@@ -259,29 +258,8 @@ impl<'a> MachineSshPreflight<'a> {
     }
 }
 
-/// Joins every worker of a round in order. A worker panic is re-raised only
-/// after all workers have been joined, so none outlives the unwind.
-fn join_all<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>) -> Vec<T> {
-    let mut results = Vec::with_capacity(handles.len());
-    let mut panic_payload = None;
-    for handle in handles {
-        match handle.join() {
-            Ok(result) => results.push(result),
-            Err(payload) => {
-                if panic_payload.is_none() {
-                    panic_payload = Some(payload);
-                }
-            }
-        }
-    }
-    if let Some(payload) = panic_payload {
-        std::panic::resume_unwind(payload);
-    }
-    results
-}
-
-fn round_deadline() -> Instant {
-    // clock-io-ok: the deadline bounds real ssh IO for one round of checks.
+fn check_deadline() -> Instant {
+    // clock-io-ok: the deadline bounds real ssh IO for one machine check.
     Instant::now() + crate::limits::PREFLIGHT_CHECK_BUDGET
 }
 
@@ -294,7 +272,7 @@ trait PreflightSsh: Sync {
     fn start_round(&self) {}
 
     /// Checks one machine without prompting and without starting anything.
-    /// Called for all machines of a round at once, from separate threads.
+    /// Called by the same bounded workers as production checks.
     fn check(&self, machine: &MachineConfig) -> io::Result<()>;
 
     /// Runs interactive authentication for one machine in this terminal. Called
@@ -329,16 +307,12 @@ fn preflight(
     )
 }
 
-/// One test round of checks, all machines at once.
+/// One test round using the production scheduler.
 #[cfg(test)]
 fn check_concurrently(ssh: &dyn PreflightSsh, machines: &[&MachineConfig]) -> Vec<MachineCheck> {
     ssh.start_round();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = machines
-            .iter()
-            .map(|machine| scope.spawn(move || classify_check(ssh.check(machine))))
-            .collect();
-        join_all(handles)
+    crate::fleet::run_batch(machines.iter().copied(), |machine| {
+        classify_check(ssh.check(machine))
     })
 }
 

@@ -3,6 +3,10 @@
 //! and error kinds only.
 
 use super::*;
+use crate::supervised::{
+    ChildBudget, ChildEnd, ChildReport, ChildStream, Overflow, PreparedChild, StreamSpec,
+    SupervisedRun, run_supervised,
+};
 use std::{io::Write, os::fd::AsRawFd, process::Stdio, time::Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +24,7 @@ fn clipboard_helper_dir() -> &'static std::path::Path {
     std::path::Path::new("/")
 }
 
-/// The real clock, in the shared form the child-output deadline reader holds.
+/// The clock shared by selection helpers in a single request.
 fn system_clock() -> std::sync::Arc<dyn Fn() -> Instant + Send + Sync> {
     // clock-io-ok: the public clipboard entry points supply the real clock.
     std::sync::Arc::new(Instant::now)
@@ -146,11 +150,6 @@ fn write_selections_until(
 /// Reads from the launch-selected helper route, or returns no text when the
 /// client routes clipboard writes through OSC 52.
 pub fn read_clipboard_text(route: ClipboardRoute) -> Option<String> {
-    // Modal paste treats no clipboard text as no insertion. This best-effort
-    // API folds an empty selection, no display backend and helper failure
-    // together, so warning on `None` would report expected empty/no-display
-    // cases as errors. Distinguishing them needs an outcome the client caller
-    // can handle.
     read_selection_text_with_clock(route, read_clipboard_text_commands, &system_clock())
 }
 
@@ -172,9 +171,24 @@ fn read_selection_text_with_clock(
         return None;
     };
     let deadline = now() + super::limits::CLIPBOARD_HELPER_TIMEOUT;
-    commands(session)
+    read_until(&commands(session), deadline, now.as_ref())
+}
+
+fn read_until(
+    commands: &[ClipboardCommand],
+    deadline: Instant,
+    now: &dyn Fn() -> Instant,
+) -> Option<String> {
+    commands
         .iter()
-        .find_map(|command| read_clipboard_text_with_command_with_clock(command, deadline, now))
+        .take_while(|_| now() < deadline)
+        .find_map(|command| match read_helper(command, deadline) {
+            Ok(text) => Some(text),
+            Err(reason) => {
+                tracing::debug!(?reason, "clipboard read failed");
+                None
+            }
+        })
 }
 
 /// Which display servers the clipboard commands may talk to. Captured from the
@@ -359,27 +373,6 @@ fn kill_and_reap(child: &mut std::process::Child) {
     }
 }
 
-/// Wait for `child` until `deadline`, then kill it. `None` on a timeout or a
-/// failed wait.
-fn wait_child_until(
-    child: &mut std::process::Child,
-    deadline: Instant,
-    now: &dyn Fn() -> Instant,
-) -> Option<std::process::ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if now() < deadline => {
-                std::thread::sleep(super::limits::HELPER_PROCESS_POLL_INTERVAL);
-            }
-            Ok(None) | Err(_) => {
-                kill_and_reap(child);
-                return None;
-            }
-        }
-    }
-}
-
 /// Write all of `bytes` to a nonblocking pipe, failing with `TimedOut` once
 /// `deadline` passes. The deadline is checked before every write, not only
 /// when the pipe is full, so a helper that keeps reading slowly cannot hold
@@ -415,47 +408,77 @@ fn write_all_until(
     Ok(())
 }
 
-pub(super) fn read_clipboard_text_with_command_with_clock(
+// Selection owners must survive a successful copy. Only finite helpers
+// belong to the supervisor, which kills the group on failure.
+static CLIPBOARD_BUDGET: ChildBudget =
+    ChildBudget::new("clipboard", super::limits::MAX_CLIPBOARD_HELPERS);
+
+fn run_finite_helper(
     command: &ClipboardCommand,
     deadline: Instant,
-    now: &std::sync::Arc<dyn Fn() -> Instant + Send + Sync>,
-) -> Option<String> {
-    let mut child = child_command(command.program, clipboard_helper_dir())
-        .args(command.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let Some(stdout) = child.stdout.take() else {
-        kill_and_reap(&mut child);
-        return None;
+    stdin: Option<Vec<u8>>,
+) -> ChildReport {
+    let streams = if stdin.is_none() {
+        vec![StreamSpec {
+            stream: ChildStream::Stdout,
+            cap: super::limits::MAX_CLIPBOARD_TEXT_BYTES,
+            overflow: Overflow::Terminate,
+        }]
+    } else {
+        Vec::new()
     };
-    let stdout = super::child_io::DeadlineReader::new_with_clock(
-        stdout,
+    let run = SupervisedRun {
+        budget: &CLIPBOARD_BUDGET,
+        extra_pipes: 0,
+        streams,
         deadline,
-        std::sync::Arc::clone(now),
-    );
-    let bytes = match read_limited_reader(stdout, super::limits::MAX_CLIPBOARD_TEXT_BYTES) {
-        Ok(LimitedRead::Complete(bytes)) => Some(bytes),
-        Ok(LimitedRead::Empty) => None,
-        // Too large, unreadable, or out of time: stop the helper rather than
-        // wait for it to finish writing into a pipe nobody reads.
-        Ok(LimitedRead::Oversized) | Err(_) => {
-            kill_and_reap(&mut child);
-            return None;
-        }
     };
-
-    let status = wait_child_until(&mut child, deadline, now.as_ref())?;
-    if !status.success() {
-        return None;
-    }
-    String::from_utf8(bytes?).ok()
+    let program = command.program;
+    let args = command.args;
+    run_supervised(run, move |_| {
+        let mut helper = child_command(program, clipboard_helper_dir());
+        helper.args(args);
+        PreparedChild {
+            command: helper,
+            stdin,
+        }
+    })
 }
 
-pub(super) fn run_clipboard_command_with_clock(
+#[derive(Debug, PartialEq, Eq)]
+enum ReadFailure {
+    Empty,
+    InvalidUtf8,
+    Oversized,
+    TimedOut,
+    Spawn,
+    Failed,
+}
+
+fn read_helper(command: &ClipboardCommand, deadline: Instant) -> Result<String, ReadFailure> {
+    let report = run_finite_helper(command, deadline, None);
+    match report.end {
+        ChildEnd::Exited(status) if status.success() => {}
+        ChildEnd::TimedOut => return Err(ReadFailure::TimedOut),
+        ChildEnd::Overflowed => return Err(ReadFailure::Oversized),
+        ChildEnd::Spawn(_) => return Err(ReadFailure::Spawn),
+        _ => return Err(ReadFailure::Failed),
+    }
+    let output = report
+        .streams
+        .into_iter()
+        .next()
+        .ok_or(ReadFailure::Failed)?;
+    if !output.eof || output.error.is_some() {
+        return Err(ReadFailure::Failed);
+    }
+    if output.bytes.is_empty() {
+        return Err(ReadFailure::Empty);
+    }
+    String::from_utf8(output.bytes).map_err(|_| ReadFailure::InvalidUtf8)
+}
+
+fn run_clipboard_command_with_clock(
     command: &ClipboardCommand,
     bytes: &[u8],
     deadline: Instant,
@@ -465,6 +488,11 @@ pub(super) fn run_clipboard_command_with_clock(
     // stretching the copy past its budget.
     if remaining_until(deadline, now()).is_none() {
         return false;
+    }
+    if !command.owns_selection_after_exit {
+        let report = run_finite_helper(command, deadline, Some(bytes.to_vec()));
+        return report.stdin_error.is_none()
+            && matches!(report.end, ChildEnd::Exited(status) if status.success());
     }
     let mut child = match child_command(command.program, clipboard_helper_dir())
         .args(command.args)
@@ -492,11 +520,7 @@ pub(super) fn run_clipboard_command_with_clock(
     }
     drop(stdin);
 
-    if command.owns_selection_after_exit {
-        return wait_for_selection_owner_startup(child, deadline, now.as_ref());
-    }
-
-    wait_child_until(&mut child, deadline, now.as_ref()).is_some_and(|status| status.success())
+    wait_for_selection_owner_startup(child, deadline, now.as_ref())
 }
 
 /// Waits for a selection-owning helper to either exit (its status decides) or
@@ -570,7 +594,7 @@ pub(super) fn read_clipboard_text_with_command(
     command: &ClipboardCommand,
     deadline: Instant,
 ) -> Option<String> {
-    read_clipboard_text_with_command_with_clock(command, deadline, &system_clock())
+    read_helper(command, deadline).ok()
 }
 
 #[cfg(test)]
@@ -615,6 +639,38 @@ mod tests {
             None
         );
         assert_eq!(ClipboardRoute::Osc52.missing_helper_package(), None);
+    }
+
+    #[test]
+    fn missing_reader_and_expired_search_are_distinct() {
+        let scratch = shepr_test_support::ScratchDir::new("missing-reader");
+        let command = ClipboardCommand {
+            program: Box::leak(
+                scratch
+                    .join("missing")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_boxed_str(),
+            ),
+            args: &[],
+            owns_selection_after_exit: false,
+        };
+        // clock-io-ok: real supervisor deadline for the missing program.
+        let start = Instant::now();
+        assert_eq!(
+            read_helper(&command, start + Duration::from_secs(2)),
+            Err(ReadFailure::Spawn)
+        );
+        let reads = std::cell::Cell::new(0);
+        let expired = || {
+            reads.set(reads.get() + 1);
+            start
+        };
+        assert_eq!(
+            read_until(&[command.clone(), command], start, &expired),
+            None
+        );
+        assert_eq!(reads.get(), 1);
     }
 
     #[test]

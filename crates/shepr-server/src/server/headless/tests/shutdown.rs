@@ -501,7 +501,7 @@ async fn refreshed_warning_requires_a_new_checkpoint_before_releasing_the_lock()
 #[test]
 fn idle_host_checkpoint_freezes_without_an_unrelated_loop_event() {
     let output = shepr_test_support::command_in_scratch(
-        std::env::current_exe().expect("test executable"),
+        shepr_platform::launch_executable().expect("test executable"),
         "idle-host-checkpoint",
     )
     .args([
@@ -579,7 +579,7 @@ fn idle_host_checkpoint_subprocess_entry_point() {
 #[test]
 fn the_run_loop_saves_mutations_before_releasing_its_socket() {
     let output = shepr_test_support::command_in_scratch(
-        std::env::current_exe().expect("test executable"),
+        shepr_platform::launch_executable().expect("test executable"),
         "final-save-run-loop",
     )
     .args([

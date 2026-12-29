@@ -375,17 +375,32 @@ fn exit_sweep_removes_what_owners_left_behind() {
     fs::create_dir_all(&released).expect("test precondition");
 
     // An owner still alive at exit (a writer thread that has not run its drop yet).
-    let _stuck = registry.register(TeardownResource::Directory(leaked.clone()));
+    let stuck = registry
+        .register(directory_teardown(leaked.clone()))
+        .expect("register");
     // An owner that finished its own teardown: it is no longer the sweep's business.
-    drop(registry.register(TeardownResource::Directory(released.clone())));
+    drop(
+        registry
+            .register(directory_teardown(released.clone()))
+            .expect("register"),
+    );
+    assert!(!released.try_exists().expect("stat released directory"));
+    fs::create_dir(&released).expect("reuse path");
 
     let started = Instant::now();
     registry.release_all(Duration::from_millis(50));
     assert!(started.elapsed() < Duration::from_secs(2));
+    let late = root.join("late");
+    fs::create_dir(&late).expect("late directory");
+    assert!(registry.register(directory_teardown(late.clone())).is_err());
+    assert!(!late.try_exists().expect("stat late directory"));
     assert!(
         !leaked.try_exists().expect("stat leaked directory"),
         "the sweep removes what is still registered"
     );
+    fs::create_dir(&leaked).expect("reuse swept path");
+    drop(stuck);
+    assert!(leaked.try_exists().expect("stat replacement"));
     assert!(
         released.try_exists().expect("stat released directory"),
         "deregistered resources are left alone"
@@ -393,11 +408,34 @@ fn exit_sweep_removes_what_owners_left_behind() {
 }
 
 #[test]
+fn a_blocked_owner_does_not_hold_the_registry_or_repeat_cleanup() {
+    let registry = Box::leak(Box::new(TeardownRegistry::new()));
+    let started = Arc::new(std::sync::Barrier::new(2));
+    let finish = Arc::new(std::sync::Barrier::new(2));
+    let owner = registry
+        .register(Box::new({
+            let (started, finish) = (Arc::clone(&started), Arc::clone(&finish));
+            move || {
+                started.wait();
+                finish.wait();
+            }
+        }))
+        .expect("register");
+    let worker = thread::spawn(move || drop(owner));
+    started.wait();
+    assert!(registry.pending.try_lock().is_ok());
+    registry.release_all(Duration::ZERO);
+    finish.wait();
+    worker.join().expect("owner");
+}
+
+#[test]
 fn exit_sweep_waits_for_owners_that_are_already_dropping() {
     let registry: &'static TeardownRegistry = Box::leak(Box::new(TeardownRegistry::new()));
-    let registration = registry.register(TeardownResource::Directory(PathBuf::from(
-        "/nonexistent/shepr-teardown-test",
-    )));
+    let root = shepr_test_support::ScratchDir::new("owner-release");
+    let registration = registry
+        .register(directory_teardown(root.join("directory")))
+        .expect("register");
     let owner = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
         drop(registration);

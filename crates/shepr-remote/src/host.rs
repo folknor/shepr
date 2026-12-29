@@ -39,9 +39,13 @@ pub fn classified_bridge_failure(
     kind: io::ErrorKind,
     diagnostic: &dyn std::fmt::Display,
 ) -> io::Error {
+    // Leave room for the CLI prefix and the class in the stderr tail.
+    let mut detail = diagnostic.to_string();
+    let end = detail.floor_char_boundary(crate::limits::SSH_STDERR_CAPTURE_LIMIT / 2);
+    detail.truncate(end);
     io::Error::new(
         kind,
-        format!("{BRIDGE_FAILURE_MARKER}{}\n{diagnostic}", class.token()),
+        format!("{BRIDGE_FAILURE_MARKER}{}\n{detail}", class.token()),
     )
 }
 

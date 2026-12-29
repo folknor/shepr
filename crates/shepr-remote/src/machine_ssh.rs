@@ -580,13 +580,17 @@ impl MachineSshConnector {
         let stdout = child
             .stdout
             .take()
-            .map(|stdout| PipeCapture::spawn_tail(stdout, SSH_WAIT_STDOUT_CAPTURE_LIMIT));
+            .map(|stdout| PipeCapture::spawn_tail(stdout, SSH_WAIT_STDOUT_CAPTURE_LIMIT))
+            .transpose()
+            .inspect_err(|_| kill_and_reap(&mut child, "ssh server wait"))?;
         // Held open for the life of the wait; dropped with the child at the end.
         let _stdin = child.stdin.take();
         let stderr = child
             .stderr
             .take()
-            .map(|stderr| PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT));
+            .map(|stderr| PipeCapture::spawn_tail(stderr, SSH_STDERR_CAPTURE_LIMIT))
+            .transpose()
+            .inspect_err(|_| kill_and_reap(&mut child, "ssh server wait"))?;
         let status = loop {
             if cancel.load(Ordering::Acquire) {
                 kill_and_reap(&mut child, "ssh server wait");

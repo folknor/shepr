@@ -274,7 +274,7 @@ mod tests {
 
     fn issued() -> Master {
         let mut m = master();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
         m.tx = tx;
         m.commit("Take me there");
         m.send();
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn spoken_decision_preserves_the_held_order() {
         let mut m = issued();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
         m.tx = tx;
         let mut turn = existing();
         let mut events = vec![

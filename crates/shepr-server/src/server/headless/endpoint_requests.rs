@@ -151,6 +151,16 @@ impl HeadlessServer {
                     revision,
                     text,
                 },
+                // Poison is permanent for this runtime. A later idle
+                // state cannot distinguish a failed snapshot from a held
+                // update that just finished. The web client retries both.
+                None if matches!(
+                    runtime.read().synchronized_output_state(),
+                    shepr_mux::pane::SyncState::Poisoned
+                ) =>
+                {
+                    return Err("Pane unavailable".into());
+                }
                 None => Observation::Unchanged,
             })
         };

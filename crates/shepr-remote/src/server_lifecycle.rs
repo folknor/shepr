@@ -44,7 +44,7 @@ pub(crate) fn remote_server_status(
 /// check: a bridge could neither use nor replace it.
 pub(crate) fn parse_remote_server_status_json(status: &str) -> io::Result<RemoteServerStatus> {
     use shepr_api::schema::ServerStatus;
-    let parsed: shepr_api::schema::ServerStatusJson = crate::discovery::last_json_record(status)
+    let parsed: shepr_api::schema::ServerStatusJson = crate::discovery::single_json_record(status)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -156,13 +156,20 @@ pub(crate) fn stop_remote_server_with_ssh(
     }
     .args();
     let output = ssh.stop_output(&executable.command(&args), REMOTE_STOP_SSH_TIMEOUT)?;
+    stop_result(&output)
+}
+
+fn stop_result(output: &crate::process::CommandOutput) -> io::Result<StopOutcome> {
+    if !output.reached_shell {
+        return Err(command_failed("remote stop wrapper did not start", output));
+    }
     if output.status.success() {
         return Ok(StopOutcome::Stopped);
     }
     if let Some(exit) = output.status.code().and_then(ServerStopExit::from_code) {
         return Ok(exit.outcome());
     }
-    Err(command_failed("remote server stop failed", &output))
+    Err(command_failed("remote server stop failed", output))
 }
 
 #[cfg(test)]

@@ -18,16 +18,24 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-079 - Small slips around undo and the settings scenario
+## WIN-080 - A layout undo error names the backup file twice
 
-- An undo refused by an unreadable backup names the file path twice.
-- scripts/window/settings.py expects "Cannot load" and gets "Silero is missing",
-  because it seeds no speech models. Its later cases pass once that line is
-  adjusted.
-- In the window self-test, typing the Norwegian word blåbær as the very first
-  input of a new window lost the æ twice. Repeated typing was always right. It
-  may be the harness: check whether a key map change can race the first key in
-  the window itself before blaming xdotool.
+When `previous.lua` cannot be opened for lack of permission, the undo error
+repeats its path: `read_source` in `crates/shepr-gui/src/live.rs` prefixes a path
+the open error already carries.
+
+## WIN-020 - Startup and reattach discard queued window actions silently
+
+The window action queues are bounded, refusals are shown, and receipts, resizes,
+visibility, focus and Close are never refused. What remains: startup and
+reattach still discard some queued actions without a message. `shepr-gui`
+session queue.
+
+## WIN-079 - The first typed non-ASCII letter is sometimes lost in the harness
+
+In the private window harness the first `æ` typed by `xdotool type` was sometimes
+missing. It was not established whether the harness's keymap change races GPUI
+or whether the window can lose a real key press. `scripts/window/worker.py`.
 
 ## WIN-015 - The window infers Claude effort from the server's own settings
 
@@ -58,18 +66,6 @@ prose, so a caller cannot tell saved, accepted and rejected apart.
 
 - **Retired Voice is still legal and can never draw.** shepr-layout/lib.rs Widget::Voice, decode.rs widget, layout.rs Plan::for_view and main.rs content accept then always hide it. The unknown-widget list and docs/layout.md omit it. legacy_voice_and_hidden_tabs_collapse_with_their_gaps and shepr-layout/tests/layout.rs duplicate-voice fixture explicitly exercise compatibility. This is live parsing for a dead slot, not proof no personal script still names it. Remove it and change the fixtures to rejection if dropping that compatibility. Derive the diagnostic names and a guide roster check from the accepted set.
 
-## WIN-020 - Window action queues have no limit
-
-**Hygiene hunt, window.**
-
-- **The action queue has no pressure limit.** session.rs Sender and start use unbounded_channel for keys, mouse movement, resize, full pastes, receipts, RPCs and Close. connect can be busy with startup and drive processes one action at a time. main.rs and input.rs ignore most send failures. A slow or dead worker can accumulate arbitrary bytes or silently discard an input. master/mod.rs Master::new has another unbounded queue, including redundant Status refreshes while a poll is waiting. Pending guards on Say do not bound these other producers. Coalesce replaceable state, budget reliable input by bytes and count, reserve shutdown and receipt delivery, and report refusal before accepting text. Test with a stalled consumer and a closed one. The login prompt channel is also spelled unbounded, but forward_questions waits for each answer, so I found no analogous backlog there.
-
-## WIN-021 - Huge scroll deltas can flood or stall the event loop
-
-**Hygiene hunt, window.**
-
-- **Scroll expansion assumes small finite deltas.** input.rs interactive clamps Lines, but expands pixel deltas one event per integral line with a floating point decrement. Large deltas can flood that queue. For sufficiently large f32 values subtraction of one makes no progress. Host delivery of such a value is unverified. Fractional scroll and pressed state also live on Desktop across surface destination changes where main.rs only clears marked text. Bind gesture residuals to a destination, bound finite steps per event and test outliers, focus loss and switching panes mid-gesture.
-
 ## WIN-022 - Clipboard and receipt slots are locked during desktop calls
 
 **Hygiene hunt, window.**
@@ -95,18 +91,6 @@ Local restart offers in session.rs connect and main.rs use formatted question te
 **Hygiene hunt, window.**
 
 - **Login assumes a particular SSH question.** login.rs question classifies by "(yes/no" anywhere in the prompt. A differently worded confirmation becomes a masked secret prompt. An unrelated matching question gets a Trust key button. shepr-remote/ssh.rs window_command_with_config discards stderr, serve_login reduces any bad exit to "SSH login failed.", request adds the same credentials and host key advice even for local setup faults, and main loses the helper's error. Keep explicit consent, carry prompt kind where supported, preserve stage, target and exit status, and use bounded sanitized diagnostics. Test alternate prompt texts and setup, child and socket errors. Never log answers or raw challenge text. No silent host-key acceptance demonstrated.
-
-## WIN-025 - Askpass can point at a replaced executable
-
-**Hygiene hunt, window.**
-
-- **Askpass uses the old executable spelling.** login.rs authenticate passes std::env::current_exe directly to SSH. shepr-platform/host.rs launch_executable and its replacement test explicitly handle the Linux deleted suffix after install. An open window can hand SSH a path it cannot execute. layout.rs evaluate also uses current_exe, though replacing the basename there discards that suffix. Use one executable resolver and restrict raw current_exe with the existing disallowed-methods pattern. Check helper and sibling paths after replacement.
-
-## WIN-026 - Askpass messages have no size or cleanup policy
-
-**Hygiene hunt, window.**
-
-- **Askpass has no message budget.** login.rs helper and forward_questions both read to EOF into Vec, the secret editor accepts an arbitrary clipboard string and masked caps only display. A stuck partial prompt can hold the one login slot until cancellation. A large answer can allocate repeatedly. Bound each direction, distinguish user think time from transfer time, and test short reads, oversized input, cancellation and child termination. Socket::drop and serve_login discard unlink and child.kill failures despite the reaping comment. Record unexpected cleanup failures without prompt data.
 
 ## WIN-027 - The window logs almost none of its own failures
 

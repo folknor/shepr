@@ -837,9 +837,13 @@ impl EndpointHub {
     /// Sends pane input or host focus to the shown endpoint, while its connection exists
     /// and is viewed. A target learns of host focus at its commit, and a released endpoint
     /// was sent focus-loss with its release.
-    pub(crate) fn send_shown(&mut self, shell: &ClientShellState, message: &ClientMessage) {
+    pub(crate) fn send_shown(&mut self, shell: &ClientShellState, message: ClientMessage) {
         if let Some(shown) = input_endpoint(shell.endpoints.choice(), &self.registry) {
-            self.registry.send_to(shown, message);
+            if matches!(message, ClientMessage::ClientShellPaneInput { .. }) {
+                self.commands.send_input(shown, &mut self.registry, message);
+            } else {
+                self.registry.send_to(shown, &message);
+            }
         }
     }
 

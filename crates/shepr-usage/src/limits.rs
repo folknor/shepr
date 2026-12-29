@@ -100,5 +100,11 @@ pub(crate) const MAX_GATES: usize = 512;
 
 /// Bound lock-state checks and the proxy readiness handshake separately.
 pub(crate) const AGY_BUS_TIMEOUT: Duration = Duration::from_secs(3);
-/// The entire query, including desktop setup.
+/// Watchdog for the single worker, including login checks and cleanup.
 pub(crate) const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) const AGY_CHILD_SLOTS: usize = 1;
+pub(crate) const AGY_STDOUT_BYTES: usize = 256 * 1024;
+pub(crate) const AGY_STDERR_BYTES: usize = 16 * 1024;
+pub(crate) const AGY_BUS_BYTES: usize = 32;
+pub(crate) const AGY_LOG_BYTES: u64 = 256 * 1024;

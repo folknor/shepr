@@ -1,7 +1,6 @@
 use super::*;
 use shepr_test_support::fixture::{self, Held, Step};
 use std::{
-    io::Read,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -22,69 +21,6 @@ fn child_exit_classification_separates_codes_from_signals() {
     }
     let status = std::process::ExitStatus::from_raw(libc::SIGTERM);
     assert_eq!(classify_child_exit(&status), ChildExitKind::Signalled);
-}
-
-#[test]
-fn read_limited_reader_returns_complete_data_under_limit() {
-    let input = std::io::Cursor::new(b"image".to_vec());
-    assert_eq!(
-        read_limited_reader(input, 16).expect("limited read"),
-        LimitedRead::Complete(b"image".to_vec())
-    );
-}
-
-#[test]
-fn read_limited_reader_returns_empty_for_empty_input() {
-    let input = std::io::Cursor::new(Vec::<u8>::new());
-    assert_eq!(
-        read_limited_reader(input, 16).expect("limited read"),
-        LimitedRead::Empty
-    );
-}
-
-#[test]
-fn read_limited_reader_accepts_data_exactly_at_limit() {
-    let input = std::io::Cursor::new(b"four".to_vec());
-    assert_eq!(
-        read_limited_reader(input, 4).expect("limited read"),
-        LimitedRead::Complete(b"four".to_vec())
-    );
-}
-
-#[test]
-fn read_limited_reader_rejects_data_over_limit() {
-    let input = std::io::Cursor::new(b"oversized".to_vec());
-    assert_eq!(
-        read_limited_reader(input, 4).expect("limited read"),
-        LimitedRead::Oversized
-    );
-}
-
-#[test]
-fn read_limited_reader_retries_interrupted_reads() {
-    struct InterruptedOnce {
-        interrupted: bool,
-        inner: std::io::Cursor<Vec<u8>>,
-    }
-
-    impl Read for InterruptedOnce {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            if !self.interrupted {
-                self.interrupted = true;
-                return Err(std::io::ErrorKind::Interrupted.into());
-            }
-            self.inner.read(buffer)
-        }
-    }
-
-    let input = InterruptedOnce {
-        interrupted: false,
-        inner: std::io::Cursor::new(b"image".to_vec()),
-    };
-    assert_eq!(
-        read_limited_reader(input, 16).expect("limited read"),
-        LimitedRead::Complete(b"image".to_vec())
-    );
 }
 
 #[test]
@@ -874,10 +810,8 @@ fn a_clipboard_writer_that_hangs_is_killed_at_the_deadline() {
     let payload = vec![b'x'; 1024 * 1024];
     for (command, bytes) in [(&never_reads, &payload[..]), (&never_exits, &b"text"[..])] {
         let started = Instant::now();
-        let (now, deadline) = stepping_clipboard_clock(started);
-        assert!(!run_clipboard_command_with_clock(
-            command, bytes, deadline, &now
-        ));
+        let deadline = started + Duration::from_millis(200);
+        assert!(!run_clipboard_command(command, bytes, deadline));
         // Only a broken deadline check can wait for the 30-second helper.
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -921,6 +855,17 @@ fn read_clipboard_text_with_command_reads_utf8() {
 }
 
 #[test]
+fn clipboard_reader_accepts_exactly_the_limit() {
+    let command = fixture_clipboard_command(&[Step::Fill {
+        byte: b'x',
+        count: crate::limits::MAX_CLIPBOARD_TEXT_BYTES,
+    }]);
+    let text = read_clipboard_text_with_command(&command, clipboard_deadline())
+        .expect("complete selection");
+    assert_eq!(text.len(), crate::limits::MAX_CLIPBOARD_TEXT_BYTES);
+}
+
+#[test]
 fn read_clipboard_text_with_command_rejects_oversized_output() {
     // Two bytes past the one-mebibyte cap.
     let command = fixture_clipboard_command(&[Step::Fill {
@@ -944,32 +889,12 @@ fn a_clipboard_reader_that_hangs_is_killed_at_the_deadline() {
         fixture_clipboard_command(&[Step::Print("text".into()), Step::CloseStdout, sleep_30()]);
     for command in [&silent, &partial, &lingering] {
         let started = Instant::now();
-        let (now, deadline) = stepping_clipboard_clock(started);
-        assert_eq!(
-            read_clipboard_text_with_command_with_clock(command, deadline, &now),
-            None
-        );
-        // The injected clock reaches the deadline after a few reads, so only a
-        // broken deadline check can wait for the 30-second helper.
+        let deadline = started + Duration::from_millis(200);
+        assert_eq!(read_clipboard_text_with_command(command, deadline), None);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{command:?} held the read for {:?}",
             started.elapsed()
         );
     }
-}
-
-/// A clock that moves a quarter of the way to its deadline on every read, so
-/// a helper wait passes the deadline after a fixed number of clock reads
-/// whatever the machine's speed, while each real poll stays short.
-fn stepping_clipboard_clock(
-    start: Instant,
-) -> (std::sync::Arc<dyn Fn() -> Instant + Send + Sync>, Instant) {
-    let step = Duration::from_millis(50);
-    let deadline = start + step * 4;
-    let reads = std::sync::atomic::AtomicU32::new(0);
-    let now: std::sync::Arc<dyn Fn() -> Instant + Send + Sync> = std::sync::Arc::new(move || {
-        start + step * reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    });
-    (now, deadline)
 }

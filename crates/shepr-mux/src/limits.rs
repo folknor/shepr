@@ -146,6 +146,9 @@ pub(crate) const AGENT_OSC_MAX_CHARS: usize = 256;
 /// listener's queue and is routed at once; this only bounds the wait for one
 /// that never connected (a failure before its first report).
 pub(crate) const LAUNCH_STATUS_AFTER_EXIT: Duration = Duration::from_secs(1);
+/// Allow listener backlog and scheduling delays before the child reports
+/// its ticket. Once routed, chdir and exec have no deadline.
+pub(crate) const LAUNCH_ROUTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a launch still unsettled when its pane ended with the child
 /// possibly alive (a failed PTY reader, a failed wait) may take to settle
 /// before it is settled as unconfirmed. Lets a failure report already sent

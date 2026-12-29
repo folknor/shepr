@@ -3,7 +3,7 @@ use crate::client_loop::{ClientLoop, LoopSignals};
 use crate::clipboard_forwarding::{ClipboardWriteWorker, SharedHostWriter};
 use crate::errors::{ClientExit, ClientRunError, LoopEnd, LoopExit};
 use crate::events::ClientLoopEvent;
-use crate::limits::{CLIENT_RUNTIME_SHUTDOWN_TIMEOUT, SSH_RESOURCE_RELEASE_TIMEOUT};
+use crate::limits::CLIENT_RUNTIME_SHUTDOWN_TIMEOUT;
 use crate::loop_config::ClientSettings;
 use crate::terminal_geometry::{
     AtomicCellSize, HostGeometrySnapshot, SharedHostGeometry, initial_terminal_geometry,
@@ -64,6 +64,21 @@ impl Launched {
     }
 }
 
+/// Keep the acquired guard in the caller's finalization slot even when a
+/// termination arrives during the keyboard probe.
+fn guarded_setup<T>(
+    quit: &AtomicBool,
+    register: impl FnOnce() -> io::Result<()>,
+    setup: impl FnOnce() -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    register()?;
+    if quit.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let ready = setup()?;
+    Ok((!quit.load(Ordering::Acquire)).then_some(ready))
+}
+
 /// Runs the local shell client with startup settings already loaded by the
 /// launch coordinator. The binary launcher installs the process-wide file
 /// logger before calling this function. The machines are the launch
@@ -93,24 +108,43 @@ pub(crate) fn run_launched_client(
                 .build()
                 .map_err(io::Error::other)?,
         );
-        // A shell with configured machines can show connection notices without a server snapshot.
-        let (terminal_guard, output_writer) =
-            setup_terminal(launched.settings.mouse_capture_active(), launched.settings.modify_other_keys_mode(), &launched.shell_config.window_title()).map_err(
-                |err| io::Error::new(err.kind(), format!("failed to set up terminal: {err}")),
-            )?;
-        let terminal_guard = terminal_slot.insert(terminal_guard);
-        // ctrlc's "termination" feature also catches SIGTERM/SIGHUP so direct
-        // termination signals wake the event loop so it restores the terminal.
+        // The TUI owns this process until exit. ctrlc installs once per process
+        // and its termination feature also catches SIGTERM and SIGHUP.
         let quit_flag = Arc::clone(&should_quit);
         let quit_event_tx = launched.prepared.event_tx.clone();
-        if let Err(err) = ctrlc::set_handler(move || {
-            quit_flag.store(true, Ordering::Release);
-            quit_event_tx.try_send(ClientLoopEvent::Quit).ok();
-        }) {
-            shepr_platform::structured_log!(WARN, event = client.signal_handler, outcome = Error, error = %err, "failed to install termination handler; terminal restore relies on TerminalGuard::Drop");
-        }
-
-        let mut client_loop = match launched.into_loop(output_writer, terminal_guard, Arc::clone(&should_quit), Arc::clone(&fatal), HostHelpers::spawn_threads) {
+        let Some((terminal_guard, output_writer)) = guarded_setup(
+            &should_quit,
+            || {
+                ctrlc::set_handler(move || {
+                    quit_flag.store(true, Ordering::Release);
+                    quit_event_tx.try_send(ClientLoopEvent::Quit).ok();
+                })
+                .map_err(|err| {
+                    io::Error::other(format!("failed to install termination handler: {err}"))
+                })
+            },
+            || {
+                let (guard, writer) = setup_terminal(
+                    launched.settings.mouse_capture_active(),
+                    launched.settings.modify_other_keys_mode(),
+                    &launched.shell_config.window_title(),
+                )
+                .map_err(|err| {
+                    io::Error::new(err.kind(), format!("failed to set up terminal: {err}"))
+                })?;
+                Ok((terminal_slot.insert(guard), writer))
+            },
+        )?
+        else {
+            return Ok(Ok(LoopEnd::Quit));
+        };
+        let mut client_loop = match launched.into_loop(
+            output_writer,
+            terminal_guard,
+            Arc::clone(&should_quit),
+            Arc::clone(&fatal),
+            HostHelpers::spawn_threads,
+        ) {
             Ok(client_loop) => client_loop,
             Err(exit) => return Ok(Err(exit)),
         };
@@ -131,7 +165,7 @@ pub(crate) fn run_launched_client(
         fatal.guard(|| runtime.shutdown_timeout(CLIENT_RUNTIME_SHUTDOWN_TIMEOUT));
     }
     fatal.guard(|| {
-        shepr_remote::release_ssh_resources_before_exit(SSH_RESOURCE_RELEASE_TIMEOUT);
+        shepr_remote::release_ssh_resources_before_exit(shepr_remote::SSH_CLEANUP_GRACE);
     });
     if let Some(diagnostic) = fatal.diagnostic() {
         fatal.guard(|| {
@@ -171,7 +205,7 @@ impl Launched {
         terminal_guard: &mut TerminalGuard,
         should_quit: Arc<AtomicBool>,
         fatal: Arc<fatal_panic::FatalPanic>,
-        start_host_helpers: impl FnOnce(HostHelpers),
+        start_host_helpers: impl FnOnce(HostHelpers) -> io::Result<()>,
     ) -> Result<ClientLoop, LoopExit> {
         let Self {
             prepared,
@@ -238,7 +272,13 @@ impl Launched {
             initial_host_input: terminal_guard.take_buffered_host_input(),
             initial_host_geometry,
             reported_cell_size: Arc::clone(&reported_cell_size),
-        });
+        })
+        .map_err(|error| {
+            LoopExit::HostTerminal(io::Error::new(
+                error.kind(),
+                format!("could not start a terminal helper thread: {error}"),
+            ))
+        })?;
 
         // The host helpers are running now and can latch a panic; stop before
         // setting up the remaining endpoints or drawing.
@@ -285,8 +325,9 @@ struct HostHelpers {
 impl HostHelpers {
     /// Spawns the stdin reader and the resize poller threads. They run until `should_quit`
     /// is set or their terminal or queue goes; a panic in either is latched by the process
-    /// panic hook (`fatal_panic`).
-    fn spawn_threads(self) {
+    /// panic hook (`fatal_panic`). When one cannot start, the launch fails and its
+    /// finalization ends the other.
+    fn spawn_threads(self) -> io::Result<()> {
         let Self {
             event_tx,
             should_quit,
@@ -302,7 +343,7 @@ impl HostHelpers {
         let stdin_quit = Arc::clone(&should_quit);
         let stdin_host_geometry = host_geometry.clone();
         let stdin_host_modes = host_modes;
-        std::thread::spawn(move || {
+        std::thread::Builder::new().spawn(move || {
             input::stdin_reader_loop(
                 &stdin_tx,
                 &stdin_quit,
@@ -311,9 +352,9 @@ impl HostHelpers {
                 &stdin_host_modes,
                 &initial_host_input,
             );
-        });
+        })?;
 
-        std::thread::spawn(move || {
+        std::thread::Builder::new().spawn(move || {
             resize_poll_loop(
                 &event_tx,
                 initial_host_geometry,
@@ -321,7 +362,8 @@ impl HostHelpers {
                 &host_geometry,
                 &should_quit,
             );
-        });
+        })?;
+        Ok(())
     }
 }
 
@@ -363,6 +405,31 @@ mod tests {
     use shepr_test_fixtures::{AppPathsFixture as _, ValidatedClientConfigFixture as _};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn registration_failure_prevents_setup_and_quit_during_setup_skips_the_loop() {
+        let quit = AtomicBool::new(false);
+        let failed = guarded_setup::<()>(
+            &quit,
+            || Err(io::Error::other("registration failed")),
+            || panic!("terminal taken before signal registration"),
+        );
+        assert!(failed.is_err());
+
+        let mut acquired = false;
+        let ready = guarded_setup(
+            &quit,
+            || Ok(()),
+            || {
+                acquired = true;
+                quit.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .expect("setup");
+        assert!(acquired);
+        assert!(ready.is_none());
+    }
 
     /// What `Launched::prepare` leaves when Local's socket could not be reached and a
     /// machine is configured, the one launch state that reaches the loop without a Local
@@ -443,7 +510,10 @@ mod tests {
             &mut terminal_guard,
             Arc::clone(&should_quit),
             Arc::clone(&fatal),
-            move |_helpers| helper_fatal.latch(),
+            move |_helpers| {
+                helper_fatal.latch();
+                Ok(())
+            },
         );
         let Err(exit) = built else {
             panic!("a latched helper panic must stop the launch before the loop");
@@ -566,11 +636,24 @@ mod tests {
             &mut terminal_guard,
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&fatal),
-            |_helpers| started += 1,
+            |_helpers| {
+                started += 1;
+                Ok(())
+            },
         );
         assert!(built.is_ok(), "an unlatched launch builds its loop");
         assert_eq!(started, 1, "the helpers start once");
         assert!(!fatal.is_latched());
+        drop(built);
+
+        let failed = launched_with_local_unreached(&paths).into_loop(
+            TerminalGuard::detached().1,
+            &mut terminal_guard,
+            Arc::new(AtomicBool::new(false)),
+            fatal,
+            |_helpers| Err(io::Error::other("no thread")),
+        );
+        assert!(matches!(failed, Err(LoopExit::HostTerminal(_))));
     }
 
     #[test]

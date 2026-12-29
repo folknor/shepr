@@ -858,9 +858,9 @@ says why.
 
 ## [session]
 
-The Master host is fixed at build time to `speilegg`. Both the server's
-short hostname and its machine label must match. On other hosts, the
-TUI and native window use the `speilegg` entry in `client.toml` to reach it. See
+The server opens Master when its short hostname matches `speilegg`
+regardless of ASCII case. Clients route by machine label. Use `speilegg`
+as the local label there and as the fleet entry elsewhere. See
 `shepr man drive` for connection requirements.
 
 | Setting | Type | Default | What it does |
@@ -905,7 +905,10 @@ File-based command hooks in a shared agent config resolve their script under the
 `HOME`, `XDG_CONFIG_HOME` or agent-specific config directory variable when
 the agent runs them. Each host therefore uses its own installed hook file even
 when the registration is shared with other machines that have different home
-paths.
+paths. Export overrides on each host where both the server at launch (including
+non-interactive SSH startup) and the agent running the hook see the same value.
+Use absolute paths. Agent-specific command overrides also accept `~` and `~/...`.
+A relative directory stops the command before it runs the script.
 
 ## [server]
 

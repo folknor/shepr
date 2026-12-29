@@ -117,6 +117,7 @@ impl SaveDeadline {
 #[derive(Clone, Copy)]
 pub(crate) struct SavePolicyConfig {
     pub(crate) debounce: Duration,
+    pub(crate) max_age: Duration,
     pub(crate) retry: Backoff,
     pub(crate) checkpoint_retry: Backoff,
     pub(crate) checkpoint_max_failures: u8,
@@ -126,6 +127,7 @@ impl Default for SavePolicyConfig {
     fn default() -> Self {
         Self {
             debounce: crate::limits::SESSION_SAVE_DEBOUNCE,
+            max_age: crate::limits::SESSION_SAVE_MAX_AGE,
             retry: Backoff::new(
                 crate::limits::SESSION_SAVE_RETRY_MIN,
                 crate::limits::SESSION_SAVE_RETRY_MAX,
@@ -228,7 +230,7 @@ impl SessionSaver {
         Self {
             config,
             policy: SavePolicy::new(),
-            autosave: Autosave::with_config(config.debounce, config.retry),
+            autosave: Autosave::with_config(config.debounce, config.max_age, config.retry),
             exit: PaneExitCheckpoint::new(),
             host: HostShutdownCheckpoint::new(),
             in_flight: None,
@@ -572,13 +574,7 @@ impl App {
                         error = %error, "session capture failed; keeping the previous session file"
                     );
                 }
-                let (failures, delay) = self.session_saver.autosave.record_failure(now);
-                shepr_platform::structured_log!(
-                    DEBUG, event = persist.save, outcome = Retry,
-                    kind = save_kind, generation, directory = %self.paths.data_dir().display(),
-                    error = %error, failures, retry_ms = delay.as_millis(),
-                    "session save retry scheduled"
-                );
+                let (failures, _) = self.session_saver.autosave.record_failure(now);
                 if let SaveKind::Checkpoint(ticket) = kind {
                     if let Some(exit) = ticket.exit
                         && self.session_saver.exit.failed_with_config(
@@ -600,6 +596,15 @@ impl App {
                             .host
                             .failed_with_config(now, self.session_saver.config);
                     }
+                }
+                if let Some(at) = self.session_saver.deadline().wakeup(now) {
+                    let delay = at.saturating_duration_since(now);
+                    shepr_platform::structured_log!(
+                        DEBUG, event = persist.save, outcome = Retry,
+                        kind = save_kind, generation, directory = %self.paths.data_dir().display(),
+                        error = %error, failures, retry_ms = delay.as_millis(),
+                        "next session save scheduled"
+                    );
                 }
             }
         }
@@ -931,7 +936,7 @@ impl SessionSaver {
             ..self.config
         };
         self.config = config;
-        self.autosave = Autosave::with_config(config.debounce, config.retry);
+        self.autosave = Autosave::with_config(config.debounce, config.max_age, config.retry);
         self.note_mutation(now);
     }
 
@@ -1016,10 +1021,36 @@ mod tests {
     }
 
     #[test]
+    fn continuous_mutations_cannot_defer_capture_past_the_age_limit() {
+        let mut app = test_app();
+        let config = SavePolicyConfig {
+            debounce: Duration::from_secs(3),
+            max_age: Duration::from_secs(7),
+            ..SavePolicyConfig::default()
+        };
+        let persister = app
+            .session_saver
+            .persister
+            .take()
+            .expect("fixture persister");
+        let mut saver = SessionSaver::with_config(persister, config);
+        let start = app.clock.now;
+        for second in 0..=8 {
+            let now = start + Duration::from_secs(second);
+            saver.note_mutation(now);
+            assert_eq!(
+                saver.deadline(),
+                SaveDeadline::At((now + config.debounce).min(start + config.max_age))
+            );
+        }
+    }
+
+    #[test]
     fn injected_checkpoint_policy_controls_delay_and_failure_limit() {
         let mut app = test_app();
         let config = SavePolicyConfig {
             debounce: Duration::ZERO,
+            max_age: Duration::from_secs(1),
             retry: Backoff::new(Duration::from_millis(2), Duration::from_millis(8)),
             checkpoint_retry: Backoff::new(Duration::from_millis(11), Duration::from_millis(11)),
             checkpoint_max_failures: 2,

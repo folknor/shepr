@@ -6,19 +6,12 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
+use crate::credentials::text;
 use crate::model::{CodexGroup, CodexGroupId, CodexMeasurement, CodexWindow};
 
 pub(crate) const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub(crate) const ACCOUNT_HEADER: &str = "ChatGPT-Account-Id";
 pub(crate) const FEDRAMP_HEADER: (&str, &str) = ("X-OpenAI-Fedramp", "true");
-
-fn text(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
 
 fn seconds(value: Option<&Value>) -> Option<Duration> {
     value.and_then(Value::as_u64).map(Duration::from_secs)

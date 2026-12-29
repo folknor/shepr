@@ -223,15 +223,14 @@ impl Desktop {
         };
         let mut buttons = div().flex().items_center().flex_none();
         if !result.text.is_empty() {
+            let words = std::sync::Arc::clone(result);
             buttons = buttons.child(button("copy", "Copy text").child("Copy text").on_click(
-                cx.listener(|d, _, _, cx| {
-                    if let Some(last) = d.voice.saved.last() {
-                        cx.write_clipboard(
-                            gpui::ClipboardKind::Standard,
-                            ClipboardItem::new_string(last.text.clone()),
-                        );
-                    }
-                }),
+                move |_, _, cx| {
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(words.text.clone()),
+                    );
+                },
             ));
         }
         if let Some(error) = &result.problem {
@@ -259,17 +258,18 @@ impl Desktop {
         } else {
             "Close and discard this recovery copy"
         };
+        let displayed = std::sync::Arc::clone(result);
         buttons = buttons.child(
             button("voice-close", hint)
                 .text_size(self.settings.ui(16.))
                 .child("\u{00d7}")
                 .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.into())).into())
-                .on_click(cx.listener(|d, _, _, cx| {
-                    d.voice.dismiss();
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.voice.discard(&displayed);
                     cx.notify();
                 })),
         );
-        let body = match (&result.problem, result.issue) {
+        let mut body: String = match (&result.problem, result.issue) {
             (Some(_), super::Issue::Microphone(message)) => {
                 format!("{message} {}", result.text)
             }
@@ -279,6 +279,11 @@ impl Desktop {
             (Some(error), _) => format!("{error}  {}", result.text),
             (None, _) => format!("Text saved for recovery: {}", result.text),
         };
+        let bytes = v.review_bytes();
+        if bytes >= super::REVIEW_BYTES {
+            body.insert_str(0, "Clear saved results to resume dictation. ");
+        }
+        body.push_str(&format!("  ({bytes} bytes saved in this window)"));
         // Wrapping depends on the shaped text. Repaint when layout
         // discovers overflow, including after resize or dismissal.
         let scroll = v.scroll.clone();

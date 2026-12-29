@@ -200,14 +200,23 @@ pub(super) fn resize_poll_loop(
     host_geometry: &SharedHostGeometry,
     should_quit: &Arc<AtomicBool>,
 ) {
-    shepr_platform::watch_terminal_resize_signal();
+    let watching = match shepr_platform::watch_terminal_resize_signal() {
+        Ok(()) => true,
+        Err(error) => {
+            shepr_platform::structured_log!(
+                WARN, event = host_terminal.resize_signal, outcome = Error, error = %error,
+                "SIGWINCH unavailable, polling for geometry changes only"
+            );
+            false
+        }
+    };
     let mut last_size = initial.geometry;
     while !should_quit.load(Ordering::Acquire) {
         std::thread::sleep(TERMINAL_RESIZE_POLL_INTERVAL);
         // Finish the probe after a quit arrives during sleep so terminal loss can still enter
         // the event queue; a successful unchanged probe is silent and quit already wakes the
         // client loop.
-        let signalled = shepr_platform::take_terminal_resize_signal();
+        let signalled = watching && shepr_platform::take_terminal_resize_signal();
         let last_cell = last_size.cell().cell().map(CellReport::from);
         let snapshot = match current_host_geometry(reported_cell_size, last_cell) {
             Ok(snapshot) => snapshot,

@@ -171,7 +171,7 @@ impl<'de> Deserialize<'de> for Request {
 /// derived params structs refuse duplicates only when they read the request
 /// text themselves, which the method re-tagging in `Request`'s decode
 /// prevents.
-struct UniqueKeysValue(serde_json::Value);
+pub(crate) struct UniqueKeysValue(pub(crate) serde_json::Value);
 
 impl<'de> Deserialize<'de> for UniqueKeysValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

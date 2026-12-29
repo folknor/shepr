@@ -8,7 +8,6 @@ const SOCKET_WAIT_MS = @SOCKET_WAIT_MS@;
 const STATE = @STATES_JS@;
 const MAX_SESSIONS = @TUI_MAX_RETAINED@;
 @SEQ_UNITS_NOTE@
-let reportSeq = Date.now() * 1000;
 let draining;
 let pendingSession;
 let pendingState;
@@ -21,11 +20,6 @@ function reportingEnabled() {
     !!process.env.@ENV_SOCKET@ &&
     !!process.env.@ENV_PANE@
   );
-}
-
-function nextReportSeq() {
-  reportSeq += 1;
-  return reportSeq;
 }
 
 // A new session supersedes pending work. Keep its start ahead of its

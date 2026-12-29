@@ -181,3 +181,22 @@ fn a_vanished_status_executable_uses_the_candidate_missing_evidence() {
     assert!(error.to_string().contains("exit status: 125"), "{error}");
     assert!(crate::failure::failure_evidence(&error).invalidates_executable());
 }
+
+#[test]
+fn reserved_stop_codes_require_the_command_marker() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for exit in [ServerStopExit::BootMismatch, ServerStopExit::NoServer] {
+        let output = |reached_shell| crate::process::CommandOutput {
+            status: std::process::ExitStatus::from_raw(exit.code() << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            reached_shell,
+        };
+        assert!(stop_result(&output(false)).is_err());
+        assert_eq!(
+            stop_result(&output(true)).expect("marked stop"),
+            exit.outcome()
+        );
+    }
+}

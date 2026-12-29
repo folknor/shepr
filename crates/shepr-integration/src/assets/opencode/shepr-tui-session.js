@@ -30,15 +30,21 @@ function paneEndpoint() {
   };
 }
 
-// Seqs are microseconds since the epoch plus one per report, while the shell
-// and Python hooks send nanoseconds. The units never meet: shepr orders seqs
-// per source string, and every JavaScript reporter under one source uses this
-// unit. Nanoseconds are not an option here: they exceed 2^53, where a JS
-// number stops being exact, so `+= 1` would round away. The wall-clock seed
-// puts a restarted process above its predecessor's last seq; after a backwards
-// clock step, shepr re-anchors only if wall time is earlier than it was at the
-// last accepted report or has fallen seconds behind monotonic time. Silence alone
-// never permits re-anchoring.
+// JS reports use exact epoch microseconds, Python and shell use nanoseconds.
+// Ordering is per source. Keep one counter across lifecycle entries and module
+// reloads in this realm, even under a frozen or reversing clock. A fresh realm
+// can repeat a seed. The receiver then needs an authority reset or evidence
+// of clock reversal before it can accept equal or older reports.
+function reportCounter(realm = globalThis, clock = Date.now) {
+  const key = Symbol.for("shepr.sequence.shepr:opencode");
+  if (!Reflect.has(realm, key)) Reflect.set(realm, key, clock() * 1000);
+  return () => {
+    const next = Reflect.get(realm, key) + 1;
+    Reflect.set(realm, key, next);
+    return next;
+  };
+}
+const nextReportSeq = reportCounter();
 function seedSeq() {
   return Date.now() * 1000;
 }
@@ -94,7 +100,7 @@ function requestOnce(sessionID, state, seq, isCurrent = () => true) {
   });
 }
 
-// Both lifecycle entries below seed their seq with `seedSeq` and add one per
+// Both lifecycle entries below share a counter and increment it once per
 // report. The server plugin, the only other reporter under this source, uses
 // the same unit and reports only for launch shapes that load no TUI plugin
 // (`ownsLocalLifecycle`); nothing else keeps the two apart. Selection reports
@@ -149,7 +155,6 @@ async function tui(api) {
 
   let disposed = false;
   let context;
-  let sequence = seedSeq();
   const dispatch = publicationQueue();
 
   function routeID() {
@@ -256,7 +261,7 @@ async function tui(api) {
     }
     const value = state(ctx);
     if (value === undefined || value === ctx.lastState) return;
-    const delivered = await requestOnce(selected, value, ++sequence, isCurrent);
+    const delivered = await requestOnce(selected, value, nextReportSeq(), isCurrent);
     if (!isCurrent()) return;
     ctx.lastState = delivered ? value : undefined;
     if (!delivered) ctx.retryAt = Date.now() + RETRY_WAIT_MS;
@@ -501,7 +506,6 @@ function setup(api) {
   let disposed = false;
   let selected;
   let generation = 0;
-  let sequence = seedSeq();
   const dispatch = publicationQueue();
   let retryIndex = 0;
   let nextSelectionAt = 0;
@@ -537,7 +541,7 @@ function setup(api) {
     const isCurrent = () => !disposed && revision === generation && !!sessionID && current() === sessionID;
     dispatch(revision, value === undefined, async () => {
       if (!isCurrent()) return;
-      const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : ++sequence, isCurrent);
+      const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : nextReportSeq(), isCurrent);
       if (!delivered) scheduleStateRetry();
     });
   }

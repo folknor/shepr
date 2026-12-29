@@ -1,6 +1,7 @@
 pub mod client;
 pub mod error;
 mod limits;
+mod line;
 pub(crate) mod logging;
 pub mod schema;
 mod server;

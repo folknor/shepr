@@ -8,6 +8,18 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{oneshot, watch};
 
+use crate::limits::{SSH_PROMPT_BYTES as MESSAGE, SSH_PROMPT_TRANSFER as TRANSFER};
+
+fn check_size(size: usize) -> io::Result<()> {
+    if size > MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SSH message exceeds {MESSAGE} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn helper() -> Option<io::Result<()>> {
     use shepr_core::env::{EnvVar, read_os};
     let path = read_os(EnvVar::SheprAskpass).ok()??;
@@ -16,10 +28,16 @@ pub(super) fn helper() -> Option<io::Result<()>> {
         let prompt = std::env::args_os()
             .nth(1)
             .ok_or(io::ErrorKind::InvalidInput)?;
+        check_size(prompt.as_encoded_bytes().len())?;
+        link.set_write_timeout(Some(TRANSFER))?;
         link.write_all(prompt.as_encoded_bytes())?;
         link.shutdown(std::net::Shutdown::Write)?;
-        let mut answer = Vec::new();
-        link.read_to_end(&mut answer)?;
+        // Waiting for the first byte includes the operator's think time.
+        let mut answer = vec![0_u8];
+        link.read_exact(&mut answer)?;
+        link.set_read_timeout(Some(TRANSFER))?;
+        link.take(MESSAGE as u64 + 1).read_to_end(&mut answer)?;
+        check_size(answer.len() - 1)?;
         if !answer.ends_with(b"\n") {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -97,7 +115,14 @@ pub(super) async fn request(
 struct Socket(std::path::PathBuf);
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _result = std::fs::remove_file(&self.0);
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            shepr_platform::structured_log!(
+                WARN, event = remote.prompt_socket, outcome = Error, error_kind = ?error.kind(),
+                "could not remove the SSH prompt socket"
+            );
+        }
     }
 }
 
@@ -118,7 +143,11 @@ async fn authenticate(
     let paths = paths.clone();
     let target = target.clone();
     run_login(title, updates, move || {
-        shepr_remote::window_authentication_command(&paths, &target, &std::env::current_exe()?)
+        shepr_remote::window_authentication_command(
+            &paths,
+            &target,
+            &shepr_platform::launch_executable()?,
+        )
     })
     .await
 }
@@ -142,6 +171,7 @@ async fn run_login(
             return Ok(false);
         }
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .enable_io()
             .build()?
             .block_on(serve_login(login, questions))
@@ -201,8 +231,21 @@ async fn serve_login(
         result = forward_questions(listener, &questions) => result,
     };
     // Reap before releasing the managed config and the prompt socket.
-    let _result = child.kill().await;
+    if let Err(error) = child.kill().await {
+        shepr_platform::structured_log!(
+            WARN, event = remote.login, outcome = Error, error_kind = ?error.kind(),
+            "could not terminate the SSH login"
+        );
+    }
     result
+}
+
+async fn read_prompt(
+    link: &mut (impl tokio::io::AsyncRead + Unpin),
+    prompt: &mut Vec<u8>,
+) -> io::Result<()> {
+    tokio::time::timeout(TRANSFER, link.take(MESSAGE as u64 + 1).read_to_end(prompt)).await??;
+    check_size(prompt.len())
 }
 
 async fn forward_questions(
@@ -212,7 +255,7 @@ async fn forward_questions(
     loop {
         let (mut link, _) = listener.accept().await?;
         let mut prompt = Vec::new();
-        link.read_to_end(&mut prompt).await?;
+        read_prompt(&mut link, &mut prompt).await?;
         let (reply, answer) = oneshot::channel();
         if questions
             .send((String::from_utf8_lossy(&prompt).into_owned(), reply))
@@ -223,8 +266,12 @@ async fn forward_questions(
         let Ok(answer) = answer.await else {
             return Ok(false);
         };
-        link.write_all(answer.as_bytes()).await?;
-        link.write_all(b"\n").await?;
+        check_size(answer.len())?;
+        tokio::time::timeout(TRANSFER, async {
+            link.write_all(answer.as_bytes()).await?;
+            link.write_all(b"\n").await
+        })
+        .await??;
     }
 }
 
@@ -314,7 +361,11 @@ impl Desktop {
                         if let Some(text) = text
                             && !text.contains(char::is_control)
                         {
-                            this.secret.push_str(&text);
+                            if check_size(this.secret.len().saturating_add(text.len())).is_err() {
+                                this.answer(&prompt, false);
+                            } else {
+                                this.secret.push_str(&text);
+                            }
                         }
                     }
                     _ => {}
@@ -397,6 +448,32 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn partial_prompt_can_be_cancelled_before_eof() {
+        let (mut writer, mut reader) = tokio::io::duplex(8);
+        writer.write_all(b"part").await.expect("prefix");
+        let mut bytes = Vec::new();
+        tokio::select! {
+            biased;
+            result = read_prompt(&mut reader, &mut bytes) => panic!("early result: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(bytes, b"part");
+        drop(reader);
+        assert!(writer.write_all(b"more").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn prompt_reads_stop_at_the_first_excess_byte() {
+        for size in [1, MESSAGE, MESSAGE + 10] {
+            let input = vec![b'x'; size];
+            let mut prompt = Vec::new();
+            let result = read_prompt(&mut input.as_slice(), &mut prompt).await;
+            assert_eq!(result.is_ok(), size <= MESSAGE);
+            assert_eq!(prompt.len(), size.min(MESSAGE + 1));
+        }
+    }
 
     #[test]
     fn only_the_current_prompt_can_take_one_answer() {

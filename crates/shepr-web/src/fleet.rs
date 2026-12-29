@@ -188,6 +188,22 @@ fn error(view: u64, message: &str) -> Value {
     json!({"type":"fleet","op":"error","view":view,"error":message})
 }
 
+pub(crate) const NAMED_KEYS: &[(&str, Key)] = &[
+    ("Enter", Key::Enter),
+    ("Escape", Key::Esc),
+    ("Backspace", Key::Backspace),
+    ("Tab", Key::Tab),
+    ("ArrowLeft", Key::Left),
+    ("ArrowRight", Key::Right),
+    ("ArrowUp", Key::Up),
+    ("ArrowDown", Key::Down),
+    ("Delete", Key::Delete),
+    ("Home", Key::Home),
+    ("End", Key::End),
+    ("PageUp", Key::PageUp),
+    ("PageDown", Key::PageDown),
+];
+
 fn input(msg: &Value) -> Option<Input> {
     match msg["kind"].as_str()? {
         "paste" | "dictation" => {
@@ -202,21 +218,10 @@ fn input(msg: &Value) -> Option<Input> {
             }
         }
         "key" => {
-            let code = match msg["key"].as_str()? {
-                "Enter" => Key::Enter,
-                "Escape" => Key::Esc,
-                "Backspace" => Key::Backspace,
-                "Tab" => Key::Tab,
-                "ArrowLeft" => Key::Left,
-                "ArrowRight" => Key::Right,
-                "ArrowUp" => Key::Up,
-                "ArrowDown" => Key::Down,
-                "Delete" => Key::Delete,
-                "Home" => Key::Home,
-                "End" => Key::End,
-                "PageUp" => Key::PageUp,
-                "PageDown" => Key::PageDown,
-                key => {
+            let key = msg["key"].as_str()?;
+            let code = match NAMED_KEYS.iter().find(|(name, _)| *name == key) {
+                Some((_, code)) => code.clone(),
+                None => {
                     let mut chars = key.chars();
                     let c = chars.next()?;
                     if chars.next().is_some() || c.is_control() {
@@ -279,14 +284,40 @@ fn names(
     session.names(&target, query).then_some(())
 }
 
+fn correction(id: u64, view: Option<u64>, text: Option<&str>) -> Value {
+    let op = if view.is_some() {
+        "pane-names"
+    } else {
+        "names"
+    };
+    json!({"type":"fleet","op":op,"id":id,"view":view,"text":text})
+}
+
+pub(crate) fn miss(msg: &Value) -> Value {
+    correction(
+        msg["id"].as_u64().unwrap_or_default(),
+        msg["view"].as_u64(),
+        None,
+    )
+}
+
 #[derive(Default)]
 struct Browser {
     view: Option<View>,
     sequence: u64,
-    lookup: Option<(u64, u64, Option<u64>)>,
+    lookups: [Option<(u64, u64, Option<u64>)>; 2],
 }
 
 impl Browser {
+    fn finish(&mut self, sequence: u64) -> Option<(u64, Option<u64>)> {
+        let slot = self
+            .lookups
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|(n, ..)| n == sequence))?;
+        let (_, id, view) = slot.take()?;
+        Some((id, view))
+    }
+
     fn close(&mut self, session: &mut WindowSession) {
         if let Some(v) = self.view.take() {
             for (id, _) in v.pending {
@@ -303,8 +334,14 @@ impl Browser {
         let id = msg["view"].as_u64().unwrap_or_default();
         match op {
             "names" => {
-                names(session, self.view.as_ref(), msg, self.sequence)?;
-                self.lookup = Some((self.sequence, msg["id"].as_u64()?, msg["view"].as_u64()));
+                let id = msg["id"].as_u64()?;
+                let view = msg["view"].as_u64();
+                let slot = &mut self.lookups[usize::from(view.is_some())];
+                *slot = None;
+                if names(session, self.view.as_ref(), msg, self.sequence).is_none() {
+                    return Some(miss(msg));
+                }
+                *slot = Some((self.sequence, id, view));
                 return None;
             }
             "open" => {
@@ -389,13 +426,17 @@ pub(crate) async fn run(
         Ok(session) => session,
         Err(error) => {
             // Keep the command receiver alive for this socket. Master can
-            // still run and name lookups fall back on their usual deadline.
+            // still run and name lookups receive an immediate miss.
             drop(accounts);
             let failure = json!({
                 "type":"fleet", "op":"unavailable", "error":format!("Fleet unavailable. {error}")
             });
             if tx.send(failure).await.is_ok() {
-                while rx.recv().await.is_some() {}
+                while let Some(msg) = rx.recv().await {
+                    if msg["op"] == "names" && tx.send(miss(&msg)).await.is_err() {
+                        break;
+                    }
+                }
             }
             return Ok(());
         }
@@ -443,19 +484,24 @@ pub(crate) async fn run(
                             browser.close(&mut session);
                             messages.push(message);
                         },
-                        // The page delivers the words as heard on its own deadline.
-                        CommandKind::Names if browser.lookup.is_some_and(|(n,..)|n==id) => browser.lookup=None,
+                        CommandKind::Names => {
+                            if let Some((id,view)) = browser.finish(id) {
+                                messages.push(correction(id,view,None));
+                            }
+                        }
                         _ => {}
                     }
                 }
-                for answer in update.names{
-                    if let Some((n,id,view))=browser.lookup && answer.id==n && let names::ResultData::Match{original,..}=&answer.result {
-                        browser.lookup=None;
-                        let heard=original.clone();
-                        // Without a pane the words go to Master.
-                        let text=names::corrected(&heard,answer.result,view.is_none()).map_or(heard,|(text,_)|text);
-                        let op=if view.is_some(){"pane-names"}else{"names"};
-                        messages.push(json!({"type":"fleet","op":op,"id":id,"view":view,"text":text}));
+                for answer in update.names {
+                    if let Some((id,view)) = browser.finish(answer.id) {
+                        let text = match &answer.result {
+                            names::ResultData::Match { original, .. } => {
+                                let heard = original.clone();
+                                names::corrected(&heard,answer.result,view.is_none()).map(|(text,_)|text)
+                            }
+                            _ => None,
+                        };
+                        messages.push(correction(id,view,text.as_deref()));
                     }
                 }
                 for answer in update.observed {
@@ -479,6 +525,18 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_name_answers_settle_once() {
+        let mut browser = Browser {
+            lookups: [Some((3, 1, None)), Some((4, 1, Some(9)))],
+            ..Browser::default()
+        };
+        assert_eq!(browser.finish(2), None);
+        assert_eq!(browser.finish(4), Some((1, Some(9))));
+        assert_eq!(browser.finish(4), None);
+        assert_eq!(browser.finish(3), Some((1, None)));
+    }
 
     #[test]
     fn following_requires_the_original_start_or_existing_agent() {

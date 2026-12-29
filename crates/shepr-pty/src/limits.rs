@@ -25,8 +25,8 @@ pub(crate) const LAUNCH_STATUS_RECORD_BYTES: usize = 16;
 pub(crate) const LAUNCH_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a status connection that arrived before its launch registered
-/// waits for that registration. The server registers right after the fork, so
-/// one that waits this long belongs to no launch.
+/// waits without a reservation. A reserved launch keeps its channel until
+/// the parent registers the pid or withdraws the ticket.
 pub(crate) const LAUNCH_PARKED_CONNECTION_TTL: std::time::Duration =
     std::time::Duration::from_secs(30);
 

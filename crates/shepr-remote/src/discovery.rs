@@ -411,22 +411,29 @@ fn remote_client_status_failure(output: &Output) -> io::Error {
 pub(crate) fn parse_client_status_json(
     status: &str,
 ) -> Option<shepr_api::schema::ClientStatusJson> {
-    json_records::<shepr_api::schema::ClientStatusJson>(status)
-        .find(|status| status.identity.is_some())
+    single_matching_record(status, |status: &shepr_api::schema::ClientStatusJson| {
+        status.identity.is_some()
+    })
 }
 
-/// Status commands emit one JSON record; shell startup or exit noise may surround it.
-pub(crate) fn last_json_record<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<T> {
-    json_records(stdout).next()
+/// The one record of the expected type in a command's output. Login banners never
+/// reach it: the capture keeps only what follows the output marker. Any other line
+/// comes from a wrapper around the executable and does not make a working machine
+/// unreachable. Two records of the type are ambiguous.
+pub(crate) fn single_json_record<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<T> {
+    single_matching_record(stdout, |_| true)
 }
 
-fn json_records<'a, T: serde::de::DeserializeOwned + 'a>(
-    stdout: &'a str,
-) -> impl Iterator<Item = T> + 'a {
-    stdout
+fn single_matching_record<T: serde::de::DeserializeOwned>(
+    stdout: &str,
+    accept: impl Fn(&T) -> bool,
+) -> Option<T> {
+    let mut records = stdout
         .lines()
-        .rev()
         .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(accept);
+    let record = records.next()?;
+    records.next().is_none().then_some(record)
 }
 
 /// A vanished executable is distinct from a status command that ran and failed.

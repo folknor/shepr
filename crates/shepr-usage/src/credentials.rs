@@ -152,18 +152,14 @@ pub(crate) fn parse(provider: Provider, bytes: &[u8]) -> Result<ParsedCredential
     })
 }
 
-fn text(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
+pub(crate) fn text(value: &Value, key: &str) -> Option<String> {
+    scalar_text(value.get(key))
 }
 
 fn scalar_text(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
+        .filter(|text| !text.trim().is_empty())
         .map(str::to_owned)
 }
 
@@ -207,6 +203,7 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
         .map_or_else(Vec::new, |scopes| {
             scopes.iter().filter_map(Value::as_str).collect()
         });
+    // Preserve the unknown-scope fallback when no string scopes are recorded.
     // A file without profile scope cannot supply our profile lookup.
     // It may still be a current login for inference.
     if !scopes.is_empty() && !scopes.contains(&"user:profile") {
@@ -230,6 +227,7 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
 const OPENAI_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 
 fn parse_codex(file: CodexFile) -> ParsedCredentials {
+    // Unknown modes and absent routing flags retain the saved login defaults.
     let auth_mode = scalar_text(file.auth_mode.as_ref());
     let (access_token, id_token, account_id, fedramp) = match file.tokens {
         Some(tokens) => (
@@ -444,6 +442,11 @@ mod tests {
             credential.expires_at,
             Some(UNIX_EPOCH + Duration::from_secs(1_791_378_000))
         );
+    }
+
+    #[test]
+    fn blank_identifiers_are_absent() {
+        assert_eq!(text(&serde_json::json!({"uuid": "   "}), "uuid"), None);
     }
 
     #[test]

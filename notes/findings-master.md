@@ -18,17 +18,31 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## MST-023 - Opening the journal replays it all and keeps growing indexes
+
+Record scanning and appends are now bounded. What remains: opening replays the
+whole journal and keeps indexes that grow with it, and a record is serialized in
+full before its size is checked. `shepr-server` Master history.
+
+## MST-032 - Reports and older faults still share one text for all readers
+
+New call failures keep only fixed reasons or error kinds. What remains: faults
+and reports already in the journal have no separate wording for the model, there
+is no structured diagnostic beside the operator's text, and not every phase of a
+call has a reason of its own. `shepr-server` Master.
+
+## MST-049 - A failed exec of Claude still reads as an unsuccessful exit
+
+The private launcher now reports its startup failures before the digest. What
+remains: an exec that fails after the ready byte still appears as an ordinary
+unsuccessful exit, and no test drives the launcher as a process.
+`crates/shepr-server/src/claude.rs` and Master's process module.
+
 ## MST-008 - A deploy recheck cannot see changed uncommitted work
 
 The recheck before a deploy (shepr-server/src/app/master/deploy.rs) compares
 `HEAD`, the dirty flag and the behind count, so uncommitted work that changed
 after the approval passes. docs/drive.md states what is compared.
-
-## MST-015 - Host ownership is gated on hostname alone while clients also need the label
-
-**Hygiene hunt, master-server.**
-
-* mod.rs owns_master and app/mod.rs App construction gate solely on the kernel short hostname, ASCII case insensitive. docs/config.md under session says the machine label must also match. routes.rs current takes whatever local label validated client config supplies. The JSON socket can have a working Master under a different label even if a window cannot find it. Keep the short hostname gate and document the separate client routing requirement. Test a matching hostname with a different local label and the converse. Schema HOST is shared, but process.rs INSTRUCTIONS spells speilegg several times, including for layout, and embeds example labels. Use HOST to render the factual clauses and check the examples separately. The multi-client routing requirement makes some documentation repetition necessary.
 
 ## MST-016 - The whole client config is reloaded and validated before every call
 
@@ -59,12 +73,6 @@ Specific decisions that deserve owners:
 **Hygiene hunt, master-server.**
 
 * history.rs now samples SystemTime directly for each append. mod.rs request, dispatch and complete sample it separately for expiry and checkpoints. This uses the clock-io-ok escape for policy as well as persisted timestamps. A backward jump postpones expiry, a failed epoch conversion silently disables it and a forward jump can demand a choice early. history::expired already takes time. Pass one wall sample per transition through the worker and reserve actual reads for the adapter. Test clock loss, backward time and exact TTL with a fake clock. Keep wall time for restart. The server clock lint can exclude only that adapter.
-
-## MST-023 - Opening and indexing the journal has no size bound
-
-**Hygiene hunt, master-server.**
-
-* History::open and read use unbounded read_until. The entire log is decoded at open and offsets, times and owner indices grow for the full life of the chat. A giant unterminated tail allocates before repair. Retention is intentional. Bound encoded records before writing and while scanning, use a recoverable paged index beside the journal in Master's profile data, and test a large retained history and torn oversized tail. Directory sync covers creation of conversation.jsonl inside master, but create_private_directory_all does not sync the parent of a newly created master directory. Truncation also has no dedicated sync. If power-loss durability is required, exercise the directory and repair barriers with fault injection.
 
 ## MST-024 - The context byte budget decides authority and does not bound the turn
 
@@ -131,12 +139,6 @@ Keep the dedicated worker, serialized requests and ownership of the journal. Bot
 - Split process.rs into Claude stream exchange, model input and proposal language (including `INSTRUCTIONS` and mod.rs model_input), drive adapter, layout adapter and child setup. Keep the instruction examples close to the accepted grammar. Put reducer tests next to the transitions and keep end-to-end restart and subprocess fixtures at the worker boundary. The current tests.rs includes process, projection, policy, persistence, shutdown and host-routing scenarios in one file.
 
 The model stream needs a smaller state machine too. response maintains local replayed as well as Call.replayed. Call also has refused, finished, compacted and an optional id. exchange sets finished only after process success. complete and dispatch each interpret combinations for recovery versus cancellation. Preserve the exact replay, consistent session ID, end-turn and successful exit requirements. Represent pre-replay refusal, replayed interruption, verified completion and other failure as distinct results with separate live telemetry. Keep the text classifier refused at the provider boundary. Its stderr and result inputs are two sources for one rule.
-
-## MST-032 - Error text mixes operator wording, diagnostics and model input
-
-**Hygiene hunt, master-server.**
-
-* mod.rs advance wraps arbitrary IO errors into permanent Fault text, including their Display strings, while deploy::run replaces every spawn failure with Required tool unavailable. process::execute Project collapses even changed-route errors into a generic advisory. policy::unavailable interpolates raw row errors into an Answer. These histories can enter later model input. Use phase-specific error variants with separate safe operator wording, diagnostic fields and model projection. Keep refusal, unknown delivery and failed observation distinct. Test a missing executable, permission failure, changed mapping, invalid JSON and an error containing private text. I did not find a direct tracing leak of conversation content. Schema opaque Debug and protocol MasterMessage redaction are useful existing gates.
 
 ## MST-033 - One Action type serves as proposal, plan, card and record
 
@@ -328,12 +330,6 @@ Put the 16384-byte order rule and 8192-event Turns bound in shepr-api/src/schema
 **Hygiene hunt, master-server.**
 
 * claude.rs exec searches absolute PATH entries then HOME/.local/bin, drops inspection and exec errors, and uses ambient current_dir. The latter is required after pane chdir. helper assumes /bin/sh, valid HOME, 4 seconds and 32 to 4096 printable token bytes. The static ChildBudget of one is shared across meter calls in a process, not keyed by directory despite the comment. Launcher processes each have their own budget. Inject program lookup and helper runner at the boundary, document the actual scope, test noexec, missing shell and concurrent readers. Explicit environment credentials bypass helper output checks by design. Never include token or helper command text in diagnostics.
-
-## MST-049 - Private launcher failures reach Master as an unexplained exit
-
-**Hygiene hunt, master-server.**
-
-* The private launcher writes a 32-byte digest before checking HelperFailed. Errors before the prefix yield EOF in process::exchange, later failures typically yield Claude exited unsuccessfully. shepr-daemon/src/main.rs prints the safe launcher reason to stderr but exchange uses stderr only to guess resume refusal and ignores the stderr drain result. It reads the prefix before starting the drain. A noisy failing launcher can block there. Use a typed private launch result with digest or safe failure code and drain stderr concurrently. Test missing Claude, helper failure, malformed prefix and noisy exit. Keep the actual digest private. The warm-child comment in claude.rs is stale for this path, since process::claude calls prepare on each step. The digest handoff itself is live.
 
 ## MST-050 - One output constant governs several unrelated protocols
 

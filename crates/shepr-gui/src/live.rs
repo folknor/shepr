@@ -137,9 +137,8 @@ impl Files {
                 io::Error::new(
                     error.kind(),
                     format!(
-                        "Undo blocked by {}: {error}. Retry or repair the file. To discard it, \
-                         move it aside and shift all older backups up one slot.",
-                        path.display()
+                        "Undo blocked by {error}. Retry or repair the file. To discard it, \
+                         move it aside and shift all older backups up one slot."
                     ),
                 )
             };
@@ -153,7 +152,12 @@ impl Files {
                             .replace("layout.lua:", &format!("{slot}:"));
                         skipped.push(format!("Skipped {slot} ({message})"));
                     }
-                    Err(error) => return Err(blocked(error)),
+                    Err(error) => {
+                        return Err(blocked(io::Error::new(
+                            error.kind(),
+                            format!("{}: {error}", path.display()),
+                        )));
+                    }
                 },
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     skipped.push(format!("Skipped {slot} ({error})"));
@@ -837,7 +841,7 @@ mod tests {
         fs::create_dir(root.join("previous.lua")).expect("directory");
         fs::write(root.join("undo-1.lua"), "older").expect("older");
         let error = files.find_backup(|_| Ok(())).expect_err("blocked");
-        assert!(error.to_string().contains("previous.lua"));
+        assert_eq!(error.to_string().matches("previous.lua").count(), 1);
         assert!(error.to_string().contains("move it aside"));
     }
 

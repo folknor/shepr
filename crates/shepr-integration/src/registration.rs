@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use super::command::hook_command;
+use super::command::directory_command;
 use super::config_edit::{
     ensure_command_hook, ensure_direct_command_hook, ensure_flat_command_hook,
     ensure_simple_command_hook,
@@ -179,7 +179,8 @@ impl JsonShape {
                 continue;
             }
             let action = hook.action.map(shepr_agent::IntegrationHookAction::as_str);
-            let command = hook_command(target, action);
+            let directory = super::env::CommandDirectory::new(target)?;
+            let command = directory_command(&directory, action);
             let matcher = match (policy.matcher_source, hook.event) {
                 (MatcherSource::ClaudeSessionStartPolicy, "SessionStart") => {
                     claude_matcher.as_deref()

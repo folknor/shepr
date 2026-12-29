@@ -321,6 +321,13 @@ async function step(spec) {
                 client.receive(off);
                 if (take.textContent !== "Release") throw Error("Stale release");
                 const editor = root.querySelector("textarea");
+                const screen = root.querySelector(".fleet-screen");
+                for (const key of ["F7", "Dead", "Enter", "Delete", "Backspace", "𐐀"]) {
+                    const event = new KeyboardEvent("keydown", {key, cancelable:true});
+                    screen.dispatchEvent(event);
+                    if (event.defaultPrevented !== !["F7", "Dead"].includes(key)) throw Error(key);
+                }
+                for (const msg of sent.slice()) if (msg.op === "input") client.receive(msg);
                 editor.value = "words";
                 editor.oninput();
                 sent.length = 0;
@@ -332,6 +339,8 @@ async function step(spec) {
                 client.receive({...sent[0]});
                 const order = sent.map(msg => msg.key ?? msg.kind).join();
                 if (order !== "paste,Enter,Tab") throw Error("Wrong input order: " + order);
+                for (let i = 0; i < 100; i++) tap("Tab");
+                if (sent.length !== 21) throw Error("Pane input exceeded capacity");
                 client.offline();
                 if (!root.textContent.includes("delivery unknown") || !root.querySelector(".fleet-pane").hidden ||
                     root.querySelector(".fleet-row")) throw Error("Offline pane still live or pending keys lost");
@@ -348,6 +357,16 @@ async function step(spec) {
                 client.receive({op:"text", runtime:"2", view:sent.at(-1).view, text:"replacement"});
                 if (editor.value || !document.getElementById("pane-review").textContent.includes("old runtime words"))
                     throw Error("Replacement inherited or lost the draft");
+                for (let i = 0; i < 25; i++) {
+                    editor.value = "retained words " + i;
+                    editor.oninput();
+                    [...root.querySelectorAll("button")].find(b => b.textContent === "Back").click();
+                    client.receive({op:"list", machines:[{label:"host", boot:"boot", panes:[{id:"w2:p"+(i+2)}]}]});
+                    root.querySelector(".fleet-row").click();
+                    client.receive({op:"text", runtime:"1", view:sent.at(-1).view, text:"ready"});
+                }
+                if (!document.getElementById("pane-review").textContent.includes("retained words 0"))
+                    throw Error("Displaced draft missing");
                 const original = window.setTimeout;
                 try {
                     let expire;

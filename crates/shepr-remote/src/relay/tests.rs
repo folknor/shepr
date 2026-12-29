@@ -49,7 +49,7 @@ impl Bridge {
         let listener = UnixListener::bind(&path).expect("test precondition");
         listener.set_nonblocking(true).expect("test precondition");
         let mut command = shepr_test_support::command_in_scratch(
-            std::env::current_exe().expect("test precondition"),
+            shepr_platform::launch_executable().expect("test precondition"),
             "bridge-child",
         );
         command

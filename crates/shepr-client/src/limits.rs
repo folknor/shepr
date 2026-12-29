@@ -143,10 +143,6 @@ pub(crate) const EXPIRED_TIMER_EVENT_ALLOWANCE: usize = 2 * CLIENT_EVENT_QUEUE_C
 ///
 /// A brief drain window gives cooperative tasks time to finish without stalling exit.
 pub(crate) const CLIENT_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
-/// Bound SSH helper cleanup while the client is exiting.
-///
-/// The timeout allows ordinary helper teardown but keeps exit bounded.
-pub(crate) const SSH_RESOURCE_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 
 // Endpoint writes: frame and flush deadlines and the writer's queue.
 
@@ -176,6 +172,10 @@ pub(crate) const MAX_BATCH_BYTES: usize = 64 * 1024;
 /// Maximum endpoint writer backlog, leaving room for frames already in flight
 /// while bounding queued memory.
 pub(crate) const MAX_QUEUED_BYTES: usize = 2 * shepr_protocol::MAX_FRAME_SIZE;
+/// Maximum pane input waiting behind commands of one endpoint. It all reaches the
+/// writer at once when the command is sent, so half that queue stays free. Past it
+/// the connection is given up, as when the writer's own queue is full.
+pub(crate) const MAX_DELAYED_INPUT_BYTES: usize = MAX_QUEUED_BYTES / 2;
 
 // The endpoint handshake, requests and machine moves.
 

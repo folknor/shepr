@@ -718,6 +718,7 @@ impl Desktop {
                             },
                             single_line(&text)
                         ),
+                        Ok(Outcome::Refused) => "Trial could not start. Try again.".into(),
                         Ok(Outcome::NoSpeech) => "No speech".into(),
                         _ => "Trial stopped. Check microphone and model.".into(),
                     };

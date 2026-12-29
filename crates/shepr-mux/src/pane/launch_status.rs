@@ -51,7 +51,7 @@ use tokio::sync::{oneshot, watch};
 use super::exit_arbiter::{PaneExitArbiter, RecordedEnding};
 use super::teardown::ChildLiveness;
 use crate::events::EventSender;
-use crate::limits::{LAUNCH_SETTLE_AFTER_PANE_END, LAUNCH_STATUS_AFTER_EXIT};
+use crate::limits::{LAUNCH_ROUTE_TIMEOUT, LAUNCH_SETTLE_AFTER_PANE_END, LAUNCH_STATUS_AFTER_EXIT};
 use crate::terminal::PaneStartFailure;
 use shepr_core::layout::PaneId;
 
@@ -140,6 +140,7 @@ pub(super) fn spawn(
             &program,
             &child_liveness,
             failure_probe,
+            LAUNCH_ROUTE_TIMEOUT,
         );
         coordinate(
             Coordinator {
@@ -274,6 +275,7 @@ async fn settle(
     program: &Path,
     child_liveness: &ChildLiveness,
     failure_probe: impl Fn() -> Option<std::io::Error> + Send + Sync + 'static,
+    route_timeout: std::time::Duration,
 ) -> LaunchOutcome {
     let mut wait_completion = child_liveness.wait_completion();
     // The child watcher owns the one exit wait and publishes its completion
@@ -294,9 +296,21 @@ async fn settle(
         })
     };
     let channel = tokio::select! {
+        // Prefer an already delivered channel if the coordinator itself
+        // was suspended past the handshake deadline.
+        biased;
         channel = &mut channel => match channel {
             Ok(channel) => channel,
             Err(_) => return status_unavailable(delivery_lost(), child_liveness),
+        },
+        () = tokio::time::sleep(route_timeout) => {
+            return status_unavailable(
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "pane launch status handshake timed out",
+                ),
+                child_liveness,
+            );
         },
         () = child_exited => {
             // A child that connected before it exited is already queued at
@@ -567,6 +581,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_hello_fails_even_while_sender_and_child_are_live() {
+        let (_sleeping, child_liveness) = sleeping_child();
+        let (_sender, channel) = oneshot::channel();
+        let outcome = settle(
+            channel,
+            Vec::new(),
+            Path::new("shell"),
+            &child_liveness,
+            || None,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let LaunchOutcome::StatusUnavailable(error) = outcome else {
+            panic!("expected handshake failure");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
     async fn lost_listener_delivery_fails_a_still_live_child() {
         let (_sleeping, child_liveness) = sleeping_child();
         let (sender, channel) = oneshot::channel();
@@ -578,6 +611,7 @@ mod tests {
             Path::new("shell"),
             &child_liveness,
             || Some(std::io::Error::from_raw_os_error(libc::EBADF)),
+            LAUNCH_ROUTE_TIMEOUT,
         )
         .await;
 

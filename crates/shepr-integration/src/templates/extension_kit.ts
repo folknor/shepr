@@ -85,14 +85,8 @@ type QueuedState = {
 const STATE = @STATES_JS@;
 
 @SEQ_UNITS_NOTE@
-let reportSeq = Date.now() * 1000;
 let currentAgentSessionId: string | undefined;
 let currentAgentSessionPath: string | undefined;
-
-function nextReportSeq(): number {
-  reportSeq += 1;
-  return reportSeq;
-}
 
 function isAbsoluteSessionPath(file: unknown): file is string {
   return typeof file === "string" && path.posix.isAbsolute(file);

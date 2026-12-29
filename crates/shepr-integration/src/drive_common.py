@@ -35,6 +35,14 @@ def encoded(request):
     return (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8", "replace")
 
 
+def unique(pairs):
+    # A repeated key makes the answer ambiguous, as in the Rust API client.
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return value
+
+
 def observe(request_id, params):
     request = dict(id=request_id, method="drive.observe", params=params)
     # Keep the offer and evidence even when JSON escaping expands a reply.
@@ -57,5 +65,5 @@ def observe(request_id, params):
         with api.makefile("rb") as stream:
             line = stream.readline(4096)
         expected = {"id": request_id, "result": {"type": "ok"}}
-        if not line.endswith(b"\n") or json.loads(line) != expected:
+        if not line.endswith(b"\n") or json.loads(line, object_pairs_hook=unique) != expected:
             raise ValueError("observation was not acknowledged")

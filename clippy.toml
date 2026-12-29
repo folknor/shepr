@@ -44,6 +44,10 @@ disallowed-methods = [
   # Panic containment has one owner per containment contract; each owner
   # carries a scoped expect saying what a caught panic becomes.
   { path = "std::panic::catch_unwind", reason = "contain panics only at a named owner that says what a caught panic becomes; expect there" },
+  # An install replaces the running binary, and Linux then reports a path
+  # nothing can execute. Test support sits below the resolver's crate and reads
+  # only its own test executable.
+  { path = "std::env::current_exe", reason = "use shepr_platform::launch_executable, which follows a replaced binary; expect only there and in test support" },
   # A child inherits the parent's working directory unless told otherwise, and
   # the server daemon runs in the home directory. Only std's builder: clap's
   # `Command::new` is a different path and is not caught.

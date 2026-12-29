@@ -689,7 +689,7 @@ fn remote_path_discovery_ignores_empty_output() {
 }
 
 #[test]
-fn parse_client_status_json_reads_last_json_record() {
+fn parse_client_status_json_reads_single_json_record() {
     let status = parse_client_status_json(
         "wrapper output\n{\"version\":\"0.8.0\",\"build_id\":\"0123456789abcdef\"}\n{\"wrapper\":true}\n",
     )
@@ -860,8 +860,16 @@ fn candidates_stop_at_the_bound_the_operator_budgets_cover() {
 }
 
 #[test]
-fn json_records_skip_noise_and_choose_the_last_matching_record() {
+fn only_two_records_of_the_expected_type_are_ambiguous() {
     let stdout = "banner\n[1]\nnoise\n[2]\ntrailer\n";
-    assert_eq!(last_json_record::<Vec<u32>>(stdout), Some(vec![2]));
-    assert_eq!(last_json_record::<Vec<u32>>("noise"), None);
+    assert_eq!(single_json_record::<Vec<u32>>(stdout), None);
+    assert_eq!(
+        single_json_record::<Vec<u32>>("{\"note\":1}\n[1]\n[2"),
+        Some(vec![1])
+    );
+    assert_eq!(
+        single_json_record::<Vec<u32>>("banner\n[1]\nnoise"),
+        Some(vec![1])
+    );
+    assert_eq!(single_json_record::<Vec<u32>>("noise"), None);
 }

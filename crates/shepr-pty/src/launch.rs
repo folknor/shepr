@@ -404,6 +404,9 @@ struct Parked {
 
 #[derive(Default)]
 struct Routes {
+    // A parent suspended between fork and pid registration still owns
+    // its early connection. Only unclaimed peers age out.
+    reserved: std::collections::HashSet<u64>,
     waiting: HashMap<u64, Waiting>,
     parked: HashMap<(u64, u32), Parked>,
     /// Tickets whose launch withdrew before its child's connection was
@@ -415,7 +418,8 @@ struct Routes {
 impl Routes {
     fn prune(&mut self, now: Instant, ttl: Duration) {
         let live = |at: Instant| now.saturating_duration_since(at) < ttl;
-        self.parked.retain(|_, parked| live(parked.at));
+        self.parked
+            .retain(|(ticket, _), parked| self.reserved.contains(ticket) || live(parked.at));
         self.retired.retain(|_, at| live(*at));
     }
 
@@ -424,6 +428,7 @@ impl Routes {
             // Dropping delivery wakes a launch racing the listener's failure.
             return None;
         }
+        self.reserved.remove(&ticket);
         let matching = self.parked.remove(&(ticket, waiting.pid.get()));
         self.parked.retain(|(parked_ticket, pid), _| {
             let keep = *parked_ticket != ticket;
@@ -476,6 +481,7 @@ impl Routes {
     }
 
     fn retire(&mut self, ticket: u64, now: Instant) {
+        self.reserved.remove(&ticket);
         self.parked
             .retain(|(parked_ticket, _), _| *parked_ticket != ticket);
         if self.waiting.remove(&ticket).is_some() {
@@ -664,20 +670,24 @@ impl LaunchService {
         (&self.address, self.address_len)
     }
 
-    pub(crate) fn next_ticket(&self) -> u64 {
-        self.next_ticket
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn reserve(&'static self) -> Registration {
+        let ticket = self
+            .next_ticket
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock_auxiliary(&self.router.routes).reserved.insert(ticket);
+        Registration {
+            service: self,
+            ticket,
+        }
     }
 
-    /// Hands launch `ticket`'s channel to `deliver` once child `pid` has
-    /// connected (at once if it already has). The guard withdraws the
-    /// registration when dropped.
     pub(crate) fn register(
-        &'static self,
-        ticket: u64,
+        &self,
+        registration: &Registration,
         pid: shepr_platform::Pid,
         deliver: StatusDelivery,
-    ) -> Registration {
+    ) {
+        let ticket = registration.ticket;
         let delivery = {
             let mut routes = lock_auxiliary(&self.router.routes);
             // clock-io-ok: registration ages parked connections at the launch IO boundary.
@@ -686,10 +696,6 @@ impl LaunchService {
         };
         if let Some((deliver, channel)) = delivery {
             deliver(channel);
-        }
-        Registration {
-            service: self,
-            ticket,
         }
     }
 }
@@ -730,19 +736,14 @@ impl Router {
             // clock-io-ok: listener wake ages pending hellos and routing entries.
             let now = Instant::now();
             lock_auxiliary(&self.routes).prune(now, self.timing.parked);
-            pending.retain(|peer| {
-                let live = peer.live(now, self.timing.hello);
-                if !live {
-                    shepr_platform::structured_log!(
-                        WARN,
-                        event = pty.launch_hello,
-                        outcome = Timeout,
-                        pid = peer.pid,
-                        "pane launch status hello timed out"
-                    );
+            // A stalled router may wake after expiry with a hello already
+            // queued. Give it one final nonblocking read before closing.
+            for index in (0..pending.len()).rev() {
+                if !pending[index].live(now, self.timing.hello) {
+                    let peer = pending.swap_remove(index);
+                    self.route_expired(peer);
                 }
-                live
-            });
+            }
             let wait = pending
                 .iter()
                 .map(|peer| {
@@ -830,6 +831,20 @@ impl Router {
         }
     }
 
+    fn route_expired(&self, peer: PendingHello) {
+        if let Ok(Some((ticket, pid))) = accept_hello(&peer.channel, peer.pid) {
+            self.route(ticket, pid, peer.channel);
+        } else {
+            shepr_platform::structured_log!(
+                WARN,
+                event = pty.launch_hello,
+                outcome = Timeout,
+                pid = peer.pid,
+                "pane launch status hello expired without a valid record"
+            );
+        }
+    }
+
     fn fail(&self, error: io::Error) {
         shepr_platform::structured_log!(ERROR, event = pty.launch_listener, outcome = Stopped, %error, "pane launch status listener stopped; launches unavailable");
         lock_auxiliary(&self.routes).fail(error);
@@ -871,7 +886,7 @@ fn poll_hellos(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
 /// so a launch that never connects leaves nothing behind.
 pub struct Registration {
     service: &'static LaunchService,
-    ticket: u64,
+    pub(crate) ticket: u64,
 }
 
 impl Registration {
@@ -1034,6 +1049,28 @@ mod tests {
         routes.route(2, pid(42), child, now);
         routes.prune(now + ttl, ttl);
         assert!(routes.parked.is_empty());
+    }
+
+    #[test]
+    fn queued_hello_survives_expiry_and_delayed_parent() {
+        let router = router();
+        let now = Instant::now();
+        lock_auxiliary(&router.routes).reserved.insert(1);
+        let (channel, peer) = pair();
+        send_record(&peer, &hello_record(1));
+        let pending = PendingHello {
+            channel,
+            pid: 42,
+            at: now,
+        };
+        assert!(!pending.live(now + router.timing.hello, router.timing.hello));
+        router.route_expired(pending);
+        let mut routes = lock_auxiliary(&router.routes);
+        routes.prune(now + router.timing.parked * 2, router.timing.parked);
+        let (waiting, receive) = waiter(42);
+        dispatch(routes.register(1, waiting));
+        receive.try_recv().expect("reserved child delivered");
+        assert!(routes.reserved.is_empty());
     }
 
     #[test]

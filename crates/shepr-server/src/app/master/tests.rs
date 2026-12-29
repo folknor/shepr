@@ -186,8 +186,10 @@ fn partial_list_failure_only_skips_that_machine() {
     ))
     .expect("receipt");
     assert_eq!(s.history.last(), Some(&Event::Running { action: start() }));
+    // The notice names the machine but never repeats its error text.
     assert!(s.history.context().expect("context").iter().any(
-        |e| matches!(e, Event::Advisory { text } if text.contains("offline") && text.contains("away"))
+        |e| matches!(e, Event::Advisory { text } if text.contains("away")
+            && text.contains("The last observation failed") && !text.contains("offline"))
     ));
 }
 
@@ -2624,4 +2626,21 @@ fn history_checks_empty_end_reversed_and_extreme_cursors() {
     assert!(app.history.owners(0, usize::MAX).is_err());
     assert!(app.history.page(usize::MAX, String::new()).is_err());
     assert!(app.history.recent(usize::MAX, 1).is_err());
+}
+
+#[test]
+fn ownership_uses_the_node_name_independently_of_routing() {
+    let host = shepr_platform::HostNames::from_node_name("SPEILEGG.example");
+    assert!(super::owns_master(host.as_ref()));
+    let other = shepr_platform::HostNames::from_node_name("desk");
+    assert!(!super::owns_master(other.as_ref()));
+}
+
+#[test]
+fn arbitrary_diagnostics_have_no_public_reason() {
+    assert!(super::safe_reason(&std::io::Error::other("private-marker")).is_none());
+    assert_eq!(
+        super::safe_reason(&super::failure("Observation failed")),
+        Some("Observation failed")
+    );
 }

@@ -690,7 +690,7 @@ mod tests {
         match BuildProfile::current() {
             BuildProfile::Release => assert_eq!(operator_entrypoint(), "shepr"),
             BuildProfile::Dev => {
-                let executable = std::env::current_exe().expect("test executable path");
+                let executable = shepr_platform::launch_executable().expect("test executable path");
                 assert_eq!(
                     operator_entrypoint(),
                     shepr_core::shell_quote::quote(&executable.to_string_lossy())

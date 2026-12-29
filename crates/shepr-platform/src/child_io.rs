@@ -15,13 +15,6 @@ pub enum ChildExitKind {
     Signalled,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum LimitedRead {
-    Empty,
-    Complete(Vec<u8>),
-    Oversized,
-}
-
 /// Classify an exit status returned by a successful child wait.
 pub fn classify_child_exit(status: &std::process::ExitStatus) -> ChildExitKind {
     use std::os::unix::process::ExitStatusExt;
@@ -150,43 +143,6 @@ impl<R: Read + AsRawFd> Read for DeadlineReader<R> {
 pub fn remaining_until(deadline: Instant, now: Instant) -> Option<Duration> {
     let remaining = deadline.saturating_duration_since(now);
     (!remaining.is_zero()).then_some(remaining)
-}
-
-pub(crate) fn read_limited_reader(
-    mut reader: impl Read,
-    max_bytes: usize,
-) -> std::io::Result<LimitedRead> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0_u8; super::limits::LIMITED_READ_BUFFER_BYTES];
-
-    while bytes.len() < max_bytes {
-        let remaining = max_bytes - bytes.len();
-        let read_len = remaining.min(buffer.len());
-        let bytes_read = match reader.read(&mut buffer[..read_len]) {
-            Ok(bytes_read) => bytes_read,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if bytes_read == 0 {
-            return if bytes.is_empty() {
-                Ok(LimitedRead::Empty)
-            } else {
-                Ok(LimitedRead::Complete(bytes))
-            };
-        }
-        bytes.extend_from_slice(&buffer[..bytes_read]);
-    }
-
-    let mut sentinel = [0_u8; super::limits::LIMITED_READ_OVERFLOW_PROBE_BYTES];
-    loop {
-        return match reader.read(&mut sentinel) {
-            Ok(0) if bytes.is_empty() => Ok(LimitedRead::Empty),
-            Ok(0) => Ok(LimitedRead::Complete(bytes)),
-            Ok(_) => Ok(LimitedRead::Oversized),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => Err(err),
-        };
-    }
 }
 
 pub fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {

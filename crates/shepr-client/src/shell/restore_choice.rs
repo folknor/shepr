@@ -30,7 +30,10 @@ impl ClientShellState {
         {
             return;
         }
-        for request in std::mem::take(&mut outcome.requests) {
+        // A restore choice replaces the request in place, including between two commands.
+        for (actions, request) in outcome.take_runs() {
+            outcome.actions.extend(actions);
+            let Some(request) = request else { break };
             if let ClientShellRequest::Shown(ClientMessage::ClientShellPaneInput {
                 pane_id,
                 events,
@@ -43,7 +46,7 @@ impl ClientShellState {
                 if painted.is_none_or(|hit| hit.restore_buttons.is_none())
                     && current.is_none_or(|pane| pane.restore_buttons.is_none())
                 {
-                    outcome.requests.push(request);
+                    outcome.push_request(request);
                     continue;
                 }
                 let Some(pane) = painted else {
@@ -108,7 +111,7 @@ impl ClientShellState {
                     break;
                 }
             } else {
-                outcome.requests.push(request);
+                outcome.push_request(request);
             }
         }
     }

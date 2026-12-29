@@ -2166,6 +2166,8 @@ mod transition_tests {
                 assert_eq!(record.order_allows(seq, observed), accepted);
             }
             record.transition(HookSourceEvent::ClearSequence);
+            // A restarted reporter can repeat the retained seed in the same millisecond.
+            assert!(record.order_allows(Some(20), clock));
             assert!(record.order_allows(None, later));
         }
     }

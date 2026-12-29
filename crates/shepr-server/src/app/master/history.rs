@@ -1,11 +1,11 @@
 //! One writer under the server data lease. Index offsets, not whole transcripts.
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use shepr_api::schema::master::{Account, Conversation, Event, Page, State};
 
-use crate::limits::MASTER_CONTEXT;
+use crate::limits::{MASTER_CONTEXT, MASTER_RECORD};
 
 pub(super) fn now() -> Option<u64> {
     // clock-io-ok: session expiry must survive server restarts.
@@ -261,9 +261,38 @@ pub(super) struct History {
     pending: Transition,
 }
 
+/// Reads one record. A complete one above the limit is an older build's and is
+/// read whole, so no limit can close the conversation. An unfinished tail
+/// never holds more than the limit, and its caller discards it.
+fn scan(reader: &mut (impl BufRead + Seek), line: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+    line.clear();
+    let size = Read::take(&mut *reader, limit as u64).read_until(b'\n', line)?;
+    if size < limit || line.ends_with(b"\n") {
+        return Ok(size);
+    }
+    let rest = reader.stream_position()?;
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(size);
+        }
+        if bytes.contains(&b'\n') {
+            break;
+        }
+        let count = bytes.len();
+        reader.consume(count);
+    }
+    reader.seek(SeekFrom::Start(rest))?;
+    reader.read_until(b'\n', line)?;
+    Ok(line.len())
+}
+
 impl History {
     pub(super) fn open(directory: &Path) -> io::Result<Self> {
         shepr_platform::create_private_directory_all(directory)?;
+        if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
+            shepr_platform::sync_directory(parent)?;
+        }
         shepr_platform::require_private_directory(directory)
             .map_err(|_| io::Error::other("master directory must be private"))?;
         let path = directory.join("conversation.jsonl");
@@ -279,8 +308,7 @@ impl History {
         let mut line = Vec::new();
         let mut offset = 0;
         loop {
-            line.clear();
-            let size = reader.read_until(b'\n', &mut line)?;
+            let size = scan(&mut reader, &mut line, MASTER_RECORD)?;
             if size == 0 {
                 break;
             }
@@ -436,6 +464,9 @@ impl History {
     }
 
     fn append(&mut self, mut line: Vec<u8>) -> io::Result<u64> {
+        if line.len() >= MASTER_RECORD {
+            return Err(io::Error::other("Master record exceeds the size limit"));
+        }
         line.push(b'\n');
         let offset = self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&line)?;
@@ -446,7 +477,7 @@ impl History {
     fn read(file: &mut File, (offset, index): (u64, usize)) -> io::Result<(Event, usize)> {
         file.seek(SeekFrom::Start(offset))?;
         let mut line = Vec::new();
-        let size = BufReader::new(file).read_until(b'\n', &mut line)?;
+        let size = scan(&mut BufReader::new(file), &mut line, MASTER_RECORD)?;
         let event = serde_json::from_slice::<Record>(&line)?.event(index)?;
         Ok((event, size))
     }
@@ -544,5 +575,24 @@ impl History {
         self.append(serde_json::to_vec(&session)?)?;
         self.thread.checkpoint(session);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_tail_is_bounded_and_a_complete_record_is_read_whole() {
+        let mut line = Vec::new();
+        let mut tail = io::Cursor::new(b"12345678");
+        assert_eq!(scan(&mut tail, &mut line, 4).expect("tail"), 4);
+        assert_eq!(line, b"1234");
+        // A small buffer makes the newline arrive in a later read.
+        let mut rows = BufReader::with_capacity(3, io::Cursor::new(b"12345678\n123\n"));
+        assert_eq!(scan(&mut rows, &mut line, 4).expect("older record"), 9);
+        assert_eq!(line, b"12345678\n");
+        assert_eq!(scan(&mut rows, &mut line, 4).expect("next record"), 4);
+        assert_eq!(line, b"123\n");
     }
 }

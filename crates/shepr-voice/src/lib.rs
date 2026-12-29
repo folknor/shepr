@@ -26,6 +26,7 @@ mod microphone;
 mod models;
 mod phrases;
 mod pulse;
+pub use limits::MAX_RECORDINGS;
 pub use listening::{Command, Event, Listening};
 pub use microphone::{MicrophoneStep, capture_devices};
 pub use models::*;
@@ -92,6 +93,7 @@ pub enum Progress {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Outcome {
+    Refused,
     Cancelled,
     NoSpeech,
     Text(String),
