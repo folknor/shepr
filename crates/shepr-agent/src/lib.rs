@@ -297,6 +297,9 @@ impl HookSessionPolicy {
     // supervisor's own, so a `fork` that reaches this policy came from the
     // pane's own process. Panes scrub both variables, so a server started
     // from inside a background session does not silence its panes' hooks.
+    // A nested `claude -p --resume` reports `resume` and would replace the
+    // pane's session too. The hook asset reports nothing for one hrafnar runs
+    // (`HRAFNAR_WORKER_RUN`). One started any other way is not recognised.
     const CLAUDE: Self = Self {
         replacement_starts: &[
             resume::AgentSessionStartSource::Resume,

@@ -150,7 +150,9 @@ against: do not add machinery for them or file their absence as a gap.
 
 A release server installs or updates hooks at launch in the config of every
 agent present on its host. They report state and session ids, each under its own
-`shepr:<agent>` source; any other source is refused. Dev servers install none
+`shepr:<agent>` source; any other source is refused. Both Claude hooks do
+nothing when `HRAFNAR_WORKER_RUN` is nonempty: hrafnar sets it on every harness
+run, and a worker is never its pane's agent. Dev servers install none
 and rely on screen detection, so dev panes have no reported session ids,
 hook-only states or agent resume. Drive uses inline Python for
 Claude Stop (process-local in dev) and Codex notify (both profiles). Only the

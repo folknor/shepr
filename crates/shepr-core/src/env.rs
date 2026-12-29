@@ -334,6 +334,10 @@ env_vocabulary! {
         CodexThreadId => "CODEX_THREAD_ID", PaneEnvPolicy::AgentSession,
         /// `OMPCODE`: an outer omp session's marker, removed from panes.
         Ompcode => "OMPCODE", PaneEnvPolicy::AgentSession,
+        /// `HRAFNAR_WORKER_RUN`: marks a harness run by hrafnar, removed from
+        /// panes because the Claude hooks report nothing under it. A server
+        /// started from inside such a run must not silence its panes' agents.
+        HrafnarWorkerRun => "HRAFNAR_WORKER_RUN", PaneEnvPolicy::Scrubbed,
     }
 }
 
@@ -1099,6 +1103,7 @@ mod tests {
                 "CLAUDE_CODE_SESSION_KIND",
                 "CODEX_THREAD_ID",
                 "OMPCODE",
+                "HRAFNAR_WORKER_RUN",
             ]
         );
         let interpreted: Vec<&str> = EnvVar::ALL.iter().copied().map(EnvVar::name).collect();

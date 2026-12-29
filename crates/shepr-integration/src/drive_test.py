@@ -16,7 +16,8 @@ env = dict(os.environ, SHEPR_SOCKET_PATH="api", SHEPR_ENV="1",
            SHEPR_BUILD_PROFILE="release", SHEPR_PANE_ID="w1:p1")
 
 
-for marker in ("CLAUDE_JOB_DIR", "CLAUDE_CODE_SESSION_KIND", "CURSOR_VERSION"):
+for marker in ("CLAUDE_JOB_DIR", "CLAUDE_CODE_SESSION_KIND", "CURSOR_VERSION",
+               "HRAFNAR_WORKER_RUN"):
     env.pop(marker, None)
 
 
@@ -92,7 +93,8 @@ with socket.socket(socket.AF_UNIX) as server:
     transcript = Path("transcript")
     transcript.write_bytes(line(row))
     for marker in ({"CURSOR_VERSION": ""}, {"CURSOR_VERSION": "1"},
-                   {"CLAUDE_JOB_DIR": "job"}, {"SHEPR_BUILD_PROFILE": "dev"},
+                   {"CLAUDE_JOB_DIR": "job"}, {"HRAFNAR_WORKER_RUN": "run"},
+                   {"SHEPR_BUILD_PROFILE": "dev"},
                    {"SHEPR_ENV": ""}, *({"CLAUDE_CODE_SESSION_KIND": kind}
                                         for kind in ("bg", "daemon", "daemon-worker"))):
         excluded(claude, stop, **marker)

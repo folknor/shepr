@@ -2237,14 +2237,17 @@ fn session_hooks_ignore_non_object_payloads_quietly() {
 /// A Claude background session (`/fork`, `/bg`, agent view) or Claude's own
 /// supervisor can carry the pane variables, but is never the pane's process:
 /// the Claude hook reports nothing there, and still reports for any other
-/// session kind.
+/// session kind. The same holds for a worker hrafnar runs inside the pane,
+/// whose `resume` would otherwise replace the session of the pane's agent.
 #[test]
-fn claude_hook_stays_silent_in_background_sessions() {
+fn claude_hook_stays_silent_outside_the_panes_own_agent() {
     let env = IsolatedEnv::new();
     require_python3();
     let base = unique_base(&env);
-    let payload = br#"{"hook_event_name":"SessionStart","session_id":"abc","source":"fork"}"#;
-    let cases: [(&str, &str, bool); 6] = [
+    let payload = br#"{"hook_event_name":"SessionStart","session_id":"abc","source":"resume"}"#;
+    let cases: [(&str, &str, bool); 8] = [
+        ("hrafnar-worker", "HRAFNAR_WORKER_RUN=run", false),
+        ("empty-hrafnar-worker", "HRAFNAR_WORKER_RUN=", true),
         ("job-dir", "CLAUDE_JOB_DIR=/claude/jobs/abc", false),
         ("bg", "CLAUDE_CODE_SESSION_KIND=bg", false),
         ("daemon", "CLAUDE_CODE_SESSION_KIND=daemon", false),
