@@ -186,9 +186,14 @@ impl Desktop {
                         n.cache.push_front((route, id, vocabulary));
                         n.cache.truncate(PROMPTS);
                     }
-                } else if let Some(p) = n.pending.iter_mut().find(|p| p.id == id) {
-                    p.answer = Some(answer.filter(|_| live).unwrap_or(ResultData::Unavailable));
-                    d.drain_matches(cx);
+                } else {
+                    let answer = answer.filter(|_| live).unwrap_or(ResultData::Unavailable);
+                    if let Some(p) = n.pending.iter_mut().find(|p| p.id == id) {
+                        p.answer = Some(answer);
+                        d.drain_matches(cx);
+                    } else if d.voice.panel.matched(id, answer) {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -272,6 +277,29 @@ fn correction(heard: &str, answer: Option<ResultData>, master: bool) -> (String,
                 )
             },
         )
+}
+
+/// What a name trial shows, under the rules of a dictation to Master.
+pub(super) fn report(heard: &str, answer: ResultData) -> String {
+    let ResultData::Match { spans, .. } = &answer else {
+        return format!(
+            "Heard: {heard}\nNames could not be checked in time. Master would get the words as heard."
+        );
+    };
+    let profile = spans.iter().any(|s| s.profile && s.replacement.is_some());
+    let (text, changes) = correction(heard, Some(answer), true);
+    let mut lines = vec![
+        format!("Heard: {heard}"),
+        format!("Master would get: {text}"),
+    ];
+    if changes.is_empty() {
+        lines.push("No names changed.".into());
+    }
+    lines.extend(changes);
+    if profile {
+        lines.push("Profile names stay as spoken. Master checks them itself.".into());
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -362,6 +390,34 @@ mod tests {
             "use write-2"
         );
         assert_eq!(correction(heard, Some(answer), true).0, heard);
+    }
+
+    #[test]
+    fn a_trial_reports_what_master_would_get() {
+        let heard = "open file lib";
+        let answer = |profile, replacement: Option<&str>| ResultData::Match {
+            original: heard.into(),
+            text: replacement.map_or(heard, |_| "open lib.rs").into(),
+            spans: vec![names::Span {
+                start: 5,
+                end: 13,
+                replacement: replacement.map(str::to_owned),
+                profile,
+            }],
+        };
+        assert_eq!(
+            report(heard, answer(false, Some("lib.rs"))),
+            "Heard: open file lib\nMaster would get: open lib.rs\nfile lib -> lib.rs"
+        );
+        let tied = report(heard, answer(false, None));
+        assert!(
+            tied.ends_with("get: open file lib\nNo names changed."),
+            "{tied}"
+        );
+        let kept = report(heard, answer(true, Some("lib.rs")));
+        assert!(kept.contains("get: open file lib\n"), "{kept}");
+        assert!(kept.contains("Profile names stay as spoken"), "{kept}");
+        assert!(report(heard, ResultData::Unavailable).contains("as heard"));
     }
 
     #[test]

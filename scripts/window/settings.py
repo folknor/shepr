@@ -303,6 +303,25 @@ def audio():
             ]),
         ):
             window.main()
+
+        def names(source, dest):
+            seed(source, dest)
+            gui = dest.parent / "state/shepr-dev-client/gui"
+            gui.mkdir(parents=True, exist_ok=True)
+            (gui / "names.json").write_text('[true,[["er","Project"]]]')
+
+        scenario.write_text(f'projects = ["fern", "IKKE-NOK"]\nwav = "{clip}"\n')
+        with (
+            patch.object(window, "binaries", names),
+            patch.object(sys, "argv", [
+                "window.py", "run", "--scenario", str(scenario), *sys.argv[2:],
+                "key:ctrl+shift+e", "until:Body font", "key:d", "click:Names",
+                "click:Try names", "key:Return", "text:Listening privately", "wait:4",
+                "key:Return", "text:er ikke nok -> IKKE-NOK", "still", "shot:names",
+                "key:Escape", "until:Correct names",
+            ]),
+        ):
+            window.main()
         background()
         background("settings")
         background("interrupt")

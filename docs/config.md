@@ -155,6 +155,10 @@ distinguish triggers. The letters æ, ø and å count as ae, oe and aa.
 A saved word that breaks these rules is ignored. Settings names it, and
 the next change to Names saves the list without it.
 Master keeps spoken profile names for the profile check.
+Try names records a private sample between Start trial and Finish trial. It
+shows what was heard, what Master would get and each corrected name. Only
+speilegg's server sees the words, to look up names. Nothing reaches Master
+or a pane, and going back discards the sample.
 The owning server supplies vocabulary and checks final words. Master uses
 speilegg and panes use their own working directory. The window
 waits up to 400 ms for corrections before normal delivery. Ties keep the

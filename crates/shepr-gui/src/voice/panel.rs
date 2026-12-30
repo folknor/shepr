@@ -1,6 +1,7 @@
 use super::*;
 use gpui::{div, rgb};
 use listener::{WHEN, actions, phrases};
+use shepr_protocol::names::{Operation, ResultData};
 use shepr_voice::{Command, stt_files, wake_files};
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -15,6 +16,7 @@ enum Page {
     Trial(usize),
     Devices,
     Names,
+    TryNames,
     Triggers(shepr_protocol::names::Kind),
 }
 #[derive(Clone)]
@@ -48,6 +50,8 @@ pub(super) struct Panel {
     scan_id: u64,
     trial: Option<Arc<Control>>,
     heard: String,
+    /// The heard words of a name trial while their match is out.
+    matching: Option<(u64, String)>,
     devices: Vec<Device>,
 }
 #[derive(Default)]
@@ -61,7 +65,16 @@ impl Panel {
         if let Some(t) = self.trial.take() {
             t.cancel();
         }
+        self.matching = None;
         self.heard.clear();
+    }
+    /// Whether this was the match a name trial still waits for.
+    pub(super) fn matched(&mut self, id: u64, answer: ResultData) -> bool {
+        let Some((_, heard)) = self.matching.take_if(|m| m.0 == id) else {
+            return false;
+        };
+        self.heard = names::report(&heard, answer);
+        true
     }
     fn go(&mut self, page: Page) {
         self.cancel_trial();
@@ -293,6 +306,7 @@ impl Dictation {
                         Item::Go(Page::Triggers(kind)),
                     );
                 }
+                add("Try names", "Try names".into(), Item::Go(Page::TryNames));
                 add(
                     "Restore default triggers",
                     "Restore default triggers".into(),
@@ -339,7 +353,7 @@ impl Dictation {
                 }
             }
             Page::Edit(_) => add("Save phrase", "Save phrase".into(), Item::Save),
-            Page::Trial(_) => add(
+            Page::Trial(_) | Page::TryNames => add(
                 "Record trial",
                 if p.trial.is_some() {
                     "Finish trial"
@@ -385,7 +399,7 @@ impl Desktop {
         if !p.open {
             return false;
         }
-        if matches!(p.page, Page::Triggers(_)) {
+        if matches!(p.page, Page::Triggers(_) | Page::TryNames) {
             p.go(Page::Names);
             return true;
         }
@@ -526,6 +540,11 @@ impl Desktop {
                     })
                     .detach();
                 }
+                if page == Page::TryNames {
+                    // Have the vocabulary ready before the first press.
+                    let route = self.route(&Target::Master(Default::default()));
+                    self.refresh(route.as_ref(), cx);
+                }
                 return;
             }
             Item::SaveWords | Item::Restore | Item::Correct => {
@@ -562,7 +581,7 @@ impl Desktop {
                 return;
             }
             Item::Try => {
-                self.try_phrase(cx);
+                self.record_trial(cx);
                 return;
             }
             Item::Language => {
@@ -645,18 +664,40 @@ impl Desktop {
         }
     }
 
-    fn try_phrase(&mut self, cx: &mut Context<'_, Self>) {
-        let v = &mut self.voice;
-        let Page::Trial(i) = v.panel.page else { return };
-        if let Some(control) = &v.panel.trial {
+    // A phrase trial is judged here. A name trial asks the owning server for
+    // corrections. Neither has a target, so nothing can be delivered.
+    fn record_trial(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(control) = &self.voice.panel.trial {
             control.finish();
-            v.panel.heard = "Checking...".into();
+            self.voice.panel.heard = "Checking...".into();
             return;
         }
-        let Ok(list) = phrases(&v.choices.rows) else {
-            return;
+        let (phrase, control) = match self.voice.panel.page {
+            Page::Trial(i) => {
+                let Ok(list) = phrases(&self.voice.choices.rows) else {
+                    return;
+                };
+                (Some((i, list)), Control::default())
+            }
+            Page::TryNames => {
+                self.voice.panel.matching = None;
+                let Some(route) = self.route(&Target::Master(Default::default())) else {
+                    self.voice.panel.heard = if self.voice.names.enabled {
+                        "Master is not connected, so names cannot be checked."
+                    } else {
+                        "Turn on Correct names first."
+                    }
+                    .into();
+                    return;
+                };
+                // Recognition hears names as it would for Master.
+                let prompt = self.refresh(Some(&route), cx);
+                (None, Control::with_prompt(prompt))
+            }
+            _ => return,
         };
-        let control = Arc::new(Control::default());
+        let v = &mut self.voice;
+        let control = Arc::new(control);
         v.panel.trial = Some(Arc::clone(&control));
         v.panel.heard = "Listening privately. Press again to finish.".into();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -708,15 +749,20 @@ impl Desktop {
                 if p.trial.as_ref().is_some_and(|t| Arc::ptr_eq(t, &control)) {
                     p.trial = None;
                     p.heard = match reply {
-                        Ok(Outcome::Text(text)) => format!(
-                            "{}. Heard {}",
-                            if list.matches(i, &text) {
-                                "Match"
+                        Ok(Outcome::Text(text)) => {
+                            let words = single_line(&text);
+                            if let Some((i, list)) = &phrase {
+                                let matched = list.matches(*i, &text);
+                                let verdict = if matched { "Match" } else { "No match" };
+                                format!("{verdict}. Heard {words}")
+                            } else if words.is_empty() {
+                                "No speech".into()
                             } else {
-                                "No match"
-                            },
-                            single_line(&text)
-                        ),
+                                d.try_names(words, cx);
+                                cx.notify();
+                                return;
+                            }
+                        }
                         Ok(Outcome::Refused) => "Trial could not start. Try again.".into(),
                         Ok(Outcome::NoSpeech) => "No speech".into(),
                         _ => "Trial stopped. Check microphone and model.".into(),
@@ -726,6 +772,19 @@ impl Desktop {
             }));
         })
         .detach();
+    }
+
+    fn try_names(&mut self, heard: String, cx: &mut Context<'_, Self>) {
+        let Some(route) = self.route(&Target::Master(Default::default())) else {
+            self.voice.panel.heard = names::report(&heard, ResultData::Unavailable);
+            return;
+        };
+        let operation = Operation::Match {
+            text: heard.clone(),
+            triggers: self.voice.names.words.clone(),
+        };
+        let id = self.query(route, operation, cx);
+        self.voice.panel.matching = Some((id, heard));
     }
 
     fn speech_button(
@@ -872,6 +931,7 @@ impl Desktop {
             Page::Trial(_) => "Private trial",
             Page::Devices => "Microphone",
             Page::Names => "Name correction",
+            Page::TryNames => "Try names",
             Page::Triggers(_) => "Trigger words",
         };
         if !title.is_empty() {
@@ -918,8 +978,16 @@ impl Desktop {
         if matches!(p.page, Page::Triggers(_)) {
             page = page.child(s.hint().child("Separate words with commas."));
         }
-        if let Page::Trial(i) = p.page {
-            page = page.child(v.choices.rows[i].1.clone()).child(
+        let subject = match p.page {
+            Page::Trial(i) => Some(div().child(v.choices.rows[i].1.clone())),
+            Page::TryNames => Some(
+                s.hint()
+                    .child("Speak as you would to Master. Nothing is sent to Master or a pane."),
+            ),
+            _ => None,
+        };
+        if let Some(subject) = subject {
+            page = page.child(subject).child(
                 div()
                     .id("private-result")
                     .max_h(s.ui(120.))

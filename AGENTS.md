@@ -39,7 +39,8 @@ the words go as heard. A spoken action needs the current setup, scope and
 recording, and never closes, removes, approves or deploys anything. An
 interrupt reaches only the Master turn or working agent that was displayed,
 once, and never moves to another target. A private trial never leaves
-Settings. Only the owning server
+Settings, except that a name trial asks the owning server for corrections.
+Only the owning server
 may append Enter to final pane dictation, with a
 recognised foreground agent, an empty prompt and an idle or queueing state.
 A blocker or missing evidence means paste only. Ordinary paste omits Enter.

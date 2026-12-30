@@ -57,7 +57,8 @@ The window supplies a cached prompt of up to 160 bytes per server connection
 and pane, or speilegg for Master. It refreshes asynchronously.
 An Alt press starts with the prompt of the destination it was pressed on. If
 Shift then redirects it, the recording starts over with the new prompt.
-Trials and phrase checks receive no prompt. Only complete dictation goes to
+Phrase trials and phrase checks receive no prompt. A name trial uses the
+prompt for Master. Only complete dictation and name trials go to
 the owning server for name matching. The window bounds that wait at 400 ms
 and keeps the original on timeout. Normal release and approval checks still apply.
 An exclusive file lock beside speech.json
@@ -68,7 +69,8 @@ window retains its lease during the handover. The GUI checks the setup id,
 recording control and busy context again before handling an action. The alternative
 Listening worker owns one Pulse recording. Use Hold or Try on its command
 channel instead of opening another recording for a key. A trial returns
-only to its private reply channel. Controls identify recordings, and each
+only to its private reply channel. A name trial then queries the server under
+its own request id, outside the queue of finals awaiting delivery. Controls identify recordings, and each
 run owns its event callback. Replace a setup by preparing the candidate
 and switching callbacks at Ready. Retire queued events and cancel the
 previous lifetime. A failed candidate must leave the previous run intact.
