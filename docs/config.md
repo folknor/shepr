@@ -61,6 +61,11 @@ Choose Settings in the sidebar, search Commands for
 Open settings or press Ctrl+Shift+E. Changes take effect immediately. Esc backs
 out of a picker or closes Settings. The Master draft stays in place.
 
+Scale resizes everything in the window, from 50 to 200 percent in steps of
+10. It multiplies the desktop's own scale, and the sizes below still apply on
+top. The open window keeps its size, and the next one opens at the scale. It
+is remembered on this host.
+
 Title (16 px) sets the scale for headings, Body (14 px) for interface
 text including chat and Terminal (15 px) for pane cells. The ranges in
 logical pixels are 11 to 26, 10 to 22 and 9 to 36 respectively. Choose a
@@ -69,8 +74,8 @@ the mouse wheel, or use Up, Down, Page Up and Page Down. Press Enter or
 click a row to choose. Names use Body and each sample uses its own face.
 Terminal offers only fixed-width families. Reset beside a family restores
 the bundled JetBrains Mono. Reset beside a size restores that size alone.
-Use Up and Down to select a role, Left and Right to resize and 0 to reset
-its size. Lua may set chrome sizes explicitly. See `shepr man layout`.
+Use Up and Down to select Scale or a role, Left and Right to resize and 0 to
+reset it. Lua may set chrome sizes explicitly. See `shepr man layout`.
 
 Under Fonts, Vector text switches the whole window from sprites to
 unhinted, grayscale vector outlines. It starts off. GPUI still uses sprites

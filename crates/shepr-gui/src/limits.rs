@@ -66,3 +66,8 @@ pub(crate) const SPEECH_CHORD_SETTLE: Duration = Duration::from_millis(35);
 
 pub(crate) const METER_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const METER_HISTORY: Duration = Duration::from_secs(5);
+
+/// The scale of the whole window in percent, on top of the desktop's own.
+pub(crate) const SCALE: std::ops::RangeInclusive<u16> = 50..=200;
+pub(crate) const SCALE_DEFAULT: u16 = 100;
+pub(crate) const SCALE_STEP: i16 = 10;

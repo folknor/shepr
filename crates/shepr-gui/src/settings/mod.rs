@@ -2,7 +2,12 @@
 //! even when this installation can only show the bundled fallback.
 mod panel;
 
-use crate::{Desktop, terminal::FAMILY, voice::preferences};
+use crate::{
+    Desktop,
+    limits::{SCALE, SCALE_DEFAULT, SCALE_STEP},
+    terminal::FAMILY,
+    voice::preferences,
+};
 use gpui::{App, Context, Pixels, SharedString, TextSystem, font, px};
 use shepr_layout::Style;
 
@@ -43,6 +48,24 @@ impl Role {
             if size { "size" } else { "font" }
         )
     }
+}
+
+fn parse_scale(bytes: &[u8]) -> Option<u16> {
+    std::str::from_utf8(bytes)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|n| SCALE.contains(n))
+}
+
+fn load_scale(problems: &mut Vec<String>) -> u16 {
+    preferences::read("scale", parse_scale, problems).unwrap_or(SCALE_DEFAULT)
+}
+
+/// The remembered scale as a window zoom, for opening the window. The settings read it
+/// again and report a damaged file.
+pub(crate) fn opening_zoom() -> f32 {
+    f32::from(load_scale(&mut Vec::new())) / 100.
 }
 
 pub(crate) struct Face {
@@ -103,6 +126,7 @@ pub(crate) struct Settings {
     pub open: bool,
     vector: bool,
     pub problems: Vec<String>,
+    scale: u16,
     faces: [Face; 3],
     names: Vec<String>,
     picker: Option<Role>,
@@ -112,7 +136,8 @@ pub(crate) struct Settings {
     scanned: usize,
     find_current: bool,
     scroll: gpui::UniformListScrollHandle,
-    active: Role,
+    /// The row the arrow keys change. None is the scale.
+    active: Option<Role>,
     page_scroll: gpui::ScrollHandle,
 }
 
@@ -125,6 +150,7 @@ impl Settings {
         let faces = [Title, Body, Terminal].map(|r| Face::load(r, &names, cx, &mut problems));
         let mut settings = Self::new(names, faces, problems);
         settings.vector = settings.flag("vector-text");
+        settings.scale = load_scale(&mut settings.problems);
         settings
     }
     fn new(names: Vec<String>, faces: [Face; 3], problems: Vec<String>) -> Self {
@@ -132,6 +158,7 @@ impl Settings {
             open: false,
             vector: false,
             problems,
+            scale: SCALE_DEFAULT,
             faces,
             names,
             picker: None,
@@ -141,7 +168,7 @@ impl Settings {
             scanned: 0,
             find_current: false,
             scroll: gpui::UniformListScrollHandle::new(),
-            active: Body,
+            active: Some(Body),
             page_scroll: Default::default(),
         }
     }
@@ -225,6 +252,19 @@ impl Desktop {
         s.save_flag("vector-text", s.vector);
         cx.notify();
     }
+    fn set_scale(&mut self, value: u16, window: &mut gpui::Window, cx: &mut Context<'_, Self>) {
+        let s = &mut self.settings;
+        s.scale = value.clamp(*SCALE.start(), *SCALE.end());
+        s.active = None;
+        s.problems.retain(|e| !e.contains("scale"));
+        if let Err(e) = preferences::write("scale", s.scale.to_string().as_bytes()) {
+            s.problems.push(format!("Cannot save scale: {e}"));
+        }
+        window.set_zoom(f32::from(s.scale) / 100., cx);
+        // As after a resize, the active tab can be scrolled out of view.
+        self.strip = Default::default();
+        cx.notify();
+    }
     fn set_font(&mut self, role: Role, change: Change, cx: &mut Context<'_, Self>) {
         self.marked.clear();
         let face = &mut self.settings.faces[role as usize];
@@ -247,7 +287,7 @@ impl Desktop {
                 .problems
                 .push(format!("Cannot save {file}: {e}"));
         }
-        self.settings.active = role;
+        self.settings.active = Some(role);
         self.settings.picker = None;
         self.settings.apply(&mut self.layout.style);
         if role == Body {
@@ -320,6 +360,15 @@ mod tests {
         s.apply(&mut style);
         assert_eq!((style.font, style.small), (20, 12));
         assert_eq!(s.chrome_title(style, 16.), px(25.));
+    }
+    #[test]
+    fn scale_accepts_only_its_range() {
+        for (value, scale) in [("50", 50), ("125", 125), ("200", 200)] {
+            assert_eq!(parse_scale(value.as_bytes()), Some(scale));
+        }
+        for value in ["49", "201", "0", "-100", "", "100%", "1.5"] {
+            assert_eq!(parse_scale(value.as_bytes()), None);
+        }
     }
     #[test]
     fn sizes_reject_invalid_files() {

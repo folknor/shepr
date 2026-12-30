@@ -149,6 +149,20 @@ fn present(node: &Node, visible: &impl Fn(Widget) -> bool) -> bool {
     }
 }
 
+/// Where the window opens at `zoom`, in its own zoomed pixels: centred, and no larger
+/// than `display`, which is in the desktop's.
+pub(super) fn opening_bounds(
+    display: Option<gpui::Bounds<Pixels>>,
+    zoom: f32,
+) -> gpui::Bounds<Pixels> {
+    let wanted = opening_size().map(|v| v * zoom);
+    let bounds = display.map_or_else(
+        || gpui::Bounds::new(Default::default(), wanted),
+        |display| gpui::Bounds::centered_at(display.center(), wanted.min(&display.size)),
+    );
+    bounds.map(|v| v / zoom)
+}
+
 pub(super) fn opening_size() -> Viewport {
     size(px(960.), px(600.))
 }
@@ -172,6 +186,16 @@ pub(super) fn initial() -> (Layout, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scaled_window_opens_centred_within_the_display() {
+        let display = gpui::Bounds::new(point(px(100.), px(0.)), size(px(1600.), px(1000.)));
+        for (zoom, width, height) in [(0.5, 480., 300.), (1., 960., 600.), (2., 1600., 1000.)] {
+            let opened = opening_bounds(Some(display), zoom).map(|v| v * zoom);
+            assert_eq!(opened.size, size(px(width), px(height)));
+            assert_eq!(opened.center(), display.center());
+        }
+    }
 
     #[test]
     fn legacy_voice_and_hidden_tabs_collapse_with_their_gaps() {

@@ -151,7 +151,7 @@ impl Desktop {
 
     fn pick(&mut self, role: Role, cx: &mut Context<'_, Self>) {
         let s = &mut self.settings;
-        s.active = role;
+        s.active = Some(role);
         s.picker = Some(role);
         s.query.clear();
         s.search(cx);
@@ -179,6 +179,11 @@ impl Desktop {
             .size
             .saturating_add_signed(delta);
         self.set_font(role, Change::Size(size), cx);
+    }
+
+    fn step_scale(&mut self, delta: i16, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let scale = self.settings.scale.saturating_add_signed(delta);
+        self.set_scale(scale, window, cx);
     }
 
     fn settings_key(
@@ -245,21 +250,30 @@ impl Desktop {
                 _ => {}
             }
         } else {
-            let role = s.active;
+            let active = s.active;
             match k.key.as_str() {
                 "d" => self.speech_panel(cx),
                 "up" | "down" | "tab" => {
                     let reverse = k.key == "up" || k.modifiers.shift;
-                    s.active =
-                        [Title, Body, Terminal][(role as usize + if reverse { 2 } else { 1 }) % 3];
+                    let index = active.map_or(0, |role| role as usize + 1);
+                    let next = (index + if reverse { 3 } else { 1 }) % 4;
+                    s.active = [None, Some(Title), Some(Body), Some(Terminal)][next];
+                    // The Fonts heading sits between the scale and the fonts.
                     s.page_scroll
-                        .scroll_to_item(s.problems.len() + s.active as usize + 1);
+                        .scroll_to_item(s.problems.len() + next + usize::from(next > 0));
                 }
-                "left" | "-" => self.step_size(role, -1, cx),
-                "right" | "+" | "=" => self.step_size(role, 1, cx),
-                "0" => self.set_font(role, Change::Size(role.default_size()), cx),
-                "enter" | "return" if !held => self.pick(role, cx),
-                _ => {}
+                key => match (active, key) {
+                    (None, "left" | "-") => self.step_scale(-SCALE_STEP, w, cx),
+                    (None, "right" | "+" | "=") => self.step_scale(SCALE_STEP, w, cx),
+                    (None, "0") => self.set_scale(SCALE_DEFAULT, w, cx),
+                    (Some(role), "left" | "-") => self.step_size(role, -1, cx),
+                    (Some(role), "right" | "+" | "=") => self.step_size(role, 1, cx),
+                    (Some(role), "0") => {
+                        self.set_font(role, Change::Size(role.default_size()), cx);
+                    }
+                    (Some(role), "enter" | "return") if !held => self.pick(role, cx),
+                    _ => {}
+                },
             }
         }
         cx.notify();
@@ -271,6 +285,17 @@ impl Desktop {
         label: String,
         cx: &Context<'_, Self>,
         action: impl Fn(&mut Self, &mut Context<'_, Self>) + 'static,
+    ) -> impl IntoElement {
+        self.window_control(name, label, cx, move |d, _, cx| action(d, cx))
+    }
+
+    /// A control whose action changes the window itself.
+    fn window_control(
+        &self,
+        name: String,
+        label: String,
+        cx: &Context<'_, Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<'_, Self>) + 'static,
     ) -> impl IntoElement {
         let list = matches!(
             name.as_str(),
@@ -294,7 +319,7 @@ impl Desktop {
             } else {
                 div().truncate().child(label)
             })
-            .on_click(cx.listener(move |d, _, _, cx| action(d, cx)))
+            .on_click(cx.listener(move |d, _, w, cx| action(d, w, cx)))
     }
 
     fn switch(
@@ -317,13 +342,55 @@ impl Desktop {
                 .on_click(cx.listener(move |d, _, _, cx| action(d, cx))),
         )
     }
+
+    fn scale_row(&self, cx: &Context<'_, Self>) -> Div {
+        let s = &self.settings;
+        let value = format!("{}%", s.scale);
+        let controls = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .flex_none()
+            .child(
+                self.window_control("Decrease scale".into(), "-".into(), cx, |d, w, cx| {
+                    d.step_scale(-SCALE_STEP, w, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("scale")
+                    .role(gpui::Role::Label)
+                    .aria_label("Scale")
+                    .aria_value(value.clone())
+                    .text_center()
+                    .w(s.ui(50.))
+                    .child(value),
+            )
+            .child(
+                self.window_control("Increase scale".into(), "+".into(), cx, |d, w, cx| {
+                    d.step_scale(SCALE_STEP, w, cx);
+                }),
+            )
+            .child(
+                self.window_control("Reset scale".into(), "Reset".into(), cx, |d, w, cx| {
+                    d.set_scale(SCALE_DEFAULT, w, cx);
+                }),
+            );
+        div()
+            .rounded_md()
+            .px_1()
+            .when(s.active.is_none(), |r| r.bg(rgb(0x1c3046)))
+            .child(s.setting("Scale").child(controls))
+    }
+
     fn font_rows(
         &self,
         mut rows: gpui::Stateful<Div>,
         cx: &Context<'_, Self>,
     ) -> gpui::Stateful<Div> {
         let s = &self.settings;
-        rows = rows.child(s.group("Fonts"));
+        rows = rows.child(self.scale_row(cx)).child(s.group("Fonts"));
         for role in [Title, Body, Terminal] {
             let name = role.name();
             let face = &s.faces[role as usize];
@@ -383,7 +450,7 @@ impl Desktop {
             let row = div()
                 .rounded_md()
                 .px_1()
-                .when(s.active == role, |r| r.bg(rgb(0x1c3046)))
+                .when(s.active == Some(role), |r| r.bg(rgb(0x1c3046)))
                 .child(
                     s.setting(name).child(
                         div()

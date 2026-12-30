@@ -897,12 +897,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return;
         }
         let failed = reaper.clone();
-        let bounds = Bounds::centered(None, layout::opening_size(), cx);
+        let zoom = settings::opening_zoom();
+        let display = cx.primary_display().map(|display| display.bounds());
+        let bounds = layout::opening_bounds(display, zoom);
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("shepr-gui".into()),
                 window_min_size: Some(gpui::size(px(360.), px(240.))),
+                zoom,
                 ..WindowOptions::default()
             },
             move |window, cx| {
