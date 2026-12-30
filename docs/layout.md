@@ -218,6 +218,20 @@ Reordering changes positions, not IDs.
 You can tell Master the machine and visible ID or describe the directory
 or agent. Master is instructed to ask when a name fits several targets.
 
+## Build queue
+
+**Ctrl+Shift+J** shows or hides a column at the right edge with each host's
+brokkr lock. It is also in Commands as Toggle build queue, and the choice is
+remembered. Pick a host at the top. The number beside its name counts the
+running command and those waiting. Below are the command that holds the lock
+and the queue, with how long each has run or waited. Hover for the whole
+command and its checkout.
+
+The column is not a widget. It stands outside the Lua layout, which gets the
+width that remains. Times compare the host's clock with this one. The list
+is in order of arrival, and brokkr can let a later command go first. The
+column only shows builds. Use brokkr to cancel one.
+
 ## Account limits
 
 The `usage` widget shows a row per limit: the percentage left and at the

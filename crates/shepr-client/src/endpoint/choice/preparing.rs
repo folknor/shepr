@@ -337,6 +337,7 @@ mod tests {
         ClientShellSnapshot {
             usage: Vec::new(),
             codex_reset: None,
+            builds: Default::default(),
             boot_id: lease().boot_id,
             revision: shepr_test_fixtures::counter_at(revision),
             restore_notice: None,

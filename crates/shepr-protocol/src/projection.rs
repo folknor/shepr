@@ -10,6 +10,8 @@ pub use shepr_agent::StateChangeSeq;
 pub struct ClientShellSnapshot {
     pub usage: Vec<usage::Reading>,
     pub codex_reset: Option<usage::CodexReset>,
+    /// The host's brokkr lock. Only the window shows it.
+    pub builds: builds::Builds,
     /// Changes whenever the endpoint process restarts.
     pub boot_id: BootId,
     /// Monotonic replacement revision within one endpoint boot.

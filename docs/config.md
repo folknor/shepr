@@ -225,6 +225,7 @@ machine, workspace, agent, Master and usage widgets together.
 | `copy`, `paste`, `copy_mode` | Ctrl+Shift+C, V, F | Copy selection, paste clipboard or enter copy mode |
 | `toggle_sidebar` | Ctrl+Shift+B | Show or hide sidebar |
 | `picture` | Ctrl+Shift+S | Save a window picture |
+| `builds` | Ctrl+Shift+J | Show or hide the build queue |
 | `meters` | Ctrl+Shift+K | Toggle performance meters |
 | `copy_meters` | | Copy performance figures |
 | `vector_text` | | Toggle vector text |

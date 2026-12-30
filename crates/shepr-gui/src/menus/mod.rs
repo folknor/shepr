@@ -793,6 +793,7 @@ mod tests {
                     | "Copy selection"
                     | "Paste clipboard"
                     | "Save window picture"
+                    | "Toggle build queue"
                     | "Toggle performance meters"
                     | "Copy performance figures"
                     | "Toggle vector text"

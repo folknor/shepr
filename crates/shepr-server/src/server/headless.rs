@@ -1632,6 +1632,7 @@ impl HeadlessServer {
         // Usage is polled only while someone is attached, like Git status; a
         // client that only lists this server in its sidebar counts.
         changed |= self.app.service_usage(self.has_connection());
+        changed |= self.app.service_builds(self.has_connection());
 
         self.app.service_session_saves(now);
         // Reaping can make the warning checkpoint ready without another wake.

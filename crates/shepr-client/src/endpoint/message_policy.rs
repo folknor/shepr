@@ -153,6 +153,7 @@ mod tests {
         let snapshot = shepr_protocol::ClientShellSnapshot {
             usage: Vec::new(),
             codex_reset: None,
+            builds: Default::default(),
             boot_id: crate::tests::test_boot_id("restored"),
             revision: shepr_protocol::ProjectionRevision::FIRST,
             restore_notice: Some(shepr_protocol::SessionRestoreNotice {

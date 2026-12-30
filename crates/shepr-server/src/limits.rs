@@ -305,6 +305,14 @@ pub(crate) const NAME_VOCABULARY_BYTES: u32 = 4096;
 pub(crate) const MASTER_REOPEN: Duration = Duration::from_secs(10);
 pub(crate) const MASTER_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
+/// Pause before following the brokkr lock again after its stream ended.
+pub(crate) const BUILD_RETRY: Duration = Duration::from_secs(5);
+/// Longest line read from that stream, a whole invocation included.
+pub(crate) const BUILD_LINE_BYTES: u64 = 1024 * 1024;
+/// Waiting commands sent to a client, and the characters kept of each text.
+pub(crate) const BUILD_ROWS: usize = 64;
+pub(crate) const BUILD_TEXT_CHARS: usize = 300;
+
 pub(crate) const INTERRUPT_HINT_LINES: usize = 12;
 
 /// Unreleased keys and buttons remembered for one client, across all panes.

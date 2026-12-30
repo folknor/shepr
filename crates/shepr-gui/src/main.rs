@@ -1,4 +1,5 @@
 //! Desktop entry point. Keep GPUI and its event loop on this side of the client boundary.
+mod builds;
 mod fonts;
 mod frame;
 mod input;
@@ -48,6 +49,7 @@ struct Desktop {
     voice: voice::Dictation,
     settings: settings::Settings,
     meters: Option<meters::Meters>,
+    builds: builds::Panel,
     master: master::Master,
     strip: tabs::Strip,
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
@@ -128,14 +130,14 @@ impl Desktop {
         let mut settings = settings::Settings::load(cx);
         settings.apply_text(cx);
         let meters = settings.flag("meters").then(meters::Meters::default);
+        let builds = builds::Panel::new(settings.flag("builds"));
         let voice = voice::Dictation::new(&mut settings.problems);
         let mut layout = layout;
         settings.apply(&mut layout.style);
-        let grid = Grid::new(window, settings.terminal()).geometry(
-            Plan::new(&layout, frame::Frame::new(window).size, false, false)
-                .panes
-                .size,
-        );
+        let mut viewport = frame::Frame::new(window).size;
+        viewport.width -= builds.width(viewport.width, &settings);
+        let grid = Grid::new(window, settings.terminal())
+            .geometry(Plan::new(&layout, viewport, false, false).panes.size);
         let (actions, mut updates, worker) = session::start(grid, startup, config);
         if worker.is_err() {
             window.remove_window();
@@ -227,6 +229,7 @@ impl Desktop {
             consumed_keys: Default::default(),
             voice,
             meters,
+            builds,
             settings,
             title_gesture: Default::default(),
             opening: None,
@@ -269,14 +272,17 @@ impl Render for Desktop {
             .display
             .collapsed
             .then(|| menus::compact_layout(&self.layout));
+        let builds = self.builds.width(frame.size.width, &self.settings);
+        let mut viewport = frame.size;
+        viewport.width -= builds;
         let plan = Plan::for_view(
             compact.as_ref().unwrap_or(&self.layout),
-            frame.size,
+            viewport,
             usage::shown(&self.display.accounts, self.display.codex_reset),
             !self.dismissed_startup && !self.display.startup.is_empty(),
             self.master.open,
         );
-        let content = self.content(&frame, plan, window, cx);
+        let content = self.content(viewport, plan, window, cx);
         let title = frame.has_title().then(|| {
             Bounds::new(
                 gpui::point(frame.origin.x, frame.origin.y - px(limits::TITLE_HEIGHT)),
@@ -284,6 +290,7 @@ impl Render for Desktop {
             )
         });
         let content = self.with_meters(content, frame.size.height, window, cx);
+        let content = self.with_builds(content, (viewport.width, builds), cx);
         let root = frame.draw(content, &self.settings, window, cx);
         // Cover the whole frame so an outside press cannot drag the
         // title, resize the window or click a control behind a popup.
@@ -397,7 +404,7 @@ impl Render for Desktop {
 impl Desktop {
     fn content(
         &mut self,
-        frame: &frame::Frame,
+        viewport: layout::Viewport,
         mut plan: Plan,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -435,7 +442,6 @@ impl Desktop {
             let _result = self.actions.send(Action::Panes(panes));
         }
         let metrics = Grid::new(window, self.settings.terminal());
-        let viewport = frame.size;
         self.live.viewport = viewport;
         let grid = metrics.geometry(plan.panes.size);
         if panes != Panes::Hidden && grid != self.grid {

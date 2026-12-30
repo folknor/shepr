@@ -55,6 +55,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("master_start", "ctrl+home"),
     ("master_end", "ctrl+end"),
     ("picture", "ctrl+shift+s"),
+    ("builds", "ctrl+shift+j"),
     ("meters", "ctrl+shift+k"),
     ("copy_meters", ""),
     ("vector_text", ""),

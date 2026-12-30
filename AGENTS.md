@@ -129,6 +129,9 @@ against: do not add machinery for them or file their absence as a gap.
 
 ### Machines
 
+- While a client is attached each server follows its host's global brokkr lock
+  with `brokkr lock --live`, which takes no lock. Only the window shows it, in
+  a column outside the Lua layout. It never cancels or starts a build.
 - The owner manages one installed build per host. The owner handles
   speilegg provisioning, the web service setup, networking and tailnet
   access. Keep developer tests local and isolated.

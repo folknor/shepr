@@ -31,9 +31,14 @@ pub(crate) struct Machine {
     colors: Option<shepr_term::host_tint::HostPillColors>,
     /// The most urgent state among its agents, None without any.
     agents: Option<AgentStatus>,
+    pub builds: shepr_protocol::builds::Builds,
 }
 
 impl Machine {
+    pub(crate) fn online(&self) -> bool {
+        self.target.is_some()
+    }
+
     /// Its row stands for its only workspace too. Workspace rows need several.
     fn condensed(&self) -> bool {
         self.spaces.len() < 2
@@ -309,6 +314,9 @@ impl Navigation {
                 selected: endpoint.id == presented,
                 colors: endpoint.colors.filter(|_| endpoint.target.is_some()),
                 agents: endpoint.agents,
+                builds: endpoint
+                    .snapshot
+                    .map_or_else(Default::default, |s| s.builds.clone()),
                 target: endpoint.target,
                 focused: endpoint.snapshot.and_then(|s| s.focused_pane_id),
                 panes: vec![],

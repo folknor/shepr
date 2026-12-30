@@ -45,6 +45,7 @@ mod tests {
     fn snapshot() -> ClientShellSnapshot {
         ClientShellSnapshot {
             codex_reset: None,
+            builds: Default::default(),
             usage: vec![crate::usage::Reading {
                 provider: crate::usage::Provider::Claude,
                 identity: Some([42; 32]),

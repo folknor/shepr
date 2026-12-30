@@ -467,6 +467,16 @@ mod tests {
                 banked: true,
                 minutes: Some(42),
             }),
+            builds: crate::builds::Builds::Queue {
+                holder: Some(crate::builds::Build {
+                    project: Some("shepr".into()),
+                    args: "check".into(),
+                    root: "/repo".into(),
+                    since_unix_ms: Some(7),
+                }),
+                waiting: Vec::new(),
+                more: 1,
+            },
             boot_id: "1-1".into(),
             restore_notice: Some(SessionRestoreNotice {
                 loss: crate::SessionRestoreLoss::Damaged(crate::SessionRestoreDamage {

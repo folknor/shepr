@@ -20,6 +20,7 @@ pub(crate) const LOCAL: &[(&str, &str, bool)] = &[
     ("copy", "Copy selection", true),
     ("paste", "Paste clipboard", false),
     ("picture", "Save window picture", false),
+    ("builds", "Toggle build queue", true),
     ("meters", "Toggle performance meters", false),
     ("copy_meters", "Copy performance figures", false),
     ("vector_text", "Toggle vector text", false),
@@ -55,6 +56,7 @@ pub(crate) fn master_command(name: &str) -> bool {
             | "copy"
             | "paste"
             | "picture"
+            | "builds"
             | "meters"
             | "copy_meters"
             | "vector_text"
@@ -96,6 +98,7 @@ impl Desktop {
             "interrupt" | "interrupt_master" | "interrupt_agent" => self.interrupt_work(name, cx),
             "master" => self.show_master(!self.master.open, cx),
             "picture" => self.save_picture(window, cx),
+            "builds" => self.toggle_builds(cx),
             "meters" => self.toggle_meters(cx),
             "vector_text" => self.toggle_vector(cx),
             "copy_meters" => {

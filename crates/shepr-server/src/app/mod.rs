@@ -8,6 +8,7 @@ mod agent_resume;
 mod agents;
 mod api;
 pub(crate) mod api_helpers;
+mod builds;
 mod creation;
 mod drive;
 pub(crate) use drive::resolve_profile;
@@ -118,6 +119,8 @@ pub(crate) struct App {
     /// Subscription usage tracking, started by the server bootstrap; absent
     /// in apps built for tests, which must not read credentials.
     usage: Option<usage::UsageTracking>,
+    /// The host's build queue, started by the server bootstrap as well.
+    builds: Option<builds::BuildWatch>,
 }
 
 /// The pure render inputs: shared references to the state and the runtimes.
@@ -220,6 +223,7 @@ impl App {
             paths,
             restore_notice,
             usage: None,
+            builds: None,
         };
         // Restore keys its runtimes by pane; `install_runtime` drops one whose
         // pane is not in the restored state.

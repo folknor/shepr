@@ -72,6 +72,7 @@ pub(crate) fn snapshot(id: &ClientEndpointId, revision: u64) -> Box<ClientShellS
     Box::new(ClientShellSnapshot {
         usage: Vec::new(),
         codex_reset: None,
+        builds: Default::default(),
         boot_id: boot(id),
         revision: counter_at(revision),
         restore_notice: None,

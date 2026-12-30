@@ -252,6 +252,7 @@ fn start_server(
         } = reserved;
         let (mut app, outputs) = app::App::open(config, paths, lease, super::sample_app_clock());
         app.start_usage_tracking(outputs.waker());
+        app.start_build_watch(outputs.waker());
         seed_startup_workspace_if_empty(&mut app, startup_cwd);
         on_step(StartupStep::PanesRestored);
         let server =

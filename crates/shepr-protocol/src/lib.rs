@@ -5,6 +5,7 @@
 
 mod build;
 pub use build::{BuildIdentity, BuildIdentityParseError, BuildVersion, PACKAGE_VERSION};
+pub mod builds;
 pub mod codec;
 pub mod command;
 pub mod endpoint;
