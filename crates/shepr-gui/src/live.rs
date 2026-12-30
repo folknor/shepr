@@ -1,5 +1,7 @@
 //! Local client files. The GUI and layout commands share the same bounded
 //! reader, evaluator and atomic replacement. No server or SSH connection.
+//! A layout that fails keeps the last good one, and the shortcut that restores
+//! the default is handled outside Lua, so no layout can lock the owner out.
 use super::layout::{DEFAULT, Viewport, evaluate, opening_size};
 use super::{Desktop, layout, limits};
 use gpui::Context;

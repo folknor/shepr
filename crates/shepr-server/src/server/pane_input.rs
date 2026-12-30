@@ -420,6 +420,9 @@ pub(super) fn interrupt(
     }
 }
 
+/// Pastes a finished dictation. Only here may one get an Enter, and only for a
+/// recognised foreground agent that is idle or queues input, with an empty
+/// prompt and nothing blocking it. Any doubt means paste alone.
 pub(super) fn dictate(
     runtime: &shepr_mux::pane::PaneRuntime,
     text: &str,

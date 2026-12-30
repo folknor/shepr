@@ -1,5 +1,9 @@
 //! One request on the named host. Only the caller reads client.toml.
 //! A target can poll its own socket but cannot forward a request again.
+//!
+//! Drive never starts a server. Whoever can reach the socket, over SSH too, is
+//! trusted with it. A send whose delivery is unknown is never sent again: the
+//! agent may already be working on it.
 mod project;
 
 use std::time::{Duration, Instant};

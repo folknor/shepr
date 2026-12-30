@@ -1,5 +1,13 @@
 //! Window-local dictation. A single press owns its destination, control
 //! and update channel. Only a complete, uncancelled result can leave here.
+//!
+//! Audio never leaves this host. Listening is off until the owner turns it on,
+//! and never raises the window. A wake word pins its target when it is heard
+//! and passes the same checks as a press. Words with no safe target are kept
+//! for review. A spoken action never closes, removes, approves or deploys
+//! anything, and an interrupt reaches only the work that was on screen, once.
+//! A private trial stays in Settings, except that a name trial asks the owning
+//! server for corrections.
 mod bar;
 mod devices;
 mod hold;

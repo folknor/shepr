@@ -1,5 +1,11 @@
 //! Lazy local conversation worker. The server loop never waits for disk,
 //! model output or a drive command (which may itself call this server).
+//!
+//! There is one Master, on the host the API schema names, shared by every
+//! client. A client that cannot reach it says so and keeps the draft. It never
+//! opens a conversation of its own instead. The transcript outlives a session,
+//! but a new session gets no orders or evidence from before it. Decisions and
+//! session choices hold only for the revision that was on screen.
 mod bz;
 mod deploy;
 mod history;

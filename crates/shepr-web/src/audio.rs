@@ -1,5 +1,7 @@
 //! One bounded PCM stream per browser. Closing a socket drops its recording.
 //! Only the browser that pinned the target can use the final transcription.
+//! The phone records from Record to Stop or Cancel and never listens in the
+//! background. A lost recording never submits anything.
 use crate::limits;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};

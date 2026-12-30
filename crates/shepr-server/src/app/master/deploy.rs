@@ -1,5 +1,13 @@
 //! Only a server-produced card can reach the mutating invocation. Tool
-//! diagnostics, generated scripts and arbitrary journal text are private.
+//! diagnostics, generated scripts and arbitrary journal text are private: the
+//! owner's window may show them, but they never enter chat or model input.
+//!
+//! A deploy always needs the owner's decision on the displayed card, also in
+//! automatic mode, and is never delegated to an agent. The published tip, the
+//! tree and the survey are checked again before the one attempt. Deploy fetches
+//! by itself, so that check cannot pin the tip. The supervisor outlives this
+//! server. Its lock and exit record say how the attempt went, never a PID. An
+//! outcome they do not show is unknown, and nothing is ever run again for it.
 use shepr_api::schema::master::{Action, DeployOperation, Event};
 use shepr_config::projects::{Catalog, Deployment, deployments};
 use shepr_core::env::{EnvVar, read_path};

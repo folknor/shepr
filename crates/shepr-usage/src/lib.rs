@@ -5,6 +5,11 @@
 //! For Claude and Codex it never refreshes a token, logs in or writes an
 //! agent file. A credential that expires or is rejected stops being used
 //! until the agent renews it. Requests use straumr.
+//!
+//! The owner accepts old or missing figures. Never prompt a model to measure
+//! its limits, since that spends what is being measured, and never send a value
+//! derived from a credential to a client or another host.
+//!
 //! Only the server links this crate; it knows nothing of
 //! panes, workspaces or clients. The server hands it discovered sources and
 //! whether anyone is attached, and reads back [`UsageSnapshot`]s.

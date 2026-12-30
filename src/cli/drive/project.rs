@@ -1,5 +1,8 @@
 //! The target inspects only its directory. Only the original caller can
 //! initiate a cowbell preview, after fleet admission and SSH discovery.
+//!
+//! The preview is advice. It never holds back a start in a listed directory,
+//! and only the owner may ask for the sync it describes.
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;

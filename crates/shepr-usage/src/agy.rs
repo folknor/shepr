@@ -1,5 +1,10 @@
 //! agy owns Google OAuth. Isolate file renewals, and let agy alone use
 //! the desktop login through a noninteractive Secret Service connection.
+//!
+//! Never contact Google with agy's login, for usage or anything else: its
+//! agents are used only through agy or their ACP. Never write a renewal back,
+//! copy a rotating refresh grant, read the keyring or start a login. Without a
+//! usable login the query is skipped.
 mod desktop;
 use crate::limits::{
     AGY_CHILD_SLOTS, AGY_LOG_BYTES, AGY_PROBE_TIMEOUT, AGY_STDERR_BYTES, AGY_STDOUT_BYTES,

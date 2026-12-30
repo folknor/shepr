@@ -39,6 +39,8 @@ const CURSOR_REQUIRED_JSON_FIELDS: &[RequiredJsonField] = &[RequiredJsonField {
     default: || 1.into(),
 }];
 
+/// Claude's status command, installed only where the owner has none. It prints
+/// nothing and reports the pane, the source and the numeric limits alone.
 pub(super) const CLAUDE_REQUIRED_JSON_FIELDS: &[RequiredJsonField] = &[RequiredJsonField {
     key: "statusLine",
     default: || {
