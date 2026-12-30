@@ -248,6 +248,19 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if self.runs.is_open() {
+            // Every other binding acts on a pane behind the conversation.
+            if kind != Kind::Release {
+                self.prefix = false;
+                if k.key == "escape" {
+                    // Held, it would go on to the pane this returns to.
+                    self.consumed_keys.insert(k.key.clone(), false);
+                }
+                self.run_key(k, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.prefix {
             if kind == Kind::Press {
                 self.prefix = false;

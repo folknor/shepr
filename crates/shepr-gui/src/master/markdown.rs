@@ -44,9 +44,9 @@ fn render_text(
     )
 }
 
-pub(super) struct Answer(shepr_chat::Answer, Rc<Cell<Option<Instant>>>);
+pub(crate) struct Answer(shepr_chat::Answer, Rc<Cell<Option<Instant>>>);
 
-pub(super) fn parse(text: &str) -> Answer {
+pub(crate) fn parse(text: &str) -> Answer {
     Answer(shepr_chat::parse(text), Rc::default())
 }
 
@@ -95,7 +95,7 @@ impl Answer {
     }
 }
 
-pub(super) fn answer(
+pub(crate) fn answer(
     settings: &crate::settings::Settings,
     answer: &Answer,
     accent: u32,

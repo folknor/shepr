@@ -1,0 +1,61 @@
+# The first run moves to a new session, the second keeps talking and the third
+# makes many calls in the forms codex records.
+steps = ["text:RUNS    3", "until:Run fern · codex working", "until:Run straumr · claude working"]
+
+[[runs]]
+launch = "moves"
+project = "/work/Programs/straumr"
+harness = "claude"
+profile = "review"
+labels = { role = "reviewer" }
+moves = 12
+entries = [{ kind = "user", text = "Review the login." }, { kind = "assistant", text = "Failed to authenticate." }]
+moved = [{ kind = "user", text = "Review the login." }, { kind = "assistant", text = "The login holds up." }]
+
+[[runs]]
+launch = "talks"
+project = "/work/Programs/fern"
+harness = "codex"
+profile = "write-l4"
+labels = { wave = "4" }
+# After the first, one more entry each time.
+start = 7
+pace = 2
+entries = [
+  { kind = "context", text = "You are a careful engineer." },
+  { kind = "unconfirmed", text = "Fix the blåbær parser and run its tests." },
+  { kind = "reasoning", text = "The parser splits on bytes." },
+  { kind = "assistant", text = "I will look at the **parser** first.\n\n- `src/parse.rs`\n- its tests" },
+  { kind = "tool_call", name = "exec_command", call_id = "a", arguments = "{\"cmd\":\"rg -n split src/parse.rs\"}" },
+  { kind = "tool_result", call_id = "a", content = "12:    text.split_at(3)\n40:    line.split(',')" },
+  { kind = "tool_call", name = "exec_command", call_id = "b", arguments = "{\"cmd\":\"brokkr test -p fern parse\"}" },
+  { n = 1, kind = "user", text = "Fix the blåbær parser and run its tests." },
+  { kind = "tool_result", call_id = "b", content = [{ type = "text", text = "3 passed" }], error = "exit 1" },
+  { kind = "assistant", text = "Fixed. The parser now splits on characters.\n\n```rust\nlet end = text.floor_char_boundary(3);\n```" },
+]
+
+[[runs]]
+launch = "calls"
+project = "/work/Programs/rowan"
+harness = "codex"
+profile = "write-l4"
+start = 14
+pace = 4
+entries = [
+  { kind = "user", text = "Tidy the parser." },
+  { kind = "tool_call", name = "exec", call_id = "a", arguments = '''const r = await tools.exec_command({cmd:"rg -n split src",workdir:"/work/Programs/rowan/a/long/path"}); text(r.output);''' },
+  { kind = "tool_result", call_id = "a", content = "ok" },
+  { kind = "reasoning", text = "" },
+  { kind = "tool_call", name = "exec", call_id = "b", arguments = '''const patch = "*** Begin Patch\n*** Update File: src/parse.rs\n+x\n*** End Patch"; text(await tools.apply_patch(patch));''' },
+  { kind = "tool_result", call_id = "b", content = "ok" },
+  { kind = "tool_call", name = "exec", call_id = "c", arguments = '''await Promise.allSettled([tools.exec_command({cmd:"brokkr fmt"}), tools.exec_command({cmd:"git status"})])''' },
+  { kind = "tool_result", call_id = "c", content = "ok" },
+  { kind = "tool_call", name = "exec", call_id = "d", arguments = '''text(await tools.write_stdin({session_id:4,chars:""}))''' },
+  { kind = "tool_result", call_id = "d", content = "ok" },
+  { kind = "tool_call", name = "exec", call_id = "e", arguments = '''await eval(load("run"))("brokkr man", 5400)''' },
+  { kind = "tool_result", call_id = "e", content = "row\n", times = 6000 },
+  { kind = "tool_call", name = "exec", call_id = "f", arguments = '''text(await tools.exec_command({cmd:"brokkr check"}))''' },
+  { kind = "context", text = "" },
+  { kind = "tool_result", call_id = "f", content = "ok" },
+  { kind = "assistant", text = "The parser is tidy." },
+]

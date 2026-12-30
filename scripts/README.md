@@ -41,6 +41,7 @@ Three standings:
 | `bench_gui.py` | tool | measures the dev window and server on a private Xvfb display |
 | `upstream_watch.py` | tool | reports what upstream herdr changed in its watched paths since the recorded baseline, mapped to our files, to spot fixes worth taking; `--advance` moves the baseline, `--fork-point` checks it |
 | `upstream_baseline.txt` | tool | data for `upstream_watch.py`: the upstream herdr commit shepr has caught up to |
+| `codex_calls.py` | diagnostic | samples stored codex transcripts and prints totals and masked shapes of their tool calls, never quoted text, to design how the window sums them up |
 | `compare_tests.py` | diagnostic | test functions under the given paths in HEAD against the working tree: tests gone or new by name, and tests whose count of assertion-like calls or whose body changed, to check that moved tests kept their strength |
 | `narrow_visibility.py` | diagnostic | narrows `pub(crate)` and `pub(in crate::shell)` items of shepr-client one at a time, keeping each change only if `brokkr clippy -p shepr-client` stays clean; `--force` tries every declaration, not just those whose name no other module mentions (slow: one lint run per try) |
 | `fix_unwraps.py` | tool | one-off: replaced `.unwrap()` in test code for clippy's `unwrap_used` |

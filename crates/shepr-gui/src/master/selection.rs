@@ -14,7 +14,7 @@ pub(super) type Strikes = Vec<(Range<usize>, &'static str)>;
 pub(super) type Links = Vec<(Range<usize>, shepr_chat::Link)>;
 
 #[derive(Default)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     span: Option<(Position, Position)>,
     dragging: bool,
     pub text: String,
@@ -35,7 +35,7 @@ struct Target {
 }
 
 #[derive(Default)]
-pub(super) struct Document {
+pub(crate) struct Document {
     targets: Vec<Target>,
     accessible: bool,
 }

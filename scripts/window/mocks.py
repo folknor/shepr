@@ -161,6 +161,8 @@ def setup(scene):
     if scene.get("external"):
         write("config/hrafnar/config.toml", "[_defaults]\nclaude_token_command='/work/mock/login'\n")
         (HOME / "mock/login").symlink_to("/tools/program.py")
+    if "runs" in scene:
+        (HOME / "mock/hrafnar").symlink_to("/tools/program.py")
     if "agy" in scene:
         write(".gemini/antigravity-cli/antigravity-oauth-token", "fixture")
     if scene.get("restore"):

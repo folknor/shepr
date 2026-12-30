@@ -729,7 +729,7 @@ impl Desktop {
                 format!("{}  {state}\n{}", a.name, a.detail),
             ));
         }
-        list
+        list.children(self.run_rows(style, cx))
     }
 }
 

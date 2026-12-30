@@ -74,3 +74,15 @@ pub(crate) const METER_HISTORY: Duration = Duration::from_secs(5);
 pub(crate) const SCALE: std::ops::RangeInclusive<u16> = 50..=200;
 pub(crate) const SCALE_DEFAULT: u16 = 100;
 pub(crate) const SCALE_STEP: i16 = 10;
+
+/// How long until a lost hrafnar watch is started again.
+pub(crate) const RUN_RETRY: Duration = Duration::from_secs(10);
+/// The longest line a watch may send. The first holds a whole conversation.
+pub(crate) const RUN_LINE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const RUN_ERROR_BYTES: u64 = 16 * 1024;
+pub(crate) const RUN_QUEUE: usize = 8;
+/// What one message, call or result shows before it is cut.
+pub(crate) const RUN_TEXT_CHARS: usize = 20_000;
+pub(crate) const RUN_SUMMARY_CHARS: usize = 160;
+/// How many calls in a row are shown as one.
+pub(crate) const RUN_FOLD_CALLS: usize = 5;

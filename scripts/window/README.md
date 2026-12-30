@@ -103,6 +103,13 @@ The expired scenario leaves a second Master message waiting for Continue or
 New session. It takes over a minute, the shortest session lifetime. Raise
 the scale in Settings to check the choice at fractional positions.
 
+The runs scenario lists hrafnar runs from a stand-in. Click one to read
+its conversation. Each entry of `runs` names a launch, project, harness and
+profile, with `entries` as in `hrafnar transcript --json`. `start` entries
+come at once and the rest `pace` seconds apart. An explicit `n` corrects an
+earlier entry. After `moves` seconds the launch goes on in a new session
+holding `moved`. `times` repeats the content of a result to make it long.
+
 The restore scenario seeds a private saved layout with a Codex session, a
 Claude pane without a session ID and a plain shell. Try Enter on Saved
 and Ctrl+Delete on Unknown. Only the stand-ins are available here.

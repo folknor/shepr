@@ -428,7 +428,7 @@ impl Desktop {
             agent: self
                 .display
                 .destination()
-                .filter(|_| !self.master.open)
+                .filter(|_| !self.panes_covered())
                 .and_then(|d| self.display.nav.working_agent(d))
                 .map(|(target, mut agent)| {
                     agent.terminal_title = None;

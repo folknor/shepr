@@ -200,11 +200,59 @@ def pane():
             state, prompt = "working", line
 
 
+def runs():
+    # Each watch lives until its reader closes the pipe.
+    def emit(value):
+        print(json.dumps(value), flush=True)
+
+    def moved(run):
+        return "moves" in run and time.time() - (HOME / "ready").stat().st_mtime > run["moves"]
+
+    if args == ["ps", "--json", "--watch"]:
+        shown = None
+        while True:
+            rows = [
+                {
+                    "launch": run["launch"], "project": run["project"], "harness": run["harness"],
+                    "state": "in_flight", "labels": run.get("labels", {}),
+                    "profile": {"table": f"[profiles.{run['profile']}.{run['harness']}]"},
+                    "runs": [{"session": run["launch"] + ("-2" if moved(run) else "-1")}],
+                }
+                for run in scene["runs"]
+            ]
+            if rows != shown:
+                shown = rows
+                emit({"launches": rows, "runs_without_launch": [], "unreadable": []})
+            time.sleep(0.2)
+    session = args[1]
+    launch, _, number = session.rpartition("-")
+    run = next(run for run in scene["runs"] if run["launch"] == launch)
+    rows, count = [], 0
+    for row in run["entries" if number == "1" else "moved"]:
+        rows.append({"n": row.get("n", count), **row})
+        if "times" in row:
+            rows[-1]["content"] = "the start\n" + row["content"] * row["times"] + "the end"
+        count = max(count, rows[-1]["n"] + 1)
+    done = int(args[args.index("--expect") + 1]) if "--expect" in args else 0
+    end = max(done, run.get("start", len(rows)))
+    while True:
+        total = max(row["n"] for row in rows[:end]) + 1
+        emit({"session": session, "entries": rows[done:end], "total": total, "continuation": str(end)})
+        if end == len(rows):
+            break
+        done, end = end, end + 1
+        time.sleep(run.get("pace", 1))
+    while True:
+        time.sleep(60)
+
+
 record(args=args)
 if name == "claude" and "stream-json" in args:
     master()
 elif name in ("claude", "codex"):
     pane()
+elif name == "hrafnar" and args[0] in ("ps", "transcript"):
+    runs()
 elif name == "login":
     if scene["external"] == "failed":
         sys.exit(1)

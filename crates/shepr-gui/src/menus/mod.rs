@@ -160,7 +160,7 @@ fn matches_query(label: &str, keys: &str, query: &str) -> bool {
 impl Desktop {
     fn disabled(&self, index: usize) -> Option<&'static str> {
         let command = self.menus.commands.get(index)?;
-        if self.master.open && !command.action.allowed_in_master() {
+        if self.panes_covered() && !command.action.allowed_in_master() {
             return Some("Return to the workspace first");
         }
         let (spaces, panes, agents) = self.display.nav.command_counts();
@@ -361,7 +361,7 @@ impl Desktop {
         window: &gpui::Window,
         cx: &Context<'_, Self>,
     ) -> Div {
-        if self.master.open && !self.menus.open() {
+        if self.panes_covered() && !self.menus.open() {
             return root;
         }
         // A reconnect cannot redirect a query or turn the next key into
@@ -405,7 +405,7 @@ impl Desktop {
                 .border_color(rgb(style.hover))
                 .max_w_full()
         };
-        if !self.master.open
+        if !self.panes_covered()
             && let Some(destination) = destination
             && let Some((title, body)) = destination.notice.as_deref()
         {

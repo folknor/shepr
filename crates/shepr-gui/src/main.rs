@@ -11,6 +11,7 @@ mod master;
 mod menus;
 mod meters;
 mod refusal;
+mod runs;
 mod session;
 mod settings;
 mod sidebar;
@@ -51,6 +52,7 @@ struct Desktop {
     meters: Option<meters::Meters>,
     builds: builds::Panel,
     master: master::Master,
+    runs: runs::Runs,
     strip: tabs::Strip,
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
     layout: Layout,
@@ -92,7 +94,7 @@ impl Desktop {
     }
 
     fn pane_input(&self) -> bool {
-        !self.master.open
+        !self.panes_covered()
             && !self.settings.open
             && self.usage_detail.is_none()
             && !self.menus.open()
@@ -237,6 +239,7 @@ impl Desktop {
             usage_scroll: Default::default(),
             menus: Default::default(),
             master: master::Master::new(cx),
+            runs: runs::Runs::new(cx),
             strip: Default::default(),
             scrolls: Default::default(),
             layout,
@@ -280,7 +283,7 @@ impl Render for Desktop {
             viewport,
             usage::shown(&self.display.accounts, self.display.codex_reset),
             !self.dismissed_startup && !self.display.startup.is_empty(),
-            self.master.open,
+            self.panes_covered(),
         );
         let content = self.content(viewport, plan, window, cx);
         let title = frame.has_title().then(|| {
@@ -428,7 +431,7 @@ impl Desktop {
         // Open pane waits for a paired frame before yielding chat input.
         let panes = if self.display.dialog.is_some() {
             Panes::Hidden
-        } else if !self.master.open {
+        } else if !self.panes_covered() {
             Panes::Visible
         } else if self.opening.as_ref().is_some_and(|o| !o.failed) {
             Panes::Opening
@@ -453,7 +456,7 @@ impl Desktop {
         if let Some(dialog) = &self.display.dialog {
             return self.dialog(dialog, cx);
         }
-        let prompt = (self.display.nav.machines.is_empty() && !self.master.open)
+        let prompt = (self.display.nav.machines.is_empty() && !self.panes_covered())
             || self.display.question.is_some();
         let style = self.layout.style;
         let mut root = div()
@@ -588,6 +591,10 @@ impl Desktop {
                         .child(text),
                 );
             }
+        } else if self.runs.is_open() {
+            root = root
+                .child(slot(plan.panes).child(self.conversation(cx)))
+                .children(feedback);
         } else {
             root = root
                 .child(slot(plan.panes).child(self.panes(metrics, cx, startup)))

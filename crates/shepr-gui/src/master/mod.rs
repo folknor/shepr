@@ -2,10 +2,10 @@
 mod editor;
 mod effort;
 mod jump;
-mod markdown;
+pub(crate) mod markdown;
 mod navigation;
 mod review;
-mod selection;
+pub(crate) mod selection;
 mod session;
 mod view;
 use crate::{Desktop, limits};
@@ -882,6 +882,7 @@ impl Desktop {
         }
         self.master.chat.invalidate_choices();
         self.master.open = open;
+        self.runs.close();
         self.master.refresh();
         self.marked.clear();
         self.painted.replace(None);
