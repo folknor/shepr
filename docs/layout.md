@@ -193,11 +193,17 @@ Master reports connection errors for speilegg. Return to panes to see
 terminal messages. Login, restart and layout recovery work without widgets.
 If panes would get less than 160 by 84, the grid takes the full content area.
 
+An agent entry shows its state, the last folder of its working directory
+and the agent type, with the terminal title below. Its background is the
+machine's palette hue, stronger on the focused agent, in place of the
+`selected` and `hover` styles. An unreachable machine's agents lose the
+colour and say Offline. Hover for the machine, workspace and full title.
+
 ## Choosing a workspace
 
 Within each machine, repeated workspace names get their public ID first
 (for example `w2 shepr`). A short directory clue follows when paths differ.
-Hover for the stored directory. Tabs, workspace rows and agent details use
+Hover for the stored directory. Tabs, workspace rows and agent tooltips use
 the same names. The number at the left of a workspace row is its current
 position for keyboard selection. Reordering changes positions, not IDs.
 You can tell Master the machine and visible ID or describe the directory

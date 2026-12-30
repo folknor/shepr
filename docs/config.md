@@ -352,7 +352,7 @@ choose what each entry shows, line by line.
 |---|---|---|
 | `ui.sidebar.spaces.rows` | rows of space tokens | `[["state_icon", "workspace"], []]` |
 | `ui.sidebar.spaces.row_gap` | integer | 0 |
-| `ui.sidebar.agents.rows` | rows of agent tokens | `[["state_icon", "machine", "workspace"], ["agent"]]` |
+| `ui.sidebar.agents.rows` | rows of agent tokens | `[["state_icon", "cwd", "agent"], ["terminal_title_stripped"]]` |
 | `ui.sidebar.agents.row_gap` | integer | 0 |
 | `ui.sidebar.agents.rows_by_agent` | table of agent name to rows | empty |
 
@@ -385,7 +385,7 @@ Agent tokens:
 | `machine` | the name of the machine the agent runs on; shown only when the client shows more than one server |
 | `workspace` | the name of the agent's workspace |
 | `pane` | the pane's name, if it has been given one |
-| `cwd` | the foreground directory or pane directory, relative to home when inside it (`~` for home itself) |
+| `cwd` | the last folder of the foreground directory or pane directory (`~` for home itself) |
 | `agent` | the agent's name, such as `claude` or `codex` |
 | `terminal_title` | the title the program in the pane set |
 | `terminal_title_stripped` | the same title with spinner frames removed |

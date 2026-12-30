@@ -27,6 +27,8 @@ pub(crate) struct Machine {
     preview: Option<LocationTarget>,
     pub label: String,
     pub spaces: Vec<Space>,
+    /// Colours of its agent entries. None while it is unreachable.
+    colors: Option<shepr_term::host_tint::HostPillColors>,
 }
 
 pub(crate) struct Space {
@@ -45,6 +47,10 @@ struct Agent {
     queues: bool,
     machine: usize,
     pane: PublicPaneId,
+    /// What the entry shows: folder and agent, then the terminal title.
+    heading: String,
+    title: Option<String>,
+    /// The fuller description in the tooltip and the accessible name.
     name: String,
     detail: String,
     state: AgentStatus,
@@ -265,6 +271,7 @@ impl Navigation {
                     .to_owned(),
                 preview: endpoint.preview,
                 selected: endpoint.id == presented,
+                colors: endpoint.colors.filter(|_| endpoint.target.is_some()),
                 target: endpoint.target,
                 focused: endpoint.snapshot.and_then(|s| s.focused_pane_id),
                 panes: vec![],
@@ -344,13 +351,12 @@ impl Navigation {
             };
             let space = &nav.machines[machine].spaces[workspace];
             let mut detail = format!("{} / {}", nav.machines[machine].label, space.name);
-            if let Some(title) = a
-                .terminal_title_stripped
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
+            let title = a.terminal_title_stripped.clone().filter(|s| !s.is_empty());
+            if let Some(title) = &title {
                 detail.push_str(&format!(" / {title}"));
             }
+            let folder = row.folder.unwrap_or(&space.name);
+            let heading = format!("{folder} · {}", a.agent.label());
             let mut name = a.agent.label().to_owned();
             if let Some(label) = pane {
                 name.push_str(&format!("  {label}"));
@@ -360,6 +366,8 @@ impl Navigation {
                 queues: matches!(a.agent.label(), "claude" | "codex"),
                 machine,
                 pane: row.pane,
+                heading,
+                title,
                 name,
                 detail,
                 state: row.status,
@@ -420,6 +428,10 @@ pub(crate) fn dot(style: Style, state: AgentStatus) -> Div {
         .when(state != AgentStatus::Idle, |d| d.bg(rgb(color)))
 }
 
+fn packed(color: shepr_term::RgbColor) -> gpui::Rgba {
+    rgb(u32::from_be_bytes([0, color.r, color.g, color.b]))
+}
+
 impl Desktop {
     pub(super) fn accent(&self) -> u32 {
         if let Some(color) = self.layout.style.accent {
@@ -459,6 +471,19 @@ impl Desktop {
             .state
             .and_then(MachineState::action)
             .filter(|_| id == LocationTarget::Machine);
+        // Agents of every machine share one list, so theirs carry its colour.
+        let (plain, selected, hover) = match m.colors {
+            Some(colors) if matches!(id, LocationTarget::Pane(_)) => (
+                Some(packed(colors.tint)),
+                packed(colors.tint_focused),
+                packed(colors.tint_focused),
+            ),
+            _ => (
+                None,
+                rgb(self.layout.style.selected),
+                rgb(self.layout.style.hover),
+            ),
+        };
         div()
             .id(gpui::SharedString::from(format!("{}-{id:?}", m.label)))
             .role(gpui::Role::ListBoxOption)
@@ -480,15 +505,14 @@ impl Desktop {
             .px(px(10.))
             .py(px(self.layout.style.padding.into()))
             .rounded_md()
-            .when(focused && m.selected, |d| {
-                d.bg(rgb(self.layout.style.selected))
-            })
+            .when_some(plain, Styled::bg)
+            .when(focused && m.selected, |d| d.bg(selected))
             .when(m.preview == Some(id), |d| {
                 d.border_1().border_color(rgb(self.accent()))
             })
             .when(target.is_some() || action.is_some(), |d| {
                 d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(self.layout.style.hover)))
+                    .hover(move |s| s.bg(hover))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -631,34 +655,33 @@ impl Desktop {
                 .child(format!("AGENTS    {}", nav.agents.len())),
         );
         for a in &nav.agents {
+            let machine = &nav.machines[a.machine];
+            let state = if a.stale { "Offline" } else { a.state.label() };
             let heading = line()
-                .flex_wrap()
-                .justify_between()
-                .gap_y_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .max_w_full()
-                        .child(dot(style, a.state))
-                        .child(div().min_w_0().truncate().child(a.name.clone())),
+                .when_some(machine.colors, |d, c| d.text_color(packed(c.text)))
+                .child(dot(style, a.state))
+                .child(title(a.heading.clone()))
+                .when(a.stale, |d| d.child(muted(style).flex_none().child(state)));
+            let body = div().child(heading).when_some(a.title.clone(), |d, text| {
+                // Under the heading's text, past the dot and its gap.
+                d.child(
+                    line().pl(px(16.)).child(
+                        muted(style)
+                            .when_some(machine.colors, |d, c| d.text_color(packed(c.dim)))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(text),
+                    ),
                 )
-                .child(muted(style).flex_none().child(if a.stale {
-                    "Offline"
-                } else {
-                    a.state.label()
-                }));
-            let body = div()
-                .child(heading)
-                .child(muted(style).overflow_hidden().child(a.detail.clone()));
+            });
             list = list.child(self.row(
                 cx,
-                &nav.machines[a.machine],
+                machine,
                 LocationTarget::Pane(a.pane),
                 a.focused,
-                (format!("{} {}", a.name, a.detail), body),
-                format!("{}\n{}", a.name, a.detail),
+                (format!("{} {state} {}", a.name, a.detail), body),
+                format!("{}  {state}\n{}", a.name, a.detail),
             ));
         }
         list

@@ -33,6 +33,8 @@ pub(in crate::shell) struct AgentRow {
     pub(in crate::shell) pane_id: shepr_protocol::PublicPaneId,
     pub(in crate::shell) status: shepr_protocol::AgentStatus,
     pub(in crate::shell) focused: bool,
+    /// The pane's working directory as the sidebar shows it.
+    pub(in crate::shell) folder: Option<String>,
     pub(in crate::shell::sidebar) rows: Vec<Vec<ResolvedToken>>,
     pub(in crate::shell) state_change_seq: shepr_protocol::StateChangeSeq,
 }
@@ -106,14 +108,16 @@ struct AgentRowIndex<'a> {
     home_dir: Option<&'a std::path::Path>,
 }
 
-/// How the sidebar shows a pane's working directory: relative to the pane
-/// host's home when inside it (`~` for home itself), otherwise absolute.
+/// How the sidebar shows a pane's working directory: its last folder, or `~`
+/// for the pane host's home itself. A path without one, such as `/`, is whole.
 fn shown_cwd(cwd: &std::path::Path, home: Option<&std::path::Path>) -> String {
-    match home.and_then(|home| cwd.strip_prefix(home).ok()) {
-        Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
-        Some(relative) => relative.to_string_lossy().into_owned(),
-        None => cwd.to_string_lossy().into_owned(),
+    if home == Some(cwd) {
+        return "~".to_owned();
     }
+    cwd.file_name()
+        .unwrap_or(cwd.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl<'a> AgentRowIndex<'a> {
@@ -184,6 +188,7 @@ impl<'a> AgentRowIndex<'a> {
             pane_id: agent.pane_id,
             status: agent.agent_status,
             focused: self.focused_pane_id == Some(&agent.pane_id),
+            folder: cwd,
             rows,
             state_change_seq: agent.state_change_seq,
         })
@@ -310,17 +315,14 @@ mod tests {
     use crate::shell::presentation::text::{display_width, put_text};
 
     #[test]
-    fn shown_cwd_is_relative_to_home_without_tilde_prefix() {
+    fn shown_cwd_is_the_last_folder_or_a_tilde_for_home() {
         use std::path::Path;
         let home = Some(Path::new("/home/u"));
-        assert_eq!(super::shown_cwd(Path::new("/home/u/src/x"), home), "src/x");
+        assert_eq!(super::shown_cwd(Path::new("/home/u/src/x"), home), "x");
         assert_eq!(super::shown_cwd(Path::new("/home/u"), home), "~");
-        assert_eq!(
-            super::shown_cwd(Path::new("/home/uu/x"), home),
-            "/home/uu/x"
-        );
-        assert_eq!(super::shown_cwd(Path::new("/srv"), home), "/srv");
-        assert_eq!(super::shown_cwd(Path::new("/home/u/a"), None), "/home/u/a");
+        assert_eq!(super::shown_cwd(Path::new("/srv/y"), home), "y");
+        assert_eq!(super::shown_cwd(Path::new("/"), home), "/");
+        assert_eq!(super::shown_cwd(Path::new("/home/u"), None), "u");
     }
 
     #[test]

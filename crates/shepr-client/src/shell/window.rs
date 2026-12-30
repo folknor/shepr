@@ -598,12 +598,16 @@ pub struct EndpointView<'a> {
     pub snapshot: Option<&'a ClientShellSnapshot>,
     /// Only online endpoints issue targets, even when stale rows remain visible.
     pub target: Option<WindowTarget>,
+    /// The machine's sidebar colours, once the window reported its theme.
+    pub colors: Option<shepr_term::host_tint::HostPillColors>,
 }
 
 /// In the same filtered, sorted order as the terminal sidebar.
 pub struct AgentView<'a> {
     pub endpoint: &'a ClientEndpointId,
     pub pane: PublicPaneId,
+    /// The last folder of the pane's working directory, `~` for home.
+    pub folder: Option<&'a str>,
     pub status: shepr_protocol::AgentStatus,
     pub focused: bool,
     pub stale: bool,
@@ -636,6 +640,11 @@ impl ClientShellState {
                 machine: entry.machine_state(),
                 diagnostic: self.machine_diagnostics.message(id),
                 snapshot,
+                colors: self
+                    .config
+                    .host_hues
+                    .hue_for(id)
+                    .and_then(|hue| self.host_pills.as_ref()?.colors(hue)),
                 target: snapshot
                     .zip(entry.snapshot_generation())
                     .filter(|_| entry.state.usable())
@@ -656,6 +665,7 @@ impl ClientShellState {
             .map(|row| AgentView {
                 endpoint: &row.endpoint_id,
                 pane: row.agent.pane_id,
+                folder: row.agent.folder.as_deref(),
                 status: row.agent.status,
                 focused: row.agent.focused,
                 stale: row.stale,

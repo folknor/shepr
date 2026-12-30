@@ -49,7 +49,7 @@ pub(in crate::shell::sidebar) struct AgentTokenContext<'a> {
     pub(in crate::shell::sidebar) machine: Option<&'a str>,
     pub(in crate::shell::sidebar) workspace: &'a str,
     pub(in crate::shell::sidebar) pane: Option<&'a str>,
-    /// The pane's working directory as shown, already shortened against home.
+    /// The pane's working directory as shown, already cut to its last folder.
     pub(in crate::shell::sidebar) cwd: Option<&'a str>,
     pub(in crate::shell::sidebar) agent_label: Option<&'a str>,
     pub(in crate::shell::sidebar) terminal_title: Option<&'a str>,

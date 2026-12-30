@@ -477,8 +477,8 @@ impl Default for AgentsSidebarConfig {
             rows: vec![
                 vec![
                     AgentSidebarToken::StateIcon,
-                    AgentSidebarToken::Machine,
                     AgentSidebarToken::Cwd,
+                    AgentSidebarToken::Agent,
                 ],
                 vec![AgentSidebarToken::TerminalTitleStripped],
             ],
@@ -542,8 +542,8 @@ mod tests {
             vec![
                 vec![
                     AgentSidebarToken::StateIcon,
-                    AgentSidebarToken::Machine,
                     AgentSidebarToken::Cwd,
+                    AgentSidebarToken::Agent,
                 ],
                 vec![AgentSidebarToken::TerminalTitleStripped],
             ]
