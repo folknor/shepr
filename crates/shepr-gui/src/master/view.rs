@@ -592,9 +592,7 @@ impl Desktop {
                     gpui::canvas(
                         |_, _, _| (),
                         move |bounds, (), window, _| {
-                            if uncovered
-                                && window.content_mask().bounds.intersect(&bounds) == bounds
-                            {
+                            if uncovered && super::shows_all(window.content_mask().bounds, bounds) {
                                 painted.set(Some(revision));
                                 // The hint was drawn before this frame could
                                 // show that the choice now fits.

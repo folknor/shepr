@@ -258,6 +258,8 @@ def supervise(home, lease):
             "XDG_STATE_HOME": "/work/state",
             "LP_NUM_THREADS": "3",
             "RAYON_NUM_THREADS": "2",
+            # Nvidia's EGL library crashes Xvfb without its device nodes.
+            "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
         }
         subprocess.run(sandbox(home), env=env, check=True)
     finally:

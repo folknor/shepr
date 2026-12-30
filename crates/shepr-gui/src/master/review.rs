@@ -215,8 +215,7 @@ impl Desktop {
                         gpui::canvas(
                             |_, _, _| (),
                             move |bounds, (), window, _| {
-                                if visible
-                                    && window.content_mask().bounds.intersect(&bounds) == bounds
+                                if visible && super::shows_all(window.content_mask().bounds, bounds)
                                 {
                                     reviewed.set(Some(revision));
                                     if ready {

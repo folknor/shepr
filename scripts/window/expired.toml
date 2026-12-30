@@ -1,0 +1,13 @@
+# The session expires after a minute, so the second message waits for a choice.
+server = """
+[session]
+master_session_ttl_minutes = 1
+"""
+steps = ["key:ctrl+shift+m", "type:First message", "key:Return", "text:First reply",
+         "wait:62", "type:Second message", "key:Return", "text:Waiting to send"]
+[[turns]]
+reply = "First reply"
+tokens = 8217
+[[turns]]
+reply = "Second reply"
+tokens = 8300

@@ -22,6 +22,17 @@ use shepr_termio::text_editor::repair_caret;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
+/// Whether `mask` leaves all of `bounds` visible. Positions are fractions at
+/// most window scales, so comparing an intersection for equality fails on
+/// rounding alone. Half a pixel hides nothing the owner could miss.
+fn shows_all(mask: gpui::Bounds<gpui::Pixels>, bounds: gpui::Bounds<gpui::Pixels>) -> bool {
+    let slack = gpui::px(0.5);
+    mask.left() <= bounds.left() + slack
+        && mask.top() <= bounds.top() + slack
+        && mask.right() + slack >= bounds.right()
+        && mask.bottom() + slack >= bounds.bottom()
+}
+
 #[derive(Default)]
 struct Chat {
     navigation: u64,
@@ -887,6 +898,29 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn a_whole_choice_counts_as_shown_at_every_scale() {
+        use gpui::{Bounds, point, px, size};
+        let mut rounded = false;
+        for zoom in [0.5, 0.9, 1., 1.1, 1.3, 1.7, 2.] {
+            let at = |y: f32, height: f32| {
+                Bounds::new(
+                    point(px(343. / zoom), px(y / zoom)),
+                    size(px(857. / zoom), px(height / zoom)),
+                )
+            };
+            let mask = at(0., 800.);
+            for y in 0_u16..=738 {
+                let choice = at(f32::from(y), 62.);
+                rounded |= mask.intersect(&choice) != choice;
+                assert!(shows_all(mask, choice), "{zoom} {y}");
+            }
+            assert!(!shows_all(mask, at(742., 62.)));
+            assert!(!shows_all(mask, at(-4., 62.)));
+        }
+        assert!(rounded, "no position exercises the rounding");
+    }
 
     pub(super) fn master() -> Master {
         let (tx, _rx) = mpsc::channel(4);
