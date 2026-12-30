@@ -232,11 +232,9 @@ pub enum NavDirection {
 /// A node in the BSP tree. A pane leaf names a pane by its ID; the pane's
 /// state and public number live in the record the owner of the layout keeps
 /// under that ID.
+// A split's fields stay inline: boxing them would allocate once more per split
+// to save a few bytes per leaf.
 #[derive(Clone)]
-#[expect(
-    variant_size_differences,
-    reason = "a split is 23 bytes; boxing it would allocate per split to save that much per leaf"
-)]
 pub enum Node {
     Pane(PaneId),
     Split {

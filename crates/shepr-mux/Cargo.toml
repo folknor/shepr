@@ -12,7 +12,6 @@ regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shepr-agent = { path = "../shepr-agent" }
-shepr-config = { path = "../shepr-config" }
 shepr-core = { path = "../shepr-core" }
 shepr-detect = { path = "../shepr-detect" }
 shepr-git = { path = "../shepr-git" }
@@ -30,6 +29,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 # Tests check exact Linux errno values and make a FIFO.
 libc = { workspace = true }
+# A test takes the default scrollback limit.
+shepr-config = { path = "../shepr-config" }
 # Tests parse host key sequences into the keys panes encode.
 shepr-termio = { path = "../shepr-termio" }
 shepr-test-fixtures = { path = "../shepr-test-fixtures" }

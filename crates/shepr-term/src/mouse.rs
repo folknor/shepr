@@ -19,10 +19,6 @@ use crate::limits::UTF8_MOUSE_REPORT_INITIAL_CAPACITY;
 /// The server converts an admitted wire position into this one just before
 /// encoding, so the two stay separate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    variant_size_differences,
-    reason = "a Copy value of at most a dozen bytes; boxing the pixel form would allocate per mouse event"
-)]
 pub enum Position {
     Cell {
         column: u16,

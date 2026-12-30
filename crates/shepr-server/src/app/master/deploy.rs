@@ -566,10 +566,6 @@ fn observation_error(phase: &'static str, record: &Path, error: &io::Error) {
 }
 
 #[derive(Debug, PartialEq)]
-#[expect(
-    variant_size_differences,
-    reason = "one short-lived value per deploy poll; a second enum to save a few bytes buys nothing"
-)]
 enum Observation {
     Running,
     Completed(i32),

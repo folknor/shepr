@@ -87,7 +87,6 @@ trivial_casts = "deny"
 trivial_numeric_casts = "deny"
 unreachable_pub = "deny"
 unused = "deny"
-variant_size_differences = "deny"
 
 # Doc links and doc markup. Clippy and the test phases never run rustdoc, so
 # these are evaluated by brokkr's `[rustdoc]` phase (`brokkr.toml`), which

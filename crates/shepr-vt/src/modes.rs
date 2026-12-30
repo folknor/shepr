@@ -52,10 +52,6 @@ impl ExtraMode {
 
 /// How a mode's current value is read.
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    variant_size_differences,
-    reason = "a Copy mode-table entry of eight bytes; the terminal mode flags are the largest"
-)]
 pub(super) enum Getter {
     Term(TermMode),
     CursorBlink,

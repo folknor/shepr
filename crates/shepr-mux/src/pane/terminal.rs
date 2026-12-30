@@ -399,10 +399,6 @@ pub(crate) struct PaneTerminalCore {
 /// (`counters.rs`); the detection and persistence boundaries read them through
 /// accessors that hand out only equality tokens.
 #[derive(Clone, Copy)]
-#[expect(
-    variant_size_differences,
-    reason = "a short-lived value passed by copy; the largest variant is one slice and two flags"
-)]
 enum CoreMutation<'a> {
     Output {
         bytes: &'a [u8],

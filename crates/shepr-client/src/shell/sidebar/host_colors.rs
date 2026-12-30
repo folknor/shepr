@@ -93,10 +93,6 @@ impl ClientShellState {
 }
 
 /// How the entries of an endpoint with a configured hue are drawn.
-#[expect(
-    variant_size_differences,
-    reason = "the tinted variant is 15 bytes against 1; the value is Copy and lives on the stack per entry drawn, so boxing it would cost more than the size gap"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::shell::sidebar) enum PillLook {
     /// Truecolour derived from the terminal's reported background.

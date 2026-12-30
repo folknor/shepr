@@ -54,10 +54,6 @@ impl ClientKeyKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[expect(
-    variant_size_differences,
-    reason = "a char is four bytes; the whole key code is a small value"
-)]
 pub enum ClientKeyCode {
     Backspace,
     Enter,

@@ -3,10 +3,6 @@ use std::path::Path;
 
 /// How the staged file gets its permissions: managed assets are created
 /// fresh, while a user config keeps the permissions of the file it replaces.
-#[expect(
-    variant_size_differences,
-    reason = "a short-lived Copy argument, never stored in bulk, so the gap between the bool and the path reference costs nothing"
-)]
 #[derive(Clone, Copy)]
 pub(super) enum PermissionPolicy<'a> {
     ManagedAsset { executable: bool },

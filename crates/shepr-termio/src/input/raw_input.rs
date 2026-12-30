@@ -1405,10 +1405,6 @@ enum ControlStringFamily {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    variant_size_differences,
-    reason = "a Copy scan result of sixteen bytes, returned by value from the input parser"
-)]
 enum ControlString {
     Complete {
         len: usize,
