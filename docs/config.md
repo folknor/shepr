@@ -801,10 +801,11 @@ broken global file supplies no login override. A malformed helper setting
 in a readable table still fails validation.
 
 An inherited `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` keeps control.
-Otherwise shepr prefers a current saved Claude login. With a missing or
-expired login it runs the configured helper before launching Claude. Without
-a helper Claude handles its own login. A refusal after launch never triggers
-a second send.
+Otherwise shepr prefers the saved Claude login, including one whose access
+token has expired but that Claude can still renew. Only when the login is
+missing or can no longer be renewed does it run the configured helper before
+launching Claude. Without a helper Claude handles its own login. A refusal
+after launch never triggers a second send.
 
 Use a noninteractive command that works from the application menu. It runs
 under `/bin/sh -c` in HOME with closed input and four seconds to finish.

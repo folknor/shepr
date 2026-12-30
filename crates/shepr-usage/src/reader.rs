@@ -36,15 +36,16 @@ pub enum SavedLogin {
 
 impl ReadResult {
     pub(crate) fn active_login(&self) -> SavedLogin {
-        let expiry = match self {
-            Self::Parsed(ParsedCredentials::Usable(c)) => c.expires_at,
-            Self::Parsed(ParsedCredentials::MissingProfileScope(expiry)) => *expiry,
+        // An expired access token alone does not end the login: Claude renews it.
+        let end = match self {
+            Self::Parsed(ParsedCredentials::Usable(c)) => c.login_ends_at,
+            Self::Parsed(ParsedCredentials::MissingProfileScope(end)) => *end,
             Self::Missing | Self::Parsed(ParsedCredentials::LoggedOut) => {
                 return SavedLogin::AbsentOrExpired;
             }
             _ => return SavedLogin::Unavailable,
         };
-        if expiry.is_none_or(|t| t > std::time::SystemTime::now()) {
+        if end.is_none_or(|t| t > std::time::SystemTime::now()) {
             SavedLogin::Current
         } else {
             SavedLogin::AbsentOrExpired
@@ -61,7 +62,7 @@ impl ReadResult {
     }
 }
 
-/// Check the same file and expiry that the meter uses before launching Claude.
+/// Check whether Claude can use its saved login, renewing it if needed.
 pub fn active_claude_login(directory: std::path::PathBuf) -> SavedLogin {
     read_source(&SourceLocator {
         provider: crate::Provider::Claude,
@@ -115,6 +116,14 @@ mod tests {
             (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:inference"]}}"#.as_slice(), true),
             (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:inference"],"expiresAt":0}}"#.as_slice(), false),
             (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:profile"]}}"#.as_slice(), true),
+            // An expired access token that Claude can still renew.
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":0,"refreshToken":"r","refreshTokenExpiresAt":99999999999999}}"#.as_slice(), true),
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","scopes":["user:inference"],"expiresAt":0,"refreshToken":"r","refreshTokenExpiresAt":99999999999999}}"#.as_slice(), true),
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":0,"refreshToken":"r"}}"#.as_slice(), true),
+            // Nothing left to renew with.
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":0,"refreshToken":"r","refreshTokenExpiresAt":1}}"#.as_slice(), false),
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":0,"refreshToken":"","refreshTokenExpiresAt":99999999999999}}"#.as_slice(), false),
+            (br#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":0,"refreshToken":null}}"#.as_slice(), false),
         ] {
             let parsed=crate::credentials::parse(Provider::Claude,bytes).expect("fixture");
             assert_eq!(ReadResult::Parsed(parsed).active_login() == SavedLogin::Current, active);

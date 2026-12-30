@@ -1,7 +1,7 @@
 //! Agent credential files: Claude Code's `.credentials.json` and Codex's
 //! `auth.json`, read for the access token and the facts that route and bound
-//! it. Refresh tokens are never deserialized. Nothing here writes a file or
-//! refreshes a token.
+//! it. A refresh token's value is never kept, only whether Claude has one.
+//! Nothing here writes a file or refreshes a token.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +43,9 @@ pub(crate) struct Credential {
     pub(crate) access_token: Option<Secret>,
     /// When the access token stops being accepted, if known.
     pub(crate) expires_at: Option<SystemTime>,
+    /// When the saved login itself ends, if known. The agent renews an expired
+    /// access token until then, so this can be much later than `expires_at`.
+    pub(crate) login_ends_at: Option<SystemTime>,
     pub(crate) routing: Routing,
     pub(crate) identity: IdentityHints,
 }
@@ -78,6 +81,7 @@ pub(crate) enum ParsedCredentials {
     ApiKey,
     /// The file is well formed JSON but not a shape this reads.
     Unsupported,
+    /// Carries when the saved login itself ends, if known.
     MissingProfileScope(Option<SystemTime>),
     HelperFailed,
 }
@@ -91,8 +95,8 @@ pub(crate) enum ParseFailure {
 }
 
 /// Claude Code's `.credentials.json`, typed so only these fields are ever
-/// materialized: every other field (the refresh token among them) is skipped
-/// by the parser without being allocated.
+/// materialized: every other field is skipped by the parser without being
+/// allocated, and the refresh token leaves only its presence.
 #[derive(serde::Deserialize)]
 struct ClaudeFile {
     #[serde(rename = "claudeAiOauth", default)]
@@ -105,10 +109,33 @@ struct ClaudeOauth {
     access_token: Option<String>,
     #[serde(rename = "expiresAt", default)]
     expires_at: Option<Value>,
+    #[serde(rename = "refreshToken", default)]
+    refresh_token: Option<Presence>,
+    #[serde(rename = "refreshTokenExpiresAt", default)]
+    refresh_expires_at: Option<Value>,
     #[serde(default)]
     scopes: Option<Value>,
     #[serde(rename = "subscriptionType", default)]
     subscription_type: Option<Value>,
+}
+
+/// Whether a secret string is nonempty. Its value is dropped by the parser.
+struct Presence(bool);
+
+impl<'de> serde::Deserialize<'de> for Presence {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Presence;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Presence, E> {
+                Ok(Presence(!text.is_empty()))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
 }
 
 /// Codex's `auth.json`, typed the same way: the refresh token is skipped
@@ -179,6 +206,7 @@ pub(crate) fn external_claude(bytes: Vec<u8>) -> ParsedCredentials {
         generation,
         access_token: None,
         expires_at: None,
+        login_ends_at: None,
         routing,
         identity: IdentityHints::default(),
     })
@@ -191,11 +219,20 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
     let Some(access_token) = token(oauth.access_token) else {
         return ParsedCredentials::LoggedOut;
     };
-    let expires_at = oauth
-        .expires_at
-        .as_ref()
-        .and_then(Value::as_u64)
-        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)));
+    let instant = |value: &Option<Value>| {
+        value
+            .as_ref()
+            .and_then(Value::as_u64)
+            .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
+    };
+    let expires_at = instant(&oauth.expires_at);
+    // Claude renews the access token itself while the refresh token lasts. A
+    // refresh token without a recorded expiry has no known end.
+    let login_ends_at = if oauth.refresh_token.is_some_and(|token| token.0) {
+        expires_at.and_then(|access| instant(&oauth.refresh_expires_at).map(|end| end.max(access)))
+    } else {
+        expires_at
+    };
     let scopes: Vec<&str> = oauth
         .scopes
         .as_ref()
@@ -207,7 +244,7 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
     // A file without profile scope cannot supply our profile lookup.
     // It may still be a current login for inference.
     if !scopes.is_empty() && !scopes.contains(&"user:profile") {
-        return ParsedCredentials::MissingProfileScope(expires_at);
+        return ParsedCredentials::MissingProfileScope(login_ends_at);
     }
     let routing = Routing::default();
     let generation = generation(Provider::Claude, access_token.expose(), &routing, "oauth");
@@ -216,6 +253,7 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
         generation,
         access_token: Some(access_token),
         expires_at,
+        login_ends_at,
         routing,
         identity: IdentityHints {
             plan: scalar_text(oauth.subscription_type.as_ref()),
@@ -300,6 +338,7 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         generation,
         access_token: Some(access_token),
         expires_at,
+        login_ends_at: expires_at,
         routing,
         identity: IdentityHints {
             principal,
