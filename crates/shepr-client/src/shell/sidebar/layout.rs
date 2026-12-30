@@ -56,18 +56,19 @@ pub(in crate::shell) struct ExpandedSidebarView {
 }
 
 pub(in crate::shell) enum ExpandedSlot {
-    Machine {
-        hit: MachineHit,
-        endpoint: usize,
-    },
-    /// A configured machine's state entry, in place of its workspaces while it is
-    /// not connected.
+    /// A machine above its workspaces, or one that has none.
+    Machine { hit: MachineHit, endpoint: usize },
+    /// The row of a configured machine that is not connected: its name and state.
     MachineEntry {
         hit: MachineEntryHit,
+        machine: MachineHit,
         endpoint: usize,
     },
     Workspace {
         hit: WorkspaceHit,
+        /// Set when this is a machine's only workspace: the row shows the machine
+        /// and stands for both.
+        machine: Option<MachineHit>,
         nested: Rect,
         endpoint: usize,
         entry: usize,
@@ -120,6 +121,8 @@ pub(in crate::shell) enum CollapsedSlot {
     },
     Workspace {
         hit: WorkspaceHit,
+        /// Set, with the machine's number, when this is a machine's only workspace.
+        machine: Option<(MachineHit, usize)>,
         endpoint: usize,
         entry: usize,
     },
@@ -161,13 +164,32 @@ impl SidebarInputs<'_> {
     pub(super) fn endpoint_label<'b>(&'b self, endpoint_id: &'b ClientEndpointId) -> &'b str {
         endpoint_id.display_label(&self.config.local_label)
     }
+
+    /// Whether `endpoint` is one of several machines and has a single workspace, so
+    /// one row stands for both.
+    fn condensed(&self, endpoint: usize) -> bool {
+        !self.single_endpoint()
+            && self
+                .endpoints
+                .get(endpoint)
+                .and_then(ClientShellEndpoint::listed_snapshot)
+                .is_some_and(|snapshot| snapshot.workspaces.len() == 1)
+    }
+
+    /// The number the collapsed strip shows for a configured machine.
+    fn machine_number(&self, endpoint: usize) -> usize {
+        self.endpoints[..=endpoint]
+            .iter()
+            .filter(|endpoint| !endpoint.endpoint_id.is_local())
+            .count()
+    }
 }
 
 /// One row of the flattened workspace list.
 #[derive(Clone, Copy)]
 enum Row {
     Endpoint(usize),
-    /// A configured machine's state entry, in the expanded sidebar only.
+    /// A machine that is not connected, in the expanded sidebar only.
     MachineEntry(usize),
     Workspace {
         endpoint: usize,
@@ -184,29 +206,44 @@ pub(super) fn agent_sort_label(
     }
 }
 
-/// The text and color of an expanded machine row's status signal. A configured
-/// machine's state is said by its workspaces or by its entry below the row, so
-/// it shows its glyph only as the badge of a diagnostic, which a click reopens.
+/// The words at the right of an expanded machine row, only when there is something to
+/// say or choose, and whether choosing the row acts on them.
 pub(super) fn endpoint_signal(
     endpoint: &ClientShellEndpoint,
-    diagnostics: &MachineDiagnostics,
     palette: &Palette,
-) -> (String, ratatui::style::Color) {
-    if !endpoint.endpoint_id.is_local() {
-        let (glyph, color) = endpoint.row_glyph(palette);
-        if !diagnostics.has(&endpoint.endpoint_id) {
-            return (String::new(), color);
-        }
-        return (glyph.to_owned(), color);
+) -> Option<(String, ratatui::style::Color, bool)> {
+    if let Some(state) = endpoint.machine_state() {
+        let actionable = state.action().is_some();
+        let color = if actionable {
+            palette.accent
+        } else {
+            palette.overlay0
+        };
+        return Some((state.short_label().to_owned(), color, actionable));
     }
-    let (glyph, state, color) = endpoint_status_presentation(endpoint.state.status(), palette);
-    let signal = if endpoint.state.status() == ClientEndpointStatus::Attention {
+    let status = endpoint.state.status();
+    (status == ClientEndpointStatus::Attention).then(|| {
+        let (glyph, state, color) = endpoint_status_presentation(status, palette);
         // The shared status presentation spells it.
-        format!("{glyph} {state}")
+        (format!("{glyph} {state}"), color, false)
+    })
+}
+
+/// The hit of the expanded machine row at `rect`. Its badge, the state column, reopens
+/// a diagnostic.
+fn expanded_machine_hit(inputs: &SidebarInputs<'_>, endpoint: usize, rect: Rect) -> MachineHit {
+    let endpoint = &inputs.endpoints[endpoint];
+    let status_badge = if inputs.machine_diagnostics.has(&endpoint.endpoint_id) {
+        let (glyph, _) = endpoint.row_glyph(inputs.palette);
+        Rect::new(rect.x.saturating_add(1), rect.y, display_width(glyph), 1).intersection(rect)
     } else {
-        String::new()
+        Rect::default()
     };
-    (signal, color)
+    MachineHit {
+        rect,
+        status_badge,
+        location: Location::machine(endpoint.endpoint_id.clone()),
+    }
 }
 
 /// Lays out the sidebar in `area` and resolves the scroll state against that layout.
@@ -321,29 +358,30 @@ fn workspace_reveal_row(
     None
 }
 
-/// Whether a list shows configured machines' state entries as rows of their own. The
-/// collapsed strip shows a machine's state as the glyph on its machine row instead.
+/// Whether a list spells out the state of a machine that is not connected. The
+/// collapsed strip shows it as the glyph on a plain machine row instead.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryRows {
     Shown,
     Hidden,
 }
 
-/// The flattened endpoint, entry and workspace rows, in drawing order. Every machine
-/// is listed expanded: its row, then its workspaces while it is connected, or its
-/// state entry while it is not.
+/// The flattened endpoint, entry and workspace rows, in drawing order. Among several
+/// machines each takes one row, with its workspaces below only when it has more than
+/// one: a machine with a single workspace is that workspace's row.
 fn flattened_rows(inputs: &SidebarInputs<'_>, entry_rows: EntryRows) -> Vec<Row> {
     let single_endpoint = inputs.single_endpoint();
     let mut rows = Vec::new();
     for (endpoint_index, endpoint) in inputs.endpoints.iter().enumerate() {
-        if !single_endpoint {
-            rows.push(Row::Endpoint(endpoint_index));
-        }
-        if endpoint.machine_entry().is_some() {
-            if entry_rows == EntryRows::Shown {
-                rows.push(Row::MachineEntry(endpoint_index));
-            }
+        if endpoint.machine_state().is_some() {
+            rows.push(match entry_rows {
+                EntryRows::Shown => Row::MachineEntry(endpoint_index),
+                EntryRows::Hidden => Row::Endpoint(endpoint_index),
+            });
             continue;
+        }
+        if !single_endpoint && !inputs.condensed(endpoint_index) {
+            rows.push(Row::Endpoint(endpoint_index));
         }
         if let Some(snapshot) = endpoint.listed_snapshot() {
             rows.extend((0..snapshot.workspaces.len()).map(|entry| Row::Workspace {
@@ -399,10 +437,6 @@ fn resolve_collapsed(
             match *row {
                 Row::Endpoint(endpoint_index) => {
                     let endpoint = &inputs.endpoints[endpoint_index];
-                    let machine_number = inputs.endpoints[..=endpoint_index]
-                        .iter()
-                        .filter(|endpoint| !endpoint.endpoint_id.is_local())
-                        .count();
                     let mut status_badge = Rect::default();
                     if !endpoint.endpoint_id.is_local() {
                         let (glyph, _) = endpoint.row_glyph(palette);
@@ -417,7 +451,7 @@ fn resolve_collapsed(
                             location: Location::machine(endpoint.endpoint_id.clone()),
                         },
                         endpoint: endpoint_index,
-                        machine_number,
+                        machine_number: inputs.machine_number(endpoint_index),
                     });
                 }
                 // The strip shows a machine's state on its machine row.
@@ -427,6 +461,14 @@ fn resolve_collapsed(
                     else {
                         continue;
                     };
+                    let machine = inputs.condensed(endpoint).then(|| {
+                        let hit = MachineHit {
+                            rect,
+                            status_badge: Rect::default(),
+                            location: Location::machine(endpoint_id.clone()),
+                        };
+                        (hit, inputs.machine_number(endpoint))
+                    });
                     slots.push(CollapsedSlot::Workspace {
                         hit: WorkspaceHit {
                             rect,
@@ -435,6 +477,7 @@ fn resolve_collapsed(
                                 workspace.workspace_id,
                             ),
                         },
+                        machine,
                         endpoint,
                         entry,
                     });
@@ -521,16 +564,6 @@ fn resolve_expanded(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, detail_area) = expanded_sidebar_sections(area, inputs.section_split);
-    let section_divider = sidebar_section_divider_rect(area, inputs.section_split);
-    let body = Rect::new(
-        workspace_area.x,
-        workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
-        workspace_area.width,
-        workspace_area
-            .height
-            .saturating_sub(WORKSPACE_HEADER_ROWS + WORKSPACE_FOOTER_ROWS),
-    );
     let rows = flattened_rows(inputs, EntryRows::Shown);
     let heights = rows
         .iter()
@@ -539,6 +572,7 @@ fn resolve_expanded(
             Row::MachineEntry(endpoint) => inputs.endpoints[endpoint]
                 .machine_entry()
                 .map_or(1, |entry| 1 + u16::from(entry.hint.is_some())),
+            Row::Workspace { endpoint, .. } if inputs.condensed(endpoint) => 1,
             Row::Workspace { endpoint, entry } => {
                 workspace_of(inputs, endpoint, entry).map_or(1, |(_, workspace)| {
                     let len = crate::shell::sidebar::workspace_rows(
@@ -567,6 +601,23 @@ fn resolve_expanded(
             _ => 0,
         })
         .collect::<Vec<_>>();
+    // A list shorter than its share of the sidebar leaves the rest to the agents. One
+    // row stays free below it, where a drop after the last workspace is marked.
+    let needed = heights.iter().chain(&gaps).fold(
+        WORKSPACE_HEADER_ROWS + 1 + WORKSPACE_FOOTER_ROWS,
+        |sum, rows| sum.saturating_add(*rows),
+    );
+    let (workspace_area, detail_area) =
+        expanded_sidebar_sections(area, inputs.section_split, needed);
+    let section_divider = sidebar_section_divider_rect(area, inputs.section_split, needed);
+    let body = Rect::new(
+        workspace_area.x,
+        workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
+        workspace_area.width,
+        workspace_area
+            .height
+            .saturating_sub(WORKSPACE_HEADER_ROWS + WORKSPACE_FOOTER_ROWS),
+    );
     let target = workspace_reveal_row(
         &rows,
         inputs,
@@ -587,22 +638,9 @@ fn resolve_expanded(
                     if y >= body.bottom() {
                         break;
                     }
-                    let endpoint = &inputs.endpoints[endpoint_index];
                     let rect = Rect::new(body.x, y, content_width, 1);
-                    let (signal, _) =
-                        endpoint_signal(endpoint, inputs.machine_diagnostics, inputs.palette);
-                    let signal_width = display_width(&signal).min(rect.width);
                     slots.push(ExpandedSlot::Machine {
-                        hit: MachineHit {
-                            rect,
-                            status_badge: Rect::new(
-                                rect.right().saturating_sub(signal_width),
-                                rect.y,
-                                signal_width,
-                                1,
-                            ),
-                            location: Location::machine(endpoint.endpoint_id.clone()),
-                        },
+                        hit: expanded_machine_hit(inputs, endpoint_index, rect),
                         endpoint: endpoint_index,
                     });
                     y = y.saturating_add(1).saturating_add(gap);
@@ -619,9 +657,10 @@ fn resolve_expanded(
                             rect,
                             location: Location::machine(endpoint.endpoint_id.clone()),
                             actionable: endpoint
-                                .machine_entry()
-                                .is_some_and(|entry| entry.state.action().is_some()),
+                                .machine_state()
+                                .is_some_and(|state| state.action().is_some()),
                         },
+                        machine: expanded_machine_hit(inputs, endpoint_index, rect),
                         endpoint: endpoint_index,
                     });
                     y = y.saturating_add(height).saturating_add(gap);
@@ -654,6 +693,9 @@ fn resolve_expanded(
                                 workspace.workspace_id,
                             ),
                         },
+                        machine: inputs
+                            .condensed(endpoint)
+                            .then(|| expanded_machine_hit(inputs, endpoint, rect)),
                         nested,
                         endpoint,
                         entry,

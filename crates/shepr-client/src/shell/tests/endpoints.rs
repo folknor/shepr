@@ -773,6 +773,7 @@ fn clicking_remote_machine_name_requests_activation_without_mutating_projection(
 fn clicking_local_can_cancel_a_remote_switch_while_local_is_still_displayed() {
     for workspace in [false, true] {
         let (mut state, remote) = state_with_remote();
+        crate::shell::tests::add_second_workspace(&mut state, &ClientEndpointId::Local);
         state.compose(100, 28).expect("test precondition");
         let mut pending = ClientShellInput::default();
         assert!(state.activate_endpoint(remote, &mut pending));

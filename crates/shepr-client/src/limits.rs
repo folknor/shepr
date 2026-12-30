@@ -353,9 +353,9 @@ pub(crate) const MIN_NAVIGATOR_OVERLAY_HEIGHT: u16 = 9;
 pub(crate) const MAX_HELP_OVERLAY_WIDTH: u16 = 76;
 /// Maximum height of the Help overlay; the bindings scroll inside it.
 pub(crate) const MAX_HELP_OVERLAY_HEIGHT: u16 = 22;
-/// Columns a configured machine's state entry is indented under its machine row, as far
-/// as the machine's workspaces are, so it reads as nested like them.
-pub(crate) const MACHINE_ENTRY_INDENT: u16 = 2;
+/// Columns before a machine's name in its row: a blank, its state glyph and a blank. A
+/// login hint below the name starts there too.
+pub(crate) const MACHINE_NAME_INDENT: u16 = 3;
 /// Width of a machine's Restart question: room for its longest line inside the border.
 pub(crate) const CONFIRM_RESTART_WIDTH: u16 = 72;
 /// Height of a machine's Restart question: its title, four lines, a blank row and the

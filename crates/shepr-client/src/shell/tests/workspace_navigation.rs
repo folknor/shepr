@@ -440,6 +440,7 @@ fn mouse_clicks_cancel_remote_workspace_navigation() {
 #[test]
 fn a_workspace_release_cannot_select_a_reconnected_machine() {
     let (mut state, remote) = state_with_remote();
+    crate::shell::tests::add_second_workspace(&mut state, &remote);
     state.compose(100, 28).expect("workspace rows");
     let rect = workspace_rect(&state, &remote, "w1");
     let click = |kind| {
@@ -456,6 +457,7 @@ fn a_workspace_release_cannot_select_a_reconnected_machine() {
     next.boot_id = crate::tests::test_boot_id("remote-boot");
     next.workspaces[0].label = "remote-workspace".into();
     state.connect_endpoint_with_snapshot(&remote, 2, Box::new(next));
+    crate::shell::tests::add_second_workspace(&mut state, &remote);
     let release = state.handle_raw_events(vec![click(MouseEventKind::Up(MouseButton::Left))]);
     assert!(release.actions.is_empty());
 

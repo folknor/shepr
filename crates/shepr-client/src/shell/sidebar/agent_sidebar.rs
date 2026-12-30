@@ -87,6 +87,7 @@ pub(in crate::shell) fn agent_rows(
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
     machine: Option<&str>,
+    hue_shared: bool,
 ) -> Vec<AgentRow> {
     if snapshot.agents.is_empty() {
         return Vec::new();
@@ -95,8 +96,36 @@ pub(in crate::shell) fn agent_rows(
     index
         .agents
         .iter()
-        .filter_map(|agent| index.agent_row(agent, config, machine))
+        .filter_map(|agent| {
+            let mut row = index.agent_row(agent, config, machine)?;
+            if let Some(machine) = machine.filter(|_| hue_shared) {
+                name_machine(&mut row, agent, config, machine);
+            }
+            Some(row)
+        })
         .collect()
+}
+
+/// Ends an entry's first line with its machine when another machine has the same hue,
+/// unless its layout already places the machine.
+fn name_machine(
+    row: &mut AgentRow,
+    agent: &ClientShellAgent,
+    config: &ClientShellConfig,
+    machine: &str,
+) {
+    let placed = config
+        .agents
+        .rows_for_agent(Some(agent.agent))
+        .iter()
+        .flatten()
+        .any(|token| token.parts().0 == shepr_config::AgentSidebarTokenKind::Machine);
+    if let Some(first) = row.rows.first_mut().filter(|_| !placed) {
+        first.push(ResolvedToken {
+            kind: ResolvedTokenKind::Machine(machine.to_owned()),
+            style: Default::default(),
+        });
+    }
 }
 
 /// Snapshot-local joins used while building the shared agent panel model.

@@ -49,6 +49,18 @@ impl HostHues {
         }
     }
 
+    /// Whether another machine is drawn in `endpoint`'s hue, so the hue alone does not
+    /// name it.
+    pub(in crate::shell) fn shared(&self, endpoint: &ClientEndpointId) -> bool {
+        self.hue_for(endpoint).is_some_and(|hue| {
+            std::iter::once(&self.local)
+                .chain(self.machines.values())
+                .filter(|other| **other == hue)
+                .count()
+                > 1
+        })
+    }
+
     /// Every hue in use once, in a fixed order, for deriving them together.
     fn configured(&self) -> Vec<HostHue> {
         HostHue::ALL
@@ -209,6 +221,10 @@ mod tests {
         assert_eq!(hues.hue_for(&ssh("build")), Some(HostHue::Green));
         assert_eq!(hues.hue_for(&ssh("unknown")), None);
         assert_eq!(hues.configured(), [HostHue::Green, HostHue::Purple]);
+        // build and ci are both green, so green names neither.
+        assert!(hues.shared(&ssh("build")));
+        assert!(!hues.shared(&ClientEndpointId::Local));
+        assert!(!hues.shared(&ssh("unknown")));
     }
 
     #[test]

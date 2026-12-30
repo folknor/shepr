@@ -27,8 +27,25 @@ pub(crate) struct Machine {
     preview: Option<LocationTarget>,
     pub label: String,
     pub spaces: Vec<Space>,
-    /// Colours of its agent entries. None while it is unreachable.
+    /// Colours of its entries. None while it is unreachable.
     colors: Option<shepr_term::host_tint::HostPillColors>,
+    /// The most urgent state among its agents, None without any.
+    agents: Option<AgentStatus>,
+}
+
+impl Machine {
+    /// Its row stands for its only workspace too. Workspace rows need several.
+    fn condensed(&self) -> bool {
+        self.spaces.len() < 2
+    }
+
+    /// Whether keyboard navigation is on the row of `id`.
+    fn previewed(&self, id: LocationTarget) -> bool {
+        self.preview == Some(id)
+            || id == LocationTarget::Machine
+                && self.condensed()
+                && matches!(self.preview, Some(LocationTarget::Workspace(_)))
+    }
 }
 
 pub(crate) struct Space {
@@ -40,6 +57,22 @@ pub(crate) struct Space {
     pub state: Option<AgentStatus>,
     detail: String,
     panes: usize,
+}
+
+impl Space {
+    /// What its row leaves out: branch, commits ahead and behind, zoom, and the
+    /// directory of a repeated name.
+    fn hint(&self) -> String {
+        [
+            self.name.as_str(),
+            self.detail.trim(),
+            self.directory.as_deref().unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ")
+    }
 }
 
 struct Agent {
@@ -216,12 +249,15 @@ impl Navigation {
         let mut focused = None;
         for m in &self.machines {
             if matches!(widget, Widget::Sidebar | Widget::Machines) {
-                if m.preview == Some(LocationTarget::Machine) {
+                if m.previewed(LocationTarget::Machine) {
                     return Some(index);
+                }
+                if m.selected {
+                    focused = Some(index);
                 }
                 index += 1;
             }
-            if matches!(widget, Widget::Sidebar | Widget::Workspaces) {
+            if widget == Widget::Workspaces || widget == Widget::Sidebar && !m.condensed() {
                 for w in &m.spaces {
                     if m.preview == Some(LocationTarget::Workspace(w.id)) {
                         return Some(index);
@@ -272,6 +308,7 @@ impl Navigation {
                 preview: endpoint.preview,
                 selected: endpoint.id == presented,
                 colors: endpoint.colors.filter(|_| endpoint.target.is_some()),
+                agents: endpoint.agents,
                 target: endpoint.target,
                 focused: endpoint.snapshot.and_then(|s| s.focused_pane_id),
                 panes: vec![],
@@ -334,6 +371,7 @@ impl Navigation {
                             nav.machines.len(),
                             a,
                             index,
+                            endpoint.hue_shared,
                             panes
                                 .get(&a.pane_id)
                                 .and_then(|p| p.display_label())
@@ -345,7 +383,8 @@ impl Navigation {
             nav.machines.push(machine);
         }
         for row in session.agents() {
-            let Some((machine, a, workspace, pane)) = agents.remove(&(row.endpoint, row.pane))
+            let Some((machine, a, workspace, hue_shared, pane)) =
+                agents.remove(&(row.endpoint, row.pane))
             else {
                 continue;
             };
@@ -356,7 +395,10 @@ impl Navigation {
                 detail.push_str(&format!(" / {title}"));
             }
             let folder = row.folder.unwrap_or(&space.name);
-            let heading = format!("{folder} · {}", a.agent.label());
+            let mut heading = format!("{folder} · {}", a.agent.label());
+            if hue_shared {
+                heading.push_str(&format!(" · {}", nav.machines[machine].label));
+            }
             let mut name = a.agent.label().to_owned();
             if let Some(label) = pane {
                 name.push_str(&format!("  {label}"));
@@ -428,6 +470,11 @@ pub(crate) fn dot(style: Style, state: AgentStatus) -> Div {
         .when(state != AgentStatus::Idle, |d| d.bg(rgb(color)))
 }
 
+/// The state dot of a row, or the room it would take.
+fn dot_column(style: Style, state: Option<AgentStatus>) -> Div {
+    state.map_or_else(|| div().flex_none().size(px(8.)), |state| dot(style, state))
+}
+
 fn packed(color: shepr_term::RgbColor) -> gpui::Rgba {
     rgb(u32::from_be_bytes([0, color.r, color.g, color.b]))
 }
@@ -471,14 +518,13 @@ impl Desktop {
             .state
             .and_then(MachineState::action)
             .filter(|_| id == LocationTarget::Machine);
-        // Agents of every machine share one list, so theirs carry its colour.
         let (plain, selected, hover) = match m.colors {
-            Some(colors) if matches!(id, LocationTarget::Pane(_)) => (
+            Some(colors) => (
                 Some(packed(colors.tint)),
                 packed(colors.tint_focused),
                 packed(colors.tint_focused),
             ),
-            _ => (
+            None => (
                 None,
                 rgb(self.layout.style.selected),
                 rgb(self.layout.style.hover),
@@ -507,7 +553,7 @@ impl Desktop {
             .rounded_md()
             .when_some(plain, Styled::bg)
             .when(focused && m.selected, |d| d.bg(selected))
-            .when(m.preview == Some(id), |d| {
+            .when(m.previewed(id), |d| {
                 d.border_1().border_color(rgb(self.accent()))
             })
             .when(target.is_some() || action.is_some(), |d| {
@@ -558,10 +604,17 @@ impl Desktop {
             .line_height(px(f32::from(style.font.max(style.small)) + 4.));
         for m in &nav.machines {
             if matches!(widget, Widget::Sidebar | Widget::Machines) {
+                let word = match m.state {
+                    Some(state) => Some(state.short_label()),
+                    None => m.target.is_none().then_some("Offline"),
+                };
                 let header = line()
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(f32::from(style.font) + 2.))
-                    .when(m.selected, |d| d.text_color(rgb(self.accent())))
+                    .map(|d| match m.colors {
+                        Some(colors) => d.text_color(packed(colors.accent)),
+                        None => d.text_color(rgb(style.muted)),
+                    })
+                    .child(dot_column(style, m.agents))
                     .child(
                         title(m.label.clone())
                             .font_family(self.settings.title())
@@ -572,33 +625,34 @@ impl Desktop {
                                     .max(px(f32::from(style.font.max(style.small)) + 4.)),
                             ),
                     )
-                    .child(
-                        muted(style)
-                            .flex_none()
-                            .when(m.state.and_then(MachineState::action).is_some(), |d| {
-                                d.text_color(rgb(0x78d5bd))
-                            })
-                            .child(match m.state {
-                                Some(MachineState::NeedsLogin) => "Log in",
-                                Some(MachineState::Foreign(_)) => "Restart",
-                                Some(state) => state.label(),
-                                None if m.target.is_some() => "Online",
-                                None => "Offline",
-                            }),
-                    );
+                    .when_some(word, |d, word| {
+                        d.child(
+                            muted(style)
+                                .flex_none()
+                                .when(m.state.and_then(MachineState::action).is_some(), |d| {
+                                    d.text_color(rgb(0x78d5bd))
+                                })
+                                .child(word),
+                        )
+                    });
+                let state = word.or(m.agents.map(|s| s.label())).unwrap_or_default();
+                let hint = match m.spaces.as_slice() {
+                    [w] if m.hint.is_empty() => w.hint(),
+                    _ => m.hint.clone(),
+                };
                 list = list.child(self.row(
                     cx,
                     m,
                     LocationTarget::Machine,
-                    false,
-                    (m.label.clone(), header),
-                    m.hint.clone(),
+                    m.condensed() || widget == Widget::Machines,
+                    (format!("{} {state}", m.label).trim_end().to_owned(), header),
+                    hint,
                 ));
             }
-            if !matches!(widget, Widget::Sidebar | Widget::Workspaces) {
+            if widget != Widget::Workspaces && (widget != Widget::Sidebar || m.condensed()) {
                 continue;
             }
-            for (i, w) in m.spaces.iter().enumerate() {
+            for w in &m.spaces {
                 let label = if widget == Widget::Workspaces && w.directory.is_some() {
                     format!("{} / {}", w.name, m.label)
                 } else if widget == Widget::Workspaces {
@@ -606,36 +660,19 @@ impl Desktop {
                 } else {
                     w.name.clone()
                 };
-                let heading = line()
-                    .child(muted(style).flex_none().child((i + 1).to_string()))
-                    .child(title(label.clone()))
-                    .when(w.panes > 1, |d| {
-                        d.child(muted(style).flex_none().child(format!("{} panes", w.panes)))
-                    })
-                    .when_some(w.state, |d, s| d.child(dot(style, s)));
-                let mut body = div().child(heading);
-                if !w.detail.is_empty() || w.agent.is_some() {
-                    let detail = muted(style).flex_1().min_w_0().truncate();
-                    body = body.child(
-                        line()
-                            .child(detail.child(w.detail.clone()))
-                            .when_some(w.agent, |d, label| {
-                                d.child(muted(style).flex_none().child(label))
-                            }),
-                    );
-                }
+                let body = line()
+                    .when(widget == Widget::Sidebar, |d| d.pl(px(16.)))
+                    .when_some(m.colors, |d, c| d.text_color(packed(c.text)))
+                    .child(dot_column(style, w.state))
+                    .child(title(label.clone()));
+                let state = w.state.map_or("", |s| s.label());
                 list = list.child(self.row(
                     cx,
                     m,
                     LocationTarget::Workspace(w.id),
                     w.focused,
-                    (format!("{} {label}", i + 1), body),
-                    format!(
-                        "{}  {}  {}",
-                        w.name,
-                        w.detail,
-                        w.directory.as_deref().unwrap_or_default()
-                    ),
+                    (format!("{label} {state}").trim_end().to_owned(), body),
+                    w.hint(),
                 ));
             }
         }

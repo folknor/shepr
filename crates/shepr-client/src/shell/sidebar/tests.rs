@@ -8,8 +8,9 @@ use crate::shell::input::pointer::ClientChromeDrag;
 use crate::shell::navigation::location::{Location, LocationTarget};
 use crate::shell::state::{ClientShellAction, ClientShellInput, ClientShellState};
 use crate::shell::tests::{
-    agent, cell_bg, cell_fg, frame_cell, frame_rows, machine_named, remote_machine, snapshot,
-    state_with_machines, state_with_remote, state_with_remote_config, surface,
+    add_second_workspace, agent, cell_bg, cell_fg, frame_cell, frame_rows, machine_named,
+    remote_machine, snapshot, state_with_machines, state_with_remote, state_with_remote_config,
+    surface,
 };
 use crate::tests::test_workspace_id;
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -18,6 +19,74 @@ use shepr_config::{AgentSidebarToken, ClientConfig};
 use shepr_protocol::{ClientShellSnapshot, ClientShellWorkspace};
 use shepr_surface::ratatui_conversion::WireColorExt as _;
 use shepr_termio::input::raw_input::RawInputEvent;
+
+/// A machine with one workspace is one row that stands for both. A second workspace
+/// lists them below it, and closing that one folds them again.
+#[test]
+fn a_machine_lists_its_workspaces_only_when_it_has_several() {
+    use shepr_protocol::AgentStatus;
+
+    let (mut state, remote_id) = state_with_remote();
+    state.edit_endpoint_snapshot(&remote_id, |snapshot| {
+        snapshot.agents = vec![
+            agent(AgentStatus::Idle, 1),
+            agent(AgentStatus::Blocked, 2),
+            agent(AgentStatus::Working, 3),
+        ];
+    });
+    let rows = |state: &mut ClientShellState| {
+        let frame = state.compose(100, 28).expect("sidebar frame");
+        let machine = state
+            .drawn()
+            .machines()
+            .find(|hit| hit.location.endpoint == remote_id)
+            .expect("machine row")
+            .rect;
+        let workspaces = state
+            .drawn()
+            .workspaces()
+            .filter(|hit| hit.location.endpoint == remote_id)
+            .map(|hit| hit.rect)
+            .collect::<Vec<_>>();
+        (frame_rows(&frame), machine, workspaces)
+    };
+
+    let (text, machine, workspaces) = rows(&mut state);
+    assert_eq!(workspaces, [machine]);
+    assert!(text[usize::from(machine.y)].starts_with(" × Build"));
+    assert!(!text.join("\n").contains("remote-workspace"));
+
+    add_second_workspace(&mut state, &remote_id);
+    let (text, machine, workspaces) = rows(&mut state);
+    assert!(text[usize::from(machine.y)].starts_with(" × Build"));
+    assert_eq!(workspaces.len(), 2);
+    assert_eq!(workspaces[0].y, machine.bottom());
+    assert!(text[usize::from(workspaces[0].y)].contains("remote-workspace"));
+    assert!(text[usize::from(workspaces[1].y)].contains("second-workspace"));
+
+    state.edit_endpoint_snapshot(&remote_id, |snapshot| snapshot.workspaces.truncate(1));
+    let (_, machine, workspaces) = rows(&mut state);
+    assert_eq!(workspaces, [machine]);
+}
+
+/// The list takes the rows it needs, so the agents below it get the rest.
+#[test]
+fn a_short_machine_list_leaves_its_room_to_the_agents() {
+    let (mut state, _) = state_with_remote();
+    state.compose(100, 40).expect("sidebar frame");
+    let divider = state.drawn().section_divider();
+    let last = state.drawn().machines().last().expect("machine rows").rect;
+    // The free row a drop is marked on, then the footer.
+    assert_eq!(divider.y, last.bottom() + 2);
+    let split = state.chrome.split();
+    state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: divider.x + 2,
+        row: divider.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert_eq!(state.chrome.split(), split, "a press alone keeps the split");
+}
 
 #[test]
 fn multi_machine_sidebar_draws_the_workspace_drop_marker() {
@@ -95,6 +164,7 @@ fn single_machine_sidebar_draws_the_drop_marker_above_the_first_workspace() {
 #[test]
 fn multi_machine_drop_marker_above_a_first_workspace_keeps_the_machine_name() {
     let (mut state, _) = state_with_remote();
+    add_second_workspace(&mut state, &ClientEndpointId::Local);
     state.compose(120, 40).expect("test precondition");
     let first = state
         .drawn()
@@ -439,8 +509,9 @@ fn sidebar_renders_local_and_saved_ssh_endpoints_with_status() {
     assert!(text.contains(shepr_test_fixtures::FIXTURE_LOCAL_LABEL));
     assert!(!text.contains("Local"));
     assert!(text.contains("Build"));
-    // An expanded workspace entry carries no number.
-    assert!(text.contains(" ○ remote-workspace"), "{text}");
+    // A machine's only workspace is not named, and without agents there is no state.
+    assert!(!text.contains("remote-workspace"), "{text}");
+    assert!(!text.contains("○ Build"), "{text}");
     let local = state
         .drawn()
         .machines()
@@ -475,10 +546,8 @@ fn sidebar_renders_local_and_saved_ssh_endpoints_with_status() {
         .expect("collapsed remote machine row")
         .rect;
     assert_ne!(frame_cell(&frame, (local.right() - 1, local.y)).symbol, "●");
-    assert_eq!(
-        frame_cell(&frame, (remote.right() - 1, remote.y)).symbol,
-        "●"
-    );
+    assert_eq!(frame_cell(&frame, (local.x, local.y)).symbol, "L");
+    assert_eq!(frame_cell(&frame, (remote.x, remote.y)).symbol, "1");
 }
 
 #[test]
@@ -502,6 +571,8 @@ fn local_and_ssh_sidebars_derive_workspace_positions_from_list_order() {
         .clone();
     remote.workspaces[0].workspace_id = test_workspace_id("w1A");
     state.set_endpoint_snapshot(&endpoint_id, Box::new(remote));
+    add_second_workspace(&mut state, &ClientEndpointId::Local);
+    add_second_workspace(&mut state, &endpoint_id);
 
     // Only the collapsed strip numbers its workspaces.
     {
@@ -698,6 +769,7 @@ fn expanded_machine_sidebar_applies_space_row_gap_within_each_machine() {
 #[test]
 fn active_workspace_is_the_only_highlight_on_its_machine() {
     let (mut state, endpoint_id) = state_with_remote();
+    add_second_workspace(&mut state, &endpoint_id);
     assert!(state.activate_endpoint_projection(&endpoint_id));
     let mut remote_surface = surface();
     remote_surface.boot_id = crate::tests::test_boot_id("remote-boot");
@@ -957,11 +1029,7 @@ fn a_machine_that_is_not_connected_shows_its_state_entry_and_no_stale_rows() {
         .find(|hit| hit.location.endpoint == endpoint_id)
         .expect("remote machine row")
         .rect;
-    assert_eq!(
-        entry.rect.y,
-        machine.bottom(),
-        "the entry sits under its machine"
-    );
+    assert_eq!(entry.rect, machine, "the entry is the machine's row");
     let text = frame_rows(&frame).join("\n");
     assert!(text.contains("Connect"), "{text}");
 
@@ -992,10 +1060,10 @@ fn every_machine_state_has_its_own_entry() {
         (MachineState::NotRunning, "Connect", true),
         (MachineState::Starting, "Starting...", false),
         (MachineState::Stopping, "Stopping...", false),
-        (MachineState::DifferentBuild, "Restart (other build)", true),
+        (MachineState::DifferentBuild, "Restart", true),
         (MachineState::Restarting, "Restarting...", false),
         (MachineState::Offline, "Offline", false),
-        (MachineState::NeedsLogin, "Needs SSH login", true),
+        (MachineState::NeedsLogin, "Log in", true),
         (MachineState::Unavailable, "Unavailable", false),
     ] {
         state.set_machine_state(&endpoint_id, machine_state);
@@ -1214,6 +1282,7 @@ fn every_connected_machine_lists_its_workspaces() {
 #[test]
 fn workspace_drag_rejects_foreign_endpoint_slots() {
     let (mut state, endpoint_id) = state_with_remote();
+    add_second_workspace(&mut state, &ClientEndpointId::Local);
     state.compose(100, 28).expect("aggregate sidebar");
     let local = state
         .drawn()
@@ -1248,7 +1317,7 @@ fn collapsed_aggregate_workspace_status_uses_its_status_color() {
 
     let (mut state, endpoint_id) = state_with_remote();
     state.edit_endpoint_snapshot(&endpoint_id, |snapshot| {
-        snapshot.workspaces[0].agent_status = AgentStatus::Blocked;
+        snapshot.agents = vec![agent(AgentStatus::Blocked, 1)];
     });
     state.chrome.set_collapsed(true);
 

@@ -348,6 +348,12 @@ details and the web client give the reason. In a short sidebar a count such as
 The expanded sidebar has two lists: workspaces ("spaces") and agents. You
 choose what each entry shows, line by line.
 
+With several machines the first list has one row per machine: the most
+urgent state among its agents and its name. A machine with one workspace is
+just that row. With more, its workspaces are listed below it, and `spaces.rows`
+applies to those. The list takes only the rows it needs, up to the divider
+you can drag, and leaves the rest to the agents.
+
 | Setting | Type | Default |
 |---|---|---|
 | `ui.sidebar.spaces.rows` | rows of space tokens | `[["state_icon", "workspace"], []]` |
@@ -382,7 +388,7 @@ Agent tokens:
 |---|---|
 | `state_icon` | the agent's state indicator |
 | `state_text` | the agent's state as a word: `working`, `blocked` or `idle` |
-| `machine` | the name of the machine the agent runs on; shown only when the client shows more than one server |
+| `machine` | the name of the machine the agent runs on; shown only when the client shows more than one server. Without this token, the name still ends the first line when another machine has the same hue |
 | `workspace` | the name of the agent's workspace |
 | `pane` | the pane's name, if it has been given one |
 | `cwd` | the last folder of the foreground directory or pane directory (`~` for home itself) |
@@ -572,7 +578,7 @@ keys and must not include `prefix+`.
 |---|---|---|
 | `navigate_back` | `esc` | leave navigate mode |
 | `navigate_up` | `up` | move the selection up through the agents, then the workspaces above them |
-| `navigate_down` | `down` | move the selection down the workspaces, then the agents below them; a machine's Connect, Restart or Needs SSH login entry is a stop in place of its workspaces |
+| `navigate_down` | `down` | move the selection down the workspaces, then the agents below them; a machine's Connect, Restart or Log in row is a stop in place of its workspaces |
 | `navigate_open` | `enter` | open the selected workspace, focus the selected agent's pane, or choose the selected machine entry |
 
 Navigate keys may reuse keys that actions use, but not each other's keys or
@@ -656,23 +662,23 @@ explicitly. Master and drive cannot answer login questions.
 The client never starts a server on a machine by itself: it attaches to a
 server that is running there, at startup and whenever the connection drops,
 and leaves a machine with no server as it is. While a machine is not
-connected, the sidebar shows an entry in place of its workspaces, and none of
-its workspaces or agents:
+connected, its row in the sidebar says why at the right, and none of its
+workspaces or agents are listed:
 
 | Entry | What it means |
 |---|---|
 | Connect | No server runs there. Choosing it starts the machine's server and attaches. Until then the client waits, over its SSH connection, for a server to appear (say, from `shepr` run on that machine) and attaches when one does. |
 | Starting... / Stopping... | The machine's server is starting or stopping. |
-| Restart (other build) | The machine's server is another shepr build. Choosing it asks first: restarting ends every pane process on that machine, and the saved layout is restored with fresh shells and a choice for each agent. |
-| Offline | The machine did not answer. The badge on the machine's row shows why; the client keeps trying. |
-| Needs SSH login | SSH refused the client. The client does not retry by itself, because repeated refused logins can get your address banned by the machine. Fix access (ssh to the machine yourself to check), then choose the entry to try again, or run `shepr` again to be prompted. |
-| Unavailable | The machine answered but cannot be used until it is fixed there. The badge on its row shows why. |
+| Restart | The machine's server is another shepr build. Choosing it asks first: restarting ends every pane process on that machine, and the saved layout is restored with fresh shells and a choice for each agent. |
+| Offline | The machine did not answer. The badge before its name shows why; the client keeps trying. |
+| Log in | SSH refused the client. The client does not retry by itself, because repeated refused logins can get your address banned by the machine. Fix access (ssh to the machine yourself to check), then choose the entry to try again, or run `shepr` again to be prompted. |
+| Unavailable | The machine answered but cannot be used until it is fixed there. The badge before its name shows why. |
 
 Choose an entry with a click, or in navigate mode (`prefix+w`) by moving onto
-it and pressing Enter. In the expanded sidebar a machine's row carries a glyph
-only as the badge of a reason to show. In the collapsed sidebar, which has no
-room for entries, a glyph on the machine's row shows its state, and clicking
-the row acts as its entry does.
+it and pressing Enter. In the expanded sidebar the badge before the name
+appears when there is a reason to show, and clicking it opens that. In the
+collapsed sidebar, which has no room for words, a glyph on the machine's row
+shows its state, and clicking the row acts the same way.
 
 The private control socket has to fit Linux's limit on Unix socket path
 length. If `XDG_RUNTIME_DIR` is so long that it leaves no room for shepr's
@@ -734,8 +740,8 @@ reports, so they fit whatever theme your terminal uses:
 - the entry gets a tinted background, stronger on the focused entry;
 - the first line is drawn in a main text colour and later lines in a dimmer
   one, each kept readable against the tint;
-- an accent colour marks the machine name in agent entries, and every host's
-  accent is equally bright.
+- an accent colour marks the machine name in its own row and in agent entries,
+  and every host's accent is equally bright.
 
 Where your terminal reports its own colour of that name, its hue is used.
 If the terminal reports no background, there is no tint: the accent is the

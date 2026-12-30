@@ -600,6 +600,10 @@ pub struct EndpointView<'a> {
     pub target: Option<WindowTarget>,
     /// The machine's sidebar colours, once the window reported its theme.
     pub colors: Option<shepr_term::host_tint::HostPillColors>,
+    /// Another machine has the same hue, so colour alone does not name this one.
+    pub hue_shared: bool,
+    /// The most urgent state among its agents, None without any.
+    pub agents: Option<shepr_protocol::AgentStatus>,
 }
 
 /// In the same filtered, sorted order as the terminal sidebar.
@@ -640,6 +644,8 @@ impl ClientShellState {
                 machine: entry.machine_state(),
                 diagnostic: self.machine_diagnostics.message(id),
                 snapshot,
+                hue_shared: self.config.host_hues.shared(id),
+                agents: entry.agents_status(),
                 colors: self
                     .config
                     .host_hues

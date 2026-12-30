@@ -178,11 +178,12 @@ impl ShellView {
             .iter()
             .filter_map(|slot| match slot {
                 CollapsedSlot::Machine { hit, .. } => Some(hit),
-                CollapsedSlot::Workspace { .. } => None,
+                CollapsedSlot::Workspace { machine, .. } => machine.as_ref().map(|(hit, _)| hit),
             })
             .chain(expanded.iter().filter_map(|slot| match slot {
-                ExpandedSlot::Machine { hit, .. } => Some(hit),
-                ExpandedSlot::MachineEntry { .. } | ExpandedSlot::Workspace { .. } => None,
+                ExpandedSlot::Machine { hit, .. }
+                | ExpandedSlot::MachineEntry { machine: hit, .. } => Some(hit),
+                ExpandedSlot::Workspace { machine, .. } => machine.as_ref(),
             }))
     }
 

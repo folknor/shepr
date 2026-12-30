@@ -1278,8 +1278,9 @@ impl ClientShellState {
                     self.presentation.shown().section_divider(),
                     point,
                 ) {
+                    // The press alone sets nothing: a short workspace list puts the
+                    // divider above the remembered split.
                     self.pointer.chrome_drag = Some(ClientChromeDrag::SidebarSection);
-                    self.set_sidebar_section_from_row(mouse.row, outcome);
                     return;
                 }
                 if crate::shell::input::hit_test::contains(

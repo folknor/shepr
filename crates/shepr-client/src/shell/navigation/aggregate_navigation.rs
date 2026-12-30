@@ -41,21 +41,24 @@ impl AgentPanelModel {
             };
             let label = endpoint.endpoint_id.display_label(&config.local_label);
             let machine = (endpoints.len() > 1).then_some(label);
+            let hue_shared = config.host_hues.shared(&endpoint.endpoint_id);
             rows.extend(
-                crate::shell::sidebar::agent_sidebar::agent_rows(snapshot, config, machine)
-                    .into_iter()
-                    .map(|agent| AgentPanelRow {
-                        recency: endpoint
-                            .agent_recency
-                            .get(&agent.pane_id)
-                            .copied()
-                            .unwrap_or_default(),
-                        endpoint_order,
-                        endpoint_id: endpoint.endpoint_id.clone(),
-                        machine_label: label.to_owned(),
-                        stale: endpoint.state.stale(),
-                        agent,
-                    }),
+                crate::shell::sidebar::agent_sidebar::agent_rows(
+                    snapshot, config, machine, hue_shared,
+                )
+                .into_iter()
+                .map(|agent| AgentPanelRow {
+                    recency: endpoint
+                        .agent_recency
+                        .get(&agent.pane_id)
+                        .copied()
+                        .unwrap_or_default(),
+                    endpoint_order,
+                    endpoint_id: endpoint.endpoint_id.clone(),
+                    machine_label: label.to_owned(),
+                    stale: endpoint.state.stale(),
+                    agent,
+                }),
             );
         }
         if sort == crate::shell::sidebar::agent_sidebar::AgentPanelSort::Priority {

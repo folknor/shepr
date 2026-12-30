@@ -512,6 +512,19 @@ pub(in crate::shell) fn snapshot_with_agent(
     value
 }
 
+/// Gives `endpoint_id` a second workspace, so its workspaces get rows of their own.
+pub(in crate::shell) fn add_second_workspace(
+    state: &mut ClientShellState,
+    endpoint_id: &ClientEndpointId,
+) {
+    state.edit_endpoint_snapshot(endpoint_id, |snapshot| {
+        let mut second = snapshot.workspaces[0].clone();
+        second.workspace_id = crate::tests::test_workspace_id("w2");
+        second.label = "second-workspace".into();
+        snapshot.workspaces.push(second);
+    });
+}
+
 pub(in crate::shell) fn state_with_remote() -> (ClientShellState, ClientEndpointId) {
     state_with_remote_config(&ClientConfig::default())
 }

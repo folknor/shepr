@@ -132,6 +132,16 @@ impl MachineState {
         }
     }
 
+    /// The entry's text where it shares a row with the machine's name.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Foreign(_) => "Restart",
+            Self::NeedsLogin => "Log in",
+            Self::HostKey => "Verify key",
+            _ => self.label(),
+        }
+    }
+
     /// The one-cell glyph the machine row shows for this state, and its colour.
     pub(in crate::shell) fn glyph(
         self,
@@ -498,6 +508,15 @@ impl ClientShellEndpoint {
         } else {
             None
         }
+    }
+
+    /// The most urgent state among the listed agents, `None` without any.
+    pub(in crate::shell) fn agents_status(&self) -> Option<shepr_protocol::AgentStatus> {
+        self.listed_snapshot()?
+            .agents
+            .iter()
+            .map(|agent| agent.agent_status)
+            .max_by_key(|status| status.attention_rank())
     }
 
     pub(in crate::shell) fn machine_state(&self) -> Option<MachineState> {

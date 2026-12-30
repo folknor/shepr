@@ -193,19 +193,28 @@ Master reports connection errors for speilegg. Return to panes to see
 terminal messages. Login, restart and layout recovery work without widgets.
 If panes would get less than 160 by 84, the grid takes the full content area.
 
+A machine row shows the most urgent state among its agents and the machine's
+name in its palette hue. A word at the right says what to do or know when it
+is not connected. Its workspaces are listed below only when it has more than
+one. With one, hover the machine for the workspace, branch and commits ahead
+or behind.
+
 An agent entry shows its state, the last folder of its working directory
-and the agent type, with the terminal title below. Its background is the
-machine's palette hue, stronger on the focused agent, in place of the
-`selected` and `hover` styles. An unreachable machine's agents lose the
-colour and say Offline. Hover for the machine, workspace and full title.
+and the agent type, with the terminal title below. The machine's name follows
+when another machine has the same hue. Hover for the machine, workspace and
+full title.
+
+Machine, workspace and agent rows have the machine's hue as background,
+stronger on the focused one, in place of the `selected` and `hover` styles.
+An unreachable machine's rows lose the colour.
 
 ## Choosing a workspace
 
 Within each machine, repeated workspace names get their public ID first
 (for example `w2 shepr`). A short directory clue follows when paths differ.
 Hover for the stored directory. Tabs, workspace rows and agent tooltips use
-the same names. The number at the left of a workspace row is its current
-position for keyboard selection. Reordering changes positions, not IDs.
+the same names. Keyboard selection by number follows the order of the tabs.
+Reordering changes positions, not IDs.
 You can tell Master the machine and visible ID or describe the directory
 or agent. Master is instructed to ask when a name fits several targets.
 

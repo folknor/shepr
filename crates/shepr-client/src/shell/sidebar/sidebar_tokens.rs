@@ -36,7 +36,13 @@ fn sidebar_sections_can_split(height: u16) -> bool {
     height >= MIN_EXPANDED_SIDEBAR_SECTION_ROWS * 2
 }
 
-fn sidebar_section_heights(total_height: u16, split_ratio: SectionSplit) -> (u16, u16) {
+/// The section heights: the workspaces take their share by the split, or only the
+/// `needed` rows when that is less.
+fn sidebar_section_heights(
+    total_height: u16,
+    split_ratio: SectionSplit,
+    needed: u16,
+) -> (u16, u16) {
     if total_height == 0 {
         return (0, 0);
     }
@@ -54,7 +60,7 @@ fn sidebar_section_heights(total_height: u16, split_ratio: SectionSplit) -> (u16
         reason = "split_ratio is clamped to its bounds, so the scaled height is non-negative and stays within the source u16 range"
     )]
     let workspace_height = ((total_height as f32) * split_ratio.get()).round() as u16;
-    let workspace_height = workspace_height.clamp(
+    let workspace_height = workspace_height.min(needed).clamp(
         MIN_EXPANDED_SIDEBAR_SECTION_ROWS,
         total_height.saturating_sub(MIN_EXPANDED_SIDEBAR_SECTION_ROWS),
     );
@@ -64,13 +70,18 @@ fn sidebar_section_heights(total_height: u16, split_ratio: SectionSplit) -> (u16
     )
 }
 
-pub(super) fn expanded_sidebar_sections(area: Rect, split_ratio: SectionSplit) -> (Rect, Rect) {
+pub(super) fn expanded_sidebar_sections(
+    area: Rect,
+    split_ratio: SectionSplit,
+    needed: u16,
+) -> (Rect, Rect) {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     if content.is_empty() {
         return (Rect::default(), Rect::default());
     }
 
-    let (workspace_height, detail_height) = sidebar_section_heights(content.height, split_ratio);
+    let (workspace_height, detail_height) =
+        sidebar_section_heights(content.height, split_ratio, needed);
     (
         Rect::new(content.x, content.y, content.width, workspace_height),
         Rect::new(
@@ -82,13 +93,17 @@ pub(super) fn expanded_sidebar_sections(area: Rect, split_ratio: SectionSplit) -
     )
 }
 
-pub(super) fn sidebar_section_divider_rect(area: Rect, split_ratio: SectionSplit) -> Rect {
+pub(super) fn sidebar_section_divider_rect(
+    area: Rect,
+    split_ratio: SectionSplit,
+    needed: u16,
+) -> Rect {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     if content.width == 0 || !sidebar_sections_can_split(content.height) {
         return Rect::default();
     }
 
-    let (workspace_height, _) = sidebar_section_heights(content.height, split_ratio);
+    let (workspace_height, _) = sidebar_section_heights(content.height, split_ratio, needed);
     Rect::new(content.x, content.y + workspace_height, content.width, 1)
 }
 

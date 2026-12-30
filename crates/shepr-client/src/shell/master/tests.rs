@@ -167,6 +167,9 @@ fn the_master_button_stays_above_the_machines_and_toggles_the_chat() {
 #[test]
 fn a_sidebar_row_beside_master_navigates_on_a_completed_click_only() {
     let mut state = idle();
+    let (_, remote) = remote_workspace(&state);
+    crate::shell::tests::add_second_workspace(&mut state, &remote.endpoint);
+    draw(&mut state);
     let (row, location) = remote_workspace(&state);
 
     // Dragging off the row cancels, even when the pointer returns to it.
