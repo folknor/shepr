@@ -132,8 +132,7 @@ impl ShutdownLifecycle {
     fn host_warning(&self) -> Warning {
         self.monitor
             .as_ref()
-            .map(HostShutdownMonitor::warning)
-            .unwrap_or_default()
+            .map_or_else(Warning::default, HostShutdownMonitor::warning)
     }
 
     pub(super) fn begin_host_shutdown_warning(&mut self) -> bool {
@@ -205,8 +204,11 @@ impl ShutdownLifecycle {
         true
     }
 
-    /// The canonical rejection of a JSON API request selected after the
-    /// server entered its terminal stopping phase. An endpoint command gets
+    /// The canonical rejection of a JSON API request the stopping server never
+    /// ran: one still queued, or one whose background lookup had not been
+    /// applied. Only the applied completion can launch a pane or send a
+    /// prompt, so this is a definite refusal. Never use it for a request that
+    /// may already have acted. An endpoint command gets
     /// `EndpointError::ShuttingDown` instead.
     pub(super) fn shutdown_error(&self) -> shepr_api::error::ApiError {
         // This is a fixed refusal response, with no phase-dependent data.
@@ -217,6 +219,7 @@ impl ShutdownLifecycle {
             shepr_api::error::ApiErrorCode::ServerUnavailable,
             shepr_protocol::ShutdownReason::Stopping.to_string(),
         )
+        .refused()
     }
 }
 
@@ -495,10 +498,12 @@ impl HeadlessServer {
 
 #[cfg(test)]
 impl ShutdownLifecycle {
-    pub(super) fn host_shutdown_request_flag(&mut self) -> std::sync::MutexGuard<'_, Warning> {
+    /// Reports or calls off a host shutdown without a logind identity. Needs
+    /// a Tokio runtime, as the monitor does.
+    pub(super) fn test_set_host_warning(&mut self, pending: bool) {
         self.monitor
             .get_or_insert_with(|| HostShutdownMonitor::test_warning().0)
-            .test_flag()
+            .test_set_pending(pending);
     }
 
     pub(super) fn test_warning_monitor(
@@ -522,7 +527,6 @@ impl ShutdownLifecycle {
 mod phase_tests {
     use super::*;
     use crate::test_support::WorkspaceFixture as _;
-    use std::sync::atomic::Ordering;
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -532,7 +536,11 @@ mod phase_tests {
         let (monitor, checkpoints) = HostShutdownMonitor::test_warning();
         lifecycle.monitor = Some(monitor);
         let idle = lifecycle.host_warning();
-        lifecycle.monitor.as_ref().expect("test monitor").test_announce();
+        lifecycle
+            .monitor
+            .as_ref()
+            .expect("test monitor")
+            .test_announce();
         lifecycle.apply_host_warning(&mut app, idle);
         assert_eq!(lifecycle.phase(), ShutdownPhase::Running);
 
@@ -561,9 +569,7 @@ mod phase_tests {
         let (mut app, outputs) = harness.into_parts();
         let mut lifecycle = ShutdownLifecycle::new(Arc::default());
         let completed = outputs.save_finished_signal();
-        lifecycle
-            .host_shutdown_request_flag()
-            .store(true, Ordering::Release);
+        lifecycle.test_set_host_warning(true);
         lifecycle.sync_host_shutdown_freeze(&mut app);
         assert_eq!(lifecycle.phase(), ShutdownPhase::HostShutdownWarning);
         tokio::time::timeout(std::time::Duration::from_secs(5), completed.notified())
@@ -580,9 +586,7 @@ mod phase_tests {
                 .try_exists()
                 .expect("stat the session file")
         );
-        lifecycle
-            .host_shutdown_request_flag()
-            .store(false, Ordering::Release);
+        lifecycle.test_set_host_warning(false);
         lifecycle.sync_host_shutdown_freeze(&mut app);
         assert_eq!(lifecycle.phase(), ShutdownPhase::Running);
         assert!(app.state().session_dirty());

@@ -617,7 +617,9 @@ impl ClientOutbox {
         while let Some(bytes) = self.replies.entries.pop_front() {
             let len = bytes.wire_len();
             let result = match mode {
-                ReleaseMode::WithinBudget => self.sender.queue.try_send_control_within_budget(bytes),
+                ReleaseMode::WithinBudget => {
+                    self.sender.queue.try_send_control_within_budget(bytes)
+                }
                 ReleaseMode::Shutdown => self.sender.queue.push_final_reply(bytes),
             };
             match result {
@@ -1099,9 +1101,12 @@ mod tests {
         assert_eq!(outbox.offer_surface(vec![1]), SurfaceOffer::Closed);
         outbox.close();
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), outbox.sender.queue.wake.notified())
-                .await
-                .is_err()
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                outbox.sender.queue.wake.notified()
+            )
+            .await
+            .is_err()
         );
     }
 

@@ -908,7 +908,9 @@ fn an_off_page_order_requires_the_current_turn_index_before_opening_a_pane() {
         assert!(matches!(command, Some(Command::Turns { after: 0, before, .. }) if before == end));
         assert!(check_for_jump(&mut sender).is_none());
         let next = reply(&mut sender, ResponseResult::MasterTurns { rows: vec![0] });
-        assert!(matches!(next, Some(Command::Turns { after, before, .. }) if after == end && before == end + 1));
+        assert!(
+            matches!(next, Some(Command::Turns { after, before, .. }) if after == end && before == end + 1)
+        );
         assert!(check_for_jump(&mut sender).is_none());
         let rows = if current { vec![] } else { vec![end] };
         reply(&mut sender, ResponseResult::MasterTurns { rows });

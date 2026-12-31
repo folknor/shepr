@@ -538,7 +538,10 @@ fn dispatch_to_app_result(
             ),
         };
         tracing::debug!(request_id, %message, "API request was not queued");
-        return (Err(crate::error::ApiError::new(code, message).refused()), None);
+        return (
+            Err(crate::error::ApiError::new(code, message).refused()),
+            None,
+        );
     }
 
     // A timeout alone cannot retire queued work. Either a result or the loss
@@ -1344,7 +1347,10 @@ mod tests {
                 Some("bad-boot"),
             ),
             (r#"{"id":"truncated","method":"ping""#, None),
-            (r#"{"id":"bad","method":"drive.start","params":{"agent":"private"}}"#, Some("bad")),
+            (
+                r#"{"id":"bad","method":"drive.start","params":{"agent":"private"}}"#,
+                Some("bad"),
+            ),
             (r#"["not-an-object"]"#, None),
             (r#"{"id":"","method":"unknown"}"#, Some("")),
         ];

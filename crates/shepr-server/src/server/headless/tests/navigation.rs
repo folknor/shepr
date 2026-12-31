@@ -52,31 +52,38 @@ async fn a_client_command_neither_drags_the_bookmark_nor_moves_the_clients_locat
         Some(&second_workspace_id)
     );
 
+    // Connecting fits the pane to the client and can replace its rows, so
+    // address the screen this client was shown.
+    let shown = server
+        .app
+        .pane_runtime(first_pane)
+        .expect("pane runtime")
+        .read()
+        .scroll_metrics()
+        .expect("shown screen");
+    let row = shown.viewport_top_row();
     let epoch_before = server.view_epoch;
     let result = server.handle_client_shell_command(
         ClientId::test_new(70),
         EndpointCommand::PaneSelectionRead(PaneSelectionReadParams {
+            screen_generation: shown.screen_generation,
             pane_id: first_pane_id,
-            anchor: PaneTextPoint {
-                row: shepr_vt::AbsRow(0),
-                col: 0,
-            },
-            cursor: PaneTextPoint {
-                row: shepr_vt::AbsRow(0),
-                col: 0,
-            },
+            anchor: PaneTextPoint { row, col: 0 },
+            cursor: PaneTextPoint { row, col: 4 },
         }),
     );
     let changed = server.view_epoch != epoch_before;
-    // The pane holds no text, so the read itself is refused. No request acts
-    // on the bookmark, so nothing about it or the client's view moves.
+    // The command runs against the pane it names. No request acts on the
+    // bookmark, so nothing about it or the client's view moves.
     assert_eq!(
         result,
-        Err(shepr_protocol::command::EndpointError::Unavailable(
-            "selection text is unavailable".into()
-        ))
+        Ok(shepr_protocol::command::EndpointReply::PaneSelection {
+            screen_generation: shown.screen_generation,
+            pane_id: first_pane_id,
+            text: "FIRST".into(),
+        })
     );
-    assert!(!changed, "a refused read changes nothing to render");
+    assert!(!changed, "a read changes nothing to render");
     assert_eq!(
         server.app.state().workspaces().bookmark().as_ref(),
         Some(&second_workspace_id)

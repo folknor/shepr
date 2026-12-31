@@ -198,18 +198,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   followed by a new generation, and retain the typed shutdown or SSH cause alongside a secondary
   broken pipe.
 
-## NET-044 - Closing the client can race an authorized restart
-
-**Hygiene hunt, client-remote.**
-
-- **Shutdown can race an authorized operation.** E/supervisor.rs checks shutdown before
-  scheduling blocking work and before publishing its result. connect_once gets no cancellation
-  flag. After the client closes, an already queued Restart can continue through resolution to
-  stop and Start while runtime shutdown and SSH directory cleanup are underway. Conditional on
-  scheduling and process lifetime. Check cancellation before each side effect, explicitly define
-  what happens after stop acceptance and retain the resources needed to complete that policy.
-  Test shutdown between verification, stop and bridge spawn.
-
 ## NET-045 - Request ids come from a process global at several sites
 
 **Hygiene hunt, client-remote.**

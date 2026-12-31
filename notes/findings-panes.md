@@ -73,43 +73,11 @@ one is not known.
 
 17. **Shared retry constants, separate attempt arithmetic.** app/session/host_checkpoint.rs and exit_checkpoint.rs failed_with_config both compute delay before saturating the failure counter, compare against the limit and arm now plus delay. Only the exit case distinguishes older generations. app/session.rs deadline and next_save combine both at the earliest due time, so an attempt may run ahead of one machine's nominal delay. Keep generation eligibility separate and share a retry state transition. Test mixed generations, a host request during exit backoff, and exhaustion. The existing injected-policy tests and core Backoff are useful foundations.
 
-## PAN-031 - The save worker can fall back to the event loop
-
-**Hygiene hunt, panes-persist.**
-
-20. **The worker contract depends on the app.** mux/persist/actor.rs SessionPersister::submit accepts unbounded mpsc jobs containing full snapshots. app/session.rs currently prevents a backlog via in_flight. Worker::Inline runs all probing and filesystem work on the submitter when thread creation fails, as documented. A state_sender handoff failure also selects Inline without logging. Encode one outstanding job in the persister API and expose degraded operation explicitly. Test duplicate submission and both startup failure paths. No current production queue flood identified.
-
-**Design hunt, panes-persist.**
-
-*A worker failure should not move filesystem work onto the event loop*
-
-High confidence in the fallback, unknown incidence. shepr-mux/persist/actor.rs::SessionPersister::spawn uses Worker::Inline if a thread cannot be started or cannot accept its state. submit_work then runs cwd checks, backup, serialization, sync and publication on the calling thread. shepr-server/app/session.rs::spawn_session_save calls submit on the server loop. A stalled mount can now stall every pane. The teardown fallback in pane/teardown.rs::shutdown_pane_processes_with_steps already avoids scanning and sleeping on that loop when its thread cannot start.
-
-Prefer starting the writer before launching restored children, with a typed boot failure if it cannot run, or retain the lease in an unavailable worker and project stopped persistence if continued operation is preferred. The latter loses inline saving, so this is a policy choice. Keep lease ownership through explicit retirement in either design. Simulate thread creation failure and verify that no job executes on the loop and no second writer can start.
-
 ## PAN-032 - Wait and retirement errors are flattened
 
 **Hygiene hunt, panes-persist.**
 
 21. **Wait and retirement errors lose information.** app/session.rs wait_off_the_runtime collapses every blocking task JoinError into Abandoned, while the final wait preserves it. mux/persist/actor.rs retire logs a worker join panic and returns unit, so retire_session_writer_async cannot report it. Synchronous and asynchronous retirement separately order Master drop, outstanding work, deadline clear and writer retirement. Share the result conversion and retirement sequence, with a logging Drop backstop. Inject a cancelled waiter and worker termination outside a job. Keep the lease-before-socket ordering already tested by headless/lifecycle.rs.
-
-## PAN-033 - Shutdown warning state is read in two pieces
-
-**Hygiene hunt, panes-persist.**
-
-23. **Warning state is read in pieces.** Shared in headless/lifecycle/host_shutdown.rs owns separate requested and generation atomics. headless/lifecycle.rs sync_host_shutdown_freeze first reads warning_generation then independently checks host_shutdown_requested. A warning between reads can start a checkpoint with None, then void it at the next sync. Generation checks protect release, but scheduling relies on another wake. Store one versioned watch value and consume one sample per transition. Test an announce between reads and a rapid cancel and reannounce. Also, watch_shutdown sets connected_at before proxy setup and subscription, so slow failed setup can reset the failure streak despite the reference describing a stable watch. Start the stability measurement after subscription and test slow failed setup.
-
-**Hygiene hunt, server-core.**
-
-* The monitor publishes generation and requested in separate atomics.
-  lifecycle.rs sync_host_shutdown_freeze reads warning_generation and
-  separately calls host_shutdown_requested. A warning between reads
-  can start a checkpoint with generation None. Subsequent wakes can
-  repair that mismatch by cancelling and resubmitting. This is not
-  evidence of releasing a newer inhibitor. Publish one versioned
-  Option<WarningGeneration> through watch or a single protected snapshot
-  and use that same observation for the transition. Test an interleaved
-  cancel, new warning and old acknowledgement.
 
 ## PAN-034 - Shutdown flush diagnostics lose the client
 

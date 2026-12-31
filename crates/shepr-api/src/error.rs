@@ -238,10 +238,9 @@ mod tests {
 
     #[test]
     fn an_unfamiliar_answer_without_a_stage_cannot_establish_refusal() {
-        let body: ErrorBody = serde_json::from_str(
-            r#"{"code":"new_server_error","message":"failed"}"#,
-        )
-        .expect("cross-build error");
+        let body: ErrorBody =
+            serde_json::from_str(r#"{"code":"new_server_error","message":"failed"}"#)
+                .expect("cross-build error");
         assert_eq!(body.code, ApiErrorCode::Unknown("new_server_error".into()));
         assert_eq!(body.stage, FailureStage::Unconfirmed);
     }

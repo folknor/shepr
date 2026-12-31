@@ -18,33 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TRM-048 - A copy request does not say which screen its rows belong to
-
-The terminal now counts screen replacements, and a search that spans one is
-discarded. What remains: the count does not travel. A selection read, copy
-motion or search that is queued when the child switches screens, or switches out
-and back, resolves its rows against the wrong screen. The count has to go
-through the surface metadata, the client's kept selections and searches, the
-requests in shepr-protocol/src/command.rs and their replies, and be checked under
-the terminal lock. A replaced screen, an evicted row and an unreadable terminal
-also need answers of their own. The client sends from
-shepr-client/src/shell/navigation/actions.rs, and the pane read interface is
-shepr-mux/src/pane/runtime/read.rs.
-
-## TRM-011 - Both blit paths repeat the host transaction and link filtering
-
-**Defect hunt, terminal.**
-
-- In shepr-termio/src/blit.rs the diff builds sanitized hyperlink tables
-  for comparison, then write_hyperlink_if_changed filters and allocates
-  the requested URI again per painted linked cell, including a long
-  contiguous run of one link. Reuse a sanitized table for emission too.
-  I did not benchmark this.
-
-**Hygiene hunt, terminal.**
-
-- **Both blits spell out the host transaction.** blit_patch_to and blit_frame_to_with_cursor_memory_and_clear_policy duplicate synchronized output, cursor hiding, OSC 8 reset, final cursor placement, sync end, IME anchor and flush. Factor that sequence around just the paint operation. Compare ordering on full, diff and patch output, including hidden cursors and active links. sanitized_frame_hyperlinks prepares strings for comparison while write_hyperlink_if_changed sanitizes raw strings again per cell. Carry one sanitized table through equality and emission and test equal-after-filtering links. The ESC and BEL tests duplicate is_control.
-
 ## TRM-015 - A width workaround has outlived its reason
 
 **Hygiene hunt, terminal.**
@@ -154,25 +127,6 @@ Emit a parsed frame once with the evidence callers need. Use explicit legacy and
 **Hygiene hunt, terminal.**
 
 - **The host grid assumes all padding trails the text.** shepr-client/src/terminal_geometry.rs ioctl_cell_size, shepr-termio/src/input/mouse.rs grid_extent and core cell_pitch repeat integer division with a floor of one. HostPixelExtent::cell clamps the remainder into the last cell, pane_position rejects it, pinned by integer_cell_pitch_ignores_trailing_pixel_remainder. A host with left/top or distributed padding shifts hit tests. A nonzero extent smaller than the grid can still be classed exact, leaving cells unreachable. Use one checked mapping with an explicit origin and mark impossible measurements inexact. Test asymmetric offsets and undersized extents. Actual padding is unknowable from winsize alone. HostPixelExtent::current separately reads window_size().ok() and has no named caller in the Rust tree. Remove it and keep the client snapshot as the sole IO boundary.
-
-## TRM-034 - A blit can be committed against other data
-
-**Hygiene hunt, terminal.**
-
-- **A blit can be committed against different data.** shepr-termio/src/blit.rs encode returns public mutable bytes plus cursor memory. commit separately takes any frame. encode_patch checks hyperlink eligibility, commit_patch rechecks only shape with separately supplied rows and cursor. shepr-client/src/terminal_output.rs currently pairs them and writes before commit. Make a prepared presentation own the exact payload and borrow the encoder until written or discarded. Test aborted writes, retries and stale baselines. The full path logs and returns empty bytes on encoding error while the patch path drops the Result. Both use an infallible Vec today. Use an infallible buffer API or propagate failure consistently so an error cannot become a successful no-op.
-
-**Design hunt, terminal.**
-
-*Blit acceptance, output and commit should form one transaction*
-
-High confidence in the API risk. The current caller in shepr-client/src/terminal_output.rs passes matching data. shepr-termio/src/blit.rs EncodedBlit holds public mutable bytes and next cursor memory. commit takes an unrelated frame and a borrowed encoding, commit_patch takes independently supplied rows and cursor. It is possible to commit twice, commit a patch as a full frame, or commit different valid spans. Revalidating bounds protects indexing and says nothing about what was written.
-
-Use a pending paint borrowing the encoder exclusively, owning the full frame or borrowing the accepted patch, exposing bytes read-only and consuming itself to commit. Drop retains the old baseline. Preserve the explicit failure path for possible partial output, including repaint and invalidating the cursor shape. shepr-vt/src/render.rs DirtyRows is a local example. Keep shepr_protocol::CursorShapeParam until byte emission and represent an unknown cached shape with Option. Today the wire enum becomes u8, with 255 reserved for failed writes and 0 implicitly seeded by setup_terminal. Make that initial assumption explicit.
-
-Two separate decisions belong inside this change.
-
-- blit_patch_to and blit_frame_to_with_cursor_memory_and_clear_policy independently order synchronized output, cursor hide, OSC 8 reset, cursor restoration, sync end and IME anchor. They agree today. Use one envelope with a first-frame clear choice and a row source. Keep the metadata-only fast path.
-- cell_grid_width repeats shepr-surface/src/glyph_repair.rs columns, also used by shepr-gui/src/terminal.rs. Grapheme width zero yields zero in the blitter and one in repair. Pane widths agree. Give GridCellWidth a placement method in shepr-protocol or use one shared surface implementation. Retain a separate measured host glyph width for spill repair. I did not establish visible damage from zero width. Test adjacent spans where a narrow-cell VS16 glyph spills into an unchanged successor in a second span. paint_row_cells resets invalidated per span and patch_cell_at suppresses restoring a successor present anywhere in the patch. validate_patch_rows permits adjacent spans. I did not verify that a current producer emits this case.
 
 ## TRM-035 - Terminal sequences are still spelled outside their owner
 

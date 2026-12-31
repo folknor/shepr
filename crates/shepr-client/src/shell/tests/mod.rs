@@ -374,6 +374,7 @@ pub(in crate::shell) fn copy_search_result(
     current: Option<usize>,
 ) -> EndpointReply {
     EndpointReply::PaneCopySearch {
+        screen_generation: 0,
         pane_id: shepr_test_fixtures::id("w1:p1"),
         search: shepr_protocol::command::PaneCopySearch {
             history_origin: Some(shepr_term::AbsRow(0)),

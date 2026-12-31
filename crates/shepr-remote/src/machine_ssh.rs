@@ -459,13 +459,18 @@ impl MachineSshConnector {
         // root itself, the resulting NotFound is shown as Attention and retried;
         // setup rebuilds once that root returns.
         ensure_managed_ssh(&mut state.ssh, &self.machine.ssh, &self.paths, deadline)?;
-        let ConnectorState { ssh, probe, .. } = &mut *state;
+        let ConnectorState {
+            shutdown,
+            ssh,
+            probe,
+            ..
+        } = state;
         // Setup above either stored the transport or returned its setup error. Keep
         // this checked arm instead of panicking if the connector state changes later.
         let Some(ssh) = ssh.as_mut() else {
             return Err(io::Error::other("machine SSH transport is unavailable"));
         };
-        ssh.set_shutdown(state.shutdown.clone());
+        ssh.set_shutdown(shutdown.clone());
         ssh.set_attempt_deadline(deadline);
         Ok((&*ssh, probe))
     }
@@ -1206,12 +1211,11 @@ mod tests {
             // Verification and the status check have supplied the path and boot.
             if before_stop {
                 shutdown.store(true, Ordering::Release);
-                let error = stop_remote_server_with_ssh(ssh, &remote, &boot)
-                    .expect_err("stop cancelled");
+                let error =
+                    stop_remote_server_with_ssh(ssh, &remote, &boot).expect_err("stop cancelled");
                 assert_eq!(error.kind(), io::ErrorKind::Interrupted);
             } else {
-                let (outcome, _) =
-                    stop_remote_server_with_ssh(ssh, &remote, &boot).expect("stop");
+                let (outcome, _) = stop_remote_server_with_ssh(ssh, &remote, &boot).expect("stop");
                 assert_eq!(outcome, shepr_launch::restart::StopOutcome::Stopped);
                 std::fs::remove_file(&invoked).expect("stop was dispatched");
                 // The bridge thread can already own its options at shutdown.

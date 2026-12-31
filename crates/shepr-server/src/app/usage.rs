@@ -638,7 +638,7 @@ fn server_sources() -> Vec<DiscoveredSource> {
             .and_then(|value| root.select_with(value, || Ok(home.clone())))
             .ok()
             .flatten()
-            .map(|dir| dir.into_path_buf())
+            .map(shepr_core::absolute_path::AbsolutePath::into_path_buf)
             .filter(|dir| Some(dir) != default.as_ref());
         for directory in default.into_iter().chain(active) {
             sources.push(DiscoveredSource {

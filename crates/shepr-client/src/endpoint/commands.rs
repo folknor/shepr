@@ -617,6 +617,7 @@ mod tests {
                 &boot_a(),
                 &request_a(),
                 Ok(EndpointReply::PaneSelection {
+                    screen_generation: 0,
                     pane_id: shepr_test_fixtures::id("w1:p1"),
                     text: "selected".into(),
                 }),

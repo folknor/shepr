@@ -56,24 +56,6 @@ between two renders is not seen, so a check bound to the earlier work is not
 invalidated. Publishing work changes from the display and Master state updates
 instead would close it.
 
-## VOX-022 - Foreground checks run blocking lookups on the server loop
-
-**Defect hunt, agents-host.**
-
-*A blocking path lookup runs on the server event loop*
-
-High confidence in the call path. A stall depends on filesystem availability.
-
-shepr-detect/lib.rs documents identify_agent_in_job as blocking. For an unrecognized path-shaped argv[0] such as /mnt/tools/editor it falls through to resolved_agent_from_path_token and std::fs::canonicalize. A relative script path can also enter the process's working directory through /proc. This is especially relevant when an agent has just handed the terminal to another program.
-
-shepr-server/server/headless.rs and server/headless/endpoint_requests.rs call server/pane_input.rs dictate or interrupt synchronously. Their foreground_agent calls that blocking recognizer directly. A stale mount can therefore stop the server from servicing other panes and clients during the very check intended to refuse a changed target. The mux explicitly keeps filesystem probes off this loop in pane/process_probe.rs.
-
-Use a bounded asynchronous probe with a final check of the original target and revision, or a conservative fast path that requires no filesystem resolution and refuses uncertain authorization. The ordinary background detector can still resolve aliases.
-
-**Hygiene hunt, voice.**
-
-- **Foreground probing happens on the server loop.** S/pane_input.rs foreground_agent calls platform foreground group helpers and shepr_detect::identify_agent_in_job synchronously. shepr-detect/src/lib.rs describes synchronous proc reads and the need for a blocking section. A missing group leader or inaccessible process causes paste only or interrupt refusal. A slow probe holds up unrelated panes. Hand in bounded observations, recheck generation and revision on return. Inject probes into dictate as interrupt already does. The test dictation_pastes_without_enter_even_before_the_dialog_state_tick separately checks detection, but a runtime without a foreground agent can short-circuit the actual submission branch.
-
 ## VOX-026 - Which agents and prompts take dictation is decided in several layers
 
 **Hygiene hunt, voice.**
@@ -162,31 +144,11 @@ There is a smaller disagreement at the text boundary. GUI/mod.rs single_line joi
 
 - **Clock ownership.** V/pulse/connection.rs open_with/time_left, microphone.rs receive, phrases.rs decode_peak, G/hold.rs and G/names.rs query read Instant directly. The latter mixes wall elapsed monotonic time with GPUI timers. G/listener.rs interrupt starts its timer inside the spawned future, unlike names which starts at dispatch. CHECK_TIMEOUT starts after full phrase recognition and can only stop the retry, never the first peak pass. A hung check can hold up ordered finals. Keep actual socket clocks at IO edges, pass timestamps/deadlines into policy as input/gesture.rs already does. Extend brokkr.toml clock text rules to pure policy. Test queued time, first-pass expiry and cancellation with fake time. Real sleeps in microphone.rs tests and listening.rs replay_contention depend on scheduling. Use barriers for sequencing and keep real time only in explicit probes.
 
-## VOX-032 - Shadowed sound-server settings can still fail
-
-**Hygiene hunt, voice.**
-
-- **Pulse fallback is eager.** V/pulse/discover.rs Server::discover reads PULSE_RUNTIME_PATH and XDG_RUNTIME_DIR even for explicit PULSE_SERVER, XDG_CONFIG_HOME and HOME even for explicit PULSE_COOKIE. shepr-core/src/env.rs rejects invalid UTF-8, padded paths and relative absolute-path variables before socket_paths/pulse_cookie_paths can ignore them. The helper test accepting relative XDG cookie roots cannot represent production. Empty Pulse values become unset, relative Pulse runtime is skipped, relative explicit cookie fails. Resolve a validated environment snapshot by precedence once, keep live source and file probing at open, and test the actual registry through IsolatedEnv with invalid shadowed variables.
-
 ## VOX-033 - Sound-server discovery drops the reason for each candidate
 
 **Hygiene hunt, voice.**
 
 - **Discovery assumptions and missing causes.** discover.rs looks in /etc/machine-id then /var/lib/dbus/machine-id, silently discards read/format failures and nonmatching tags, splits addresses on whitespace and assumes /run/user/<effective uid>/pulse/native then /run/pulse/native. A tagged address can yield a generic no-socket error. /run/user construction also lives in shepr-usage/src/agy/desktop.rs and shepr-web/src/deploy.rs. Share the conventional runtime path primitive in platform while keeping service-specific fallback order. Optional cookie failures are all swallowed, first readable 256-byte cookie wins, and Connection::open_with returns on the first connected socket even if login fails. No later cookie/socket is tried after refusal. Document the distinction, preserve bounded failure kinds per candidate without cookie or machine-id contents, test missing ID, malformed optional cookie and first-login refusal. The five-second setup budget cannot interrupt filesystem discovery before register.
-
-## VOX-034 - The default microphone is a magic name and listing errors vanish
-
-**Hygiene hunt, voice.**
-
-- **Device identity.** G/devices.rs and V/microphone.rs encode system default as "default". V/pulse/device.rs accepts that literal as a named source. Such a selection silently opens the default. Use Default or Named(DeviceName) through storage and capture. G/bar.rs disambiguates duplicate descriptions by source, G/panel.rs Page::Devices shows just the label. Its detached scans can overwrite a newer scan, unlike the tracked menu task. devices::list returns only default on error so the menu says no other microphones were found. Share one generation-checked picker with explicit failed/empty states and duplicate-label tests.
-
-**Design hunt, voice.**
-
-*Preserve Pulse's device type at the GUI boundary (high)*
-
-audio/pulse/device.rs has DeviceName, Target::Default or Named and Listed::Usable or Monitor. audio/microphone.rs capture_devices erases these to (String, String), GUI/devices.rs reconstructs source and label, GUI/preferences.rs persists a pair, and microphone::open interprets "default" as a sentinel. A source literally called "default" cannot be distinguished in that representation. I did not verify if a particular server exposes such a name. Connection::record returns the verified actual device, immediately discarded for a fallback bool. GUI/devices.rs list also turns discovery failure into a default-only list, so bar.rs can say no other microphones were found.
-
-Expose a voice-level source choice and a resolved capture route with requested and actual source and fallback status. Keep label out of identity. Return a listing error to both pickers. Preserve the check of the actual route after enumeration. A server can choose a monitor or a source can disappear. Pulse's typed Sequence, Channel, Phase, verified Recording, deferred uncork audio and partial sample handling are good boundaries. I found no reason to replace that protocol implementation.
 
 ## VOX-035 - Voice preferences and model scans do blocking, unbounded IO
 
@@ -265,12 +227,6 @@ The action and condition decisions also have several owners.
 **Hygiene hunt, voice.**
 
 - **Other accidental coupling.** G/meter.rs repeats 96 for type, initialization and drawing, G/worker.rs smooths with 6 and 0.82. G/panel.rs speech_text borrows FONT_QUERY (128) for phrases, triggers and word search, G/mod.rs notify_briefly uses SHOT_NOTICE / 2. Sensitivity starts at 50, clamps and validates 1..100 separately and divides by 100 in panel and listener. V/models.rs classifier has an inline 16 MiB cap. Give unrelated budgets separate names and units in limits.rs, derive meter geometry from its array and centralize calibrated cutoff validation including sidecar precedence. Test cutoffs and clipping. Existing brokkr.toml rules catch numeric const definitions and selected duration/capacity expressions, leaving inline arithmetic untouched.
-
-## VOX-052 - Voice labels and guides disagree about what will happen
-
-**Hygiene hunt, voice.**
-
-- **Presentation drift.** G/mod.rs Target::label always calls a live pane Paste. G/bar.rs listening separately chooses Send or Paste, while G/panel.rs listen_indicator uses Target::label for wake. docs/clipboard.md says pane dictation never presses Enter, contrary to docs/drive.md and dictate. docs/drive.md calls the button Copy status or Copy err, G/bar.rs and docs/layout.md use Copy error. docs/config.md lists toggle_speech twice. docs/layout.md promises rechecking the source each recording, but continuous mode reuses one stream until setup changes. reference/voice describes a lock beside speech.json correctly but its blanket instruction to keep final text for Copy needs the local-submission exception in docs/drive.md. Share one intent formatter, add a duplicate shortcut-row check and assert UI labels in window fixtures. Prose meaning still needs review.
 
 ## VOX-053 - Recording state is spread over shared slots and parallel lists
 

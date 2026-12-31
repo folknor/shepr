@@ -709,11 +709,7 @@ impl Desktop {
                     (terminal::PaintedTerminal { surface, transform }, marked)
                 },
                 move |bounds, (shown, marked), window, cx| {
-                    window.handle_input(
-                        &focus,
-                        gpui::ElementInputHandler::new(bounds, entity),
-                        cx,
-                    );
+                    window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, entity), cx);
                     shown.paint(phase, window);
                     if let Some(mut label) = marked {
                         label.paint(window, cx);
@@ -721,9 +717,8 @@ impl Desktop {
                     if let Ok(mut receipt) = shown.receipt.lock()
                         && let Some(commit) = receipt.take()
                     {
-                        let _result = actions.send(Action::Dispatch(
-                            shepr_client::WindowAction::Drawn(commit),
-                        ));
+                        let _result = actions
+                            .send(Action::Dispatch(shepr_client::WindowAction::Drawn(commit)));
                     }
                     painted.replace(Some(shown));
                 },

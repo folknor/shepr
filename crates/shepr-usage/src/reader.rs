@@ -122,7 +122,10 @@ mod tests {
 
     #[test]
     fn relative_login_is_unavailable_even_if_the_file_is_missing() {
-        assert_eq!(active_claude_login("relative".into()), SavedLogin::Unavailable);
+        assert_eq!(
+            active_claude_login("relative".into()),
+            SavedLogin::Unavailable
+        );
     }
 
     #[test]

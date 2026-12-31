@@ -209,7 +209,8 @@ impl Grid {
         let end = if mask.is_empty() {
             start
         } else {
-            mask.bottom_right().map(|v| (f32::from(v) * self.scale).ceil())
+            mask.bottom_right()
+                .map(|v| (f32::from(v) * self.scale).ceil())
         };
         Transform {
             origin,

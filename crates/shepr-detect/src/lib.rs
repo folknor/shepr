@@ -10,7 +10,7 @@ pub mod pane_owner;
 mod process;
 mod title_activity;
 
-pub use process::{identify_agent_in_job, identify_agent_process};
+pub use process::identify_agent_process;
 use shepr_agent::{Agent, AgentState};
 pub use title_activity::is_title_activity_glyph;
 

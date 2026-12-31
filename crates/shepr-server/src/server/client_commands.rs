@@ -116,6 +116,7 @@ mod tests {
             shepr_test_fixtures::fixed_boot_id(1),
             RequestId::allocate(),
             Ok(EndpointReply::PaneSelection {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 text: text.clone(),
             }),
@@ -140,6 +141,7 @@ mod tests {
             shepr_test_fixtures::fixed_boot_id(1),
             id.clone(),
             Ok(EndpointReply::PaneSelection {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 text: "x".repeat(4096),
             }),
@@ -167,6 +169,7 @@ mod tests {
             shepr_test_fixtures::fixed_boot_id(1),
             RequestId::allocate(),
             Ok(EndpointReply::PaneSelection {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 text: "x".repeat(MAX_ENDPOINT_RESPONSE_ENCODED_BYTES + 1),
             }),

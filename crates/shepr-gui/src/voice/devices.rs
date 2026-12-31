@@ -41,10 +41,12 @@ impl Picker {
         }
     }
 
-    pub fn label(&self, device: &Device) -> String {
-        if self.choices.iter().any(|other| {
-            other.label == device.label && other.source != device.source
-        }) {
+    pub(super) fn label(&self, device: &Device) -> String {
+        if self
+            .choices
+            .iter()
+            .any(|other| other.label == device.label && other.source != device.source)
+        {
             format!("{} ({})", device.label, device.source)
         } else {
             device.label.clone()

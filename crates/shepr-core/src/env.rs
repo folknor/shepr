@@ -460,7 +460,10 @@ impl ConfigRoot {
         }
     }
 
-    /// Only Codex has evidence that an explicit empty value means unset.
+    /// Codex drops an empty CODEX_HOME before it picks ~/.codex. Claude Code
+    /// counts CLAUDE_CONFIG_DIR as soon as it is set and asks for a full path,
+    /// so an empty one is no promise of ~/.claude. Refuse it instead of
+    /// reading a login or installing a hook where Claude may never look.
     pub const fn empty_is_unset(self) -> bool {
         matches!(self, Self::Codex)
     }
@@ -487,7 +490,10 @@ impl ConfigRoot {
     ) -> io::Result<Option<AbsolutePath>> {
         let value = resolve_config_path(self.variable(), value.map(OsStr::from_bytes))?;
         self.select_with(value, || {
-            Ok(resolve_config_path(EnvVar::Home, home.map(OsStr::from_bytes))?)
+            Ok(resolve_config_path(
+                EnvVar::Home,
+                home.map(OsStr::from_bytes),
+            )?)
         })
     }
 
@@ -511,7 +517,9 @@ impl ConfigRoot {
                 home.join(self.fallback())
             }
         };
-        AbsolutePath::new(selected).map(Some).map_err(io::Error::other)
+        AbsolutePath::new(selected)
+            .map(Some)
+            .map_err(io::Error::other)
     }
 }
 
@@ -710,7 +718,10 @@ impl std::fmt::Display for EnvError {
                     f,
                     "{name} has surrounding whitespace; remove the whitespace"
                 )?;
-                if matches!(self.var.kind(), EnvKind::SelectorPath | EnvKind::ConfigPath(_)) {
+                if matches!(
+                    self.var.kind(),
+                    EnvKind::SelectorPath | EnvKind::ConfigPath(_)
+                ) {
                     write!(
                         f,
                         " and supply an absolute path, or unset {name} to use the default"
@@ -856,7 +867,11 @@ fn is_text(kind: EnvKind) -> bool {
 fn is_path(kind: EnvKind) -> bool {
     matches!(
         kind,
-        EnvKind::Path | EnvKind::AbsolutePath | EnvKind::SelectorPath | EnvKind::Handoff | EnvKind::ConfigPath(_)
+        EnvKind::Path
+            | EnvKind::AbsolutePath
+            | EnvKind::SelectorPath
+            | EnvKind::Handoff
+            | EnvKind::ConfigPath(_)
     )
 }
 
@@ -1098,7 +1113,10 @@ mod tests {
                 (b"/a\xff", b"/a\xff"),
                 (b"~/a\xff", b"/home/u/a\xff"),
             ] {
-                let path = root.resolve(Some(value), home).expect("valid").expect("root");
+                let path = root
+                    .resolve(Some(value), home)
+                    .expect("valid")
+                    .expect("root");
                 assert_eq!(path.as_os_str().as_bytes(), expected);
             }
             assert!(root.resolve(Some(b"/a"), None).expect("absolute").is_some());
@@ -1156,9 +1174,17 @@ mod tests {
             (EnvVar::PiConfigDir, "PI_CONFIG_DIR", Path),
             (EnvVar::ClaudeOauthToken, "CLAUDE_CODE_OAUTH_TOKEN", Raw),
             (EnvVar::AnthropicApiKey, "ANTHROPIC_API_KEY", Raw),
-            (EnvVar::ClaudeConfigDir, "CLAUDE_CONFIG_DIR", EnvKind::ConfigPath(ConfigRoot::Claude)),
+            (
+                EnvVar::ClaudeConfigDir,
+                "CLAUDE_CONFIG_DIR",
+                EnvKind::ConfigPath(ConfigRoot::Claude),
+            ),
             (EnvVar::AgyUnifiedLogin, "AGY_UNIFIED_LOGIN", Raw),
-            (EnvVar::CodexHome, "CODEX_HOME", EnvKind::ConfigPath(ConfigRoot::Codex)),
+            (
+                EnvVar::CodexHome,
+                "CODEX_HOME",
+                EnvKind::ConfigPath(ConfigRoot::Codex),
+            ),
             (EnvVar::KimiCodeHome, "KIMI_CODE_HOME", Path),
             (EnvVar::CopilotHome, "COPILOT_HOME", Path),
             (EnvVar::QoderConfigDir, "QODER_CONFIG_DIR", Path),
@@ -1322,7 +1348,10 @@ mod tests {
             if let EnvKind::ConfigPath(root) = kind {
                 assert_eq!(var, root.variable());
                 assert_eq!(resolve_path(var, Some(non_utf8)), Ok(Some(non_utf8.into())));
-                assert_eq!(resolve_path(var, Some(OsStr::new(""))).is_ok(), root.empty_is_unset());
+                assert_eq!(
+                    resolve_path(var, Some(OsStr::new(""))).is_ok(),
+                    root.empty_is_unset()
+                );
                 continue;
             }
             if kind != EnvKind::SelectorPath {

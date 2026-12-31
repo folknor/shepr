@@ -3,7 +3,7 @@ import {fleet} from './fleet.js?__BUILD__';
 import {microphone} from './audio.js?__BUILD__';
 
 const $ = id => document.getElementById(id);
-let orderBytes = 0;
+let orderBytes = 0, orderWarning = ''; // the service owns the limit and its wording
 const history = $('history'), events = $('events'), draft = $('draft');
 let socket, timer, reading, pending, summary, first = 0, end = 0, online = false;
 let follow, last, navigation = 0, expired, held, sequence = 0;
@@ -76,7 +76,7 @@ function act(op, data = {}) {
   if (locked() || !visible() || voice.busy()) return false;
   if (op === 'say' || op === 'interrupt' || (op === 'session' && !held)) revokeFollow();
   if (op === 'say' && encoder.encode(data.text).length > orderBytes) {
-    warn(`Shorten the message to ${orderBytes} UTF-8 bytes.`);
+    warn(orderWarning);
     return false;
   }
   let failure = 'Disconnected. Nothing sent.';
@@ -203,7 +203,7 @@ function update(msg) {
     proposal = null;
     events.querySelectorAll('button[data-revision]').forEach(b => b.remove());
   }
-  orderBytes = msg.orderBytes;
+  ({orderBytes, orderWarning} = msg);
   summary = msg.conversation;
   held = msg.held;
   expired = msg.expired;

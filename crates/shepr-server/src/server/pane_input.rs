@@ -345,6 +345,10 @@ pub(super) fn foreground_agent(
 ) -> Option<shepr_agent::Agent> {
     // Use the detector's comm rule alone. Resolving a wrapper's argv could
     // wait on a mount, and cached ownership can outlive a foreground change.
+    // Claude Code is a binary named claude. The npm launcher for Codex execs
+    // the codex binary in place of node, so each leads its job under its own
+    // name. Where node lacks process.execve that launcher stays the leader:
+    // dictation then only pastes and an interrupt is refused.
     let comm = shepr_platform::foreground_leader_comm(runtime.child_pid()?)?;
     shepr_agent::parse_agent_label(&comm)
 }
@@ -901,7 +905,11 @@ mod tests {
         ] {
             let (runtime, mut rx) =
                 shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
-                    40, 6, 0, screen.as_bytes(), 1,
+                    40,
+                    6,
+                    0,
+                    screen.as_bytes(),
+                    1,
                 );
             dictate(
                 |pane| {

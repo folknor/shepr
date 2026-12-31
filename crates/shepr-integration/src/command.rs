@@ -304,8 +304,14 @@ mod tests {
     fn recognizes_the_previous_host_relative_registration() {
         let directory = super::CommandDirectory::new(IntegrationTarget::Claude).expect("command");
         let validated = super::registered_command(&directory, Some("session"), true);
-        assert!(super::previous_registration(IntegrationTarget::Claude, &validated));
-        assert_ne!(validated, hook_command(IntegrationTarget::Claude, Some("session")));
+        assert!(super::previous_registration(
+            IntegrationTarget::Claude,
+            &validated
+        ));
+        assert_ne!(
+            validated,
+            hook_command(IntegrationTarget::Claude, Some("session"))
+        );
         let previous = "hook_dir=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"; case \"$hook_dir\" in \"~\") hook_dir=\"$HOME\" ;; \"~/\"*) hook_dir=\"$HOME/${hook_dir#\\~/}\" ;; esac; exec sh \"$hook_dir/hooks/shepr-agent-state.sh\" session";
         assert!(super::previous_registration(
             IntegrationTarget::Claude,

@@ -120,41 +120,6 @@ Use a web-only, tagged inbound enum with strict per-operation payloads and expli
   kinds from the shared client, provide the fallback workspace there and
   test disconnected, unavailable-login, mismatched-build and unknown states.
 
-## WEB-029 - The audio packet format is defined twice and assumes the rate
-
-**Hygiene hunt, web-chat.**
-
-- pcm.js accepts any port message as Stop. It emits 800-sample blocks with
-  an accumulator that produces at most one sample per source sample. Below
-  16000 Hz it will label slower audio as 16 kHz. The last fractional interval
-  is discarded. audio.js expects signed 16-bit mono, writes two little-endian
-  u32 fields followed by i16 data. audio.rs decode independently spells
-  offsets, minimum 10, divisibility, denominator 32768 versus the encoder's
-  32767, and limits.rs `CHUNK` 8192. The scale asymmetry is small. Define a
-  single PCM contract, reject unsupported rates or resample both ways,
-  require the explicit stop token and run worklet-to-Rust byte fixtures
-  including short tails, extrema, 44.1/48 kHz, low rates and wrong sequence.
-  The two implementations run in different runtimes, so keep a golden frame
-  even if constants are generated.
-
-## WEB-030 - Recording length limits are repeated
-
-**Hygiene hunt, web-chat.**
-
-- audio.js limits samples at 120 * 16000 and recording time at 121000 ms,
-  pcm.js repeats 16000 and shepr-voice limits.rs owns MAX_SAMPLES = 120 *
-  SAMPLE_RATE enforced by Session::push. docs/web.md says two minutes. One
-  is a sample limit and one a watchdog. Expose the model rate and budget
-  through the browser settings, derive the watchdog with named slack and
-  test exact-limit Stop and one extra sample. The model does bound the
-  stream, despite the lack of a cumulative byte limit in Recording.
-
-**Design hunt, web-chat.**
-
-*A small audio contract would remove several independent decisions*
-
-High confidence. pcm.js integrates at 16000, audio.js budgets 120 * 16000 and separately uses a 121000 ms timer. shepr-voice/src/limits.rs derives MAX_SAMPLES from roest's SAMPLE_RATE and 120 seconds, enforced by Session::push in lib.rs. The sample limits agree now. Keep the independent model check and the wall clock watchdog. Export the format and sample budget from voice through web bootstrap to the worklet and recorder. Name the packet fields on decode instead of returning (u32, u32, Vec<f32>). RecordingId and PacketSequence can be swapped today. The Stop count is u64 against a u32 sequence.
-
 ## WEB-031 - Recording starts before the model is ready
 
 **Hygiene hunt, web-chat.**
@@ -303,26 +268,6 @@ High confidence. shepr-chat/src/lib.rs has a useful common parse, spans, preview
 Text exposes mutable body, links and strikes while runs is private. Text::spans assumes ordered nonoverlapping link ranges aligned to runs. Text::plain and browser_spans index UTF-8 directly. A consumer can invalidate all those ranges by changing just body. The GUI then translates ranges into its display coordinates around inserted slots. Give Text a private builder and read-only access to validated logical spans and annotations. Distinguish logical byte ranges from display ranges at the GUI conversion. Keep the distinction between copying a complete reply and selection-specific strike delimiters in GUI Selection::set.
 
 Block currently combines optional heading number, code and rule flags, text and a possibly empty table. chat.js render selects rule, code, heading then default and appends a table independently. shepr-gui/src/master/markdown.rs answer gives rule and table precedence. shepr-client/src/shell/master/transcript.rs markdown handles rule first and otherwise draws text and table. They agree for ordinary parser output but would interpret mixed cases differently. Use a block kind with paragraph, heading, code, rule and table payloads, keeping nesting information outside it. Give tables a header and rows. All three viewers independently infer the header from position zero today.
-
-## WEB-047 - Link destinations are added to copied text in two places
-
-**Hygiene hunt, web-chat.**
-
-- Chat Text::plain and shepr-client shell/master/transcript.rs rich both
-  walk links and append differing destinations in parentheses. The TUI's
-  table widths are based on cell.body and omit the extra displayed target,
-  so later columns can drift. Give both consumers a shared iterator over
-  visible text and destination suffixes and calculate widths from it. Test
-  table cells with styled labels shorter than their URLs. GUI selection
-  preserves strike markers separately, while Answer::plain omits them,
-  quote markers and rules. Define these distinctions in copy fixtures for
-  native selection, whole answer, TUI F7 and browser Copy reply.
-
-**Design hunt, web-chat.**
-
-*One copy rule and a separate browser projection*
-
-Text::plain and the TUI transcript's rich both append a parenthesized destination when a complete link label differs from its target. They agree today. Expose the optional suffix at the final run of a link from chat, so the TUI can style it and plain can include it. Keep Answer::plain as the single owner for whole-reply copy. Move Text::browser_spans and render to a typed document adapter in shepr-web. Only this consumer needs JSON flags, and serde_json is the chat crate's only dependency besides pulldown-cmark. Move the browser projection assertions with the adapter and keep semantic text tests by the parser.
 
 ## WEB-048 - Repeated links can expand a small message greatly
 

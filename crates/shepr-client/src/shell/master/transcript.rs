@@ -259,10 +259,7 @@ impl Rows {
                         p,
                     );
                     if align && j + 1 < row.len() {
-                        self.push(
-                            &" ".repeat(widths[j] - cell_width(cell)),
-                            body,
-                        );
+                        self.push(&" ".repeat(widths[j] - cell_width(cell)), body);
                     }
                 }
             }
@@ -309,7 +306,11 @@ mod tests {
 
     #[test]
     fn column_includes_destination_after_styled_label() {
-        let answer = shepr_chat::parse("| A | B |\n|---|---|\n| [a**b**](https://example.org) | c |");
-        assert_eq!(cell_width(&answer.blocks[0].table[1][0]), "ab (https://example.org)".len());
+        let answer =
+            shepr_chat::parse("| A | B |\n|---|---|\n| [a**b**](https://example.org) | c |");
+        assert_eq!(
+            cell_width(&answer.blocks[0].table[1][0]),
+            "ab (https://example.org)".len()
+        );
     }
 }

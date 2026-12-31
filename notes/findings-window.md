@@ -187,20 +187,6 @@ meters.rs observe formats every sample into a String before crossing the watch c
 
 Give the observation socket a typed request and result for tree and meters. Preserve Disabled, AwaitingSample, Failed and Sample, including independent GPU and VRAM scopes and lost journal intervals. Format once for overlay, copy and CLI, and avoid collecting terminal text for a meters read. Keep the demand-driven screenshot worker and the sampler's separation from drawing. Move shot and tree out of the layout watcher once the registry is independent.
 
-## WIN-044 - Painted cells, clicks and the tree use different geometry
-
-**Hygiene hunt, window.**
-
-- **Tree geometry mixes frames.** live/tree.rs uses a stored painted frame and origin but computes a new Grid from current settings and window scale. terminal.rs paint rounds physical origin while tree multiplies without rounding. input.rs mouse similarly takes current Grid, self.grid and an independently stored painted origin. Fractional scale, font change or resize can disagree near edges. Store the snapped transform, clip, destination and frame together at paint and use the same conversions for inspection and hit testing. Test fractional scales and a settings change before the next paint.
-
-**Design hunt, window.**
-
-*Paint should publish one terminal coordinate transform*
-
-High confidence in inconsistent arithmetic. terminal.rs Grid::paint rounds logical origin times scale to a device pixel. main.rs Desktop::panes stores the original logical bounds origin separately from painted Surface. input.rs mouse subtracts that unsnapped origin, constructs a new Grid, floors the scaled delta and sends one-based x and y with self.grid. live/tree.rs snapshot multiplies the unsnapped origin by the current scale and reconstructs cell size from current settings. A device origin of 10.6 paints at 11. At the boundary 11 plus one cell this particular rounding direction still floors to the expected cell, but an origin of 10.4 paints at 10 and a pointer at 10 plus one cell floors to the previous cell. Fractional scaling can expose this. I did not measure compositor coordinates.
-
-Publish PaintedTerminal containing the exact snapped origin, scale, cell and frame extent alongside the displayed destination. Use it for hit testing, IME position and accessibility bounds. Keep the requested next HostGeometry separate. Reuse shepr-core geometry and the existing HostPixelExtent conversion in shepr-client/shell/window.rs native_input. Test fractional origins on both sides of half a pixel and a font change before the next frame. Keep terminal/palette.rs theme and indexed sharing the same palette, the per-cell advance discipline and the paint-time receipt. Those already have the right owners.
-
 ## WIN-046 - Mutation answers wait behind transcript loading
 
 **Hygiene hunt, window.**

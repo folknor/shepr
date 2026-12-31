@@ -114,14 +114,17 @@ impl App {
         let direction = params.direction;
         let (result, history_origin) = runtime
             .read()
-            .search_text_window(params.screen_generation, shepr_mux::pane::TerminalTextSearch {
-                query: &params.query,
-                case: shepr_mux::pane::TerminalSearchCase::Smart,
-                direction,
-                cursor: params.cursor,
-                previous,
-                limit: shepr_mux::pane::TerminalSearchLimit::new(MAX_RETURNED_MATCHES),
-            })
+            .search_text_window(
+                params.screen_generation,
+                shepr_mux::pane::TerminalTextSearch {
+                    query: &params.query,
+                    case: shepr_mux::pane::TerminalSearchCase::Smart,
+                    direction,
+                    cursor: params.cursor,
+                    previous,
+                    limit: shepr_mux::pane::TerminalSearchLimit::new(MAX_RETURNED_MATCHES),
+                },
+            )
             .map_err(EndpointError::CopyRead)?;
         let matches = result
             .matches

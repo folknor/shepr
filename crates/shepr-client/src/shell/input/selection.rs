@@ -187,7 +187,9 @@ impl MouseSelection {
             .and_then(|id| surface.panes.iter().find(|p| &p.pane_id == id));
         let invalidated = match (before, next) {
             (_, Some(pane))
-                if pane.scroll.is_none_or(|s| s.screen_generation != self.screen_generation) =>
+                if pane
+                    .scroll
+                    .is_none_or(|s| s.screen_generation != self.screen_generation) =>
             {
                 true
             }

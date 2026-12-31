@@ -36,11 +36,14 @@ impl Link {
     }
 }
 
+/// The label's byte range in [`Text::body`], with where it leads.
+pub type LinkRun = (Range<usize>, Link);
+
 #[derive(Default)]
 pub struct Text {
     pub body: String,
     runs: Vec<(Range<usize>, Style)>,
-    pub links: Vec<(Range<usize>, Link)>,
+    pub links: Vec<LinkRun>,
     pub strikes: Vec<(Range<usize>, &'static str)>,
 }
 impl Text {
@@ -59,9 +62,7 @@ impl Text {
             .map(|(range, style, link)| (range, style, link.map(|(_, target)| target)))
     }
 
-    fn linked_runs(
-        &self,
-    ) -> impl Iterator<Item = (Range<usize>, Style, Option<&(Range<usize>, Link)>)> {
+    fn linked_runs(&self) -> impl Iterator<Item = (Range<usize>, Style, Option<&LinkRun>)> {
         let mut links = self.links.iter().peekable();
         self.runs.iter().map(move |(range, style)| {
             while links.peek().is_some_and(|(r, _)| r.end <= range.start) {
@@ -113,7 +114,9 @@ impl Text {
     pub fn expanded(&self) -> impl Iterator<Item = (&str, Style, bool, Option<String>)> {
         self.linked_runs().map(move |(range, style, target)| {
             let suffix = target
-                .filter(|(label, link)| label.end == range.end && self.body[label.clone()] != link.target)
+                .filter(|(label, link)| {
+                    label.end == range.end && self.body[label.clone()] != link.target
+                })
                 .map(|(_, link)| format!(" ({})", link.target));
             (&self.body[range], style, target.is_some(), suffix)
         })
@@ -590,7 +593,11 @@ mod tests {
         let view = render(source);
         let native = parse(source);
         assert_eq!(view["plain"], native.plain());
-        assert!(native.plain().contains("guide (https://example.org) and help\ngone inline"));
+        assert!(
+            native
+                .plain()
+                .contains("guide (https://example.org) and help\ngone inline")
+        );
         let blocks = view["blocks"].as_array().expect("blocks");
         assert_eq!(blocks.len(), native.blocks.len());
         for (b, parsed) in blocks.iter().zip(&native.blocks) {

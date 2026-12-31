@@ -141,7 +141,10 @@ impl Receipt {
             return Self::Unavailable(ApiErrorCode::InvalidResponse);
         }
         let submission = status.submission.as_deref().filter(|id| !id.is_empty());
-        if let Action::Wait { submission: expected, .. } = action
+        if let Action::Wait {
+            submission: expected,
+            ..
+        } = action
             && submission != Some(expected.as_str())
         {
             return Self::Superseded;
@@ -250,12 +253,23 @@ impl Report {
                         )
                         .render(action, label, local);
                     }
+                    // A read describes the pane, whatever became of its launch.
+                    Receipt::Unavailable(ApiErrorCode::LaunchUnconfirmed)
+                        if matches!(action, Action::Read(_)) =>
+                    {
+                        ("failed", true)
+                    }
                     Receipt::Unavailable(ApiErrorCode::LaunchUnconfirmed) => {
-                        return Self::failure(
-                            ApiErrorCode::LaunchUnconfirmed,
-                            FailureStage::Unconfirmed,
-                            "could not confirm agent launch",
-                        )
+                        return Self::Error {
+                            login_refused: false,
+                            failure: ErrorBody {
+                                code: ApiErrorCode::LaunchUnconfirmed,
+                                stage: FailureStage::Unconfirmed,
+                                message: "could not confirm agent launch".into(),
+                                // The owner has to look at that pane.
+                                pane_id: Some(status.pane_id.to_string()),
+                            },
+                        }
                         .render(action, label, local);
                     }
                     Receipt::Unavailable(_) => {
@@ -275,12 +289,18 @@ impl Report {
                 }
                 (row, outcome, failed)
             }
-            Self::Error { failure, login_refused } => {
+            Self::Error {
+                failure,
+                login_refused,
+            } => {
                 // Refusing an observation says nothing about the earlier send.
                 let outcome = match action {
                     Action::Wait { .. } => "unknown",
                     Action::Start(_) | Action::Prompt(_)
-                        if failure.stage == FailureStage::Unconfirmed => "unknown",
+                        if failure.stage == FailureStage::Unconfirmed =>
+                    {
+                        "unknown"
+                    }
                     _ => "failed",
                 };
                 let mut row = json!({
@@ -421,8 +441,9 @@ pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> Cl
         Some(label) if label == here => local(&paths, action).render(action, here, true),
         Some(label) => match fleet.machines.iter().find(|m| m.label.as_str() == label) {
             Some(m) => remote_row(m),
-            None => Report::failed("unknown machine, use shepr drive list")
-                .render(action, label, false),
+            None => {
+                Report::failed("unknown machine, use shepr drive list").render(action, label, false)
+            }
         },
         None => {
             let fleet_rows = || on_every_machine(&fleet.machines, remote_row);
@@ -516,8 +537,7 @@ fn remote(paths: &AppPaths, machine: &shepr_config::MachineConfig, action: &Acti
         "action": action,
     });
     match receiver.send(&delivery.to_string(), action.budget()) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Report::invalid_response()),
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| Report::invalid_response()),
         Err(error) => Report::remote_error(&error, FailureStage::Unconfirmed),
     }
 }
@@ -725,7 +745,11 @@ fn poll_error(deadline: Option<Instant>, error: ApiClientError, stage: FailureSt
             };
             Report::failure(code, stage, error.to_string())
         }
-        _ => Report::failure(ApiErrorCode::InvalidResponse, stage, "no valid server response"),
+        _ => Report::failure(
+            ApiErrorCode::InvalidResponse,
+            stage,
+            "no valid server response",
+        ),
     }
 }
 
@@ -868,9 +892,10 @@ mod tests {
             (FailureStage::Refused, "failed"),
             (FailureStage::Unconfirmed, "unknown"),
         ] {
-            let (row, failed) = Report::remote_error(&refusal, stage).render(&action, "desk", false);
-            let (wait, error) = Report::remote_error(&refusal, stage)
-                .render(&waiting("current"), "desk", false);
+            let (row, failed) =
+                Report::remote_error(&refusal, stage).render(&action, "desk", false);
+            let (wait, error) =
+                Report::remote_error(&refusal, stage).render(&waiting("current"), "desk", false);
             assert!(error);
             assert_eq!(wait["outcome"], "unknown");
             assert!(failed);
@@ -878,8 +903,8 @@ mod tests {
             assert_eq!(row["outcome"], expected);
         }
         let other = std::io::Error::other("Permission denied (publickey).");
-        let (row, _) = Report::remote_error(&other, FailureStage::Refused)
-            .render(&action, "desk", false);
+        let (row, _) =
+            Report::remote_error(&other, FailureStage::Refused).render(&action, "desk", false);
         assert!(row.get("login_refused").is_none());
     }
 
@@ -960,12 +985,32 @@ mod tests {
         assert_eq!(row["machine"], "desk");
     }
 
+    #[test]
+    fn read_still_describes_a_pane_whose_launch_was_lost() {
+        let boot = shepr_protocol::BootId::from_process_clock(17, Ok(Duration::ZERO));
+        let mut status = observation();
+        status.launch = DriveLaunch::Failed;
+        status.submission = None;
+        let (row, failed) =
+            Report::Read(status, boot).render(&Action::Read(target()), "desk", false);
+        assert!(failed);
+        assert_eq!(row["outcome"], "failed");
+        assert_eq!(row["directory"], "project");
+        assert_eq!(row["pane_id"], "w1:p1");
+    }
+
     fn target() -> PaneTarget {
-        PaneTarget { pane_id: "w1:p1".into() }
+        PaneTarget {
+            pane_id: "w1:p1".into(),
+        }
     }
 
     fn waiting(id: &str) -> Action {
-        Action::Wait { target: target(), submission: id.into(), seconds: 1 }
+        Action::Wait {
+            target: target(),
+            submission: id.into(),
+            seconds: 1,
+        }
     }
 
     fn observation() -> DriveStatus {
@@ -1029,7 +1074,10 @@ mod tests {
     #[test]
     fn wait_never_uses_idle_reply_or_another_turn_as_acceptance() {
         let mut status = observation();
-        assert_eq!(Receipt::observe(&status, &waiting("current")), Receipt::Pending);
+        assert_eq!(
+            Receipt::observe(&status, &waiting("current")),
+            Receipt::Pending
+        );
         let render = |s, id| Report::Status(s).render(&waiting(id), "bygg", true);
         let (row, error) = render(status.clone(), "current");
         assert!(!error);
@@ -1075,15 +1123,25 @@ mod tests {
                     error: error.into_body(),
                 })
             };
-            let dropped = shepr_api::error::ApiError::new(
-                ApiErrorCode::ServerUnavailable,
-                "lost reply",
-            );
+            let dropped =
+                shepr_api::error::ApiError::new(ApiErrorCode::ServerUnavailable, "lost reply");
             for (report, outcome, stage) in [
                 (poll_error(None, timeout(), Refused), refused, "refused"),
-                (poll_error(None, reply(refusal), Unconfirmed), refused, "refused"),
-                (poll_error(None, reply(dropped), Unconfirmed), lost, "unconfirmed"),
-                (poll_error(None, timeout(), Unconfirmed), lost, "unconfirmed"),
+                (
+                    poll_error(None, reply(refusal), Unconfirmed),
+                    refused,
+                    "refused",
+                ),
+                (
+                    poll_error(None, reply(dropped), Unconfirmed),
+                    lost,
+                    "unconfirmed",
+                ),
+                (
+                    poll_error(None, timeout(), Unconfirmed),
+                    lost,
+                    "unconfirmed",
+                ),
                 (Report::invalid_response(), lost, "unconfirmed"),
             ] {
                 let report: Report = serde_json::from_value(json!(report)).expect("remote hop");
@@ -1096,7 +1154,10 @@ mod tests {
                     assert_eq!(row["pane_id"], "w1:p1");
                 }
             }
-            if matches!(action, Action::Start(_) | Action::Prompt(_) | Action::Wait { .. }) {
+            if matches!(
+                action,
+                Action::Start(_) | Action::Prompt(_) | Action::Wait { .. }
+            ) {
                 let mut status = observation();
                 status.launch = DriveLaunch::Failed;
                 let render = |s| Report::Status(s).render(&action, "desk", true);
@@ -1104,6 +1165,7 @@ mod tests {
                 assert!(error);
                 assert_eq!(row["outcome"], "unknown");
                 assert_eq!(row["code"], "launch_unconfirmed");
+                assert_eq!(row["pane_id"], "w1:p1");
                 status.launch_refused = true;
                 let (row, error) = render(status.clone());
                 assert!(error);

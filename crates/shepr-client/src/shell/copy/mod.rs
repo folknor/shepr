@@ -296,7 +296,9 @@ pub(in crate::shell) fn surface_presented(
             // Preserve the cursor's viewport position. No absolute point
             // from the previous screen can name a row on this one.
             let y = session.cursor.row.offset_from(top).unwrap_or(0);
-            let y = u16::try_from(y).unwrap_or(u16::MAX).min(geometry.1.saturating_sub(1));
+            let y = u16::try_from(y)
+                .unwrap_or(u16::MAX)
+                .min(geometry.1.saturating_sub(1));
             session.cursor.row = scroll.absolute_row_at_viewport(shepr_term::ViewportRow(y));
             session.cursor.col = session.cursor.col.min(geometry.0.saturating_sub(1));
             session.entry_viewport_top =

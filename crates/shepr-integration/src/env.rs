@@ -122,7 +122,9 @@ pub struct AgentIntegrationPaths {
 
 impl AgentIntegrationPaths {
     pub fn resolve() -> Self {
-        Self::resolve_with(|variable| shepr_core::env::read_config_path(variable).map_err(io::Error::from))
+        Self::resolve_with(|variable| {
+            shepr_core::env::read_config_path(variable).map_err(io::Error::from)
+        })
     }
 
     fn resolve_with(read_path: impl Fn(EnvVar) -> io::Result<Option<PathBuf>>) -> Self {
@@ -261,7 +263,7 @@ impl CommandDirectory {
                 .select_with(environment.config_path(root.variable())?, || {
                     environment.config_path(EnvVar::Home)
                 })?
-                .map(|path| path.into_path_buf())
+                .map(shepr_core::absolute_path::AbsolutePath::into_path_buf)
                 .ok_or_else(|| shepr_core::pathutil::missing_home_error().into());
         }
         if self.target == IntegrationTarget::Devin {

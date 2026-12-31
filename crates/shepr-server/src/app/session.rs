@@ -1365,6 +1365,9 @@ mod tests {
     #[tokio::test]
     async fn exits_after_a_pane_exit_checkpoint_keep_its_layout() {
         let (mut app, exiting, staying) = two_pane_app("burst");
+        // Keeps the exit from starting its own checkpoint: the one submitted
+        // below replaces this and is the only save the writer is given.
+        let _held = app.session_saver.hold_test_save_in_flight();
         let death = interrupted_death(&app, exiting);
         let first = app.prepare_pane_exit(death).prepared;
         let generation = first.held_generation().expect("held exit");

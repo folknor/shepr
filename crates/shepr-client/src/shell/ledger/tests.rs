@@ -20,7 +20,12 @@ use shepr_protocol::command::{CommandKind, EndpointCommand, EndpointReply};
 fn ids_are_unique_and_never_reused() {
     let mut l = Ledger::default();
     let boot = crate::tests::test_boot_id("boot");
-    let a = l.open(boot.clone(), CommandKind::WorkspaceRename, None, Work::Plain);
+    let a = l.open(
+        boot.clone(),
+        CommandKind::WorkspaceRename,
+        None,
+        Work::Plain,
+    );
     l.take(&a);
     let b = l.open(boot, CommandKind::WorkspaceRename, None, Work::Plain);
     assert_ne!(a, b);

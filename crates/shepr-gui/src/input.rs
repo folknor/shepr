@@ -461,7 +461,9 @@ impl Desktop {
                     return;
                 }
                 let painted = this.painted.borrow();
-                let Some(shown) = painted.as_ref() else { return };
+                let Some(shown) = painted.as_ref() else {
+                    return;
+                };
                 if shown.transform.pixels(e.position, false).is_none() {
                     return;
                 }

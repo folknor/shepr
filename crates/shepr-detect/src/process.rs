@@ -5,25 +5,8 @@
 use shepr_agent::{
     AGENT_EXECUTABLE_SUFFIXES, Agent, normalized_agent_lookup_name, parse_agent_label,
 };
-use shepr_platform::{
-    ForegroundJob, ForegroundProcess, Pid, ProcessInstance, is_shell_process_name,
-};
+use shepr_platform::{ForegroundProcess, Pid, ProcessInstance, is_shell_process_name};
 use std::cmp::Reverse;
-
-/// Recognize only the supplied snapshot. Never use this flat view to
-/// discover a pane owner or its usage directory.
-pub fn identify_agent_in_job(job: &ForegroundJob) -> Option<(Agent, String)> {
-    let leader = job.process_group_id.leader_pid();
-    let (process, id) = job
-        .processes
-        .iter()
-        .filter_map(|p| Some((p, identify_process(p)?)))
-        .max_by_key(|(p, id)| {
-            let pid = p.instance.pid;
-            rank(pid == leader, process_priority(*id), pid)
-        })?;
-    Some((id.agent, identified_display_name(process, id)))
-}
 
 /// A nested foreground member lends its leader status to its outer agent.
 /// Strength and tie-breaking pid always belong to the agent itself.
@@ -495,8 +478,8 @@ fn is_interactive_letta_process(process: &ForegroundProcess) -> bool {
 /// already checked their basename.
 ///
 /// This touches the filesystem (`realpath`), like every other part of the
-/// foreground-process probe (`identify_agent_in_job` and the `/proc` readers
-/// behind `foreground_job`), so async callers must run the probe off the
+/// foreground-process probe (pane_owner and the `/proc` readers behind
+/// `foreground_job`), so async callers must run the probe off the
 /// runtime's worker threads, e.g. inside `tokio::task::spawn_blocking`.
 fn resolved_agent_from_path_token(
     token: &str,
@@ -567,6 +550,21 @@ mod tests {
     use shepr_platform::{ForegroundJob, foreground_job};
     use shepr_test_support::fixture::{self, Held, Step};
     use std::time::{Duration, Instant};
+
+    /// The recognition rules over one flat snapshot. Production discovers a
+    /// pane owner through pane_owner.
+    fn identify_agent_in_job(job: &ForegroundJob) -> Option<(Agent, String)> {
+        let leader = job.process_group_id.leader_pid();
+        let (process, id) = job
+            .processes
+            .iter()
+            .filter_map(|p| Some((p, identify_process(p)?)))
+            .max_by_key(|(p, id)| {
+                let pid = p.instance.pid;
+                rank(pid == leader, process_priority(*id), pid)
+            })?;
+        Some((id.agent, identified_display_name(process, id)))
+    }
 
     fn foreground_process(pid: u32, name: &str, argv: &[&str]) -> ForegroundProcess {
         ForegroundProcess {

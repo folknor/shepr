@@ -276,13 +276,19 @@ mod tests {
     fn refused_roots_never_activate_the_default_login() {
         let env = IsolatedEnv::new();
         let default = env.home().join(".claude");
-        assert_eq!(directory().expect("valid").as_deref(), Some(default.as_path()));
+        assert_eq!(
+            directory().expect("valid").as_deref(),
+            Some(default.as_path())
+        );
         for value in ["", "relative", " /padded", "/padded "] {
             env.set(EnvVar::ClaudeConfigDir, value);
             assert!(directory().is_err());
             let selected = meter(&default, &mut || panic!("inactive"), Instant::now());
             assert!(matches!(selected, ClaudeLogin::File));
-            assert_eq!(exec(std::iter::empty(), false), "invalid Claude config directory");
+            assert_eq!(
+                exec(std::iter::empty(), false),
+                "invalid Claude config directory"
+            );
         }
         env.set(EnvVar::ClaudeConfigDir, "~/link");
         let link = env.home().join("link");

@@ -503,6 +503,8 @@ even while finishing. Losing focus during capture ends it without sending.
   message box whose end is visible, so its footer is not taken for a
   draft. The foreground job leader's process name must identify the
   agent. A wrapper identifiable only by its arguments gets paste alone.
+  Codex installed with npm qualifies when Node.js has `process.execve`.
+  On an older Node.js its launcher stays the leader.
   A blocker, existing text, uncertain prompt
   or other program leaves Enter to you. So does recent input to the
   pane, until the agent has kept drawing for about a second after it.

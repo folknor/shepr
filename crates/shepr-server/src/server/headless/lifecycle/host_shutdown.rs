@@ -92,7 +92,9 @@ struct Shared {
 
 impl Shared {
     fn warning(&self) -> std::sync::MutexGuard<'_, Warning> {
-        self.warning.lock().unwrap_or_else(|err| err.into_inner())
+        self.warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Report a pending shutdown, once per warning.
@@ -388,21 +390,10 @@ async fn watch_connection(
 }
 
 #[cfg(test)]
-impl Warning {
-    /// Bus-free phase tests inject a pending state without a logind identity.
-    pub(in crate::server::headless) fn store(
-        &mut self,
-        pending: bool,
-        _: std::sync::atomic::Ordering,
-    ) {
-        self.pending = pending;
-    }
-}
-
-#[cfg(test)]
 impl HostShutdownMonitor {
-    pub(super) fn test_flag(&self) -> std::sync::MutexGuard<'_, Warning> {
-        self.shared.warning()
+    /// Bus-free phase tests inject a pending state without a generation.
+    pub(super) fn test_set_pending(&self, pending: bool) {
+        self.shared.warning().pending = pending;
     }
 
     /// A warning source without a bus, retaining the real generation and

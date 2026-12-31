@@ -427,12 +427,10 @@ mod tests {
         let error = ApiClient::for_socket(path)
             .request_value_with_timeout(&Request::ping(), Duration::ZERO)
             .expect_err("an expired budget cannot send a request");
-        assert!(
-            matches!(
-                error,
-                ApiClientDeadlineError::Connect(error) if error.kind() == io::ErrorKind::TimedOut
-            )
-        );
+        assert!(matches!(
+            error,
+            ApiClientDeadlineError::Connect(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
     }
 
     #[test]

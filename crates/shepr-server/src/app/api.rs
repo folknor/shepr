@@ -335,6 +335,7 @@ mod tests {
         let mut app = App::new(&shepr_config::ServerConfig::default());
         let read = app.handle_endpoint_command(
             EndpointCommand::PaneSelectionRead(shepr_protocol::command::PaneSelectionReadParams {
+                screen_generation: 0,
                 pane_id: PublicPaneId::new(
                     &WorkspaceId::from_number(1).expect("number"),
                     shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),

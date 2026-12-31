@@ -1002,17 +1002,24 @@ impl ClientShellState {
             .is_some_and(shepr_term::selection::Selection::is_visible);
         if copy
             && !live_selection
-            && let Some((pane_id, generation, text_match)) = self.copy.as_ref().and_then(|copy_mode| {
-                copy_mode
-                    .search
-                    .as_ref()
-                    .and_then(|search| {
-                        search.results.current.and_then(|position| {
-                            search.results.matches.get(position.window_index).copied()
+            && let Some((pane_id, generation, text_match)) =
+                self.copy.as_ref().and_then(|copy_mode| {
+                    copy_mode
+                        .search
+                        .as_ref()
+                        .and_then(|search| {
+                            search.results.current.and_then(|position| {
+                                search.results.matches.get(position.window_index).copied()
+                            })
                         })
-                    })
-                    .map(|text_match| (copy_mode.pane_id, copy_mode.scroll.screen_generation, text_match))
-            })
+                        .map(|text_match| {
+                            (
+                                copy_mode.pane_id,
+                                copy_mode.scroll.screen_generation,
+                                text_match,
+                            )
+                        })
+                })
         {
             self.mouse_selection.screen_generation = generation;
             self.mouse_selection.selection = Some(shepr_term::selection::Selection::range(

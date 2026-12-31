@@ -150,27 +150,6 @@ Define the byte limit, tag format and hook timeout policy once in shared drive v
 
 - Time budgets span hooks/lib.rs timeout 86400, drive.py accept 5, feedback 86390 and line 65536, drive_common.py socket 4 and reply 4096, server/limits.rs DRIVE_IO 3 for both connection/write and queue, and API/limits.rs app wait 15. The hook can give up while its report is still queued. The 10-second margin does not include a bound on transcript processing or all per-operation socket waits. Both Python main wrappers swallow every Exception. Derive the waits and wire sizes from an explicit hook budget, with a short injected test budget. Emit bounded stage codes through an appropriate diagnostic channel, never arbitrary stderr that Claude could interpret as feedback. Test failure before and after observation and preserve exit 2 exclusively for deliberate wake.
 
-## DRV-030 - What is known about a delivery is decided in several places
-
-**Hygiene hunt, drive-api.**
-
-- Action::delivery_at_stake includes Wait. A wait ping failure yields failed, a request refusal after ping yields unknown even for InvalidPaneId, discovery failure yields failed and a lost receiver reply yields unknown. The current request is observational throughout. For start/prompt, ordinary ApiClient::request also discards the connect-vs-request distinction that ApiClientDeadlineError retains. Define operation failure and delivery knowledge separately, then render the documented outcome and exit consistently. Table-test before-connect, explicit refusal, timeout after write, changed submission and failed launch for each action. Keep unknown delivery non-retryable.
-
-**Design hunt, drive-api.**
-
-*Decide delivery knowledge once, separately from command success*
-
-High confidence. The question is what the caller knows about a particular send after a failure. The answers are split across these sites in src/cli/drive.rs.
-
-- Action::delivery_at_stake includes Wait. Report::lost and remote_error after send set unknown for Wait. check returns unknown on a replaced submission. local excludes Wait from the definite rejection branch for pane errors.
-- The ping inside that same polling loop uses Report::failed on a missing, starting, stopping or mismatched server, even after earlier polls. remote uses remote_error(error, None) on discovery failure, which likewise says failed for Wait. The caller can lose contact just before the ping or just after it and receive opposite verdicts. Failure to send a wait says nothing about delivery of the earlier prompt.
-- check decides when to stop polling. Report::render decides again whether a status means failed, accepted or unknown and independently returns a bool for the exit code. The two agree for current well-formed, matching statuses. The wire permits Accepted without a submission and a failed launch alongside Accepted. server/app/master/policy.rs accepted rechecks machine, pane, submission, outcome and absence of error. Keep that correlation check at the consumer.
-- server/app/master/process.rs execute even rewrites failed to unknown for a project preview. Here the missing fact concerns freshness. The same outcome string is doing a third job.
-
-Make the receipt result a closed choice of pending, accepted, launch failed, superseded or unavailable for a specific submission. Give the operation a separate success or typed failure. Derive the public outcome and exit code together from those facts, with an explicit branch for an observation that could not be made. Preserve timeout with unknown and no command error, and unknown with a command error for lost contact. Only positive matching evidence can produce accepted. Only a definite refusal before handoff or evidence of launch failure can establish failure of a send.
-
-api/error.rs currently discards even its typed PaneNotFound payload in into_body. server/app/drive.rs invalid folds stale offers, restore choice, invalid text, profile changes and missing launchers together. server/server/headless/names.rs profile_start classifies a lookup timeout, thread creation failure, exhausted lanes and bad settings as InvalidRequest. api/server/api_service.rs dispatch_to_app_result uses ServerUnavailable both for a queue closed before admission and a dropped reply after admission. src/cli/drive.rs local guesses certainty from four error codes, then drops the code. Keep a machine-readable reason and stage through the socket error and Report. A typed pre-dispatch refusal can be definite. A lost reply after dispatch stays unknown. Keep the API's ability to carry an unfamiliar cross-build error code. Avoid reflecting prompt text in diagnostics.
-
 ## DRV-031 - One session struct models three different conversations
 
 **Design hunt, drive-api.**

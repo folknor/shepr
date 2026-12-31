@@ -243,9 +243,7 @@ impl SessionPersister {
     fn spawn_with(
         state: PersistState,
         finished: Arc<Notify>,
-        spawn: impl FnOnce(
-            Box<dyn FnOnce() + Send>,
-        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
     ) -> Self {
         // Rendezvous at boot so a worker that exits before receiving the
         // writer leaves its lease here, just like a failed spawn.
@@ -272,7 +270,9 @@ impl SessionPersister {
                 Err(mpsc::SendError(state)) => {
                     let panicked = thread.join().is_err();
                     shepr_platform::structured_log!(
-                        ERROR, event = persist.actor, outcome = Error,
+                        ERROR,
+                        event = persist.actor,
+                        outcome = Error,
                         panicked,
                         "session persister exited before taking the writer; saves stopped"
                     );
@@ -497,7 +497,9 @@ mod tests {
                 Some(Err(SaveError::Refused(SaveRefusal::Unavailable)))
             ));
             assert_eq!(
-                DataDirLease::acquire(&directory).err().map(|err| err.kind()),
+                DataDirLease::acquire(&directory)
+                    .err()
+                    .map(|err| err.kind()),
                 Some(io::ErrorKind::ResourceBusy)
             );
             persister.retire();

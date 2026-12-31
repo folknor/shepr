@@ -440,9 +440,15 @@ impl ClientShellState {
         }
         let result = result.and_then(|reply| {
             let generation = match &reply {
-                EndpointReply::PaneSelection { screen_generation, .. }
-                | EndpointReply::PaneCopyMotion { screen_generation, .. }
-                | EndpointReply::PaneCopySearch { screen_generation, .. } => Some(*screen_generation),
+                EndpointReply::PaneSelection {
+                    screen_generation, ..
+                }
+                | EndpointReply::PaneCopyMotion {
+                    screen_generation, ..
+                }
+                | EndpointReply::PaneCopySearch {
+                    screen_generation, ..
+                } => Some(*screen_generation),
                 _ => None,
             };
             if entry.command.accepts_reply(&reply)

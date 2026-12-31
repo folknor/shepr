@@ -504,7 +504,10 @@ impl PaneTerminal {
         &self,
         generation: u64,
     ) -> Result<std::sync::MutexGuard<'_, PaneTerminalCore>, TerminalCopyMotionError> {
-        let core = self.core.lock().map_err(|_| TerminalCopyMotionError::Unreadable)?;
+        let core = self
+            .core
+            .lock()
+            .map_err(|_| TerminalCopyMotionError::Unreadable)?;
         if core.terminal.screen_generation() != generation {
             return Err(TerminalCopyMotionError::ScreenReplaced);
         }
@@ -777,7 +780,9 @@ impl PaneTerminal {
                 drop(core);
                 let col = match motion {
                     TerminalLineMotion::End => shepr_term::width::last_character_col(&text),
-                    TerminalLineMotion::FirstNonBlank => shepr_term::width::first_non_blank_col(&text),
+                    TerminalLineMotion::FirstNonBlank => {
+                        shepr_term::width::first_non_blank_col(&text)
+                    }
                 };
                 Point::new(cursor.row, col.unwrap_or(0).min(width.saturating_sub(1)))
             }
@@ -809,7 +814,8 @@ impl PaneTerminal {
         };
         let drawn = PaneDraw::Drawn {
             scroll: core.terminal.scrollbar(),
-            alternate_screen_active: core.terminal.active_screen() == shepr_vt::ActiveScreen::Alternate,
+            alternate_screen_active: core.terminal.active_screen()
+                == shepr_vt::ActiveScreen::Alternate,
             sync_epoch,
             content_revision: core.content_revision,
         };
@@ -1108,7 +1114,10 @@ mod tests {
 
         assert!(poison_result.is_err());
         assert!(terminal.agent_detection_inputs().is_none());
-        assert!(matches!(terminal.copy_core(0), Err(TerminalCopyMotionError::Unreadable)));
+        assert!(matches!(
+            terminal.copy_core(0),
+            Err(TerminalCopyMotionError::Unreadable)
+        ));
     }
 
     #[test]

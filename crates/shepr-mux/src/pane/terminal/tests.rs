@@ -551,17 +551,22 @@ fn live_terminal_word_end_expands_through_a_long_soft_wrap() {
     let generation = terminal.screen_generation();
     let pane = PaneTerminal::new(terminal);
     let text_match = pane
-        .search_text_window(generation, terminal_text_search(
-            &word,
-            true,
-            TerminalSearchDirection::Forward,
-            TerminalTextPoint {
-                row: AbsRow(0),
-                col: 0,
-            },
-            None,
-            1,
-        )).expect("live rows").0
+        .search_text_window(
+            generation,
+            terminal_text_search(
+                &word,
+                true,
+                TerminalSearchDirection::Forward,
+                TerminalTextPoint {
+                    row: AbsRow(0),
+                    col: 0,
+                },
+                None,
+                1,
+            ),
+        )
+        .expect("live rows")
+        .0
         .matches[0];
 
     assert_eq!(
@@ -582,17 +587,22 @@ fn live_terminal_word_end_expands_through_a_long_wide_soft_wrap() {
     let generation = terminal.screen_generation();
     let pane = PaneTerminal::new(terminal);
     let text_match = pane
-        .search_text_window(generation, terminal_text_search(
-            &word,
-            true,
-            TerminalSearchDirection::Forward,
-            TerminalTextPoint {
-                row: AbsRow(0),
-                col: 0,
-            },
-            None,
-            1,
-        )).expect("live rows").0
+        .search_text_window(
+            generation,
+            terminal_text_search(
+                &word,
+                true,
+                TerminalSearchDirection::Forward,
+                TerminalTextPoint {
+                    row: AbsRow(0),
+                    col: 0,
+                },
+                None,
+                1,
+            ),
+        )
+        .expect("live rows")
+        .0
         .matches[0];
 
     // The word end sits on the head cell of the final wide glyph, past the
@@ -4333,13 +4343,15 @@ fn drawn_rows_cannot_be_read_from_a_later_screen() {
     terminal.write(b"first");
     let pane = PaneTerminal::new(terminal);
     let mut frame = FrameData::blank(10, 3).expect("frame");
-    let PaneDraw::Drawn { scroll, .. } = pane.render_into(&mut frame, Rect::new(0, 0, 10, 3)) else {
+    let PaneDraw::Drawn { scroll, .. } = pane.render_into(&mut frame, Rect::new(0, 0, 10, 3))
+    else {
         panic!("draw expected");
     };
     let row = scroll.viewport_top_row();
     let selection = shepr_vt::selection::Selection::line_range((), row, row);
     assert_eq!(
-        pane.extract_selection(scroll.screen_generation, &selection).as_deref(),
+        pane.extract_selection(scroll.screen_generation, &selection)
+            .as_deref(),
         Ok("first")
     );
     pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), b"\x1b[?1049hsecond");
@@ -4419,17 +4431,23 @@ fn absolute_rows_survive_eviction() {
     );
 
     // Line i was written on absolute row i.
-    let found = pane.search_text_window(position.screen_generation, terminal_text_search(
-        "001050",
-        true,
-        TerminalSearchDirection::Forward,
-        TerminalTextPoint {
-            row: position.history_origin,
-            col: 0,
-        },
-        None,
-        8,
-    )).expect("live rows").0;
+    let found = pane
+        .search_text_window(
+            position.screen_generation,
+            terminal_text_search(
+                "001050",
+                true,
+                TerminalSearchDirection::Forward,
+                TerminalTextPoint {
+                    row: position.history_origin,
+                    col: 0,
+                },
+                None,
+                8,
+            ),
+        )
+        .expect("live rows")
+        .0;
     assert_eq!(found.total, 1);
     let line = found.matches[0].start.row;
     assert_eq!(line, AbsRow(1_050));
@@ -4439,7 +4457,8 @@ fn absolute_rows_survive_eviction() {
         Point::new(line, 5),
     );
     assert_eq!(
-        pane.extract_selection(position.screen_generation, &selection).as_deref(),
+        pane.extract_selection(position.screen_generation, &selection)
+            .as_deref(),
         Ok("001050")
     );
 
@@ -4453,7 +4472,8 @@ fn absolute_rows_survive_eviction() {
         position.history_origin.saturating_add(50)
     );
     assert_eq!(
-        pane.extract_selection(position.screen_generation, &selection).as_deref(),
+        pane.extract_selection(position.screen_generation, &selection)
+            .as_deref(),
         Ok("001050")
     );
     assert_eq!(
@@ -4565,7 +4585,7 @@ fn chunked_search_matches_a_whole_buffer_search() {
     for (query, direction, cursor) in [
         ("00", TerminalSearchDirection::Forward, at(1_000)),
         ("00", TerminalSearchDirection::Backward, at(1_000)),
-        ("00", TerminalSearchDirection::Forward, at(3_000)),
+        ("00", TerminalSearchDirection::Forward, at(2_100)),
         ("00", TerminalSearchDirection::Backward, at(0)),
         (
             "abcdefghijklmnopqrstuvwxyz",
@@ -4578,19 +4598,29 @@ fn chunked_search_matches_a_whole_buffer_search() {
             shepr_vt::ActiveScreen::Primary,
             terminal_text_search(query, true, direction, cursor, None, 16),
         );
-        let actual = pane.search_text_window(generation, terminal_text_search(
-            query, true, direction, cursor, None, 16,
-        )).expect("live rows").0;
+        let actual = pane
+            .search_text_window(
+                generation,
+                terminal_text_search(query, true, direction, cursor, None, 16),
+            )
+            .expect("live rows")
+            .0;
         assert_eq!(actual, expected, "{query} {direction:?} from {cursor:?}");
     }
-    let word = pane.search_text_window(generation, terminal_text_search(
-        "abcdefghijklmnopqrstuvwxyz",
-        true,
-        TerminalSearchDirection::Forward,
-        at(0),
-        None,
-        1,
-    )).expect("live rows").0;
+    let word = pane
+        .search_text_window(
+            generation,
+            terminal_text_search(
+                "abcdefghijklmnopqrstuvwxyz",
+                true,
+                TerminalSearchDirection::Forward,
+                at(0),
+                None,
+                1,
+            ),
+        )
+        .expect("live rows")
+        .0;
     assert_eq!(
         (word.matches[0].start, word.matches[0].end),
         (

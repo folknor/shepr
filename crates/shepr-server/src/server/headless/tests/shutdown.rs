@@ -59,6 +59,8 @@ fn assert_server_unavailable(
         shepr_api::error::ApiErrorCode::ServerUnavailable,
         "{id}"
     );
+    // Nothing ran, so a Drive caller must not see an unknown delivery.
+    assert_eq!(error.stage, shepr_api::error::FailureStage::Refused, "{id}");
 }
 
 #[tokio::test]
@@ -306,10 +308,7 @@ async fn host_shutdown_warning_freezes_saves_before_applying_events_and_thaws_on
         .test_state_mut()
         .test_set_workspaces(vec![workspace]);
     server.app.test_state_mut().seed_bookmark_index(Some(0));
-    server
-        .lifecycle
-        .host_shutdown_request_flag()
-        .store(true, Ordering::Release);
+    server.lifecycle.test_set_host_warning(true);
     // Every test app uses the production writer on a scratch data directory.
     // Wait for the warning's checkpoint before applying pane deaths.
     server.lifecycle.sync_host_shutdown_freeze(&mut server.app);
@@ -346,12 +345,9 @@ async fn host_shutdown_warning_freezes_saves_before_applying_events_and_thaws_on
         checkpoint
     );
 
-    // Cancellation reported through the flag thaws and re-saves current state.
+    // A reported cancellation thaws and re-saves current state.
     server.app.test_state_mut().test_clear_session_dirty();
-    server
-        .lifecycle
-        .host_shutdown_request_flag()
-        .store(false, Ordering::Release);
+    server.lifecycle.test_set_host_warning(false);
     server.lifecycle.sync_host_shutdown_freeze(&mut server.app);
     assert_eq!(server.lifecycle.phase(), ShutdownPhase::Running);
     assert!(server.app.state().session_dirty());
@@ -381,10 +377,7 @@ async fn a_frozen_persisting_server_runs_the_final_save_and_writes_nothing() {
         .test_set_workspaces(vec![workspace]);
     server.app.test_state_mut().seed_bookmark_index(Some(0));
     server.app.insert_idle_test_runtime(pane_id);
-    server
-        .lifecycle
-        .host_shutdown_request_flag()
-        .store(true, Ordering::Release);
+    server.lifecycle.test_set_host_warning(true);
 
     // The warning requests its checkpoint and waits for the writer's result
     // before it freezes.
@@ -736,8 +729,14 @@ fn completion_slots_cover_workers_and_ready_results_until_the_running_turn() {
     );
 
     // Even if every admitted API request is a report, each keeps its
-    // own reply through shutdown and a late completion cannot run.
+    // own reply through shutdown and a late completion cannot run. The same
+    // goes for a start whose profile lookup is still out.
     let mut reports = Vec::new();
+    let (reply, start_rx) = std::sync::mpsc::channel();
+    let start = server
+        .admit_completion(BackgroundWork::Start, PendingReply::Api(reply))
+        .expect("start");
+    reports.push((start, start_rx));
     for _ in 0..shepr_api::MAX_APP_REQUESTS_IN_FLIGHT {
         let (reply, rx) = std::sync::mpsc::channel();
         let slot = server

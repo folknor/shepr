@@ -489,7 +489,9 @@ impl Service {
                 if before == 0 || before > conversation.revision {
                     return Ok(invalid("invalid page"));
                 }
-                let mut events = self.history.recent(before, crate::limits::MASTER_RECENT_EVENTS)?;
+                let mut events = self
+                    .history
+                    .recent(before, crate::limits::MASTER_RECENT_EVENTS)?;
                 // The window folds a report into its action and a receipt into
                 // its send. Leave a split group for the preceding page. If a
                 // group alone exceeds the byte budget, still advance the cursor.

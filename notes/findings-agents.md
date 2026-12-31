@@ -66,56 +66,6 @@ probe evidence does not say why. Arguments are also converted to text lossily,
 so distinct path bytes can become the same path before canonicalization.
 Telling these apart touches the probe evidence and its consumers.
 
-## AGT-017 - Agent config directories are resolved by several different rules
-
-**Hygiene hunt, agents-host.**
-
-- **Claude has several config roots for the same input.** core/env.rs marks ClaudeConfigDir and CodexHome as Path, allowing relative values and collapsing empty to unset. integration/env.rs agent_config_override expands tilde and rejects other relative paths. server/claude.rs directory accepts a relative path literally after chdir and converts a refused override to the HOME default. gui/master/effort.rs fallback joins raw bytes to the Master directory. usage/source.rs resolve_config_directory rejects relative paths including tilde, rejects an explicitly empty Claude override, and defaults an empty Codex override. Thus a literal `~/alt` can mean HOME/alt, cwd/~/alt or no source. A padded absolute path can mean refusal, default login or a literal path. The values may legitimately be observed in different processes. Put the provider rules in one low layer taking raw evidence and explicit cwd availability, return resolved, absent or refused, and test the same empty, relative, padded, tilde and non-UTF-8 corpus at every adapter. Keep the decision whether to proceed without evidence with the consumer.
-
-**Hygiene hunt, master-server.**
-
-* server claude.rs directory reads CLAUDE_CONFIG_DIR as an EnvKind::Path, so a relative value is accepted literally relative to the pane or Master cwd. Errors silently fall back to HOME/.claude. shepr-integration/src/env.rs agent_config_override expands tilde and rejects other relative paths. shepr-usage/src/source.rs resolve_config_directory rejects relative values, and app/usage.rs server_sources tracks the default plus valid overrides. meter compares paths lexically. These can select different logins or fail to attach a helper reading. Centralize resolution of the active Claude directory, separate discovery of other sources and test missing, empty, relative, tilde, malformed and symlink spellings across all consumers.
-
-**Hygiene hunt, usage.**
-
-- Usage source.rs Provider and resolve_config_directory, server app/usage.rs server_sources and
-  scan, core env.rs EnvVar and resolve, server claude.rs directory and integration command.rs
-  own variants of the same lookup. Agent metadata in agent lib.rs also names the overrides. The
-  raw pane scan refuses empty CLAUDE_CONFIG_DIR, treats empty CODEX_HOME as unset, accepts
-  absolute non-UTF-8 paths and rejects relative paths. The server registry treats both empty
-  values as unset, rejects non-UTF-8 and padded text, and accepts relative override text as
-  Path. Discovery then silently drops the relative candidate and always includes the default.
-  The Claude launcher accepts that relative path and can read relative to the pane cwd. The
-  meter compares it to absolute discovered paths and can skip the active token or helper. Hook
-  shell expansion defaults both empty overrides and expands tilde. Those are real differences
-  even without knowing which external CLI convention is correct. Keep inventory of defaults
-  separate from selection of the active login. Pass one resolved selection to launch and meter,
-  use registered names for proc reads, and test missing, empty, relative, tilde, padded and
-  raw-byte paths across all adapters. A shell snippet needs its own spelling, so check it
-  against the same fixtures.
-
-**Design hunt, agents-host.**
-
-*Agent directories are computed independently, including at hook execution. High confidence*
-
-shepr-agent/src/lib.rs AgentDescriptor selects config_dir_override. shepr-integration/src/registry.rs spec_for selects a directory function in env.rs. command.rs directory_setup spells the variables, defaults and suffixes again in shell, even for four targets with no registered command. The active ordinary defaults agree. Relative overrides are deliberately admitted by the shell and refused by installation. The unused OpenCode arm ignores the override honored by opencode_dir. Keep resolving commands on the executing host.
-
-The same directory question reaches shepr-server/src/claude.rs directory, meter and exec, shepr-server/src/app/usage.rs server_sources and scan, and shepr-usage/src/source.rs Provider and resolve_config_directory. For Claude, a literal "~/alt" is expanded by installation and the registered command, retained as relative by directory(), and unresolved by process usage discovery. An empty override is unset through core's read_path but explicitly unresolved for a live Claude process. A refused override in directory() becomes fallback to HOME through ok().flatten(). I did not establish how an external Claude version interprets these values.
-
-Put the override key and default root recipe in one lower-level description. Let integration interpret it and render POSIX commands from it. Give server launch and usage explicit policies for admissible evidence. Keep raw process bytes, unavailable evidence and the intentional discovery of both server defaults and overrides. Do not turn a refused value into proof of the default. Keep usage independent of the installer.
-
-**Design hunt, master-server.**
-
-- **Claude directory selection.** ../../claude.rs directory joins .claude or takes read_path(ClaudeConfigDir) directly. ../usage.rs server_sources uses shepr_usage::resolve_config_directory in shepr-usage/src/source.rs. The environment registry accepts a relative ClaudeConfigDir as a Path, while the usage resolver rejects relative overrides. The launcher can therefore probe a relative login from its own cwd that cannot match an absolute meter source. Share the effective-directory rule while retaining usage discovery of additional default sources. I did not verify external Claude behavior for relative overrides. Keep login shared between meter and exec and the actual launch generation prefix on the private pipe. A typed launcher mode would express that only Master writes that prefix.
-
-**Design hunt, usage.**
-
-*Carry absolute paths and bound the remembered set at one point*
-
-High confidence. shepr-usage/src/source.rs resolve_config_directory establishes absoluteness then returns PathBuf. SourceLocator has public PathBuf, registry.rs load validates it again for disk input, and reader.rs active_claude_login can construct a locator from any PathBuf. shepr-server/src/claude.rs directory uses read_path and its own HOME fallback. shepr-core/src/env.rs treats ClaudeConfigDir as Path, allowing relative values and turning empty into absent. server_sources always tracks defaults and passes overrides through the usage resolver. A relative override can be used by the private launcher after chdir but cannot be discovered as that path by usage. An empty Claude override from raw pane bytes is unresolved, while the launcher's environment path lookup defaults it. The server intentionally inventories more directories than the selected login.
-
-Use the existing shepr-core/src/absolute_path.rs AbsolutePath through SourceLocator, credential reader and registry, allowing the core dependency in brokkr.toml and the usage manifest. Keep raw pane bytes and noncanonical symlinks. Have one provider definition for override variable, default and empty-value semantics, with separate actions for inventory and choosing the active directory. If a relative path is meaningful after chdir, resolve there explicitly and do not guess a pane cwd on the server. Keep validation at external entry points.
-
 ## AGT-026 - Hook transport rules differ per runtime
 
 **Hygiene hunt, agents-host.**

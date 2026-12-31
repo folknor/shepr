@@ -622,32 +622,6 @@ impl PaneTerminal {
     ) -> shepr_term::key::KeyboardProtocol {
         self.negotiated_keyboard_protocol().unwrap_or(fallback)
     }
-
-    /// Where a copy-mode word motion from the cursor lands, looking at most
-    /// `MAX_WORD_MOTION_ROWS` rows away. `None` when its row is no longer
-    /// retained or no target lies within reach.
-    #[cfg(test)]
-    pub(crate) fn word_motion_target(
-        &self,
-        cursor: TerminalTextPoint,
-        motion: TerminalWordMotion,
-    ) -> Option<TerminalTextPoint> {
-        let core = self.core.lock().ok()?;
-        word_motion_in(&core.terminal, cursor, motion).ok().flatten()
-    }
-
-    /// The next blank row above or below the cursor, looking at most
-    /// `MAX_PARAGRAPH_MOTION_ROWS` rows away. `None` when its row is no longer
-    /// retained.
-    #[cfg(test)]
-    pub(crate) fn paragraph_motion_target(
-        &self,
-        cursor: TerminalTextPoint,
-        motion: TerminalParagraphMotion,
-    ) -> Option<TerminalTextPoint> {
-        let core = self.core.lock().ok()?;
-        paragraph_motion_in(&core.terminal, cursor, motion).ok().flatten()
-    }
 }
 
 mod backend;
@@ -669,6 +643,37 @@ pub(super) enum TerminalDirtyPatchOutcome {
     Clean,
     Patch(TerminalDirtyPatch),
     Fallback,
+}
+
+#[cfg(test)]
+impl PaneTerminal {
+    /// Where a copy-mode word motion from the cursor lands, looking at most
+    /// `MAX_WORD_MOTION_ROWS` rows away. `None` when its row is no longer
+    /// retained or no target lies within reach.
+    fn word_motion_target(
+        &self,
+        cursor: TerminalTextPoint,
+        motion: TerminalWordMotion,
+    ) -> Option<TerminalTextPoint> {
+        let core = self.core.lock().ok()?;
+        word_motion_in(&core.terminal, cursor, motion)
+            .ok()
+            .flatten()
+    }
+
+    /// The next blank row above or below the cursor, looking at most
+    /// `MAX_PARAGRAPH_MOTION_ROWS` rows away. `None` when its row is no longer
+    /// retained.
+    fn paragraph_motion_target(
+        &self,
+        cursor: TerminalTextPoint,
+        motion: TerminalParagraphMotion,
+    ) -> Option<TerminalTextPoint> {
+        let core = self.core.lock().ok()?;
+        paragraph_motion_in(&core.terminal, cursor, motion)
+            .ok()
+            .flatten()
+    }
 }
 
 #[cfg(test)]

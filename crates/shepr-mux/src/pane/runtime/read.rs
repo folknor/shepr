@@ -53,7 +53,10 @@ impl PaneRead<'_> {
         generation: u64,
         search: crate::pane::TerminalTextSearch<'_>,
     ) -> Result<
-        (crate::pane::TerminalSearchWindow, Option<shepr_term::AbsRow>),
+        (
+            crate::pane::TerminalSearchWindow,
+            Option<shepr_term::AbsRow>,
+        ),
         crate::pane::TerminalCopyMotionError,
     > {
         self.terminal.search_text_window(generation, search)

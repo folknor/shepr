@@ -12,7 +12,6 @@ struct Settings {
 
 pub(super) fn fallback(
     pid: u32,
-    _directory: &str,
     report: &ProcessReport,
     flag: Option<&str>,
 ) -> Option<(String, String)> {

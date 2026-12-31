@@ -359,7 +359,10 @@ fn input_checks_only_the_live_leader_of_the_same_foreground_job() {
             Some(record)
         })
     };
-    assert_eq!(probe(child.clone(), leader.clone()).as_deref(), Some("node"));
+    assert_eq!(
+        probe(child.clone(), leader.clone()).as_deref(),
+        Some("node")
+    );
     let shell_back = stat_record(100, 'S', 100, 100, 100);
     assert_eq!(probe(shell_back, leader.clone()), None);
     let mut replaced = leader.clone();

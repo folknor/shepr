@@ -103,8 +103,8 @@ pub fn write_message<W: Write, M: Serialize>(writer: &mut W, msg: &M) -> Result<
 /// no further payload.
 pub const fn max_payload_for_framed_bytes(bytes: usize) -> usize {
     let stride = MAX_FRAME_SIZE + LENGTH_PREFIX_BYTES;
-    let payload = bytes / stride * MAX_FRAME_SIZE
-        + (bytes % stride).saturating_sub(LENGTH_PREFIX_BYTES);
+    let payload =
+        bytes / stride * MAX_FRAME_SIZE + (bytes % stride).saturating_sub(LENGTH_PREFIX_BYTES);
     if payload > MAX_MESSAGE_SIZE {
         MAX_MESSAGE_SIZE
     } else {
@@ -396,7 +396,10 @@ mod tests {
             assert_eq!(wire, size + count * LENGTH_PREFIX_BYTES);
             assert_eq!(max_payload_for_framed_bytes(wire - 1), size - 1);
             assert_eq!(max_payload_for_framed_bytes(wire), size);
-            assert_eq!(max_payload_for_framed_bytes(wire + LENGTH_PREFIX_BYTES), size);
+            assert_eq!(
+                max_payload_for_framed_bytes(wire + LENGTH_PREFIX_BYTES),
+                size
+            );
             assert_eq!(
                 max_payload_for_framed_bytes(wire + LENGTH_PREFIX_BYTES + 1),
                 size + 1

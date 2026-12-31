@@ -245,12 +245,15 @@ mod tests {
             name: "é".repeat(128),
             provider: Provider::Claude,
             hosts: vec![("desk".into(), Health::Current)],
-            windows: vec![Limit {
-                name: "5h".into(),
-                left: Some(10),
-                reset_minutes: None,
-                age_minutes: None,
-            }; 1000],
+            windows: vec![
+                Limit {
+                    name: "5h".into(),
+                    left: Some(10),
+                    reset_minutes: None,
+                    age_minutes: None,
+                };
+                1000
+            ],
         }]);
         let warning = readings
             .warning(&super::super::tests::start())

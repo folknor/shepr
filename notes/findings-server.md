@@ -36,41 +36,6 @@ of that, so this needs a deadline or cancellation carried with the request. The
 lookup timeout can also leave a filesystem thread running until its work
 returns.
 
-## SRV-012 - Client queue accounting is a convention
-
-**Hygiene hunt, server-core.**
-
-* Queue accounting is a convention. OutboxQueue::recv returns a bare
-  control Vec or flush sender, then client_writer_loop must separately
-  call finish_control_item with the right byte count, including zero for
-  flush. Saturating subtraction also hides erroneous double completion.
-  ClientOutbox and ControlSender manually balance add_sender/remove_sender.
-  A writer unwind skips the final close and can leave writer_alive true.
-  Return a charged item guard and give the receiving end a closing Drop.
-  Model one sending handle whose clones share the lifetime. Test drop
-  between dequeue and write, concurrent close and a waiting held reply.
-
-**Design hunt, server-core.**
-
-The delivery side has three easy-to-confuse units. server/client_commands.rs::
-response_within measures encoded payload. limits.rs derives its maximum by
-subtracting an estimate of frame prefixes from the control byte cap.
-shepr-protocol/framing.rs::FramedPayloadBuffer adds the actual prefixes.
-server/outbox.rs::hold_reply charges the framed bytes and the control
-lane counts queued plus in-flight bytes. This works at current limits.
-Give framing the calculation of framed length or largest fitting payload
-and return an owned framed message type. A reply can then be measured,
-refused if needed and handed to the outbox already framed. Preserve the
-typed limit notice and test exact multiples of the frame size. Keep the
-held and in-flight budgets separate.
-
-OutboxQueue::recv returns a bare ClientWriteItem. client_writer_loop has to
-reconstruct the charge as Some(data.len()), Some(0) for a flush or None
-for a render and call finish_control_item. That function subtracts with
-saturation, so a double release can hide an accounting mistake. Transfer
-the charge in a dequeue guard, released once on completion or write error.
-Keep control priority and the coalesced wake when room is requested.
-
 ## SRV-013 - Handshake time limits have several owners
 
 **Hygiene hunt, server-core.**

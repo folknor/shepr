@@ -517,9 +517,13 @@ mod tests {
         assert!(state.write_frame(shown_block.clone()));
 
         let mut probe = render_ansi::BlitEncoder::new();
-        probe.present_frame(&mut io::sink(), shown_block.clone(), false).expect("initial frame");
+        probe
+            .present_frame(&mut io::sink(), shown_block.clone(), false)
+            .expect("initial frame");
         let mut attempted_bytes = Vec::new();
-        probe.present_frame(&mut attempted_bytes, attempted_bar.clone(), false).expect("shape change");
+        probe
+            .present_frame(&mut attempted_bytes, attempted_bar.clone(), false)
+            .expect("shape change");
         let attempted_shape = b"\x1b[6 q";
         let delivered_prefix = attempted_bytes
             .windows(attempted_shape.len())

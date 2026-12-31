@@ -107,7 +107,12 @@ mod tests {
                 assert!(check(&changed, &peer).is_none());
             }
         }
-        for value in [b"".as_slice(), b"relative", b"/home/test/.claude ", b"~/other"] {
+        for value in [
+            b"".as_slice(),
+            b"relative",
+            b"/home/test/.claude ",
+            b"~/other",
+        ] {
             peer[2] = Some(value.to_vec());
             assert!(check(&owner, &peer).is_none());
         }

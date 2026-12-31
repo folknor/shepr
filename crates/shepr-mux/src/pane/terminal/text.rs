@@ -680,9 +680,11 @@ pub(super) fn paragraph_motion_in(
             }
         };
         let mut blank = true;
-        terminal.visit_screen_row_text(ScreenRow(candidate), &mut scratch, |_, _, text| {
-            blank &= text.chars().all(char::is_whitespace);
-        }).ok_or(TerminalCopyMotionError::Unreadable)?;
+        terminal
+            .visit_screen_row_text(ScreenRow(candidate), &mut scratch, |_, _, text| {
+                blank &= text.chars().all(char::is_whitespace);
+            })
+            .ok_or(TerminalCopyMotionError::Unreadable)?;
         if blank {
             return Ok(Some(TerminalTextPoint {
                 row: terminal.absolute_row_for_screen(ScreenRow(candidate)),

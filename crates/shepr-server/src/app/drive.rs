@@ -13,8 +13,8 @@ use shepr_api::schema::{
 };
 use shepr_config::projects::{Profile, Profiles, Settings};
 use shepr_core::{absolute_path::AbsolutePath, layout::PaneId};
-use shepr_paths::BuildProfile;
 use shepr_mux::terminal::PaneStartFailure;
+use shepr_paths::BuildProfile;
 use shepr_platform::unpredictable_token;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -574,7 +574,10 @@ pub(super) fn check_review(
         (None, None, None) => Ok(()),
         (Some(name), None, Some(p)) if name == &p.name => Ok(()),
         (Some(name), Some(expected), Some(p)) if name == &p.name && expected == p => Ok(()),
-        _ => Err(ApiError::new(ApiErrorCode::ProfileChanged, "missing or changed profile")),
+        _ => Err(ApiError::new(
+            ApiErrorCode::ProfileChanged,
+            "missing or changed profile",
+        )),
     }
 }
 
@@ -600,7 +603,10 @@ mod refusal_tests {
     #[test]
     fn unknown_profile_names_only_the_requested_agent() {
         let error = ProfileError::Unavailable(DriveAgent::Claude, vec!["read".into()]);
-        assert_eq!(error.to_string(), "Unknown profile for Claude. Available: read.");
+        assert_eq!(
+            error.to_string(),
+            "Unknown profile for Claude. Available: read."
+        );
     }
 
     #[test]

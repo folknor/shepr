@@ -111,7 +111,7 @@ impl BlitEncoder {
         };
         self.cursor.present(
             writer,
-            source,
+            &source,
             current.frame.cursor(),
             self.last_frame.is_none(),
         )?;
@@ -140,12 +140,14 @@ impl BlitEncoder {
         {
             return Ok(true);
         }
+        let painted = &*last;
         let source = CellPaintSource {
-            current: last,
-            previous: Some(last),
+            current: painted,
+            previous: Some(painted),
             patch_rows: Some(rows),
         };
-        self.cursor.present(writer, source, cursor.as_ref(), false)?;
+        self.cursor
+            .present(writer, &source, cursor.as_ref(), false)?;
 
         // patch_rows_fit checked these spans against this fixed-size grid.
         let width = usize::from(last.frame.width());
@@ -155,11 +157,6 @@ impl BlitEncoder {
         }
         last.frame.set_cursor(cursor);
         Ok(true)
-    }
-
-    #[cfg(test)]
-    fn is_current(&self, frame: &FrameData) -> bool {
-        self.last_frame.as_ref().is_some_and(|last| &last.frame == frame)
     }
 }
 
@@ -273,13 +270,14 @@ impl CursorMemory {
     fn present(
         &mut self,
         writer: &mut dyn Write,
-        source: CellPaintSource<'_>,
+        source: &CellPaintSource<'_>,
         cursor: Option<&CursorState>,
         clear: bool,
     ) -> io::Result<()> {
         let mut bytes = Vec::new();
         let mut visible = self.visible;
-        let host = resolve_host_cursor_state(frame_size(&source.current.frame), cursor, &mut visible);
+        let host =
+            resolve_host_cursor_state(frame_size(&source.current.frame), cursor, &mut visible);
         // Hide before the first CUP and clear any OSC 8 link left by an
         // interrupted write or an outer terminal.
         write!(
@@ -291,7 +289,7 @@ impl CursorMemory {
         if clear {
             bytes.write_all(b"\x1b[2J")?;
         }
-        write_frame_cells(&mut bytes, &source)?;
+        write_frame_cells(&mut bytes, source)?;
 
         // Park even a hidden cursor deliberately. IMEs can miss moves inside
         // synchronized output, so repeat only position and visibility outside.
@@ -480,7 +478,9 @@ fn write_frame_cells(writer: &mut Vec<u8>, source: &CellPaintSource<'_>) -> io::
             let touching = rows.get(index + 1).is_some_and(|next| {
                 next.y == row.y && usize::from(next.x) == usize::from(row.x) + row.cells.len()
             });
-            paint_row_cells(writer, source, row.y, row.x, &row.cells, touching, &mut state)?;
+            paint_row_cells(
+                writer, source, row.y, row.x, &row.cells, touching, &mut state,
+            )?;
         }
     } else {
         for row in 0..frame.height() {
@@ -530,9 +530,12 @@ fn paint_row_cells<'a>(
             frame_cell_index(&previous.frame, col, row)
                 .and_then(|index| previous.frame.cells().get(index))
         });
-        let same = source.previous.zip(previous_cell).is_some_and(|(previous, old)| {
-            cells_visually_equal(cell, source.current.link(cell), old, previous.link(old))
-        });
+        let same = source
+            .previous
+            .zip(previous_cell)
+            .is_some_and(|(previous, old)| {
+                cells_visually_equal(cell, source.current.link(cell), old, previous.link(old))
+            });
         let grid_width = cell_grid_width(cell);
         let previous_width = previous_cell.map_or(0, cell_width);
         let affected_width = cmp::max(cell_width(cell), previous_width);
@@ -582,6 +585,14 @@ mod tests {
     use super::*;
     use shepr_protocol::{CellData, CursorState};
 
+    impl BlitEncoder {
+        fn is_current(&self, frame: &FrameData) -> bool {
+            self.last_frame
+                .as_ref()
+                .is_some_and(|last| &last.frame == frame)
+        }
+    }
+
     fn color_to_sgr_fg(color: WireColor) -> String {
         shepr_term::seq::ColorParam(shepr_term::seq::ColorSlot::Foreground, sgr_color(color))
             .to_string()
@@ -616,9 +627,13 @@ mod tests {
     fn blit_frame_to(mut writer: impl Write, frame: &FrameData, prev: Option<&FrameData>) {
         let mut encoder = BlitEncoder::new();
         if let Some(prev) = prev {
-            encoder.present_frame(&mut io::sink(), prev.clone(), false).expect("baseline");
+            encoder
+                .present_frame(&mut io::sink(), prev.clone(), false)
+                .expect("baseline");
         }
-        encoder.present_frame(&mut writer, frame.clone(), false).expect("frame");
+        encoder
+            .present_frame(&mut writer, frame.clone(), false)
+            .expect("frame");
     }
 
     use shepr_term::UnderlineStyle;
@@ -706,7 +721,9 @@ mod tests {
             ],
         );
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), previous.clone(), false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), previous.clone(), false)
+            .expect("baseline");
         let mut diff = Vec::new();
         blit_frame_to(&mut diff, &frame, Some(&previous));
         let diff_text = std::str::from_utf8(&diff).expect("test precondition");
@@ -718,11 +735,17 @@ mod tests {
             cells: vec![pane_cell("\u{26a0}\u{fe0f}", GridCellWidth::One)],
         }];
         let mut patch = Vec::new();
-        assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+        assert!(
+            encoder
+                .present_patch(&mut patch, &rows, None)
+                .expect("patch")
+        );
         assert_eq!(patch, diff);
 
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), previous, false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), previous, false)
+            .expect("baseline");
         let adjacent = [
             rows[0].clone(),
             PaneSurfacePatchRow {
@@ -732,7 +755,11 @@ mod tests {
             },
         ];
         patch.clear();
-        assert!(encoder.present_patch(&mut patch, &adjacent, None).expect("patch"));
+        assert!(
+            encoder
+                .present_patch(&mut patch, &adjacent, None)
+                .expect("patch")
+        );
         assert_eq!(patch, diff);
     }
 
@@ -1078,7 +1105,9 @@ mod tests {
 
         let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
-        encoder.present_frame(&mut output, frame, false).expect("frame");
+        encoder
+            .present_frame(&mut output, frame, false)
+            .expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let sync_end = output_str
@@ -1107,7 +1136,9 @@ mod tests {
 
         let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
-        encoder.present_frame(&mut output, frame, false).expect("frame");
+        encoder
+            .present_frame(&mut output, frame, false)
+            .expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let final_cursor = output_str
@@ -1154,9 +1185,13 @@ mod tests {
         let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
 
-        encoder.present_frame(&mut output, visible, false).expect("frame");
+        encoder
+            .present_frame(&mut output, visible, false)
+            .expect("frame");
         output.clear();
-        encoder.present_frame(&mut output, hidden, false).expect("frame");
+        encoder
+            .present_frame(&mut output, hidden, false)
+            .expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let sync_end = output_str
@@ -1213,7 +1248,9 @@ mod tests {
         );
         let mut encoder = BlitEncoder::new();
         let mut bytes = Vec::new();
-        encoder.present_frame(&mut bytes, frame, false).expect("frame");
+        encoder
+            .present_frame(&mut bytes, frame, false)
+            .expect("frame");
         let text = std::str::from_utf8(&bytes).expect("output");
         assert!(text.contains("\x1b]8;;ab\x1b\\AB\x1b]8;;\x1b\\\x1b[0m"));
 
@@ -1224,7 +1261,9 @@ mod tests {
             &["ab"],
         );
         bytes.clear();
-        encoder.present_frame(&mut bytes, next, false).expect("diff");
+        encoder
+            .present_frame(&mut bytes, next, false)
+            .expect("diff");
         assert!(!bytes.contains(&b'A'));
         assert!(!bytes.contains(&b'B'));
     }
@@ -1249,9 +1288,15 @@ mod tests {
         let mut diff = Vec::new();
         blit_frame_to(&mut diff, &next, Some(&previous));
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), previous, false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), previous, false)
+            .expect("baseline");
         let mut patch = Vec::new();
-        assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+        assert!(
+            encoder
+                .present_patch(&mut patch, &rows, None)
+                .expect("patch")
+        );
         assert_eq!(patch, diff);
         for bytes in [full, diff] {
             let text = std::str::from_utf8(&bytes).expect("output");
@@ -1269,7 +1314,11 @@ mod tests {
             cells: vec![default_cell("X")],
         }];
         patch.clear();
-        assert!(!encoder.present_patch(&mut patch, &replace, None).expect("fallback"));
+        assert!(
+            !encoder
+                .present_patch(&mut patch, &replace, None)
+                .expect("fallback")
+        );
         assert!(patch.is_empty());
         assert!(encoder.is_current(&next));
     }
@@ -1404,10 +1453,14 @@ mod tests {
         let prev = make_frame(2, 2, vec![default_cell("A"); 4]);
         let curr = make_frame(3, 2, vec![default_cell("B"); 6]);
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), prev, false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), prev, false)
+            .expect("baseline");
 
         let mut bytes = Vec::new();
-        encoder.present_frame(&mut bytes, curr, false).expect("frame");
+        encoder
+            .present_frame(&mut bytes, curr, false)
+            .expect("frame");
         let output = String::from_utf8(bytes).expect("test precondition");
 
         assert!(!output.contains("\x1b[2J"));
@@ -1418,10 +1471,14 @@ mod tests {
     fn encoder_forced_repaint_writes_all_cells_without_clearing() {
         let frame = make_frame(3, 2, vec![default_cell("A"); 6]);
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), frame.clone(), false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), frame.clone(), false)
+            .expect("baseline");
 
         let mut bytes = Vec::new();
-        encoder.present_frame(&mut bytes, frame, true).expect("frame");
+        encoder
+            .present_frame(&mut bytes, frame, true)
+            .expect("frame");
         let output = String::from_utf8(bytes).expect("test precondition");
 
         assert!(!output.contains("\x1b[2J"));
@@ -1451,26 +1508,50 @@ mod tests {
         let mut next = frame.clone();
         next.cells_mut()[0] = default_cell("B");
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), frame.clone(), false).expect("baseline");
-        assert!(encoder.present_patch(&mut RefuseFlush, &rows, None).is_err());
+        encoder
+            .present_frame(&mut io::sink(), frame.clone(), false)
+            .expect("baseline");
+        assert!(
+            encoder
+                .present_patch(&mut RefuseFlush, &rows, None)
+                .is_err()
+        );
         assert!(encoder.is_current(&frame));
         let mut bytes = Vec::new();
-        assert!(!encoder.present_patch(&mut bytes, &rows, None).expect("fallback"));
+        assert!(
+            !encoder
+                .present_patch(&mut bytes, &rows, None)
+                .expect("fallback")
+        );
         assert!(bytes.is_empty());
-        assert!(encoder.present_frame(&mut RefuseFlush, next.clone(), false).is_err());
+        assert!(
+            encoder
+                .present_frame(&mut RefuseFlush, next.clone(), false)
+                .is_err()
+        );
         assert!(encoder.is_current(&frame));
-        encoder.present_frame(&mut bytes, next.clone(), false).expect("retry");
+        encoder
+            .present_frame(&mut bytes, next.clone(), false)
+            .expect("retry");
         let text = std::str::from_utf8(&bytes).expect("output");
         assert!(text.contains("BA"));
         assert!(text.contains("\x1b[0 q"));
         assert!(encoder.is_current(&next));
-        assert!(encoder.present_patch(&mut io::sink(), &rows, None).expect("patch"));
+        assert!(
+            encoder
+                .present_patch(&mut io::sink(), &rows, None)
+                .expect("patch")
+        );
     }
 
     #[test]
     fn encoder_without_a_committed_frame_has_no_patch() {
         let mut encoder = BlitEncoder::new();
-        assert!(!encoder.present_patch(&mut io::sink(), &[], None).expect("patch"));
+        assert!(
+            !encoder
+                .present_patch(&mut io::sink(), &[], None)
+                .expect("patch")
+        );
     }
 
     #[test]
@@ -1490,7 +1571,9 @@ mod tests {
             ],
         );
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), previous.clone(), false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), previous.clone(), false)
+            .expect("baseline");
 
         let rows = vec![PaneSurfacePatchRow {
             x: 0,
@@ -1515,7 +1598,11 @@ mod tests {
         let mut full_diff = Vec::new();
         blit_frame_to(&mut full_diff, &expected, Some(&previous));
         let mut patch = Vec::new();
-        assert!(encoder.present_patch(&mut patch, &rows, cursor).expect("patch"));
+        assert!(
+            encoder
+                .present_patch(&mut patch, &rows, cursor)
+                .expect("patch")
+        );
         assert_eq!(patch, full_diff);
         assert!(encoder.is_current(&expected));
     }
@@ -1528,7 +1615,9 @@ mod tests {
             vec![default_cell("界"), default_cell("z"), default_cell("q")],
         );
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), previous.clone(), false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), previous.clone(), false)
+            .expect("baseline");
 
         let rows = vec![PaneSurfacePatchRow {
             x: 0,
@@ -1541,7 +1630,11 @@ mod tests {
         let mut full_diff = Vec::new();
         blit_frame_to(&mut full_diff, &expected, Some(&previous));
         let mut patch = Vec::new();
-        assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+        assert!(
+            encoder
+                .present_patch(&mut patch, &rows, None)
+                .expect("patch")
+        );
         assert_eq!(patch, full_diff);
         assert!(encoder.is_current(&expected));
     }
@@ -1554,7 +1647,9 @@ mod tests {
             vec![default_cell("a"), default_cell("b"), default_cell("c")],
         );
         let mut encoder = BlitEncoder::new();
-        encoder.present_frame(&mut io::sink(), frame, false).expect("baseline");
+        encoder
+            .present_frame(&mut io::sink(), frame, false)
+            .expect("baseline");
         let rows = vec![
             PaneSurfacePatchRow {
                 x: 0,
@@ -1568,10 +1663,18 @@ mod tests {
             },
         ];
 
-        assert!(!encoder.present_patch(&mut io::sink(), &rows, None).expect("patch"));
+        assert!(
+            !encoder
+                .present_patch(&mut io::sink(), &rows, None)
+                .expect("patch")
+        );
         let mut reversed = rows.clone();
         reversed.reverse();
-        assert!(!encoder.present_patch(&mut io::sink(), &reversed, None).expect("patch"));
+        assert!(
+            !encoder
+                .present_patch(&mut io::sink(), &reversed, None)
+                .expect("patch")
+        );
 
         // Disjoint runs are still rejected out of row-major order.
         let tail = PaneSurfacePatchRow {
@@ -1580,17 +1683,29 @@ mod tests {
             cells: vec![default_cell("Z")],
         };
         let unsorted = vec![tail.clone(), rows[0].clone()];
-        assert!(!encoder.present_patch(&mut io::sink(), &unsorted, None).expect("patch"));
+        assert!(
+            !encoder
+                .present_patch(&mut io::sink(), &unsorted, None)
+                .expect("patch")
+        );
         let empty = vec![PaneSurfacePatchRow {
             x: 0,
             y: 0,
             cells: Vec::new(),
         }];
-        assert!(!encoder.present_patch(&mut io::sink(), &empty, None).expect("patch"));
+        assert!(
+            !encoder
+                .present_patch(&mut io::sink(), &empty, None)
+                .expect("patch")
+        );
 
         // Touching runs in row-major order are disjoint.
         let sorted = vec![rows[0].clone(), tail];
-        assert!(encoder.present_patch(&mut io::sink(), &sorted, None).expect("patch"));
+        assert!(
+            encoder
+                .present_patch(&mut io::sink(), &sorted, None)
+                .expect("patch")
+        );
     }
 
     #[test]
@@ -1607,9 +1722,15 @@ mod tests {
             }),
         ] {
             frame.set_cursor(cursor.clone());
-            encoder.present_frame(&mut io::sink(), frame.clone(), false).expect("baseline");
+            encoder
+                .present_frame(&mut io::sink(), frame.clone(), false)
+                .expect("baseline");
             let mut bytes = Vec::new();
-            assert!(encoder.present_patch(&mut bytes, &[], cursor).expect("patch"));
+            assert!(
+                encoder
+                    .present_patch(&mut bytes, &[], cursor)
+                    .expect("patch")
+            );
             assert!(bytes.is_empty());
             assert!(encoder.is_current(&frame));
         }
@@ -1628,7 +1749,11 @@ mod tests {
             },
         ] {
             let mut bytes = Vec::new();
-            assert!(encoder.present_patch(&mut bytes, &[], Some(cursor)).expect("patch"));
+            assert!(
+                encoder
+                    .present_patch(&mut bytes, &[], Some(cursor))
+                    .expect("patch")
+            );
             assert!(String::from_utf8_lossy(&bytes).contains("\x1b[1;3H"));
         }
     }
@@ -1800,9 +1925,13 @@ mod tests {
         let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
 
-        encoder.present_frame(&mut output, visible, false).expect("frame");
+        encoder
+            .present_frame(&mut output, visible, false)
+            .expect("frame");
         output.clear();
-        encoder.present_frame(&mut output, hidden, false).expect("frame");
+        encoder
+            .present_frame(&mut output, hidden, false)
+            .expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let park = output_str
@@ -1820,7 +1949,9 @@ mod tests {
         let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
 
-        encoder.present_frame(&mut output, frame, false).expect("frame");
+        encoder
+            .present_frame(&mut output, frame, false)
+            .expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         assert!(

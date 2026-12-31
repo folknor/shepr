@@ -1112,12 +1112,9 @@ fn keyboard_copy_mode_content_motion_is_endpoint_backed() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));
     let mut pane_surface = surface();
-    pane_surface.panes[0].scroll = Some(shepr_protocol::PaneSurfaceScrollMetrics::new(
-        0,
-        0,
-        2,
-        shepr_term::AbsRow(0),
-    ).on_screen(9));
+    pane_surface.panes[0].scroll = Some(
+        shepr_protocol::PaneSurfaceScrollMetrics::new(0, 0, 2, shepr_term::AbsRow(0)).on_screen(9),
+    );
     state.receive_pane_surface_from(
         pane_surface,
         state

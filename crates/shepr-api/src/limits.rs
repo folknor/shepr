@@ -75,6 +75,10 @@ pub const MAX_APP_REQUESTS_IN_FLIGHT: usize = 64;
 /// clients say so before sending.
 pub const MAX_MASTER_ORDER_BYTES: usize = 16384;
 
+/// Most events one Master Turns request may cover. Clients split a longer
+/// range and the server refuses it.
+pub(crate) const MAX_MASTER_TURN_EVENTS: usize = 8192;
+
 /// Largest drive prompt, in UTF-8 bytes. Leaves space for Claude's
 /// notification framing and hook output limits.
 pub const MAX_DRIVE_PROMPT_BYTES: usize = 4096;

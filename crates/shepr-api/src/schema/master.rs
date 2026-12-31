@@ -55,11 +55,16 @@ use shepr_protocol::PublicPaneId;
 
 /// Exclusive end of the next half-open Turns request. Empty ranges are valid.
 pub fn turn_end(after: usize, before: usize) -> usize {
-    after.saturating_add(8192).min(before)
+    after
+        .saturating_add(crate::limits::MAX_MASTER_TURN_EVENTS)
+        .min(before)
 }
 
 pub fn order_warning() -> String {
-    format!("Shorten the message to {} UTF-8 bytes.", crate::MAX_MASTER_ORDER_BYTES)
+    format!(
+        "Shorten the message to {} UTF-8 bytes.",
+        crate::MAX_MASTER_ORDER_BYTES
+    )
 }
 
 /// Both the fleet label and the kernel short hostname of the one owner.
@@ -641,7 +646,7 @@ mod tests {
     #[test]
     fn turns_split_without_losing_the_boundary() {
         let end = usize::MAX;
-        let start = end - 8192;
+        let start = end - crate::limits::MAX_MASTER_TURN_EVENTS;
         assert_eq!(turn_end(start, end), end);
         assert_eq!(turn_end(start - 1, end), end - 1);
         assert_eq!(turn_end(end - 1, end), end);

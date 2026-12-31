@@ -203,9 +203,17 @@ async fn queued_copy_reads_refuse_a_screen_round_trip() {
     let (mut app, pane_id) = app_with_test_workspace();
     let id = app.state.ws(0).tree().root();
     let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(20, 5, b"first");
-    let generation = runtime.read().scroll_metrics().expect("display").screen_generation;
+    let generation = runtime
+        .read()
+        .scroll_metrics()
+        .expect("display")
+        .screen_generation;
     runtime.test_process_pty_bytes(b"\x1b[?1049hother\x1b[?1049l");
-    let current = runtime.read().scroll_metrics().expect("new display").screen_generation;
+    let current = runtime
+        .read()
+        .scroll_metrics()
+        .expect("new display")
+        .screen_generation;
     assert_ne!(current, generation);
     app.insert_test_runtime(id, runtime);
 
@@ -240,15 +248,20 @@ async fn queued_copy_reads_refuse_a_screen_round_trip() {
         previous: None,
     });
     assert_eq!(result.expect_err("old search").error, replaced);
-    let handled = app.handle_pane_selection_read(PaneSelectionReadParams {
-        screen_generation: current,
-        ..params
-    }).expect("current selection");
-    assert_eq!(handled.reply, EndpointReply::PaneSelection {
-        pane_id,
-        screen_generation: current,
-        text: "f".into(),
-    });
+    let handled = app
+        .handle_pane_selection_read(PaneSelectionReadParams {
+            screen_generation: current,
+            ..params
+        })
+        .expect("current selection");
+    assert_eq!(
+        handled.reply,
+        EndpointReply::PaneSelection {
+            pane_id,
+            screen_generation: current,
+            text: "f".into(),
+        }
+    );
 }
 
 #[tokio::test]
@@ -476,7 +489,10 @@ async fn copy_search_uses_endpoint_terminal_matches_and_wraps() {
         })
         .expect("the search runs");
 
-    let EndpointReply::PaneCopySearch { pane_id, search, .. } = handled.reply else {
+    let EndpointReply::PaneCopySearch {
+        pane_id, search, ..
+    } = handled.reply
+    else {
         panic!("expected copy search");
     };
     assert_eq!(pane_id, public_pane_id);

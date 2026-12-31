@@ -1012,7 +1012,8 @@ mod tests {
 
     #[test]
     fn window_shortcuts_appear_once_per_action() {
-        let guide = include_str!("../../../../docs/config.md");
+        let guide = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/config.md");
+        let guide = std::fs::read_to_string(guide).expect("shortcut guide");
         let mut seen = std::collections::HashSet::new();
         for row in guide
             .lines()

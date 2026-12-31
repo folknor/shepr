@@ -342,14 +342,9 @@ async fn poll(
             Some((level.clone(), "Reported by Claude Code".into()))
         } else {
             let requested = runtime.requested_effort.as_deref();
-            let local = route.local.then(|| {
-                effort::fallback(
-                    boot.process_id(),
-                    &runtime.directory,
-                    &runtime.report,
-                    requested,
-                )
-            });
+            let local = route
+                .local
+                .then(|| effort::fallback(boot.process_id(), &runtime.report, requested));
             local.flatten().or_else(|| {
                 requested.map(|level| (level.to_owned(), "Requested on the Master host".into()))
             })

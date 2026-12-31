@@ -360,7 +360,11 @@ impl Chat {
             }
             (Request::Turns(after, before), ResponseResult::MasterTurns { rows }) => {
                 if let Some(follow) = &self.follow
-                    && if after == follow.order { rows == [after] } else { rows.is_empty() }
+                    && if after == follow.order {
+                        rows == [after]
+                    } else {
+                        rows.is_empty()
+                    }
                 {
                     if before < self.log.end {
                         self.check_turns(before);

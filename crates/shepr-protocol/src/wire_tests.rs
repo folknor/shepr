@@ -225,6 +225,7 @@ mod tests {
                 target: "w1:p2".parse()?,
             }),
             EndpointCommand::PaneCopyMotion(PaneCopyMotionParams {
+                screen_generation: 7,
                 pane_id: pane,
                 cursor: PaneTextPoint {
                     row: shepr_term::AbsRow(1),
@@ -233,6 +234,7 @@ mod tests {
                 motion: PaneCopyMotion::Line(PaneLineMotion::End),
             }),
             EndpointCommand::PaneCopyMotion(PaneCopyMotionParams {
+                screen_generation: 7,
                 pane_id: pane,
                 cursor: PaneTextPoint {
                     row: shepr_term::AbsRow(1),
@@ -256,6 +258,7 @@ mod tests {
         for result in [
             Ok(EndpointReply::Done),
             Ok(EndpointReply::PaneCopySearch {
+                screen_generation: 7,
                 pane_id: pane,
                 search: PaneCopySearch {
                     history_origin: Some(shepr_term::AbsRow(0)),
