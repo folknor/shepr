@@ -871,6 +871,9 @@ stage = "pre-test"
 # not stop the lane, so one run reports every failing test.
 [[check]]
 name = "workspace"
+# This sweep proves the members work together. The install-feature phase covers
+# the binary without its siblings' features.
+resolve = "workspace"
 harness = "nextest"
 fail_fast = false
 packages = [
