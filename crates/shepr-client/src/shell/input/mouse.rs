@@ -279,6 +279,7 @@ impl ClientShellState {
                         metrics.viewport_rows,
                         metrics.history_origin,
                     )
+                    .on_screen(metrics.screen_generation)
                 }),
         )
     }
@@ -585,7 +586,8 @@ impl ClientShellState {
             autoscroll.max_offset_from_bottom,
             scroll.viewport_rows,
             scroll.history_origin,
-        );
+        )
+        .on_screen(scroll.screen_generation);
         self.update_selection_cursor_with_metrics(
             &hit,
             autoscroll.last_mouse_column,
@@ -1549,6 +1551,7 @@ impl ClientShellState {
                                 if mouse.modifiers.is_empty() {
                                     self.mouse_selection.last_pane_click = Some(click);
                                 }
+                                self.mouse_selection.screen_generation = metrics.screen_generation;
                                 self.mouse_selection.focus_pending =
                                     (self.focused_pane_id().as_ref() != Some(&hit.pane_id))
                                         .then_some(hit.pane_id);

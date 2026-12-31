@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::{collections::HashMap, io::ErrorKind};
 
 use shepr_agent::{Agent, IntegrationTarget};
-use shepr_core::env::EnvVar;
+use shepr_core::env::{ConfigRoot, EnvVar};
 
 #[derive(Clone, Debug)]
 struct DirectoryError(std::sync::Arc<io::Error>);
@@ -69,6 +69,18 @@ impl IntegrationEnvironment {
     }
 
     fn path(&self, variable: EnvVar) -> io::Result<Option<PathBuf>> {
+        let path = self.config_path(variable)?;
+        // Only the shared config roots use HOME as raw path bytes.
+        if variable == EnvVar::Home {
+            return Ok(shepr_core::env::resolve_path(
+                variable,
+                path.as_ref().map(|value| value.as_os_str()),
+            )?);
+        }
+        Ok(path)
+    }
+
+    fn config_path(&self, variable: EnvVar) -> io::Result<Option<PathBuf>> {
         match self.paths.get(&variable) {
             Some(Ok(path)) => Ok(path.clone()),
             Some(Err(error)) => Err(io::Error::new(error.0.kind(), error.clone())),
@@ -110,7 +122,7 @@ pub struct AgentIntegrationPaths {
 
 impl AgentIntegrationPaths {
     pub fn resolve() -> Self {
-        Self::resolve_with(|variable| shepr_core::env::read_path(variable).map_err(io::Error::from))
+        Self::resolve_with(|variable| shepr_core::env::read_config_path(variable).map_err(io::Error::from))
     }
 
     fn resolve_with(read_path: impl Fn(EnvVar) -> io::Result<Option<PathBuf>>) -> Self {
@@ -208,8 +220,8 @@ impl CommandDirectory {
         use IntegrationTarget::*;
 
         let fallback = match target {
-            Claude => ".claude",
-            Codex => ".codex",
+            Claude => ConfigRoot::Claude.fallback(),
+            Codex => ConfigRoot::Codex.fallback(),
             Kimi => ".kimi-code",
             Copilot => ".copilot",
             Devin => ".config",
@@ -236,7 +248,22 @@ impl CommandDirectory {
         })
     }
 
+    pub(super) fn config_root(&self) -> Option<ConfigRoot> {
+        match self.variable?.kind() {
+            shepr_core::env::EnvKind::ConfigPath(root) => Some(root),
+            _ => None,
+        }
+    }
+
     fn resolve(&self, environment: &IntegrationEnvironment) -> InstallResult<PathBuf> {
+        if let Some(root) = self.config_root() {
+            return root
+                .select_with(environment.config_path(root.variable())?, || {
+                    environment.config_path(EnvVar::Home)
+                })?
+                .map(|path| path.into_path_buf())
+                .ok_or_else(|| shepr_core::pathutil::missing_home_error().into());
+        }
         if self.target == IntegrationTarget::Devin {
             return Ok(
                 shepr_core::env::xdg_config_home_with(|var| environment.path(var))?.join("devin"),

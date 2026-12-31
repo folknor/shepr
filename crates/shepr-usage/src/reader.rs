@@ -76,6 +76,11 @@ pub fn active_claude_login(directory: std::path::PathBuf) -> SavedLogin {
 /// opened object itself, and a FIFO or device there is refused without
 /// blocking on it.
 pub(crate) fn read_source(locator: &SourceLocator) -> ReadResult {
+    // A locator can also come from a caller outside the discovery code.
+    // Never let a relative login depend on the reader's working directory.
+    if !locator.directory.is_absolute() {
+        return ReadResult::Failed(ReadFailure::Io(std::io::ErrorKind::InvalidInput));
+    }
     let bytes = match read_owned(&locator.credentials_path(), MAX_CREDENTIAL_FILE_BYTES) {
         Ok(bytes) => bytes,
         Err(ReadFailure::Io(std::io::ErrorKind::NotFound)) => return ReadResult::Missing,
@@ -114,6 +119,11 @@ pub(crate) fn read_owned(path: &std::path::Path, limit: u64) -> Result<SecretBuf
 mod tests {
     use super::*;
     use crate::source::Provider;
+
+    #[test]
+    fn relative_login_is_unavailable_even_if_the_file_is_missing() {
+        assert_eq!(active_claude_login("relative".into()), SavedLogin::Unavailable);
+    }
 
     #[test]
     fn readable_by_another_owner_is_refused() {

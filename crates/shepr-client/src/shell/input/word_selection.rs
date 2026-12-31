@@ -55,6 +55,7 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
     ) {
         let row = metrics.absolute_row_at_viewport(shepr_term::ViewportRow(viewport_row));
+        self.mouse_selection.screen_generation = metrics.screen_generation;
         self.mouse_selection.word_gesture = Some(ClientWordSelection {
             pane_id: hit.pane_id,
             focus_confirmed: self
@@ -95,6 +96,7 @@ impl ClientShellState {
         let pane_id = gesture.pane_id;
         let params = shepr_protocol::command::PaneSelectionReadParams {
             pane_id,
+            screen_generation: self.mouse_selection.screen_generation,
             anchor: shepr_protocol::command::PaneTextPoint { row, col: 0 },
             cursor: shepr_protocol::command::PaneTextPoint {
                 row,
@@ -226,6 +228,7 @@ impl ClientShellState {
             Ok(shepr_protocol::command::PaneSelectionReply {
                 pane_id: returned_pane_id,
                 text,
+                ..
             }) if returned_pane_id == *pane_id => text,
             _ => {
                 self.cancel_word_selection();

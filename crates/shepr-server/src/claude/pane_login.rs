@@ -2,20 +2,21 @@
 //! from its status command. Only the exec environment of the owning Claude
 //! supplies a generation. Never put it in report evidence that can be logged.
 use shepr_agent::Agent;
+use shepr_core::env::{ConfigRoot, EnvVar};
 use shepr_detect::pane_owner::Peer;
 use shepr_mux::pane::ReportEvidence;
 use shepr_platform::{ProcessInstance, read_allowlisted_environ};
 use shepr_usage::Generation;
 
 const LOGIN: &[&[u8]] = &[
-    b"CLAUDE_CODE_OAUTH_TOKEN",
+    EnvVar::ClaudeOauthToken.name().as_bytes(),
     b"CLAUDE_PID",
-    b"CLAUDE_CONFIG_DIR",
-    b"HOME",
+    ConfigRoot::Claude.names()[0],
+    ConfigRoot::Claude.names()[1],
     b"CLAUDE_CODE_SESSION_KIND",
     b"HRAFNAR_WORKER_RUN",
     b"CLAUDE_JOB_DIR",
-    b"ANTHROPIC_API_KEY",
+    EnvVar::AnthropicApiKey.name().as_bytes(),
     b"ANTHROPIC_AUTH_TOKEN",
     b"ANTHROPIC_BASE_URL",
     b"ANTHROPIC_UNIX_SOCKET",
@@ -37,12 +38,9 @@ fn matching_login(
         let [_, _, config, home, kind, conflicts @ ..] = env else {
             return None;
         };
-        let resolved = shepr_usage::resolve_config_directory(
-            shepr_usage::Provider::Claude,
-            config.as_deref(),
-            home.as_deref(),
-        )
-        .ok()?;
+        let resolved = ConfigRoot::Claude
+            .resolve(config.as_deref(), home.as_deref())
+            .ok()??;
         if matches!(kind.as_deref(), Some(b"bg" | b"daemon" | b"daemon-worker"))
             || conflicts.iter().flatten().any(|v| !v.is_empty())
             || resolved != directory
@@ -70,7 +68,8 @@ pub(crate) fn pane_login(proof: &ReportEvidence, peer: ProcessInstance) -> Optio
     let process = agent.process;
     let owner = read_allowlisted_environ(process, LOGIN).ok()?;
     let reporter = read_allowlisted_environ(peer, LOGIN).ok()?;
-    let login = matching_login(&owner, &reporter, process.pid.get(), &super::directory()?)?;
+    let directory = super::directory().ok()??;
+    let login = matching_login(&owner, &reporter, process.pid.get(), &directory)?;
     let fresh = shepr_platform::process_facts(process.pid)?;
     (fresh.instance == process
         && shepr_detect::identify_agent_process(&fresh) == Some(Agent::Claude))
@@ -108,6 +107,12 @@ mod tests {
                 assert!(check(&changed, &peer).is_none());
             }
         }
+        for value in [b"".as_slice(), b"relative", b"/home/test/.claude ", b"~/other"] {
+            peer[2] = Some(value.to_vec());
+            assert!(check(&owner, &peer).is_none());
+        }
+        peer[2] = Some(b"~/.claude".to_vec());
+        assert!(check(&owner, &peer).is_some());
         owner[0] = None;
         assert!(check(&owner, &peer).is_none());
     }

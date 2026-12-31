@@ -58,12 +58,22 @@ impl HeadlessServer {
                         server.app.drive_start(p, Some(profile), geometry)
                     }
                     Ok((_, Err(reason))) => {
-                        Err(ApiError::new(ApiErrorCode::InvalidRequest, reason))
+                        Err(ApiError::new(ApiErrorCode::InvalidProfile, reason).refused())
                     }
-                    Err(reason) => Err(ApiError::new(
-                        ApiErrorCode::EndpointBusy,
-                        format!("Profile lookup refused before launch: {reason:?}"),
-                    )),
+                    Err(reason) => {
+                        // Only the completion above can launch. A lookup
+                        // worker surviving its deadline cannot start a pane.
+                        let code = match reason {
+                            Failure::Timeout => ApiErrorCode::Timeout,
+                            Failure::Full => ApiErrorCode::EndpointBusy,
+                            _ => ApiErrorCode::ProfileLookupFailed,
+                        };
+                        Err(ApiError::new(
+                            code,
+                            format!("Profile lookup refused before launch: {reason:?}"),
+                        )
+                        .refused())
+                    }
                 };
                 if result.is_ok() {
                     server.mark_view_changed();

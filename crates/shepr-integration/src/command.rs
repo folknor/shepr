@@ -2,6 +2,33 @@ use std::path::Path;
 
 use super::env::CommandDirectory;
 use shepr_agent::IntegrationTarget as Target;
+use shepr_core::env::ConfigRoot;
+
+/// Both the status line and the event hooks select on the executing host.
+/// Check HOME only for a default or tilde. Never reinterpret a relative HOME
+/// as a second tilde override. Run inside a subshell for silent status probes.
+pub(super) fn config_setup(root: ConfigRoot) -> String {
+    let variable = root.variable().name();
+    let fallback = root.fallback();
+    let missing = if root.empty_is_unset() {
+        format!(r#"[ -z "${{{variable}-}}" ]"#)
+    } else {
+        format!(r#"[ -z "${{{variable}+x}}" ]"#)
+    };
+    format!(
+        r#"if {missing}; then hook_dir="~/{fallback}"; else hook_dir="${variable}"; fi
+case "$hook_dir" in
+    *[[:space:]]) exit 1 ;;
+    /*) ;;
+    "~"|"~/"*) case "${{HOME-}}" in
+        *[[:space:]]) exit 1 ;;
+        /*) hook_dir="$HOME${{hook_dir#\~}}" ;;
+        *) exit 1 ;;
+    esac ;;
+    *) exit 1 ;;
+esac"#
+    )
+}
 
 impl CommandDirectory {
     fn directory_setup(&self) -> String {
@@ -29,6 +56,10 @@ impl CommandDirectory {
 /// the pane shell config holds to the POSIX family; the other agents document
 /// their hooks as shell commands.
 pub(super) fn directory_command(directory: &CommandDirectory, action: Option<&str>) -> String {
+    if let Some(root) = directory.config_root() {
+        let setup = config_setup(root);
+        return execute_hook(directory, action, &setup);
+    }
     registered_command(directory, action, true)
 }
 
@@ -45,23 +76,29 @@ fn registered_command(
     validate: bool,
 ) -> String {
     let target = directory.target;
-    let relative_path = super::registry::primary_asset_path(target).join("/");
     // XDG paths are absolute already. Only agent overrides expand tilde.
-    let expand = r#"case "$hook_dir" in "~") hook_dir="$HOME" ;; "~/"*) hook_dir="$HOME/${hook_dir#\~/}" ;; esac; "#;
+    let expand = r#"case "$hook_dir" in "~") hook_dir="$HOME" ;; "~/"*) hook_dir="$HOME/${hook_dir#\~/}" ;; esac"#;
     let setup = if validate {
-        let expansion = if target == Target::Devin { "" } else { expand };
-        format!(r#"{expansion}case "$hook_dir" in /*) ;; *) exit 1 ;; esac; "#)
+        let check = r#"case "$hook_dir" in /*) ;; *) exit 1 ;; esac"#;
+        if target == Target::Devin {
+            check.to_owned()
+        } else {
+            format!("{expand}; {check}")
+        }
     } else {
         expand.to_owned()
     };
-    let mut command = format!(
-        "{}; {setup}exec sh \"$hook_dir/{relative_path}\"",
-        directory.directory_setup()
-    );
+    let mut prefix = format!("{}; {setup}", directory.directory_setup());
     if validate {
         // An unset HOME must not turn the fallback into a path under /.
-        command = command.replace("$HOME", "${HOME:?}");
+        prefix = prefix.replace("$HOME", "${HOME:?}");
     }
+    execute_hook(directory, action, &prefix)
+}
+
+fn execute_hook(directory: &CommandDirectory, action: Option<&str>, setup: &str) -> String {
+    let relative_path = super::registry::primary_asset_path(directory.target).join("/");
+    let mut command = format!(r#"{setup}; exec sh "$hook_dir/{relative_path}""#);
     if let Some(action) = action {
         command.push(' ');
         command.push_str(&shepr_core::shell_quote::quote(action));
@@ -78,7 +115,7 @@ pub(super) fn previous_registration(target: Target, command: &str) -> bool {
         let action = event.action.map(shepr_agent::IntegrationHookAction::as_str);
         [false, true].into_iter().any(|validate| {
             let generated = registered_command(&directory, action, validate);
-            (!validate && generated == command)
+            ((!validate || directory.config_root().is_some()) && generated == command)
                 || filename.is_some_and(|name| {
                     name != super::SHELL_HOOK_INSTALL_NAME
                         && generated.replace(name, super::SHELL_HOOK_INSTALL_NAME) == command
@@ -162,6 +199,10 @@ mod tests {
                         _ => None,
                     };
                     let paths = AgentIntegrationPaths::resolve();
+                    if target == IntegrationTarget::Claude && value == Some("") {
+                        assert!(paths.directory(target).is_err());
+                        continue;
+                    }
                     let hook = crate::registry::target_path(&paths, target).expect("hook path");
                     std::fs::create_dir_all(hook.parent().expect("hook parent"))
                         .expect("create hook directory");
@@ -195,6 +236,50 @@ mod tests {
     }
 
     #[test]
+    fn config_overrides_agree_in_shell_installer_and_process_discovery() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        for target in [IntegrationTarget::Claude, IntegrationTarget::Codex] {
+            let directory = super::CommandDirectory::new(target).expect("command");
+            let root = directory.config_root().expect("config");
+            for value in [
+                b"".as_slice(),
+                b"relative",
+                b"/padded ",
+                b" /padded",
+                b"~/link",
+                b"~/raw\xff",
+                b"/link/../raw\xff",
+            ] {
+                let env = shepr_test_support::IsolatedEnv::new();
+                env.set(root.variable(), OsStr::from_bytes(value));
+                let home = env.home();
+                let selected = root.resolve(Some(value), Some(home.as_os_str().as_bytes()));
+                let installed = AgentIntegrationPaths::resolve().directory(target);
+                let command = format!(r#"{}; printf %s "$hook_dir""#, super::config_setup(root));
+                // host-program-ok: run only the generated directory selection.
+                let output = shepr_test_support::command_in_scratch("sh", "config-root")
+                    .arg("-c")
+                    .arg(command)
+                    .output()
+                    .expect("run sh");
+                match selected {
+                    Ok(Some(path)) => {
+                        assert_eq!(installed.expect("directory"), path);
+                        assert!(output.status.success());
+                        assert_eq!(output.stdout, path.as_os_str().as_bytes());
+                    }
+                    _ => {
+                        assert!(installed.is_err());
+                        assert_eq!(output.status.code(), Some(1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn relative_overrides_are_refused_by_installer_and_shell() {
         for target in command_targets() {
             let directory = super::CommandDirectory::new(target).expect("command");
@@ -217,6 +302,10 @@ mod tests {
 
     #[test]
     fn recognizes_the_previous_host_relative_registration() {
+        let directory = super::CommandDirectory::new(IntegrationTarget::Claude).expect("command");
+        let validated = super::registered_command(&directory, Some("session"), true);
+        assert!(super::previous_registration(IntegrationTarget::Claude, &validated));
+        assert_ne!(validated, hook_command(IntegrationTarget::Claude, Some("session")));
         let previous = "hook_dir=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"; case \"$hook_dir\" in \"~\") hook_dir=\"$HOME\" ;; \"~/\"*) hook_dir=\"$HOME/${hook_dir#\\~/}\" ;; esac; exec sh \"$hook_dir/hooks/shepr-agent-state.sh\" session";
         assert!(super::previous_registration(
             IntegrationTarget::Claude,

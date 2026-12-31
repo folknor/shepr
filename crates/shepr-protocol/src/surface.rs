@@ -356,6 +356,7 @@ mod scroll_metrics_tests {
             max_offset_from_bottom: 10,
             viewport_rows: 3,
             history_origin: shepr_term::AbsRow(40),
+            screen_generation: 3,
         };
         let mut bytes = Vec::new();
         codec::encode_into(&mut bytes, &fields).expect("encode metric fields");
@@ -364,13 +365,14 @@ mod scroll_metrics_tests {
 
     #[test]
     fn scroll_metrics_wire_preserves_the_history_base() {
-        let metrics = PaneSurfaceScrollMetrics::new(4, 10, 3, shepr_term::AbsRow(40));
+        let metrics = PaneSurfaceScrollMetrics::new(4, 10, 3, shepr_term::AbsRow(40)).on_screen(7);
         let mut bytes = Vec::new();
         codec::encode_into(&mut bytes, &metrics).expect("encode metrics");
         // Exact decoding also checks that every field was consumed.
         let decoded: PaneSurfaceScrollMetrics =
             codec::from_slice_exact(&bytes).expect("decode metrics");
         assert_eq!(decoded, metrics);
+        assert_eq!(decoded.with_offset(1).screen_generation, 7);
         assert_eq!(decoded.viewport_top_row(), shepr_term::AbsRow(46));
     }
 }

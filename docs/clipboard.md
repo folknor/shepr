@@ -10,8 +10,8 @@ when it runs over SSH (see below).
 
 - **Mouse selection.** Drag to select, or double-click to select a word. With
   `copy_on_select = true` (the default) the text is copied when the mouse button
-  is released, and the highlight is cleared. With `copy_on_select = false` the
-  selection stays until `ctrl+c` copies and clears it.
+  is released, and the highlight is cleared. With `copy_on_select = false`,
+  `ctrl+c` copies and clears the retained selection.
 - **Copy mode.** `prefix+[` selects and copies with the keyboard.
 - **Master.** F7 copies the last completed reply on the current page as
   plain text. Ctrl+C interrupts the displayed Master turn.
@@ -20,6 +20,11 @@ when it runs over SSH (see below).
   forwarded through the server to the TUI, which copies it the same way. A
   copy over 192 KiB is dropped whole without a notice, and only the server log
   records it, once per pane.
+
+Pane selections read live text. Switching screens, even out and back,
+resetting the terminal or rewrapping its rows clears the selection and
+search highlights. A pending read fails if the screen has been replaced
+or the requested row has left scrollback.
 
 The TUI stores copies in the background, one at a time. Your own copies are
 stored in the order you made them. Of the copies programs make, only the newest

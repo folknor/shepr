@@ -58,8 +58,8 @@ impl ApiClient {
     }
 
     pub fn request(&self, request: &Request) -> Result<SuccessResponse, ApiClientError> {
-        let value = self.request_value(request)?;
-        parse_response_value(value)
+        self.poll(request, None)
+            .map_err(ApiClientDeadlineError::into_client_error)
     }
 
     /// Sends one request and reads its single-line response.
@@ -70,6 +70,7 @@ impl ApiClient {
     /// `ErrorKind::TimedOut`.
     pub fn request_value(&self, request: &Request) -> Result<serde_json::Value, ApiClientError> {
         self.request_value_with_timeout(request, ORDINARY_RESPONSE_TIMEOUT)
+            .map_err(ApiClientDeadlineError::into_client_error)
     }
 
     /// Like [`Self::request_value`] with a caller-selected write/read budget.
@@ -77,19 +78,18 @@ impl ApiClient {
         &self,
         request: &Request,
         timeout: Duration,
-    ) -> Result<serde_json::Value, ApiClientError> {
+    ) -> Result<serde_json::Value, ApiClientDeadlineError> {
         if timeout.is_zero() {
-            return Err(ApiClientError::Io(io::Error::new(
+            return Err(ApiClientDeadlineError::Connect(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "api request deadline expired before connecting",
             )));
         }
         let stream = self
             .connect(timeout.min(ORDINARY_CONNECT_TIMEOUT))
-            .map_err(ApiClientError::Io)?;
-        let deadline = deadline_after(timeout).map_err(ApiClientError::Io)?;
+            .map_err(ApiClientDeadlineError::Connect)?;
+        let deadline = deadline_after(timeout).map_err(ApiClientDeadlineError::Connect)?;
         request_value_on_stream_until(request, stream, deadline)
-            .map_err(ApiClientDeadlineError::into_client_error)
     }
 
     /// Sends one request and reads its single-line response, all of it bounded
@@ -144,16 +144,18 @@ impl ApiClient {
         parse_response_value(value).map_err(ApiClientDeadlineError::Request)
     }
 
-    /// A poll shares the wait deadline and keeps the ordinary response cap.
-    pub fn poll_until(
+    /// Preserve connect failures even on ordinary requests. With a wait
+    /// deadline each poll also keeps the ordinary response cap.
+    pub fn poll(
         &self,
         request: &Request,
-        deadline: Instant,
-    ) -> Result<SuccessResponse, ApiClientError> {
-        let value = self
-            .request_value_bounded(request, deadline, Some(ORDINARY_RESPONSE_TIMEOUT))
-            .map_err(ApiClientDeadlineError::into_client_error)?;
-        parse_response_value(value)
+        deadline: Option<Instant>,
+    ) -> Result<SuccessResponse, ApiClientDeadlineError> {
+        let value = match deadline {
+            Some(end) => self.request_value_bounded(request, end, Some(ORDINARY_RESPONSE_TIMEOUT)),
+            None => self.request_value_with_timeout(request, ORDINARY_RESPONSE_TIMEOUT),
+        }?;
+        parse_response_value(value).map_err(ApiClientDeadlineError::Request)
     }
 
     /// Asks the server for its identity and readiness within one status window.
@@ -426,7 +428,10 @@ mod tests {
             .request_value_with_timeout(&Request::ping(), Duration::ZERO)
             .expect_err("an expired budget cannot send a request");
         assert!(
-            matches!(error, ApiClientError::Io(error) if error.kind() == io::ErrorKind::TimedOut)
+            matches!(
+                error,
+                ApiClientDeadlineError::Connect(error) if error.kind() == io::ErrorKind::TimedOut
+            )
         );
     }
 
@@ -468,7 +473,11 @@ mod tests {
         server.join().expect("test precondition");
         std::fs::remove_file(path).expect("test precondition");
         assert!(
-            matches!(&error, ApiClientError::Io(error) if error.kind() == io::ErrorKind::TimedOut),
+            matches!(
+                &error,
+                ApiClientDeadlineError::Request(ApiClientError::Io(error))
+                    if error.kind() == io::ErrorKind::TimedOut
+            ),
             "{error:?}"
         );
     }
@@ -503,7 +512,11 @@ mod tests {
         server.join().expect("test precondition");
         std::fs::remove_file(path).expect("test precondition");
         assert!(
-            matches!(&error, ApiClientError::Io(error) if error.kind() == io::ErrorKind::TimedOut),
+            matches!(
+                &error,
+                ApiClientDeadlineError::Request(ApiClientError::Io(error))
+                    if error.kind() == io::ErrorKind::TimedOut
+            ),
             "{error:?}"
         );
     }
@@ -531,7 +544,11 @@ mod tests {
         server.join().expect("test precondition");
         std::fs::remove_file(path).expect("test precondition");
         assert!(
-            matches!(&error, ApiClientError::Io(error) if error.kind() == io::ErrorKind::InvalidData),
+            matches!(
+                &error,
+                ApiClientDeadlineError::Request(ApiClientError::Io(error))
+                    if error.kind() == io::ErrorKind::InvalidData
+            ),
             "{error:?}"
         );
     }

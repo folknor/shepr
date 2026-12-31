@@ -26,7 +26,7 @@ mod microphone;
 mod models;
 mod phrases;
 mod pulse;
-pub use limits::MAX_RECORDINGS;
+pub use limits::{MAX_RECORDINGS, MAX_SAMPLES, SAMPLE_RATE};
 pub use listening::{Command, Event, Listening};
 pub use microphone::{MicrophoneStep, capture_devices};
 pub use models::*;

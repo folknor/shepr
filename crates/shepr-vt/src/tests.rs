@@ -2244,6 +2244,12 @@ fn screen_generation_tracks_replacements_even_within_one_write() {
         shepr_core::scrollback::ScrollbackBudget::new(1),
     );
     let initial = terminal.screen_generation();
+    let other = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(10, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(1),
+    );
+    assert_ne!(initial, other.screen_generation());
+    assert_eq!(terminal.scrollbar().screen_generation, initial);
     terminal.write(b"before\rafter\x1b[?1049l");
     write_line_range(&mut terminal, 0..1_200, 1);
     assert!(terminal.history_origin() > AbsRow(0));

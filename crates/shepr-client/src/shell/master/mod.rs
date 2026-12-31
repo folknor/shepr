@@ -80,7 +80,7 @@ enum Request {
     Status,
     Recent(usize),
     Stream(usize),
-    Turns(usize),
+    Turns(usize, usize),
     Change,
 }
 
@@ -188,7 +188,7 @@ impl ClientShellState {
                 Command::Status => Request::Status,
                 Command::Recent { before, .. } => Request::Recent(*before),
                 Command::Read { after, .. } => Request::Stream(*after),
-                Command::Turns { after, .. } => Request::Turns(*after),
+                Command::Turns { after, before, .. } => Request::Turns(*after, *before),
                 _ => {
                     // The answer may be a different state from the one last seen.
                     chat.seen = None;
@@ -358,8 +358,15 @@ impl Chat {
                 self.recent(before, page, now);
                 true
             }
-            (Request::Turns(order), ResponseResult::MasterTurns { rows }) => {
-                if rows != [order] {
+            (Request::Turns(after, before), ResponseResult::MasterTurns { rows }) => {
+                if let Some(follow) = &self.follow
+                    && if after == follow.order { rows == [after] } else { rows.is_empty() }
+                {
+                    if before < self.log.end {
+                        self.check_turns(before);
+                        return true;
+                    }
+                } else {
                     self.follow = None;
                 }
                 self.caught_up(now);
@@ -428,17 +435,21 @@ impl Chat {
             if let Some(follow) = &self.follow
                 && follow.order < self.log.start
             {
-                if before - follow.order <= 8192 {
-                    self.next = Some(Command::Turns {
-                        id: follow.id.clone(),
-                        after: follow.order,
-                        before,
-                    });
-                    return;
-                }
-                self.follow = None;
+                self.check_turns(follow.order);
+                return;
             }
             self.caught_up(now);
+        }
+    }
+
+    // Only the first chunk may contain an owner, at the issuing order.
+    fn check_turns(&mut self, after: usize) {
+        if let Some(follow) = &self.follow {
+            self.next = Some(Command::Turns {
+                id: follow.id.clone(),
+                after,
+                before: shepr_api::schema::master::turn_end(after, self.log.end),
+            });
         }
     }
 

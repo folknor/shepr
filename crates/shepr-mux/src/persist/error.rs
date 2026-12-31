@@ -1,9 +1,10 @@
 use std::io;
 
-/// Why a save job did not run. These failures cannot be repaired by retrying
-/// on the same persister.
+/// Why a save job did not run. Only an overlapping submission is temporary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveRefusal {
+    Unavailable,
+    Busy,
     StoppedAfterPanic,
     Retired,
 }
@@ -34,7 +35,7 @@ pub enum SaveError {
     Wait(tokio::task::JoinError),
     /// The worker ended before it reported this job's result.
     Abandoned,
-    /// The persister accepted no further jobs in its current state.
+    /// The persister did not accept this job.
     Refused(SaveRefusal),
 }
 
@@ -43,7 +44,8 @@ impl SaveError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::CaptureInconsistent { .. }
+            Self::Refused(SaveRefusal::Busy)
+                | Self::CaptureInconsistent { .. }
                 | Self::Backup(_)
                 | Self::Apply(_)
                 | Self::DirectorySync(_)
@@ -74,6 +76,12 @@ impl std::fmt::Display for SaveError {
             }
             Self::Wait(error) => write!(f, "waiting for the session writer failed: {error}"),
             Self::Abandoned => f.write_str("session persister ended before finishing the save"),
+            Self::Refused(SaveRefusal::Unavailable) => {
+                f.write_str("session persister failed to start")
+            }
+            Self::Refused(SaveRefusal::Busy) => {
+                f.write_str("session persister already has a save in flight")
+            }
             Self::Refused(SaveRefusal::StoppedAfterPanic) => {
                 f.write_str("session persister stopped after a save panicked; no further saves run")
             }
@@ -103,7 +111,7 @@ mod tests {
 
     /// A capture inconsistency wrote nothing and may clear with the next
     /// mutation, so the saver retries it; a lasting backup failure blocks
-    /// saves until the operator fixes it, and a refusal ends them.
+    /// saves until the operator fixes it. Only a busy writer can accept a retry.
     #[test]
     fn capture_inconsistencies_are_retried_and_backup_blocks_are_not() {
         let capture = SaveError::CaptureInconsistent {
@@ -117,6 +125,8 @@ mod tests {
         assert!(!blocked.is_retryable());
         assert!(blocked.is_blocked_on_backup());
 
+        assert!(SaveError::Refused(SaveRefusal::Busy).is_retryable());
+        assert!(!SaveError::Refused(SaveRefusal::Unavailable).is_retryable());
         assert!(!SaveError::Refused(SaveRefusal::Retired).is_retryable());
     }
 }

@@ -44,6 +44,9 @@ pub(crate) fn open(device: &str, control: &Control) -> Result<(Recording, bool)>
         .context(MicrophoneStep::Connect)?;
     // Resolve a remembered source on this connection. A missing choice
     // falls back only before creation, never in the middle of a press.
+    // Voice::record and Listening::run both take a string. A named
+    // source called "default" collides here until those entry points and
+    // the saved choice can carry the same typed target.
     let source = if device == "default" {
         Target::Default
     } else {

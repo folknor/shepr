@@ -588,7 +588,6 @@ impl MatchWindow {
                 global_index: target,
             }),
             total,
-            complete: true,
         }
     }
 }
@@ -603,9 +602,9 @@ pub(super) fn word_motion_in(
     terminal: &shepr_vt::Terminal,
     point: TerminalTextPoint,
     motion: TerminalWordMotion,
-) -> Option<TerminalTextPoint> {
+) -> Result<Option<TerminalTextPoint>, TerminalCopyMotionError> {
     let total_rows = terminal.total_rows();
-    let row = terminal.screen_row_for_absolute(point.row)?.0;
+    let row = copy_row(terminal, point.row)?.0;
     let backward = matches!(
         motion,
         TerminalWordMotion::PreviousStart | TerminalWordMotion::PreviousBigStart
@@ -621,7 +620,8 @@ pub(super) fn word_motion_in(
         } else {
             (row, row.saturating_add(window_rows).min(total_rows))
         };
-        let (buffer, first, last) = RetainedTextBuffer::live_words(terminal, start_row, end_row)?;
+        let (buffer, first, last) = RetainedTextBuffer::live_words(terminal, start_row, end_row)
+            .ok_or(TerminalCopyMotionError::Unreadable)?;
         let starts_in_continuation = first.wrap_continuation && start_row > 0;
         let ends_in_continuation = last.soft_wrapped && end_row < total_rows;
         let target = buffer.word_motion(point, motion);
@@ -634,7 +634,7 @@ pub(super) fn word_motion_in(
             && ends_in_continuation
             && target.is_some_and(|target| buffer.point_is_final_atom(target));
         if target.is_some() && !needs_more_history && !needs_more_future {
-            return target;
+            return Ok(target);
         }
         let reached_edge = if backward {
             start_row == 0
@@ -642,7 +642,7 @@ pub(super) fn word_motion_in(
             end_row == total_rows
         };
         if reached_edge || window_rows >= MAX_WORD_MOTION_ROWS {
-            return target;
+            return Ok(target);
         }
         window_rows = window_rows
             .saturating_mul(2)
@@ -657,19 +657,24 @@ pub(super) fn paragraph_motion_in(
     terminal: &shepr_vt::Terminal,
     cursor: TerminalTextPoint,
     motion: TerminalParagraphMotion,
-) -> Option<TerminalTextPoint> {
+) -> Result<Option<TerminalTextPoint>, TerminalCopyMotionError> {
     let total_rows = terminal.total_rows();
-    let current = terminal.screen_row_for_absolute(cursor.row)?.0;
+    let current = copy_row(terminal, cursor.row)?.0;
     let mut scratch = String::new();
     // The history's edges end the walk inside the loop (no row before 0, or
     // past the last), so the range bounds only the distance.
     for distance in 1..=MAX_PARAGRAPH_MOTION_ROWS {
         let candidate = match motion {
-            TerminalParagraphMotion::Previous => current.checked_sub(distance)?,
+            TerminalParagraphMotion::Previous => {
+                let Some(candidate) = current.checked_sub(distance) else {
+                    return Ok(None);
+                };
+                candidate
+            }
             TerminalParagraphMotion::Next => {
                 let candidate = current.saturating_add(distance);
                 if candidate >= total_rows {
-                    return None;
+                    return Ok(None);
                 }
                 candidate
             }
@@ -677,15 +682,15 @@ pub(super) fn paragraph_motion_in(
         let mut blank = true;
         terminal.visit_screen_row_text(ScreenRow(candidate), &mut scratch, |_, _, text| {
             blank &= text.chars().all(char::is_whitespace);
-        })?;
+        }).ok_or(TerminalCopyMotionError::Unreadable)?;
         if blank {
-            return Some(TerminalTextPoint {
+            return Ok(Some(TerminalTextPoint {
                 row: terminal.absolute_row_for_screen(ScreenRow(candidate)),
                 col: cursor.col,
-            });
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]

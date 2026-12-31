@@ -23,11 +23,11 @@ mod readings;
 pub(super) use readings::ReplyLimits;
 use shepr_protocol::usage::{CodexReset, Reading};
 use std::collections::HashMap;
-use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use shepr_agent::Agent;
+use shepr_core::env::{ConfigRoot, EnvVar};
 use shepr_core::layout::PaneId;
 use shepr_detect::pane_owner::{self, AgentProcess};
 use shepr_mux::pane::PaneRuntimeRegistry;
@@ -606,15 +606,18 @@ fn usage_refusal(error: &shepr_core::env::EnvError) -> &'static str {
     }
 }
 
-/// The directories the server's own environment names: each provider's
-/// default under HOME, and its override when the environment registry
-/// accepts one. A refused override names nothing, and never displaces the
-/// default, which is tracked regardless.
+fn config_root(provider: Provider) -> ConfigRoot {
+    match provider {
+        Provider::Claude => ConfigRoot::Claude,
+        Provider::Codex => ConfigRoot::Codex,
+    }
+}
+
+/// Inventory includes the default even when the active selection is refused.
+/// Only the meter decides whether a source can use the server's token.
 fn server_sources() -> Vec<DiscoveredSource> {
-    use shepr_core::env::EnvVar;
-    let path = |var: EnvVar| match shepr_core::env::read_path(var) {
-        Ok(value) => value.map(|value| value.as_os_str().as_bytes().to_vec()),
-        Err(error) => {
+    let path = |var| {
+        shepr_core::env::read_config_path(var).map_err(|error| {
             shepr_platform::structured_log!(
                 WARN,
                 event = usage.discovery,
@@ -623,25 +626,21 @@ fn server_sources() -> Vec<DiscoveredSource> {
                 refusal = usage_refusal(&error),
                 "ignoring a refused environment value for usage discovery"
             );
-            None
-        }
+            std::io::Error::from(error)
+        })
     };
-    let home = path(EnvVar::Home);
+    let home = path(EnvVar::Home).ok().flatten();
     let mut sources = Vec::new();
-    for (provider, var) in [
-        (Provider::Claude, EnvVar::ClaudeConfigDir),
-        (Provider::Codex, EnvVar::CodexHome),
-    ] {
-        let candidates = [
-            shepr_usage::resolve_config_directory(provider, None, home.as_deref()),
-            match path(var) {
-                Some(value) => {
-                    shepr_usage::resolve_config_directory(provider, Some(&value), home.as_deref())
-                }
-                None => Err(shepr_usage::Unresolved::NoHome),
-            },
-        ];
-        for directory in candidates.into_iter().flatten() {
+    for provider in Provider::ALL {
+        let root = config_root(provider);
+        let default = home.as_ref().map(|home| home.join(root.fallback()));
+        let active = path(root.variable())
+            .and_then(|value| root.select_with(value, || Ok(home.clone())))
+            .ok()
+            .flatten()
+            .map(|dir| dir.into_path_buf())
+            .filter(|dir| Some(dir) != default.as_ref());
+        for directory in default.into_iter().chain(active) {
             sources.push(DiscoveredSource {
                 locator: SourceLocator {
                     provider,
@@ -674,7 +673,8 @@ fn scan(shell: ProcessInstance, hint: Provider, held: Option<AgentProcess>) -> S
     if provider != hint {
         return ScanOutcome::Uncertain("the foreground agent is not the pane's reported agent");
     }
-    let names: [&[u8]; 2] = [provider.override_variable().as_bytes(), b"HOME"];
+    let root = config_root(provider);
+    let names = root.names();
     let Ok(values) = shepr_platform::read_allowlisted_environ(process, &names) else {
         return ScanOutcome::Uncertain("the agent environment could not be read");
     };
@@ -687,22 +687,18 @@ fn scan(shell: ProcessInstance, hint: Provider, held: Option<AgentProcess>) -> S
     if !same || !shell.is_live() {
         return ScanOutcome::Uncertain("the agent process changed during the scan");
     }
-    let mut values = values.into_iter();
-    let override_value = values.next().flatten();
-    let home = values.next().flatten();
-    match shepr_usage::resolve_config_directory(
-        provider,
-        override_value.as_deref(),
-        home.as_deref(),
-    ) {
-        Ok(directory) => ScanOutcome::Found(DiscoveredSource {
+    let [value, home] = values.as_slice() else {
+        return ScanOutcome::Uncertain("incomplete agent environment");
+    };
+    match root.resolve(value.as_deref(), home.as_deref()) {
+        Ok(Some(directory)) => ScanOutcome::Found(DiscoveredSource {
             locator: SourceLocator {
                 provider,
-                directory,
+                directory: directory.into_path_buf(),
             },
             origin: SourceOrigin::Agent,
         }),
-        Err(_) => ScanOutcome::Uncertain("the agent environment names no usable directory"),
+        _ => ScanOutcome::Uncertain("the agent environment names no usable directory"),
     }
 }
 
@@ -749,6 +745,29 @@ mod tests {
             assert!(pane.found.is_none());
             assert_eq!(pane.due - now, std::time::Duration::from_secs(seconds));
         }
+    }
+
+    #[test]
+    fn inventory_keeps_defaults_independent_of_the_selected_directory() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let home = env.home();
+        let directories = || {
+            server_sources()
+                .into_iter()
+                .map(|source| source.locator.directory)
+                .collect::<Vec<_>>()
+        };
+        for value in ["", "relative", "/padded "] {
+            env.set(EnvVar::ClaudeConfigDir, value);
+            env.set(EnvVar::CodexHome, value);
+            assert_eq!(directories(), [home.join(".claude"), home.join(".codex")]);
+        }
+        env.set(EnvVar::ClaudeConfigDir, "~/link");
+        env.set(EnvVar::CodexHome, "~/.codex");
+        assert_eq!(
+            directories(),
+            [home.join(".claude"), home.join("link"), home.join(".codex")]
+        );
     }
 
     #[test]

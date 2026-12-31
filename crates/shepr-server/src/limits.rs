@@ -139,12 +139,9 @@ pub(crate) const CLIENT_CONTROL_QUEUE_MAX_ITEMS: usize = 1024;
 /// to make enough progress to stay inside the socket stall timeout. The
 /// endpoint response and held reply bounds below derive from it.
 pub(crate) const CLIENT_CONTROL_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Frames needed to carry a full control queue of endpoint response bytes.
-const MAX_ENDPOINT_RESPONSE_FRAME_COUNT: usize =
-    CLIENT_CONTROL_QUEUE_MAX_BYTES.div_ceil(shepr_protocol::MAX_FRAME_SIZE);
 /// Encoded size cap of one endpoint response, leaving room for frame prefixes.
 pub(crate) const MAX_ENDPOINT_RESPONSE_ENCODED_BYTES: usize =
-    CLIENT_CONTROL_QUEUE_MAX_BYTES - std::mem::size_of::<u32>() * MAX_ENDPOINT_RESPONSE_FRAME_COUNT;
+    shepr_protocol::max_payload_for_framed_bytes(CLIENT_CONTROL_QUEUE_MAX_BYTES);
 /// Most endpoint replies held for one client until their release. A
 /// same-build client has one command in flight per endpoint, so a legitimate
 /// backlog is one or two entries; a client past this is dropped, not
@@ -231,6 +228,7 @@ pub(crate) const REPLY_LIMIT_ACCOUNTS: usize = 8;
 // automatic observations it may trigger before returning to the owner.
 pub(crate) const MASTER_CALL: Duration = Duration::from_secs(180);
 pub(crate) const MASTER_PREVIEW: Duration = Duration::from_secs(5);
+pub(crate) const MASTER_RECENT_EVENTS: usize = 32;
 pub(crate) const MASTER_STEPS: usize = 12;
 /// Most sends in one batch. Each costs two steps, itself and its receipt wait,
 /// and the first needs at least one lookup in the same turn.

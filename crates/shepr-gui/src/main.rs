@@ -58,9 +58,8 @@ struct Desktop {
     scrolls: std::collections::HashMap<Widget, gpui::ScrollHandle>,
     layout: Layout,
     live: live::Live,
-    origin: std::rc::Rc<std::cell::Cell<Point<gpui::Pixels>>>,
     pressed: Option<gpui::MouseButton>,
-    painted: std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<session::Surface>>>>,
+    painted: std::rc::Rc<std::cell::RefCell<Option<terminal::PaintedTerminal>>>,
     pane_focused: bool,
     panes: Panes,
     focus: gpui::FocusHandle,
@@ -243,7 +242,6 @@ impl Desktop {
             scrolls: Default::default(),
             layout,
             live,
-            origin: Default::default(),
             pressed: None,
             painted: Default::default(),
             pane_focused: true,
@@ -684,49 +682,57 @@ impl Desktop {
             let entity = cx.entity();
             let actions = self.actions.clone();
             let painted = std::rc::Rc::clone(&self.painted);
-            let origin = std::rc::Rc::clone(&self.origin);
-            let cell = metrics.caret(&surface.frame);
+            let marked = (!self.marked.is_empty() && self.pane_input()).then(|| {
+                let face = self.settings.terminal();
+                div()
+                    .font_family(face.family.clone())
+                    .text_size(px(face.size.into()))
+                    .bg(rgb(0x304353))
+                    .underline()
+                    .child(self.marked.clone())
+            });
+            let canvas = gpui::canvas(
+                move |bounds, window, cx| {
+                    let transform =
+                        metrics.place(&surface.frame, bounds.origin, window.content_mask().bounds);
+                    let marked = marked.map(|label| {
+                        let cell = transform.caret(&surface.frame);
+                        let mut label = label.line_height(cell.size.height).into_any_element();
+                        label.prepaint_as_root(
+                            cell.origin,
+                            bounds.size.map(|_| gpui::AvailableSpace::MaxContent),
+                            window,
+                            cx,
+                        );
+                        label
+                    });
+                    (terminal::PaintedTerminal { surface, transform }, marked)
+                },
+                move |bounds, (shown, marked), window, cx| {
+                    window.handle_input(
+                        &focus,
+                        gpui::ElementInputHandler::new(bounds, entity),
+                        cx,
+                    );
+                    shown.paint(phase, window);
+                    if let Some(mut label) = marked {
+                        label.paint(window, cx);
+                    }
+                    if let Ok(mut receipt) = shown.receipt.lock()
+                        && let Some(commit) = receipt.take()
+                    {
+                        let _result = actions.send(Action::Dispatch(
+                            shepr_client::WindowAction::Drawn(commit),
+                        ));
+                    }
+                    painted.replace(Some(shown));
+                },
+            );
             root = self
                 .interactive(root, cx)
                 .relative()
                 .overflow_hidden()
-                .child(
-                    gpui::canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, cx| {
-                            origin.set(bounds.origin);
-                            window.handle_input(
-                                &focus,
-                                gpui::ElementInputHandler::new(bounds, entity),
-                                cx,
-                            );
-                            metrics.paint(&surface.frame, bounds, surface.accent, phase, window);
-                            if let Ok(mut receipt) = surface.receipt.lock()
-                                && let Some(commit) = receipt.take()
-                            {
-                                let _result = actions.send(Action::Dispatch(
-                                    shepr_client::WindowAction::Drawn(commit),
-                                ));
-                            }
-                            painted.replace(Some(surface));
-                        },
-                    )
-                    .size_full(),
-                );
-            if !self.marked.is_empty() && self.pane_input() {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .font_family(self.settings.terminal().family.clone())
-                        .text_size(px(self.settings.terminal().size.into()))
-                        .line_height(cell.size.height)
-                        .left(cell.origin.x)
-                        .top(cell.origin.y)
-                        .bg(rgb(0x304353))
-                        .underline()
-                        .child(self.marked.clone()),
-                );
-            }
+                .child(canvas.size_full());
         } else {
             self.painted.replace(None);
             // Master and layout recovery must work before the first frame

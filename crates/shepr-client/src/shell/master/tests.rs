@@ -902,18 +902,15 @@ fn an_off_page_order_requires_the_current_turn_index_before_opening_a_pane() {
         let recent = sender.chat.as_ref().expect("chat").log.events[1..].to_vec();
         sender.now += MASTER_STREAM;
         assert_eq!(step(&mut sender), Some(Command::Status));
-        reply(&mut sender, status(37, State::Working));
-        let command = reply(&mut sender, page(37, State::Working, recent, ""));
-        assert!(matches!(
-            command,
-            Some(Command::Turns {
-                after: 0,
-                before: 37,
-                ..
-            })
-        ));
+        let end = shepr_api::schema::master::turn_end(0, usize::MAX);
+        reply(&mut sender, status(end + 1, State::Working));
+        let command = reply(&mut sender, page(end + 1, State::Working, recent, ""));
+        assert!(matches!(command, Some(Command::Turns { after: 0, before, .. }) if before == end));
         assert!(check_for_jump(&mut sender).is_none());
-        let rows = if current { vec![0] } else { vec![0, 28] };
+        let next = reply(&mut sender, ResponseResult::MasterTurns { rows: vec![0] });
+        assert!(matches!(next, Some(Command::Turns { after, before, .. }) if after == end && before == end + 1));
+        assert!(check_for_jump(&mut sender).is_none());
+        let rows = if current { vec![] } else { vec![end] };
         reply(&mut sender, ResponseResult::MasterTurns { rows });
         assert_eq!(check_for_jump(&mut sender).is_some(), current);
     }

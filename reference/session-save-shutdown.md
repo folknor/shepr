@@ -14,10 +14,10 @@ Continuing mutations can push that deadline only as far as
 A failure sets the ordinary retry deadline independently of mutations.
 Checkpoints take priority and an in-flight write can delay capture. The
 event loop captures the layout and submits it to the session persister, which
-normally serializes writes on its own thread. If that thread cannot be started,
-the persister logs the failure and runs writes inline, where filesystem work
-can block the event loop. A save already in flight finishes before the next
-save starts. Retryable autosave failures use
+accepts one save at a time on its own thread. If the thread cannot start or
+take ownership of the writer, the server logs the failure, reports persistence
+as stopped for this boot and holds the data-directory lease until retirement.
+Retryable autosave failures use
 `SESSION_SAVE_RETRY_MIN` and `SESSION_SAVE_RETRY_MAX`, growing by the shared
 `BACKOFF_MULTIPLIER` (`crates/shepr-core/src/limits.rs`, applied by
 `shepr_core::backoff::Backoff`); the failure delay grows up to the autosave cap.

@@ -173,6 +173,7 @@ pub(crate) fn wait_with_output_timeout(
     mut input: &[u8],
     deadline: Instant,
     reached_shell: &Arc<AtomicBool>,
+    before_write: impl Fn() -> io::Result<()>,
 ) -> io::Result<(io::Result<()>, CommandOutput)> {
     let mut running = RunningCommand::new(child);
     let stdout = running
@@ -219,6 +220,8 @@ pub(crate) fn wait_with_output_timeout(
             stdin = None;
         }
         if let Some(pipe) = &mut stdin {
+            // A spawned ssh has no stop command until we feed it the script.
+            before_write()?;
             match pipe.write(input) {
                 Ok(0) => written = Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => {
@@ -416,11 +419,33 @@ mod tests {
                 &[],
                 Instant::now() + Duration::from_secs(1),
                 &marker,
+                || Ok(()),
             )
             .expect_err("command hangs");
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert_eq!(marker.load(Ordering::Acquire), marked);
         }
+    }
+
+    #[test]
+    fn shutdown_after_spawn_cancels_script_delivery() {
+        let mut command = fixture::command(&[Step::Drain]);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let shutdown = AtomicBool::new(false);
+        let child = command.spawn().expect("fixture");
+        shutdown.store(true, Ordering::Release);
+        let error = wait_with_output_timeout(
+            child,
+            b"stop",
+            Instant::now() + Duration::from_secs(5),
+            &Arc::new(AtomicBool::new(false)),
+            || crate::ssh::check_shutdown(Some(&shutdown)),
+        )
+        .expect_err("cancelled before writing");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
@@ -440,6 +465,7 @@ mod tests {
             &vec![b'x'; 2 * 1024 * 1024],
             started + Duration::from_millis(25),
             &Arc::new(AtomicBool::new(false)),
+            || Ok(()),
         )
         .expect_err("test precondition");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -476,6 +502,7 @@ mod tests {
             &[],
             started + Duration::from_secs(10),
             &Arc::new(AtomicBool::new(false)),
+            || Ok(()),
         )
         .expect("the child itself exits immediately");
         assert!(

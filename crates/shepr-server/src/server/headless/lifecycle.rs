@@ -3,11 +3,10 @@ use crate::app;
 use crate::limits::{SHUTDOWN_FLUSH_TIMEOUT, STOP_ANSWER_WAIT};
 use crate::server::outbox::ReleaseMode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::debug;
 
 mod host_shutdown;
-use host_shutdown::HostShutdownMonitor;
+use host_shutdown::{HostShutdownMonitor, Warning};
 
 /// The final save result a stop request is answered with when the server
 /// exits without having run its final save.
@@ -85,7 +84,6 @@ pub(super) struct ShutdownLifecycle {
     /// checkpoint before the delay lock is released.
     checkpoint_generation: Option<WarningGeneration>,
     stop_signal: Arc<shepr_api::ServerStopSignal>,
-    host_shutdown_request: Arc<AtomicBool>,
     /// When the first termination signal arrived, set by the signal handler.
     /// Later signals leave it as it is.
     signal_quit_request: Arc<std::sync::OnceLock<std::time::Instant>>,
@@ -98,7 +96,6 @@ impl ShutdownLifecycle {
             monitor: None,
             checkpoint_generation: None,
             stop_signal,
-            host_shutdown_request: Arc::new(AtomicBool::new(false)),
             signal_quit_request: Arc::default(),
         }
     }
@@ -117,10 +114,6 @@ impl ShutdownLifecycle {
         &self.stop_signal
     }
 
-    pub(super) fn host_shutdown_request_flag(&self) -> &Arc<AtomicBool> {
-        &self.host_shutdown_request
-    }
-
     pub(super) fn signal_quit_request_flag(&self) -> &Arc<std::sync::OnceLock<std::time::Instant>> {
         &self.signal_quit_request
     }
@@ -134,8 +127,13 @@ impl ShutdownLifecycle {
         self.signal_quit_request.get().copied()
     }
 
-    pub(super) fn host_shutdown_requested(&self) -> bool {
-        self.host_shutdown_request.load(Ordering::Acquire)
+    /// One observation drives the entire transition. A change after this
+    /// sample has its own wake and cannot change which checkpoint we answer.
+    fn host_warning(&self) -> Warning {
+        self.monitor
+            .as_ref()
+            .map(HostShutdownMonitor::warning)
+            .unwrap_or_default()
     }
 
     pub(super) fn begin_host_shutdown_warning(&mut self) -> bool {
@@ -228,14 +226,7 @@ impl ShutdownLifecycle {
             return;
         }
         let wake_loop = Arc::clone(wake);
-        self.monitor = Some(HostShutdownMonitor::start(
-            Arc::clone(self.host_shutdown_request_flag()),
-            move || {
-                // The monitor updates the request flag first. The loop reads
-                // that state before its next internal-event batch.
-                wake_loop.notify_one();
-            },
-        ));
+        self.monitor = Some(HostShutdownMonitor::start(move || wake_loop.notify_one()));
     }
 
     /// Applies warning and cancellation notifications from logind to the
@@ -246,11 +237,11 @@ impl ShutdownLifecycle {
             return;
         }
 
-        let generation = self
-            .monitor
-            .as_ref()
-            .and_then(HostShutdownMonitor::warning_generation);
-        if !self.host_shutdown_requested() {
+        self.apply_host_warning(app, self.host_warning());
+    }
+
+    fn apply_host_warning(&mut self, app: &mut app::App, warning: Warning) {
+        if !warning.pending {
             let cancelled_generation = self.checkpoint_generation;
             self.checkpoint_generation = None;
             let was_warning = self.phase() == ShutdownPhase::HostShutdownWarning;
@@ -273,6 +264,7 @@ impl ShutdownLifecycle {
             return;
         }
 
+        let generation = warning.generation();
         match self.phase() {
             ShutdownPhase::Running => {
                 if self.begin_host_shutdown_warning() {
@@ -352,7 +344,7 @@ impl HeadlessServer {
     pub(super) fn initiate_shutdown(&mut self) {
         // A request that named its reason wins; otherwise a host shutdown
         // explains the stop, and anything else is the loop ending on its own.
-        let fallback = if self.lifecycle.host_shutdown_requested() {
+        let fallback = if self.lifecycle.host_warning().pending {
             shepr_api::StopReason::HostShutdown
         } else {
             shepr_api::StopReason::EventLoopExit
@@ -503,11 +495,17 @@ impl HeadlessServer {
 
 #[cfg(test)]
 impl ShutdownLifecycle {
+    pub(super) fn host_shutdown_request_flag(&mut self) -> std::sync::MutexGuard<'_, Warning> {
+        self.monitor
+            .get_or_insert_with(|| HostShutdownMonitor::test_warning().0)
+            .test_flag()
+    }
+
     pub(super) fn test_warning_monitor(
         &mut self,
     ) -> tokio::sync::watch::Receiver<Option<WarningGeneration>> {
-        let (monitor, checkpoints) =
-            HostShutdownMonitor::test_warning(Arc::clone(&self.host_shutdown_request));
+        let (monitor, checkpoints) = HostShutdownMonitor::test_warning();
+        monitor.test_announce();
         self.monitor = Some(monitor);
         checkpoints
     }
@@ -524,7 +522,34 @@ impl ShutdownLifecycle {
 mod phase_tests {
     use super::*;
     use crate::test_support::WorkspaceFixture as _;
+    use std::sync::atomic::Ordering;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn warning_after_an_idle_sample_waits_for_its_own_transition() {
+        let mut app = crate::app::App::new(&shepr_config::ServerConfig::default());
+        let mut lifecycle = ShutdownLifecycle::new(Arc::default());
+        let (monitor, checkpoints) = HostShutdownMonitor::test_warning();
+        lifecycle.monitor = Some(monitor);
+        let idle = lifecycle.host_warning();
+        lifecycle.monitor.as_ref().expect("test monitor").test_announce();
+        lifecycle.apply_host_warning(&mut app, idle);
+        assert_eq!(lifecycle.phase(), ShutdownPhase::Running);
+
+        let first = lifecycle.host_warning().generation().expect("warning");
+        lifecycle.sync_host_shutdown_freeze(&mut app);
+        assert_eq!(lifecycle.checkpoint_generation, Some(first));
+
+        let monitor = lifecycle.monitor.as_ref().expect("test monitor");
+        monitor.test_cancel_warning();
+        monitor.test_announce();
+        monitor.release_delay_lock(first);
+        assert!(checkpoints.borrow().is_none());
+        let second = lifecycle.host_warning().generation().expect("new warning");
+        assert_ne!(first, second);
+        lifecycle.sync_host_shutdown_freeze(&mut app);
+        assert_eq!(lifecycle.checkpoint_generation, Some(second));
+    }
 
     #[tokio::test]
     async fn host_shutdown_checkpoint_freezes_and_cancellation_thaws() {

@@ -238,9 +238,13 @@ impl SessionSaver {
         persister: shepr_mux::persist::SessionPersister,
         config: SavePolicyConfig,
     ) -> Self {
+        let mut policy = SavePolicy::new();
+        if persister.startup_failed() {
+            policy.stop();
+        }
         Self {
             config,
-            policy: SavePolicy::new(),
+            policy,
             autosave: Autosave::with_config(config.debounce, config.max_age, config.retry),
             exit: PaneExitCheckpoint::new(),
             host: HostShutdownCheckpoint::new(),
@@ -463,6 +467,13 @@ impl App {
         true
     }
 
+    /// Publish at boot and after policy changes. A writer that failed to
+    /// start will never produce a save completion to update the projection.
+    pub(crate) fn publish_session_save_status(&mut self) {
+        self.state
+            .record_session_save_status(self.session_saver.policy.save_status());
+    }
+
     /// The session save condition every client projection carries.
     pub(crate) fn session_save_status(&self) -> shepr_protocol::SessionSaveStatus {
         self.state.session_save_status()
@@ -540,8 +551,7 @@ impl App {
                     "session saves blocked; fix the required backup failure and restart the server"
                 );
                 self.session_saver.block_persistence_on_backup();
-                self.state
-                    .record_session_save_status(self.session_saver.policy.save_status());
+                self.publish_session_save_status();
             }
             Err(error) if !error.cause.is_retryable() => {
                 shepr_platform::structured_log!(
@@ -553,8 +563,7 @@ impl App {
                     "disabling session saves for this boot"
                 );
                 self.session_saver.stop_persistence();
-                self.state
-                    .record_session_save_status(self.session_saver.policy.save_status());
+                self.publish_session_save_status();
             }
             Err(_) => {
                 let (failures, _) = self.session_saver.autosave.record_failure(now);
@@ -1165,7 +1174,7 @@ mod tests {
                 }
                 shepr_protocol::SessionSaveStatus::Ready => unreachable!("test unavailable status"),
             }
-            app.state.record_session_save_status(status);
+            app.publish_session_save_status();
 
             let outcome = app
                 .save_session_before_teardown_async()

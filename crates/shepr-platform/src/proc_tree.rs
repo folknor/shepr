@@ -389,14 +389,32 @@ fn live_process_group_member(process_group_id: Pgid, pid: Pid) -> Option<ProcGro
     (group == process_group_id).then_some(member)
 }
 
-/// Input actions require the leader itself. Never substitute a sibling.
-pub fn foreground_group_leader_job(process_group_id: Pgid) -> Option<ForegroundJob> {
-    let member = live_process_group_member(process_group_id, process_group_id.leader_pid())?;
-    let leader = member.facts(process_group_id)?;
-    Some(ForegroundJob {
-        process_group_id,
-        processes: vec![leader],
-    })
+/// Input actions run on the server loop. Read only bounded kernel stat
+/// records. Even a state check before cmdline cannot prevent a wait on
+/// remote memory. Never substitute a sibling for a missing leader.
+pub fn foreground_leader_comm(child: Pid) -> Option<String> {
+    foreground_leader_comm_from(child, |pid| ProcStat::read(pid).ok())
+}
+
+fn foreground_leader_comm_from(
+    child: Pid,
+    mut stat: impl FnMut(Pid) -> Option<ProcStat>,
+) -> Option<String> {
+    let before = stat(child)?;
+    let group = before.foreground_group?;
+    let (actual, leader) = live_process_fields(stat(group.leader_pid())?)?;
+    if actual != group {
+        return None;
+    }
+    let after = stat(child)?;
+    if after.state.is_finished()
+        || after.start_ticks != before.start_ticks
+        || after.foreground_group != Some(group)
+    {
+        return None;
+    }
+    // Keep the same incarnation, group and comm checks as a full probe.
+    Some(leader.facts_from(group, |_| None, stat)?.name)
 }
 
 pub fn foreground_process_group_id(child_pid: Pid) -> Option<Pgid> {

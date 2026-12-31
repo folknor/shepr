@@ -37,28 +37,54 @@ use std::io::{self, Write};
 use shepr_term::width::text_width;
 
 use shepr_protocol::{
-    CellData, CursorState, FrameData, GridCellWidth, PaneSurfacePatchRow, WireColor, WireStyle,
-    WireStyleFlags,
+    CellData, CursorShapeParam, CursorState, FrameData, GridCellWidth, PaneSurfacePatchRow,
+    WireColor, WireStyle, WireStyleFlags,
 };
 
-// CursorShapeParam uses 0 through 6, leaving this value as an invalidated cache marker.
-const UNKNOWN_CURSOR_SHAPE: u8 = u8::MAX;
-
-/// Bytes produced by a [`BlitEncoder`] for one terminal frame.
-pub struct EncodedBlit {
-    /// Terminal escape bytes ready to write to the host terminal.
-    pub bytes: Vec<u8>,
-    next_last_visible_cursor: Option<(u16, u16)>,
-    next_last_cursor_shape: u8,
+/// Keep the table used for emission beside the exact frame used for future
+/// comparisons. Even an unlinked patch can restore a linked neighbour.
+struct PaintedFrame {
+    frame: FrameData,
+    links: Vec<Option<String>>,
 }
 
-/// Stateful encoder that diffs semantic frames into terminal ANSI bytes.
+impl PaintedFrame {
+    fn new(frame: FrameData) -> Self {
+        let links = frame
+            .hyperlinks()
+            .iter()
+            .map(|uri| sanitized_hyperlink_uri(uri))
+            .collect();
+        Self { frame, links }
+    }
+
+    fn link(&self, cell: &CellData) -> Option<&str> {
+        self.links.get(cell.hyperlink? as usize)?.as_deref()
+    }
+}
+
+/// A presentation holds exclusive access from diff selection to host flush.
+/// Only the exact frame or spans just written can advance the baseline.
 #[derive(Default)]
 pub struct BlitEncoder {
-    last_frame: Option<FrameData>,
-    last_visible_cursor: Option<(u16, u16)>,
-    /// Numeric CSI parameter cache; 255 means a refused write made it unknown.
-    last_cursor_shape: u8,
+    last_frame: Option<PaintedFrame>,
+    cursor: CursorMemory,
+}
+
+struct CursorMemory {
+    visible: Option<(u16, u16)>,
+    // None means a partial write may have changed both shape and screen.
+    shape: Option<CursorShapeParam>,
+}
+
+impl Default for CursorMemory {
+    fn default() -> Self {
+        // setup_terminal writes and flushes DECSCUSR 0 before the first frame.
+        Self {
+            visible: None,
+            shape: Some(CursorShapeParam::Default),
+        }
+    }
 }
 
 impl BlitEncoder {
@@ -66,126 +92,74 @@ impl BlitEncoder {
         Self::default()
     }
 
-    /// A refused write may have delivered its cursor-shape sequence before it failed.
-    /// The next successful frame must therefore reassert its desired shape.
-    pub fn invalidate_cursor_shape(&mut self) {
-        self.last_cursor_shape = UNKNOWN_CURSOR_SHAPE;
-    }
-
-    pub fn encode(&self, frame: &FrameData, repaint: bool) -> EncodedBlit {
-        let previous_frame = self.last_frame.as_ref();
-        let prev = if repaint { None } else { previous_frame };
-        let clear_before_full_redraw = previous_frame.is_none();
-        let mut bytes = Vec::new();
-        let mut next_last_visible_cursor = self.last_visible_cursor;
-        let mut next_last_cursor_shape = self.last_cursor_shape;
-        // Vec writes cannot fail; the helper's signature carries the writer's
-        // error type.
-        if let Err(error) = blit_frame_to_with_cursor_memory_and_clear_policy(
-            &mut bytes,
-            frame,
-            prev,
-            &mut next_last_visible_cursor,
-            &mut next_last_cursor_shape,
-            clear_before_full_redraw,
-        ) {
-            shepr_platform::structured_log!(
-                WARN, event = host_terminal.frame_encode, outcome = Error,
-                error = %error,
-                "could not encode terminal frame"
-            );
-            return EncodedBlit {
-                bytes: Vec::new(),
-                next_last_visible_cursor: self.last_visible_cursor,
-                next_last_cursor_shape: self.last_cursor_shape,
-            };
-        }
-        EncodedBlit {
-            bytes,
-            next_last_visible_cursor,
-            next_last_cursor_shape,
-        }
-    }
-
-    pub fn commit(&mut self, frame: FrameData, encoded: &EncodedBlit) {
-        self.last_visible_cursor = encoded.next_last_visible_cursor;
-        self.last_cursor_shape = encoded.next_last_cursor_shape;
-        self.last_frame = Some(frame);
-    }
-
-    pub fn is_current(&self, frame: &FrameData) -> bool {
-        self.last_frame.as_ref() == Some(frame)
-    }
-
-    pub fn encode_patch(
-        &self,
-        rows: &[PaneSurfacePatchRow],
-        cursor: Option<&CursorState>,
-    ) -> Option<EncodedBlit> {
-        let frame = self.last_frame.as_ref()?;
-        if !patch_rows_fit(frame, rows) {
-            return None;
-        }
-        // Metadata revisions need no terminal output. A visible cursor always
-        // takes the normal path, which re-asserts its position and visibility.
-        if rows.is_empty()
-            && cursor == frame.cursor()
-            && cursor.is_none_or(|cursor| !cursor.visible)
-        {
-            return Some(EncodedBlit {
-                bytes: Vec::new(),
-                next_last_visible_cursor: self.last_visible_cursor,
-                next_last_cursor_shape: self.last_cursor_shape,
-            });
-        }
-        let mut bytes = Vec::new();
-        let mut next_last_visible_cursor = self.last_visible_cursor;
-        let mut next_last_cursor_shape = self.last_cursor_shape;
-        // The sink is a Vec<u8>, whose io::Write impl never returns an error,
-        // so there is no failure to act on here.
-        drop(blit_patch_to(
-            &mut bytes,
-            frame,
-            rows,
-            cursor,
-            &mut next_last_visible_cursor,
-            &mut next_last_cursor_shape,
-        ));
-        Some(EncodedBlit {
-            bytes,
-            next_last_visible_cursor,
-            next_last_cursor_shape,
-        })
-    }
-
-    pub fn commit_patch(
+    pub fn present_frame(
         &mut self,
+        writer: &mut dyn Write,
+        frame: FrameData,
+        repaint: bool,
+    ) -> io::Result<()> {
+        let current = PaintedFrame::new(frame);
+        let previous = self.last_frame.as_ref().filter(|last| {
+            !repaint
+                && self.cursor.shape.is_some()
+                && frame_size(&last.frame) == frame_size(&current.frame)
+        });
+        let source = CellPaintSource {
+            current: &current,
+            previous,
+            patch_rows: None,
+        };
+        self.cursor.present(
+            writer,
+            source,
+            current.frame.cursor(),
+            self.last_frame.is_none(),
+        )?;
+        self.last_frame = Some(current);
+        Ok(())
+    }
+
+    /// False requests a full composition without touching the host.
+    pub fn present_patch(
+        &mut self,
+        writer: &mut dyn Write,
         rows: &[PaneSurfacePatchRow],
         cursor: Option<CursorState>,
-        encoded: &EncodedBlit,
-    ) -> bool {
-        let Some(frame) = self.last_frame.as_mut() else {
-            return false;
+    ) -> io::Result<bool> {
+        let Some(last) = self.last_frame.as_mut() else {
+            return Ok(false);
         };
-        // The client calls this only after encode_patch accepts the same rows
-        // and after their encoded bytes are written successfully; the check
-        // keeps a misuse from wrapping a span into the next row.
-        if shepr_protocol::validate_patch_rows(frame.width(), frame.height(), rows).is_err() {
-            return false;
+        if self.cursor.shape.is_none() || !patch_rows_fit(&last.frame, rows) {
+            return Ok(false);
         }
-        let width = usize::from(frame.width());
+        // Metadata revisions need no output. A visible cursor always reasserts
+        // its position and visibility.
+        if rows.is_empty()
+            && cursor.as_ref() == last.frame.cursor()
+            && cursor.as_ref().is_none_or(|cursor| !cursor.visible)
+        {
+            return Ok(true);
+        }
+        let source = CellPaintSource {
+            current: last,
+            previous: Some(last),
+            patch_rows: Some(rows),
+        };
+        self.cursor.present(writer, source, cursor.as_ref(), false)?;
+
+        // patch_rows_fit checked these spans against this fixed-size grid.
+        let width = usize::from(last.frame.width());
         for row in rows {
             let start = usize::from(row.y) * width + usize::from(row.x);
-            let end = start + row.cells.len();
-            let Some(target) = frame.cells_mut().get_mut(start..end) else {
-                return false;
-            };
-            target.clone_from_slice(&row.cells);
+            last.frame.cells_mut()[start..start + row.cells.len()].clone_from_slice(&row.cells);
         }
-        frame.set_cursor(cursor);
-        self.last_visible_cursor = encoded.next_last_visible_cursor;
-        self.last_cursor_shape = encoded.next_last_cursor_shape;
-        true
+        last.frame.set_cursor(cursor);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    fn is_current(&self, frame: &FrameData) -> bool {
+        self.last_frame.as_ref().is_some_and(|last| &last.frame == frame)
     }
 }
 
@@ -250,14 +224,12 @@ fn style_parts(style: WireStyle, mut emit: impl FnMut(&'static str)) {
     }
 }
 
-fn write_sgr(out: &mut String, fg: WireColor, bg: WireColor, style: WireStyle) {
+fn write_sgr(out: &mut Vec<u8>, fg: WireColor, bg: WireColor, style: WireStyle) -> io::Result<()> {
     use shepr_term::seq::{ColorParam, ColorSlot};
-    use std::fmt::Write as _;
-    out.clear();
-    out.push_str("\x1b[0");
+    out.extend_from_slice(b"\x1b[0");
     style_parts(style, |param| {
-        out.push(';');
-        out.push_str(param);
+        out.push(b';');
+        out.extend_from_slice(param.as_bytes());
     });
     write!(
         out,
@@ -265,7 +237,6 @@ fn write_sgr(out: &mut String, fg: WireColor, bg: WireColor, style: WireStyle) {
         ColorParam(ColorSlot::Foreground, sgr_color(fg)),
         ColorParam(ColorSlot::Background, sgr_color(bg))
     )
-    .ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -275,15 +246,6 @@ fn write_sgr(out: &mut String, fg: WireColor, bg: WireColor, style: WireStyle) {
 fn frame_cell_index(frame: &FrameData, x: u16, y: u16) -> Option<usize> {
     (x < frame.width() && y < frame.height())
         .then(|| usize::from(y) * usize::from(frame.width()) + usize::from(x))
-}
-
-fn patch_cell_at(rows: &[PaneSurfacePatchRow], x: u16, y: u16) -> Option<&CellData> {
-    rows.iter().find_map(|row| {
-        if row.y != y || x < row.x {
-            return None;
-        }
-        row.cells.get(usize::from(x - row.x))
-    })
 }
 
 /// Whether `rows` may be drawn over `frame`: they obey the shared span rule and
@@ -307,111 +269,54 @@ fn patch_row_has_no_hyperlinks(frame: &FrameData, row: &PaneSurfacePatchRow) -> 
         .is_some_and(|cells| cells.iter().all(|cell| cell.hyperlink.is_none()))
 }
 
-fn blit_patch_to(
-    mut writer: impl Write,
-    frame: &FrameData,
-    rows: &[PaneSurfacePatchRow],
-    cursor: Option<&CursorState>,
-    last_visible_cursor: &mut Option<(u16, u16)>,
-    last_cursor_shape: &mut u8,
-) -> io::Result<()> {
-    write!(
-        writer,
-        "{}{}\x1b]8;;\x1b\\",
-        shepr_term::seq::DecSet(shepr_term::DecMode::SynchronizedOutput, true),
-        shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, false)
-    )?;
-    let mut state = CellWriterState::default();
-    let source = CellPaintSource {
-        frame,
-        current_hyperlinks: &[],
-        previous: Some(PreviousFrame {
-            frame,
-            sanitized_hyperlinks: &[],
-        }),
-        patch_rows: Some(rows),
-    };
-    for row in rows {
-        paint_row_cells(&mut writer, &source, row.y, row.x, &row.cells, &mut state)?;
+impl CursorMemory {
+    fn present(
+        &mut self,
+        writer: &mut dyn Write,
+        source: CellPaintSource<'_>,
+        cursor: Option<&CursorState>,
+        clear: bool,
+    ) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        let mut visible = self.visible;
+        let host = resolve_host_cursor_state(frame_size(&source.current.frame), cursor, &mut visible);
+        // Hide before the first CUP and clear any OSC 8 link left by an
+        // interrupted write or an outer terminal.
+        write!(
+            bytes,
+            "{}{}\x1b]8;;\x1b\\",
+            shepr_term::seq::DecSet(shepr_term::DecMode::SynchronizedOutput, true),
+            shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, false)
+        )?;
+        if clear {
+            bytes.write_all(b"\x1b[2J")?;
+        }
+        write_frame_cells(&mut bytes, &source)?;
+
+        // Park even a hidden cursor deliberately. IMEs can miss moves inside
+        // synchronized output, so repeat only position and visibility outside.
+        write_cursor_position(&mut bytes, host.position)?;
+        if self.shape != Some(host.shape) {
+            write!(bytes, "\x1b[{} q", host.shape as u8)?;
+        }
+        let visibility = shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, host.visible);
+        write!(
+            bytes,
+            "{}{}",
+            visibility,
+            shepr_term::seq::DecSet(shepr_term::DecMode::SynchronizedOutput, false)
+        )?;
+        write_cursor_position(&mut bytes, host.position)?;
+        write!(bytes, "{visibility}")?;
+
+        // Any prefix, including DECSCUSR, may reach the host on failure.
+        self.shape = None;
+        writer.write_all(&bytes)?;
+        writer.flush()?;
+        self.visible = visible;
+        self.shape = Some(host.shape);
+        Ok(())
     }
-    close_hyperlink(&mut writer, &mut state.active_hyperlink)?;
-    if !state.last_sgr.is_empty() {
-        writer.write_all(b"\x1b[0m")?;
-    }
-
-    let host_cursor = resolve_host_cursor_state(frame_size(frame), cursor, last_visible_cursor);
-    write_host_cursor_state(&mut writer, host_cursor, last_cursor_shape)?;
-    write!(
-        writer,
-        "{}",
-        shepr_term::seq::DecSet(shepr_term::DecMode::SynchronizedOutput, false)
-    )?;
-    write_ime_anchor_cursor_state(&mut writer, host_cursor)?;
-    writer.flush()
-}
-
-fn blit_frame_to_with_cursor_memory_and_clear_policy(
-    mut writer: impl Write,
-    frame: &FrameData,
-    prev: Option<&FrameData>,
-    last_visible_cursor: &mut Option<(u16, u16)>,
-    last_cursor_shape: &mut u8,
-    clear_before_full_redraw: bool,
-) -> io::Result<()> {
-    // On first frame or size change, do a full redraw; otherwise diff against
-    // the previous frame.
-    let diff_base = prev.filter(|p| frame_size(p) == frame_size(frame));
-
-    // Ask terminals that support synchronized output to apply the whole frame
-    // atomically. This keeps IMEs and cursor trackers from observing the
-    // intermediate CUP positions used while painting changed cells.
-    write!(
-        writer,
-        "{}",
-        shepr_term::seq::DecSet(shepr_term::DecMode::SynchronizedOutput, true)
-    )?;
-
-    // Hide cursor before any cell writes to avoid stray cursor artifacts
-    // on terminals that render the hardware cursor at intermediate CUP positions.
-    write!(
-        writer,
-        "{}",
-        shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, false)
-    )?;
-
-    // Start each frame from a known OSC 8 state. If a previous write was
-    // interrupted or the outer terminal had an active hyperlink, unlinked cells
-    // must not inherit it.
-    writer.write_all(b"\x1b]8;;\x1b\\")?;
-
-    if diff_base.is_none() && clear_before_full_redraw {
-        writer.write_all(b"\x1b[2J")?;
-    }
-    write_frame_cells(&mut writer, frame, diff_base)?;
-
-    // Position the cursor while it is still hidden, then restore visibility.
-    // Showing before moving makes slow terminals and IMEs briefly observe the
-    // cursor at the last painted cell, which can be an animated sidebar/status
-    // cell rather than the focused pane's input position. When the focused pane
-    // hides its cursor, still park the host cursor intentionally so IMEs do not
-    // anchor to whichever cell happened to be painted last.
-    let host_cursor =
-        resolve_host_cursor_state(frame_size(frame), frame.cursor(), last_visible_cursor);
-    write_host_cursor_state(&mut writer, host_cursor, last_cursor_shape)?;
-
-    // End the synchronized output block immediately after the final cursor
-    // state is emitted so supporting terminals can present the frame atomically.
-    write!(
-        writer,
-        "{}",
-        shepr_term::seq::DecSet(shepr_term::DecMode::SynchronizedOutput, false)
-    )?;
-
-    // Some native IMEs track candidate-window placement from normal terminal
-    // cursor updates and may not observe cursor moves emitted inside synchronized
-    // output. Re-emit only the resolved final cursor anchor after the sync block.
-    write_ime_anchor_cursor_state(&mut writer, host_cursor)?;
-    writer.flush()
 }
 
 /// Grapheme width of a cell's symbol. Client composition uses [`text_width`]
@@ -437,8 +342,7 @@ fn frame_size(frame: &FrameData) -> (u16, u16) {
 struct HostCursorState {
     position: (u16, u16),
     visible: bool,
-    /// DECSCUSR numeric parameter; zero means the terminal default.
-    shape: u8,
+    shape: CursorShapeParam,
 }
 
 fn resolve_host_cursor_state(
@@ -453,7 +357,7 @@ fn resolve_host_cursor_state(
             return HostCursorState {
                 position,
                 visible: true,
-                shape: cursor.shape as u8,
+                shape: cursor.shape,
             };
         }
 
@@ -461,7 +365,7 @@ fn resolve_host_cursor_state(
         return HostCursorState {
             position,
             visible: false,
-            shape: cursor.shape as u8,
+            shape: cursor.shape,
         };
     }
 
@@ -472,7 +376,7 @@ fn resolve_host_cursor_state(
     HostCursorState {
         position,
         visible: false,
-        shape: 0,
+        shape: CursorShapeParam::Default,
     }
 }
 
@@ -487,93 +391,22 @@ fn clamp_cursor_position((width, height): (u16, u16), x: u16, y: u16) -> (u16, u
     )
 }
 
-fn write_cursor_position(writer: &mut impl Write, (x, y): (u16, u16)) -> io::Result<()> {
+fn write_cursor_position(writer: &mut Vec<u8>, (x, y): (u16, u16)) -> io::Result<()> {
     // CUP: move cursor to (row+1, col+1) - 1-based.
     write!(writer, "\x1b[{};{}H", y + 1, x + 1)
 }
 
-fn write_host_cursor_state(
-    writer: &mut impl Write,
-    cursor: HostCursorState,
-    last_shape: &mut u8,
-) -> io::Result<()> {
-    write_cursor_position(writer, cursor.position)?;
-    if cursor.shape != *last_shape {
-        write!(writer, "\x1b[{} q", cursor.shape)?;
-        *last_shape = cursor.shape;
-    }
-    if cursor.visible {
-        // Show cursor only after it is already at the final position.
-        write!(
-            writer,
-            "{}",
-            shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, true)
-        )
-    } else {
-        write!(
-            writer,
-            "{}",
-            shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, false)
-        )
-    }
-}
-
-fn write_ime_anchor_cursor_state(
-    writer: &mut impl Write,
-    cursor: HostCursorState,
-) -> io::Result<()> {
-    write_cursor_position(writer, cursor.position)?;
-    if cursor.visible {
-        write!(
-            writer,
-            "{}",
-            shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, true)
-        )
-    } else {
-        write!(
-            writer,
-            "{}",
-            shepr_term::seq::DecSet(shepr_term::DecMode::ShowCursor, false)
-        )
-    }
-}
-
-fn cell_hyperlink_uri<'a>(frame: &'a FrameData, cell: &CellData) -> Option<&'a str> {
-    let index = cell.hyperlink? as usize;
-    frame.hyperlinks().get(index).map(String::as_str)
-}
-
 fn sanitized_hyperlink_uri(uri: &str) -> Option<String> {
-    let sanitized: String = uri
-        .chars()
-        .filter(|ch| *ch != '\x1b' && *ch != '\x07' && !ch.is_control())
-        .collect();
+    let sanitized: String = uri.chars().filter(|ch| !ch.is_control()).collect();
     (!sanitized.is_empty()).then_some(sanitized)
 }
 
-fn sanitized_frame_hyperlinks(frame: &FrameData) -> Vec<Option<String>> {
-    frame
-        .hyperlinks()
-        .iter()
-        .map(|uri| sanitized_hyperlink_uri(uri))
-        .collect()
-}
-
-fn sanitized_cell_hyperlink_uri<'a>(
-    sanitized_hyperlinks: &'a [Option<String>],
-    cell: &CellData,
-) -> Option<&'a str> {
-    let index = cell.hyperlink? as usize;
-    sanitized_hyperlinks.get(index)?.as_deref()
-}
-
-fn write_hyperlink_if_changed(
-    writer: &mut impl Write,
-    active: &mut Option<String>,
-    requested: Option<&str>,
+fn write_hyperlink_if_changed<'a>(
+    writer: &mut Vec<u8>,
+    active: &mut Option<&'a str>,
+    requested: Option<&'a str>,
 ) -> io::Result<()> {
-    let requested = requested.and_then(sanitized_hyperlink_uri);
-    if active.as_deref() == requested.as_deref() {
+    if *active == requested {
         return Ok(());
     }
 
@@ -581,198 +414,148 @@ fn write_hyperlink_if_changed(
         writer.write_all(b"\x1b]8;;\x1b\\")?;
     }
     *active = requested;
-    if let Some(uri) = active.as_deref() {
+    if let Some(uri) = requested {
         write!(writer, "\x1b]8;;{uri}\x1b\\")?;
     }
     Ok(())
 }
 
-fn close_hyperlink(writer: &mut impl Write, active: &mut Option<String>) -> io::Result<()> {
-    if active.take().is_some() {
-        writer.write_all(b"\x1b]8;;\x1b\\")?;
-    }
-    Ok(())
-}
-
-fn write_cell(
-    writer: &mut impl Write,
+fn write_cell<'a>(
+    writer: &mut Vec<u8>,
     cursor_position: Option<(u16, u16)>,
     cell: &CellData,
-    last_sgr: &mut String,
-    last_style: &mut Option<(WireColor, WireColor, WireStyle)>,
-    active_hyperlink: &mut Option<String>,
-    frame: &FrameData,
+    state: &mut CellWriterState<'a>,
+    current: &'a PaintedFrame,
 ) -> io::Result<()> {
     if let Some(position) = cursor_position {
         write_cursor_position(writer, position)?;
     }
 
     let style = (cell.fg, cell.bg, cell.style);
-    if *last_style != Some(style) {
-        write_sgr(last_sgr, cell.fg, cell.bg, cell.style);
-        writer.write_all(last_sgr.as_bytes())?;
-        *last_style = Some(style);
+    if state.last_style != Some(style) {
+        write_sgr(writer, cell.fg, cell.bg, cell.style)?;
+        state.last_style = Some(style);
     }
 
-    write_hyperlink_if_changed(writer, active_hyperlink, cell_hyperlink_uri(frame, cell))?;
+    write_hyperlink_if_changed(writer, &mut state.active_hyperlink, current.link(cell))?;
     writer.write_all(cell.symbol.as_bytes())
 }
 
-/// Checks whether two cells have the same rendered content, resolving links by URI.
+/// Compare emitted URIs because indices are local to a frame.
 fn cells_visually_equal(
-    sanitized_hyperlinks: &[Option<String>],
     cell: &CellData,
-    prev_sanitized_hyperlinks: &[Option<String>],
-    prev_cell: &CellData,
+    link: Option<&str>,
+    old: &CellData,
+    old_link: Option<&str>,
 ) -> bool {
-    cell.symbol == prev_cell.symbol
-        && cell.grid_width == prev_cell.grid_width
-        && cell.fg == prev_cell.fg
-        && cell.bg == prev_cell.bg
-        && cell.style == prev_cell.style
-        && sanitized_cell_hyperlink_uri(sanitized_hyperlinks, cell)
-            == sanitized_cell_hyperlink_uri(prev_sanitized_hyperlinks, prev_cell)
+    cell.symbol == old.symbol
+        && cell.grid_width == old.grid_width
+        && cell.fg == old.fg
+        && cell.bg == old.bg
+        && cell.style == old.style
+        && link == old_link
 }
 
 #[derive(Default)]
-struct CellWriterState {
-    last_sgr: String,
+struct CellWriterState<'a> {
     last_style: Option<(WireColor, WireColor, WireStyle)>,
-    active_hyperlink: Option<String>,
+    active_hyperlink: Option<&'a str>,
+    invalidated: usize,
+    to_skip: usize,
 }
 
-#[derive(Clone, Copy)]
-struct PreviousFrame<'a> {
-    frame: &'a FrameData,
-    sanitized_hyperlinks: &'a [Option<String>],
-}
-
-#[derive(Clone, Copy)]
 struct CellPaintSource<'a> {
-    frame: &'a FrameData,
-    current_hyperlinks: &'a [Option<String>],
-    previous: Option<PreviousFrame<'a>>,
+    current: &'a PaintedFrame,
+    previous: Option<&'a PaintedFrame>,
     patch_rows: Option<&'a [PaneSurfacePatchRow]>,
 }
 
-/// Paints full frames, frame diffs, and retained patches through one cell walker.
-fn write_frame_cells(
-    writer: &mut impl Write,
-    frame: &FrameData,
-    previous: Option<&FrameData>,
-) -> io::Result<()> {
-    let current_hyperlinks = previous.map(|_| sanitized_frame_hyperlinks(frame));
-    let previous_hyperlinks = previous.map(sanitized_frame_hyperlinks);
+fn write_frame_cells(writer: &mut Vec<u8>, source: &CellPaintSource<'_>) -> io::Result<()> {
+    let frame = &source.current.frame;
     let mut state = CellWriterState::default();
-    let source = CellPaintSource {
-        frame,
-        current_hyperlinks: current_hyperlinks.as_deref().unwrap_or(&[]),
-        previous: previous
-            .zip(previous_hyperlinks.as_deref())
-            .map(|(frame, links)| PreviousFrame {
-                frame,
-                sanitized_hyperlinks: links,
-            }),
-        patch_rows: None,
-    };
-    for row in 0..frame.height() {
-        let start = usize::from(row) * usize::from(frame.width());
-        let end = start + usize::from(frame.width());
-        paint_row_cells(
-            writer,
-            &source,
-            row,
-            0,
-            &frame.cells()[start..end],
-            &mut state,
-        )?;
+    if let Some(rows) = source.patch_rows {
+        for (index, row) in rows.iter().enumerate() {
+            // Validated spans are sorted and disjoint. Only the next span
+            // can supply the column immediately after this one.
+            let touching = rows.get(index + 1).is_some_and(|next| {
+                next.y == row.y && usize::from(next.x) == usize::from(row.x) + row.cells.len()
+            });
+            paint_row_cells(writer, source, row.y, row.x, &row.cells, touching, &mut state)?;
+        }
+    } else {
+        for row in 0..frame.height() {
+            let start = usize::from(row) * usize::from(frame.width());
+            let end = start + usize::from(frame.width());
+            paint_row_cells(
+                writer,
+                source,
+                row,
+                0,
+                &frame.cells()[start..end],
+                false,
+                &mut state,
+            )?;
+        }
     }
-
-    close_hyperlink(writer, &mut state.active_hyperlink)?;
-
-    // Full paints establish a known style even for an empty frame. Diffs reset
-    // only when the painter emitted an SGR sequence.
-    if previous.is_none() || !state.last_sgr.is_empty() {
+    write_hyperlink_if_changed(writer, &mut state.active_hyperlink, None)?;
+    // Full paints establish a known style even for an empty frame.
+    if source.previous.is_none() || state.last_style.is_some() {
         writer.write_all(b"\x1b[0m")?;
     }
     Ok(())
 }
 
-/// Paints a row slice using its previous cell at each screen position.
-///
-/// Frame paints cover the whole row. Patches cover only their supplied spans,
-/// so a newly wide grapheme also restores an omitted successor from the frame.
-fn paint_row_cells(
-    writer: &mut impl Write,
-    source: &CellPaintSource<'_>,
+/// Carry spill and wide-tail coverage across touching spans of the same row.
+fn paint_row_cells<'a>(
+    writer: &mut Vec<u8>,
+    source: &CellPaintSource<'a>,
     row: u16,
     start_col: u16,
     cells: &[CellData],
-    state: &mut CellWriterState,
+    touching: bool,
+    state: &mut CellWriterState<'a>,
 ) -> io::Result<()> {
-    let mut invalidated = 0usize;
-    let mut to_skip = 0usize;
     let mut next_inline_col = None;
     let full_paint = source.previous.is_none();
-    let previous_hyperlinks = source
-        .previous
-        .map_or(&[][..], |previous| previous.sanitized_hyperlinks);
+    let frame = &source.current.frame;
 
     for (offset, cell) in cells.iter().enumerate() {
         // The frame or patch validator guarantees that this position fits.
         let col = start_col + u16::try_from(offset).unwrap_or(u16::MAX);
-        if full_paint && to_skip > 0 {
-            to_skip -= 1;
+        if full_paint && state.to_skip > 0 {
+            state.to_skip -= 1;
             continue;
         }
         let previous_cell = source.previous.and_then(|previous| {
-            frame_cell_index(previous.frame, col, row)
+            frame_cell_index(&previous.frame, col, row)
                 .and_then(|index| previous.frame.cells().get(index))
         });
-        let same = previous_cell.is_some_and(|previous_cell| {
-            cells_visually_equal(
-                source.current_hyperlinks,
-                cell,
-                previous_hyperlinks,
-                previous_cell,
-            )
+        let same = source.previous.zip(previous_cell).is_some_and(|(previous, old)| {
+            cells_visually_equal(cell, source.current.link(cell), old, previous.link(old))
         });
         let grid_width = cell_grid_width(cell);
         let previous_width = previous_cell.map_or(0, cell_width);
         let affected_width = cmp::max(cell_width(cell), previous_width);
 
-        if (!same || invalidated > 0) && to_skip == 0 {
+        if (!same || state.invalidated > 0) && state.to_skip == 0 {
             let cursor_position = (next_inline_col != Some(col)
-                || (!full_paint && invalidated > 0))
+                || (!full_paint && state.invalidated > 0))
                 .then_some((col, row));
-            write_cell(
-                writer,
-                cursor_position,
-                cell,
-                &mut state.last_sgr,
-                &mut state.last_style,
-                &mut state.active_hyperlink,
-                source.frame,
-            )?;
+            write_cell(writer, cursor_position, cell, state, source.current)?;
 
-            if let Some(patch_rows) = source.patch_rows
+            if source.patch_rows.is_some()
                 && affected_width > grid_width
-                && let Some(next_col) = col
-                    .checked_add(1)
-                    .filter(|next_col| *next_col < source.frame.width())
-                && patch_cell_at(patch_rows, next_col, row).is_none()
-                && let Some(next_index) = frame_cell_index(source.frame, next_col, row)
-                && let Some(next_cell) = source.frame.cells().get(next_index)
+                && offset + 1 == cells.len()
+                && !touching
+                && let Some(next_index) = frame_cell_index(frame, col + 1, row)
             {
-                // A wide grapheme can cover the next host column beyond its pane grid cell.
+                // Restore an omitted successor from the committed frame.
                 write_cell(
                     writer,
-                    Some((next_col, row)),
-                    next_cell,
-                    &mut state.last_sgr,
-                    &mut state.last_style,
-                    &mut state.active_hyperlink,
-                    source.frame,
+                    Some((col + 1, row)),
+                    &frame.cells()[next_index],
+                    state,
+                    source.current,
                 )?;
             }
 
@@ -780,15 +563,15 @@ fn paint_row_cells(
                 (cell.symbol.is_ascii() && grid_width == 1).then_some(col.saturating_add(1));
         }
 
-        to_skip = grid_width.saturating_sub(1);
-        invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
+        state.to_skip = grid_width.saturating_sub(1);
+        state.invalidated = cmp::max(affected_width, state.invalidated).saturating_sub(1);
+    }
+    if !touching {
+        state.to_skip = 0;
+        state.invalidated = 0;
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Blitting
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -816,9 +599,9 @@ mod tests {
     }
 
     fn build_sgr(fg: WireColor, bg: WireColor, style: WireStyle) -> String {
-        let mut out = String::new();
-        write_sgr(&mut out, fg, bg, style);
-        out
+        let mut out = Vec::new();
+        write_sgr(&mut out, fg, bg, style).expect("SGR");
+        String::from_utf8(out).expect("ASCII SGR")
     }
 
     /// Output-frame placement width comes from the pane's grid or, for chrome,
@@ -830,35 +613,14 @@ mod tests {
     }
 
     /// Blits a frame to a writer, diffing against the previous frame.
-    fn blit_frame_to(writer: impl Write, frame: &FrameData, prev: Option<&FrameData>) {
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
-        blit_frame_to_with_cursor_memory(
-            writer,
-            frame,
-            prev,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+    fn blit_frame_to(mut writer: impl Write, frame: &FrameData, prev: Option<&FrameData>) {
+        let mut encoder = BlitEncoder::new();
+        if let Some(prev) = prev {
+            encoder.present_frame(&mut io::sink(), prev.clone(), false).expect("baseline");
+        }
+        encoder.present_frame(&mut writer, frame.clone(), false).expect("frame");
     }
 
-    fn blit_frame_to_with_cursor_memory(
-        writer: impl Write,
-        frame: &FrameData,
-        prev: Option<&FrameData>,
-        last_visible_cursor: &mut Option<(u16, u16)>,
-        last_cursor_shape: &mut u8,
-    ) {
-        blit_frame_to_with_cursor_memory_and_clear_policy(
-            writer,
-            frame,
-            prev,
-            last_visible_cursor,
-            last_cursor_shape,
-            true,
-        )
-        .expect("tests blit into a Vec, which cannot fail to write");
-    }
     use shepr_term::UnderlineStyle;
 
     const WIDE_GRAPHEME: &str = "\u{1F4A1}";
@@ -944,10 +706,10 @@ mod tests {
             ],
         );
         let mut encoder = BlitEncoder::new();
-        let initial = encoder.encode(&previous, false);
-        encoder.commit(previous, &initial);
-        let diff = encoder.encode(&frame, false);
-        let diff_text = String::from_utf8(diff.bytes.clone()).expect("test precondition");
+        encoder.present_frame(&mut io::sink(), previous.clone(), false).expect("baseline");
+        let mut diff = Vec::new();
+        blit_frame_to(&mut diff, &frame, Some(&previous));
+        let diff_text = std::str::from_utf8(&diff).expect("test precondition");
         assert!(diff_text.contains("\u{26a0}\u{fe0f}\x1b[1;2H "));
 
         let rows = [PaneSurfacePatchRow {
@@ -955,10 +717,23 @@ mod tests {
             y: 0,
             cells: vec![pane_cell("\u{26a0}\u{fe0f}", GridCellWidth::One)],
         }];
-        let patch = encoder
-            .encode_patch(&rows, None)
-            .expect("single-cell pane patch is valid");
-        assert_eq!(patch.bytes, diff.bytes);
+        let mut patch = Vec::new();
+        assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+        assert_eq!(patch, diff);
+
+        let mut encoder = BlitEncoder::new();
+        encoder.present_frame(&mut io::sink(), previous, false).expect("baseline");
+        let adjacent = [
+            rows[0].clone(),
+            PaneSurfacePatchRow {
+                x: 1,
+                y: 0,
+                cells: vec![pane_cell(" ", GridCellWidth::One)],
+            },
+        ];
+        patch.clear();
+        assert!(encoder.present_patch(&mut patch, &adjacent, None).expect("patch"));
+        assert_eq!(patch, diff);
     }
 
     #[test]
@@ -1104,7 +879,12 @@ mod tests {
         cells[1].hyperlink = Some(0);
         let frame = make_linked_frame(5, 1, cells, &["https://example.com"]);
         let mut output = Vec::new();
-        write_frame_cells(&mut output, &frame, None).expect("writing into a Vec cannot fail");
+        let source = CellPaintSource {
+            current: &PaintedFrame::new(frame),
+            previous: None,
+            patch_rows: None,
+        };
+        write_frame_cells(&mut output, &source).expect("writing into a Vec cannot fail");
         assert_eq!(
             String::from_utf8(output).expect("test precondition"),
             "\x1b[1;1H\x1b[0;39;49ma\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x1b\\c\x1b[0;31;49md\x1b[0;39;49me\x1b[0m"
@@ -1130,14 +910,14 @@ mod tests {
     fn visually_equal_cells_match() {
         let a = make_cell("A", WireColor::Red, WireColor::Black, WireStyle::default());
         let b = make_cell("A", WireColor::Red, WireColor::Black, WireStyle::default());
-        assert!(cells_visually_equal(&[], &a, &[], &b));
+        assert!(cells_visually_equal(&a, None, &b, None));
     }
 
     #[test]
     fn visually_different_symbols_do_not_match() {
         let a = make_cell("A", WireColor::Red, WireColor::Black, WireStyle::default());
         let b = make_cell("B", WireColor::Red, WireColor::Black, WireStyle::default());
-        assert!(!cells_visually_equal(&[], &a, &[], &b));
+        assert!(!cells_visually_equal(&a, None, &b, None));
     }
 
     #[test]
@@ -1149,7 +929,7 @@ mod tests {
             WireColor::Black,
             WireStyle::default(),
         );
-        assert!(!cells_visually_equal(&[], &a, &[], &b));
+        assert!(!cells_visually_equal(&a, None, &b, None));
     }
 
     #[test]
@@ -1246,25 +1026,16 @@ mod tests {
         let mut changed = visible.clone();
         changed.cells_mut()[0] = default_cell("B");
 
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+        let mut encoder = BlitEncoder::new();
         let mut first_output = Vec::new();
-        blit_frame_to_with_cursor_memory(
-            &mut first_output,
-            &visible,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder
+            .present_frame(&mut first_output, visible, false)
+            .expect("visible frame");
 
         let mut second_output = Vec::new();
-        blit_frame_to_with_cursor_memory(
-            &mut second_output,
-            &changed,
-            Some(&visible),
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder
+            .present_frame(&mut second_output, changed, false)
+            .expect("changed frame");
 
         let second_output_str = std::str::from_utf8(&second_output).expect("test precondition");
         assert!(
@@ -1305,16 +1076,9 @@ mod tests {
             }),
         );
 
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+        let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &frame,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder.present_frame(&mut output, frame, false).expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let sync_end = output_str
@@ -1341,16 +1105,9 @@ mod tests {
             }),
         );
 
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+        let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &frame,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder.present_frame(&mut output, frame, false).expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let final_cursor = output_str
@@ -1394,25 +1151,12 @@ mod tests {
                 shape: shepr_protocol::CursorShapeParam::Default,
             }),
         );
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+        let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
 
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &visible,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder.present_frame(&mut output, visible, false).expect("frame");
         output.clear();
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &hidden,
-            Some(&visible),
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder.present_frame(&mut output, hidden, false).expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let sync_end = output_str
@@ -1457,6 +1201,77 @@ mod tests {
 
         let output_str = String::from_utf8(output).expect("test precondition");
         assert!(output_str.contains("\x1b]8;;https://example.com\x1b\\L"));
+    }
+
+    #[test]
+    fn filtered_links_share_one_run_and_compare_by_emitted_uri() {
+        let frame = make_linked_frame(
+            2,
+            1,
+            vec![linked_cell("A", 0), linked_cell("B", 1)],
+            &["a\x07b", "a\x1bb"],
+        );
+        let mut encoder = BlitEncoder::new();
+        let mut bytes = Vec::new();
+        encoder.present_frame(&mut bytes, frame, false).expect("frame");
+        let text = std::str::from_utf8(&bytes).expect("output");
+        assert!(text.contains("\x1b]8;;ab\x1b\\AB\x1b]8;;\x1b\\\x1b[0m"));
+
+        let next = make_linked_frame(
+            2,
+            1,
+            vec![linked_cell("A", 0), linked_cell("B", 0)],
+            &["ab"],
+        );
+        bytes.clear();
+        encoder.present_frame(&mut bytes, next, false).expect("diff");
+        assert!(!bytes.contains(&b'A'));
+        assert!(!bytes.contains(&b'B'));
+    }
+
+    #[test]
+    fn spill_restores_a_filtered_link_before_the_hidden_cursor_and_ime_anchor() {
+        let previous = make_linked_frame(
+            2,
+            1,
+            vec![pane_cell("A", GridCellWidth::One), linked_cell("Z", 0)],
+            &["a\x07b"],
+        );
+        let mut next = previous.clone();
+        next.cells_mut()[0] = pane_cell("\u{26a0}\u{fe0f}", GridCellWidth::One);
+        let rows = [PaneSurfacePatchRow {
+            x: 0,
+            y: 0,
+            cells: vec![next.cells()[0].clone()],
+        }];
+        let mut full = Vec::new();
+        blit_frame_to(&mut full, &next, None);
+        let mut diff = Vec::new();
+        blit_frame_to(&mut diff, &next, Some(&previous));
+        let mut encoder = BlitEncoder::new();
+        encoder.present_frame(&mut io::sink(), previous, false).expect("baseline");
+        let mut patch = Vec::new();
+        assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+        assert_eq!(patch, diff);
+        for bytes in [full, diff] {
+            let text = std::str::from_utf8(&bytes).expect("output");
+            assert!(text.starts_with("\x1b[?2026h\x1b[?25l\x1b]8;;\x1b\\"));
+            assert!(text.ends_with(concat!(
+                "\x1b]8;;ab\x1b\\Z\x1b]8;;\x1b\\\x1b[0m",
+                "\x1b[1;2H\x1b[?25l\x1b[?2026l\x1b[1;2H\x1b[?25l"
+            )));
+        }
+
+        // Directly replacing a link still requires composition.
+        let replace = [PaneSurfacePatchRow {
+            x: 1,
+            y: 0,
+            cells: vec![default_cell("X")],
+        }];
+        patch.clear();
+        assert!(!encoder.present_patch(&mut patch, &replace, None).expect("fallback"));
+        assert!(patch.is_empty());
+        assert!(encoder.is_current(&next));
     }
 
     #[test]
@@ -1589,11 +1404,11 @@ mod tests {
         let prev = make_frame(2, 2, vec![default_cell("A"); 4]);
         let curr = make_frame(3, 2, vec![default_cell("B"); 6]);
         let mut encoder = BlitEncoder::new();
-        let initial = encoder.encode(&prev, false);
-        encoder.commit(prev, &initial);
+        encoder.present_frame(&mut io::sink(), prev, false).expect("baseline");
 
-        let encoded = encoder.encode(&curr, false);
-        let output = String::from_utf8(encoded.bytes).expect("test precondition");
+        let mut bytes = Vec::new();
+        encoder.present_frame(&mut bytes, curr, false).expect("frame");
+        let output = String::from_utf8(bytes).expect("test precondition");
 
         assert!(!output.contains("\x1b[2J"));
         assert!(output.bytes().filter(|byte| *byte == b'B').count() >= 6);
@@ -1603,20 +1418,59 @@ mod tests {
     fn encoder_forced_repaint_writes_all_cells_without_clearing() {
         let frame = make_frame(3, 2, vec![default_cell("A"); 6]);
         let mut encoder = BlitEncoder::new();
-        let initial = encoder.encode(&frame, false);
-        encoder.commit(frame.clone(), &initial);
+        encoder.present_frame(&mut io::sink(), frame.clone(), false).expect("baseline");
 
-        let encoded = encoder.encode(&frame, true);
-        let output = String::from_utf8(encoded.bytes).expect("test precondition");
+        let mut bytes = Vec::new();
+        encoder.present_frame(&mut bytes, frame, true).expect("frame");
+        let output = String::from_utf8(bytes).expect("test precondition");
 
         assert!(!output.contains("\x1b[2J"));
         assert!(output.bytes().filter(|byte| *byte == b'A').count() >= 6);
     }
 
     #[test]
+    fn failed_flush_retains_baseline_and_blocks_patches_until_repaint() {
+        struct RefuseFlush;
+
+        impl Write for RefuseFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let frame = make_frame(2, 1, vec![default_cell("A"); 2]);
+        let rows = [PaneSurfacePatchRow {
+            x: 0,
+            y: 0,
+            cells: vec![default_cell("B")],
+        }];
+        let mut next = frame.clone();
+        next.cells_mut()[0] = default_cell("B");
+        let mut encoder = BlitEncoder::new();
+        encoder.present_frame(&mut io::sink(), frame.clone(), false).expect("baseline");
+        assert!(encoder.present_patch(&mut RefuseFlush, &rows, None).is_err());
+        assert!(encoder.is_current(&frame));
+        let mut bytes = Vec::new();
+        assert!(!encoder.present_patch(&mut bytes, &rows, None).expect("fallback"));
+        assert!(bytes.is_empty());
+        assert!(encoder.present_frame(&mut RefuseFlush, next.clone(), false).is_err());
+        assert!(encoder.is_current(&frame));
+        encoder.present_frame(&mut bytes, next.clone(), false).expect("retry");
+        let text = std::str::from_utf8(&bytes).expect("output");
+        assert!(text.contains("BA"));
+        assert!(text.contains("\x1b[0 q"));
+        assert!(encoder.is_current(&next));
+        assert!(encoder.present_patch(&mut io::sink(), &rows, None).expect("patch"));
+    }
+
+    #[test]
     fn encoder_without_a_committed_frame_has_no_patch() {
-        let encoder = BlitEncoder::new();
-        assert!(encoder.encode_patch(&[], None).is_none());
+        let mut encoder = BlitEncoder::new();
+        assert!(!encoder.present_patch(&mut io::sink(), &[], None).expect("patch"));
     }
 
     #[test]
@@ -1636,8 +1490,7 @@ mod tests {
             ],
         );
         let mut encoder = BlitEncoder::new();
-        let initial = encoder.encode(&previous, false);
-        encoder.commit(previous.clone(), &initial);
+        encoder.present_frame(&mut io::sink(), previous.clone(), false).expect("baseline");
 
         let rows = vec![PaneSurfacePatchRow {
             x: 0,
@@ -1655,16 +1508,15 @@ mod tests {
             visible: true,
             shape: shepr_protocol::CursorShapeParam::SteadyBlock,
         });
-        let mut expected = previous;
+        let mut expected = previous.clone();
         expected.cells_mut()[4..8].clone_from_slice(&rows[0].cells);
         expected.set_cursor(cursor.clone());
 
-        let full_diff = encoder.encode(&expected, false);
-        let patch = encoder
-            .encode_patch(&rows, cursor.as_ref())
-            .expect("valid retained patch");
-        assert_eq!(patch.bytes, full_diff.bytes);
-        assert!(encoder.commit_patch(&rows, cursor, &patch));
+        let mut full_diff = Vec::new();
+        blit_frame_to(&mut full_diff, &expected, Some(&previous));
+        let mut patch = Vec::new();
+        assert!(encoder.present_patch(&mut patch, &rows, cursor).expect("patch"));
+        assert_eq!(patch, full_diff);
         assert!(encoder.is_current(&expected));
     }
 
@@ -1676,22 +1528,22 @@ mod tests {
             vec![default_cell("界"), default_cell("z"), default_cell("q")],
         );
         let mut encoder = BlitEncoder::new();
-        let initial = encoder.encode(&previous, false);
-        encoder.commit(previous.clone(), &initial);
+        encoder.present_frame(&mut io::sink(), previous.clone(), false).expect("baseline");
 
         let rows = vec![PaneSurfacePatchRow {
             x: 0,
             y: 0,
             cells: vec![default_cell("x"), default_cell("z")],
         }];
-        let mut expected = previous;
+        let mut expected = previous.clone();
         expected.cells_mut()[0..2].clone_from_slice(&rows[0].cells);
 
-        let full_diff = encoder.encode(&expected, false);
-        let patch = encoder
-            .encode_patch(&rows, None)
-            .expect("valid retained patch");
-        assert_eq!(patch.bytes, full_diff.bytes);
+        let mut full_diff = Vec::new();
+        blit_frame_to(&mut full_diff, &expected, Some(&previous));
+        let mut patch = Vec::new();
+        assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+        assert_eq!(patch, full_diff);
+        assert!(encoder.is_current(&expected));
     }
 
     #[test]
@@ -1702,8 +1554,7 @@ mod tests {
             vec![default_cell("a"), default_cell("b"), default_cell("c")],
         );
         let mut encoder = BlitEncoder::new();
-        let initial = encoder.encode(&frame, false);
-        encoder.commit(frame, &initial);
+        encoder.present_frame(&mut io::sink(), frame, false).expect("baseline");
         let rows = vec![
             PaneSurfacePatchRow {
                 x: 0,
@@ -1717,10 +1568,10 @@ mod tests {
             },
         ];
 
-        assert!(encoder.encode_patch(&rows, None).is_none());
+        assert!(!encoder.present_patch(&mut io::sink(), &rows, None).expect("patch"));
         let mut reversed = rows.clone();
         reversed.reverse();
-        assert!(encoder.encode_patch(&reversed, None).is_none());
+        assert!(!encoder.present_patch(&mut io::sink(), &reversed, None).expect("patch"));
 
         // Disjoint runs are still rejected out of row-major order.
         let tail = PaneSurfacePatchRow {
@@ -1729,17 +1580,17 @@ mod tests {
             cells: vec![default_cell("Z")],
         };
         let unsorted = vec![tail.clone(), rows[0].clone()];
-        assert!(encoder.encode_patch(&unsorted, None).is_none());
+        assert!(!encoder.present_patch(&mut io::sink(), &unsorted, None).expect("patch"));
         let empty = vec![PaneSurfacePatchRow {
             x: 0,
             y: 0,
             cells: Vec::new(),
         }];
-        assert!(encoder.encode_patch(&empty, None).is_none());
+        assert!(!encoder.present_patch(&mut io::sink(), &empty, None).expect("patch"));
 
         // Touching runs in row-major order are disjoint.
         let sorted = vec![rows[0].clone(), tail];
-        assert!(encoder.encode_patch(&sorted, None).is_some());
+        assert!(encoder.present_patch(&mut io::sink(), &sorted, None).expect("patch"));
     }
 
     #[test]
@@ -1756,13 +1607,10 @@ mod tests {
             }),
         ] {
             frame.set_cursor(cursor.clone());
-            let initial = encoder.encode(&frame, false);
-            encoder.commit(frame.clone(), &initial);
-            let encoded = encoder
-                .encode_patch(&[], cursor.as_ref())
-                .expect("test precondition");
-            assert!(encoded.bytes.is_empty());
-            assert!(encoder.commit_patch(&[], cursor, &encoded));
+            encoder.present_frame(&mut io::sink(), frame.clone(), false).expect("baseline");
+            let mut bytes = Vec::new();
+            assert!(encoder.present_patch(&mut bytes, &[], cursor).expect("patch"));
+            assert!(bytes.is_empty());
             assert!(encoder.is_current(&frame));
         }
         for cursor in [
@@ -1779,11 +1627,9 @@ mod tests {
                 shape: shepr_protocol::CursorShapeParam::SteadyBlock,
             },
         ] {
-            let encoded = encoder
-                .encode_patch(&[], Some(&cursor))
-                .expect("test precondition");
-            assert!(String::from_utf8_lossy(&encoded.bytes).contains("\x1b[1;3H"));
-            assert!(encoder.commit_patch(&[], Some(cursor), &encoded));
+            let mut bytes = Vec::new();
+            assert!(encoder.present_patch(&mut bytes, &[], Some(cursor)).expect("patch"));
+            assert!(String::from_utf8_lossy(&bytes).contains("\x1b[1;3H"));
         }
     }
 
@@ -1951,25 +1797,12 @@ mod tests {
             }),
         );
         let hidden = make_frame(3, 3, vec![default_cell("B"); 9]);
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+        let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
 
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &visible,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder.present_frame(&mut output, visible, false).expect("frame");
         output.clear();
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &hidden,
-            Some(&visible),
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder.present_frame(&mut output, hidden, false).expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         let park = output_str
@@ -1984,17 +1817,10 @@ mod tests {
     #[test]
     fn blit_frame_parks_hidden_cursor_at_bottom_right_without_history() {
         let frame = make_frame(3, 2, vec![default_cell("A"); 6]);
-        let mut last_visible_cursor = None;
-        let mut last_cursor_shape = 0;
+        let mut encoder = BlitEncoder::new();
         let mut output = Vec::new();
 
-        blit_frame_to_with_cursor_memory(
-            &mut output,
-            &frame,
-            None,
-            &mut last_visible_cursor,
-            &mut last_cursor_shape,
-        );
+        encoder.present_frame(&mut output, frame, false).expect("frame");
 
         let output_str = String::from_utf8(output).expect("test precondition");
         assert!(

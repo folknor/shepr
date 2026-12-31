@@ -25,6 +25,15 @@ fn app_with_test_workspace() -> (crate::app::TestApp, PublicPaneId) {
     (app, public_pane_id)
 }
 
+fn displayed_generation(app: &App, pane_id: PaneId) -> u64 {
+    app.pane_runtime(pane_id)
+        .expect("runtime")
+        .read()
+        .scroll_metrics()
+        .expect("display")
+        .screen_generation
+}
+
 /// A pane id in a workspace that does not exist.
 fn missing_pane() -> PublicPaneId {
     PublicPaneId::new(
@@ -154,6 +163,7 @@ async fn pane_selection_read_uses_endpoint_terminal_text() {
         pane_id,
         shepr_mux::pane::PaneRuntime::test_with_scrollback_bytes(20, 5, 1000, b"hello world"),
     );
+    let screen_generation = displayed_generation(&app, pane_id);
 
     let runtime = app
         .terminal_runtimes
@@ -161,6 +171,7 @@ async fn pane_selection_read_uses_endpoint_terminal_text() {
         .expect("test precondition");
     runtime.test_process_pty_bytes(b"\r\nagent is still working");
     let params = PaneSelectionReadParams {
+        screen_generation,
         pane_id: public_pane_id,
         anchor: PaneTextPoint {
             row: shepr_vt::AbsRow(0),
@@ -178,10 +189,66 @@ async fn pane_selection_read_uses_endpoint_terminal_text() {
     assert_eq!(
         handled.reply,
         EndpointReply::PaneSelection {
+            screen_generation,
             pane_id: public_pane_id,
             text: "hello".into(),
         }
     );
+}
+
+#[tokio::test]
+async fn queued_copy_reads_refuse_a_screen_round_trip() {
+    use shepr_term::copy_motion::CopyReadError;
+
+    let (mut app, pane_id) = app_with_test_workspace();
+    let id = app.state.ws(0).tree().root();
+    let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(20, 5, b"first");
+    let generation = runtime.read().scroll_metrics().expect("display").screen_generation;
+    runtime.test_process_pty_bytes(b"\x1b[?1049hother\x1b[?1049l");
+    let current = runtime.read().scroll_metrics().expect("new display").screen_generation;
+    assert_ne!(current, generation);
+    app.insert_test_runtime(id, runtime);
+
+    let cursor = PaneTextPoint::new(shepr_term::AbsRow(0), 0);
+    let params = PaneSelectionReadParams {
+        pane_id,
+        screen_generation: generation,
+        anchor: cursor,
+        cursor,
+    };
+    let replaced = EndpointError::CopyRead(CopyReadError::ScreenReplaced);
+    assert_eq!(app.pane_selection_text(&params), Err(replaced.clone()));
+    for motion in [
+        PaneCopyMotion::Line(PaneLineMotion::End),
+        PaneCopyMotion::Word(PaneWordMotion::NextEnd),
+        PaneCopyMotion::Paragraph(PaneParagraphMotion::Next),
+    ] {
+        let result = app.handle_pane_copy_motion(PaneCopyMotionParams {
+            pane_id,
+            screen_generation: generation,
+            cursor,
+            motion,
+        });
+        assert_eq!(result.expect_err("old motion").error, replaced);
+    }
+    let result = app.handle_pane_copy_search(&PaneCopySearchParams {
+        pane_id,
+        screen_generation: generation,
+        query: "first".into(),
+        direction: PaneCopySearchDirection::Forward,
+        cursor,
+        previous: None,
+    });
+    assert_eq!(result.expect_err("old search").error, replaced);
+    let handled = app.handle_pane_selection_read(PaneSelectionReadParams {
+        screen_generation: current,
+        ..params
+    }).expect("current selection");
+    assert_eq!(handled.reply, EndpointReply::PaneSelection {
+        pane_id,
+        screen_generation: current,
+        text: "f".into(),
+    });
 }
 
 #[tokio::test]
@@ -192,9 +259,11 @@ async fn copy_motion_uses_endpoint_terminal_word_semantics() {
         pane_id,
         shepr_mux::pane::PaneRuntime::test_with_scrollback_bytes(20, 5, 1000, b"hello world"),
     );
+    let screen_generation = displayed_generation(&app, pane_id);
 
     let handled = app
         .handle_pane_copy_motion(PaneCopyMotionParams {
+            screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
                 row: shepr_vt::AbsRow(0),
@@ -207,6 +276,7 @@ async fn copy_motion_uses_endpoint_terminal_word_semantics() {
     assert_eq!(
         handled.reply,
         EndpointReply::PaneCopyMotion {
+            screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
                 row: shepr_vt::AbsRow(0),
@@ -224,10 +294,12 @@ async fn line_motions_land_on_the_ends_of_the_row() {
         pane_id,
         shepr_mux::pane::PaneRuntime::test_with_scrollback_bytes(20, 5, 1000, b"  hello  "),
     );
+    let screen_generation = displayed_generation(&app, pane_id);
 
     for (motion, col) in [(PaneLineMotion::FirstNonBlank, 2), (PaneLineMotion::End, 6)] {
         let handled = app
             .handle_pane_copy_motion(PaneCopyMotionParams {
+                screen_generation,
                 pane_id: public_pane_id,
                 cursor: PaneTextPoint {
                     row: shepr_vt::AbsRow(0),
@@ -239,6 +311,7 @@ async fn line_motions_land_on_the_ends_of_the_row() {
         assert_eq!(
             handled.reply,
             EndpointReply::PaneCopyMotion {
+                screen_generation,
                 pane_id: public_pane_id,
                 cursor: PaneTextPoint {
                     row: shepr_vt::AbsRow(0),
@@ -263,14 +336,16 @@ async fn copy_motion_and_search_keep_their_line_across_eviction() {
         pane_id,
         shepr_mux::pane::PaneRuntime::test_with_scrollback_bytes(10, 3, 1, initial.as_bytes()),
     );
+    let screen_generation = displayed_generation(&app, pane_id);
     let search = |app: &mut App| {
         let handled = app
             .handle_pane_copy_search(&PaneCopySearchParams {
+                screen_generation,
                 pane_id: public_pane_id,
                 query: "001099".into(),
                 direction: PaneCopySearchDirection::Forward,
                 cursor: PaneTextPoint {
-                    row: shepr_vt::AbsRow(0),
+                    row: shepr_vt::AbsRow(1_098),
                     col: 0,
                 },
                 previous: None,
@@ -309,6 +384,7 @@ async fn copy_motion_and_search_keep_their_line_across_eviction() {
     assert_eq!(search(&mut app)[0].start, line);
     let handled = app
         .handle_pane_copy_motion(PaneCopyMotionParams {
+            screen_generation,
             pane_id: public_pane_id,
             cursor: line,
             motion: PaneCopyMotion::Word(PaneWordMotion::NextEnd),
@@ -317,6 +393,7 @@ async fn copy_motion_and_search_keep_their_line_across_eviction() {
     assert_eq!(
         handled.reply,
         EndpointReply::PaneCopyMotion {
+            screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
                 row: line.row,
@@ -327,6 +404,7 @@ async fn copy_motion_and_search_keep_their_line_across_eviction() {
 
     // A line motion on a row history has evicted is refused.
     let evicted = app.handle_pane_copy_motion(PaneCopyMotionParams {
+        screen_generation,
         pane_id: public_pane_id,
         cursor: PaneTextPoint {
             row: shepr_vt::AbsRow(0),
@@ -337,7 +415,7 @@ async fn copy_motion_and_search_keep_their_line_across_eviction() {
     let error = evicted.expect_err("an evicted row is refused");
     assert_eq!(
         error.error,
-        EndpointError::Unavailable("terminal row is unavailable".into())
+        EndpointError::CopyRead(shepr_term::copy_motion::CopyReadError::RowUnavailable)
     );
 }
 
@@ -349,8 +427,10 @@ async fn paragraph_motion_preserves_the_copy_cursor_column() {
         pane_id,
         shepr_mux::pane::PaneRuntime::test_with_scrollback_bytes(20, 5, 1000, b"one\r\n\r\nthree"),
     );
+    let screen_generation = displayed_generation(&app, pane_id);
     let handled = app
         .handle_pane_copy_motion(PaneCopyMotionParams {
+            screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
                 row: shepr_vt::AbsRow(0),
@@ -362,6 +442,7 @@ async fn paragraph_motion_preserves_the_copy_cursor_column() {
     assert_eq!(
         handled.reply,
         EndpointReply::PaneCopyMotion {
+            screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
                 row: shepr_vt::AbsRow(1),
@@ -379,9 +460,11 @@ async fn copy_search_uses_endpoint_terminal_matches_and_wraps() {
         pane_id,
         shepr_mux::pane::PaneRuntime::test_with_scrollback_bytes(20, 5, 1000, b"alpha beta alpha"),
     );
+    let screen_generation = displayed_generation(&app, pane_id);
 
     let handled = app
         .handle_pane_copy_search(&PaneCopySearchParams {
+            screen_generation,
             pane_id: public_pane_id,
             query: "alpha".into(),
             direction: PaneCopySearchDirection::Forward,
@@ -393,7 +476,7 @@ async fn copy_search_uses_endpoint_terminal_matches_and_wraps() {
         })
         .expect("the search runs");
 
-    let EndpointReply::PaneCopySearch { pane_id, search } = handled.reply else {
+    let EndpointReply::PaneCopySearch { pane_id, search, .. } = handled.reply else {
         panic!("expected copy search");
     };
     assert_eq!(pane_id, public_pane_id);
@@ -433,8 +516,10 @@ async fn copy_search_bounds_returned_matches_but_keeps_exact_total() {
         pane_id,
         shepr_mux::pane::PaneRuntime::test_with_scrollback_bytes(200, 20, 4000, text.as_bytes()),
     );
+    let screen_generation = displayed_generation(&app, pane_id);
     let handled = app
         .handle_pane_copy_search(&PaneCopySearchParams {
+            screen_generation,
             pane_id: public_pane_id,
             query: "a".into(),
             direction: PaneCopySearchDirection::Forward,

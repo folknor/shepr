@@ -236,7 +236,7 @@ impl Rows {
             for row in &block.table {
                 widths.resize(widths.len().max(row.len()), 0);
                 for (width, cell) in widths.iter_mut().zip(row) {
-                    *width = (*width).max(rendered_text_width(&cell.body));
+                    *width = (*width).max(cell_width(cell));
                 }
             }
             let align =
@@ -260,7 +260,7 @@ impl Rows {
                     );
                     if align && j + 1 < row.len() {
                         self.push(
-                            &" ".repeat(widths[j] - rendered_text_width(&cell.body)),
+                            &" ".repeat(widths[j] - cell_width(cell)),
                             body,
                         );
                     }
@@ -270,8 +270,7 @@ impl Rows {
     }
 
     fn rich(&mut self, text: &shepr_chat::Text, base: Style, p: &Palette) {
-        let mut links = text.links.iter().peekable();
-        for (range, flags, target) in text.spans() {
+        for (run, flags, linked, suffix) in text.expanded() {
             let mut style = base;
             if flags.bold {
                 style = style.add_modifier(Modifier::BOLD);
@@ -285,15 +284,32 @@ impl Rows {
             if flags.code {
                 style = style.fg(p.green);
             }
-            if target.is_some() {
+            if linked {
                 style = style.fg(p.accent).add_modifier(Modifier::UNDERLINED);
             }
-            self.push(&text.body[range.clone()], style);
-            if let Some((label, link)) = links.next_if(|(r, _)| r.end == range.end)
-                && text.body[label.clone()] != link.target
-            {
-                self.push(&format!(" ({})", link.target), base.fg(p.subtext0));
+            self.push(run, style);
+            if let Some(suffix) = suffix {
+                self.push(&suffix, base.fg(p.subtext0));
             }
         }
+    }
+}
+
+fn cell_width(cell: &shepr_chat::Text) -> usize {
+    cell.expanded()
+        .map(|(run, _, _, suffix)| {
+            rendered_text_width(run) + suffix.as_deref().map_or(0, rendered_text_width)
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_includes_destination_after_styled_label() {
+        let answer = shepr_chat::parse("| A | B |\n|---|---|\n| [a**b**](https://example.org) | c |");
+        assert_eq!(cell_width(&answer.blocks[0].table[1][0]), "ab (https://example.org)".len());
     }
 }

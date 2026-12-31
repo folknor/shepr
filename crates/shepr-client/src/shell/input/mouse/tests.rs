@@ -683,6 +683,7 @@ fn word_row_reply(
             &crate::tests::test_boot_id("boot-1"),
             id,
             Ok(EndpointReply::PaneSelection {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 text: text.into(),
             }),
@@ -1356,8 +1357,22 @@ fn pane_content_updates_preserve_live_ranges_until_geometry_or_screen_changes() 
         )
     );
 
+    // Even when both visible frames are alternate, an intervening swap
+    // invalidates the retained range.
+    let mut returned = surface_at(5, 6, true);
+    returned.panes[0].scroll = returned.panes[0].scroll.map(|s| s.on_screen(2));
+    state.receive_pane_surface_from(
+        returned,
+        state
+            .endpoints
+            .active
+            .generation()
+            .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST),
+    );
+    assert!(state.mouse_selection.selection.is_none());
+
     for (surface_revision, content_revision, width, alternate_screen_active) in
-        [(5, 6, 4, false), (6, 8, 3, false)]
+        [(6, 8, 4, false), (7, 10, 3, false)]
     {
         state.mouse_selection.selection = Some(shepr_term::selection::Selection::anchor(
             test_pane_id("w1:p1"),
@@ -2011,6 +2026,7 @@ fn client_mouse_selection_highlights_and_copies_through_endpoint_extraction() {
             &crate::tests::test_boot_id("boot-1"),
             &request_id,
             Ok(EndpointReply::PaneSelection {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 text: "LIV".into(),
             }),
@@ -2148,6 +2164,7 @@ fn retained_mouse_selection_survives_output_and_copies_without_terminal_input() 
             &crate::tests::test_boot_id("boot-1"),
             &request_id,
             Ok(EndpointReply::PaneSelection {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 text: "yIV".into(),
             }),

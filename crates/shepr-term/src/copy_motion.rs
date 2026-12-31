@@ -4,6 +4,24 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Why a live copy read could not resolve its displayed coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyReadError {
+    ScreenReplaced,
+    RowUnavailable,
+    Unreadable,
+}
+
+impl std::fmt::Display for CopyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ScreenReplaced => "terminal screen was replaced",
+            Self::RowUnavailable => "terminal row is unavailable",
+            Self::Unreadable => "terminal could not be read",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchDirection {
     Forward,

@@ -364,7 +364,7 @@ async fn poll(
     out.summary = Some(conversation);
     if let Some((id, before, draft_only)) = next {
         while after < before {
-            let until = (after + 8192).min(before);
+            let until = shepr_api::schema::master::turn_end(after, before);
             let ResponseResult::MasterTurns { rows } = route
                 .request(Command::Turns {
                     id: id.clone(),
@@ -743,7 +743,7 @@ impl Master {
         self.send_at(None);
     }
 
-    fn prepare(&self, speech: Option<usize>) -> Result<Option<bool>, &'static str> {
+    fn prepare(&self, speech: Option<usize>) -> Result<Option<bool>, String> {
         let chat = &self.chat;
         if chat.summary.is_none()
             || (speech.is_none() && !chat.latest())
@@ -752,24 +752,24 @@ impl Master {
             || chat.draft.trim().is_empty()
             || !self.error.is_empty()
         {
-            return Err("");
+            return Err(String::new());
         }
         if chat.state() == State::Blocked {
             let approve = shepr_api::schema::master::decision(&chat.draft)
                 .ok_or("Answer yes, ja, no or nei.")?;
             if chat.decision_revision != Some(chat.end) {
-                return Err("The proposal changed. Clear the draft and answer again.");
+                return Err("The proposal changed. Clear the draft and answer again.".into());
             }
             if !self.open || !chat.latest() || chat.painted_approval.get() != Some(chat.end) {
-                return Err("Review the final page before answering.");
+                return Err("Review the final page before answering.".into());
             }
             return Ok(Some(approve));
         }
         if self.runtime.held.is_some() {
-            return Err("Choose a session for the waiting message first.");
+            return Err("Choose a session for the waiting message first.".into());
         }
         if chat.draft.len() > shepr_api::MAX_MASTER_ORDER_BYTES {
-            return Err("Shorten the message to 16384 bytes");
+            return Err(shepr_api::schema::master::order_warning());
         }
         Ok(None)
     }
@@ -779,7 +779,7 @@ impl Master {
             Ok(decision) => decision,
             Err(reason) => {
                 if !reason.is_empty() {
-                    self.chat.warning = reason.into();
+                    self.chat.warning = reason;
                 }
                 return false;
             }
@@ -1067,7 +1067,7 @@ mod tests {
         m.commit("ja");
         assert_eq!(
             m.prepare(None),
-            Err("Review the final page before answering.")
+            Err("Review the final page before answering.".into())
         );
         m.chat.painted_approval.set(Some(0));
         assert_eq!(m.prepare(None), Ok(Some(true)));
@@ -1406,7 +1406,9 @@ mod tests {
         m.chat.decision_revision = Some(1);
         assert!(m.prepare(None).is_err());
         m.chat.summary.as_mut().expect("summary").state = State::Idle;
-        m.chat.draft = "x".repeat(16385);
+        m.chat.draft = "é".repeat(shepr_api::MAX_MASTER_ORDER_BYTES / 2);
+        assert_eq!(m.prepare(None), Ok(None));
+        m.chat.draft.push('x');
         assert!(m.prepare(None).is_err());
     }
 

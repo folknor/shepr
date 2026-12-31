@@ -45,18 +45,21 @@ pub(super) struct PaneSurfaceMetadata {
 impl PaneSurfaceMetadata {
     fn from_runtime(
         runtime: &shepr_mux::pane::PaneRuntime,
-        before: Option<shepr_mux::pane::ContentRevision>,
+        revision: shepr_mux::pane::ContentRevision,
+        scroll: shepr_mux::pane::ScrollMetrics,
+        alternate_screen_active: bool,
     ) -> Self {
         let read = runtime.read();
         Self {
             content_revision: shepr_mux::pane::PaneRuntime::surface_content_revision(
-                before,
+                Some(revision),
                 read.content_revision(),
             ),
-            scroll: read.scroll_metrics(),
+            // A later read can already name a replacement screen.
+            scroll: Some(scroll),
             mouse_reporting: read.mouse_reporting_enabled(),
             pixel_mouse: read.pixel_mouse(),
-            alternate_screen_active: read.alternate_screen_active(),
+            alternate_screen_active,
         }
     }
 
@@ -115,7 +118,7 @@ pub(super) fn render_pane_surface(
     // and from which synchronized-output epoch and content revision. A pane
     // held back by a synchronized update or an unreadable core defers the
     // whole surface; there is no separate check before drawing.
-    let mut content_revisions_before = std::collections::HashMap::new();
+    let mut drawn = std::collections::HashMap::new();
     for (pane_id, draw) in draws {
         match draw {
             shepr_mux::pane::PaneDraw::Unreadable => return Err(SurfaceRenderDeferred::Poisoned),
@@ -123,8 +126,19 @@ pub(super) fn render_pane_surface(
             shepr_mux::pane::PaneDraw::Drawn {
                 sync_epoch,
                 content_revision,
+                scroll,
+                alternate_screen_active,
             } => {
-                content_revisions_before.insert(pane_id, (sync_epoch, Some(content_revision)));
+                let Some(runtime) = app.pane_runtime(pane_id) else {
+                    return Err(SurfaceRenderDeferred::Changed);
+                };
+                let metadata = PaneSurfaceMetadata::from_runtime(
+                    runtime,
+                    content_revision,
+                    scroll,
+                    alternate_screen_active,
+                );
+                drawn.insert(pane_id, (sync_epoch, metadata));
             }
         }
     }
@@ -137,15 +151,9 @@ pub(super) fn render_pane_surface(
                 continue;
             };
             let pane_id = shepr_protocol::PublicPaneId::new(&workspace_id, record.number());
-            let runtime = app.pane_runtime(pane.id);
-            let metadata = runtime.map_or_else(PaneSurfaceMetadata::default, |runtime| {
-                PaneSurfaceMetadata::from_runtime(
-                    runtime,
-                    content_revisions_before
-                        .get(&pane.id)
-                        .and_then(|&(_, before)| before),
-                )
-            });
+            let metadata = drawn
+                .get(&pane.id)
+                .map_or_default(|&(_, metadata)| metadata);
             let mut surface_pane = shepr_protocol::PaneSurfacePane {
                 pane_id,
                 content_revision: shepr_protocol::ContentRevision::default(),
@@ -193,7 +201,7 @@ pub(super) fn render_pane_surface(
         if target.workspace(view.state).is_none() {
             return Err(SurfaceRenderDeferred::Changed);
         }
-        for (&pane_id, &(epoch, _)) in &content_revisions_before {
+        for (&pane_id, &(epoch, _)) in &drawn {
             if let Some(runtime) = app.pane_runtime(pane_id) {
                 match runtime.read().synchronized_output_state() {
                     SyncState::Poisoned => return Err(SurfaceRenderDeferred::Poisoned),

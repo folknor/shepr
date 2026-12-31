@@ -17,6 +17,8 @@ pub struct ScrollMetricsFields {
     pub max_offset_from_bottom: usize,
     pub viewport_rows: usize,
     pub history_origin: AbsRow,
+    /// Names the row space of this viewport, including after a switch back.
+    pub screen_generation: u64,
 }
 
 impl std::ops::Deref for ScrollMetrics {
@@ -54,16 +56,20 @@ impl ScrollMetrics {
             max_offset_from_bottom,
             viewport_rows,
             history_origin,
+            screen_generation: 0,
         })
     }
 
-    pub fn with_offset(self, offset_from_bottom: usize) -> Self {
-        Self::new(
-            offset_from_bottom,
-            self.max_offset_from_bottom,
-            self.viewport_rows,
-            self.history_origin,
-        )
+    /// Bind the viewport to its terminal. Unbound geometry uses zero,
+    /// which no live screen starts with.
+    pub fn on_screen(mut self, generation: u64) -> Self {
+        self.0.screen_generation = generation;
+        self
+    }
+
+    pub fn with_offset(mut self, offset_from_bottom: usize) -> Self {
+        self.0.offset_from_bottom = offset_from_bottom.min(self.max_offset_from_bottom);
+        self
     }
 
     /// Retained-buffer row at the top, counted from the oldest retained row.

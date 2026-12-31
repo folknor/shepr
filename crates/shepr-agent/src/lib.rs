@@ -411,7 +411,7 @@ pub const AGENTS: [AgentDescriptor; 23] = [
     },
     AgentDescriptor {
         agent: Agent::Claude,
-        config_dir_override: Some(shepr_core::env::EnvVar::ClaudeConfigDir),
+        config_dir_override: Some(shepr_core::env::ConfigRoot::Claude.variable()),
         session_markers: &[
             shepr_core::env::ChildEnv::ClaudeCode,
             shepr_core::env::ChildEnv::ClaudeCodeChildSession,
@@ -431,7 +431,7 @@ pub const AGENTS: [AgentDescriptor; 23] = [
     },
     AgentDescriptor {
         agent: Agent::Codex,
-        config_dir_override: Some(shepr_core::env::EnvVar::CodexHome),
+        config_dir_override: Some(shepr_core::env::ConfigRoot::Codex.variable()),
         session_markers: &[shepr_core::env::ChildEnv::CodexThreadId],
         label: "codex",
         aliases: &[],

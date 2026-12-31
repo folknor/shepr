@@ -100,7 +100,7 @@ impl super::HeadlessServer {
     }
 
     pub(super) fn reject_api_request_for_shutdown(&self, msg: &shepr_api::ApiRequestMessage) {
-        let error = self.lifecycle.shutdown_error();
+        let error = self.lifecycle.shutdown_error().refused();
         let request_id = msg.request.id.clone();
         let method = msg.request.method.traits().name;
         let response = Err(error);

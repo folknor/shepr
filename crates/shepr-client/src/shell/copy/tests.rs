@@ -144,6 +144,7 @@ fn a_search_without_a_stable_history_origin_shows_an_unknown_count() {
         end: shepr_term::Point::new(shepr_term::AbsRow(10), 5),
     };
     let reply = EndpointReply::PaneCopySearch {
+        screen_generation: 0,
         pane_id: test_pane_id("w1:p1"),
         search: shepr_protocol::command::PaneCopySearch {
             history_origin: None,
@@ -258,6 +259,7 @@ fn answer_motion_in_place(state: &mut ClientShellState, id: &shepr_protocol::Req
         state,
         id,
         Ok(EndpointReply::PaneCopyMotion {
+            screen_generation: 0,
             pane_id: test_pane_id("w1:p1"),
             cursor,
         }),
@@ -1045,7 +1047,7 @@ fn empty_keyboard_anchor_keeps_search_fallback_revision_guard() {
 
 #[test]
 fn keyboard_selection_does_not_return_after_resize_or_screen_switch() {
-    for screen_switch in [false, true] {
+    for change in ["switch", "round trip", "resize"] {
         let mut state =
             ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
         state.set_snapshot(Box::new(snapshot()));
@@ -1073,10 +1075,11 @@ fn keyboard_selection_does_not_return_after_resize_or_screen_switch() {
             .checked_next()
             .expect("test precondition");
         pane_surface.panes[0].content_revision.advance();
-        if screen_switch {
-            pane_surface.panes[0].alternate_screen_active = true;
-        } else {
-            pane_surface.panes[0].content_rect.width -= 1;
+        let pane = &mut pane_surface.panes[0];
+        match change {
+            "switch" => pane.alternate_screen_active = true,
+            "round trip" => pane.scroll = pane.scroll.map(|s| s.on_screen(2)),
+            _ => pane.content_rect.width -= 1,
         }
         state.receive_pane_surface_from(
             pane_surface,
@@ -1114,7 +1117,7 @@ fn keyboard_copy_mode_content_motion_is_endpoint_backed() {
         0,
         2,
         shepr_term::AbsRow(0),
-    ));
+    ).on_screen(9));
     state.receive_pane_surface_from(
         pane_surface,
         state
@@ -1138,7 +1141,7 @@ fn keyboard_copy_mode_content_motion_is_endpoint_backed() {
     assert!(matches!(
         &request.command,
         EndpointCommand::PaneCopyMotion(params)
-            if params.cursor == origin
+            if params.screen_generation == 9 && params.cursor == origin
                 && params.motion
                     == shepr_protocol::command::PaneCopyMotion::Word(
                         shepr_protocol::command::PaneWordMotion::NextStart,
@@ -1149,6 +1152,7 @@ fn keyboard_copy_mode_content_motion_is_endpoint_backed() {
             &crate::tests::test_boot_id("boot-1"),
             &request_id,
             Ok(EndpointReply::PaneCopyMotion {
+                screen_generation: 9,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 cursor: shepr_protocol::command::PaneTextPoint {
                     row: origin.row,
@@ -1209,6 +1213,7 @@ fn keys_after_an_exit_key_reach_the_pane_once_an_in_flight_copy_motion_replays()
         &crate::tests::test_boot_id("boot-1"),
         &request_id,
         Ok(EndpointReply::PaneCopyMotion {
+            screen_generation: 0,
             pane_id: shepr_test_fixtures::id("w1:p1"),
             cursor: shepr_protocol::command::PaneTextPoint {
                 row: origin.row,
@@ -1832,6 +1837,7 @@ fn rapid_copy_motions_are_chained_from_the_previous_result() {
             &crate::tests::test_boot_id("boot-1"),
             &first_id,
             Ok(EndpointReply::PaneCopyMotion {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 cursor: intermediate,
             }),
@@ -1896,6 +1902,7 @@ fn copy_prefix_and_detach_act_after_an_in_flight_copy_operation_replays() {
         &crate::tests::test_boot_id("boot-1"),
         &motion_id,
         Ok(EndpointReply::PaneCopyMotion {
+            screen_generation: 0,
             pane_id: shepr_test_fixtures::id("w1:p1"),
             cursor: origin,
         }),
@@ -1951,6 +1958,7 @@ fn copy_mode_exit_keys_act_after_earlier_queued_input() {
             &crate::tests::test_boot_id("boot-1"),
             &motion_id,
             Ok(EndpointReply::PaneCopyMotion {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 cursor: origin,
             }),
@@ -2024,6 +2032,7 @@ fn an_interrupt_key_leaves_copy_mode_behind_a_full_queue_and_the_late_reply_is_i
             &crate::tests::test_boot_id("boot-1"),
             &motion_id,
             Ok(EndpointReply::PaneCopyMotion {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 cursor: shepr_protocol::command::PaneTextPoint {
                     row: origin.row,
@@ -2426,6 +2435,7 @@ fn copy_waits_for_endpoint_motion_before_copying_selection() {
             &crate::tests::test_boot_id("boot-1"),
             &motion_id,
             Ok(EndpointReply::PaneCopyMotion {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 cursor: target,
             }),
@@ -2613,6 +2623,7 @@ fn word_selection_result_survives_focus_snapshot_lag() {
             &crate::tests::test_boot_id("boot-1"),
             &request_id,
             Ok(EndpointReply::PaneSelection {
+                screen_generation: 0,
                 pane_id: shepr_test_fixtures::id("w1:p1"),
                 text: "hello world".into(),
             }),
@@ -2770,6 +2781,7 @@ fn a_replayed_motion_the_endpoint_refuses_leaves_nothing_in_flight() {
         &crate::tests::test_boot_id("boot-1"),
         &id,
         Ok(EndpointReply::PaneCopyMotion {
+            screen_generation: 0,
             pane_id: test_pane_id("w1:p1"),
             cursor,
         }),
@@ -2908,6 +2920,7 @@ fn a_copy_answer_after_the_pipeline_was_reset_is_ignored() {
         &mut s,
         &id,
         Ok(EndpointReply::PaneCopyMotion {
+            screen_generation: 0,
             pane_id: test_pane_id("w1:p1"),
             cursor: shepr_protocol::command::PaneTextPoint {
                 row: shepr_term::AbsRow(0),
@@ -2919,51 +2932,58 @@ fn a_copy_answer_after_the_pipeline_was_reset_is_ignored() {
     assert_eq!(s.copy.as_ref().expect("copy").cursor, before);
 }
 #[test]
-fn an_in_flight_search_answered_after_a_resize_finishes_without_applying() {
-    let mut s = copy_shell();
-    let id = copy_search(&mut s);
-    s.handle_input_bytes(b"l");
-    assert!(s.copy_in_flight());
-    assert!(!s.copy_keys_empty());
+fn a_search_answered_after_resize_or_screen_replacement_finishes_without_applying() {
+    for round_trip in [false, true] {
+        let mut s = copy_shell();
+        let id = copy_search(&mut s);
+        s.handle_input_bytes(b"l");
+        assert!(s.copy_in_flight());
+        assert!(!s.copy_keys_empty());
 
-    let mut resized = surface();
-    resized.surface_revision = resized
-        .surface_revision
-        .checked_next()
-        .expect("test precondition");
-    resized.panes[0].content_revision.advance();
-    resized.panes[0].content_rect.width -= 1;
-    s.receive_pane_surface_from(
-        resized,
-        s.endpoints
-            .active
-            .generation()
-            .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST),
-    );
-    let found = shepr_protocol::command::PaneTextRange {
-        start: shepr_protocol::command::PaneTextPoint {
-            row: shepr_term::AbsRow(0),
-            col: 5,
-        },
-        end: shepr_protocol::command::PaneTextPoint {
-            row: shepr_term::AbsRow(0),
-            col: 8,
-        },
-    };
-    assert_ne!(s.copy.as_ref().expect("copy").cursor, found.start);
+        let mut resized = surface();
+        resized.surface_revision = resized
+            .surface_revision
+            .checked_next()
+            .expect("test precondition");
+        resized.panes[0].content_revision.advance();
+        if round_trip {
+            let scroll = s.copy.as_ref().expect("copy").scroll;
+            resized.panes[0].scroll = Some(scroll.on_screen(2));
+        } else {
+            resized.panes[0].content_rect.width -= 1;
+        }
+        s.receive_pane_surface_from(
+            resized,
+            s.endpoints
+                .active
+                .generation()
+                .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST),
+        );
+        let found = shepr_protocol::command::PaneTextRange {
+            start: shepr_protocol::command::PaneTextPoint {
+                row: shepr_term::AbsRow(0),
+                col: 5,
+            },
+            end: shepr_protocol::command::PaneTextPoint {
+                row: shepr_term::AbsRow(0),
+                col: 8,
+            },
+        };
+        assert_ne!(s.copy.as_ref().expect("copy").cursor, found.start);
 
-    answer(&mut s, &id, Ok(copy_search_result(vec![found], Some(0))));
+        answer(&mut s, &id, Ok(copy_search_result(vec![found], Some(0))));
 
-    let session = s.copy.as_ref().expect("copy");
-    assert!(
-        session
-            .search
-            .as_ref()
-            .is_none_or(|search| search.results.matches.is_empty())
-    );
-    assert_ne!(session.cursor, found.start);
-    assert!(!s.copy_in_flight());
-    assert!(s.copy_keys_empty());
+        let session = s.copy.as_ref().expect("copy");
+        assert!(
+            session
+                .search
+                .as_ref()
+                .is_none_or(|search| search.results.matches.is_empty())
+        );
+        assert_ne!(session.cursor, found.start);
+        assert!(!s.copy_in_flight());
+        assert!(s.copy_keys_empty());
+    }
 }
 
 #[test]
@@ -2995,6 +3015,7 @@ fn queued_paste_reaches_the_pane_between_exit_and_enter() {
         &crate::tests::test_boot_id("boot-1"),
         &motion,
         Ok(EndpointReply::PaneCopyMotion {
+            screen_generation: 0,
             pane_id: test_pane_id("w1:p1"),
             cursor,
         }),
@@ -3074,6 +3095,7 @@ fn stale_motion_after_resize_or_screen_switch_replays_the_next_key() {
             &mut state,
             &id,
             Ok(EndpointReply::PaneCopyMotion {
+                screen_generation: 0,
                 pane_id: test_pane_id("w1:p1"),
                 cursor: shepr_protocol::command::PaneTextPoint { col: 5, ..origin },
             }),

@@ -498,50 +498,59 @@ impl PaneTerminal {
         Some(terminal_scroll_metrics(&core.terminal))
     }
 
-    /// Search the screen active at the first lock hold. Primary history
-    /// can scroll between chunks. A replacement invalidates even matches
-    /// already collected, while an unreadable core ends the scan early.
+    /// Every hold, including the first, must still describe the displayed
+    /// screen. A swap back has the same active screen but different rows.
+    fn copy_core(
+        &self,
+        generation: u64,
+    ) -> Result<std::sync::MutexGuard<'_, PaneTerminalCore>, TerminalCopyMotionError> {
+        let core = self.core.lock().map_err(|_| TerminalCopyMotionError::Unreadable)?;
+        if core.terminal.screen_generation() != generation {
+            return Err(TerminalCopyMotionError::ScreenReplaced);
+        }
+        Ok(core)
+    }
+
     pub(crate) fn search_text_window(
         &self,
+        generation: u64,
         request: TerminalTextSearch<'_>,
-    ) -> TerminalSearchWindow {
-        self.search_with_yield(request, std::thread::yield_now)
+    ) -> Result<(TerminalSearchWindow, Option<AbsRow>), TerminalCopyMotionError> {
+        self.search_with_yield(generation, request, std::thread::yield_now)
     }
 
     pub(super) fn search_with_yield(
         &self,
+        generation: u64,
         request: TerminalTextSearch<'_>,
         mut between_chunks: impl FnMut(),
-    ) -> TerminalSearchWindow {
-        let Some(mut search) = TextSearch::new(request) else {
-            return TerminalSearchWindow::empty();
+    ) -> Result<(TerminalSearchWindow, Option<AbsRow>), TerminalCopyMotionError> {
+        // Compile the query outside the lock. Even an empty search must
+        // validate its coordinates before returning a successful reply.
+        let search = TextSearch::new(request);
+        let lock = || {
+            let core = self.copy_core(generation)?;
+            copy_row(&core.terminal, request.cursor.row)?;
+            if let Some(previous) = request.previous {
+                copy_row(&core.terminal, previous.start.row)?;
+                copy_row(&core.terminal, previous.end.row)?;
+            }
+            Ok::<_, TerminalCopyMotionError>(core)
         };
         let mut builder = TextBufferBuilder::new(true, false);
         let mut scratch = String::new();
-        let mut next = None;
-        let mut scan = None;
-        let mut complete = false;
-        loop {
-            let Ok(core) = self.core.lock() else {
-                break;
-            };
+        let mut core = lock()?;
+        let first_origin = core.terminal.history_origin();
+        let Some(mut search) = search else {
+            return Ok((TerminalSearchWindow::empty(), Some(first_origin)));
+        };
+        let mut row = first_origin;
+        let (cols, screen, stable_origin) = loop {
             let terminal = &core.terminal;
             let cols = terminal.cols();
             let screen = terminal.active_screen();
-            let total_rows = terminal.total_rows();
-            let generation = terminal.screen_generation();
-            let (_, _, initial) = *scan.get_or_insert((cols, screen, generation));
-            if initial != generation {
-                // Even a switch back to the same screen can replace every
-                // row. Discard old matches and any half-built logical line.
-                return TerminalSearchWindow {
-                    complete: false,
-                    ..TerminalSearchWindow::empty()
-                };
-            }
             let origin = terminal.history_origin();
-            let end = terminal.absolute_row_for_screen(ScreenRow(total_rows));
-            let mut row = next.unwrap_or(origin);
+            let end = terminal.absolute_row_for_screen(ScreenRow(terminal.total_rows()));
             if row < origin {
                 // Lines were evicted while the lock was released, possibly
                 // the start of the line being assembled.
@@ -550,39 +559,29 @@ impl PaneTerminal {
             }
             let chunk_end = end.min(row.saturating_add(SCAN_CHUNK_ROWS));
             while row < chunk_end {
-                let Some(y) = terminal.screen_row_for_absolute(row) else {
-                    break;
-                };
-                let Some(wrap) =
-                    terminal.visit_screen_row_text(y, &mut scratch, |col, wide, text| {
+                let y = copy_row(terminal, row)?;
+                let wrap = terminal
+                    .visit_screen_row_text(y, &mut scratch, |col, wide, text| {
                         builder.push_cell(row, col, wide, text);
                     })
-                else {
-                    break;
-                };
+                    .ok_or(TerminalCopyMotionError::Unreadable)?;
                 if builder.end_row(wrap.soft_wrapped) {
                     search.scan_line(&builder.line, cols, screen);
                 }
                 row = row.saturating_add(1);
             }
             drop(core);
-            if row < chunk_end {
-                break;
-            }
             if row >= end {
-                complete = true;
-                break;
+                // Eviction during the scan leaves the global count uncertified.
+                break (cols, screen, (first_origin == origin).then_some(origin));
             }
-            next = Some(row);
-            // Give the PTY reader waiting on the lock a chance to take it.
             between_chunks();
-        }
-        if let (Some(line), Some((cols, screen, _))) = (builder.trailing_line(), scan) {
+            core = lock()?;
+        };
+        if let Some(line) = builder.trailing_line() {
             search.scan_line(line, cols, screen);
         }
-        let mut window = search.finish();
-        window.complete = complete;
-        window
+        Ok((search.finish(), stable_origin))
     }
 
     pub(crate) fn negotiated_keyboard_protocol(&self) -> Option<shepr_term::key::KeyboardProtocol> {
@@ -753,12 +752,42 @@ impl PaneTerminal {
 
     pub(crate) fn extract_selection<P>(
         &self,
+        generation: u64,
         selection: &shepr_vt::selection::Selection<P>,
-    ) -> Option<String> {
-        self.core
-            .lock()
-            .ok()
-            .and_then(|mut core| terminal_extract_selection(&mut core, selection))
+    ) -> Result<String, TerminalCopyMotionError> {
+        let core = self.copy_core(generation)?;
+        terminal_extract_selection(&core.terminal, selection)
+    }
+
+    pub(crate) fn copy_motion(
+        &self,
+        generation: u64,
+        cursor: TerminalTextPoint,
+        motion: TerminalCopyMotion,
+    ) -> Result<TerminalTextPoint, TerminalCopyMotionError> {
+        let core = self.copy_core(generation)?;
+        let terminal = &core.terminal;
+        // No target within reach keeps the cursor. A lost cursor row is an error.
+        Ok(match motion {
+            TerminalCopyMotion::Line(motion) => {
+                let selection =
+                    shepr_vt::selection::Selection::line_range((), cursor.row, cursor.row);
+                let text = terminal_extract_selection(terminal, &selection)?;
+                let width = terminal.cols();
+                drop(core);
+                let col = match motion {
+                    TerminalLineMotion::End => shepr_term::width::last_character_col(&text),
+                    TerminalLineMotion::FirstNonBlank => shepr_term::width::first_non_blank_col(&text),
+                };
+                Point::new(cursor.row, col.unwrap_or(0).min(width.saturating_sub(1)))
+            }
+            TerminalCopyMotion::Word(motion) => {
+                word_motion_in(terminal, cursor, motion)?.unwrap_or(cursor)
+            }
+            TerminalCopyMotion::Paragraph(motion) => {
+                paragraph_motion_in(terminal, cursor, motion)?.unwrap_or(cursor)
+            }
+        })
     }
 
     /// Writes the visible screen into `area` of `frame`, cell by cell: typed
@@ -779,6 +808,8 @@ impl PaneTerminal {
             return PaneDraw::Deferred;
         };
         let drawn = PaneDraw::Drawn {
+            scroll: core.terminal.scrollbar(),
+            alternate_screen_active: core.terminal.active_screen() == shepr_vt::ActiveScreen::Alternate,
             sync_epoch,
             content_revision: core.content_revision,
         };
@@ -1077,6 +1108,7 @@ mod tests {
 
         assert!(poison_result.is_err());
         assert!(terminal.agent_detection_inputs().is_none());
+        assert!(matches!(terminal.copy_core(0), Err(TerminalCopyMotionError::Unreadable)));
     }
 
     #[test]

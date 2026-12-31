@@ -50,7 +50,7 @@ pub(super) fn setup_terminal(
     terminal_guard.restored = false;
     let mut output = output_writer.clone();
     host_modes.enter_screen(&mut output)?;
-    // Seed the blitter's numeric cursor-shape cache with the host's default.
+    // Seed the blitter's cursor-shape cache with the host's default.
     output.write_all(shepr_termio::host_term::modes::HOST_CURSOR_SHAPE_DEFAULT_SEQUENCE)?;
     output.flush()?;
     host_modes.set_keyboard_enhancement_flags(

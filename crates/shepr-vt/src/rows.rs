@@ -86,6 +86,12 @@ fn per_call_limit<T>(term: &Term<T>) -> usize {
 }
 
 impl RowOrigin {
+    pub(super) fn new() -> Self {
+        let mut rows = Self::default();
+        rows.replace_screen();
+        rows
+    }
+
     /// The absolute id of screen row 0 (the oldest retained line).
     pub(super) fn origin(&self) -> u64 {
         self.evicted
@@ -227,7 +233,12 @@ impl RowOrigin {
     }
 
     pub(super) fn replace_screen(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        // A pane can keep its public id across runtime replacement. Allocate
+        // across terminals in this server boot, including the initial screen.
+        // Only uniqueness matters. The terminal lock publishes the row space.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.generation = NEXT.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts every line of the primary screen as gone: RIS, and reflows

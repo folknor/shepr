@@ -3,7 +3,7 @@
 //! The phone records from Record to Stop or Cancel and never listens in the
 //! background. A lost recording never submits anything.
 use crate::limits;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use shepr_core::env;
 use shepr_voice::{Control, Language, Outcome, Progress, Voice};
@@ -199,7 +199,11 @@ impl Recording {
     }
 
     pub(crate) fn push(&mut self, frame: &[u8]) -> Result<(), Failure> {
-        let (id, sequence, samples) = decode(frame).map_err(|_| Failure::Gap)?;
+        let Packet {
+            id,
+            sequence,
+            samples,
+        } = decode(frame).map_err(|_| Failure::Gap)?;
         if self.id != id || self.sequence != sequence {
             return Err(Failure::Gap);
         }
@@ -209,8 +213,8 @@ impl Recording {
         Ok(())
     }
 
-    pub(crate) fn stop(&mut self, id: u32, count: u64) -> Result<(), Failure> {
-        if id != self.id || count != u64::from(self.sequence) {
+    pub(crate) fn stop(&mut self, id: u32, count: u32) -> Result<(), Failure> {
+        if id != self.id || count != self.sequence {
             return Err(Failure::Gap);
         }
         self.enqueue(Block::Stop)?;
@@ -219,20 +223,29 @@ impl Recording {
     }
 }
 
-fn decode(frame: &[u8]) -> Result<(u32, u32, Vec<f32>)> {
+struct Packet {
+    id: u32,
+    sequence: u32,
+    samples: Vec<f32>,
+}
+
+// Two little-endian words followed by one nonempty block of mono Q15.
+fn decode(frame: &[u8]) -> Result<Packet> {
+    let (header, payload) = frame.split_at_checked(8).context("missing PCM header")?;
+    let (samples, rest) = payload.as_chunks::<2>();
     ensure!(
-        (10..=limits::CHUNK).contains(&frame.len()) && frame.len().is_multiple_of(2),
+        rest.is_empty() && (1..=limits::PCM_SAMPLES).contains(&samples.len()),
         "invalid PCM chunk"
     );
-    let id = u32::from_le_bytes(frame[..4].try_into()?);
-    let sequence = u32::from_le_bytes(frame[4..8].try_into()?);
-    let samples = frame[8..]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.)
-        .collect();
-    Ok((id, sequence, samples))
+    let (id, sequence) = header.split_at(4);
+    Ok(Packet {
+        id: u32::from_le_bytes(id.try_into()?),
+        sequence: u32::from_le_bytes(sequence.try_into()?),
+        samples: samples
+            .iter()
+            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.)
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -299,6 +312,18 @@ mod tests {
         assert!(control.cancelled());
         assert!(matches!(rx.try_recv(), Ok(Block::Pcm(_))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn capture_golden_tail() {
+        // Same bytes as the synthetic worklet in scripts/web/browser.cjs.
+        let packet = decode(&[4, 3, 2, 1, 1, 0, 0, 0, 0, 128, 255, 127]).expect("tail");
+        assert_eq!(packet.id, 0x01020304);
+        assert_eq!(packet.sequence, 1);
+        assert_eq!(packet.samples, [-1.0, 32767.0 / 32768.0]);
+        assert!(decode(&[0; 8]).is_err());
+        assert!(decode(&[0; 8 + 2 * limits::PCM_SAMPLES]).is_ok());
+        assert!(decode(&[0; 10 + 2 * limits::PCM_SAMPLES]).is_err());
     }
 
     #[test]

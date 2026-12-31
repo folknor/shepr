@@ -154,9 +154,8 @@ pub struct PaneScrollParams {
 }
 
 /// A row is stable within a primary screen with history. On the alternate
-/// screen or without history it names a viewport position. Copy requests
-/// carry no screen generation, so a queued point can resolve on another
-/// screen before the client sees the switch.
+/// screen or without history it names a viewport position. All points in a
+/// copy request and its reply belong to the displayed screen generation.
 pub type PaneTextPoint = shepr_term::Point<shepr_term::AbsRow>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +166,7 @@ pub struct PaneTextRange {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneSelectionReadParams {
+    pub screen_generation: u64,
     pub pane_id: PublicPaneId,
     pub anchor: PaneTextPoint,
     pub cursor: PaneTextPoint,
@@ -182,6 +182,7 @@ pub use shepr_term::copy_motion::WordMotion as PaneWordMotion;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneCopyMotionParams {
+    pub screen_generation: u64,
     pub pane_id: PublicPaneId,
     pub cursor: PaneTextPoint,
     pub motion: PaneCopyMotion,
@@ -189,6 +190,7 @@ pub struct PaneCopyMotionParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneCopySearchParams {
+    pub screen_generation: u64,
     pub pane_id: PublicPaneId,
     pub query: String,
     pub direction: PaneCopySearchDirection,
@@ -664,14 +666,17 @@ pub enum EndpointReply {
         workspace: WorkspaceInfo,
     },
     PaneSelection {
+        screen_generation: u64,
         pane_id: PublicPaneId,
         text: String,
     },
     PaneCopyMotion {
+        screen_generation: u64,
         pane_id: PublicPaneId,
         cursor: PaneTextPoint,
     },
     PaneCopySearch {
+        screen_generation: u64,
         pane_id: PublicPaneId,
         search: PaneCopySearch,
     },
@@ -686,6 +691,7 @@ pub enum EndpointReply {
 /// Why an [`EndpointCommand`] failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndpointError {
+    CopyRead(shepr_term::copy_motion::CopyReadError),
     WorkspaceGone(WorkspaceId),
     PaneGone(PublicPaneId),
     SplitGone,
@@ -708,6 +714,7 @@ pub enum EndpointError {
 impl std::fmt::Display for EndpointError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CopyRead(error) => write!(f, "{error}"),
             Self::InvalidArgument(message)
             | Self::Busy(message)
             | Self::ResourceFailure(message)
@@ -748,9 +755,9 @@ macro_rules! endpoint_reply_payloads {
 }
 endpoint_reply_payloads! {
     PaneInfoReply => PaneInfo { pane: Box<PaneInfo> };
-    PaneSelectionReply => PaneSelection { pane_id: PublicPaneId, text: String };
-    PaneCopyMotionReply => PaneCopyMotion { pane_id: PublicPaneId, cursor: PaneTextPoint };
-    PaneCopySearchReply => PaneCopySearch { pane_id: PublicPaneId, search: PaneCopySearch };
+    PaneSelectionReply => PaneSelection { screen_generation: u64, pane_id: PublicPaneId, text: String };
+    PaneCopyMotionReply => PaneCopyMotion { screen_generation: u64, pane_id: PublicPaneId, cursor: PaneTextPoint };
+    PaneCopySearchReply => PaneCopySearch { screen_generation: u64, pane_id: PublicPaneId, search: PaneCopySearch };
 }
 
 impl CommandKind {
@@ -822,6 +829,7 @@ mod reply_contract_tests {
     #[test]
     fn command_contract_checks_even_acknowledgement_only_work() {
         let selection = EndpointReply::PaneSelection {
+            screen_generation: 7,
             pane_id: "w1:p1".parse().expect("pane id"),
             text: String::new(),
         };
@@ -835,11 +843,13 @@ mod reply_contract_tests {
     fn selection_payload_preserves_its_pane_identity() {
         let pane_id = "w9:p2".parse().expect("valid pane id");
         let payload = PaneSelectionReply::try_from(EndpointReply::PaneSelection {
+            screen_generation: 7,
             pane_id,
             text: "selected".into(),
         })
         .expect("selection payload");
         assert_eq!(payload.pane_id, pane_id);
+        assert_eq!(payload.screen_generation, 7);
         assert_eq!(payload.text, "selected");
     }
 }

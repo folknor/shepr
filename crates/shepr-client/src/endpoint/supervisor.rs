@@ -274,7 +274,10 @@ impl EndpointSupervisors {
             last_generation: Self::initial_local_generation(),
             shutdown: Arc::new(AtomicBool::new(false)),
         };
-        for connector in connectors {
+        for mut connector in connectors {
+            // The target moves into a detached worker in Phase::InFlight.
+            // Its SSH children must still observe this supervisor's drop.
+            connector.set_shutdown(Arc::clone(&supervisors.shutdown));
             let connector = Box::new(connector);
             if let Some(error) = connector.launch_fatal_setup_error() {
                 return Err(error);
@@ -847,6 +850,25 @@ mod tests {
             supervisors.begin_for_test(&id, generation(4), retry),
             ConnectTarget::Ssh(_)
         ));
+    }
+
+    #[test]
+    fn shutdown_cancels_a_restart_already_handed_to_the_worker() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let now = Instant::now();
+        let id = ClientEndpointId::Ssh(machine().label);
+        let mut supervisors = supervisors_for(&env, &[machine()], now);
+        let mode = ConnectMode::Restart(shepr_launch::RestartBoot::fixture());
+        assert!(supervisors.request(&id, mode, now));
+        let ConnectTarget::Ssh(mut connector) = supervisors.begin_for_test(&id, generation(2), now)
+        else {
+            panic!("expected SSH worker");
+        };
+        drop(supervisors);
+        let error = connector
+            .connect::<()>(now + RESTART_ATTEMPT_BUDGET, mode, |_| panic!("cancelled"))
+            .expect_err("shutdown precedes even transport setup");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[tokio::test]

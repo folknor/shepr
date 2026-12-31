@@ -343,9 +343,10 @@ fn screen_state(
 pub(super) fn foreground_agent(
     runtime: &shepr_mux::pane::PaneRuntime,
 ) -> Option<shepr_agent::Agent> {
-    let group = shepr_platform::foreground_process_group_id(runtime.child_pid()?)?;
-    let job = shepr_platform::foreground_group_leader_job(group)?;
-    shepr_detect::identify_agent_in_job(&job).map(|(agent, _)| agent)
+    // Use the detector's comm rule alone. Resolving a wrapper's argv could
+    // wait on a mount, and cached ownership can outlive a foreground change.
+    let comm = shepr_platform::foreground_leader_comm(runtime.child_pid()?)?;
+    shepr_agent::parse_agent_label(&comm)
 }
 
 pub(super) fn check_interrupt(
@@ -424,6 +425,7 @@ pub(super) fn interrupt(
 /// recognised foreground agent that is idle or queues input, with an empty
 /// prompt and nothing blocking it. Any doubt means paste alone.
 pub(super) fn dictate(
+    foreground: impl FnOnce(&shepr_mux::pane::PaneRuntime) -> Option<shepr_agent::Agent>,
     runtime: &shepr_mux::pane::PaneRuntime,
     text: &str,
     agent: Option<shepr_agent::Agent>,
@@ -441,15 +443,13 @@ pub(super) fn dictate(
         if !matches!(state, AgentState::Idle | AgentState::Working) {
             return false;
         }
-        // A shell can already be back before the next detection tick.
-        if foreground_agent(runtime) != Some(agent) {
-            return false;
-        }
         let Ok(input) = runtime.read().agent_detection_inputs() else {
             return false;
         };
-        empty_agent_prompt(runtime.read(), revision, agent, &input.screen_text)
-            && screen_state(agent, &input) != shepr_agent::AgentState::Blocked
+        screen_state(agent, &input) != AgentState::Blocked
+            && empty_agent_prompt(runtime.read(), revision, agent, &input.screen_text)
+            // A shell can already be back before the next detection tick.
+            && foreground(runtime) == Some(agent)
     });
     if let Err(e) = runtime.try_send_dictation(text, revision.filter(|_| submit)) {
         failures.record(send_error(&e, InputKind::Paste));
@@ -889,6 +889,42 @@ mod tests {
     }
 
     #[test]
+    fn dictation_requires_a_fresh_leader_match_on_the_same_empty_prompt() {
+        use shepr_agent::{Agent, AgentState};
+        let rule = "\u{2500}".repeat(30);
+        let screen = format!("{rule}\r\n\u{276f}\u{a0}\r\n{rule}\x1b[2;3H");
+        for (leader, redraw, expected) in [
+            (None, false, "hello"),
+            (Some(Agent::Codex), false, "hello"),
+            (Some(Agent::Claude), true, "hello"),
+            (Some(Agent::Claude), false, "hello\r"),
+        ] {
+            let (runtime, mut rx) =
+                shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
+                    40, 6, 0, screen.as_bytes(), 1,
+                );
+            dictate(
+                |pane| {
+                    if redraw {
+                        pane.test_process_pty_bytes(b"x");
+                    }
+                    leader
+                },
+                &runtime,
+                "hello",
+                Some(Agent::Claude),
+                AgentState::Idle,
+            )
+            .expect("dictation");
+            assert_eq!(
+                rx.try_recv().expect("one paste"),
+                Bytes::from_static(expected.as_bytes())
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn dictation_pastes_without_enter_even_before_the_dialog_state_tick() {
         use shepr_agent::{Agent, AgentState};
         let (runtime, mut rx) = shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
@@ -897,7 +933,14 @@ mod tests {
         let input = runtime.read().agent_detection_inputs().expect("screen");
         assert_eq!(screen_state(Agent::Codex, &input), AgentState::Blocked);
         for state in [AgentState::Blocked, AgentState::Idle, AgentState::Working] {
-            dictate(&runtime, "hello", Some(Agent::Codex), state).expect("dialog");
+            dictate(
+                |_| Some(Agent::Codex),
+                &runtime,
+                "hello",
+                Some(Agent::Codex),
+                state,
+            )
+            .expect("dialog");
             assert_eq!(
                 rx.try_recv().expect("paste only"),
                 Bytes::from_static(b"hello")
@@ -970,6 +1013,7 @@ mod tests {
             shepr_agent::AgentState::Idle,
         ] {
             dictate(
+                foreground_agent,
                 &runtime,
                 "hello\r\n",
                 Some(shepr_agent::Agent::Claude),

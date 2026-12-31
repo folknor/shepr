@@ -16,11 +16,47 @@ pub(super) struct Server {
     pub(super) cookie_paths: Vec<PathBuf>,
 }
 
+// Explicit settings replace whole search lists. Resolve only the roots
+// that participate, leaving machine tags and file contents live at open.
+struct Settings {
+    servers: Option<OsString>,
+    runtime: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    cookies: Vec<PathBuf>,
+    required: bool,
+}
+
+impl Settings {
+    fn read() -> Result<Self> {
+        let servers = env::read_os(EnvVar::PulseServer)?;
+        let (runtime, xdg) = if servers.is_none() {
+            (
+                env::read_path(EnvVar::PulseRuntimePath)?,
+                env::read_path(EnvVar::XdgRuntimeDir)?,
+            )
+        } else {
+            (None, None)
+        };
+        let (cookies, required) = pulse_cookie_paths()?;
+        Ok(Self {
+            servers,
+            runtime,
+            xdg,
+            cookies,
+            required,
+        })
+    }
+}
+
 impl Server {
     pub(super) fn discover() -> Result<Self> {
-        let servers = env::read_os(EnvVar::PulseServer)?;
-        let runtime = env::read_path(EnvVar::PulseRuntimePath)?;
-        let xdg = env::read_path(EnvVar::XdgRuntimeDir)?;
+        let Settings {
+            servers,
+            runtime,
+            xdg,
+            cookies,
+            required,
+        } = Settings::read()?;
         let machine_id = servers
             .as_ref()
             .filter(|s| s.as_encoded_bytes().contains(&b'{'))
@@ -40,11 +76,6 @@ impl Server {
             xdg,
             shepr_platform::effective_uid(),
             machine_id.as_deref(),
-        )?;
-        let (cookies, required) = pulse_cookie_paths(
-            env::read_path(EnvVar::PulseCookie)?,
-            env::read_path(EnvVar::XdgConfigHome)?,
-            env::read_path(EnvVar::Home)?,
         )?;
         let (cookie, cookie_paths) = cookie(&cookies, required)?;
         Ok(Self {
@@ -70,21 +101,17 @@ fn unique(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     paths.filter(|path| seen.insert(path.clone())).collect()
 }
 
-fn pulse_cookie_paths(
-    explicit: Option<PathBuf>,
-    xdg: Option<PathBuf>,
-    home: Option<PathBuf>,
-) -> Result<(Vec<PathBuf>, bool)> {
-    if let Some(path) = explicit {
+fn pulse_cookie_paths() -> Result<(Vec<PathBuf>, bool)> {
+    if let Some(path) = env::read_path(EnvVar::PulseCookie)? {
         ensure!(path.is_absolute(), "PULSE_COOKIE must be absolute");
         return Ok((vec![path], true));
     }
     // Pulse also checks the home cookies when XDG points elsewhere.
     let mut paths = Vec::new();
-    if let Some(root) = xdg.filter(|p| p.is_absolute()) {
+    if let Some(root) = env::read_path(EnvVar::XdgConfigHome)? {
         paths.push(root.join("pulse/cookie"));
     }
-    if let Some(home) = home.filter(|p| p.is_absolute()) {
+    if let Some(home) = env::read_path(EnvVar::Home)? {
         paths.push(home.join(".config/pulse/cookie"));
         paths.push(home.join(".pulse-cookie"));
     }
@@ -163,7 +190,33 @@ fn cookie(paths: &[PathBuf], required: bool) -> Result<(Vec<u8>, Vec<PathBuf>)> 
 mod tests {
     use super::*;
     #[test]
+    fn explicit_settings_shadow_invalid_roots() -> Result<()> {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("PULSE_SERVER", "unix:/socket");
+        env.set("PULSE_COOKIE", "/cookie");
+        env.set("PULSE_RUNTIME_PATH", " padded");
+        env.set("XDG_RUNTIME_DIR", "relative");
+        env.set("XDG_CONFIG_HOME", "relative");
+        env.set("HOME", "relative");
+        let settings = Settings::read()?;
+        assert_eq!(settings.servers, Some(OsString::from("unix:/socket")));
+        assert_eq!(settings.cookies, [PathBuf::from("/cookie")]);
+        assert!(settings.required);
+        env.set("PULSE_SERVER", "");
+        assert!(Settings::read().is_err());
+        env.set("PULSE_RUNTIME_PATH", "relative");
+        env.set("XDG_RUNTIME_DIR", "/run");
+        Settings::read()?;
+        env.set("PULSE_COOKIE", "");
+        assert!(Settings::read().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn pulse_checks_home_even_with_an_xdg_cookie() -> Result<()> {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.remove("PULSE_COOKIE");
+        env.set("HOME", "/h");
         for (xdg, expected) in [
             (
                 "/other",
@@ -177,19 +230,19 @@ mod tests {
                 "/h/.config",
                 vec!["/h/.config/pulse/cookie", "/h/.pulse-cookie"],
             ),
-            (
-                "relative",
-                vec!["/h/.config/pulse/cookie", "/h/.pulse-cookie"],
-            ),
         ] {
-            let (paths, required) = pulse_cookie_paths(None, Some(xdg.into()), Some("/h".into()))?;
+            env.set("XDG_CONFIG_HOME", xdg);
+            let (paths, required) = pulse_cookie_paths()?;
             assert!(!required);
             assert_eq!(
                 paths,
                 expected.into_iter().map(PathBuf::from).collect::<Vec<_>>()
             );
         }
-        assert!(pulse_cookie_paths(Some("relative".into()), None, None).is_err());
+        env.set("XDG_CONFIG_HOME", "relative");
+        assert!(pulse_cookie_paths().is_err());
+        env.set("PULSE_COOKIE", "relative");
+        assert!(pulse_cookie_paths().is_err());
         Ok(())
     }
 

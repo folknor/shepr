@@ -693,7 +693,7 @@ mod tests {
         m.send();
         assert!(rx.try_recv().is_err());
         m.chat.edit("backspace", false, false);
-        assert_eq!(m.chat.draft.len(), 16384);
+        assert_eq!(m.chat.draft.len(), shepr_api::MAX_MASTER_ORDER_BYTES);
         m.send();
         assert!(rx.try_recv().is_ok());
     }

@@ -6,7 +6,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use shepr_core::env::{EnvVar, read_os, read_path};
+use shepr_core::absolute_path::AbsolutePath;
+use shepr_core::env::{ConfigRoot, EnvVar, read_os, read_path};
 use shepr_platform::supervised::{
     ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
     run_supervised,
@@ -74,16 +75,8 @@ pub(crate) fn pane_command(
     Ok((path.clone(), args))
 }
 
-fn directory() -> Option<PathBuf> {
-    read_path(EnvVar::ClaudeConfigDir)
-        .ok()
-        .flatten()
-        .or_else(|| {
-            read_path(EnvVar::Home)
-                .ok()
-                .flatten()
-                .map(|home| home.join(".claude"))
-        })
+fn directory() -> io::Result<Option<AbsolutePath>> {
+    ConfigRoot::Claude.read()
 }
 
 fn helper(command: String, home: PathBuf, deadline: Instant) -> ClaudeLogin {
@@ -149,7 +142,7 @@ pub(crate) fn meter(
     active: &mut dyn FnMut() -> SavedLogin,
     deadline: Instant,
 ) -> ClaudeLogin {
-    if directory().as_deref() == Some(path) {
+    if directory().ok().flatten().as_deref() == Some(path) {
         // clock-io-ok: bound the login read, the helper process and its pipes.
         login(active, deadline.min(Instant::now() + CLAUDE_HELPER_TIMEOUT))
     } else {
@@ -202,20 +195,38 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> Str
     let mut paths: Vec<_> = std::env::split_paths(&path.unwrap_or_default())
         .filter(|p| p.is_absolute())
         .collect();
-    match read_path(EnvVar::Home) {
-        Ok(Some(home)) => paths.push(home.join(".local/bin")),
-        Ok(None) => {}
-        Err(_) => return refused(master, MISSING, "invalid HOME for Claude Code"),
+    let Ok(home) = read_path(EnvVar::Home) else {
+        return refused(master, MISSING, "invalid HOME for Claude Code");
+    };
+    if let Some(home) = &home {
+        paths.push(home.join(".local/bin"));
     }
+    let root = ConfigRoot::Claude;
+    let Ok(value) = read_path(root.variable()) else {
+        return refused(master, LOGIN_FAILED, "invalid Claude config directory");
+    };
+    let overridden = value.is_some();
+    let Ok(directory) = root.select_with(value, || Ok(home)) else {
+        return refused(master, LOGIN_FAILED, "invalid Claude config directory");
+    };
     let Some(program) = paths.iter().map(|p| p.join("claude")).find(|p| {
         shepr_platform::classify_executable(p) == shepr_platform::ExecutableStatus::Executable
     }) else {
         return refused(master, MISSING, "cannot find Claude Code");
     };
     let mut child = shepr_platform::child_command(program, &cwd);
+    // Expand a literal ~/... for Claude too. Preserve an unset override
+    // so Claude retains its normal defaults for other settings files.
+    if overridden && let Some(path) = &directory {
+        child.env(root.variable(), path.as_os_str());
+    }
     child.args(args);
     let selected = login(
-        || directory().map_or(SavedLogin::Unavailable, shepr_usage::active_claude_login),
+        || {
+            directory.map_or(SavedLogin::Unavailable, |path| {
+                shepr_usage::active_claude_login(path.into_path_buf())
+            })
+        },
         // clock-io-ok: bound the login read, the helper process and its pipes.
         Instant::now() + CLAUDE_HELPER_TIMEOUT,
     );
@@ -260,6 +271,27 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> Str
 mod tests {
     use super::*;
     use shepr_test_support::IsolatedEnv;
+
+    #[test]
+    fn refused_roots_never_activate_the_default_login() {
+        let env = IsolatedEnv::new();
+        let default = env.home().join(".claude");
+        assert_eq!(directory().expect("valid").as_deref(), Some(default.as_path()));
+        for value in ["", "relative", " /padded", "/padded "] {
+            env.set(EnvVar::ClaudeConfigDir, value);
+            assert!(directory().is_err());
+            let selected = meter(&default, &mut || panic!("inactive"), Instant::now());
+            assert!(matches!(selected, ClaudeLogin::File));
+            assert_eq!(exec(std::iter::empty(), false), "invalid Claude config directory");
+        }
+        env.set(EnvVar::ClaudeConfigDir, "~/link");
+        let link = env.home().join("link");
+        std::os::unix::fs::symlink(&default, &link).expect("link");
+        assert_eq!(directory().expect("valid").as_deref(), Some(link.as_path()));
+        let raw = std::ffi::OsString::from_vec(b"/a\xff".to_vec());
+        env.set(EnvVar::ClaudeConfigDir, &raw);
+        assert_eq!(directory().expect("valid").expect("path"), Path::new(&raw));
+    }
 
     #[test]
     fn pane_dispatch_uses_identity_and_quotes_each_word_once() {

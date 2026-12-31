@@ -1,12 +1,15 @@
 // Integrate the microphone's actual sample rate into mono 16 kHz frames.
 // The last message on explicit stop follows every PCM buffer on this port.
 class Capture extends AudioWorkletProcessor {
-  constructor() {
+  constructor({processorOptions}) {
     super();
-    this.block = new Int16Array(800);
+    this.rate = processorOptions.rate;
+    this.block = new Int16Array(processorOptions.packet);
     this.length = this.phase = this.sum = this.count = 0;
-    this.port.onmessage = () => {
-      if (this.done) return;
+    this.port.onmessage = ({data}) => {
+      if (this.done || data !== 'stop') return;
+      // Round a partial final interval up only when it contains input.
+      if (this.count) this.emit();
       this.flush();
       this.done = true;
       this.port.postMessage(null);
@@ -15,6 +18,12 @@ class Capture extends AudioWorkletProcessor {
   flush() {
     if (this.length) this.port.postMessage(this.block.slice(0, this.length));
     this.length = 0;
+  }
+  emit() {
+    const value = Math.round(32768 * this.sum / this.count);
+    this.block[this.length++] = Math.max(-32768, Math.min(32767, value));
+    this.sum = this.count = 0;
+    if (this.length === this.block.length) this.flush();
   }
   process(inputs) {
     if (this.done) return false;
@@ -30,12 +39,10 @@ class Capture extends AudioWorkletProcessor {
     for (const x of samples) {
       this.sum += x;
       this.count++;
-      this.phase += 16000;
+      this.phase += this.rate;
       if (this.phase >= sampleRate) {
         this.phase -= sampleRate;
-        this.block[this.length++] = Math.round(32767 * Math.max(-1, Math.min(1, this.sum / this.count)));
-        this.sum = this.count = 0;
-        if (this.length === this.block.length) this.flush();
+        this.emit();
       }
     }
     return true;

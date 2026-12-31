@@ -294,7 +294,7 @@ impl Terminal {
             scanner: Scanner::default(),
             pending_osc: None,
             history,
-            rows: RowOrigin::default(),
+            rows: RowOrigin::new(),
             host,
             effects,
             damage: Damage::new(screen_lines),
@@ -752,7 +752,7 @@ impl Terminal {
         }
     }
 
-    /// Compare within one terminal across reads. Swaps, RIS and reflows
+    /// Compare within one server boot. Swaps, RIS and reflows
     /// replace the row space. Edits and scrolling leave it live, so callers
     /// must still check individual rows for eviction.
     pub fn screen_generation(&self) -> u64 {
@@ -770,6 +770,7 @@ impl Terminal {
             self.emu.term.screen_lines(),
             self.history_origin(),
         )
+        .on_screen(self.screen_generation())
     }
 
     pub fn set_scroll_offset_from_bottom(&mut self, offset: usize) {

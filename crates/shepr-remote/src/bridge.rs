@@ -325,6 +325,12 @@ fn bridge_connection(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // This worker can first run after either its attempt or the client
+    // has closed. Spawning ssh here dispatches Start in the command line.
+    if bridge_stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    crate::ssh::check_shutdown(ssh_options.shutdown.as_deref())?;
     let child = command
         .spawn()
         .map_err(|error| local_setup_error("could not start local ssh bridge", error))?;

@@ -105,10 +105,6 @@ pub struct TerminalSearchWindow {
     /// Absent when the search found no matches; both indexes travel together.
     pub current: Option<TerminalSearchPosition>,
     pub total: usize,
-    /// Whether the scan reached the end of the text. The chunked live search
-    /// stops early when the terminal re-wraps or switches screens between
-    /// chunks, and then `total` counts only the rows it scanned.
-    pub complete: bool,
 }
 
 impl TerminalSearchWindow {
@@ -117,15 +113,11 @@ impl TerminalSearchWindow {
             matches: Vec::new(),
             current: None,
             total: 0,
-            complete: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalCopyMotionError {
-    RowUnavailable,
-}
+pub use shepr_term::copy_motion::CopyReadError as TerminalCopyMotionError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCursorState {
@@ -484,11 +476,13 @@ impl PaneTerminalCore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneDraw {
     /// The screen was drawn. The stamp names the state it was drawn from, read
-    /// in the same hold: the synchronized-output epoch and the content
-    /// revision. Later reads of the pane's metadata are compared against it.
+    /// in the same hold. The viewport and active screen describe those
+    /// cells even when the child switches screens before metadata is sent.
     Drawn {
         sync_epoch: SyncEpoch,
         content_revision: ContentRevision,
+        scroll: ScrollMetrics,
+        alternate_screen_active: bool,
     },
     /// A synchronized update is open: nothing was drawn, and the frame is not
     /// drawable until the update ends.
@@ -632,25 +626,27 @@ impl PaneTerminal {
     /// Where a copy-mode word motion from the cursor lands, looking at most
     /// `MAX_WORD_MOTION_ROWS` rows away. `None` when its row is no longer
     /// retained or no target lies within reach.
+    #[cfg(test)]
     pub(crate) fn word_motion_target(
         &self,
         cursor: TerminalTextPoint,
         motion: TerminalWordMotion,
     ) -> Option<TerminalTextPoint> {
         let core = self.core.lock().ok()?;
-        word_motion_in(&core.terminal, cursor, motion)
+        word_motion_in(&core.terminal, cursor, motion).ok().flatten()
     }
 
     /// The next blank row above or below the cursor, looking at most
     /// `MAX_PARAGRAPH_MOTION_ROWS` rows away. `None` when its row is no longer
     /// retained.
+    #[cfg(test)]
     pub(crate) fn paragraph_motion_target(
         &self,
         cursor: TerminalTextPoint,
         motion: TerminalParagraphMotion,
     ) -> Option<TerminalTextPoint> {
         let core = self.core.lock().ok()?;
-        paragraph_motion_in(&core.terminal, cursor, motion)
+        paragraph_motion_in(&core.terminal, cursor, motion).ok().flatten()
     }
 }
 

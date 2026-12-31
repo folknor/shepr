@@ -22,6 +22,10 @@ pub struct ErrorResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
+    #[serde(default)]
+    pub stage: crate::error::FailureStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
     pub code: crate::error::ApiErrorCode,
     pub message: String,
 }
@@ -29,6 +33,8 @@ pub struct ErrorBody {
 impl ErrorBody {
     pub fn new(code: &crate::error::ApiErrorCode, message: impl Into<String>) -> Self {
         Self {
+            stage: Default::default(),
+            pane_id: None,
             code: code.clone(),
             message: message.into(),
         }

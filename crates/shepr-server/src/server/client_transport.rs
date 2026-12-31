@@ -11,7 +11,9 @@ use crate::limits::{
     UNREGISTERED_SHUTDOWN_FLUSH_TIMEOUT,
 };
 use crate::server::ClientId;
-use crate::server::outbox::{ClientOutbox, ClientWriteItem, ControlSender, Delivery, OutboxQueue};
+use crate::server::outbox::{
+    ClientControlItem, ClientOutbox, ClientWriteItem, ControlSender, Delivery, OutboxQueue,
+};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -392,6 +394,8 @@ fn handle_client_handshake(
     )
 }
 
+// The spawned closure owns this guard across the start gate and the
+// entire write loop, including unwinding before the loop's normal close.
 struct WriterGuard(Arc<OutboxQueue>);
 
 impl Drop for WriterGuard {
@@ -451,14 +455,16 @@ fn client_writer_loop(
     wake: &tokio::sync::Notify,
 ) {
     while let Some(item) = writer_queue.recv() {
-        let (result, completed_control_bytes) = match item {
-            ClientWriteItem::Control(data) => {
-                let bytes = data.len();
-                (
-                    write_framed_bytes(&mut stream, &data, CLIENT_WRITE_STALL_TIMEOUT),
-                    Some(bytes),
-                )
-            }
+        let result = match item {
+            ClientWriteItem::Control(control) => match control.item {
+                ClientControlItem::Data(data) => {
+                    write_framed_bytes(&mut stream, &data, CLIENT_WRITE_STALL_TIMEOUT)
+                }
+                ClientControlItem::Flush(ack) => stream.flush().map(|()| {
+                    // The deadline may already have dropped the waiter.
+                    ack.send(()).ok();
+                }),
+            },
             ClientWriteItem::Render(data) => {
                 let result = write_framed_bytes(&mut stream, &data, CLIENT_WRITE_STALL_TIMEOUT);
                 if result.is_ok() {
@@ -466,25 +472,9 @@ fn client_writer_loop(
                     // completed render slots can share a coalescing wake.
                     wake.notify_one();
                 }
-                (result, None)
-            }
-            ClientWriteItem::Flush(ack) => {
-                let result = match stream.flush() {
-                    Ok(()) => {
-                        // The waiter drops its receiver when it stops waiting
-                        // (shutdown flush deadline passed); the flush happened
-                        // either way and nobody is left to tell.
-                        ack.send(()).ok();
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
-                };
-                (result, Some(0))
+                result
             }
         };
-        if let Some(bytes) = completed_control_bytes {
-            writer_queue.finish_control_item(bytes);
-        }
         if let Err(err) = result {
             writer_queue.fail(crate::server::outbox::CloseCause::Write(err));
             break;
@@ -751,13 +741,13 @@ mod tests {
     }
 
     fn test_queue_writer() -> (ClientOutbox, Arc<OutboxQueue>) {
-        let queue = OutboxQueue::with_limits(
-            None,
+        let writer = ClientOutbox::test_buffered(
             Arc::new(tokio::sync::Notify::new()),
             CLIENT_CONTROL_QUEUE_MAX_ITEMS,
             CLIENT_CONTROL_QUEUE_MAX_BYTES,
         );
-        (ClientOutbox::from_queue(Arc::clone(&queue)), queue)
+        let queue = writer.queue_handle();
+        (writer, queue)
     }
 
     fn encode_test_frame(message: &ServerMessage) -> Vec<u8> {
@@ -853,12 +843,11 @@ mod tests {
         client_stream
             .set_read_timeout(Some(Duration::from_secs(1)))
             .expect("test precondition");
-        let queue = OutboxQueue::new_for_connection(
+        let writer = ClientOutbox::for_connection(
             ClientId::test_new(9),
             server_stream.try_clone().expect("clone shutdown handle"),
             Arc::new(tokio::sync::Notify::new()),
         );
-        let writer = ClientOutbox::from_queue(Arc::clone(&queue));
 
         writer.close();
         let mut bytes = Vec::new();
@@ -866,6 +855,19 @@ mod tests {
             .read_to_end(&mut bytes)
             .expect("peer observes shutdown");
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn writer_unwind_after_dequeue_closes_the_connection() {
+        let (writer, queue) = test_queue_writer();
+        assert_eq!(writer.send(&labelled("pending")), Delivery::Queued);
+        let guard = WriterGuard(queue);
+        let thread = std::thread::spawn(move || {
+            let _item = guard.0.recv().expect("pending write");
+            panic!("injected writer failure");
+        });
+        assert!(thread.join().is_err());
+        assert!(writer.is_closed());
     }
 
     #[test]

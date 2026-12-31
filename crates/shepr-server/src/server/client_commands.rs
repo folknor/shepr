@@ -22,8 +22,9 @@ pub(crate) fn response_message(
     )
 }
 
-/// Measures the whole response envelope, not just its result. The public
-/// bound leaves room for the frame prefixes added when the client reads it.
+/// Measure the whole envelope in payload bytes for the typed limit notice.
+/// The headless loop takes a borrowed ServerMessage, so keep this check
+/// before handoff (including Master completions) and frame at hold_reply.
 fn response_within(
     boot_id: BootId,
     request_id: RequestId,

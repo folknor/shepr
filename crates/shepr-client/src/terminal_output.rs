@@ -8,7 +8,6 @@ use crate::state::{ClientState, PresentationDirty};
 use crate::{endpoint, shell, terminal_setup};
 use shepr_termio::blit as render_ansi;
 use std::io;
-use std::io::Write as _;
 
 /// State tracking for the thin client.
 ///
@@ -96,9 +95,6 @@ impl ClientState {
     /// Records that the host refused a frame or patch: the next frame repaints
     /// in full, and the loop wakes for it on its own.
     fn note_refused_output(&mut self) {
-        // The failed write may have delivered DECSCUSR before the host refused the rest.
-        // Cursor visibility is emitted with every frame; force the shape to be reasserted.
-        self.host.blit_encoder.invalidate_cursor_shape();
         self.request_repaint();
         self.host.refused_output_retry.arm(self.shell.now);
     }
@@ -134,31 +130,16 @@ impl ClientState {
         if self.repaint_pending {
             return Ok(SurfacePatchPresentation::FullFrameRequired);
         }
-        let rows = patch.rows;
-        let Some(encoded) = self
-            .host
-            .blit_encoder
-            .encode_patch(&rows, patch.cursor.as_ref())
-        else {
-            return Ok(SurfacePatchPresentation::FullFrameRequired);
-        };
-        if !encoded.bytes.is_empty() {
-            self.write_composed_output(&encoded.bytes)?;
-        }
-        let committed = self
-            .host
-            .blit_encoder
-            .commit_patch(&rows, patch.cursor, &encoded);
-        Ok(if committed {
+        let presented = self.host.blit_encoder.present_patch(
+            self.host.output_writer.as_mut(),
+            &patch.rows,
+            patch.cursor,
+        )?;
+        Ok(if presented {
             SurfacePatchPresentation::Presented
         } else {
             SurfacePatchPresentation::FullFrameRequired
         })
-    }
-
-    fn write_composed_output(&mut self, encoded: &[u8]) -> io::Result<()> {
-        self.host.output_writer.write_all(encoded)?;
-        self.host.output_writer.flush()
     }
 
     /// Presents a composed frame, whether its change is client chrome only (machine statuses
@@ -231,11 +212,11 @@ impl ClientState {
     /// Callers have no separate recovery action, so the write result stays owned by this state;
     /// the returned flag only says whether the host took the frame.
     fn write_frame(&mut self, frame_data: shepr_protocol::FrameData) -> bool {
-        let encoded = self
-            .host
-            .blit_encoder
-            .encode(&frame_data, self.repaint_pending);
-        let written = self.write_composed_output(&encoded.bytes);
+        let written = self.host.blit_encoder.present_frame(
+            self.host.output_writer.as_mut(),
+            frame_data,
+            self.repaint_pending,
+        );
         // Built only for a failed write: every frame passes through here.
         let context = written
             .is_err()
@@ -250,7 +231,6 @@ impl ClientState {
             self.note_refused_output();
             return false;
         }
-        self.host.blit_encoder.commit(frame_data, &encoded);
         self.repaint_pending = false;
         self.host.refused_output_retry.clear();
         true
@@ -536,7 +516,10 @@ mod tests {
         let attempted_bar = frame("b", shepr_protocol::CursorShapeParam::SteadyBar);
         assert!(state.write_frame(shown_block.clone()));
 
-        let attempted_bytes = state.host.blit_encoder.encode(&attempted_bar, false).bytes;
+        let mut probe = render_ansi::BlitEncoder::new();
+        probe.present_frame(&mut io::sink(), shown_block.clone(), false).expect("initial frame");
+        let mut attempted_bytes = Vec::new();
+        probe.present_frame(&mut attempted_bytes, attempted_bar.clone(), false).expect("shape change");
         let attempted_shape = b"\x1b[6 q";
         let delivered_prefix = attempted_bytes
             .windows(attempted_shape.len())

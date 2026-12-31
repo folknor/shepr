@@ -128,6 +128,15 @@ async fn asset(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http:
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         body.replace("__BUILD__", shepr_protocol::BUILD_ID)
+            .replace(
+                "__PCM_SETTINGS__",
+                &json!({
+                    "rate": shepr_voice::SAMPLE_RATE,
+                    "budget": shepr_voice::MAX_SAMPLES,
+                    "packet": limits::PCM_SAMPLES,
+                })
+                .to_string(),
+            )
             .replace("__INPUT_LIMIT__", &limits::PANE_INPUTS.to_string())
             .replace(
                 "__NAMED_KEYS__",
@@ -355,7 +364,10 @@ impl Browser {
                 } else if self.interrupted == Some(id) {
                     return Ok(());
                 } else if msg["type"] == "stop" {
-                    let count = msg["count"].as_u64().context("missing packet count")?;
+                    let count = msg["count"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .context("invalid packet count")?;
                     let recording = self.recording.as_mut().context("no recording")?;
                     if let Err(error) = recording.stop(id, count) {
                         self.interrupt_audio(error)?;

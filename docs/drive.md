@@ -489,8 +489,9 @@ Between recordings open Settings (Ctrl+Shift+E) and choose Language
 to switch between Norwegian and English, or use Ctrl+Shift+G. Mic in
 Settings or Ctrl+Shift+I lists inputs. Choose a named source if default
 fails. The picker shows System default first, then microphones from
-pipewire-pulse or PulseAudio, excluding output monitors. Reopen to
-refresh. If a remembered input is missing, that press uses the system
+pipewire-pulse or PulseAudio, excluding output monitors. Matching descriptions
+show the source names. If listing fails, you can still select System
+default. Reopen to refresh. If a remembered input is missing, that press uses the system
 default. If the microphone stops, check the draft and start a new press.
 The window remembers the microphone and language. Escape cancels
 even while finishing. Losing focus during capture ends it without sending.
@@ -500,24 +501,26 @@ even while finishing. Losing focus during capture ends it without sending.
   line only with a matching foreground agent, an idle or queueing state
   and a visibly empty prompt. For Codex that means its grey hint, in a
   message box whose end is visible, so its footer is not taken for a
-  draft. A blocker, existing text, uncertain prompt
+  draft. The foreground job leader's process name must identify the
+  agent. A wrapper identifiable only by its arguments gets paste alone.
+  A blocker, existing text, uncertain prompt
   or other program leaves Enter to you. So does recent input to the
   pane, until the agent has kept drawing for about a second after it.
   An agent that goes quiet sooner leaves Enter to you until it draws
   again. A changed destination can leave
-  only a Copy button. Check the pane before typing or pasting.
+  only a Copy text button. Check the pane before typing or pasting.
 - An empty, idle Master draft can send on completion. A displayed decision
   accepts only a standalone yes, ja, no or nei at the same revision.
   A hidden decision, changed chat or revision, busy chat or existing draft
   keeps text for review. After interruption,
   failure or the two-minute limit, check for a partial draft.
 - Check the pane or Master history after finishing. If the pane refuses
-  the words or delivery is unknown, the strip offers Copy. Check the pane
+  the words or delivery is unknown, the strip offers Copy text. Check the pane
   before pasting. The window never retries. Queue admission cannot confirm
   that the program used the words. Check the order, action and receipt in Master.
-- Scroll the strip for long errors and recovery text. Copy takes only
-  the words. Copy status (Copy err in a narrow window) takes the full
-  diagnostic. Escape dismisses the latest result and reveals any earlier
+- Scroll the strip for long errors and recovery text. Copy text takes only
+  the words. Copy error takes the full diagnostic.
+  Escape dismisses the latest result and reveals any earlier
   one. Undismissed results last until the window closes. The strip counts
   bytes of saved words and diagnostics. At 1 MiB, dismiss results to start
   another dictation. Recordings already underway can still add results.
@@ -549,9 +552,17 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
 - Unknown means evidence is missing. Never repeat a send on that basis.
   An interrupted command, a lost response, an expired wait, a replaced
   submission or a server restart can all leave the result unknown.
-- Failed means the requested operation failed, for example a launch failed,
-  an offer was refused, or a machine was unavailable. A failed read or wait
-  says nothing about a previous send.
+- Start and prompt report failed only for a definite refusal before
+  handoff or a confirmed launch failure (`launch_refused` is true).
+  Losing the launch status while the child lives leaves delivery unknown.
+  A failed read says nothing about a send.
+  Wait reports failed only for a matching failed launch. Losing contact
+  or losing the requested submission gives unknown with an error. Expiry
+  alone gives unknown without an error, even before the first observation.
+- Drive request errors include a machine-readable `code` and `stage`.
+  `refused` means this request could not reach handoff. `unconfirmed`
+  means handoff could not be ruled out. These describe the current
+  request. Refusing a wait cannot rule out an earlier send.
 - Exit 0 means a report was obtained, including a pending or expired wait.
   Exit 1 indicates an error, including a failed launch or partial list.
   Check outcome even on errors. Usage errors exit 2. Configuration and

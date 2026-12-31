@@ -67,7 +67,7 @@ pub(in crate::shell) struct ClientCopySearch {
 
 /// Stored copy cursor state; it can survive while the Copy input mode is parked.
 /// Copy-mode coordinates are absolute rows. Output leaves retained points in
-/// place; surface installation clamps evicted cursor and selection rows and
+/// place within that screen. Surface installation clamps evicted cursor and selection rows and
 /// prunes evicted search matches. The viewport is addressed by scroll offsets,
 /// so these convert.
 pub(in crate::shell) struct CopySession {
@@ -199,6 +199,7 @@ impl CopySession {
 /// the session selects.
 pub(super) fn project_selection(session: &CopySession, selection: &mut MouseSelection) {
     if let Some(projected) = session.projected_selection() {
+        selection.screen_generation = session.scroll.screen_generation;
         selection.selection = Some(projected);
     }
 }
@@ -271,7 +272,11 @@ pub(in crate::shell) fn surface_presented(
     let mut invalidated = false;
     let mut clamped = false;
     let geometry = (pane.content_rect.width, pane.content_rect.height);
-    let coordinates_changed = session.geometry != geometry
+    let replaced = pane
+        .scroll
+        .is_none_or(|s| s.screen_generation != session.scroll.screen_generation);
+    let coordinates_changed = replaced
+        || session.geometry != geometry
         || session.alternate_screen_active != pane.alternate_screen_active;
     // Copy-mode points are absolute rows, so output alone moves nothing; a resize or a
     // screen switch reflows or replaces the rows they name.
@@ -287,7 +292,17 @@ pub(in crate::shell) fn surface_presented(
     }
     if let Some(scroll) = pane.scroll {
         let top = session.viewport_top();
-        let offset = if lanes.target(&pane.pane_id).is_none() {
+        if replaced {
+            // Preserve the cursor's viewport position. No absolute point
+            // from the previous screen can name a row on this one.
+            let y = session.cursor.row.offset_from(top).unwrap_or(0);
+            let y = u16::try_from(y).unwrap_or(u16::MAX).min(geometry.1.saturating_sub(1));
+            session.cursor.row = scroll.absolute_row_at_viewport(shepr_term::ViewportRow(y));
+            session.cursor.col = session.cursor.col.min(geometry.0.saturating_sub(1));
+            session.entry_viewport_top =
+                (scroll.offset_from_bottom != 0).then(|| scroll.viewport_top_row());
+        }
+        let offset = if replaced || lanes.target(&pane.pane_id).is_none() {
             scroll.offset_from_bottom
         } else if lanes.target(&pane.pane_id) == Some(0) {
             0

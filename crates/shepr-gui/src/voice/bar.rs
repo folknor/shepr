@@ -6,42 +6,26 @@ impl Desktop {
         let v = &self.voice;
         let mut inputs = div();
         if let Some(choices) = &v.picker {
-            if choices.is_empty() {
-                inputs = inputs.child("Looking for microphones...");
-            } else if choices.len() == 1 {
-                inputs = inputs.child("No other microphones found.");
+            if let Some(message) = choices.message {
+                inputs = inputs.child(message);
             }
-            for (index, device) in choices.iter().enumerate() {
+            for (index, device) in choices.choices.iter().enumerate() {
                 let selected = v.device.source == device.source;
                 let choice = device.clone();
-                let duplicate = choices
-                    .iter()
-                    .any(|other| other.label == device.label && other.source != device.source);
+                let label = choices.label(device);
                 inputs = inputs.child(
                     div()
                         .id(("input", index))
                         .role(gpui::Role::ListBoxOption)
                         .aria_selected(selected)
-                        .aria_label(if duplicate {
-                            format!("{} {}", device.label, device.source)
-                        } else {
-                            device.label.clone()
-                        })
+                        .aria_label(label.clone())
                         .cursor_pointer()
                         .rounded_md()
                         .px_2()
                         .py_1()
                         .when(selected, |row| row.bg(rgb(0x334155)))
                         .hover(|row| row.bg(rgb(0x475569)))
-                        .child(div().child(device.label.clone()))
-                        .when(duplicate, |row| {
-                            row.child(
-                                div()
-                                    .text_size(self.settings.ui(12.))
-                                    .text_color(rgb(0xaec2d5))
-                                    .child(device.source.clone()),
-                            )
-                        })
+                        .child(div().child(label))
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.voice.dismiss();
                             d.choose_device(choice.clone(), cx);
@@ -324,22 +308,7 @@ impl Desktop {
     }
 
     fn listening(&self, r: &super::Recording, bounds: Rect, cx: &Context<'_, Self>) -> Div {
-        let target = match &r.target {
-            super::Target::Pane(Some(dest), label) => {
-                let verb = if (!r.ending || r.can_submit) && self.display.nav.prompt_agent(dest) {
-                    "Send"
-                } else {
-                    "Paste"
-                };
-                format!("{verb} in {label}")
-            }
-            other => other.label(),
-        };
-        let target = if r.wake {
-            format!("Wake word / {target}")
-        } else {
-            target
-        };
+        let target = self.intent(r);
         let hold = self.shortcut_label(if r.master_key {
             "speech_master"
         } else {

@@ -9,7 +9,7 @@ use gpui::{
 };
 pub(super) use palette::color;
 pub(super) use palette::{BACKGROUND, FOREGROUND, theme};
-use shepr_core::geometry::{BoundedGridSize, HostCell, HostGeometry};
+use shepr_core::geometry::{BoundedGridSize, GridSize, HostCell, HostGeometry};
 use shepr_protocol::{
     CellData, ChromeRole, CursorShapeParam as Shape, FrameData, GridCellWidth, WireColor,
     WireStyleFlags as Flags,
@@ -26,6 +26,88 @@ pub(super) struct Grid {
     scale: f32,
     width: f32,
     height: f32,
+}
+
+// Publish the surface and its transform together after drawing. A resize
+// request can already describe another font, scale or server frame.
+pub(super) struct PaintedTerminal {
+    pub surface: Arc<crate::session::Surface>,
+    pub transform: Transform,
+}
+
+impl PaintedTerminal {
+    pub(super) fn paint(&self, phase: u8, window: &mut Window) {
+        self.transform.metrics.paint(
+            &self.frame,
+            self.transform.origin,
+            self.accent,
+            phase,
+            window,
+        );
+    }
+}
+
+impl std::ops::Deref for PaintedTerminal {
+    type Target = crate::session::Surface;
+
+    fn deref(&self) -> &Self::Target {
+        &self.surface
+    }
+}
+
+pub(super) struct Transform {
+    metrics: Grid,
+    origin: gpui::Point<f32>,
+    pub visible: Bounds<f32>,
+    pub grid: HostGeometry,
+}
+
+impl Transform {
+    pub(super) fn line_height(&self) -> f32 {
+        self.metrics.height / self.metrics.scale
+    }
+
+    pub(super) fn caret(&self, frame: &FrameData) -> Bounds<Pixels> {
+        self.metrics.caret_at(frame, self.origin)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "visible device pixels are nonnegative relative to the frame"
+    )]
+    pub(super) fn pixels(
+        &self,
+        position: gpui::Point<Pixels>,
+        captured: bool,
+    ) -> Option<(u32, u32)> {
+        let p = position.map(|v| (f32::from(v) * self.metrics.scale).floor());
+        let clip = self.visible;
+        if clip.is_empty() || (!captured && !clip.contains(&p)) {
+            return None;
+        }
+        // Keep a drag or release on the nearest visible pixel, including
+        // while a smaller viewport still shows part of the old frame.
+        let x = p.x.clamp(clip.left(), clip.right() - 1.) - self.origin.x;
+        let y = p.y.clamp(clip.top(), clip.bottom() - 1.) - self.origin.y;
+        Some((x as u32 + 1, y as u32 + 1))
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the clip is intersected with the frame before counting cells"
+    )]
+    pub(super) fn cells(&self) -> (std::ops::Range<u16>, std::ops::Range<u16>) {
+        let range = |start: f32, end: f32, origin: f32, step: f32| {
+            ((start - origin) / step).floor() as u16..((end - origin) / step).ceil() as u16
+        };
+        let b = self.visible;
+        (
+            range(b.left(), b.right(), self.origin.x, self.metrics.width),
+            range(b.top(), b.bottom(), self.origin.y, self.metrics.height),
+        )
+    }
 }
 
 fn emoji_cluster(text: &str, span: u16) -> bool {
@@ -96,45 +178,70 @@ impl Grid {
             count(size.width, self.width),
             count(size.height, self.height),
         );
-        HostGeometry::new(
-            grid.grid(),
-            HostCell::from_host(self.width as u32, self.height as u32, true),
-        )
+        self.host(grid.grid())
     }
 
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "one-based physical pixel coordinates saturate at the window edge"
+        reason = "snapped cell sizes are positive whole device pixels"
     )]
-    pub(super) fn pixels(&self, position: gpui::Point<Pixels>) -> (u32, u32) {
-        let axis = |p: Pixels| (f32::from(p) * self.scale).floor() as u32;
-        (
-            axis(position.x).saturating_add(1),
-            axis(position.y).saturating_add(1),
+    fn host(&self, grid: GridSize) -> HostGeometry {
+        HostGeometry::new(
+            grid,
+            HostCell::from_host(self.width as u32, self.height as u32, true),
         )
     }
 
-    pub(super) fn line_height(&self) -> f32 {
-        self.height / self.scale
+    pub(super) fn place(
+        self,
+        frame: &FrameData,
+        at: gpui::Point<Pixels>,
+        mask: Bounds<Pixels>,
+    ) -> Transform {
+        let origin = at.map(|v| (f32::from(v) * self.scale).round());
+        let extent = size(
+            f32::from(frame.width()) * self.width,
+            f32::from(frame.height()) * self.height,
+        );
+        // GPUI covers the content mask outward, preserving empty masks.
+        let start = mask.origin.map(|v| (f32::from(v) * self.scale).floor());
+        let end = if mask.is_empty() {
+            start
+        } else {
+            mask.bottom_right().map(|v| (f32::from(v) * self.scale).ceil())
+        };
+        Transform {
+            origin,
+            visible: Bounds::new(origin, extent).intersect(&Bounds::from_corners(start, end)),
+            grid: self.host(GridSize::clamped(frame.width(), frame.height())),
+            metrics: self,
+        }
     }
 
     pub(super) fn caret(&self, frame: &FrameData) -> Bounds<Pixels> {
-        let (x, y) = frame.cursor().map_or((0, 0), |c| (c.x, c.y));
-        let w = px(self.width / self.scale);
-        let h = px(self.line_height());
-        Bounds::new(point(w * f32::from(x), h * f32::from(y)), size(w, h))
+        self.caret_at(frame, point(0., 0.))
     }
 
-    pub(super) fn paint(
+    fn caret_at(&self, frame: &FrameData, origin: gpui::Point<f32>) -> Bounds<Pixels> {
+        let (x, y) = frame.cursor().map_or((0, 0), |c| (c.x, c.y));
+        Bounds::new(
+            point(
+                px((origin.x + self.width * f32::from(x)) / self.scale),
+                px((origin.y + self.height * f32::from(y)) / self.scale),
+            ),
+            size(px(self.width / self.scale), px(self.height / self.scale)),
+        )
+    }
+
+    fn paint(
         &self,
         frame: &FrameData,
-        bounds: Bounds<Pixels>,
+        origin: gpui::Point<f32>,
         accent: WireColor,
         phase: u8,
         window: &mut Window,
     ) {
-        let origin = bounds.origin.map(|v| (f32::from(v) * self.scale).round());
         let mut layouts = Layouts::default();
         let cursor = frame
             .cursor()
@@ -513,7 +620,64 @@ mod tests {
         assert_eq!((geo.cols(), geo.rows()), (80, 20));
         let frame = FrameData::blank(80, 20).expect("frame");
         assert_eq!(grid.caret(&frame).size, size(px(12.), px(28.)));
-        assert_eq!(grid.pixels(point(px(12.), px(28.))), (13, 29));
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(960.), px(560.)));
+        let shown = grid.place(&frame, bounds.origin, bounds);
+        assert_eq!(shown.grid, geo);
+        assert_eq!(shown.pixels(point(px(12.), px(28.)), false), Some((13, 29)));
+    }
+
+    #[test]
+    fn fractional_origin_and_pending_font_change_keep_the_painted_edges() {
+        let mut frame = FrameData::blank(10, 4).expect("frame");
+        frame.set_cursor(Some(shepr_protocol::CursorState {
+            x: 1,
+            y: 1,
+            visible: true,
+            shape: Shape::SteadyBlock,
+        }));
+        for (physical, snapped) in [(10.4, 10.), (10.6, 11.)] {
+            let logical = |v: f32| px(v / 1.25);
+            let at = point(logical(physical), logical(physical));
+            let mask = Bounds::new(at, size(px(240.), px(160.)));
+            let shown = Grid::snapped(1.25, 9.03, FAMILY.into(), 15.).place(&frame, at, mask);
+            let next = Grid::snapped(1.5, 12., FAMILY.into(), 20.).geometry(mask.size);
+            assert_ne!(next.cell(), shown.grid.cell());
+            assert_eq!(shown.grid.cols(), 10);
+            assert_eq!(shown.grid.rows(), 4);
+            assert_eq!(shown.grid.cell(), HostCell::from_host(11, 26, true));
+            assert_eq!(
+                shown.visible,
+                Bounds::new(point(snapped, snapped), size(110., 104.))
+            );
+            let edge = point(logical(snapped + 11.), logical(snapped + 26.));
+            assert_eq!(shown.caret(&frame).origin, edge);
+            assert_eq!(shown.pixels(edge, false), Some((12, 27)));
+            let before = edge - point(logical(0.25), logical(0.25));
+            assert_eq!(shown.pixels(before, false), Some((11, 26)));
+        }
+    }
+
+    #[test]
+    fn clipped_frame_keeps_its_coordinates_and_only_exposes_visible_cells() {
+        let frame = FrameData::blank(10, 4).expect("frame");
+        let grid = Grid::snapped(1., 12., FAMILY.into(), 20.);
+        let mask = Bounds::from_corners(point(px(12.4), px(28.)), point(px(38.2), px(56.)));
+        let shown = grid.place(&frame, point(px(0.), px(0.)), mask);
+        assert_eq!(shown.cells(), (1..4, 1..2));
+        assert_eq!(shown.pixels(point(px(12.), px(28.)), false), Some((13, 29)));
+        let outside = point(px(39.), px(56.));
+        assert_eq!(shown.pixels(outside, false), None);
+        assert_eq!(shown.pixels(outside, true), Some((39, 56)));
+    }
+
+    #[test]
+    fn an_empty_fractional_mask_cannot_expose_a_pixel() {
+        let frame = FrameData::blank(10, 4).expect("frame");
+        let grid = Grid::snapped(1.25, 9., FAMILY.into(), 15.);
+        let at = point(px(1.), px(1.));
+        let shown = grid.place(&frame, at, Bounds::new(at, Size::default()));
+        assert!(shown.visible.is_empty());
+        assert_eq!(shown.pixels(at, false), None);
     }
 
     #[test]

@@ -11,7 +11,8 @@ pub(crate) const OUTBOX: usize = 32;
 pub(crate) const WRITE: Duration = Duration::from_secs(10);
 pub(crate) const IDLE: Duration = Duration::from_secs(45);
 pub(crate) const AUDIO: usize = 64;
-pub(crate) const CHUNK: usize = 8192;
+// One 50 ms mono packet, or a shorter final packet.
+pub(crate) const PCM_SAMPLES: usize = shepr_voice::SAMPLE_RATE / 20;
 /// Recordings admitted at once. The second lets the owner record again while a
 /// cancelled one is still stuck in the model.
 pub(crate) const RECORDINGS: usize = 2;

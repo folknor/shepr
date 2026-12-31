@@ -65,6 +65,7 @@ impl Default for Ledger {
 pub(in crate::shell) struct Entry {
     pub(in crate::shell) boot_id: BootId,
     pub(in crate::shell) command: CommandKind,
+    screen_generation: Option<u64>,
     pub(in crate::shell) work: Work,
 }
 impl Ledger {
@@ -80,6 +81,7 @@ impl Ledger {
         &mut self,
         boot_id: BootId,
         command: CommandKind,
+        screen_generation: Option<u64>,
         work: Work,
     ) -> RequestId {
         let id = RequestId::allocate();
@@ -88,6 +90,7 @@ impl Ledger {
             Entry {
                 boot_id,
                 command,
+                screen_generation,
                 work,
             },
         );
@@ -382,9 +385,18 @@ impl ClientShellState {
         let Some(snapshot) = self.endpoints.active.snapshot() else {
             return Submitted::Refused;
         };
-        let request_id = self
-            .ledger
-            .open(snapshot.boot_id.clone(), command_kind, work);
+        let screen_generation = match &command {
+            EndpointCommand::PaneSelectionRead(p) => Some(p.screen_generation),
+            EndpointCommand::PaneCopyMotion(p) => Some(p.screen_generation),
+            EndpointCommand::PaneCopySearch(p) => Some(p.screen_generation),
+            _ => None,
+        };
+        let request_id = self.ledger.open(
+            snapshot.boot_id.clone(),
+            command_kind,
+            screen_generation,
+            work,
+        );
         outcome.actions.push(ClientShellAction::Endpoint {
             endpoint_id: self.endpoints.presented().clone(),
             boot_id: snapshot.boot_id.clone(),
@@ -427,7 +439,16 @@ impl ClientShellState {
             return outcome;
         }
         let result = result.and_then(|reply| {
-            if entry.command.accepts_reply(&reply) && entry.work.accepts_reply(&reply) {
+            let generation = match &reply {
+                EndpointReply::PaneSelection { screen_generation, .. }
+                | EndpointReply::PaneCopyMotion { screen_generation, .. }
+                | EndpointReply::PaneCopySearch { screen_generation, .. } => Some(*screen_generation),
+                _ => None,
+            };
+            if entry.command.accepts_reply(&reply)
+                && entry.screen_generation == generation
+                && entry.work.accepts_reply(&reply)
+            {
                 Ok(reply)
             } else {
                 Err(EndpointError::Internal(format!(

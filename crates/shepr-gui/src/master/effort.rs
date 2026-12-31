@@ -2,7 +2,7 @@
 //! on the background poll when the process report changes.
 use serde_json::Value;
 use shepr_api::schema::master::ProcessReport;
-use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+use shepr_core::env::ConfigRoot;
 
 #[derive(Default)]
 struct Settings {
@@ -12,14 +12,15 @@ struct Settings {
 
 pub(super) fn fallback(
     pid: u32,
-    directory: &str,
+    _directory: &str,
     report: &ProcessReport,
     flag: Option<&str>,
 ) -> Option<(String, String)> {
     let process = shepr_platform::ProcessInstance::current(shepr_platform::Pid::new(pid)?).ok()?;
+    let [config, home] = ConfigRoot::Claude.names();
     let mut values = shepr_platform::read_allowlisted_environ(
         process,
-        &[b"CLAUDE_CODE_EFFORT_LEVEL", b"CLAUDE_CONFIG_DIR", b"HOME"],
+        &[b"CLAUDE_CODE_EFFORT_LEVEL", config, home],
     )
     .ok()?
     .into_iter();
@@ -29,16 +30,18 @@ pub(super) fn fallback(
         .map(String::from_utf8)
         .transpose()
         .ok()?;
-    let config = values
-        .next()?
-        .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(OsString::from_vec(v)))
-        .or_else(|| Some(PathBuf::from(OsString::from_vec(values.next()??)).join(".claude")))?;
-    let user = std::fs::read(PathBuf::from(directory).join(config).join("settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(Value::Null);
+    let user = user_settings(values.next()?.as_deref(), values.next()?.as_deref())?;
     Settings { environment, user }.resolve(report, flag)
+}
+
+fn user_settings(value: Option<&[u8]>, home: Option<&[u8]>) -> Option<Value> {
+    let config = ConfigRoot::Claude.resolve(value, home).ok()??;
+    Some(
+        std::fs::read(config.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null),
+    )
 }
 
 pub(super) fn name(model: &str) -> String {
@@ -113,6 +116,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_follow_the_process_root_without_a_working_directory() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let scratch = shepr_test_support::ScratchDir::new("effort-root");
+        let home = Some(scratch.path().as_os_str().as_bytes());
+        for value in [b"".as_slice(), b"relative", b"/padded "] {
+            assert!(user_settings(Some(value), home).is_none());
+        }
+        let root = scratch.path().join(OsStr::from_bytes(b"alt\xff"));
+        std::fs::create_dir(&root).expect("directory");
+        std::fs::write(root.join("settings.json"), r#"{"effortLevel":"low"}"#).expect("settings");
+        let user = user_settings(Some(b"~/alt\xff"), home).expect("resolved");
+        assert_eq!(user["effortLevel"], "low");
+    }
+
     #[test]
     fn requests_survive_unknown_cap_ordering() {
         let settings = Settings {

@@ -36,14 +36,19 @@ enum Target {
 }
 
 impl Target {
-    fn label(&self) -> String {
+    fn label(&self, send: bool) -> String {
         match self {
             Self::Master((_, Some(_))) => "Send to Master".into(),
             Self::Master(_) => "Paste in Master draft".into(),
             Self::Pane(None, _) => "Save text for copying".into(),
-            Self::Pane(Some(_), label) => format!("Paste in {label}"),
+            Self::Pane(Some(_), label) => pane_label(label, send),
         }
     }
+}
+
+fn pane_label(label: &str, send: bool) -> String {
+    let verb = if send { "Send" } else { "Paste" };
+    format!("{verb} in {label}")
 }
 
 struct Recording {
@@ -135,8 +140,7 @@ pub(super) struct Dictation {
     choices: listener::Choices,
     panel: panel::Panel,
     device: Device,
-    picker: Option<Vec<Device>>,
-    scan: Option<gpui::Task<()>>,
+    picker: Option<devices::Picker>,
     recording: Option<Recording>,
     finishing: Vec<Recording>,
     /// The waveform of the newest press. Only the recording draws it.
@@ -166,7 +170,6 @@ impl Dictation {
             panel: Default::default(),
             device,
             picker: None,
-            scan: None,
             recording: None,
             finishing: vec![],
             meter: None,
@@ -367,8 +370,9 @@ impl Dictation {
 
     fn dismiss(&mut self) {
         if self.picker.take().is_some() {
-            self.scan = None;
-        } else if self.latest().is_some() {
+            return;
+        }
+        if self.latest().is_some() {
             self.cancel();
         } else if self.notice.take().is_none() {
             self.scroll = Default::default();
@@ -469,18 +473,7 @@ impl Desktop {
         if self.voice.picker.is_some() {
             self.voice.dismiss();
         } else {
-            self.voice.picker = Some(vec![]);
-            let selected = self.voice.device.source.clone();
-            self.voice.scan = Some(cx.spawn(async move |this, cx| {
-                let choices = cx
-                    .background_executor()
-                    .spawn(async move { devices::list(&selected) })
-                    .await;
-                let _result = this.update(cx, |d, cx| {
-                    d.voice.picker = Some(choices);
-                    cx.notify();
-                });
-            }));
+            self.scan_inputs(false, cx);
         }
         cx.notify();
     }
@@ -566,6 +559,17 @@ impl Desktop {
         }
         cx.notify();
         true
+    }
+
+    fn intent(&self, r: &Recording) -> String {
+        let send = (!r.ending || r.can_submit)
+            && matches!(&r.target, Target::Pane(Some(dest), _) if self.display.nav.prompt_agent(dest));
+        let label = r.target.label(send);
+        if r.wake {
+            format!("Wake word / {label}")
+        } else {
+            label
+        }
     }
 
     // WindowDestination pins pane, endpoint, boot and connection generation.
@@ -1006,6 +1010,38 @@ impl Desktop {
 mod tests {
     use super::*;
 
+    #[test]
+    fn window_shortcuts_appear_once_per_action() {
+        let guide = include_str!("../../../../docs/config.md");
+        let mut seen = std::collections::HashSet::new();
+        for row in guide
+            .lines()
+            .skip_while(|line| *line != "## [window_keys]")
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .filter(|line| line.starts_with("| `"))
+        {
+            for key in row.split('|').nth(1).unwrap_or_default().split(',') {
+                let action = key.trim().trim_matches('`');
+                assert!(seen.insert(action), "duplicate window shortcut {action}");
+            }
+        }
+        assert!(seen.contains("toggle_speech"));
+        assert!(seen.contains("toggle_speech_master"));
+    }
+
+    #[test]
+    fn decision_and_unavailable_pane_labels_follow_the_destination() {
+        assert_eq!(pane_label("work", true), "Send in work");
+        assert_eq!(pane_label("work", false), "Paste in work");
+        let master = Target::Master(("chat".into(), Some(1)));
+        assert_eq!(master.label(false), "Send to Master");
+        let master = Target::Master(("chat".into(), None));
+        assert_eq!(master.label(true), "Paste in Master draft");
+        let lost = Target::Pane(None, "gone".into());
+        assert_eq!(lost.label(true), "Save text for copying");
+    }
+
     impl Dictation {
         /// Begin a wake dictation to Master as the listener does, moving a
         /// live one to finishing.
@@ -1051,7 +1087,7 @@ mod tests {
         voice.retain_result(Some("missing device".into()));
         voice.text = "review".into();
         voice.retain_result(None);
-        voice.picker = Some(vec![]);
+        voice.picker = Some(Default::default());
         voice.dismiss();
         assert_eq!(voice.saved.len(), 2);
         let displayed = Arc::clone(&voice.saved[0]);

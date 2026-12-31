@@ -329,13 +329,12 @@ pub(super) fn terminal_set_scroll_offset_from_bottom(
 }
 
 pub(super) fn terminal_extract_selection<P>(
-    core: &mut PaneTerminalCore,
+    terminal: &shepr_vt::Terminal,
     selection: &shepr_vt::selection::Selection<P>,
-) -> Option<String> {
+) -> Result<String, TerminalCopyMotionError> {
     let (start, end) = selection.ordered_rows();
-    let terminal = &core.terminal;
-    let start_row = terminal.screen_row_for_absolute(start.row)?;
-    let end_row = terminal.screen_row_for_absolute(end.row)?;
+    let start_row = copy_row(terminal, start.row)?;
+    let end_row = copy_row(terminal, end.row)?;
     let (start_col, end_col) = match selection.shape() {
         shepr_vt::selection::SelectionShape::Range => (start.col, end.col),
         shepr_vt::selection::SelectionShape::Lines => (0, terminal.cols().saturating_sub(1)),
@@ -345,7 +344,16 @@ pub(super) fn terminal_extract_selection<P>(
             Point::new(start_row, start_col),
             Point::new(end_row, end_col),
         )
-        .ok()
+        .map_err(|_| TerminalCopyMotionError::Unreadable)
+}
+
+pub(super) fn copy_row(
+    terminal: &shepr_vt::Terminal,
+    row: AbsRow,
+) -> Result<ScreenRow, TerminalCopyMotionError> {
+    terminal
+        .screen_row_for_absolute(row)
+        .ok_or(TerminalCopyMotionError::RowUnavailable)
 }
 
 /// Writes screen row `y`'s plain text into `line`, trailing blanks trimmed

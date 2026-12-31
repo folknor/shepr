@@ -186,7 +186,37 @@ async function step(spec) {
             });
             await page.waitForTimeout(250);
             return control("textbox=Message").waitFor();
-        case "pane-transcripts":
+        case "pane-transcripts": {
+            // Run the served processor with deterministic source clocks. The
+            // byte vector is also decoded by capture_golden_tail in audio.rs.
+            const processorSource = await page.evaluate(async () => {
+                const build = new URL(document.querySelector("script[type=module]").src).search;
+                return (await fetch("/pcm.js" + build)).text();
+            });
+            for (const sampleRate of [44100, 48000]) {
+                const messages = [];
+                let Capture;
+                require("node:vm").runInNewContext(processorSource, {
+                    sampleRate,
+                    AudioWorkletProcessor: class {
+                        port = {postMessage:data => messages.push(data)};
+                    },
+                    registerProcessor(name, ctor) { Capture = ctor; },
+                });
+                const capture = new Capture({processorOptions:{rate:16000, packet:800}});
+                capture.process([[new Float32Array(sampleRate / 20)]]);
+                capture.process([[Float32Array.of(-1, -1, -1, 1)]]);
+                capture.port.onmessage({data:"other"});
+                if (messages.length !== 1 || messages[0].length !== 800) throw Error("Bad packet");
+                capture.port.onmessage({data:"stop"});
+                if (messages.length !== 3 || messages[2] !== null) throw Error("Bad flush");
+                await page.evaluate(async samples => {
+                    const build = new URL(document.querySelector("script[type=module]").src).search;
+                    const {encode} = await import("/audio.js" + build);
+                    const bytes = new Uint8Array(encode(0x01020304, 1, new Int16Array(samples)));
+                    if (bytes.join() !== "4,3,2,1,1,0,0,0,0,128,255,127") throw Error("Bad PCM tail");
+                }, Array.from(messages[1]));
+            }
             return page.evaluate(async () => {
                 const build = new URL(document.querySelector("script[type=module]").src).search;
                 const {microphone} = await import("/audio.js" + build);
@@ -199,7 +229,9 @@ async function step(spec) {
                 document.body.append(button);
                 try {
                     let port, request, deliveries = 0;
+                    let sampleRate = 8000;
                     window.AudioContext = class {
+                        sampleRate = sampleRate;
                         state = "running";
                         audioWorklet = {addModule() {}};
                         resume() {}
@@ -217,6 +249,21 @@ async function step(spec) {
                     });
                     const voice = microphone(msg => { request = msg; return true; }, () => {}, () => {});
                     const tap = () => voice.record(button, () => "pane", () => deliveries++, () => true);
+                    await tap();
+                    if (port || voice.busy()) throw Error("Low sample rate accepted");
+                    sampleRate = 48000;
+                    for (const extra of [0, 1]) {
+                        await tap();
+                        for (let i = 0; i < 2400; i++) await port.onmessage({data:new Int16Array(800)});
+                        if (extra) await port.onmessage({data:new Int16Array(1)});
+                        else {
+                            await tap();
+                            await port.onmessage({data:null});
+                        }
+                        if (extra ? voice.busy() : request.type !== "stop" || request.count !== 2400)
+                            throw Error("Wrong recording budget");
+                        voice.cancel();
+                    }
                     for (const phase of ["capture", "flush", "decode", "names"]) {
                         await tap();
                         const id = request.id;
@@ -285,6 +332,7 @@ async function step(spec) {
                     ![...cards].every(card => card.textContent.includes("spoken words")))
                     throw Error("Lost pane transcript or delivery status");
             });
+        }
         case "build-binding":
             return page.evaluate(async () => {
                 const build = new URL(document.querySelector("script[type=module]").src).search;

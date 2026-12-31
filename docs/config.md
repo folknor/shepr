@@ -175,7 +175,9 @@ stopped and Interrupt what is working. This interrupts Master in Master
 view or the focused agent in workspace view. A refusal never switches
 targets. Only Claude Code and Codex with a visible Escape interrupt hint
 can receive an agent interrupt. The owning server rechecks the focused
-agent and its working state. Queued means delivery is unconfirmed.
+agent and its working state. It refuses the interrupt if the foreground
+job leader's process name alone cannot identify that agent.
+Queued means delivery is unconfirmed.
 An already detached deploy continues independently. Other phrases
 start as Cancel this dictation while dictating. Choose the action and when it applies. Busy means
 Master or the agent in the focused pane is working. Always also listens
@@ -694,6 +696,11 @@ workspaces or agents are listed:
 | Log in | SSH refused the client. The client does not retry by itself, because repeated refused logins can get your address banned by the machine. Fix access (ssh to the machine yourself to check), then choose the entry to try again, or run `shepr` again to be prompted. |
 | Unavailable | The badge before the name shows what needs repair. If the connection worker stopped unexpectedly, relaunch the client to reconnect to this machine. |
 
+Closing the client cancels pending steps of Connect and Restart. A command
+already being sent can still take effect. If you close during Restart after
+the stop goes out but before the start, the machine can stay stopped. Choose
+Connect when you return to start it.
+
 Choose an entry with a click, or in navigate mode (`prefix+w`) by moving onto
 it and pressing Enter. In the expanded sidebar the badge before the name
 appears when there is a reason to show, and clicking it opens that. In the
@@ -810,7 +817,9 @@ execute or has a non-UTF-8 path or control characters in its path, Drive
 and restore refuse to start Claude. Restore keeps the pane waiting and
 reports the manual resume command. Restart the server after fixing the
 install. The launcher also refuses an invalid HOME, such as a relative
-path.
+path, and an invalid `CLAUDE_CONFIG_DIR`. It expands a leading `~` or
+`~/` against HOME before handing the directory to Claude. Unset
+`CLAUDE_CONFIG_DIR` to use `~/.claude`. An empty value stops the launch.
 
 If you already use hrafnar's global `claude_token_command`, there is nothing
 to add to either shepr file. On each host shepr reads
@@ -963,7 +972,13 @@ when the registration is shared with other machines that have different home
 paths. Export overrides on each host where both the server at launch (including
 non-interactive SSH startup) and the agent running the hook see the same value.
 Use absolute paths. Agent-specific command overrides also accept `~` and `~/...`.
-A relative directory stops the command before it runs the script.
+Other relative directories stop the command before it runs the script.
+For `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, shepr also refuses surrounding
+ASCII whitespace. Empty `CODEX_HOME` uses `~/.codex`. Empty
+`CLAUDE_CONFIG_DIR` stops installation and hook execution for Claude.
+The usage meter still checks both default directories independently of
+any overrides. Only the selected Claude directory can use the server's
+inherited token or helper.
 
 ## [server]
 

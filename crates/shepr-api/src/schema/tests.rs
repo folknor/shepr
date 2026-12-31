@@ -390,6 +390,8 @@ fn error_response_round_trips() {
     let response = ErrorResponse {
         id: Some("req_1".into()),
         error: ErrorBody {
+            stage: crate::error::FailureStage::Refused,
+            pane_id: Some("p_1".into()),
             code: crate::error::ApiErrorCode::PaneNotFound,
             message: "pane p_1 not found".into(),
         },

@@ -160,6 +160,7 @@ impl ClientShellState {
         self.submit(
             EndpointCommand::PaneSelectionRead(shepr_protocol::command::PaneSelectionReadParams {
                 pane_id,
+                screen_generation: self.mouse_selection.screen_generation,
                 anchor: shepr_protocol::command::PaneTextPoint {
                     row: anchor.row,
                     col: anchor.col,

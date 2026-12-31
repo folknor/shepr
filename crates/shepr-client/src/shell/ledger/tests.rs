@@ -20,9 +20,9 @@ use shepr_protocol::command::{CommandKind, EndpointCommand, EndpointReply};
 fn ids_are_unique_and_never_reused() {
     let mut l = Ledger::default();
     let boot = crate::tests::test_boot_id("boot");
-    let a = l.open(boot.clone(), CommandKind::WorkspaceRename, Work::Plain);
+    let a = l.open(boot.clone(), CommandKind::WorkspaceRename, None, Work::Plain);
     l.take(&a);
-    let b = l.open(boot, CommandKind::WorkspaceRename, Work::Plain);
+    let b = l.open(boot, CommandKind::WorkspaceRename, None, Work::Plain);
     assert_ne!(a, b);
 }
 #[test]
@@ -37,6 +37,7 @@ fn an_entry_is_taken_once() {
     let id = l.open(
         crate::tests::test_boot_id("boot"),
         CommandKind::WorkspaceRename,
+        None,
         Work::Plain,
     );
     assert!(l.take(&id).is_some());
@@ -166,13 +167,14 @@ fn failed_selection_copy_does_not_send_terminal_input() {
     ));
     for result in [
         Some(Ok(EndpointReply::PaneSelection {
+            screen_generation: 0,
             pane_id: test_pane_id("w1:p1"),
             text: String::new(),
         })),
         None,
         Some(Err(ClientShellEndpointError::Server(
-            shepr_protocol::command::EndpointError::Unavailable(
-                "selection text is unavailable".into(),
+            shepr_protocol::command::EndpointError::CopyRead(
+                shepr_term::copy_motion::CopyReadError::RowUnavailable,
             ),
         ))),
     ] {
@@ -322,16 +324,18 @@ fn a_dropped_request_runs_its_rollback_and_sends_nothing() {
 
 #[test]
 fn answering_a_request_twice_applies_it_once() {
-    check_selection_answer("w1:p1", 1);
+    check_selection_answer("w1:p1", 0, 1);
 }
 
 #[test]
 fn a_foreign_selection_never_reaches_the_clipboard() {
-    check_selection_answer("w1:p2", 0);
+    check_selection_answer("w1:p2", 0, 0);
+    check_selection_answer("w1:p1", 1, 0);
 }
 
 fn selection_read() -> EndpointCommand {
     EndpointCommand::PaneSelectionRead(shepr_protocol::command::PaneSelectionReadParams {
+        screen_generation: 0,
         pane_id: test_pane_id("w1:p1"),
         anchor: shepr_protocol::command::PaneTextPoint {
             row: shepr_term::AbsRow(0),
@@ -344,7 +348,7 @@ fn selection_read() -> EndpointCommand {
     })
 }
 
-fn check_selection_answer(pane: &str, writes: usize) {
+fn check_selection_answer(pane: &str, screen_generation: u64, writes: usize) {
     let mut s = ready_shell();
     let mut out = ClientShellInput::default();
     assert_eq!(
@@ -359,6 +363,7 @@ fn check_selection_answer(pane: &str, writes: usize) {
     );
     let id = request_id(&out.actions).to_owned();
     let reply = EndpointReply::PaneSelection {
+        screen_generation,
         pane_id: test_pane_id(pane),
         text: "text".into(),
     };
@@ -375,6 +380,7 @@ fn foreign_copy_answers_finish_without_applying_the_reply() {
     let cursor = s.copy.as_ref().expect("copy session").cursor;
     let motion = s.handle_input_bytes(b"w");
     let reply = EndpointReply::PaneCopyMotion {
+        screen_generation: 0,
         pane_id: foreign,
         cursor: shepr_protocol::command::PaneTextPoint {
             row: cursor.row,
@@ -412,6 +418,7 @@ fn foreign_scroll_and_word_answers_end_their_own_flights() {
 
     let id = start_word(&mut s);
     let reply = EndpointReply::PaneSelection {
+        screen_generation: 0,
         pane_id: test_pane_id("w1:p2"),
         text: "foreign".into(),
     };
@@ -481,6 +488,7 @@ fn a_word_selection_answer_for_a_replaced_gesture_is_ignored() {
         &mut s,
         &old,
         Ok(EndpointReply::PaneSelection {
+            screen_generation: 0,
             pane_id: test_pane_id("w1:p1"),
             text: "word".into(),
         }),

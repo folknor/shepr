@@ -23,11 +23,13 @@ adapted from the pulseaudio crate. Ship both voice notices with the GUI.
 Use the PulseAudio protocol over a local Unix socket. An explicit
 `PULSE_SERVER` restricts discovery to its absolute Unix addresses
 (`unix:/path` or `/path`, optionally tagged with the machine ID).
+An explicit server skips runtime directory validation.
 Otherwise try `$PULSE_RUNTIME_PATH/native`, `$XDG_RUNTIME_DIR/pulse/native`,
 `/run/user/<uid>/pulse/native` and `/run/pulse/native`, in order.
 For a private runtime set `PULSE_SERVER=unix:$runtime/pulse/native`
 where `runtime` is the desktop runtime directory.
 `PULSE_COOKIE` must name an absolute 256-byte cookie file if set.
+An explicit cookie skips validation of the fallback cookie directories.
 Otherwise try `$XDG_CONFIG_HOME/pulse/cookie`, `~/.config/pulse/cookie`
 and `~/.pulse-cookie`, then allow local peer authentication.
 
@@ -45,7 +47,9 @@ the pane, boot and connection at delivery. Preserve Master drafts and
 bind decisions to the displayed proposal revision. Escape cancels through
 decoder join. A capture error, lost audio or failed piece invalidates
 the result. A partial preview can survive in a draft but cannot send or
-paste. Keep the final text available for explicit Copy. See
+paste. Keep refused or uncertain results available for Copy text.
+Release the local copy once the pane queue accepts the words or the
+active Master draft takes them on a clean completion. See
 `shepr man drive` for shortcuts and send rules.
 
 ## Optional continuous engine

@@ -64,24 +64,21 @@ fn snapshot(cx: &mut gpui::AsyncApp, this: &gpui::WeakEntity<Desktop>) -> io::Re
             if !desktop.master.open
                 && desktop.display.surface.is_some()
                 && let Some(surface) = desktop.painted.borrow().as_ref()
+                && !surface.transform.visible.is_empty()
             {
                 let frame = &surface.frame;
                 let mut text = String::new();
-                for y in 0..frame.height() {
-                    for x in 0..frame.width() {
+                let (cols, rows) = surface.transform.cells();
+                for y in rows {
+                    for x in cols.clone() {
                         if let Some(cell) = frame.cell(x, y) {
                             text.push_str(&cell.symbol);
                         }
                     }
                     text.push('\n');
                 }
-                let grid = crate::terminal::Grid::new(window,desktop.settings.terminal()).geometry(window.viewport_size());
-                let origin = desktop.origin.get();
-                let x = f64::from(f32::from(origin.x) * window.scale_factor());
-                let y = f64::from(f32::from(origin.y) * window.scale_factor());
-                let bounds = grid.cell().cell().map(|cell| [x,y,
-                    x + f64::from(frame.width()) * f64::from(cell.width().get()),
-                    y + f64::from(frame.height()) * f64::from(cell.height().get())]);
+                let b = surface.transform.visible;
+                let bounds = [b.left(), b.top(), b.right(), b.bottom()];
                 tree["nodes"]["terminal"] =
                     json!({"bounds":bounds,"aria":{"role":"Terminal","label":"Terminal","value":text}});
             }

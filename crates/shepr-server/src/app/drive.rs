@@ -14,6 +14,7 @@ use shepr_api::schema::{
 use shepr_config::projects::{Profile, Profiles, Settings};
 use shepr_core::{absolute_path::AbsolutePath, layout::PaneId};
 use shepr_paths::BuildProfile;
+use shepr_mux::terminal::PaneStartFailure;
 use shepr_platform::unpredictable_token;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -42,7 +43,10 @@ struct Prompt {
 impl Prompt {
     fn new(text: &str) -> Result<Self, ApiError> {
         if !valid_prompt(text) {
-            return Err(invalid("expected nonempty prompt within byte limit"));
+            return Err(ApiError::new(
+                ApiErrorCode::InvalidPrompt,
+                "expected nonempty prompt within byte limit",
+            ));
         }
         let id = identifier()?;
         Ok(Self {
@@ -145,15 +149,20 @@ impl App {
         profile: Option<LaunchProfile>,
         geometry: super::SpawnGeometry,
     ) -> ApiResult {
-        check_review(&params, profile.as_ref())?;
+        check_review(&params, profile.as_ref()).map_err(ApiError::refused)?;
         let cwd = AbsolutePath::new(params.project)
-            .map_err(|_| invalid("expected absolute project path"))?;
-        let submission = Prompt::new(&params.text)?;
+            .map_err(|_| invalid("expected absolute project path").refused())?;
+        let submission = Prompt::new(&params.text).map_err(ApiError::refused)?;
         let (agent, conversation, args) =
-            launch_arguments(params.agent, profile.as_ref(), &submission)?;
+            launch_arguments(params.agent, profile.as_ref(), &submission)
+                .map_err(ApiError::refused)?;
         let (program, args) =
             crate::claude::pane_command(&self.claude_launcher, agent, agent.executable(), args)
-                .map_err(|error| ApiError::new(ApiErrorCode::ServerUnavailable, error))?;
+                .map_err(|error| {
+                    ApiError::new(ApiErrorCode::LauncherUnavailable, error).refused()
+                })?;
+        // Creation can fail committing the workspace after launch. From
+        // here even a status lookup error leaves the send unconfirmed.
         let outcome = self
             .create_workspace_with_agent(&cwd, geometry, Some((&program, args)))
             .map_err(|_| {
@@ -198,7 +207,7 @@ impl App {
     }
 
     pub(crate) fn drive_read(&self, raw: &str) -> ApiResult {
-        self.drive_status(raw, true)
+        self.drive_status(raw, true).map_err(ApiError::refused)
     }
 
     fn drive_status(&self, raw: &str, include_reply: bool) -> ApiResult {
@@ -224,6 +233,14 @@ impl App {
         let live = record.and_then(|r| r.current(&view));
         let submission = record.and_then(|r| r.latest.as_ref()).map(|s| &s.prompt);
         Ok(ResponseResult::Drive(DriveStatus {
+            launch_refused: matches!(
+                terminal.start_failure(),
+                Some(
+                    PaneStartFailure::DirectoryUnavailable { .. }
+                        | PaneStartFailure::DirectoryUnreadable { .. }
+                        | PaneStartFailure::ShellStartFailed { .. }
+                )
+            ),
             profile: launch.and_then(|s| s.profile.clone()),
             agent: launch.map(|s| s.agent).or(agent),
             directory: self
@@ -261,19 +278,31 @@ impl App {
     }
 
     pub(super) fn drive_prompt(&mut self, params: &DrivePrompt) -> ApiResult {
+        self.handoff_prompt(params).map_err(ApiError::refused)?;
+        self.drive_status(&params.pane_id, false)
+    }
+
+    // Record::send only fails before the offer channel takes the message.
+    fn handoff_prompt(&mut self, params: &DrivePrompt) -> Result<(), ApiError> {
         let (_, pane) = self.json_pane_with_id(&params.pane_id)?;
         if self
             .state
             .terminal(pane)
             .is_some_and(|terminal| terminal.agent_resume().waiting_agent().is_some())
         {
-            return Err(invalid("pane is waiting for a restore choice"));
+            return Err(ApiError::new(
+                ApiErrorCode::RestorePending,
+                "pane is waiting for a restore choice",
+            ));
         }
         let ResponseResult::Drive(status) = self.drive_status(&params.pane_id, false)? else {
             unreachable!()
         };
         if status.offer.as_ref() != Some(&params.offer) {
-            return Err(invalid("no matching idle agent offer"));
+            return Err(ApiError::new(
+                ApiErrorCode::StaleOffer,
+                "no matching idle agent offer",
+            ));
         }
         let submission = Prompt::new(&params.text)?;
         let runtime = self
@@ -284,8 +313,7 @@ impl App {
             .0
             .get_mut(&pane)
             .ok_or_else(|| invalid("no drive record"))?
-            .send(submission, || active_owner(runtime))?;
-        self.drive_status(&params.pane_id, false)
+            .send(submission, || active_owner(runtime))
     }
 
     pub(super) fn drive_observe(
@@ -385,7 +413,7 @@ fn profile_args(
         let sandbox = p
             .sandbox
             .as_deref()
-            .ok_or_else(|| invalid("missing Codex sandbox"))?;
+            .ok_or_else(|| ApiError::new(ApiErrorCode::InvalidProfile, "missing Codex sandbox"))?;
         args.extend(["--sandbox".into(), sandbox.into()]);
         sandbox == "workspace-write"
     } else {
@@ -478,7 +506,7 @@ impl std::fmt::Display for ProfileError {
         match self {
             Self::Unavailable(agent, names) => write!(
                 f,
-                "Unknown profile for {agent:?}. Available: {}. agy launches are unsupported.",
+                "Unknown profile for {agent:?}. Available: {}.",
                 names.join(", ")
             ),
             Self::Invalid => f.write_str("Invalid profile settings"),
@@ -546,7 +574,7 @@ pub(super) fn check_review(
         (None, None, None) => Ok(()),
         (Some(name), None, Some(p)) if name == &p.name => Ok(()),
         (Some(name), Some(expected), Some(p)) if name == &p.name && expected == p => Ok(()),
-        _ => Err(invalid("missing or changed profile")),
+        _ => Err(ApiError::new(ApiErrorCode::ProfileChanged, "missing or changed profile")),
     }
 }
 
@@ -563,3 +591,52 @@ pub(super) fn test_arguments(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use crate::test_support::WorkspaceFixture;
+
+    #[test]
+    fn unknown_profile_names_only_the_requested_agent() {
+        let error = ProfileError::Unavailable(DriveAgent::Claude, vec!["read".into()]);
+        assert_eq!(error.to_string(), "Unknown profile for Claude. Available: read.");
+    }
+
+    #[test]
+    fn lost_launch_status_is_not_an_exec_refusal() {
+        let cause = std::io::Error::other("launch");
+        for (failure, refused) in [
+            (PaneStartFailure::launch_unobservable(&cause), false),
+            (PaneStartFailure::shell_start_failed(&cause), true),
+        ] {
+            let mut app = App::new(&shepr_config::ServerConfig::default());
+            let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+            let pane = workspace.tree().root();
+            app.state.test_set_workspaces(vec![workspace]);
+            let id = app.state.pane(pane).expect("pane").public_id().to_string();
+            app.state.record_pane_start_failure(pane, failure);
+            let ResponseResult::Drive(status) = app.drive_read(&id).expect("read") else {
+                panic!("drive status")
+            };
+            assert_eq!(status.launch, DriveLaunch::Failed);
+            assert_eq!(status.launch_refused, refused);
+        }
+    }
+
+    #[test]
+    fn missing_pane_refuses_prompt_before_handoff() {
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let error = app
+            .drive_prompt(&DrivePrompt {
+                pane_id: "w999:p1".into(),
+                offer: "gone".into(),
+                text: "private".into(),
+            })
+            .expect_err("missing pane")
+            .into_body();
+        assert_eq!(error.stage, shepr_api::error::FailureStage::Refused);
+        assert_eq!(error.code, ApiErrorCode::PaneNotFound);
+        assert!(!error.message.contains("private"));
+    }
+}

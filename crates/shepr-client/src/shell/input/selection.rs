@@ -64,6 +64,9 @@ pub(in crate::shell) struct PaneFacts {
 /// range; click history can outlive a cleared range for double-clicks.
 #[derive(Default)]
 pub(in crate::shell) struct MouseSelection {
+    /// Captured when the range or word gesture starts. A later hit may
+    /// already describe a replacement screen.
+    pub(in crate::shell) screen_generation: u64,
     pub(in crate::shell) selection:
         Option<shepr_term::selection::Selection<shepr_protocol::PublicPaneId>>,
     pub(super) focus_pending: Option<shepr_protocol::PublicPaneId>,
@@ -183,6 +186,11 @@ impl MouseSelection {
             .pane_id()
             .and_then(|id| surface.panes.iter().find(|p| &p.pane_id == id));
         let invalidated = match (before, next) {
+            (_, Some(pane))
+                if pane.scroll.is_none_or(|s| s.screen_generation != self.screen_generation) =>
+            {
+                true
+            }
             (PreviousPane::NoSurface, _) => true,
             (PreviousPane::Present(previous), Some(next)) => {
                 previous.inner_width != next.content_rect.width

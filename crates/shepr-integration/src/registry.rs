@@ -46,14 +46,12 @@ pub(super) const CLAUDE_REQUIRED_JSON_FIELDS: &[RequiredJsonField] = &[RequiredJ
     default: || {
         serde_json::json!({
             "type": "command",
-            "command": r#"{
-    dir="${CLAUDE_CONFIG_DIR:-${HOME:?}/.claude}"
-    case "$dir" in
-        /*) if [ "${SHEPR_BUILD_PROFILE:-}" = release ] && [ -n "${SHEPR_PANE_ID:-}" ] && [ -z "${HRAFNAR_WORKER_RUN:-}" ]; then
-            /usr/bin/timeout -s KILL 0.6s /usr/bin/python3 -I -S "$dir/hooks/shepr-limits.py"
-        fi ;;
-    esac
-} >/dev/null 2>&1 || :"#
+            "command": format!(r#"(
+    {}
+    if [ "${{SHEPR_BUILD_PROFILE:-}}" = release ] && [ -n "${{SHEPR_PANE_ID:-}}" ] && [ -z "${{HRAFNAR_WORKER_RUN:-}}" ]; then
+        /usr/bin/timeout -s KILL 0.6s /usr/bin/python3 -I -S "$hook_dir/hooks/shepr-limits.py"
+    fi
+) >/dev/null 2>&1 || :"#, super::command::config_setup(shepr_core::env::ConfigRoot::Claude))
         })
     },
 }];

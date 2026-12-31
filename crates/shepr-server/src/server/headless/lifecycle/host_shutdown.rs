@@ -6,17 +6,16 @@
 //! again with `PrepareForShutdown(false)`.
 //!
 //! The monitor holds a delay inhibitor while no shutdown is pending. On a
-//! warning it sets the server's `requested` flag and wakes the server, which
+//! warning it publishes a generation and wakes the server, which
 //! writes a checkpoint and then calls [`HostShutdownMonitor::release_delay_lock`];
 //! only then is the inhibitor dropped, so the shutdown is held up exactly as
 //! long as the checkpoint takes. A connection made after shutdown preparation
 //! began cannot acquire a delay inhibitor; it still reports the warning and
 //! asks the server to checkpoint, but cannot delay that shutdown. The monitor
-//! keeps watching: on a cancellation it clears the flag, wakes the server
+//! keeps watching: on a cancellation it clears the warning, wakes the server
 //! again and takes a fresh inhibitor for the next warning.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use tokio::sync::watch;
@@ -37,16 +36,10 @@ pub(in crate::server::headless) struct HostShutdownMonitor {
 }
 
 impl HostShutdownMonitor {
-    /// Start watching. `requested` is set while a host shutdown is pending
-    /// and cleared when it is cancelled; `wake` runs after every change.
-    /// Must be called inside a tokio runtime.
-    pub(in crate::server::headless) fn start(
-        requested: Arc<AtomicBool>,
-        wake: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
+    /// Publish each change before waking the server. Start inside Tokio.
+    pub(in crate::server::headless) fn start(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let shared = Arc::new(Shared {
-            requested,
-            generation: AtomicU64::new(0),
+            warning: Mutex::default(),
             wake: Box::new(wake),
         });
         let (checkpointed, checkpoints) = watch::channel(None);
@@ -58,18 +51,15 @@ impl HostShutdownMonitor {
         }
     }
 
-    /// Generation associated with the shutdown warning currently pending.
-    pub(in crate::server::headless) fn warning_generation(&self) -> Option<WarningGeneration> {
-        self.shared.warning_generation()
+    pub(super) fn warning(&self) -> Warning {
+        *self.shared.warning()
     }
 
-    /// Tell the monitor that the session checkpoint answering the current
-    /// shutdown warning is on disk, so it can release its delay inhibitor
-    /// and let the shutdown proceed. A call with no warning pending, or one
-    /// that races a cancellation, is ignored: each warning is numbered, and
-    /// only a release for the warning still pending counts.
+    /// Tell the monitor that the checkpoint attempt for the current warning
+    /// has ended. The monitor checks the generation again before releasing
+    /// the inhibitor in case a cancellation raced this acknowledgement.
     pub(in crate::server::headless) fn release_delay_lock(&self, generation: WarningGeneration) {
-        if self.warning_generation() == Some(generation) {
+        if self.shared.warning_generation() == Some(generation) {
             self.checkpointed.send_replace(Some(generation));
         }
     }
@@ -81,19 +71,33 @@ impl Drop for HostShutdownMonitor {
     }
 }
 
+/// Keep the last number through cancellation so a rapid reannouncement
+/// cannot reuse the identity of a checkpoint still in flight.
+#[derive(Clone, Copy, Default)]
+pub(in crate::server::headless) struct Warning {
+    last: Option<WarningGeneration>,
+    pub(super) pending: bool,
+}
+
+impl Warning {
+    pub(super) fn generation(self) -> Option<WarningGeneration> {
+        if self.pending { self.last } else { None }
+    }
+}
+
 struct Shared {
-    requested: Arc<AtomicBool>,
-    /// Counts warnings; bumped before `requested` is set, so a server that
-    /// sees the flag and then reads this gets the warning it answered (or a
-    /// newer one).
-    generation: AtomicU64,
+    warning: Mutex<Warning>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Shared {
+    fn warning(&self) -> std::sync::MutexGuard<'_, Warning> {
+        self.warning.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Report a pending shutdown, once per warning.
     fn announce(&self) {
-        if self.requested.load(Ordering::Acquire) {
+        if self.warning_generation().is_some() {
             return;
         }
         let generation = self.start_warning();
@@ -106,7 +110,7 @@ impl Shared {
         );
     }
 
-    /// Refresh a warning after reconnecting if the flag could have hidden a
+    /// Refresh a warning after reconnecting if the outage could have hidden a
     /// cancellation and a second warning while logind was unavailable.
     fn refresh_warning(&self) {
         let generation = self.start_warning();
@@ -120,32 +124,33 @@ impl Shared {
     }
 
     fn start_warning(&self) -> WarningGeneration {
-        let generation = self
-            .generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.requested.store(true, Ordering::Release);
+        // The monitor task is the only publisher. Never wake or log under
+        // the lock that the server uses to sample the warning.
+        let generation = {
+            let mut warning = self.warning();
+            let next = warning.last.map_or(1, |last| last.as_u64().wrapping_add(1));
+            let generation = WarningGeneration(next);
+            warning.last = Some(generation);
+            warning.pending = true;
+            generation
+        };
         (self.wake)();
-        WarningGeneration(generation)
+        generation
     }
 
-    /// Report that the pending shutdown was called off.
     fn cancel(&self) {
-        if self.requested.swap(false, Ordering::AcqRel) {
+        let pending = std::mem::take(&mut self.warning().pending);
+        if pending {
             (self.wake)();
         }
     }
 
-    /// The identity of the shutdown warning currently pending.
     fn warning_generation(&self) -> Option<WarningGeneration> {
-        self.requested
-            .load(Ordering::Acquire)
-            .then(|| WarningGeneration(self.generation.load(Ordering::Acquire)))
+        self.warning().generation()
     }
 
-    /// Whether the server checkpointed the warning now pending.
     fn checkpointed(&self, released_generation: Option<WarningGeneration>) -> bool {
-        self.requested.load(Ordering::Acquire) && released_generation == self.warning_generation()
+        released_generation.is_some() && released_generation == self.warning_generation()
     }
 }
 
@@ -159,19 +164,25 @@ async fn monitor(shared: Arc<Shared>, mut checkpoints: watch::Receiver<Option<Wa
     // The sender lives in the handle, whose drop also aborts this task; a
     // closed channel only means the abort has not landed yet.
     while checkpoints.has_changed().is_ok() {
-        let mut connected_at = None;
+        let mut subscribed_at = None;
         let result = watch_shutdown(
             &shared,
             &mut checkpoints,
             refresh_pending_warning,
-            &mut connected_at,
+            &mut subscribed_at,
         )
         .await;
-        let shutdown_pending = shared.requested.load(Ordering::Acquire);
+        let generation = shared.warning_generation();
+        let shutdown_pending = generation.is_some();
         refresh_pending_warning |= shutdown_pending;
-        let lived = connected_at.map_or(std::time::Duration::ZERO, |at| at.elapsed());
-        let retry_delay =
-            reconnect_delay(reconnect_backoff, &mut failures, shutdown_pending, lived);
+        let retry_delay = reconnect_delay(
+            reconnect_backoff,
+            &mut failures,
+            shutdown_pending,
+            subscribed_at,
+            // headless-clock-sample-ok: end of the independent bus watch.
+            tokio::time::Instant::now(),
+        );
         match result {
             Ok(()) => {
                 refresh_pending_warning = shutdown_pending;
@@ -189,7 +200,7 @@ async fn monitor(shared: Arc<Shared>, mut checkpoints: watch::Receiver<Option<Wa
                     shepr_platform::structured_log!(
                         WARN, event = shutdown.notification, outcome = Unavailable,
                         shutdown_pending,
-                        generation = shared.generation.load(Ordering::Acquire),
+                        generation = generation.map(WarningGeneration::as_u64),
                         error = %err, retry_seconds = retry_delay.as_secs(),
                         "host shutdown notification unavailable"
                     );
@@ -197,7 +208,7 @@ async fn monitor(shared: Arc<Shared>, mut checkpoints: watch::Receiver<Option<Wa
                     shepr_platform::structured_log!(
                         DEBUG, event = shutdown.notification, outcome = Unavailable,
                         shutdown_pending,
-                        generation = shared.generation.load(Ordering::Acquire),
+                        generation = generation.map(WarningGeneration::as_u64),
                         error = %err, retry_seconds = retry_delay.as_secs(),
                         "host shutdown notification unavailable"
                     );
@@ -216,9 +227,10 @@ fn reconnect_delay(
     backoff: Backoff,
     failures: &mut u32,
     shutdown_pending: bool,
-    lived: std::time::Duration,
+    subscribed_at: Option<tokio::time::Instant>,
+    ended_at: tokio::time::Instant,
 ) -> std::time::Duration {
-    if lived >= SHUTDOWN_RECONNECT_STABLE_TIME {
+    if subscribed_at.is_some_and(|start| ended_at - start >= SHUTDOWN_RECONNECT_STABLE_TIME) {
         *failures = 0;
     }
     let delay = backoff.delay_after(if shutdown_pending { 0 } else { *failures });
@@ -230,13 +242,17 @@ async fn watch_shutdown(
     shared: &Shared,
     checkpoints: &mut watch::Receiver<Option<WarningGeneration>>,
     refresh_pending_warning: bool,
-    connected_at: &mut Option<tokio::time::Instant>,
+    subscribed_at: &mut Option<tokio::time::Instant>,
 ) -> zbus::Result<()> {
     let connection = zbus::Connection::system().await?;
-    // headless-clock-sample-ok: measure the real bus watch lifetime, independent
-    // of the app event loop, to decide when reconnect failures may reset.
-    *connected_at = Some(tokio::time::Instant::now());
-    watch_connection(connection, shared, checkpoints, refresh_pending_warning).await
+    watch_connection(
+        connection,
+        shared,
+        checkpoints,
+        refresh_pending_warning,
+        subscribed_at,
+    )
+    .await
 }
 
 async fn take_inhibitor(manager: &zbus::Proxy<'_>) -> zbus::Result<zbus::OwnedFd> {
@@ -263,6 +279,7 @@ async fn watch_connection(
     shared: &Shared,
     checkpoints: &mut watch::Receiver<Option<WarningGeneration>>,
     refresh_pending_warning: bool,
+    subscribed_at: &mut Option<tokio::time::Instant>,
 ) -> zbus::Result<()> {
     let manager = zbus::Proxy::new(
         &connection,
@@ -274,13 +291,16 @@ async fn watch_connection(
     let mut owners = manager.receive_owner_changed().await?;
     let mut signals = manager.receive_signal("PrepareForShutdown").await?;
     let mut preparing: bool = manager.get_property("PreparingForShutdown").await?;
+    // headless-clock-sample-ok: only a fully initialized bus watch can
+    // reset the reconnect streak. Slow proxy and subscription failures cannot.
+    *subscribed_at = Some(tokio::time::Instant::now());
     let mut inhibitor = None;
     let mut retry = None;
     let mut degraded = false;
     tracing::debug!("host shutdown notification ready");
 
     if preparing {
-        if refresh_pending_warning && shared.requested.load(Ordering::Acquire) {
+        if refresh_pending_warning && shared.warning_generation().is_some() {
             shared.refresh_warning();
         } else {
             shared.announce();
@@ -294,7 +314,7 @@ async fn watch_connection(
                     DEBUG,
                     event = shutdown.delay_release,
                     outcome = Released,
-                    generation = shared.generation.load(Ordering::Acquire),
+                    generation = shared.warning_generation().map(WarningGeneration::as_u64),
                     "session checkpoint finished; releasing the shutdown delay lock"
                 );
                 inhibitor = None;
@@ -368,21 +388,33 @@ async fn watch_connection(
 }
 
 #[cfg(test)]
+impl Warning {
+    /// Bus-free phase tests inject a pending state without a logind identity.
+    pub(in crate::server::headless) fn store(
+        &mut self,
+        pending: bool,
+        _: std::sync::atomic::Ordering,
+    ) {
+        self.pending = pending;
+    }
+}
+
+#[cfg(test)]
 impl HostShutdownMonitor {
+    pub(super) fn test_flag(&self) -> std::sync::MutexGuard<'_, Warning> {
+        self.shared.warning()
+    }
+
     /// A warning source without a bus, retaining the real generation and
     /// checkpoint acknowledgement machinery. The lifecycle regression needs
     /// only this boundary; injecting bus connections and reconnect delays
     /// would couple that test to transport behavior it does not exercise.
-    pub(super) fn test_warning(
-        requested: Arc<AtomicBool>,
-    ) -> (Self, watch::Receiver<Option<WarningGeneration>>) {
+    pub(super) fn test_warning() -> (Self, watch::Receiver<Option<WarningGeneration>>) {
         let shared = Arc::new(Shared {
-            requested,
-            generation: AtomicU64::new(0),
+            warning: Mutex::default(),
             wake: Box::new(|| {}),
         });
         let (checkpointed, checkpoints) = watch::channel(None);
-        shared.announce();
         let task = tokio::spawn(std::future::pending());
         (
             Self {
@@ -392,6 +424,14 @@ impl HostShutdownMonitor {
             },
             checkpoints,
         )
+    }
+
+    pub(super) fn test_announce(&self) {
+        self.shared.announce();
+    }
+
+    pub(super) fn test_cancel_warning(&self) {
+        self.shared.cancel();
     }
 
     pub(super) fn test_refresh_warning(&self) {
@@ -405,7 +445,7 @@ mod tests {
     use std::io::{BufRead, Read};
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Stdio};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     #[test]
@@ -414,24 +454,33 @@ mod tests {
             SHUTDOWN_RECONNECT_INITIAL_DELAY,
             SHUTDOWN_RECONNECT_MAX_DELAY,
         );
+        let start = tokio::time::Instant::now();
+        let stable = start + SHUTDOWN_RECONNECT_STABLE_TIME;
         let mut failures = 0;
         for earlier in 0..4 {
             assert_eq!(
-                reconnect_delay(retry, &mut failures, false, Duration::ZERO),
+                reconnect_delay(retry, &mut failures, false, Some(start), start),
                 retry.delay_after(earlier)
             );
         }
         assert_eq!(
-            reconnect_delay(retry, &mut failures, true, Duration::ZERO),
+            reconnect_delay(retry, &mut failures, true, Some(start), start),
             retry.delay_after(0)
         );
         assert_eq!(failures, 5, "a pending warning retains the failure streak");
         assert_eq!(
-            reconnect_delay(retry, &mut failures, false, Duration::ZERO),
+            reconnect_delay(retry, &mut failures, false, Some(start), start),
             retry.delay_after(5)
         );
+        // Setup took the entire stability interval but failed before a
+        // subscription became usable. Only a live watch earns a reset.
         assert_eq!(
-            reconnect_delay(retry, &mut failures, false, SHUTDOWN_RECONNECT_STABLE_TIME),
+            reconnect_delay(retry, &mut failures, false, None, stable),
+            retry.delay_after(6)
+        );
+        assert_eq!(failures, 7);
+        assert_eq!(
+            reconnect_delay(retry, &mut failures, false, Some(start), stable),
             retry.delay_after(0)
         );
         assert_eq!(failures, 1);
@@ -449,12 +498,14 @@ mod tests {
         };
         monitor.shared.announce();
         let first = monitor
-            .warning_generation()
+            .warning()
+            .generation()
             .expect("the first warning is pending");
         monitor.shared.cancel();
         monitor.shared.announce();
         let second = monitor
-            .warning_generation()
+            .warning()
+            .generation()
             .expect("the second warning is pending");
         assert_ne!(first, second);
         monitor.release_delay_lock(first);
@@ -466,8 +517,7 @@ mod tests {
     fn shared(wakes: &Arc<AtomicU64>) -> Shared {
         let wakes = Arc::clone(wakes);
         Shared {
-            requested: Arc::new(AtomicBool::new(false)),
-            generation: AtomicU64::new(0),
+            warning: Mutex::default(),
             wake: Box::new(move || {
                 wakes.fetch_add(1, Ordering::Relaxed);
             }),
@@ -482,11 +532,11 @@ mod tests {
         assert_eq!(wakes.load(Ordering::Relaxed), 0, "nothing to cancel");
         shared.announce();
         shared.announce();
-        assert!(shared.requested.load(Ordering::Acquire));
+        assert!(shared.warning_generation().is_some());
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         shared.cancel();
         shared.cancel();
-        assert!(!shared.requested.load(Ordering::Acquire));
+        assert!(shared.warning_generation().is_none());
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
     }
 
@@ -663,11 +713,9 @@ mod tests {
                 .build()
                 .await
                 .expect("test precondition");
-            let requested = Arc::new(AtomicBool::new(false));
             let wake = Arc::new(tokio::sync::Notify::new());
             let shared = Arc::new(Shared {
-                requested: Arc::clone(&requested),
-                generation: AtomicU64::new(0),
+                warning: Mutex::default(),
                 wake: Box::new({
                     let wake = Arc::clone(&wake);
                     move || wake.notify_one()
@@ -682,7 +730,7 @@ mod tests {
             let task = tokio::spawn({
                 let shared = Arc::clone(&shared);
                 async move {
-                    watch_connection(client, &shared, &mut checkpoints, denied)
+                    watch_connection(client, &shared, &mut checkpoints, denied, &mut None)
                         .await
                         .expect("test precondition");
                 }
@@ -696,18 +744,18 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), denial.notified())
                     .await
                     .expect("inhibition denied");
-                assert!(!requested.load(Ordering::Acquire));
+                assert!(shared.warning_generation().is_none());
                 emit(&service, true).await;
             }
             if !starts_without_lock {
                 inhibitor_count(&peers, 1).await;
-                assert!(!requested.load(Ordering::Acquire));
+                assert!(shared.warning_generation().is_none());
                 emit(&service, true).await;
             }
             tokio::time::timeout(Duration::from_secs(5), wake.notified())
                 .await
                 .expect("warning reported");
-            assert!(requested.load(Ordering::Acquire));
+            assert!(shared.warning_generation().is_some());
             if starts_without_lock {
                 assert!(peers.lock().expect("test precondition").is_empty());
                 if shutdown_races_inhibit {
@@ -739,7 +787,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), wake.notified())
                 .await
                 .expect("cancellation reported");
-            assert!(!requested.load(Ordering::Acquire));
+            assert!(shared.warning_generation().is_none());
             let expected_inhibitors = if starts_without_lock { 1 } else { 2 };
             inhibitor_count(&peers, expected_inhibitors).await;
             assert!(held(

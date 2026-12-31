@@ -347,6 +347,32 @@ fn stat_record(pid: u32, state: char, pgrp: u32, session: u32, tpgid: u32) -> Pr
 }
 
 #[test]
+fn input_checks_only_the_live_leader_of_the_same_foreground_job() {
+    let child = stat_record(100, 'S', 100, 100, 200);
+    let mut leader = stat_record(200, 'S', 200, 100, 200);
+    leader.comm = "node".into();
+    let probe = |after_child, after_leader| {
+        let mut reads = [child.clone(), leader.clone(), after_child, after_leader].into_iter();
+        foreground_leader_comm_from(child.pid, |pid| {
+            let record = reads.next().expect("bounded stat reads");
+            assert_eq!(record.pid, pid);
+            Some(record)
+        })
+    };
+    assert_eq!(probe(child.clone(), leader.clone()).as_deref(), Some("node"));
+    let shell_back = stat_record(100, 'S', 100, 100, 100);
+    assert_eq!(probe(shell_back, leader.clone()), None);
+    let mut replaced = leader.clone();
+    replaced.start_ticks += 1;
+    assert_eq!(probe(child.clone(), replaced), None);
+    let mut changed = leader.clone();
+    changed.comm = "codex".into();
+    assert_eq!(probe(child.clone(), changed), None);
+    let exited = stat_record(200, 'Z', 200, 100, 200);
+    assert_eq!(probe(child.clone(), exited), None);
+}
+
+#[test]
 fn finished_leader_and_members_leave_only_live_group_members() {
     let members = [(30, 'Z'), (31, 'S'), (32, 'X')]
         .into_iter()

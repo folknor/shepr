@@ -239,6 +239,27 @@ mod tests {
     }
 
     #[test]
+    fn repeated_account_names_stop_after_eight_low_windows() {
+        let mut readings = Readings::default();
+        readings.receive(vec![Account {
+            name: "é".repeat(128),
+            provider: Provider::Claude,
+            hosts: vec![("desk".into(), Health::Current)],
+            windows: vec![Limit {
+                name: "5h".into(),
+                left: Some(10),
+                reset_minutes: None,
+                age_minutes: None,
+            }; 1000],
+        }]);
+        let warning = readings
+            .warning(&super::super::tests::start())
+            .expect("low readings");
+        assert_eq!(warning.matches("reported").count(), 8);
+        assert!(warning.contains("Further low readings omitted"));
+    }
+
+    #[test]
     fn a_bad_reading_costs_only_itself() {
         let limit = |name: &str, left| Limit {
             name: name.into(),

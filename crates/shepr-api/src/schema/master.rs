@@ -8,7 +8,7 @@
 //!
 //! - Status returns the server-issued generation id, state and revision.
 //!   Say takes nonblank text
-//!   up to 16384 bytes when Idle. When Blocked only a decision is valid.
+//!   up to [crate::MAX_MASTER_ORDER_BYTES] bytes when Idle. When Blocked only a decision is valid.
 //!   When expired Say appends Held and waits. Session requires an idle
 //!   matching revision and releases the held message once, if any. New
 //!   session preserves the id and advances the revision.
@@ -52,6 +52,15 @@
 
 use serde::{Deserialize, Serialize};
 use shepr_protocol::PublicPaneId;
+
+/// Exclusive end of the next half-open Turns request. Empty ranges are valid.
+pub fn turn_end(after: usize, before: usize) -> usize {
+    after.saturating_add(8192).min(before)
+}
+
+pub fn order_warning() -> String {
+    format!("Shorten the message to {} UTF-8 bytes.", crate::MAX_MASTER_ORDER_BYTES)
+}
 
 /// Both the fleet label and the kernel short hostname of the one owner.
 /// Machine selection never changes this route.
@@ -628,6 +637,15 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_split_without_losing_the_boundary() {
+        let end = usize::MAX;
+        let start = end - 8192;
+        assert_eq!(turn_end(start, end), end);
+        assert_eq!(turn_end(start - 1, end), end - 1);
+        assert_eq!(turn_end(end - 1, end), end);
+    }
 
     #[test]
     fn descriptions_distinguish_letter_and_multidigit_workspaces() {

@@ -101,6 +101,10 @@ pub struct DriveStatus {
     pub origin: Option<String>,
     pub pane_id: PublicPaneId,
     pub launch: DriveLaunch,
+    /// Positive evidence of a directory or exec failure. A failed pane
+    /// alone also covers losing the launch status while the child lived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_refused: bool,
     pub state: Option<AgentStatus>,
     pub offer: Option<String>,
     /// Compare with the id returned by start or prompt. A later submission

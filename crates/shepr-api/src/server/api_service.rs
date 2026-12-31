@@ -173,8 +173,15 @@ pub(super) fn handle_connection(
                 id,
                 error: crate::error::ApiError::new(
                     crate::error::ApiErrorCode::InvalidRequest,
-                    format!("invalid request: {request_error}"),
+                    // Deserializer diagnostics can quote request fields.
+                    format!(
+                        "invalid request: {:?} at line {} column {}",
+                        request_error.classify(),
+                        request_error.line(),
+                        request_error.column()
+                    ),
                 )
+                .refused()
                 .into_body(),
             };
             write_api_json_line_allow_disconnect(
@@ -328,14 +335,14 @@ fn route_request<'a>(
         MethodRoute::Socket(SocketMethod::Observed(expected)) => {
             if expected.boot_id != *boot_id || !expected.build_id.is_this_build() || !gate.is_open()
             {
-                return Route::Immediate(error_response_json(
+                return Route::Immediate(refusal_response_json(
                     &id,
                     crate::error::ApiErrorCode::InvalidRequest,
                     "server changed or is starting".to_owned(),
                 ));
             }
             let MethodRoute::App(operation) = expected.operation.into_route() else {
-                return Route::Immediate(error_response_json(
+                return Route::Immediate(refusal_response_json(
                     &id,
                     crate::error::ApiErrorCode::InvalidRequest,
                     "expected an app operation".to_owned(),
@@ -347,7 +354,7 @@ fn route_request<'a>(
     };
 
     if server_stop.is_requested() {
-        return Route::Immediate(error_response_json(
+        return Route::Immediate(refusal_response_json(
             &id,
             crate::error::ApiErrorCode::ServerUnavailable,
             shepr_protocol::ShutdownReason::Stopping.to_string(),
@@ -531,7 +538,7 @@ fn dispatch_to_app_result(
             ),
         };
         tracing::debug!(request_id, %message, "API request was not queued");
-        return (Err(crate::error::ApiError::new(code, message)), None);
+        return (Err(crate::error::ApiError::new(code, message).refused()), None);
     }
 
     // A timeout alone cannot retire queued work. Either a result or the loss
@@ -556,6 +563,17 @@ fn dispatch_to_app_result(
 }
 
 const APP_REQUEST_BUSY_MESSAGE: &str = "server is busy handling API requests; retry later";
+
+fn refusal_response_json(
+    id: &str,
+    code: crate::error::ApiErrorCode,
+    message: String,
+) -> crate::error::EncodedApiResponse {
+    crate::error::encode_result_with_outcome(
+        id.to_owned(),
+        Err(crate::error::ApiError::new(code, message).refused()),
+    )
+}
 
 fn error_response_json(
     id: &str,
@@ -1189,6 +1207,7 @@ mod tests {
             serde_json::from_str(&response.response.body).expect("test precondition");
 
         assert_eq!(response["id"], "overflow");
+        assert_eq!(response["error"]["stage"], "refused");
         assert_eq!(response["error"]["code"], "endpoint_busy");
         assert_eq!(
             response["error"]["message"],
@@ -1201,6 +1220,38 @@ mod tests {
                 .id,
             "already-queued"
         );
+    }
+
+    #[test]
+    fn closed_queue_and_lost_reply_have_different_stages() {
+        use crate::error::{ApiErrorCode, FailureStage};
+        for admitted in [false, true] {
+            let (tx, mut rx) = mpsc::channel::<ApiRequestMessage>(1);
+            let worker = if admitted {
+                Some(std::thread::spawn(move || drop(rx.blocking_recv())))
+            } else {
+                drop(rx);
+                None
+            };
+            let request = AppRequest {
+                id: "test".into(),
+                method: AppMethod::DriveRead(crate::schema::PaneTarget {
+                    pane_id: "w1:p1".into(),
+                }),
+            };
+            let (result, _) = dispatch_to_app_result(request, &tx, None, Duration::from_secs(5));
+            if let Some(worker) = worker {
+                worker.join().expect("app");
+            }
+            let error = result.expect_err("no answer").into_body();
+            assert_eq!(error.code, ApiErrorCode::ServerUnavailable);
+            let expected = if admitted {
+                FailureStage::Unconfirmed
+            } else {
+                FailureStage::Refused
+            };
+            assert_eq!(error.stage, expected);
+        }
     }
 
     #[test]
@@ -1293,6 +1344,7 @@ mod tests {
                 Some("bad-boot"),
             ),
             (r#"{"id":"truncated","method":"ping""#, None),
+            (r#"{"id":"bad","method":"drive.start","params":{"agent":"private"}}"#, Some("bad")),
             (r#"["not-an-object"]"#, None),
             (r#"{"id":"","method":"unknown"}"#, Some("")),
         ];
@@ -1315,6 +1367,8 @@ mod tests {
                 crate::error::ApiErrorCode::InvalidRequest
             );
             assert!(response.error.message.starts_with("invalid request: "));
+            assert!(!response.error.message.contains("private"));
+            assert_eq!(response.error.stage, crate::error::FailureStage::Refused);
             assert!(
                 api_rx.try_recv().is_err(),
                 "invalid requests must not dispatch"

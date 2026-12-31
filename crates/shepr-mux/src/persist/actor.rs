@@ -5,14 +5,12 @@
 //! structural snapshot and, per pane, a handle to its shell's cwd
 //! ([`super::PendingCwds`]). Everything that costs time (reading cwds from
 //! /proc, serializing, writing and syncing the layout file) happens on the
-//! persister's thread, one job at a time and in the order they were
-//! submitted. The exception is an inline persister (the thread could not be started): its jobs, expensive
-//! work included, run on the submitting thread, which for a server is the
-//! event loop.
+//! persister's thread. If startup fails after restore has launched panes,
+//! the server keeps the lease and reports persistence stopped for this boot.
 //!
 //! The lease is released only when the persister is retired, after every
 //! submitted job has finished or been abandoned.
-//! If a job panics, on either kind of worker, it fails closed: it reports a
+//! If a job panics, it fails closed: it reports a
 //! refusal for that job and later submissions, keeps the writer (and lease)
 //! alive, and releases the lease only after the persister is retired.
 //!
@@ -21,6 +19,7 @@
 //! in place, so an event loop waiting on that signal wakes to reap it rather
 //! than polling for it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
@@ -146,11 +145,8 @@ impl PersistState {
         }
     }
 
-    /// Runs `work` under the persister's panic contract, whichever worker owns
-    /// the state. Work that panics fails, as does every later one, and the
-    /// state is kept so the lease stays held until retirement. For an inline
-    /// persister this means a panicking save no longer ends the server: it
-    /// keeps running with saves off, which the error log says once.
+    /// Keep the writer outside the unwind boundary so a failed job cannot
+    /// release the lease while the server still owns live panes.
     fn run_guarded(&mut self, work: Work) -> Result<(), SaveError> {
         if !self.accepting_jobs {
             return Err(stopped_after_panic());
@@ -161,9 +157,6 @@ impl PersistState {
         )]
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)));
         outcome.unwrap_or_else(|_| {
-            // The state stays outside the unwind boundary. Its writer owns
-            // the lease, so a failed persister cannot let another server
-            // restore stale files while this server still owns live panes.
             self.accepting_jobs = false;
             shepr_platform::structured_log!(
                 ERROR, event = persist.actor, outcome = Panicked,
@@ -203,15 +196,16 @@ type Work = Box<dyn FnOnce(&mut PersistState) -> Result<(), SaveError> + Send>;
 struct Command {
     work: Work,
     done: SaveCompletion,
+    busy: Arc<AtomicBool>,
 }
 
 enum Worker {
     Thread {
-        commands: mpsc::Sender<Command>,
+        commands: mpsc::SyncSender<Command>,
         thread: std::thread::JoinHandle<()>,
+        busy: Arc<AtomicBool>,
     },
-    /// No thread could be started: jobs run on the caller's thread.
-    Inline(Box<PersistState>),
+    Unavailable(Box<PersistState>),
     /// Terminal state: submitted work is refused because no worker will run it.
     Retired,
 }
@@ -235,51 +229,75 @@ impl SessionPersister {
         backup_policy: super::recovery::SessionBackupPolicy,
         finished: Arc<Notify>,
     ) -> Self {
-        let state = PersistState::new(SessionWriter::new(lease, backup_policy));
-        // The state is handed over only once the thread runs, so a failed
-        // spawn leaves it here for the inline fallback.
-        let (state_sender, state_receiver) = mpsc::channel::<PersistState>();
-        let (commands, command_receiver) = mpsc::channel::<Command>();
-        let spawned = std::thread::Builder::new()
-            .name("shepr-persist".into())
-            .spawn(move || {
-                let Ok(mut state) = state_receiver.recv() else {
-                    return;
-                };
-                while let Ok(Command { work, done }) = command_receiver.recv() {
-                    done.complete(state.run_guarded(work));
-                }
-                // Every sender is gone: the persister was retired or dropped,
-                // after the jobs queued before it were completed or abandoned.
-                drop(state);
-            });
+        Self::spawn_with(
+            PersistState::new(SessionWriter::new(lease, backup_policy)),
+            finished,
+            |run| {
+                std::thread::Builder::new()
+                    .name("shepr-persist".into())
+                    .spawn(run)
+            },
+        )
+    }
+
+    fn spawn_with(
+        state: PersistState,
+        finished: Arc<Notify>,
+        spawn: impl FnOnce(
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> Self {
+        // Rendezvous at boot so a worker that exits before receiving the
+        // writer leaves its lease here, just like a failed spawn.
+        let (sender, receiver) = mpsc::sync_channel::<PersistState>(0);
+        let (commands, jobs) = mpsc::sync_channel::<Command>(1);
+        let spawned = spawn(Box::new(move || {
+            let Ok(mut state) = receiver.recv() else {
+                return;
+            };
+            while let Ok(Command { work, done, busy }) = jobs.recv() {
+                let result = state.run_guarded(work);
+                // A caller that can read the result may immediately submit again.
+                busy.store(false, Ordering::Release);
+                done.complete(result);
+            }
+        }));
         let worker = match spawned {
-            Ok(thread) => match state_sender.send(state) {
-                Ok(()) => Worker::Thread { commands, thread },
-                // The thread exited before taking the state; it cannot have
-                // done anything else.
-                Err(mpsc::SendError(state)) => Worker::Inline(Box::new(state)),
+            Ok(thread) => match sender.send(state) {
+                Ok(()) => Worker::Thread {
+                    commands,
+                    thread,
+                    busy: Arc::new(AtomicBool::new(false)),
+                },
+                Err(mpsc::SendError(state)) => {
+                    let panicked = thread.join().is_err();
+                    shepr_platform::structured_log!(
+                        ERROR, event = persist.actor, outcome = Error,
+                        panicked,
+                        "session persister exited before taking the writer; saves stopped"
+                    );
+                    Worker::Unavailable(Box::new(state))
+                }
             },
             Err(error) => {
                 shepr_platform::structured_log!(
                     ERROR, event = persist.actor, outcome = Error,
                     %error,
-                    "failed to start the session persister thread; saving on the event loop"
+                    "failed to start the session persister thread; saves stopped"
                 );
-                // The closure, and the receiver the state was to go through,
-                // went with the failed spawn; the state was never sent.
-                Worker::Inline(Box::new(state))
+                Worker::Unavailable(Box::new(state))
             }
         };
         Self { worker, finished }
     }
 
-    /// Queues `job`, stamped `now` (the time used for recovery-copy naming
-    /// and cadence). Jobs run in submission order. After retirement a job is
-    /// refused without touching the files. After a worker job panics, this and later jobs fail while
-    /// the worker keeps the lease until retirement. Every job
-    /// fires the completion signal when it ends, including one that was
-    /// refused.
+    /// Startup failure is visible before the first save is due.
+    pub fn startup_failed(&self) -> bool {
+        matches!(self.worker, Worker::Unavailable(_))
+    }
+
+    /// Submit one job, stamped for recovery-copy naming and cadence. Even
+    /// refused jobs return a readable result and fire the completion signal.
     pub fn submit(&mut self, job: PersistJob, now: SystemTime) -> PendingSave {
         self.submit_work(Box::new(move |state| state.run(job, now)))
     }
@@ -287,22 +305,38 @@ impl SessionPersister {
     fn submit_work(&mut self, work: Work) -> PendingSave {
         let (done, pending) = PendingSave::signalled_channel(Some(Arc::clone(&self.finished)));
         match &mut self.worker {
-            Worker::Thread { commands, .. } => {
-                if let Err(mpsc::SendError(command)) = commands.send(Command { work, done }) {
+            Worker::Thread { commands, busy, .. } => {
+                // Channel capacity alone would admit a second full snapshot
+                // as soon as the worker dequeued the first.
+                if busy.swap(true, Ordering::AcqRel) {
+                    done.complete(Err(SaveError::Refused(SaveRefusal::Busy)));
+                } else if let Err(error) = commands.try_send(Command {
+                    work,
+                    done,
+                    busy: Arc::clone(busy),
+                }) {
+                    busy.store(false, Ordering::Release);
+                    let command = match error {
+                        mpsc::TrySendError::Disconnected(command)
+                        | mpsc::TrySendError::Full(command) => command,
+                    };
                     command.done.complete(Err(SaveError::Abandoned));
                 }
             }
-            Worker::Inline(state) => done.complete(state.run_guarded(work)),
+            Worker::Unavailable(_) => {
+                done.complete(Err(SaveError::Refused(SaveRefusal::Unavailable)));
+            }
             Worker::Retired => done.complete(Err(SaveError::Refused(SaveRefusal::Retired))),
         }
         pending
     }
 
-    /// Finishes or abandons every queued job, then releases the data directory
-    /// lease. Later jobs are refused.
+    /// Finish or abandon the outstanding job before releasing the lease.
     pub fn retire(&mut self) {
         match std::mem::replace(&mut self.worker, Worker::Retired) {
-            Worker::Thread { commands, thread } => {
+            Worker::Thread {
+                commands, thread, ..
+            } => {
                 drop(commands);
                 if thread.join().is_err() {
                     // A job's panic is caught on the thread; one outside a job
@@ -315,7 +349,7 @@ impl SessionPersister {
                     );
                 }
             }
-            Worker::Inline(state) => drop(state),
+            Worker::Unavailable(state) => drop(state),
             Worker::Retired => {}
         }
     }
@@ -337,22 +371,6 @@ impl Drop for SessionPersister {
 mod tests {
     use super::*;
     use std::io;
-
-    /// The inline fallback, built directly: jobs run on the submitting
-    /// thread, and `finished` fires before `submit` returns.
-    fn inline(
-        lease: DataDirLease,
-        backup_policy: super::super::recovery::SessionBackupPolicy,
-        finished: Arc<Notify>,
-    ) -> SessionPersister {
-        SessionPersister {
-            worker: Worker::Inline(Box::new(PersistState::new(SessionWriter::new(
-                lease,
-                backup_policy,
-            )))),
-            finished,
-        }
-    }
 
     fn snapshot() -> SessionSnapshot {
         serde_json::from_value(serde_json::json!({
@@ -396,8 +414,8 @@ mod tests {
             }),
             now,
         );
-        let cleared = persister.submit(PersistJob::Clear, now);
         saved.wait().expect("save");
+        let cleared = persister.submit(PersistJob::Clear, now);
         cleared.wait().expect("clear");
         assert!(
             !directory
@@ -453,28 +471,62 @@ mod tests {
         DataDirLease::acquire(&directory).expect("the lease is free after the drop");
     }
 
+    #[tokio::test]
+    async fn startup_failures_refuse_work_and_hold_the_lease_until_retirement() {
+        for fail_spawn in [true, false] {
+            let scratch = crate::test_support::ScratchDir::new("persister-start");
+            let directory = scratch.join("data");
+            let state = PersistState::new(SessionWriter::new(
+                DataDirLease::acquire(&directory).expect("lease"),
+                super::super::recovery::SessionBackupPolicy::NoBackupNeeded,
+            ));
+            let finished = signal();
+            let mut persister = SessionPersister::spawn_with(state, Arc::clone(&finished), |run| {
+                drop(run);
+                if fail_spawn {
+                    Err(io::Error::other("spawn failed"))
+                } else {
+                    std::thread::Builder::new().spawn(|| {})
+                }
+            });
+            assert!(persister.startup_failed());
+            let pending = persister.submit_work(Box::new(|_| panic!("must never run")));
+            signalled(&finished).await;
+            assert!(matches!(
+                pending.try_finish(),
+                Some(Err(SaveError::Refused(SaveRefusal::Unavailable)))
+            ));
+            assert_eq!(
+                DataDirLease::acquire(&directory).err().map(|err| err.kind()),
+                Some(io::ErrorKind::ResourceBusy)
+            );
+            persister.retire();
+            DataDirLease::acquire(&directory).expect("lease after retirement");
+        }
+    }
+
     #[test]
-    fn an_inline_persister_runs_jobs_on_the_caller_and_releases_the_lease() {
-        let scratch = crate::test_support::ScratchDir::new("persister-inline");
-        let directory = scratch.join("data");
-        let mut persister = inline(
-            DataDirLease::acquire(&directory).expect("lease"),
+    fn running_job_excludes_a_second_submission_even_if_the_waiter_left() {
+        let scratch = crate::test_support::ScratchDir::new("persister-busy");
+        let mut persister = SessionPersister::spawn(
+            DataDirLease::acquire(&scratch.join("data")).expect("lease"),
             super::super::recovery::SessionBackupPolicy::NoBackupNeeded,
             signal(),
         );
-        let saved = persister.submit(
-            PersistJob::Save(SessionBundle {
-                snapshot: snapshot(),
-                cwds: PendingCwds::default(),
-            }),
-            SystemTime::now(),
-        );
-        assert!(
-            saved.try_finish().is_some_and(|result| result.is_ok()),
-            "the job had finished when submit returned"
-        );
-        drop(persister);
-        DataDirLease::acquire(&directory).expect("the lease is free after the drop");
+        let (started, running) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        drop(persister.submit_work(Box::new(move |_| {
+            started.send(()).expect("test waiting");
+            resume.recv().expect("job released");
+            Ok(())
+        })));
+        running.recv().expect("worker started");
+        let duplicate = persister.submit(PersistJob::Clear, SystemTime::now());
+        release.send(()).expect("worker waiting");
+        assert!(matches!(
+            duplicate.wait(),
+            Err(SaveError::Refused(SaveRefusal::Busy))
+        ));
     }
 
     /// A panicking job fails, every later job fails without running, and the
@@ -533,18 +585,6 @@ mod tests {
         assert_a_panicking_job_stops_saves_and_keeps_the_lease(&directory, persister);
     }
 
-    #[test]
-    fn a_panicking_inline_job_stops_saves_and_keeps_the_lease() {
-        let scratch = crate::test_support::ScratchDir::new("persister-panic-inline");
-        let directory = scratch.join("data");
-        let persister = inline(
-            DataDirLease::acquire(&directory).expect("lease"),
-            super::super::recovery::SessionBackupPolicy::NoBackupNeeded,
-            signal(),
-        );
-        assert_a_panicking_job_stops_saves_and_keeps_the_lease(&directory, persister);
-    }
-
     fn signal() -> Arc<Notify> {
         Arc::new(Notify::new())
     }
@@ -579,24 +619,6 @@ mod tests {
             saved.try_finish().is_some_and(|result| result.is_ok()),
             "the result is in place when the signal fires"
         );
-        drop(persister);
-    }
-
-    #[tokio::test]
-    async fn an_inline_job_leaves_a_permit_for_a_later_wait() {
-        let scratch = crate::test_support::ScratchDir::new("persister-inline-signal");
-        let directory = scratch.join("data");
-        let finished = signal();
-        let mut persister = inline(
-            DataDirLease::acquire(&directory).expect("lease"),
-            super::super::recovery::SessionBackupPolicy::NoBackupNeeded,
-            Arc::clone(&finished),
-        );
-        let cleared = persister.submit(PersistJob::Clear, SystemTime::now());
-        // Nobody was waiting when the job ended; the stored permit wakes the
-        // first wait after it.
-        signalled(&finished).await;
-        assert!(cleared.try_finish().is_some());
         drop(persister);
     }
 

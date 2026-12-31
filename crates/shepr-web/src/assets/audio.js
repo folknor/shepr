@@ -1,3 +1,16 @@
+const {rate, budget, packet} = __PCM_SETTINGS__;
+const watchdogSlackMs = 1000;
+
+// Little-endian recording id and zero-based packet sequence, then mono Q15.
+export function encode(id, sequence, data) {
+  const header = 2 * Uint32Array.BYTES_PER_ELEMENT;
+  const view = new DataView(new ArrayBuffer(header + data.byteLength));
+  view.setUint32(0, id, true);
+  view.setUint32(Uint32Array.BYTES_PER_ELEMENT, sequence, true);
+  data.forEach((sample, i) => view.setInt16(header + i * data.BYTES_PER_ELEMENT, sample, true));
+  return view.buffer;
+}
+
 const $ = id => document.getElementById(id);
 
 // All asynchronous continuations check object identity. A Stop only requests
@@ -89,17 +102,13 @@ export function microphone(send, notify, changed) {
       r.waiting = true;
       // The service allows a minute plus twice the length of the recording,
       // final_wait in shepr-voice. Wait a little longer, to hear its answer.
-      timeout(r, 65000 + r.samples / 8);
+      timeout(r, 65000 + 2000 * r.samples / rate);
       if (!send({type:'stop', id:r.id, count:r.count})) cancel('Recording disconnected.');
       return;
     }
-    if (r.samples + data.length > 120 * 16000) return cancel('Two minute limit reached.');
+    if (r.samples + data.length > budget) return cancel('Recording limit reached.');
     r.samples += data.length;
-    const bytes = new ArrayBuffer(8 + data.byteLength);
-    const view = new DataView(bytes);
-    view.setUint32(0, r.id, true);
-    view.setUint32(4, r.count++, true);
-    for (let i = 0; i < data.length; i++) view.setInt16(8 + 2*i, data[i], true);
+    const bytes = encode(r.id, r.count++, data);
     if (!send(bytes)) cancel('Audio interrupted.');
   }
   async function record(button, target, finish, names) {
@@ -129,6 +138,7 @@ export function microphone(send, notify, changed) {
       const context = r.context = new AudioContext();
       await context.resume();
       if (!valid(r)) return;
+      if (context.sampleRate < rate) return cancel('Microphone sample rate too low.');
       failure = 'Audio worklet unavailable.';
       await context.audioWorklet.addModule('/pcm.js?__BUILD__');
       if (!valid(r)) return;
@@ -147,7 +157,9 @@ export function microphone(send, notify, changed) {
       context.onstatechange = () => { if (context.state !== 'running') interrupted(); };
       if (!send({type:'record', id:r.id, language:language.textContent.toLowerCase()}))
         return cancel('Recording disconnected.');
-      const node = r.node = new AudioWorkletNode(context, 'capture', {channelCount:1, channelCountMode:'explicit'});
+      const node = r.node = new AudioWorkletNode(context, 'capture', {
+        channelCount:1, channelCountMode:'explicit', processorOptions:{rate, packet},
+      });
       node.port.onmessage = event => block(r, event.data);
       node.onprocessorerror = interrupted;
       context.createMediaStreamSource(stream).connect(node);
@@ -156,7 +168,7 @@ export function microphone(send, notify, changed) {
       button.classList.add('recording');
       button.disabled = false;
       $('phase').textContent = 'Recording';
-      timeout(r, 121000);
+      timeout(r, 1000 * budget / rate + watchdogSlackMs);
     } catch (error) {
       if (failure === 'Microphone unavailable.' && error.name === 'NotAllowedError')
         failure = 'Microphone permission denied.';

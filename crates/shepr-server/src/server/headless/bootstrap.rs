@@ -257,6 +257,7 @@ fn start_server(
             file_logging,
         } = reserved;
         let (mut app, outputs) = app::App::open(config, paths, lease, super::sample_app_clock());
+        app.publish_session_save_status();
         app.start_usage_tracking(outputs.waker());
         app.start_build_watch(outputs.waker());
         seed_startup_workspace_if_empty(&mut app, startup_cwd);

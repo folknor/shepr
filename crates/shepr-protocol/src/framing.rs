@@ -97,6 +97,44 @@ pub fn write_message<W: Write, M: Serialize>(writer: &mut W, msg: &M) -> Result<
     Ok(())
 }
 
+/// Largest message payload that fits a wire budget, including all prefixes.
+/// Returns zero if even the empty message's prefix does not fit. A full
+/// final frame needs no terminator, so spare bytes up to one prefix buy
+/// no further payload.
+pub const fn max_payload_for_framed_bytes(bytes: usize) -> usize {
+    let stride = MAX_FRAME_SIZE + LENGTH_PREFIX_BYTES;
+    let payload = bytes / stride * MAX_FRAME_SIZE
+        + (bytes % stride).saturating_sub(LENGTH_PREFIX_BYTES);
+    if payload > MAX_MESSAGE_SIZE {
+        MAX_MESSAGE_SIZE
+    } else {
+        payload
+    }
+}
+
+/// A complete wire message. Its charge includes every frame prefix.
+#[derive(Debug)]
+pub struct FramedMessage(Vec<u8>);
+
+impl FramedMessage {
+    /// # Errors
+    ///
+    /// Returns the same errors as [`encode_message`].
+    pub fn encode<M: Serialize>(msg: &M) -> Result<Self, FramingError> {
+        encode_message(msg).map(Self)
+    }
+
+    /// Bytes charged to the transport, including prefixes.
+    pub fn wire_len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Transfer the complete frame sequence without copying.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
 /// Encodes a message as its complete frame sequence in a single buffer: one
 /// frame when the payload fits in `MAX_FRAME_SIZE`, else full frames marked as
 /// continued followed by a final one.
@@ -341,4 +379,28 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<(), Fram
             FramingError::Io(e)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_final_frames_need_no_extra_prefix() {
+        for count in [1, 2, 3] {
+            let size = count * MAX_FRAME_SIZE;
+            let mut buffer =
+                FramedPayloadBuffer::new(MAX_MESSAGE_SIZE, crate::LimitKind::MessageBytes);
+            buffer.write_all(&vec![0; size]).expect("payload");
+            let wire = buffer.finish().expect("frames").len();
+            assert_eq!(wire, size + count * LENGTH_PREFIX_BYTES);
+            assert_eq!(max_payload_for_framed_bytes(wire - 1), size - 1);
+            assert_eq!(max_payload_for_framed_bytes(wire), size);
+            assert_eq!(max_payload_for_framed_bytes(wire + LENGTH_PREFIX_BYTES), size);
+            assert_eq!(
+                max_payload_for_framed_bytes(wire + LENGTH_PREFIX_BYTES + 1),
+                size + 1
+            );
+        }
+    }
 }

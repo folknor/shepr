@@ -239,7 +239,7 @@ impl Chat {
         let cmd = match (key, conversation.state) {
             (KeyCode::Enter, State::Idle) if !stamp.held && !self.draft.trim().is_empty() => {
                 if self.draft.len() > shepr_api::MAX_MASTER_ORDER_BYTES {
-                    self.warning = "Shorten the message to 16384 bytes.".into();
+                    self.warning = shepr_api::schema::master::order_warning();
                     return;
                 }
                 let draft = std::mem::replace(&mut self.draft, TextEditor::multiline());

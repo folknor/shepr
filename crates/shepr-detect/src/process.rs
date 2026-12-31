@@ -1,6 +1,6 @@
 //! Blocking process recognition. Pane ownership needs ancestry and partial
-//! scan evidence (pane_owner). Input actions supply only the group leader
-//! and must never expand that evidence to siblings or ancestors.
+//! scan evidence (pane_owner). Input actions on the server loop must stay
+//! out of this module. They can check the foreground leader's comm directly.
 
 use shepr_agent::{
     AGENT_EXECUTABLE_SUFFIXES, Agent, normalized_agent_lookup_name, parse_agent_label,

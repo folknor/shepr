@@ -475,7 +475,10 @@ impl Service {
                 }
             }
             Command::Turns { after, before, .. } => {
-                if after > before || before > conversation.revision || before - after > 8192 {
+                if after > before
+                    || before > conversation.revision
+                    || shepr_api::schema::master::turn_end(after, before) != before
+                {
                     return Ok(invalid("invalid turn range"));
                 }
                 return Ok(Ok(ResponseResult::MasterTurns {
@@ -486,7 +489,7 @@ impl Service {
                 if before == 0 || before > conversation.revision {
                     return Ok(invalid("invalid page"));
                 }
-                let mut events = self.history.recent(before, 32)?;
+                let mut events = self.history.recent(before, crate::limits::MASTER_RECENT_EVENTS)?;
                 // The window folds a report into its action and a receipt into
                 // its send. Leave a split group for the preceding page. If a
                 // group alone exceeds the byte budget, still advance the cursor.

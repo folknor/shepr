@@ -70,6 +70,7 @@ impl ClientShellState {
             Ok(shepr_protocol::command::PaneCopyMotionReply {
                 pane_id: returned_pane_id,
                 cursor,
+                ..
             }) if returned_pane_id == pane_id => {
                 if self.apply_copy_motion_target(pane_id, origin, rows, *cursor, outcome) {
                     Repaint::Needed
@@ -102,6 +103,7 @@ impl ClientShellState {
             Ok(shepr_protocol::command::PaneCopySearchReply {
                 pane_id: returned_pane_id,
                 search,
+                ..
             }) if &returned_pane_id == pane_id => {
                 let applied = self.apply_copy_search_result(
                     pane_id,
@@ -838,6 +840,7 @@ impl ClientShellState {
             return;
         };
         let row = copy_mode.cursor.row;
+        self.mouse_selection.screen_generation = copy_mode.scroll.screen_generation;
         if linewise {
             copy_mode.selection = Some(ClientCopySelection::Linewise { anchor_row: row });
             self.mouse_selection.selection = Some(shepr_term::selection::Selection::line_range(
@@ -901,6 +904,7 @@ impl ClientShellState {
                 shepr_protocol::command::EndpointCommand::PaneCopyMotion(
                     shepr_protocol::command::PaneCopyMotionParams {
                         pane_id,
+                        screen_generation: copy_mode.scroll.screen_generation,
                         cursor: origin,
                         motion,
                     },
@@ -935,6 +939,7 @@ impl ClientShellState {
                     shepr_protocol::command::EndpointCommand::PaneCopySearch(
                         shepr_protocol::command::PaneCopySearchParams {
                             pane_id,
+                            screen_generation: copy_mode.scroll.screen_generation,
                             query: query.as_str().to_owned(),
                             direction,
                             cursor: origin,
@@ -997,7 +1002,7 @@ impl ClientShellState {
             .is_some_and(shepr_term::selection::Selection::is_visible);
         if copy
             && !live_selection
-            && let Some((pane_id, text_match)) = self.copy.as_ref().and_then(|copy_mode| {
+            && let Some((pane_id, generation, text_match)) = self.copy.as_ref().and_then(|copy_mode| {
                 copy_mode
                     .search
                     .as_ref()
@@ -1006,9 +1011,10 @@ impl ClientShellState {
                             search.results.matches.get(position.window_index).copied()
                         })
                     })
-                    .map(|text_match| (copy_mode.pane_id, text_match))
+                    .map(|text_match| (copy_mode.pane_id, copy_mode.scroll.screen_generation, text_match))
             })
         {
+            self.mouse_selection.screen_generation = generation;
             self.mouse_selection.selection = Some(shepr_term::selection::Selection::range(
                 pane_id,
                 shepr_term::Point::new(text_match.start.row, text_match.start.col),

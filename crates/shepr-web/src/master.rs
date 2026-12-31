@@ -101,7 +101,7 @@ fn poll(api: &ApiClient, boot: &shepr_protocol::BootId, id: &str, after: usize) 
     };
     let end = conversation.revision;
     let reset = conversation.id != id || after > end;
-    let mut result = json!({"type":"poll","conversation":conversation,"expired":runtime.expired,"held":runtime.held.is_some(),"reset":reset,"events":[],"start":if reset{0}else{after},"draft":""});
+    let mut result = json!({"type":"poll","orderBytes":shepr_api::MAX_MASTER_ORDER_BYTES,"conversation":conversation,"expired":runtime.expired,"held":runtime.held.is_some(),"reset":reset,"events":[],"start":if reset{0}else{after},"draft":""});
     if end != 0 && (reset || end != after || conversation.state == State::Working) {
         let cmd = if reset {
             Command::Recent {

@@ -46,53 +46,26 @@ impl PaneRead<'_> {
         (place_cursor(cursor, area), metrics)
     }
 
+    /// The second value certifies the count only when the same history
+    /// origin was retained from the first chunk through the last.
     pub fn search_text_window(
         &self,
+        generation: u64,
         search: crate::pane::TerminalTextSearch<'_>,
-    ) -> crate::pane::TerminalSearchWindow {
-        self.terminal.search_text_window(search)
+    ) -> Result<
+        (crate::pane::TerminalSearchWindow, Option<shepr_term::AbsRow>),
+        crate::pane::TerminalCopyMotionError,
+    > {
+        self.terminal.search_text_window(generation, search)
     }
 
-    /// Resolve every copy-mode motion against the same stable cursor point.
-    /// Line motions need retained row text; word and paragraph motions stay at
-    /// the cursor when the requested target is unavailable.
     pub fn copy_motion(
         &self,
+        generation: u64,
         cursor: crate::pane::TerminalTextPoint,
         motion: crate::pane::TerminalCopyMotion,
     ) -> Result<crate::pane::TerminalTextPoint, crate::pane::TerminalCopyMotionError> {
-        use crate::pane::{TerminalCopyMotion, TerminalLineMotion};
-
-        match motion {
-            TerminalCopyMotion::Line(motion) => {
-                let selection =
-                    shepr_vt::selection::Selection::line_range((), cursor.row, cursor.row);
-                let Some(text) = self.extract_selection(&selection) else {
-                    return Err(crate::pane::TerminalCopyMotionError::RowUnavailable);
-                };
-                let width = self.terminal.dimensions().map_or(1, |grid| grid.cols.get());
-                let col = match motion {
-                    TerminalLineMotion::End => {
-                        shepr_term::width::last_character_col(&text).unwrap_or(0)
-                    }
-                    TerminalLineMotion::FirstNonBlank => {
-                        shepr_term::width::first_non_blank_col(&text).unwrap_or(0)
-                    }
-                };
-                Ok(shepr_vt::Point::new(
-                    cursor.row,
-                    col.min(width.saturating_sub(1)),
-                ))
-            }
-            TerminalCopyMotion::Word(motion) => Ok(self
-                .terminal
-                .word_motion_target(cursor, motion)
-                .unwrap_or(cursor)),
-            TerminalCopyMotion::Paragraph(motion) => Ok(self
-                .terminal
-                .paragraph_motion_target(cursor, motion)
-                .unwrap_or(cursor)),
-        }
+        self.terminal.copy_motion(generation, cursor, motion)
     }
 
     pub fn terminal_dimensions(&self) -> Option<shepr_core::geometry::GridSize> {
@@ -190,9 +163,10 @@ impl PaneRead<'_> {
 
     pub fn extract_selection<P>(
         &self,
+        generation: u64,
         selection: &shepr_vt::selection::Selection<P>,
-    ) -> Option<String> {
-        self.terminal.extract_selection(selection)
+    ) -> Result<String, crate::pane::TerminalCopyMotionError> {
+        self.terminal.extract_selection(generation, selection)
     }
 
     /// Draws the visible screen into `area` of a wire frame; see

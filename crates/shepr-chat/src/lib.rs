@@ -55,6 +55,13 @@ impl Text {
 
     /// Each run lies wholly inside or outside a link.
     pub fn spans(&self) -> impl Iterator<Item = (Range<usize>, Style, Option<&Link>)> {
+        self.linked_runs()
+            .map(|(range, style, link)| (range, style, link.map(|(_, target)| target)))
+    }
+
+    fn linked_runs(
+        &self,
+    ) -> impl Iterator<Item = (Range<usize>, Style, Option<&(Range<usize>, Link)>)> {
         let mut links = self.links.iter().peekable();
         self.runs.iter().map(move |(range, style)| {
             while links.peek().is_some_and(|(r, _)| r.end <= range.start) {
@@ -63,8 +70,7 @@ impl Text {
             let target = links
                 .peek()
                 .copied()
-                .filter(|(r, _)| r.contains(&range.start))
-                .map(|(_, link)| link);
+                .filter(|(r, _)| r.contains(&range.start));
             (range.clone(), *style, target)
         })
     }
@@ -101,18 +107,25 @@ pub struct Answer {
 }
 
 impl Text {
+    /// Whole-reply copy and terminal display include destinations once,
+    /// after the last styled run. Native range selection uses strikes to
+    /// restore delimiters around fully selected struck text.
+    pub fn expanded(&self) -> impl Iterator<Item = (&str, Style, bool, Option<String>)> {
+        self.linked_runs().map(move |(range, style, target)| {
+            let suffix = target
+                .filter(|(label, link)| label.end == range.end && self.body[label.clone()] != link.target)
+                .map(|(_, link)| format!(" ({})", link.target));
+            (&self.body[range], style, target.is_some(), suffix)
+        })
+    }
+
     fn plain(&self, out: &mut String) {
-        let mut pos = 0;
-        for (range, link) in &self.links {
-            out.push_str(&self.body[pos..range.end]);
-            if self.body[range.clone()] != link.target {
-                out.push_str(" (");
-                out.push_str(&link.target);
-                out.push(')');
+        for (text, _, _, suffix) in self.expanded() {
+            out.push_str(text);
+            if let Some(suffix) = suffix {
+                out.push_str(&suffix);
             }
-            pos = range.end;
         }
-        out.push_str(&self.body[pos..]);
     }
 }
 
@@ -577,6 +590,7 @@ mod tests {
         let view = render(source);
         let native = parse(source);
         assert_eq!(view["plain"], native.plain());
+        assert!(native.plain().contains("guide (https://example.org) and help\ngone inline"));
         let blocks = view["blocks"].as_array().expect("blocks");
         assert_eq!(blocks.len(), native.blocks.len());
         for (b, parsed) in blocks.iter().zip(&native.blocks) {
@@ -600,6 +614,12 @@ mod tests {
         assert_eq!(blocks[3]["table"][1][0][0]["code"], true);
         assert_eq!(blocks[3]["table"][1][1][0]["italic"], true);
         assert_eq!(blocks[4]["code"], true);
+    }
+
+    #[test]
+    fn styled_table_link_expands_once_after_the_label() {
+        let answer = parse("| A | B |\n|---|---|\n| [a**b**](https://example.org) | c |");
+        assert_eq!(answer.plain(), "A\tB\nab (https://example.org)\tc");
     }
 
     #[test]

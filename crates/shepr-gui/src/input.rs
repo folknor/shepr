@@ -3,7 +3,7 @@
 pub(crate) mod commands;
 pub(crate) mod gesture;
 mod owner;
-use super::{Action, Desktop, Grid};
+use super::{Action, Desktop};
 use gpui::{
     Bounds, ClipboardItem, Context, Div, EntityInputHandler, Keystroke, Modifiers, MouseButton,
     Pixels, Point, ScrollDelta, UTF16Selection, Window, prelude::*,
@@ -397,11 +397,16 @@ impl Desktop {
         kind: Mouse,
         position: Point<Pixels>,
         mods: Modifiers,
-        window: &Window,
         cx: &mut Context<'_, Self>,
-    ) {
-        let (x, y) =
-            Grid::new(window, self.settings.terminal()).pixels(position - self.origin.get());
+    ) -> bool {
+        let painted = self.painted.borrow();
+        let Some(shown) = painted.as_ref() else {
+            return false;
+        };
+        let captured = matches!(kind, Mouse::Drag(_) | Mouse::Up(_));
+        let Some((x, y)) = shown.transform.pixels(position, captured) else {
+            return false;
+        };
         let primary = if kind == Mouse::Down(Button::Middle) {
             cx.read_clipboard(gpui::ClipboardKind::Primary)
                 .and_then(|i| i.text())
@@ -412,13 +417,14 @@ impl Desktop {
             WindowInput::Mouse {
                 kind,
                 modifiers: modifiers(mods),
-                grid: self.grid,
+                grid: shown.transform.grid,
                 x,
                 y,
                 primary,
             },
             cx,
         );
+        true
     }
 
     pub(super) fn keys(&self, root: Div, cx: &Context<'_, Self>) -> Div {
@@ -438,7 +444,7 @@ impl Desktop {
     pub(super) fn interactive(&self, root: Div, cx: &Context<'_, Self>) -> Div {
         let mut root = self
             .keys(root, cx)
-            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, w, cx| {
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
                 if !this.pane_input()
                     || (e.pressed_button.is_some() && e.pressed_button != this.pressed)
                 {
@@ -448,16 +454,21 @@ impl Desktop {
                     .pressed_button
                     .and_then(button)
                     .map_or(Mouse::Moved, Mouse::Drag);
-                this.mouse(kind, e.position, e.modifiers, w, cx);
+                this.mouse(kind, e.position, e.modifiers, cx);
             }))
             .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, w, cx| {
                 if !this.pane_input() {
                     return;
                 }
+                let painted = this.painted.borrow();
+                let Some(shown) = painted.as_ref() else { return };
+                if shown.transform.pixels(e.position, false).is_none() {
+                    return;
+                }
                 let delta = match e.delta {
                     ScrollDelta::Lines(p) => p.map(|v| v.clamp(-1., 1.)),
                     delta => {
-                        let height = Grid::new(w, this.settings.terminal()).line_height();
+                        let height = shown.transform.line_height();
                         delta
                             .pixel_delta(gpui::px(height), w.viewport_size())
                             .map(|v| f32::from(v) / height)
@@ -482,7 +493,6 @@ impl Desktop {
                             if steps > 0. { positive } else { negative },
                             e.position,
                             e.modifiers,
-                            w,
                             cx,
                         );
                         left -= 1.;
@@ -493,22 +503,23 @@ impl Desktop {
             let Some(id) = button(b) else { continue };
             let up = move |this: &mut Self,
                            e: &gpui::MouseUpEvent,
-                           w: &mut Window,
+                           _: &mut Window,
                            cx: &mut Context<'_, Self>| {
                 if this.pressed == Some(b) {
                     this.pressed = None;
-                    this.mouse(Mouse::Up(id), e.position, e.modifiers, w, cx);
+                    this.mouse(Mouse::Up(id), e.position, e.modifiers, cx);
                 }
             };
             root = root
                 .on_mouse_down(
                     b,
-                    cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                         if !this.pane_input() {
                             return;
                         }
-                        this.pressed = Some(b);
-                        this.mouse(Mouse::Down(id), e.position, e.modifiers, w, cx);
+                        if this.mouse(Mouse::Down(id), e.position, e.modifiers, cx) {
+                            this.pressed = Some(b);
+                        }
                     }),
                 )
                 .on_mouse_up(b, cx.listener(up))
@@ -609,16 +620,15 @@ impl EntityInputHandler for Desktop {
         &mut self,
         _: Range<usize>,
         bounds: Bounds<Pixels>,
-        w: &mut Window,
+        _: &mut Window,
         _: &mut Context<'_, Self>,
     ) -> Option<Bounds<Pixels>> {
         if !self.pane_input() {
             return Some(bounds);
         }
-        let mut cell =
-            Grid::new(w, self.settings.terminal()).caret(&self.painted.borrow().as_ref()?.frame);
-        cell.origin += bounds.origin;
-        Some(cell)
+        let painted = self.painted.borrow();
+        let shown = painted.as_ref()?;
+        Some(shown.transform.caret(&shown.frame))
     }
     fn character_index_for_point(
         &mut self,

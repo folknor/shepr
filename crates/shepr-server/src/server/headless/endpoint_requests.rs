@@ -245,6 +245,7 @@ impl HeadlessServer {
             Input::Dictation(text) if text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
                 let owner = pane.terminal().ownership();
                 crate::server::pane_input::dictate(
+                    crate::server::pane_input::foreground_agent,
                     runtime,
                     text,
                     owner.effective_agent(),

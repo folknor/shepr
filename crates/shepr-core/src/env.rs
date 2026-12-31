@@ -22,6 +22,9 @@
 //!
 //! The policy is explicit about whether it interprets a value:
 //!
+//! - [`EnvKind::ConfigPath`] keeps raw Linux path bytes, refuses ASCII padding
+//!   and follows [`ConfigRoot`] for empty overrides. When paired with one
+//!   of these overrides, HOME is also a Linux path in [`read_config_path`].
 //! - For interpreted values, unset and empty are the same answer: unset. A
 //!   shell `VAR=` is not a value. A selector ([`EnvKind::SelectorPath`]) refuses
 //!   empty instead: unset falls back to the build's default server, so an empty
@@ -54,6 +57,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+
+use crate::absolute_path::AbsolutePath;
 use std::path::{Path, PathBuf};
 
 /// The value shepr writes into `SHEPR_ENV` for every pane, and the only value
@@ -429,6 +435,124 @@ pub enum PaneEnvPolicy {
     AgentSession,
 }
 
+/// These roots are shared by launch, settings, hook installation and usage.
+/// A pane's original cwd is unavailable to observers. Even after chdir the
+/// launcher must select a root those observers can identify without a cwd.
+/// Keep the spelling, including symlinks, and never probe the filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigRoot {
+    Claude,
+    Codex,
+}
+
+impl ConfigRoot {
+    pub const fn variable(self) -> EnvVar {
+        match self {
+            Self::Claude => EnvVar::ClaudeConfigDir,
+            Self::Codex => EnvVar::CodexHome,
+        }
+    }
+
+    pub const fn fallback(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude",
+            Self::Codex => ".codex",
+        }
+    }
+
+    /// Only Codex has evidence that an explicit empty value means unset.
+    pub const fn empty_is_unset(self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
+    pub const fn names(self) -> [&'static [u8]; 2] {
+        [
+            self.variable().name().as_bytes(),
+            EnvVar::Home.name().as_bytes(),
+        ]
+    }
+
+    /// Read only the selected root. A refused override cannot select HOME.
+    pub fn read(self) -> io::Result<Option<AbsolutePath>> {
+        self.select_with(read_config_path(self.variable())?, || {
+            Ok(read_config_path(EnvVar::Home)?)
+        })
+    }
+
+    /// Raw allowlisted process values in the order returned by names().
+    pub fn resolve(
+        self,
+        value: Option<&[u8]>,
+        home: Option<&[u8]>,
+    ) -> io::Result<Option<AbsolutePath>> {
+        let value = resolve_config_path(self.variable(), value.map(OsStr::from_bytes))?;
+        self.select_with(value, || {
+            Ok(resolve_config_path(EnvVar::Home, home.map(OsStr::from_bytes))?)
+        })
+    }
+
+    /// Combine values already checked by [`read_config_path`]. The installer
+    /// captures each path once. A valid absolute override needs no HOME.
+    pub fn select_with(
+        self,
+        value: Option<PathBuf>,
+        home: impl FnOnce() -> io::Result<Option<PathBuf>>,
+    ) -> io::Result<Option<AbsolutePath>> {
+        let selected = match value {
+            Some(value) if value.is_absolute() => value,
+            Some(value) => {
+                let home = home()?;
+                crate::pathutil::expand_tilde_path_with_home(value, home.as_deref())?
+            }
+            None => {
+                let Some(home) = home()? else {
+                    return Ok(None);
+                };
+                home.join(self.fallback())
+            }
+        };
+        AbsolutePath::new(selected).map(Some).map_err(io::Error::other)
+    }
+}
+
+/// Capture paths for config discovery. The home used to build these roots
+/// can itself contain non-UTF-8 bytes, just like the override. Other uses
+/// of HOME (including executable lookup) still go through read_path.
+pub fn read_config_path(var: EnvVar) -> Result<Option<PathBuf>, EnvError> {
+    resolve_config_path(var, raw(var).as_deref())
+}
+
+fn resolve_config_path(var: EnvVar, value: Option<&OsStr>) -> Result<Option<PathBuf>, EnvError> {
+    let root = match var.kind() {
+        EnvKind::ConfigPath(root) => Some(root),
+        _ if var == EnvVar::Home => None,
+        _ => return resolve_path(var, value),
+    };
+    let Some(value) = value else { return Ok(None) };
+    let refuse = |refusal| EnvError { var, refusal };
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return if root.is_none_or(ConfigRoot::empty_is_unset) {
+            Ok(None)
+        } else {
+            Err(refuse(EnvRefusal::EmptySelector))
+        };
+    }
+    // POSIX space includes vertical tab, which trim_ascii omits.
+    if bytes.trim_ascii() != bytes || bytes.ends_with(b"\x0b") {
+        return Err(refuse(EnvRefusal::SurroundingWhitespace(
+            value.to_string_lossy().into_owned(),
+        )));
+    }
+    let tilde = root.is_some() && (bytes == b"~" || bytes.starts_with(b"~/"));
+    if !tilde && !Path::new(value).is_absolute() {
+        return Err(refuse(EnvRefusal::NotAbsolute(
+            value.to_string_lossy().into_owned(),
+        )));
+    }
+    Ok(Some(value.into()))
+}
+
 /// What a variable's value is, which decides how [`resolve`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvKind {
@@ -438,6 +562,8 @@ pub enum EnvKind {
     Text,
     /// A filesystem path; the owning site decides what a relative one means.
     Path,
+    /// Byte-preserving override, absolute or home-relative with a tilde.
+    ConfigPath(ConfigRoot),
     /// A filesystem path that must be absolute.
     AbsolutePath,
     /// An absolute path that selects which shepr server a process talks to:
@@ -464,10 +590,10 @@ impl EnvVar {
             Self::SheprEnv | Self::SheprBuildProfile | Self::SheprDevUsagePort | Self::SheprLog => {
                 EnvKind::Text
             }
+            Self::ClaudeConfigDir => EnvKind::ConfigPath(ConfigRoot::Claude),
+            Self::CodexHome => EnvKind::ConfigPath(ConfigRoot::Codex),
             Self::PiCodingAgentDir
             | Self::PiConfigDir
-            | Self::ClaudeConfigDir
-            | Self::CodexHome
             | Self::KimiCodeHome
             | Self::CopilotHome
             | Self::QoderConfigDir
@@ -570,6 +696,9 @@ impl std::fmt::Display for EnvError {
                 f,
                 "{name} is not valid UTF-8; set it to a text value or unset it"
             ),
+            EnvRefusal::EmptySelector if matches!(self.var.kind(), EnvKind::ConfigPath(_)) => {
+                write!(f, "{name} is empty; supply a directory or unset {name}")
+            }
             EnvRefusal::EmptySelector => write!(
                 f,
                 "{name} is set but empty; it selects which shepr server to use, and an empty \
@@ -581,7 +710,7 @@ impl std::fmt::Display for EnvError {
                     f,
                     "{name} has surrounding whitespace; remove the whitespace"
                 )?;
-                if self.var.kind() == EnvKind::SelectorPath {
+                if matches!(self.var.kind(), EnvKind::SelectorPath | EnvKind::ConfigPath(_)) {
                     write!(
                         f,
                         " and supply an absolute path, or unset {name} to use the default"
@@ -624,7 +753,7 @@ pub enum EnvValue {
     Present,
     /// Any other UTF-8 kind's text, never empty and never padded.
     Text(String),
-    /// A [`EnvKind::Handoff`] or [`EnvKind::Raw`] value, never empty.
+    /// An OS string, never empty, including a config directory override.
     Raw(OsString),
 }
 
@@ -647,6 +776,10 @@ pub fn resolve(var: EnvVar, raw: Option<&OsStr>) -> Result<Option<EnvValue>, Env
     if matches!(kind, EnvKind::Handoff | EnvKind::Raw) {
         return Ok((!raw.is_empty()).then(|| EnvValue::Raw(raw.to_owned())));
     }
+    if matches!(kind, EnvKind::ConfigPath(_)) {
+        return resolve_config_path(var, Some(raw))
+            .map(|value| value.map(|path| EnvValue::Raw(path.into_os_string())));
+    }
     let text = raw.to_str().ok_or_else(|| refuse(EnvRefusal::NotUtf8))?;
     if text.is_empty() {
         return match kind {
@@ -654,6 +787,7 @@ pub fn resolve(var: EnvVar, raw: Option<&OsStr>) -> Result<Option<EnvValue>, Env
             EnvKind::Flag
             | EnvKind::Text
             | EnvKind::Path
+            | EnvKind::ConfigPath(_)
             | EnvKind::AbsolutePath
             | EnvKind::Presence
             | EnvKind::Handoff
@@ -680,7 +814,9 @@ pub fn resolve(var: EnvVar, raw: Option<&OsStr>) -> Result<Option<EnvValue>, Env
             }
         }
         EnvKind::Text | EnvKind::Path => Ok(Some(EnvValue::Text(text.to_owned()))),
-        EnvKind::Handoff | EnvKind::Raw => Ok(Some(EnvValue::Raw(raw.to_owned()))),
+        EnvKind::Handoff | EnvKind::Raw | EnvKind::ConfigPath(_) => {
+            Ok(Some(EnvValue::Raw(raw.to_owned())))
+        }
     }
 }
 
@@ -720,7 +856,7 @@ fn is_text(kind: EnvKind) -> bool {
 fn is_path(kind: EnvKind) -> bool {
     matches!(
         kind,
-        EnvKind::Path | EnvKind::AbsolutePath | EnvKind::SelectorPath | EnvKind::Handoff
+        EnvKind::Path | EnvKind::AbsolutePath | EnvKind::SelectorPath | EnvKind::Handoff | EnvKind::ConfigPath(_)
     )
 }
 
@@ -938,9 +1074,45 @@ fn xdg_home_with(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::ffi::OsStrExt as _;
-
     use super::*;
+
+    #[test]
+    fn config_roots_distinguish_absence_refusal_and_lexical_paths() {
+        let home = Some(&b"/home/u"[..]);
+        for root in [ConfigRoot::Claude, ConfigRoot::Codex] {
+            assert!(root.resolve(None, None).expect("absent").is_none());
+            assert!(root.resolve(None, Some(b"relative")).is_err());
+            let raw_home = root
+                .resolve(Some(b"~/alt"), Some(b"/home/\xff"))
+                .expect("valid")
+                .expect("root");
+            assert_eq!(raw_home.as_os_str().as_bytes(), b"/home/\xff/alt");
+            assert!(root.resolve(Some(b"~/a"), None).is_err());
+            for value in [b"relative".as_slice(), b"~user", b" /a", b"/a ", b"~/a\t"] {
+                assert!(root.resolve(Some(value), home).is_err());
+            }
+            for (value, expected) in [
+                (b"~".as_slice(), b"/home/u".as_slice()),
+                (b"~//alt", b"/home/u/alt"),
+                (b"/link/../alt", b"/link/../alt"),
+                (b"/a\xff", b"/a\xff"),
+                (b"~/a\xff", b"/home/u/a\xff"),
+            ] {
+                let path = root.resolve(Some(value), home).expect("valid").expect("root");
+                assert_eq!(path.as_os_str().as_bytes(), expected);
+            }
+            assert!(root.resolve(Some(b"/a"), None).expect("absolute").is_some());
+        }
+        assert!(ConfigRoot::Claude.resolve(Some(b""), home).is_err());
+        for (root, value, expected) in [
+            (ConfigRoot::Claude, None, "/home/u/.claude"),
+            (ConfigRoot::Codex, None, "/home/u/.codex"),
+            (ConfigRoot::Codex, Some(b"".as_slice()), "/home/u/.codex"),
+        ] {
+            let path = root.resolve(value, home).expect("valid").expect("root");
+            assert_eq!(path, Path::new(expected));
+        }
+    }
 
     /// The table: every interpreted variable's name and kind, spelled out.
     /// There is no source-mention check for read callsites: several production
@@ -984,9 +1156,9 @@ mod tests {
             (EnvVar::PiConfigDir, "PI_CONFIG_DIR", Path),
             (EnvVar::ClaudeOauthToken, "CLAUDE_CODE_OAUTH_TOKEN", Raw),
             (EnvVar::AnthropicApiKey, "ANTHROPIC_API_KEY", Raw),
-            (EnvVar::ClaudeConfigDir, "CLAUDE_CONFIG_DIR", Path),
+            (EnvVar::ClaudeConfigDir, "CLAUDE_CONFIG_DIR", EnvKind::ConfigPath(ConfigRoot::Claude)),
             (EnvVar::AgyUnifiedLogin, "AGY_UNIFIED_LOGIN", Raw),
-            (EnvVar::CodexHome, "CODEX_HOME", Path),
+            (EnvVar::CodexHome, "CODEX_HOME", EnvKind::ConfigPath(ConfigRoot::Codex)),
             (EnvVar::KimiCodeHome, "KIMI_CODE_HOME", Path),
             (EnvVar::CopilotHome, "COPILOT_HOME", Path),
             (EnvVar::QoderConfigDir, "QODER_CONFIG_DIR", Path),
@@ -1147,6 +1319,12 @@ mod tests {
         for &var in EnvVar::ALL {
             assert_eq!(resolve(var, None), Ok(None), "{var} unset");
             let kind = var.kind();
+            if let EnvKind::ConfigPath(root) = kind {
+                assert_eq!(var, root.variable());
+                assert_eq!(resolve_path(var, Some(non_utf8)), Ok(Some(non_utf8.into())));
+                assert_eq!(resolve_path(var, Some(OsStr::new(""))).is_ok(), root.empty_is_unset());
+                continue;
+            }
             if kind != EnvKind::SelectorPath {
                 assert_eq!(resolve(var, Some(OsStr::new(""))), Ok(None), "{var} empty");
             }
@@ -1193,7 +1371,7 @@ mod tests {
                 EnvKind::Flag => "1",
                 EnvKind::AbsolutePath | EnvKind::SelectorPath => "/abs/value",
                 EnvKind::Text | EnvKind::Path | EnvKind::Handoff | EnvKind::Raw => "value",
-                EnvKind::Presence => unreachable!("presence was checked above"),
+                EnvKind::Presence | EnvKind::ConfigPath(_) => unreachable!("checked above"),
             };
             assert!(
                 resolve(var, Some(OsStr::new(good)))
@@ -1204,7 +1382,7 @@ mod tests {
         }
     }
 
-    /// A selector is the one kind whose empty value is refused, naming the
+    /// An empty socket selector is refused, naming the
     /// variable and the unset spelling.
     #[test]
     fn an_empty_selector_is_refused_not_unset() {
@@ -1267,7 +1445,7 @@ mod tests {
         }
         // A plain path kind leaves relative paths to its owning site.
         assert_eq!(
-            resolve_path(EnvVar::CodexHome, Some(OsStr::new("rel.toml"))),
+            resolve_path(EnvVar::CursorConfigDir, Some(OsStr::new("rel.toml"))),
             Ok(Some(PathBuf::from("rel.toml")))
         );
     }

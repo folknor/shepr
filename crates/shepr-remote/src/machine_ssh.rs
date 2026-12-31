@@ -1,5 +1,6 @@
 use std::io;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shepr_launch::{EndpointFailure, FailureCause};
@@ -174,6 +175,13 @@ impl MachineProbe {
         // probe verifies it before use, and successful discovery overwrites it.
     }
 
+    /// Invalidate stale paths for every mode. Only Attach may try again:
+    /// even a later status probe can report a stale path after a starting
+    /// bridge has already acted.
+    fn retry_bridge(&mut self, mode: BridgeMode, error: &io::Error) -> bool {
+        self.observe_failure(error) && mode == BridgeMode::Attach
+    }
+
     fn observe_failure(&mut self, error: &io::Error) -> bool {
         let evidence = failure_evidence(error);
         if evidence.invalidates_executable() {
@@ -304,6 +312,7 @@ pub struct MachineSshConnector {
 
 #[derive(Default)]
 struct ConnectorState {
+    shutdown: Option<Arc<AtomicBool>>,
     ssh: Option<RemoteSsh>,
     launch_fatal_setup_error: Option<StoredSetupError>,
     preflight_failure: Option<EndpointFailure>,
@@ -364,6 +373,12 @@ impl MachineSshConnector {
             machine: machine.clone(),
             state,
         }
+    }
+
+    /// Bind the supervisor lifetime to this connector, including transports
+    /// rebuilt after the managed configuration disappears.
+    pub fn set_shutdown(&mut self, shutdown: Arc<AtomicBool>) {
+        self.state.shutdown = Some(shutdown);
     }
 
     pub fn machine(&self) -> &MachineConfig {
@@ -434,6 +449,7 @@ impl MachineSshConnector {
         deadline: std::time::Instant,
     ) -> io::Result<(&RemoteSsh, &mut MachineProbe)> {
         let state = &mut self.state;
+        crate::ssh::check_shutdown(state.shutdown.as_deref())?;
         if let Some(error) = &state.launch_fatal_setup_error {
             return Err(error.to_io_error());
         }
@@ -449,6 +465,7 @@ impl MachineSshConnector {
         let Some(ssh) = ssh.as_mut() else {
             return Err(io::Error::other("machine SSH transport is unavailable"));
         };
+        ssh.set_shutdown(state.shutdown.clone());
         ssh.set_attempt_deadline(deadline);
         Ok((&*ssh, probe))
     }
@@ -458,11 +475,11 @@ impl MachineSshConnector {
     /// endpoint handshake. Exclusive access keeps all mutable connection state
     /// owned by the one supervisor attempt using this connector. A bridge of
     /// another build fails the attempt as an install mismatch before any server
-    /// byte is read. The handshake result is returned as-is unless the remote
-    /// command failed to execute the remembered path. [`ConnectMode::Start`] and
-    /// [`ConnectMode::Restart`] first verify the installed pair again, and a
-    /// Restart then stops a running server of another build, by the boot
-    /// identity its status reports.
+    /// byte is read. Only Attach retries a stale executable in the same
+    /// attempt. [`ConnectMode::Start`] and [`ConnectMode::Restart`] first
+    /// verify the installed pair again. Restart can then stop the confirmed
+    /// boot of another build. Shutdown cancels any remaining steps, even
+    /// after a successful stop. No worker owes a start during SSH cleanup.
     ///
     /// Discovery commands use the smaller of their command timeout and the time left,
     /// and refuse to start once `deadline` has passed. The stdio bridge does not receive
@@ -513,7 +530,7 @@ impl MachineSshConnector {
         let bridge_mode = mode.bridge_mode();
         match probe.attempt(ssh, &target, &remote, bridge_mode, deadline, &mut establish) {
             Ok(connected) => Ok(connected),
-            Err(error) if probe.observe_failure(&error) => {
+            Err(error) if probe.retry_bridge(bridge_mode, &error) => {
                 // The remote command proved the path stale after probing. Resolve
                 // once more within the same deadline, through the same state machine.
                 let remote = probe.resolve_remote(ssh, &metadata_cache)?;
@@ -558,6 +575,10 @@ impl MachineSshConnector {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if cancel.load(Ordering::Acquire) {
+            return Ok(ServerWatchEnd::Cancelled);
+        }
+        crate::ssh::check_shutdown(ssh.options().shutdown.as_deref())?;
         let mut child = command
             .spawn()
             .map_err(|error| local_setup_error("could not start local ssh", error))?;
@@ -647,6 +668,7 @@ impl MachineProbe {
         if std::time::Instant::now() >= deadline {
             return Err(attempt_deadline_passed());
         }
+        crate::ssh::check_shutdown(ssh.options().shutdown.as_deref())?;
         let (bridge, stream) =
             SshStdioBridge::start(target.clone(), remote_shepr, mode, ssh.options())
                 .map_err(|error| local_setup_error("could not start local SSH bridge", error))?;
@@ -698,6 +720,7 @@ impl MachineProbe {
             }
             return Err(error);
         }
+        crate::ssh::check_shutdown(ssh.options().shutdown.as_deref())?;
         establish(connection).or_else(|error| {
             // The preamble identifies the build only. Resolve the stop target
             // before publishing a question, over the same bounded transport.
@@ -1150,6 +1173,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shutdown_between_restart_commands_prevents_the_next_spawn() {
+        use crate::server_lifecycle::stop_remote_server_with_ssh;
+        use shepr_test_support::fixture::{self, Step};
+
+        let env = shepr_test_support::IsolatedEnv::new();
+        let scratch = shepr_test_support::ScratchDir::new("restart-shutdown");
+        let invoked = scratch.join("invoked");
+        let _ssh = fixture::stand_in(
+            scratch.path(),
+            "ssh",
+            &[
+                Step::Drain,
+                Step::Print("shepr-remote-output-ready\n".into()),
+                Step::To(invoked.clone()),
+                Step::PrintArgs,
+            ],
+        );
+        env.set("PATH", scratch.path());
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+            .expect("scratch roots");
+        let target = SshTarget::parse("build.example").expect("target");
+        let remote = executable("/installed/shepr");
+        let boot = "17-23".parse().expect("boot");
+        for before_stop in [true, false] {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let mut connector = test_connector(&paths, &target);
+            connector.set_shutdown(Arc::clone(&shutdown));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (ssh, _) = connector.transport(deadline).expect("transport");
+            // Verification and the status check have supplied the path and boot.
+            if before_stop {
+                shutdown.store(true, Ordering::Release);
+                let error = stop_remote_server_with_ssh(ssh, &remote, &boot)
+                    .expect_err("stop cancelled");
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            } else {
+                let (outcome, _) =
+                    stop_remote_server_with_ssh(ssh, &remote, &boot).expect("stop");
+                assert_eq!(outcome, shepr_launch::restart::StopOutcome::Stopped);
+                std::fs::remove_file(&invoked).expect("stop was dispatched");
+                // The bridge thread can already own its options at shutdown.
+                let options = ssh.options().clone();
+                shutdown.store(true, Ordering::Release);
+                let (bridge, stream) = SshStdioBridge::start(
+                    target.clone(),
+                    &remote,
+                    ConnectMode::Restart(test_restart_boot()).bridge_mode(),
+                    &options,
+                )
+                .expect("worker");
+                drop(stream);
+                let error = bridge.reported_failure().expect("start cancelled");
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            }
+            assert!(!invoked.try_exists().expect("dispatch marker"));
+        }
+    }
+
     /// Connect and Restart both act on the host's server before the client
     /// reads the bridge's build: Restart stops one, and a Start-mode bridge
     /// starts one. Each verifies the installed pair first, even on a path that
@@ -1545,6 +1627,21 @@ mod tests {
             );
             let error = io::Error::other(diagnostic);
             assert!(remote_executable_must_be_rediscovered(&error));
+            for mode in [
+                ConnectMode::Attach,
+                ConnectMode::Start,
+                ConnectMode::Restart(test_restart_boot()),
+            ] {
+                let mut probe = MachineProbe {
+                    executable: ProbeExecutable::Verified(executable("/installed/shepr")),
+                    ..MachineProbe::default()
+                };
+                assert_eq!(
+                    probe.retry_bridge(mode.bridge_mode(), &error),
+                    mode == ConnectMode::Attach
+                );
+                assert!(matches!(probe.executable, ProbeExecutable::Missing));
+            }
         }
 
         // The text alone proves nothing: only ssh's typed report of the remote

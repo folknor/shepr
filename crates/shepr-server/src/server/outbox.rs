@@ -19,7 +19,7 @@ use crate::limits::{
     MAX_HELD_ENDPOINT_REPLY_BYTES,
 };
 use shepr_platform::ipc::LocalStream;
-use shepr_protocol::ServerMessage;
+use shepr_protocol::{FramedMessage, ServerMessage};
 use shepr_term::mouse::HostMouseCapture;
 use std::collections::VecDeque;
 use std::io;
@@ -28,19 +28,6 @@ use std::sync::mpsc::{SendError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::Notify;
 use tracing::debug;
-
-fn encode_message_or_close<M: serde::Serialize>(
-    queue: &OutboxQueue,
-    message: &M,
-) -> Option<Vec<u8>> {
-    match shepr_protocol::encode_message(message) {
-        Ok(bytes) => Some(bytes),
-        Err(error) => {
-            queue.fail(CloseCause::Encode(error.to_string()));
-            None
-        }
-    }
-}
 
 /// What happened to a message offered to a client.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,16 +51,15 @@ pub(crate) enum SurfaceOffer {
 /// state, and counts as one sender on the queue until it is dropped.
 #[derive(Debug)]
 pub(crate) struct ClientOutbox {
-    queue: Arc<OutboxQueue>,
+    sender: Arc<ControlSender>,
     replies: ReplyQueue,
     told: Told,
 }
 
 impl ClientOutbox {
-    pub(crate) fn from_queue(queue: Arc<OutboxQueue>) -> Self {
-        queue.add_sender();
+    fn from_queue(queue: Arc<OutboxQueue>) -> Self {
         Self {
-            queue,
+            sender: Arc::new(ControlSender { queue }),
             replies: ReplyQueue::default(),
             told: Told::default(),
         }
@@ -89,45 +75,45 @@ impl ClientOutbox {
 
     /// The queue the socket writer thread drains.
     pub(crate) fn queue_handle(&self) -> Arc<OutboxQueue> {
-        Arc::clone(&self.queue)
+        Arc::clone(&self.sender.queue)
     }
 
     /// The reader thread's handle, for health pongs.
-    pub(crate) fn control_sender(&self) -> ControlSender {
-        ControlSender::new(Arc::clone(&self.queue))
+    pub(crate) fn control_sender(&self) -> Arc<ControlSender> {
+        Arc::clone(&self.sender)
     }
 
     /// Whether the writer has closed. The loop reaps closed connections.
     pub(crate) fn is_closed(&self) -> bool {
-        !self.queue.lock_state().writer_alive
+        !self.sender.queue.lock_state().writer_alive
     }
 
     pub(crate) fn close(&self) {
-        self.queue.close_connection();
+        self.sender.queue.close_connection();
     }
 
     /// Drops a surface frame the writer has not taken yet.
     pub(crate) fn discard_pending_surface(&self) {
-        self.queue.discard_pending_render();
+        self.sender.queue.discard_pending_render();
     }
 
     /// Only the last notice needs a barrier. Earlier refusals share its FIFO.
     pub(crate) fn shutdown(&self) -> Option<ClosingClient> {
-        let notice = self.frame(&ServerMessage::server_shutdown())?;
+        let notice = self.sender.frame(&ServerMessage::server_shutdown())?;
         Some(ClosingClient {
-            ack: self.queue.send_shutdown(notice)?,
-            queue: Arc::clone(&self.queue),
+            ack: self.sender.queue.send_shutdown(notice.into_bytes())?,
+            queue: Arc::clone(&self.sender.queue),
         })
     }
 
     pub(crate) fn surface_slot_free(&self) -> bool {
-        let state = self.queue.lock_state();
+        let state = self.sender.queue.lock_state();
         state.writer_alive && state.render.is_none()
     }
 
     /// The only way a surface frame enters the slot.
     pub(crate) fn offer_surface(&self, framed: Vec<u8>) -> SurfaceOffer {
-        match self.queue.try_send_render(framed) {
+        match self.sender.queue.try_send_render(framed) {
             Ok(()) => SurfaceOffer::Queued,
             Err(TrySendError::Full(_)) => SurfaceOffer::Occupied,
             Err(TrySendError::Disconnected(_)) => SurfaceOffer::Closed,
@@ -138,67 +124,45 @@ impl ClientOutbox {
     /// lane's remaining budget closes the outbox (the slow-reader policy), as
     /// does one that cannot be encoded: the client could never receive it.
     pub(crate) fn send(&self, message: &ServerMessage) -> Delivery {
-        let Some(bytes) = self.frame(message) else {
-            return Delivery::Closed;
-        };
-        if self.queue.send_control(bytes).is_ok() {
-            Delivery::Queued
-        } else {
-            Delivery::Closed
-        }
-    }
-
-    /// Encodes a message for this outbox, or `None` when the outbox cannot
-    /// take it: it is closed, or the message cannot be encoded, which closes it.
-    fn frame<M: serde::Serialize>(&self, message: &M) -> Option<Vec<u8>> {
-        if !self.queue.lock_state().writer_alive {
-            return None;
-        }
-        encode_message_or_close(&self.queue, message)
+        self.sender.send(message)
     }
 }
 
-impl Drop for ClientOutbox {
-    fn drop(&mut self) {
-        self.queue.remove_sender();
-    }
-}
-
-/// The reader thread's handle on a connection's queue: control sends (the
-/// health pong), which close the connection on overflow or an encode
-/// failure. Each clone counts as a sender, so the writer
-/// thread keeps draining while the reader holds one after the outbox is gone.
+/// The outbox and reader share one sender. Only its last Arc ends input.
+/// The writer and shutdown waiter hold the queue directly, so neither can
+/// keep its own input open.
 #[derive(Debug)]
 pub(crate) struct ControlSender {
     queue: Arc<OutboxQueue>,
 }
 
-impl Clone for ControlSender {
-    fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.queue))
-    }
-}
-
 impl Drop for ControlSender {
     fn drop(&mut self) {
-        self.queue.remove_sender();
+        self.queue.lock_state().senders_gone = true;
+        self.queue.ready.notify_all();
     }
 }
 
 impl ControlSender {
-    fn new(queue: Arc<OutboxQueue>) -> Self {
-        queue.add_sender();
-        Self { queue }
+    fn frame<M: serde::Serialize>(&self, message: &M) -> Option<FramedMessage> {
+        if !self.queue.lock_state().writer_alive {
+            return None;
+        }
+        match FramedMessage::encode(message) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                self.queue.fail(CloseCause::Encode(error.to_string()));
+                None
+            }
+        }
     }
 
-    /// Queues a message under the control lane's policy; overflow and an
-    /// encode failure both close the connection.
     #[must_use = "a closed client connection is reaped by the server loop"]
     pub(crate) fn send(&self, message: &ServerMessage) -> Delivery {
-        let Some(framed) = encode_message_or_close(&self.queue, message) else {
+        let Some(framed) = self.frame(message) else {
             return Delivery::Closed;
         };
-        if self.queue.send_control(framed).is_ok() {
+        if self.queue.send_control(framed.into_bytes()).is_ok() {
             Delivery::Queued
         } else {
             Delivery::Closed
@@ -256,7 +220,7 @@ struct OutboxQueueState {
     /// Queued and in-flight control bytes share the same bound.
     control_bytes: usize,
     render: Option<Vec<u8>>,
-    senders: usize,
+    senders_gone: bool,
     writer_alive: bool,
     draining: bool,
     /// A held reply was handed back for lack of room; the writer wakes the
@@ -265,20 +229,61 @@ struct OutboxQueueState {
 }
 
 #[derive(Debug)]
-pub(crate) enum ClientWriteItem {
-    Control(Vec<u8>),
+pub(crate) enum ClientWriteItem<'a> {
+    Control(ChargedControl<'a>),
     Render(Vec<u8>),
-    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 #[derive(Debug)]
-enum ClientControlItem {
+pub(crate) enum ClientControlItem {
     Data(Vec<u8>),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
+impl ClientControlItem {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Data(data) => data.len(),
+            Self::Flush(_) => 0,
+        }
+    }
+}
+
+/// Moving the item out leaves the charge in scope through the write.
+#[derive(Debug)]
+pub(crate) struct ChargedControl<'a> {
+    pub(crate) item: ClientControlItem,
+    _charge: ControlCharge<'a>,
+}
+
+/// A dequeue transfers one outstanding charge to the writer. Close only
+/// discards queued charges, so even a racing write releases its own once.
+#[derive(Debug)]
+struct ControlCharge<'a> {
+    queue: &'a OutboxQueue,
+    bytes: usize,
+}
+
+impl OutboxQueueState {
+    fn release_control(&mut self, bytes: usize) {
+        self.control_items -= 1;
+        self.control_bytes -= bytes;
+    }
+}
+
+impl Drop for ControlCharge<'_> {
+    fn drop(&mut self) {
+        let mut state = self.queue.lock_state();
+        state.release_control(self.bytes);
+        if state.room_wanted {
+            state.room_wanted = false;
+            self.queue.wake.notify_one();
+        }
+    }
+}
+
 impl OutboxQueue {
-    pub(crate) fn new_for_connection(
+    fn new_for_connection(
         client_id: ClientId,
         shutdown_stream: LocalStream,
         wake: Arc<Notify>,
@@ -314,27 +319,16 @@ impl OutboxQueue {
         })
     }
 
-    fn add_sender(&self) {
-        let mut state = self.lock_state();
-        state.senders = state.senders.saturating_add(1);
-    }
-
-    fn remove_sender(&self) {
-        let mut state = self.lock_state();
-        state.senders = state.senders.saturating_sub(1);
-        self.ready.notify_one();
-    }
-
     /// Whether `len` more control bytes fit the lane's remaining budget.
     fn control_fits(&self, state: &OutboxQueueState, len: usize) -> bool {
         state.control_items < self.max_control_items
             && len <= self.max_control_bytes.saturating_sub(state.control_bytes)
     }
 
-    fn push_control(&self, state: &mut OutboxQueueState, data: Vec<u8>) {
+    fn push_control(&self, state: &mut OutboxQueueState, item: ClientControlItem) {
         state.control_items += 1;
-        state.control_bytes += data.len();
-        state.control.push_back(ClientControlItem::Data(data));
+        state.control_bytes += item.bytes();
+        state.control.push_back(item);
         self.ready.notify_one();
     }
 
@@ -342,24 +336,24 @@ impl OutboxQueue {
     /// back without closing anything and asks the writer to wake the loop
     /// once it has drained an item, so a held reply waits loop-side for room
     /// instead of exceeding the backlog bound or closing the client.
-    fn try_send_control_within_budget(&self, data: Vec<u8>) -> Result<(), Vec<u8>> {
+    fn try_send_control_within_budget(&self, data: FramedMessage) -> Result<(), FramedMessage> {
         let mut state = self.lock_state();
         if !state.writer_alive || state.draining {
             return Err(data);
         }
-        if !self.control_fits(&state, data.len()) {
+        if !self.control_fits(&state, data.wire_len()) {
             if state.control_items == 0 {
                 // Nothing is queued or in flight, so no drain will ever make
                 // room: the reply is past the lane's whole budget, which
                 // `response_message` rules out. Close rather than hold it
                 // forever with its client waiting out its command timeout.
-                self.end(state, CloseCause::Control, 1, data.len());
+                self.end(state, CloseCause::Control, 1, data.wire_len());
                 return Err(data);
             }
             state.room_wanted = true;
             return Err(data);
         }
-        self.push_control(&mut state, data);
+        self.push_control(&mut state, ClientControlItem::Data(data.into_bytes()));
         Ok(())
     }
 
@@ -377,18 +371,18 @@ impl OutboxQueue {
             self.end(state, CloseCause::Control, 1, data.len());
             return Err(SendError(data));
         }
-        self.push_control(&mut state, data);
+        self.push_control(&mut state, ClientControlItem::Data(data));
         Ok(())
     }
 
     /// Queues a held reply at shutdown whatever room the lane has left. Closing
     /// a full lane here would lose the reply and the notice behind it.
-    fn push_final_reply(&self, data: Vec<u8>) -> Result<(), Vec<u8>> {
+    fn push_final_reply(&self, data: FramedMessage) -> Result<(), FramedMessage> {
         let mut state = self.lock_state();
         if !state.writer_alive || state.draining {
             return Err(data);
         }
-        self.push_control(&mut state, data);
+        self.push_control(&mut state, ClientControlItem::Data(data.into_bytes()));
         Ok(())
     }
 
@@ -402,10 +396,8 @@ impl OutboxQueue {
         }
         state.render = None;
         state.draining = true;
-        self.push_control(&mut state, notice);
-        state.control_items += 1;
-        state.control.push_back(ClientControlItem::Flush(ack));
-        self.ready.notify_one();
+        self.push_control(&mut state, ClientControlItem::Data(notice));
+        self.push_control(&mut state, ClientControlItem::Flush(ack));
         Some(receiver)
     }
 
@@ -428,39 +420,36 @@ impl OutboxQueue {
         self.ready.notify_all();
     }
 
+    fn pop_control(&self, state: &mut OutboxQueueState) -> Option<ChargedControl<'_>> {
+        let item = state.control.pop_front()?;
+        let charge = ControlCharge {
+            queue: self,
+            bytes: item.bytes(),
+        };
+        Some(ChargedControl {
+            item,
+            _charge: charge,
+        })
+    }
+
     /// The writer thread's next item: control first, then the surface slot.
     /// A terminal flush ends the lane even while the reader holds a sender.
-    pub(crate) fn recv(&self) -> Option<ClientWriteItem> {
+    pub(crate) fn recv(&self) -> Option<ClientWriteItem<'_>> {
         let mut state = self.lock_state();
         loop {
-            if let Some(item) = state.control.pop_front() {
-                return Some(match item {
-                    ClientControlItem::Data(data) => ClientWriteItem::Control(data),
-                    ClientControlItem::Flush(ack) => ClientWriteItem::Flush(ack),
-                });
+            if let Some(control) = self.pop_control(&mut state) {
+                return Some(ClientWriteItem::Control(control));
             }
             if let Some(data) = state.render.take() {
                 return Some(ClientWriteItem::Render(data));
             }
-            if state.draining || state.senders == 0 || !state.writer_alive {
+            if state.draining || state.senders_gone || !state.writer_alive {
                 return None;
             }
             state = self
                 .ready
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    /// Releases a written control item's share of the budget, and wakes the
-    /// loop if a held reply was waiting for that room.
-    pub(crate) fn finish_control_item(&self, bytes: usize) {
-        let mut state = self.lock_state();
-        state.control_items = state.control_items.saturating_sub(1);
-        state.control_bytes = state.control_bytes.saturating_sub(bytes);
-        if state.room_wanted {
-            state.room_wanted = false;
-            self.wake.notify_one();
         }
     }
 
@@ -493,9 +482,10 @@ impl OutboxQueue {
         };
         state.writer_alive = false;
         state.render = None;
-        state.control.clear();
-        state.control_items = 0;
-        state.control_bytes = 0;
+        state.room_wanted = false;
+        while let Some(item) = state.control.pop_front() {
+            state.release_control(item.bytes());
+        }
         self.ready.notify_all();
         drop(state);
         self.wake.notify_one();
@@ -578,7 +568,7 @@ pub(crate) enum ReleaseMode {
 /// bytes, so their size is known while they are held.
 #[derive(Debug, Default)]
 struct ReplyQueue {
-    entries: VecDeque<Vec<u8>>,
+    entries: VecDeque<FramedMessage>,
     /// Sum of every held buffer.
     held_bytes: usize,
 }
@@ -589,8 +579,8 @@ impl ClientOutbox {
     /// backlog is dropped rather than buffered for).
     fn admission(&self, count: usize, bytes: usize) -> bool {
         if count > MAX_HELD_ENDPOINT_REPLIES || bytes > MAX_HELD_ENDPOINT_REPLY_BYTES {
-            self.queue.end(
-                self.queue.lock_state(),
+            self.sender.queue.end(
+                self.sender.queue.lock_state(),
                 CloseCause::HeldReplies {
                     items: self.replies.entries.len(),
                     bytes: self.replies.held_bytes,
@@ -608,10 +598,10 @@ impl ClientOutbox {
     /// the held-reply bounds. Encoding or held-budget failure closes the queue
     /// for the loop to reap.
     pub(crate) fn hold_reply(&mut self, message: &ServerMessage) {
-        let Some(bytes) = self.frame(message) else {
+        let Some(bytes) = self.sender.frame(message) else {
             return;
         };
-        let total = self.replies.held_bytes.saturating_add(bytes.len());
+        let total = self.replies.held_bytes.saturating_add(bytes.wire_len());
         if !self.admission(self.replies.entries.len().saturating_add(1), total) {
             return;
         }
@@ -624,22 +614,18 @@ impl ClientOutbox {
     /// closed queue wakes the loop to reap the client; a reply waiting for
     /// room also wakes it when the writer drains the lane.
     pub(crate) fn release_replies(&mut self, mode: ReleaseMode) {
-        while let Some(entry) = self.replies.entries.front_mut() {
-            let bytes = std::mem::take(entry);
-            let len = bytes.len();
+        while let Some(bytes) = self.replies.entries.pop_front() {
+            let len = bytes.wire_len();
             let result = match mode {
-                ReleaseMode::WithinBudget => self.queue.try_send_control_within_budget(bytes),
-                ReleaseMode::Shutdown => self.queue.push_final_reply(bytes),
+                ReleaseMode::WithinBudget => self.sender.queue.try_send_control_within_budget(bytes),
+                ReleaseMode::Shutdown => self.sender.queue.push_final_reply(bytes),
             };
             match result {
                 Ok(()) => {
-                    self.replies.entries.pop_front();
-                    self.replies.held_bytes = self.replies.held_bytes.saturating_sub(len);
+                    self.replies.held_bytes -= len;
                 }
                 Err(bytes) => {
-                    if let Some(entry) = self.replies.entries.front_mut() {
-                        *entry = bytes;
-                    }
+                    self.replies.entries.push_front(bytes);
                     break;
                 }
             }
@@ -798,24 +784,21 @@ mod tests {
             let (control_tx, control_rx) = std::sync::mpsc::channel();
             let drain = Arc::clone(&queue);
             std::thread::spawn(move || {
-                while let Some(item) = drain.recv_control_for_test() {
-                    match item {
+                while let Some(control) = drain.recv_control_for_test() {
+                    match control.item {
                         ClientControlItem::Data(data) => {
-                            let bytes = data.len();
                             if control_tx.send(data).is_err() {
                                 // The test dropped its control receiver: the
                                 // client is gone, as a failed socket write says.
                                 drain.close_connection();
                                 return;
                             }
-                            drain.finish_control_item(bytes);
                         }
                         ClientControlItem::Flush(ack) => {
                             // Same contract as the socket writer: a waiter that
                             // stopped waiting dropped its receiver, and the
                             // barrier was reached either way.
                             ack.send(()).ok();
-                            drain.finish_control_item(0);
                         }
                     }
                 }
@@ -829,13 +812,13 @@ mod tests {
     /// through the production methods above.
     impl OutboxQueue {
         /// The next control item, or `None` once the lane can produce no more.
-        fn recv_control_for_test(&self) -> Option<ClientControlItem> {
+        fn recv_control_for_test(&self) -> Option<ChargedControl<'_>> {
             let mut state = self.lock_state();
             loop {
-                if let Some(item) = state.control.pop_front() {
+                if let Some(item) = self.pop_control(&mut state) {
                     return Some(item);
                 }
-                if state.senders == 0 || !state.writer_alive {
+                if state.senders_gone || !state.writer_alive {
                     return None;
                 }
                 state = self
@@ -852,7 +835,7 @@ mod tests {
             if let Some(data) = state.render.take() {
                 return Ok(data);
             }
-            if state.senders == 0 || !state.writer_alive {
+            if state.senders_gone || !state.writer_alive {
                 Err(std::sync::mpsc::TryRecvError::Disconnected)
             } else {
                 Err(std::sync::mpsc::TryRecvError::Empty)
@@ -897,7 +880,7 @@ mod tests {
     }
 
     impl OutboxQueue {
-        pub(crate) fn with_limits(
+        pub(super) fn with_limits(
             shutdown_stream: Option<LocalStream>,
             wake: Arc<Notify>,
             max_control_items: usize,
@@ -966,16 +949,26 @@ mod tests {
         let closing = writer.shutdown().expect("shutdown");
         assert_eq!(reader.send(&payload("late")), Delivery::Closed);
         for expected in [reply, single_frame(&ServerMessage::server_shutdown())] {
-            let Some(ClientWriteItem::Control(bytes)) = queue.recv() else {
+            let Some(ClientWriteItem::Control(control)) = queue.recv() else {
+                panic!("expected control item");
+            };
+            let ClientControlItem::Data(bytes) = control.item else {
                 panic!("expected control frame");
             };
             assert_eq!(bytes, expected);
-            queue.finish_control_item(bytes.len());
         }
-        let Some(ClientWriteItem::Flush(ack)) = queue.recv() else {
-            panic!("expected terminal flush");
-        };
-        ack.send(()).expect("waiter alive");
+        {
+            let Some(ClientWriteItem::Control(control)) = queue.recv() else {
+                panic!("expected control item");
+            };
+            let ClientControlItem::Flush(ack) = control.item else {
+                panic!("expected terminal flush");
+            };
+            assert_eq!(queue.lock_state().control_items, 1);
+            assert_eq!(queue.lock_state().control_bytes, 0);
+            ack.send(()).expect("waiter alive");
+        }
+        assert_eq!(queue.lock_state().control_items, 0);
         assert!(queue.recv().is_none());
         closing.wait_for_ack();
     }
@@ -1004,7 +997,10 @@ mod tests {
             .queue_handle()
             .send_control(vec![b'x'; 5])
             .expect("message within the byte bound fits");
-        let Some(ClientWriteItem::Control(data)) = queue.recv() else {
+        let Some(ClientWriteItem::Control(control)) = queue.recv() else {
+            panic!("expected control item");
+        };
+        let ClientControlItem::Data(data) = control.item else {
             panic!("expected the queued control message");
         };
         assert_eq!(data.len(), 5);
@@ -1027,7 +1023,7 @@ mod tests {
             .queue_handle()
             .send_control(vec![b'b'])
             .expect("second item fits");
-        assert!(matches!(queue.recv(), Some(ClientWriteItem::Control(_))));
+        let _in_flight = queue.recv().expect("in-flight control");
         assert!(matches!(
             writer.queue_handle().send_control(vec![b'c']),
             Err(SendError(_))
@@ -1098,12 +1094,12 @@ mod tests {
     async fn a_closed_outbox_refuses_every_later_send_and_closing_twice_is_a_no_op() {
         let outbox = queued_outbox();
         outbox.close();
-        outbox.queue.wake.notified().await;
+        outbox.sender.queue.wake.notified().await;
         assert_eq!(outbox.send(&payload("late")), Delivery::Closed);
         assert_eq!(outbox.offer_surface(vec![1]), SurfaceOffer::Closed);
         outbox.close();
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), outbox.queue.wake.notified())
+            tokio::time::timeout(Duration::from_millis(10), outbox.sender.queue.wake.notified())
                 .await
                 .is_err()
         );
@@ -1123,17 +1119,19 @@ mod tests {
         outbox.hold_reply(&payload("first"));
         outbox.hold_reply(&payload("second"));
         assert_eq!(outbox.held_reply_count(), 2);
-        assert!(outbox.queue.lock_state().control.is_empty());
+        assert!(outbox.sender.queue.lock_state().control.is_empty());
         outbox.release_replies(ReleaseMode::WithinBudget);
         assert_eq!(outbox.held_reply_count(), 0);
         for expected in ["first", "second"] {
-            let Some(ClientWriteItem::Control(data)) = outbox.queue.recv() else {
+            let Some(ClientWriteItem::Control(control)) = outbox.sender.queue.recv() else {
+                panic!("expected control item");
+            };
+            let ClientControlItem::Data(data) = control.item else {
                 panic!("control reply");
             };
             let message: ServerMessage =
                 shepr_protocol::read_message(&mut data.as_slice()).expect("decode");
             assert_eq!(message, payload(expected));
-            outbox.queue.finish_control_item(data.len());
         }
     }
 
@@ -1164,18 +1162,36 @@ mod tests {
         let queue = test_queue(2, bytes.len());
         let mut outbox = ClientOutbox::from_queue(Arc::clone(&queue));
         queue.send_control(vec![1]).expect("occupy part of budget");
+        let in_flight = queue.recv().expect("in flight");
         outbox.hold_reply(&payload("reply"));
         outbox.release_replies(ReleaseMode::WithinBudget);
         assert_eq!(outbox.held_reply_count(), 1);
+        assert_eq!(outbox.replies.held_bytes, bytes.len());
+        assert_eq!(queue.lock_state().control_bytes, 1);
         assert!(!outbox.is_closed());
-        assert!(matches!(queue.recv(), Some(ClientWriteItem::Control(_))));
-        queue.finish_control_item(1);
+        drop(in_flight); // Abandon before writing.
         tokio::time::timeout(Duration::from_millis(100), queue.wake.notified())
             .await
             .expect("lane room wakes loop");
         outbox.release_replies(ReleaseMode::WithinBudget);
         assert_eq!(outbox.held_reply_count(), 0);
         assert!(!outbox.is_closed());
+    }
+
+    #[test]
+    fn close_discards_only_queued_charges_while_a_write_is_in_flight() {
+        let queue = test_queue(2, 5);
+        queue.send_control(vec![1; 3]).expect("first");
+        queue.send_control(vec![2; 2]).expect("second");
+        let in_flight = queue.recv().expect("first item");
+        std::thread::scope(|scope| {
+            scope.spawn(|| queue.close_connection());
+        });
+        assert_eq!(queue.lock_state().control_items, 1);
+        assert_eq!(queue.lock_state().control_bytes, 3);
+        drop(in_flight);
+        assert_eq!(queue.lock_state().control_items, 0);
+        assert_eq!(queue.lock_state().control_bytes, 0);
     }
 
     #[test]
@@ -1195,11 +1211,11 @@ mod tests {
         outbox.tell_keyboard_report_all(false);
         outbox.tell_mouse_capture(HostMouseCapture::Pixels);
         outbox.tell_keyboard_report_all(false);
-        assert_eq!(outbox.queue.lock_state().control_items, 2);
+        assert_eq!(outbox.sender.queue.lock_state().control_items, 2);
         outbox.forget_presentation();
         outbox.tell_mouse_capture(HostMouseCapture::Pixels);
         outbox.tell_keyboard_report_all(false);
-        assert_eq!(outbox.queue.lock_state().control_items, 4);
+        assert_eq!(outbox.sender.queue.lock_state().control_items, 4);
     }
 
     #[test]
@@ -1210,7 +1226,7 @@ mod tests {
         assert!(!outbox.surface_slot_free());
         assert_eq!(outbox.offer_surface(vec![2]), SurfaceOffer::Occupied);
         assert!(
-            matches!(outbox.queue.recv(), Some(ClientWriteItem::Render(data)) if data == vec![1])
+            matches!(outbox.sender.queue.recv(), Some(ClientWriteItem::Render(data)) if data == vec![1])
         );
         assert!(outbox.surface_slot_free());
     }
@@ -1224,7 +1240,7 @@ mod tests {
             }
         }
         let outbox = queued_outbox();
-        assert!(outbox.frame(&Unencodable).is_none());
+        assert!(outbox.sender.frame(&Unencodable).is_none());
         assert!(outbox.is_closed());
         assert_eq!(outbox.send(&payload("later")), Delivery::Closed);
     }
@@ -1242,13 +1258,21 @@ mod tests {
         let held = single_frame(&payload("held"));
         let notice = single_frame(&ServerMessage::server_shutdown());
         for expected in [first, held, notice] {
-            let Some(ClientWriteItem::Control(bytes)) = queue.recv() else {
+            let Some(ClientWriteItem::Control(control)) = queue.recv() else {
+                panic!("expected control item");
+            };
+            let ClientControlItem::Data(bytes) = control.item else {
                 panic!("expected control frame");
             };
             assert_eq!(bytes, expected);
-            queue.finish_control_item(bytes.len());
         }
-        assert!(matches!(queue.recv(), Some(ClientWriteItem::Flush(_))));
+        assert!(matches!(
+            queue.recv(),
+            Some(ClientWriteItem::Control(ChargedControl {
+                item: ClientControlItem::Flush(_),
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -1258,13 +1282,15 @@ mod tests {
         outbox.release_replies(ReleaseMode::Shutdown);
         assert_eq!(outbox.send(&payload("shutdown")), Delivery::Queued);
         for expected in ["reply", "shutdown"] {
-            let Some(ClientWriteItem::Control(bytes)) = outbox.queue.recv() else {
+            let Some(ClientWriteItem::Control(control)) = outbox.sender.queue.recv() else {
+                panic!("expected control item");
+            };
+            let ClientControlItem::Data(bytes) = control.item else {
                 panic!("control item");
             };
             let actual: ServerMessage =
                 shepr_protocol::read_message(&mut bytes.as_slice()).expect("decode");
             assert_eq!(actual, payload(expected));
-            outbox.queue.finish_control_item(bytes.len());
         }
     }
 }

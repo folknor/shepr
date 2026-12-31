@@ -57,7 +57,5 @@ pub use model::{
 };
 pub use reader::{ClaudeLogin, SavedLogin, active_claude_login};
 pub use schedule::retry_delay;
-pub use source::{
-    DiscoveredSource, Provider, SourceLocator, SourceOrigin, Unresolved, resolve_config_directory,
-};
+pub use source::{DiscoveredSource, Provider, SourceLocator, SourceOrigin};
 pub use worker::{ClaudeSelector, OnUnwind, UsageConfig, UsageWorker, WriterEnd};

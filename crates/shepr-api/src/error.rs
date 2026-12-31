@@ -49,6 +49,14 @@ macro_rules! api_error_codes {
 
 api_error_codes! {
     AgentExplainUnavailable => "agent_explain_unavailable",
+    InvalidPrompt => "invalid_prompt",
+    RestorePending => "restore_pending",
+    StaleOffer => "stale_offer",
+    InvalidProfile => "invalid_profile",
+    ProfileChanged => "profile_changed",
+    ProfileLookupFailed => "profile_lookup_failed",
+    LaunchUnconfirmed => "launch_unconfirmed",
+    LauncherUnavailable => "launcher_unavailable",
     InvalidAgent => "invalid_agent",
     InvalidRequest => "invalid_request",
     InvalidPaneId => "invalid_pane_id",
@@ -56,6 +64,9 @@ api_error_codes! {
     PaneTerminalUnavailable => "pane_terminal_unavailable",
     SerializationError => "serialization_error",
     ServerUnavailable => "server_unavailable",
+    TransportError => "transport_error",
+    InvalidResponse => "invalid_response",
+    SubmissionReplaced => "submission_replaced",
     Timeout => "timeout",
     EndpointBusy => "endpoint_busy",
     ServerBootMismatch => "server_boot_mismatch",
@@ -76,8 +87,20 @@ impl ApiErrorPayload {
     }
 }
 
+/// Only a producer that knows the operation never reached its handoff
+/// may report a refusal. Missing evidence, including older replies, is
+/// inconclusive even when the error code describes a server failure.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureStage {
+    Refused,
+    #[default]
+    Unconfirmed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
+    pub stage: FailureStage,
     pub code: ApiErrorCode,
     pub payload: ApiErrorPayload,
 }
@@ -85,13 +108,25 @@ pub struct ApiError {
 impl ApiError {
     pub fn new(code: ApiErrorCode, message: impl Into<String>) -> Self {
         Self {
+            // EndpointBusy is reserved for admission limits.
+            stage: if code == ApiErrorCode::EndpointBusy {
+                FailureStage::Refused
+            } else {
+                FailureStage::Unconfirmed
+            },
             code,
             payload: ApiErrorPayload::Message(message.into()),
         }
     }
 
+    pub fn refused(mut self) -> Self {
+        self.stage = FailureStage::Refused;
+        self
+    }
+
     pub fn pane_not_found(pane_id: impl Into<String>) -> Self {
         Self {
+            stage: FailureStage::Unconfirmed,
             code: ApiErrorCode::PaneNotFound,
             payload: ApiErrorPayload::PaneNotFound {
                 pane_id: pane_id.into(),
@@ -104,7 +139,16 @@ impl ApiError {
     }
 
     pub fn into_body(self) -> ErrorBody {
-        ErrorBody::new(&self.code, self.payload.into_message())
+        let pane_id = match &self.payload {
+            ApiErrorPayload::PaneNotFound { pane_id } => Some(pane_id.clone()),
+            ApiErrorPayload::Message(_) => None,
+        };
+        ErrorBody {
+            code: self.code,
+            message: self.payload.into_message(),
+            pane_id,
+            stage: self.stage,
+        }
     }
 }
 
@@ -186,10 +230,20 @@ mod tests {
                 pane_id: "w1:p7".into()
             },
         );
-        assert_eq!(
-            error.into_body(),
-            ErrorBody::new(&ApiErrorCode::PaneNotFound, "pane w1:p7 not found")
-        );
+        let body = error.refused().into_body();
+        assert_eq!(body.message, "pane w1:p7 not found");
+        assert_eq!(body.pane_id.as_deref(), Some("w1:p7"));
+        assert_eq!(body.stage, FailureStage::Refused);
+    }
+
+    #[test]
+    fn an_unfamiliar_answer_without_a_stage_cannot_establish_refusal() {
+        let body: ErrorBody = serde_json::from_str(
+            r#"{"code":"new_server_error","message":"failed"}"#,
+        )
+        .expect("cross-build error");
+        assert_eq!(body.code, ApiErrorCode::Unknown("new_server_error".into()));
+        assert_eq!(body.stage, FailureStage::Unconfirmed);
     }
 
     #[test]

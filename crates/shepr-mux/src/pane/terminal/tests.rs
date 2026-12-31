@@ -548,9 +548,10 @@ fn live_terminal_word_end_expands_through_a_long_soft_wrap() {
     );
     let word = "a".repeat(132);
     terminal.write(word.as_bytes());
+    let generation = terminal.screen_generation();
     let pane = PaneTerminal::new(terminal);
     let text_match = pane
-        .search_text_window(terminal_text_search(
+        .search_text_window(generation, terminal_text_search(
             &word,
             true,
             TerminalSearchDirection::Forward,
@@ -560,7 +561,7 @@ fn live_terminal_word_end_expands_through_a_long_soft_wrap() {
             },
             None,
             1,
-        ))
+        )).expect("live rows").0
         .matches[0];
 
     assert_eq!(
@@ -578,9 +579,10 @@ fn live_terminal_word_end_expands_through_a_long_wide_soft_wrap() {
     );
     let word = "界".repeat(132);
     terminal.write(word.as_bytes());
+    let generation = terminal.screen_generation();
     let pane = PaneTerminal::new(terminal);
     let text_match = pane
-        .search_text_window(terminal_text_search(
+        .search_text_window(generation, terminal_text_search(
             &word,
             true,
             TerminalSearchDirection::Forward,
@@ -590,7 +592,7 @@ fn live_terminal_word_end_expands_through_a_long_wide_soft_wrap() {
             },
             None,
             1,
-        ))
+        )).expect("live rows").0
         .matches[0];
 
     // The word end sits on the head cell of the final wide glyph, past the
@@ -2537,7 +2539,7 @@ fn extract_selection_uses_stable_rows_after_viewport_moves() {
     pane.scroll_reset();
 
     let text = pane
-        .extract_selection(&selection)
+        .extract_selection(metrics.screen_generation, &selection)
         .expect("selection should extract text");
     assert_eq!(text, "000003\n000004\n000005");
 }
@@ -2661,6 +2663,7 @@ fn resize_shrinks_both_axes_with_cursor_at_old_bottom() {
         shepr_core::scrollback::ScrollbackBudget::new(10_000),
     );
     terminal.write(b"alpha\r\nbeta\r\ngamma\r\ndelta");
+    let generation = terminal.screen_generation();
     let pane = PaneTerminal::new(terminal);
 
     pane.resize(shepr_core::geometry::PaneGeometry::with_cell(
@@ -2671,9 +2674,11 @@ fn resize_shrinks_both_axes_with_cursor_at_old_bottom() {
 
     assert_eq!(pane.visible_text(), "beta\ngamma\ndelta\n");
     assert_eq!(pane.detection_text(), "beta\ngamma\ndelta\n");
+    let metrics = pane.scroll_metrics().expect("resized screen");
+    assert_ne!(metrics.screen_generation, generation);
     assert_eq!(
-        pane.scroll_metrics(),
-        Some(ScrollMetrics::new(0, 1, 3, AbsRow(4),))
+        metrics,
+        ScrollMetrics::new(0, 1, 3, AbsRow(4)).on_screen(metrics.screen_generation)
     );
 }
 
@@ -4320,40 +4325,75 @@ fn trim_trailing_blank_rows_drops_empty_viewport_tail() {
 }
 
 #[test]
+fn drawn_rows_cannot_be_read_from_a_later_screen() {
+    let mut terminal = shepr_vt::Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(10, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(0),
+    );
+    terminal.write(b"first");
+    let pane = PaneTerminal::new(terminal);
+    let mut frame = FrameData::blank(10, 3).expect("frame");
+    let PaneDraw::Drawn { scroll, .. } = pane.render_into(&mut frame, Rect::new(0, 0, 10, 3)) else {
+        panic!("draw expected");
+    };
+    let row = scroll.viewport_top_row();
+    let selection = shepr_vt::selection::Selection::line_range((), row, row);
+    assert_eq!(
+        pane.extract_selection(scroll.screen_generation, &selection).as_deref(),
+        Ok("first")
+    );
+    pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), b"\x1b[?1049hsecond");
+    assert_eq!(
+        pane.extract_selection(scroll.screen_generation, &selection),
+        Err(TerminalCopyMotionError::ScreenReplaced)
+    );
+}
+
+#[test]
 fn search_drops_matches_when_the_screen_is_replaced_between_chunks() {
-    let scan = |bytes: &[u8]| {
+    let scan = |bytes: &[u8], cursor_row| {
         let mut terminal = shepr_vt::Terminal::new(
             shepr_core::geometry::PaneGeometry::cells_only(10, 3),
             shepr_core::scrollback::ScrollbackBudget::new(4_000_000),
         );
         write_numbered_lines(&mut terminal, crate::limits::SCAN_CHUNK_ROWS);
+        let generation = terminal.screen_generation();
         let pane = PaneTerminal::new(terminal);
         let request = terminal_text_search(
             "000000",
             true,
             TerminalSearchDirection::Forward,
-            Point::new(AbsRow(0), 0),
+            Point::new(cursor_row, 0),
             None,
             8,
         );
-        pane.search_with_yield(request, || {
+        pane.search_with_yield(generation, request, || {
             pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), bytes);
         })
     };
-    let live = scan(b"rewrite");
-    assert!(live.complete);
+    let (live, origin) = scan(b"rewrite", AbsRow(0)).expect("same screen");
+    assert_eq!(origin, Some(AbsRow(0)));
     assert_eq!(live.matches.len(), 1);
+
+    // Purging history evicts the first row, but leaves the live cursor
+    // searchable. Its count can include rows that are no longer present.
+    let bottom = AbsRow(0).saturating_add(crate::limits::SCAN_CHUNK_ROWS);
+    let (_, origin) = scan(b"\x1b[3J", bottom).expect("cursor retained");
+    assert_eq!(origin, None);
+    assert_eq!(
+        scan(b"\x1b[3J", AbsRow(0)),
+        Err(TerminalCopyMotionError::RowUnavailable)
+    );
 
     for bytes in [
         b"\x1b[?1049h".as_slice(),
         b"\x1b[?1049h\x1b[?1049l",
         b"\x1bc",
     ] {
-        let stale = scan(bytes);
-        assert!(!stale.complete);
-        assert!(stale.matches.is_empty());
-        assert_eq!(stale.total, 0);
-        assert_eq!(stale.current, None);
+        assert_eq!(
+            scan(bytes, AbsRow(0)),
+            Err(TerminalCopyMotionError::ScreenReplaced)
+        );
     }
 }
 
@@ -4379,17 +4419,17 @@ fn absolute_rows_survive_eviction() {
     );
 
     // Line i was written on absolute row i.
-    let found = pane.search_text_window(terminal_text_search(
+    let found = pane.search_text_window(position.screen_generation, terminal_text_search(
         "001050",
         true,
         TerminalSearchDirection::Forward,
         TerminalTextPoint {
-            row: AbsRow(0),
+            row: position.history_origin,
             col: 0,
         },
         None,
         8,
-    ));
+    )).expect("live rows").0;
     assert_eq!(found.total, 1);
     let line = found.matches[0].start.row;
     assert_eq!(line, AbsRow(1_050));
@@ -4399,8 +4439,8 @@ fn absolute_rows_survive_eviction() {
         Point::new(line, 5),
     );
     assert_eq!(
-        pane.extract_selection(&selection).as_deref(),
-        Some("001050")
+        pane.extract_selection(position.screen_generation, &selection).as_deref(),
+        Ok("001050")
     );
 
     for i in 1_100..1_150 {
@@ -4413,8 +4453,8 @@ fn absolute_rows_survive_eviction() {
         position.history_origin.saturating_add(50)
     );
     assert_eq!(
-        pane.extract_selection(&selection).as_deref(),
-        Some("001050")
+        pane.extract_selection(position.screen_generation, &selection).as_deref(),
+        Ok("001050")
     );
     assert_eq!(
         pane.word_motion_target(
@@ -4435,26 +4475,31 @@ fn absolute_rows_survive_eviction() {
         Point::new(evicted, 0),
         Point::new(evicted, 5),
     );
-    assert_eq!(pane.extract_selection(&gone), None);
     assert_eq!(
-        pane.word_motion_target(
-            TerminalTextPoint {
-                row: evicted,
-                col: 0,
-            },
-            TerminalWordMotion::NextStart,
-        ),
-        None
+        pane.extract_selection(position.screen_generation, &gone),
+        Err(TerminalCopyMotionError::RowUnavailable)
+    );
+    let cursor = Point::new(evicted, 0);
+    for motion in [
+        TerminalCopyMotion::Word(TerminalWordMotion::NextStart),
+        TerminalCopyMotion::Paragraph(TerminalParagraphMotion::Next),
+    ] {
+        assert_eq!(
+            pane.copy_motion(position.screen_generation, cursor, motion),
+            Err(TerminalCopyMotionError::RowUnavailable)
+        );
+    }
+    let search = terminal_text_search(
+        "001050",
+        true,
+        TerminalSearchDirection::Forward,
+        cursor,
+        None,
+        8,
     );
     assert_eq!(
-        pane.paragraph_motion_target(
-            TerminalTextPoint {
-                row: evicted,
-                col: 0,
-            },
-            TerminalParagraphMotion::Next,
-        ),
-        None
+        pane.search_text_window(position.screen_generation, search),
+        Err(TerminalCopyMotionError::RowUnavailable)
     );
 }
 
@@ -4510,6 +4555,7 @@ fn chunked_search_matches_a_whole_buffer_search() {
         "history must not be full"
     );
     let whole = OwnedTextBuffer::from_terminal(&terminal);
+    let generation = terminal.screen_generation();
     let pane = PaneTerminal::new(terminal);
 
     let at = |row: u64| TerminalTextPoint {
@@ -4519,7 +4565,7 @@ fn chunked_search_matches_a_whole_buffer_search() {
     for (query, direction, cursor) in [
         ("00", TerminalSearchDirection::Forward, at(1_000)),
         ("00", TerminalSearchDirection::Backward, at(1_000)),
-        ("00", TerminalSearchDirection::Forward, at(9_999)),
+        ("00", TerminalSearchDirection::Forward, at(3_000)),
         ("00", TerminalSearchDirection::Backward, at(0)),
         (
             "abcdefghijklmnopqrstuvwxyz",
@@ -4532,19 +4578,19 @@ fn chunked_search_matches_a_whole_buffer_search() {
             shepr_vt::ActiveScreen::Primary,
             terminal_text_search(query, true, direction, cursor, None, 16),
         );
-        let actual = pane.search_text_window(terminal_text_search(
+        let actual = pane.search_text_window(generation, terminal_text_search(
             query, true, direction, cursor, None, 16,
-        ));
+        )).expect("live rows").0;
         assert_eq!(actual, expected, "{query} {direction:?} from {cursor:?}");
     }
-    let word = pane.search_text_window(terminal_text_search(
+    let word = pane.search_text_window(generation, terminal_text_search(
         "abcdefghijklmnopqrstuvwxyz",
         true,
         TerminalSearchDirection::Forward,
         at(0),
         None,
         1,
-    ));
+    )).expect("live rows").0;
     assert_eq!(
         (word.matches[0].start, word.matches[0].end),
         (
@@ -4608,7 +4654,6 @@ fn match_window_agrees_with_the_complete_match_list() {
                 global_index: target,
             }),
             total,
-            complete: true,
         }
     };
     for direction in [

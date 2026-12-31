@@ -822,6 +822,9 @@ pub(super) async fn execute(
                     mut output,
                     started,
                 })) => {
+                    // Standalone project reports whether the check ran.
+                    // Master asks what it proved about freshness. This
+                    // conversion is local to previews and never sees a send.
                     if output["outcome"] == "failed" {
                         output["outcome"] = json!("unknown");
                     }

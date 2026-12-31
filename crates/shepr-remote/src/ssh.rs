@@ -80,9 +80,20 @@ mod ssh_options {
 pub(crate) struct ManagedSshOptions {
     pub(crate) config_path: PathBuf,
     control_path: PathBuf,
+    pub(crate) shutdown: Option<Arc<AtomicBool>>,
     // Bridge workers may launch SSH after the helper that created this config
     // has gone away. The last options owner removes only the temporary config.
     _directory: Arc<ManagedSshConfigDirectory>,
+}
+
+/// Each SSH dispatch is admitted independently. A stop already sent can
+/// finish after shutdown, but it never commits the client to sending Start.
+/// The final check admits one spawn or pipe write, which cannot be recalled.
+pub(crate) fn check_shutdown(shutdown: Option<&AtomicBool>) -> io::Result<()> {
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "client closed"));
+    }
+    Ok(())
 }
 
 struct ManagedSshConfig {
@@ -305,6 +316,10 @@ impl RemoteSsh {
         })
     }
 
+    pub(crate) fn set_shutdown(&mut self, shutdown: Option<Arc<AtomicBool>>) {
+        self.managed_config.options.shutdown = shutdown;
+    }
+
     pub(crate) fn set_attempt_deadline(&mut self, deadline: Instant) {
         self.attempt_deadline = deadline;
     }
@@ -392,24 +407,32 @@ impl RemoteSsh {
         if Instant::now() >= deadline {
             return Err(attempt_deadline_passed());
         }
-        let child = self
-            .command()
+        let mut command = self.command();
+        command
             .arg(AccountShellCommand::posix_script_stdin().as_str())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        let shutdown = self.options().shutdown.as_deref();
+        check_shutdown(shutdown)?;
+        let child = command
             .spawn()
             .map_err(|error| local_setup_error("could not start local ssh", error))?;
 
         let reached_shell = Arc::new(AtomicBool::new(false));
-        let (write_result, output) =
-            wait_with_output_timeout(child, script.as_str().as_bytes(), deadline, &reached_shell)
-                .map_err(|error| {
-                classify_command_timeout(
-                    error,
-                    authentication_candidate && !reached_shell.load(Ordering::Acquire),
-                )
-            })?;
+        let (write_result, output) = wait_with_output_timeout(
+            child,
+            script.as_str().as_bytes(),
+            deadline,
+            &reached_shell,
+            || check_shutdown(shutdown),
+        )
+        .map_err(|error| {
+            classify_command_timeout(
+                error,
+                authentication_candidate && !reached_shell.load(Ordering::Acquire),
+            )
+        })?;
         finish_ssh_command(write_result, output)
     }
 }
@@ -590,6 +613,7 @@ fn write_managed_ssh_config_at(
         options: ManagedSshOptions {
             config_path: path,
             control_path,
+            shutdown: None,
             _directory: Arc::new(dir),
         },
     })

@@ -52,7 +52,7 @@ pub(super) struct Panel {
     heard: String,
     /// The heard words of a name trial while their match is out.
     matching: Option<(u64, String)>,
-    devices: Vec<Device>,
+    pub(super) devices: devices::Picker,
 }
 #[derive(Default)]
 struct Files {
@@ -78,6 +78,9 @@ impl Panel {
     }
     fn go(&mut self, page: Page) {
         self.cancel_trial();
+        if self.page == Page::Devices {
+            self.devices = Default::default();
+        }
         self.page = page;
         self.index = 0;
         self.query.clear();
@@ -320,8 +323,8 @@ impl Dictation {
             }
             Page::Triggers(_) => add("Save triggers", "Save triggers".into(), Item::SaveWords),
             Page::Devices => {
-                for d in &p.devices {
-                    add(&d.source, d.label.clone(), Item::Device(d.clone()));
+                for d in &p.devices.choices {
+                    add(&d.source, p.devices.label(d), Item::Device(d.clone()));
                 }
             }
             Page::Models => {
@@ -531,19 +534,7 @@ impl Desktop {
                     p.query = row.1.clone();
                 }
                 if page == Page::Devices {
-                    p.devices.clear();
-                    let selected = v.device.source.clone();
-                    cx.spawn(async move |this, cx| {
-                        let inputs = cx
-                            .background_executor()
-                            .spawn(async move { devices::list(&selected) })
-                            .await;
-                        drop(this.update(cx, |d, cx| {
-                            d.voice.panel.devices = inputs;
-                            cx.notify();
-                        }));
-                    })
-                    .detach();
+                    self.scan_inputs(true, cx);
                 }
                 if page == Page::TryNames {
                     // Have the vocabulary ready before the first press.
@@ -976,6 +967,11 @@ impl Desktop {
         if !title.is_empty() {
             page = page.child(s.group(title));
         }
+        if p.page == Page::Devices
+            && let Some(message) = p.devices.message
+        {
+            page = page.child(s.hint().child(message));
+        }
         if p.page == Page::Words && !p.files.missing.is_empty() {
             page = page.child(
                 s.hint()
@@ -1183,7 +1179,7 @@ impl Desktop {
             v.recording
                 .as_ref()
                 .filter(|r| r.wake && !r.control.cancelled())
-                .map(|r| format!("Wake word / {}", r.target.label()))
+                .map(|r| self.intent(r))
                 .or_else(|| v.notice.as_ref().map(|n| n.0.clone()))
         } else {
             None
