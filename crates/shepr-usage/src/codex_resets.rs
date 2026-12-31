@@ -441,7 +441,11 @@ mod tests {
                 assert!(request[0].starts_with("get /https://codex-resets.com/api/v1/status "));
                 let agent = format!("user-agent: {}", transport::USER_AGENT.to_ascii_lowercase());
                 assert!(request.contains(&agent));
-                assert!(request.iter().any(|line| line == "accept-encoding: identity"));
+                assert!(
+                    request
+                        .iter()
+                        .any(|line| line == "accept-encoding: identity")
+                );
                 for header in ["authorization:", "cookie:", "chatgpt-account-id:"] {
                     assert!(!request.iter().any(|line| line.starts_with(header)));
                 }
@@ -470,7 +474,10 @@ mod tests {
         }
         assert!(matches!(
             fetch(Some(port), Cache::default()),
-            Err(Failure { kind: FailureKind::Body, .. })
+            Err(Failure {
+                kind: FailureKind::Body,
+                ..
+            })
         ));
         mock.join().expect("mock server");
     }

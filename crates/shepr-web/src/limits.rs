@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+/// The serving declaration holds three short fields.
+pub(crate) const DECLARATION_BYTES: u64 = 16 * 1024;
 pub(crate) const DEPLOY: Duration = Duration::from_secs(30);
 pub(crate) const PROBE: Duration = Duration::from_secs(2);
 pub(crate) const RETRY: Duration = Duration::from_millis(250);

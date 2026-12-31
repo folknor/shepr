@@ -34,9 +34,10 @@ pub(crate) use pane_login::pane_login;
 /// type this path into a terminal, where control bytes are input events.
 pub(crate) fn launcher(path: PathBuf) -> io::Result<String> {
     use shepr_platform::ExecutableStatus;
-    let path = path.into_os_string().into_string().map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "launcher path is not UTF-8")
-    })?;
+    let path = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "launcher path is not UTF-8"))?;
     if path.chars().any(char::is_control) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -54,7 +55,9 @@ pub(crate) fn launcher(path: PathBuf) -> io::Result<String> {
 }
 
 /// Drive passes argv directly and restore quotes it for the shell. Both
-/// must enter the host login step for Claude regardless of argv[0].
+/// must enter the host login step for Claude regardless of argv[0]. Without a
+/// launcher they refuse. A plain `claude` would skip that step and could start
+/// the conversation on another account or on a billed API key.
 pub(crate) fn pane_command(
     launcher: &io::Result<String>,
     agent: shepr_agent::Agent,
@@ -305,7 +308,10 @@ mod tests {
         let env = IsolatedEnv::new();
         env.set(EnvVar::Home, "relative");
         env.set(EnvVar::Path, env.path());
-        assert_eq!(exec(std::iter::empty(), false), "invalid HOME for Claude Code");
+        assert_eq!(
+            exec(std::iter::empty(), false),
+            "invalid HOME for Claude Code"
+        );
         let error = io::Error::from_raw_os_error(13);
         assert_eq!(
             os_failure("cannot start Claude Code", &error),

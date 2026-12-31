@@ -322,11 +322,16 @@ private_debug!(AccountKey);
 
 private_debug!(AccountView);
 
-#[test]
-fn debug_omits_account_identifiers() {
-    let key = AccountKey::Claude {
-        account_uuid: "private-sentinel".into(),
-        organization_uuid: "private-sentinel".into(),
-    };
-    assert!(!format!("{key:?}").contains("private-sentinel"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_omits_account_identifiers() {
+        let key = AccountKey::Claude {
+            account_uuid: "private-sentinel".into(),
+            organization_uuid: "private-sentinel".into(),
+        };
+        assert!(!format!("{key:?}").contains("private-sentinel"));
+    }
 }

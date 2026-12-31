@@ -389,6 +389,14 @@ fn generation(provider: Provider, token: &[u8], routing: &Routing, auth_mode: &s
     Generation(hasher.finalize().into())
 }
 
+private_debug!(Generation);
+
+private_debug!(Routing);
+
+private_debug!(IdentityHints);
+
+private_debug!(Credential);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,11 +563,3 @@ mod tests {
         assert_ne!(base, generation(Provider::Codex, b"t", &fedramp, "chatgpt"));
     }
 }
-
-private_debug!(Generation);
-
-private_debug!(Routing);
-
-private_debug!(IdentityHints);
-
-private_debug!(Credential);

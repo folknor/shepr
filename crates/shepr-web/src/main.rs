@@ -23,7 +23,10 @@ use tokio::sync::mpsc;
 
 fn parse_command(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<&'static str> {
     let first = args.next();
-    match (first.as_deref().and_then(std::ffi::OsStr::to_str), args.next()) {
+    match (
+        first.as_deref().and_then(std::ffi::OsStr::to_str),
+        args.next(),
+    ) {
         (Some(command), None) => ["serve", "deploy", "--version"]
             .into_iter()
             .find(|name| *name == command),
@@ -376,7 +379,10 @@ mod admission {
         use std::os::unix::ffi::OsStringExt;
 
         for name in ["serve", "deploy", "--version"] {
-            assert_eq!(parse_command([OsString::from(name)].into_iter()).expect("command"), name);
+            assert_eq!(
+                parse_command([OsString::from(name)].into_iter()).expect("command"),
+                name
+            );
         }
         for args in [
             vec![],

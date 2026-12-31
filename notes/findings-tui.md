@@ -30,14 +30,6 @@ needs the original pane or prompt pinned and stale results discarded. The
 readers in `crates/shepr-platform/src/clipboard.rs` also fold empty, unsupported,
 oversized, timed out and failed into one answer and take no deadline.
 
-## TUI-028 - A partly written keyboard mode change leaves the depth unknown
-
-Terminal cleanup now undoes only steps that were completed, and a rejected
-keyboard write keeps the earlier ownership. What remains: the encoder in
-`crates/shepr-termio/src/host_term/modes.rs` commits its state after the flush
-and does not expose which pop and push steps were completed, so after a partial
-replacement the client cannot restore the exact stack depth. See also TRM-031.
-
 ## TUI-015 - Commands and their continuations are still separate values
 
 shepr-client/src/shell/ledger.rs checks each pane continuation against its

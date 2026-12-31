@@ -10,8 +10,6 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const DECLARATION_BYTES: u64 = 16 * 1024;
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Declaration {
@@ -24,14 +22,23 @@ impl Declaration {
     fn parse(data: &str) -> Result<Self> {
         // TOML errors include source excerpts and values even in their causes.
         let d: Self = toml::from_str(data).map_err(|error| {
-            let offset = error.span().map_or(0, |span| span.start.min(data.len()));
-            let prefix = &data[..data.floor_char_boundary(offset)];
-            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-            let column = prefix.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+            // A missing field has no line of its own. Its span is the whole file.
+            if let Some(name) = ["listen", "origin"]
+                .into_iter()
+                .find(|name| error.message() == format!("missing field `{name}`"))
+            {
+                return anyhow::anyhow!("missing field {name}");
+            }
+            let offset = error.span().map_or(0, |span| span.start);
+            let (line, column) = shepr_core::text_position::line_column(data, offset);
             let source = data.lines().nth(line - 1).unwrap_or_default();
             let field = ["listen", "origin", "owner"]
                 .into_iter()
-                .find(|name| source.split_once('=').is_some_and(|(key, _)| key.trim() == *name))
+                .find(|name| {
+                    source
+                        .split_once('=')
+                        .is_some_and(|(key, _)| key.trim() == *name)
+                })
                 .unwrap_or("declaration");
             anyhow::anyhow!("invalid TOML syntax or field type for {field} at {line}:{column}")
         })?;
@@ -72,16 +79,20 @@ impl Declaration {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => ensure!(result?.is_file(), "expected a regular declaration file"),
         }
-        let file = std::fs::File::open(path)?;
-        ensure!(file.metadata()?.is_file(), "expected a regular declaration file");
-        Self::from_reader(file).map(Some)
+        // Checks the opened file too, and never blocks on one swapped in since.
+        Self::from_reader(shepr_platform::open_regular_file(path)??).map(Some)
     }
 
     fn from_reader(reader: impl io::Read) -> Result<Self> {
         use std::io::Read as _;
         let mut data = String::new();
-        reader.take(DECLARATION_BYTES + 1).read_to_string(&mut data)?;
-        ensure!(data.len() as u64 <= DECLARATION_BYTES, "declaration exceeds 16 KiB");
+        reader
+            .take(limits::DECLARATION_BYTES + 1)
+            .read_to_string(&mut data)?;
+        ensure!(
+            data.len() as u64 <= limits::DECLARATION_BYTES,
+            "declaration exceeds 16 KiB"
+        );
         Self::parse(&data)
     }
 
@@ -225,7 +236,8 @@ mod tests {
         let file = root.path().join("deploy.toml");
         let link = root.path().join("link");
         let mut data = String::from("listen='[::1]:80'\norigin='http://[::1]'\n#");
-        data.push_str(&" ".repeat(DECLARATION_BYTES as usize - data.len()));
+        let cap = usize::try_from(limits::DECLARATION_BYTES)?;
+        data.push_str(&" ".repeat(cap - data.len()));
         std::fs::write(&file, &data)?;
         assert!(Declaration::read(&file)?.is_some());
         std::os::unix::fs::symlink(&file, &link)?;
@@ -239,7 +251,9 @@ mod tests {
                 Err(io::ErrorKind::PermissionDenied.into())
             }
         }
-        let error = Declaration::from_reader(Denied).err().expect("read failed");
+        let Err(error) = Declaration::from_reader(Denied) else {
+            panic!("expected a read failure");
+        };
         assert_eq!(
             error.downcast_ref::<io::Error>().map(io::Error::kind),
             Some(io::ErrorKind::PermissionDenied)
@@ -251,12 +265,19 @@ mod tests {
     fn declaration_errors_hide_source() {
         for value in ["'sentinel-login", "['sentinel-login']"] {
             let data = format!("listen='[::1]:80'\norigin='https://box.test'\nowner={value}");
-            let error = Declaration::parse(&data).err().expect("invalid owner").context("deploy.toml");
+            let error = Declaration::parse(&data)
+                .err()
+                .expect("invalid owner")
+                .context("deploy.toml");
             let chain = format!("{error:#}");
             assert!(chain.contains("owner at 3:"));
             assert!(!chain.contains("sentinel-login"));
             assert!(!format!("{error:?}").contains("box.test"));
         }
+        let error = Declaration::parse("listen='[::1]:80'")
+            .err()
+            .expect("missing origin");
+        assert_eq!(error.to_string(), "missing field origin");
     }
 
     #[test]

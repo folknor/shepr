@@ -160,6 +160,8 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
     })
 }
 
+private_debug!(Profile);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +244,3 @@ mod tests {
         assert_eq!(profile.plan.tier.as_deref(), Some("default_claude_max_5x"));
     }
 }
-
-private_debug!(Profile);

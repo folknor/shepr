@@ -128,7 +128,10 @@ fn wait_for_server_with(
     times: WaitTimes,
 ) -> io::Result<ServerWaitEnd> {
     let (Some(dir), Some(socket_name)) = (socket.parent(), socket.file_name()) else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "server socket has no name"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "server socket has no name",
+        ));
     };
     // clock-io-ok: the longest life bounds a real wait on another process.
     let started = Instant::now();
@@ -206,7 +209,12 @@ fn input_closed(input: RawFd) -> io::Result<bool> {
             Ok(read) => return Ok(read == 0),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             // A reset or hung-up pipe is a client that went away too.
-            Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                ) =>
+            {
                 return Ok(true);
             }
             Err(error) => return Err(error),
@@ -369,7 +377,12 @@ mod tests {
 
     #[test]
     fn a_bad_descriptor_is_a_read_failure() {
-        assert!(input_closed(-1).expect_err("bad fd").raw_os_error().is_some());
+        assert!(
+            input_closed(-1)
+                .expect_err("bad fd")
+                .raw_os_error()
+                .is_some()
+        );
     }
 
     #[test]

@@ -317,7 +317,12 @@ pub fn log_panics() {
             || "unknown".to_owned(),
             |site| format!("{:.160}:{}:{}", site.file(), site.line(), site.column()),
         );
-        writeln!(std::io::stderr(), "server panic on {thread:?} at {location}").ok();
+        // stderr-relay-ok: the only report left when the log never opened.
+        writeln!(
+            std::io::stderr(),
+            "server panic on {thread:?} at {location}"
+        )
+        .ok();
         shepr_platform::structured_log!(
             ERROR,
             event = server.panic,
@@ -436,9 +441,18 @@ mod startup_tests {
     #[test]
     fn same_cause_keeps_its_stage() {
         for (error, stage) in [
-            (RunServerError::Runtime(io::Error::other("busy")), "building server runtime"),
-            (RunServerError::FinalSave(io::Error::other("busy")), "saving final session"),
-            (RunServerError::WriterRetirement(io::Error::other("busy")), "retiring session writer"),
+            (
+                RunServerError::Runtime(io::Error::other("busy")),
+                "building server runtime",
+            ),
+            (
+                RunServerError::FinalSave(io::Error::other("busy")),
+                "saving final session",
+            ),
+            (
+                RunServerError::WriterRetirement(io::Error::other("busy")),
+                "retiring session writer",
+            ),
         ] {
             assert_eq!(error.to_string(), format!("{stage}: busy"));
         }
@@ -450,7 +464,12 @@ mod startup_tests {
             shepr_platform::launch_executable().expect("test executable"),
             "panic-report",
         )
-        .args(["--exact", "server::headless::bootstrap::startup_tests::panic_child", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            "server::headless::bootstrap::startup_tests::panic_child",
+            "--ignored",
+            "--nocapture",
+        ])
         .output()
         .expect("run panic child");
         assert!(output.status.success());

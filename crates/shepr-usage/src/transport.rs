@@ -99,7 +99,10 @@ pub(super) const USER_AGENT: &str = concat!("shepr/", env!("CARGO_PKG_VERSION"))
 
 pub(super) fn target(url: &str, port: Option<std::num::NonZeroU16>) -> (String, SchemePolicy) {
     match port {
-        Some(port) => (format!("http://127.0.0.1:{port}/{url}"), SchemePolicy::HttpsOrLoopback),
+        Some(port) => (
+            format!("http://127.0.0.1:{port}/{url}"),
+            SchemePolicy::HttpsOrLoopback,
+        ),
         None => (url.to_owned(), SchemePolicy::HttpsOnly),
     }
 }
@@ -111,7 +114,10 @@ pub(super) fn anonymous(url: &str) -> Result<straumr_http::Request, straumr_http
 }
 
 pub(super) fn identity_encoded(response: &straumr_http::BlockingResponse) -> bool {
-    response.headers.get_all("Content-Encoding").iter()
+    response
+        .headers
+        .get_all("Content-Encoding")
+        .iter()
         .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
@@ -150,10 +156,7 @@ pub(super) fn send(
     BlockingClient::try_new(config)?.send(get)
 }
 
-pub(crate) fn fetch(
-    request: &Request,
-    fixture_port: Option<std::num::NonZeroU16>,
-) -> Outcome {
+pub(crate) fn fetch(request: &Request, fixture_port: Option<std::num::NonZeroU16>) -> Outcome {
     if fixture_port.is_some() {
         // A stray development setting must never redirect a real login.
         let token = request.bearer.expose();
@@ -196,6 +199,8 @@ pub(crate) fn fetch(
     }
 }
 
+private_debug!(Outcome);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +238,3 @@ mod tests {
         assert!(build(&request, request.url).is_none());
     }
 }
-
-private_debug!(Outcome);

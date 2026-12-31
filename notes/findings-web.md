@@ -47,6 +47,13 @@ turns an answer into or out of a decision word (it needs a simulated recording
 and a name reply in scripts/web/browser.cjs), nor for capture loss during a pane
 dictation or an approval.
 
+## WEB-100 - The declared origin accepts and refuses the wrong host labels
+
+`canonical_authority` in shepr-web/src/deploy.rs accepts host labels that start
+or end with a hyphen, and refuses a last label that starts with a digit even
+when it holds letters. Its comment describes a narrower rule about numeric
+labels. Found by reading, not observed.
+
 ## WEB-013 - Every socket creates a full fleet observer
 
 **Defect hunt, web-chat.**
@@ -236,18 +243,6 @@ Language travels from a button's display text through a string comparison in mai
   bus. Include systemctl availability and user manager reachability in
   diagnostics. The harness fake checks argv only.
 
-## WEB-039 - The declaration file has an unstated type and no size limit
-
-**Hygiene hunt, web-chat.**
-
-- deploy.rs Declaration::read uses symlink_metadata and refuses symlinks
-  and nonregular files, while ConditionPathExists only tests presence.
-  docs/web.md does not mention the regular-file restriction. read_to_string
-  has no size ceiling and runs before the deploy timeout. A giant file can
-  exhaust memory, slow storage can hold startup. State the file contract,
-  use a bounded read of the opened file and test missing, symlink, directory,
-  oversized and unreadable declarations. Keep missing distinct from invalid.
-
 ## WEB-040 - A plain HTTP declaration is accepted outside development
 
 **Hygiene hunt, web-chat.**
@@ -297,16 +292,6 @@ High confidence. shepr-web/src/deploy.rs is the web service restart and matching
 
 Declaration stores validated origin as String, reparses authority with split_once on every accepts call and infers the deployment mode again from optional owner. main.rs asset and upgrade choose the origin-check policy with false and true. Deserialize a raw declaration into a local or proxied browser policy with stored authority and required login for the latter. Give it named checks for asset and upgrade. This is a small improvement because parse is already a single private construction path. More useful operationally, deploy currently discards every probe error, wrong HTTP response and mismatched build until the same deadline explanation. Preserve the last typed observation for the final diagnostic while keeping the bounded restart and retry behaviour. No service changes are needed to make that distinction.
 
-## WEB-043 - The web binary can panic on its arguments
-
-**Hygiene hunt, web-chat.**
-
-- main.rs collects std::env::args into Strings. Non-UTF-8 argv panics before
-  the usage refusal. The same usage string is written in two branches.
-  Use args_os and a single parse error, tested with invalid Linux argv.
-  --version uses fallible stdout explicitly exempted by brokkr.toml. I found
-  no stray library printing in chat.
-
 ## WEB-044 - The web service keeps no structured log
 
 **Hygiene hunt, web-chat.**
@@ -325,18 +310,6 @@ Declaration stores validated origin as String, reparses authority with split_onc
   vocabulary. Capture a subscriber in tests and require operation, safe
   connection/request id, stage and outcome. Avoid logging raw input or
   error objects carrying command payloads.
-
-## WEB-045 - Declaration errors can print the login
-
-**Hygiene hunt, web-chat.**
-
-- Declaration::parse propagates toml::from_str errors through main's error
-  chain. TOML diagnostics can quote the offending source line, potentially
-  including the owner's login or private origin on stderr and in the user
-  journal. This is a conditional disclosure, not an observed log. Map to
-  field, position and reason without raw values. Test a malformed declaration
-  with a sentinel login and check the full formatted chain. I found no direct
-  logging of audio, transcript, pane text or account identity in these crates.
 
 ## WEB-046 - Chat text ranges can be invalidated by any consumer
 

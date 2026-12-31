@@ -231,7 +231,7 @@ impl RegistryWriter {
                                     WARN,
                                     event = usage.registry_write,
                                     outcome = Error,
-                                    error = ?error.kind(),
+                                    error_kind = ?error.kind(),
                                     "could not lock remembered usage sources"
                                 );
                                 report(false);
@@ -252,7 +252,7 @@ impl RegistryWriter {
                             WARN,
                             event = usage.registry_write,
                             outcome = Error,
-                            error = ?error.kind(),
+                            error_kind = ?error.kind(),
                             "could not save remembered usage sources"
                         );
                     }

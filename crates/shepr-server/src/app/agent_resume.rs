@@ -56,14 +56,18 @@ impl App {
         // Refuse before starting a shell. Keep the waiting plan intact and
         // offer the operator its portable command for manual recovery.
         let (program, args) = plan.command();
-        let (program, args) =
-            crate::claude::pane_command(&self.claude_launcher, plan.agent(), program, args.to_vec())
-                .map_err(|error| {
-                    EndpointError::Unavailable(format!(
-                        "{error}. Manual resume: {}",
-                        plan.to_shell_command()
-                    ))
-                })?;
+        let (program, args) = crate::claude::pane_command(
+            &self.claude_launcher,
+            plan.agent(),
+            program,
+            args.to_vec(),
+        )
+        .map_err(|error| {
+            EndpointError::Unavailable(format!(
+                "{error}. Manual resume: {}",
+                plan.to_shell_command()
+            ))
+        })?;
         let mut input = shepr_core::shell_quote::join_argv(std::iter::once(program).chain(args));
         shepr_platform::structured_log!(
             INFO, event = agent.resume, outcome = Started,
@@ -131,7 +135,13 @@ mod tests {
         assert!(message.ends_with("Manual resume: claude --resume 'two words'"));
         assert!(app.pane_runtime(pane_id).is_none());
         let terminal = app.state.terminal(pane_id).expect("waiting pane");
-        assert_eq!(terminal.agent_resume().waiting_agent(), Some(session.agent()));
-        assert_eq!(terminal.agent_resume().plan().expect("plan").key(), &session);
+        assert_eq!(
+            terminal.agent_resume().waiting_agent(),
+            Some(session.agent())
+        );
+        assert_eq!(
+            terminal.agent_resume().plan().expect("plan").key(),
+            &session
+        );
     }
 }

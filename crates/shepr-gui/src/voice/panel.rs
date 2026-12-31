@@ -203,7 +203,6 @@ impl Dictation {
         (listener.enabled && !listener.open()).then_some(listener.error.as_str())
     }
 
-
     fn buttons(&self) -> Vec<Button> {
         let p = &self.panel;
         let c = &self.choices;
@@ -1152,7 +1151,11 @@ impl Desktop {
     pub(crate) fn indicator_height(&self) -> gpui::Pixels {
         if self.voice.listener.enabled || self.voice.panel.trial.is_some() {
             // The unavailable message adds a line even with no popup.
-            self.settings.ui(if self.voice.listen_error().is_some() { 34. } else { 17. })
+            self.settings.ui(if self.voice.listen_error().is_some() {
+                34.
+            } else {
+                17.
+            })
         } else {
             gpui::px(0.)
         }

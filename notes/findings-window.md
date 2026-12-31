@@ -18,23 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-081 - Dictation joins its first word to the draft's last
-
-Dictating into a Master draft that does not end in a space puts no space between
-the words. Compare the dictation delivery into a pane.
-
-## WIN-082 - The listening notice covers part of the sidebar
-
-The window's "Listening unavailable" notice lies over the bottom of the usage
-limits in the sidebar.
-
-## WIN-083 - A successful layout reset may repeat its notice on resize
-
-The recovery notice is kept through resizes until the layout file changes, which
-suits a failed reset. Reading the code suggests a successful one repeats it too.
-A window run with the reset key saw no notice after two resizes, so check the
-command line reset. `crates/shepr-gui/src/live.rs`.
-
 ## WIN-079 - The first typed non-ASCII letter is sometimes lost in the harness
 
 In the private window harness the first `æ` typed by `xdotool type` was sometimes

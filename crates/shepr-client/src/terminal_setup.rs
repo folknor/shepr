@@ -1184,7 +1184,10 @@ mod tests {
                         .expect("push");
                     modes.set_modify_other_keys(&mut writer, shepr_term::ModifyOtherKeysLevel::All)
                 };
-                assert_eq!(result.expect_err("refused").kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(
+                    result.expect_err("refused").kind(),
+                    io::ErrorKind::WouldBlock
+                );
                 assert_eq!(buffer, sequence[..length]);
                 let mut restored = Vec::new();
                 modes.restore(&mut restored).expect("cleanup");

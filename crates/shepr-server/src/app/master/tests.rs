@@ -1161,12 +1161,20 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
                 when(
                     &["deploy", "fern", "--dry-run"],
                     vec![
-                        Step::PrintErr("INFO: Deploying fern (rust) to green".into()),
-                        Step::Print("=== Provision script ===\nATTEMPT_ID=\"attempt-".into()),
+                        Step::PrintErr(
+                            "INFO: Deploying fern (rust) to green\nINFO: repo: garden/fern\nINFO: domain: fern.example.org\nINFO: [green] Surveying fern (read only)...\n".into(),
+                        ),
+                        // Both scripts assign the ID, which every survey changes.
+                        Step::Print(
+                            "=== Provision script ===\nATTEMPT_ID=\"20260101T000000Z-desk-".into(),
+                        ),
                         Step::PrintPid,
                         Step::Print(
-                            "\"\n=== Generated deploy script ===\n=== End of script ===".into(),
+                            "\"\n=== Generated deploy script ===\nATTEMPT_ID=\"20260101T000000Z-desk-"
+                                .into(),
                         ),
+                        Step::PrintPid,
+                        Step::Print("\"\n=== End of script ===\n".into()),
                         Step::Exit(0),
                     ],
                 ),

@@ -76,9 +76,15 @@ fn host_modify_other_keys_mode_for_env(
     if in_tmux {
         (Some(ModifyOtherKeysLevel::All), "TMUX")
     } else if wezterm_pane {
-        (Some(ModifyOtherKeysLevel::ExceptWellDefined), "WEZTERM_PANE")
+        (
+            Some(ModifyOtherKeysLevel::ExceptWellDefined),
+            "WEZTERM_PANE",
+        )
     } else if term_program.is_some_and(|program| program.eq_ignore_ascii_case(b"wezterm")) {
-        (Some(ModifyOtherKeysLevel::ExceptWellDefined), "TERM_PROGRAM")
+        (
+            Some(ModifyOtherKeysLevel::ExceptWellDefined),
+            "TERM_PROGRAM",
+        )
     } else {
         (None, "no match")
     }
@@ -166,7 +172,8 @@ impl HostKeyboardState {
                     next.kitty_flags = ime_compatible_keyboard_enhancement_flags();
                     if enabled {
                         next.kitty_flags.insert(KittyKeyboardFlags::REPORT_ALL_KEYS);
-                        next.kitty_flags.insert(KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT);
+                        next.kitty_flags
+                            .insert(KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT);
                     }
                 }
             }
@@ -416,11 +423,17 @@ mod tests {
     fn modify_other_keys_mode_is_enabled_for_wezterm_hosts() {
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, Some(&b"WezTerm"[..]), false),
-            (Some(ModifyOtherKeysLevel::ExceptWellDefined), "TERM_PROGRAM")
+            (
+                Some(ModifyOtherKeysLevel::ExceptWellDefined),
+                "TERM_PROGRAM"
+            )
         );
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, None, true),
-            (Some(ModifyOtherKeysLevel::ExceptWellDefined), "WEZTERM_PANE")
+            (
+                Some(ModifyOtherKeysLevel::ExceptWellDefined),
+                "WEZTERM_PANE"
+            )
         );
     }
 

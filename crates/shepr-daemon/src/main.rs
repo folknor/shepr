@@ -115,7 +115,7 @@ fn serve(client_spawned: bool) -> ExitCode {
     };
     match run_server(&config, config.paths(), on_ready) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => report_server_error(error),
+        Err(error) => report_server_error(&error),
     }
 }
 
@@ -154,15 +154,21 @@ where
 ///
 /// A server already holding the runtime, by either socket or by the data lock,
 /// reads the same to the operator and ends with the same exit code.
-fn report_server_error(error: RunServerError) -> ExitCode {
-    let class = match &error {
+fn report_server_error(error: &RunServerError) -> ExitCode {
+    let class = match error {
         RunServerError::AlreadyRunning { path } => {
-            eprintln!("error: {}", shepr_launch::guidance::server_already_running());
+            eprintln!(
+                "error: {}",
+                shepr_launch::guidance::server_already_running()
+            );
             eprintln!("socket: {}", path.display());
             DaemonExit::AlreadyRunning
         }
         RunServerError::DataDirHeld { directory } => {
-            eprintln!("error: {}", shepr_launch::guidance::server_already_running());
+            eprintln!(
+                "error: {}",
+                shepr_launch::guidance::server_already_running()
+            );
             eprintln!("data directory: {}", directory.display());
             DaemonExit::AlreadyRunning
         }

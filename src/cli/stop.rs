@@ -167,12 +167,17 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
         label_width,
     ));
 
-    let remote_notices = fleet.machines.iter().zip(&remote).try_for_each(|(machine, (_, notice))| {
-        if let Some(notice) = notice {
-            write_notice(std::io::stderr().lock(), machine.label.as_str(), notice)?;
-        }
-        Ok::<_, std::io::Error>(())
-    });
+    let remote_notices =
+        fleet
+            .machines
+            .iter()
+            .zip(&remote)
+            .try_for_each(|(machine, (_, notice))| {
+                if let Some(notice) = notice {
+                    write_notice(std::io::stderr().lock(), machine.label.as_str(), notice)?;
+                }
+                Ok::<_, std::io::Error>(())
+            });
     let (local, notice) = with_notice(paths, std::io::stderr().lock(), || local_stop(paths));
     remote_written?;
     let local_row = [(local_label, local.label())];
@@ -193,7 +198,11 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
     Ok(i32::from(!clean))
 }
 
-fn write_notice(mut output: impl Write, label: &str, notice: &shepr_launch::RemoteText) -> std::io::Result<()> {
+fn write_notice(
+    mut output: impl Write,
+    label: &str,
+    notice: &shepr_launch::RemoteText,
+) -> std::io::Result<()> {
     for line in notice.to_string().lines() {
         writeln!(output, "{label}: {line}")?;
     }

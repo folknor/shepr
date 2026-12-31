@@ -13,6 +13,12 @@ struct Client {
     resident: Option<u64>,
 }
 
+/// Some drivers publish no usage for a descriptor, not even a client ID.
+/// Such a descriptor says nothing about the ones that do.
+fn publishes_usage(info: &str) -> bool {
+    info.lines().any(|line| line.starts_with("drm-client-id:"))
+}
+
 fn parse(info: &str) -> Option<((String, u64), Client)> {
     let mut id = None;
     let mut device = None;
@@ -60,8 +66,11 @@ impl Clients {
                 let entry = entry.ok()?;
                 let path = std::path::Path::new("/proc/self/fd").join(entry.file_name());
                 if fs::read_link(path).ok()?.starts_with("/dev/dri") {
-                    let (key, client) = parse(&fs::read_to_string(entry.path()).ok()?)?;
-                    clients.insert(key, client);
+                    let info = fs::read_to_string(entry.path()).ok()?;
+                    if publishes_usage(&info) {
+                        let (key, client) = parse(&info)?;
+                        clients.insert(key, client);
+                    }
                 }
             }
             Some(clients)
@@ -71,7 +80,10 @@ impl Clients {
 
     // NVML can skip DRM ticks. Only the interval between these counters counts.
     fn update(&mut self, clients: HashMap<(String, u64), Client>, now: Instant) -> Gpu {
-        let seconds = self.last.replace(now).map_or(0., |t| now.duration_since(t).as_secs_f64());
+        let seconds = self
+            .last
+            .replace(now)
+            .map_or(0., |t| now.duration_since(t).as_secs_f64());
         let mut devices = clients.keys().map(|(device, _)| device);
         if let Some(first) = devices.next()
             && devices.any(|device| device != first)
@@ -127,9 +139,20 @@ mod tests {
         assert!(first.process_percent.is_none());
         // Full NVML at one second skips the middle observation.
         let later = start + std::time::Duration::from_secs(2);
-        assert_eq!(drm.update(sample(500000000), later).process_percent, Some(25.));
-        assert!(drm.update(sample(1), later + std::time::Duration::from_secs(1)).process_percent.is_none());
-        assert!(parse("drm-driver: xe\ndrm-client-id: 3").is_none());
+        assert_eq!(
+            drm.update(sample(500000000), later).process_percent,
+            Some(25.)
+        );
+        assert!(
+            drm.update(sample(1), later + std::time::Duration::from_secs(1))
+                .process_percent
+                .is_none()
+        );
+        assert!(!publishes_usage("pos:\t0\nflags:\t02"));
+        // A client without a device is ambiguous, so it is not skipped.
+        let unplaced = "drm-driver: xe\ndrm-client-id: 3";
+        assert!(publishes_usage(unplaced));
+        assert!(parse(unplaced).is_none());
         let mut both = sample(1);
         both.insert(("B".to_owned(), 3), Client::default());
         assert!(drm.update(both, later).process_bytes.is_none());

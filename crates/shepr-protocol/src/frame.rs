@@ -200,8 +200,8 @@ impl std::error::Error for FrameGridError {}
 
 impl<'a> FrameGrid<'a> {
     pub fn new(cells: &'a [CellData], width: u16, height: u16) -> Result<Self, FrameGridError> {
-        let expected =
-            crate::limits::surface_grid_size(width, height).ok_or(FrameGridError::InvalidDimensions)?;
+        let expected = crate::limits::surface_grid_size(width, height)
+            .ok_or(FrameGridError::InvalidDimensions)?;
         if cells.len() != expected {
             return Err(FrameGridError::InvalidCellCount);
         }
@@ -270,8 +270,8 @@ impl FrameData {
     /// A `width` by `height` frame of blank cells, with no cursor or links.
     /// Fails when the size is outside the surface budget.
     pub fn blank(width: u16, height: u16) -> Result<Self, FrameGridError> {
-        let count =
-            crate::limits::surface_grid_size(width, height).ok_or(FrameGridError::InvalidDimensions)?;
+        let count = crate::limits::surface_grid_size(width, height)
+            .ok_or(FrameGridError::InvalidDimensions)?;
         Ok(Self {
             cells: vec![CellData::blank(); count],
             width,

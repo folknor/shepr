@@ -1557,7 +1557,10 @@ mod tests {
         );
 
         // The watch is already running when the operator asks to connect.
-        let now = hub.supervisors.next_retry_deadline().expect("watch scheduled");
+        let now = hub
+            .supervisors
+            .next_retry_deadline()
+            .expect("watch scheduled");
         let attempt = test_generation(3);
         let event = hub.supervisors.failed_attempt(
             &id,

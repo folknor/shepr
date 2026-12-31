@@ -230,17 +230,15 @@ Generate typed key constants and the erased iterable registry from the same decl
 
 - **File logging blocks producers.** platform/logging.rs RotatingFileGuard::write holds the state mutex through open, flock, metadata, rotation and write_all. A stalled log filesystem can block all logging threads including the thread reporting a stall elsewhere. Errors are acknowledged as full writes and surfaced only on recovery via a raw "shepr: file logging resumed" line, outside scripts/check_structured_logs.py's event contract. A permanent failure never gets that message. Use a bounded sink worker, explicit drop accounting and an independent nonrecursive failure indication. Test a blocked sink, recovery and permanent failure. The existing soft rotation cap permits an arbitrarily large single message on an empty file, so enforce diagnostic size before writing as well.
 
-## AGT-062 - GPU readings can mix sampling periods
+## AGT-063 - GPU readings are not tied to the window's own device
 
-**Hygiene hunt, agents-host.**
-
-- **GPU fallback mixes observation periods.** platform/meters/mod.rs Sampler::sample updates last on every tick but calls drm::Clients::sample only if either NVML process value is missing. DRM update divides the delta since its last sample by just the latest tick interval. With DRM at ticks one and three and full NVML at tick two, two intervals can be charged to one. Track DRM's own last sample or invalidate its baseline on skipped ticks. Test alternating availability with synthetic counters.
-
-## AGT-063 - GPU use can be credited to the wrong device
-
-**Hygiene hunt, agents-host.**
-
-- **GPU attribution depends on topology.** meters/drm.rs filters /dev/dri descriptors, falls back to driver name when drm-pdev is absent, and totals same-named engines across devices. Two same-driver devices can collide or contribute to one percentage. meters/nvml.rs uses libnvidia-ml.so.1, exact adapter text on multi-card hosts and fixed row capacities. It returns immediately on the first matching device with process memory, even if the process uses two identical cards, or can reject ambiguity before a later match. Unsupported symbols and excess rows lose the sample silently. Bind to a device identity when available, retain unknown on ambiguity, and test multiple matching devices, missing pdev, unsupported symbols and capacity overflow. No driver ABI or hardware validated.
+GPU use now reads as unknown when the device is ambiguous. What remains: the
+window passes only the adapter's name, so neither backend is bound to the PCI
+device that draws. Two identical Nvidia cards therefore stay unknown, and a
+single DRM device cannot be checked against the renderer. A failed descriptor
+scan also discards that tick's DRM baseline, and the overlay does not tell a
+missing NVML symbol from too many rows. `crates/shepr-gui/src/meters.rs` and
+`crates/shepr-platform/src/meters/`.
 
 ## AGT-064 - Skipped runtime cleanup leaves no trace
 
@@ -271,18 +269,6 @@ Move the lazy two-job selection into shepr-detect, returning selected process fa
 **Design hunt, usage.**
 
 - app/usage.rs scan and shepr-mux/src/pane/process_probe.rs probe_foreground_process_from_jobs independently choose the recognized leader first and fall back to the shell foreground job. Both already delegate within-job selection to shepr_detect::select_agent_process_in_job. Move the lazy choice between jobs into shepr-detect too, returning the selected process and enough job evidence for mux. Preserve usage's fresh incarnation and environment checks before accepting evidence. Those are necessary rechecks. service_usage currently walks all workspaces and builds a hint map even before checking whether tracking exists, and send_sources clones and sorts discovered paths each pass. Consider invalidating discovery inputs on hint and runtime changes. I did not measure event-loop cost.
-
-## AGT-066 - A pending session start is kept in several places
-
-**Design hunt, agents-host.**
-
-*Use one pending selection for promotion and explanation. High confidence*
-
-In ownership/source.rs HookSourceState.pending_start_at is separate from HookGeneration's suppressed payload and its pending_start. The start's sequence comes from the source-wide sequence. park_start, process_exited, activate and observe_process must maintain these together. parked_awaiting reconstructs a live start by zipping the two options. It independently evaluates expiry, session mismatch and report survival alongside observe_process. The shared start_carries and parked_start_expired already remove some duplication. The two branches in park_start and park_report also independently backdate the initial detector floor by PARKED_START_LIFETIME.
-
-In particular, with a pending start A and a pending report B for another session, parked_awaiting can say B awaits a start. An observation promoting A consumes B and filters it out. That is a conditional opportunity for B before promotion, and worth testing explicitly. I found no evidence that B gets applied to A.
-
-Store a PendingStart with session, receive time and ordering evidence in the released generation. Let that generation compute one resolution for a given observation time, including what expires, what can be promoted and what still awaits a start. Diagnostics can inspect it and process observation can consume it. Give initial suppression one constructor. Keep the distinct relaunch waiting for exit then presence at pane level. Split source.rs by the data each transition owns, with source order and generation tests beside them and cross-source traces at the pane boundary. The present module mixes the source reducer, pane policy, test entry points and transition tests.
 
 ## AGT-067 - Detection verdicts lose their type on the way to arbitration
 

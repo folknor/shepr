@@ -407,9 +407,11 @@ Master requests a read-only survey, then always asks before a real deploy.
 With `master_approve_all` it also asks before the survey and read requests.
 The approval covers one run, including another check of the published
 commit, local tree and survey. A changed plan needs a new decision.
-Master refuses incomplete or invalid UTF-8 survey output, unfamiliar diagnostics
-and warnings it cannot describe on the card. A change can affect private
-script details even when the listed steps look the same.
+Master refuses incomplete or invalid UTF-8 survey output and warnings it
+cannot describe on the card. Other notes it does not recognise appear on the
+card as unfamiliar. Run `deploy deploy PROJECT --dry-run` in a terminal to read
+them before you approve. A change can affect private script details even when
+the listed steps look the same.
 Conflicts, a missing checkout or an unrecognized tool can stop the request
 before approval. Correct the problem and give a fresh order.
 
@@ -423,7 +425,9 @@ commit or plan pin. A push or server change after the last check can
 change the result. Do not approve if you require an immutable revision.
 
 Once running, deploy continues through closing the window, stopping shepr
-or updating it. Local `shepr stop` warns when a deploy is running.
+or updating it. `shepr stop` warns when a deploy is running, and `--all`
+passes on the warning of each machine it stops. Restart in the sidebar does
+not, since the server it starts follows the deploy.
 Reopen Master to follow it in the same conversation. Stopping before
 launch can interrupt the approval checks. Pending decisions expire.
 Master never launches again on recovery.

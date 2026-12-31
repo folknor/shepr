@@ -133,6 +133,8 @@ pub fn resolve_config_directory(
     Ok(home.join(provider.default_directory_name()))
 }
 
+private_debug!(SourceLocator);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +190,3 @@ mod tests {
         }
     }
 }
-
-private_debug!(SourceLocator);

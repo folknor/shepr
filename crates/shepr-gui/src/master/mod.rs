@@ -659,9 +659,14 @@ impl Master {
             let range = self.chat.range();
             // Separate appended words in both undo states. In the middle of
             // a draft the user controls the exact insertion or replacement.
+            // Transcripts end in punctuation, so that separates too. Openers
+            // and joiners such as ( or / keep the next word attached.
             let append = range.is_empty()
                 && range.end == self.chat.draft.len()
-                && self.chat.draft.ends_with(char::is_alphanumeric);
+                && self
+                    .chat
+                    .draft
+                    .ends_with(|c: char| c.is_alphanumeric() || ".,;:!?)]}".contains(c));
             let separate = |words: &str| {
                 if append && words.starts_with(char::is_alphanumeric) {
                     Some(format!(" {words}"))
@@ -1227,6 +1232,12 @@ mod tests {
         assert_eq!(m.chat.draft, "check");
         assert!(!m.speech("chat", None, "again"));
         assert_eq!(m.chat.draft, "check again");
+        assert!(!m.speech("chat", None, ". Done."));
+        assert!(!m.speech("chat", None, "Next"));
+        assert_eq!(m.chat.draft, "check again. Done. Next");
+        m.commit(" src/");
+        assert!(!m.speech("chat", None, "lib"));
+        assert_eq!(m.chat.draft, "check again. Done. Next src/lib");
     }
 
     #[test]

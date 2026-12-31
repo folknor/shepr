@@ -26,7 +26,8 @@ const COLOR: &str = "hex with optional # and 1 to 4 digits per channel (equal wi
     (e.g. rgb:a/bc/def0)";
 
 fn usage() -> String {
-    format!("\
+    format!(
+        "\
 usage: shepr-palette-preview [OPTIONS]
 
 Previews the colours the shepr client derives from a terminal theme.
@@ -45,7 +46,8 @@ other options:
 
 COLOR is {COLOR}.
 HUE is red, orange, yellow, green, cyan, blue, purple or magenta.
-")
+"
+    )
 }
 
 fn main() -> ExitCode {
@@ -62,7 +64,7 @@ fn run(
         .collect::<Result<Vec<_>, _>>();
     let parsed = args.map_err(String::from).and_then(Options::parse);
     let text = match parsed {
-        Ok(Some(options)) => match render_options(options) {
+        Ok(Some(options)) => match render_options(&options) {
             Ok(text) => text,
             Err(message) => {
                 writeln!(err, "shepr-palette-preview: {message}")?;
@@ -80,16 +82,17 @@ fn run(
     Ok(ExitCode::SUCCESS)
 }
 
-fn render_options(options: Options) -> Result<String, String> {
-    let (theme, source) = match options.theme {
+fn render_options(options: &Options) -> Result<String, String> {
+    let queried;
+    let (theme, source) = match &options.theme {
         Some(theme) => (theme, "from the arguments"),
-        None => (
-            query::query_terminal_theme().map_err(|error| error.to_string())?,
-            "reported by this terminal",
-        ),
+        None => {
+            queried = query::query_terminal_theme().map_err(|error| error.to_string())?;
+            (&queried, "reported by this terminal")
+        }
     };
     let preview = render::Preview {
-        theme: &theme,
+        theme,
         source,
         accent: options.accent,
         hues: &options.hues,
@@ -249,15 +252,22 @@ mod tests {
         assert!(String::from_utf8(err).expect("text").contains("UTF-8"));
 
         let help = [OsString::from("--help")];
-        assert!(run(help.into_iter(), &mut [] as &mut [u8], io::sink()).is_err());
+        // An empty slice takes no bytes, so every write to it fails.
+        assert!(run(help.into_iter(), &mut [0_u8; 0][..], io::sink()).is_err());
         let bad = [OsString::from("--bad")];
-        assert!(run(bad.into_iter(), io::sink(), &mut [] as &mut [u8]).is_err());
+        assert!(run(bad.into_iter(), io::sink(), &mut [0_u8; 0][..]).is_err());
     }
 
     #[test]
     fn colour_examples_in_help_and_errors_parse() {
         let error = parse_color("wrong").expect_err("invalid");
-        for example in ["#abc", "abcdef", "#123456789", "#123456789abc", "rgb:a/bc/def0"] {
+        for example in [
+            "#abc",
+            "abcdef",
+            "#123456789",
+            "#123456789abc",
+            "rgb:a/bc/def0",
+        ] {
             assert!(usage().contains(example));
             assert!(error.contains(example));
             assert!(parse_color(example).is_ok());

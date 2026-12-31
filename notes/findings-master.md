@@ -52,6 +52,20 @@ remains: an exec that fails after the ready byte still appears as an ordinary
 unsuccessful exit, and no test drives the launcher as a process.
 `crates/shepr-server/src/claude.rs` and Master's process module.
 
+## MST-100 - Master reports a missing Claude launcher without its cause
+
+Drive and resume name why the Claude launcher is unavailable.
+shepr-server/src/app/master/process.rs maps the same lookup failure to a generic
+message. Found by reading, not observed.
+
+## MST-101 - A deploy host written with capitals is never matched
+
+shepr lowercases the deploy host before comparing it with what the deploy tool
+prints, but the tool prints the host as it is configured. A host with capitals
+in `deploy.toml` would fail the list check, the survey heading and the status
+heading. `crates/shepr-server/src/app/master/deploy.rs`. Found by reading, not
+observed.
+
 ## MST-016 - The whole client config is reloaded and validated before every call
 
 **Hygiene hunt, master-server.**
@@ -368,22 +382,6 @@ Put the 16384-byte order rule and 8192-event Turns bound in shepr-api/src/schema
 **Hygiene hunt, master-server.**
 
 * inspect compares deploy --version to exactly deploy 0.1.0 and list to a project/kind prefix and host suffix. It ignores the intervening repository text. plan checks a separate English INFO line and script delimiters. published queries gh api using the checkout's repo and branch or HEAD. No comparison here establishes that the repository and branch behind the installed tool match the tip being displayed. The same kind and destination can pass with a different middle field. This is a gap in local evidence, not a claim about deploy's own startup checks. Require a machine-readable survey identifying repository, branch and destination, or refuse when agreement is unknowable. Pin realistic fixtures including a same-host different repo. Preserve the warning that execution fetches again.
-
-## MST-057 - The plan binding hashes lossy and truncated output
-
-**Hygiene hunt, master-server.**
-
-* plan hashes lossy UTF-8 stdout with every occurrence of the first ATTEMPT_ID replaced and stderr unchanged. A short or incidental id can erase meaningful differences. An id also printed to stderr causes spurious differences. drain silently drops prefixes after 2 MiB, so an early stderr difference can disappear while the required INFO line survives. Lossy decoding also collapses distinct bytes. Hash or compare a complete validated survey, normalize only known volatile fields, and reject overflow for evidence. Keep raw scripts out of history. Test changed prefixes, invalid UTF-8, repeated id text and varying diagnostic ids. DefaultHasher is also used for dotted private targets in projects.rs. Its representation is not a specified persistent format, so displayed identifiers may change with toolchain updates. Use a documented stable identifier if those names must survive updates.
-
-**Design hunt, master-server.**
-
-- deploy::drain silently drops prefixes over MASTER_STREAM_LINE. plan hashes the remaining stdout and stderr as if complete. The stdout header check catches typical truncated scripts. stderr only needs a matching INFO line. Track truncation explicitly and refuse incomplete surveys while still draining pipes.
-
-## MST-058 - Deploy card steps are unbounded substring matches
-
-**Hygiene hunt, master-server.**
-
-* plan builds steps from substring hits in every stderr line, with no size or repetition bound beyond capture. Repeated `WARNING` lines expand into a much larger card, and unknown warnings all become the same label. A changed binding can therefore ask for approval of visibly identical steps. Give reviewed steps a bounded typed representation, surface an explicit change requiring review and refuse a survey that cannot be described safely. Test repeated warnings and two different plans with the same public summary. Do not expose raw tool output to explain a difference.
 
 ## MST-059 - Private deploy output and records can fill the data directory
 

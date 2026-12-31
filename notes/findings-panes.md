@@ -163,48 +163,6 @@ Prefer starting the writer before launching restored children, with a typed boot
 
 30. **The environment seal covers copying less than its comment claims.** clippy.toml permits the raw vars_os escape for a verbatim copy. PTY/command.rs subsequently interprets PATH from that map at launch without the core reader and re-resolves HOME there. mux/pane/launch.rs scrubbed_pane_names excludes PaneEnvPolicy::AgentSession from the general scrub and relies on shepr_agent::AGENTS session_markers to supply the same set. These registries have different responsibilities. Check exact set equality in a build test or scrub directly by policy, and separate interpreted inputs from the inherited map. No particular leaked marker established.
 
-## PAN-039 - Claude is launched by editing rendered shell text
-
-**Hygiene hunt, panes-persist.**
-
-31. **Claude dispatch depends on rendered text.** shepr-agent/src/resume.rs builds argv from descriptors and quotes to_shell_command. app/agent_resume.rs then strips the literal prefix "claude " to substitute the owning launcher. A spelling or quoting change, or a missing launcher, silently leaves the original command. app/drive.rs refuses a missing launcher. app/pane_launch.rs fail_agent_resume reconstructs the original command, which can differ from the attempted one. Select the executable and prefix arguments before quoting, with one explicit missing-launcher policy. Test launcher paths with spaces, changed command spelling and missing launcher. Keep the raw manual recovery command available for the operator.
-
-**Hygiene hunt, server-core.**
-
-* app/mod.rs App::open turns launch_executable IO errors and non-UTF-8
-  paths into the same None. app/drive.rs refuses Claude later with
-  "cannot locate Claude launcher". app/agent_resume.rs silently keeps
-  the shell's bare claude command instead. Even on success it recognizes
-  the command by stripping a literal "claude " from an already rendered
-  plan. This changes the executable and login selection on a host with
-  an unrepresentable install path. Resolve a typed launcher result once,
-  compose program and arguments before quoting and make both paths
-  explain an unavailable launcher. Test non-UTF-8, a failed stat and a
-  replacement install. The child-side exec in shepr-server/claude.rs
-  separately ignores invalid PATH/HOME reads, searches absolute PATH
-  entries plus .local/bin, and discards child.exec()'s OS error. Keep
-  child-side lookup off the event loop but preserve a safe stage and
-  errno. No credentials are needed to test this.
-
-**Design hunt, panes-persist.**
-
-Keep argv structured to the last moment. shepr-agent/resume.rs::AgentResumePlan owns argv and renders POSIX words. shepr-server/app/agent_resume.rs renders, recognizes a literal "claude " prefix and splices a launcher into shell text. app/pane_launch.rs::fail_agent_resume renders the original plan again for logs. Give the server an argv prefix substitution before one quoting pass. Distinguish the actual dispatch from the portable manual recovery command. I found no quoting failure with today's descriptor.
-
-**Design hunt, server-core.**
-
-- shepr-agent/resume.rs::AgentResumePlan already owns argv. The server
-  calls to_shell_command, strips a literal "claude " prefix and splices
-  in its launcher. app/drive.rs inserts the launch argument before
-  serialization and refuses a missing launcher. app/mod.rs converts a
-  failed lookup or non-UTF-8 path to None. Resume then silently uses the
-  plain command. app/pane_launch.rs::fail_agent_resume reconstructs the
-  original command for diagnostics, which can differ from the attempted
-  one. Plain claude currently survives shepr-core/shell_quote.rs unquoted.
-  Expose argv from the plan, choose the executable and arguments in one
-  server launch policy and quote once at the shell boundary. Make any
-  intended difference in fallback between starting and resuming explicit.
-  I did not exercise the helper or inspect login data.
-
 ## PAN-040 - A started shell is treated as ready for typing
 
 **Hygiene hunt, panes-persist.**

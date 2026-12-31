@@ -405,11 +405,18 @@ mod tests {
     #[test]
     fn preview_reports_palette_lightness_even_when_luminance_disagrees() {
         let blue = RgbColor { r: 0, g: 0, b: 255 };
-        let grey = RgbColor { r: 80, g: 80, b: 80 };
+        let grey = RgbColor {
+            r: 80,
+            g: 80,
+            b: 80,
+        };
         assert!(blue.relative_luminance() < grey.relative_luminance());
         for (foreground, expected) in [
             (Some(grey), "foreground #505050  light"),
-            (None, "foreground not reported  dark (inferred from background)"),
+            (
+                None,
+                "foreground not reported  dark (inferred from background)",
+            ),
         ] {
             let theme = TerminalTheme {
                 foreground,

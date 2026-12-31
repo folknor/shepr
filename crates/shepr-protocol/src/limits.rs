@@ -211,7 +211,7 @@ pub const MAX_SURFACE_SPLIT_PATH: usize = 4096;
 pub const MAX_SURFACE_PATCH_SPANS: usize = 4096;
 
 /// Returns the checked number of cells in a permitted surface grid.
-pub fn surface_grid_size(width: u16, height: u16) -> Option<usize> {
+pub(crate) fn surface_grid_size(width: u16, height: u16) -> Option<usize> {
     shepr_core::geometry::BoundedGridSize::new(width, height)
         .ok()
         .map(shepr_core::geometry::BoundedGridSize::cell_count)

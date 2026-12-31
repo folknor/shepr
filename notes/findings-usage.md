@@ -127,17 +127,6 @@ and the absence of an event.
   warning, and test two panes sharing a directory with different login modes using synthetic
   evidence.
 
-## USE-019 - Only some credential readers check file ownership
-
-**Hygiene hunt, usage.**
-
-- Usage reader.rs read_source requires a regular file owned by the effective uid even when
-  another owner has made it readable. agy.rs read uses a similar cap and regular-file check
-  without the owner check. A centrally provisioned readable file can therefore give Unreadable
-  for one provider and work for another. ReadFailure::NotAcceptable merges file type and
-  ownership. Make the policy explicit in one bounded reader with separate refusal reasons. Test
-  metadata using a fake owner and a nonregular scratch object.
-
 ## USE-025 - Usage timing policy is partial and reads real clocks
 
 **Hygiene hunt, usage.**
@@ -214,19 +203,6 @@ High confidence in the code paths. I would keep agy's process and desktop setup 
   unsupported output, missing identity and command failures, test renamed and localized
   fixtures, and keep raw logs and emails out of diagnostics. Verify supported versions with
   captured fixtures. No local test can guarantee a future CLI contract.
-
-## USE-035 - Request target, version and encoding rules are built twice
-
-**Hygiene hunt, usage.**
-
-- Server start_usage_tracking formats shepr/<version> from the server package. Usage
-  codex_resets::fetch builds it independently from the usage package. Both Cargo.toml versions
-  are currently 0.1.0. transport::fetch and codex_resets::fetch independently construct loopback
-  URLs with a full URL as path, scheme policy and identity encoding. Only the provider path
-  explicitly refuses non-identity response encodings. Centralize target selection, version and
-  transfer policy with separate anonymous and authenticated request constructors. Keep the
-  fixture bearer guard and extend the existing anonymous loopback test to compare versions,
-  encoding handling and fixture routing. The two auth surfaces should remain distinct by type.
 
 ## USE-036 - The Codex Resets address is spelled in several clients
 
@@ -428,20 +404,6 @@ Protocol Health::message owns operator prose, including agy version advice. Clie
   Emit transition events with operation, ephemeral source number, safe cause, count and retry
   delay. Test through a captured structured sink with repeated failures and recovery. The
   existing checker verifies log syntax, not semantic completeness.
-
-## USE-046 - Usage errors and Debug output can carry private values
-
-**Hygiene hunt, usage.**
-
-- server_sources logs %error from core env.rs EnvError, whose whitespace and not-absolute
-  variants include the raw value. RegistryWriter logs the full registry path. These can disclose
-  home names, account paths or arbitrary malformed environment text. Usage secret.rs masks
-  Secret Debug, but Generation, Routing, AccountKey, credentials' identity hints, UsageSnapshot
-  and transport Outcome derive Debug over digests, raw identifiers or provider JSON. I saw no
-  current production dump of those values or bearer tokens. Remove broad Debug on private
-  payloads or redact it, log the variable name and refusal kind, and test sentinel paths,
-  identifiers and tokens never appear. Secret and SecretBuffer also duplicate the volatile wipe
-  loop. Share a private byte owner and keep its guarantee limited to its own allocation.
 
 ## USE-047 - Launch evidence, pollable logins and accounts share types
 

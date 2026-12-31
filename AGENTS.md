@@ -43,8 +43,8 @@ These mistakes cannot be undone, so they are worth knowing in advance:
 - `brokkr run -- ARGS` builds and runs one target, and holds the global lock
   until it exits. Never keep a window or server open that way.
 - `brokkr install` installs every program from one checkout.
-- Before committing a window change, drive a private window with
-  `scripts/window.py` and look at its pictures. See `scripts/window/README.md`.
+- `scripts/window.py` drives a private window and takes pictures of it. See
+  `scripts/window/README.md`.
 - Keep tests local and isolated. The owner handles the installed builds, the
   machines and their network.
 

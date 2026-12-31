@@ -59,12 +59,6 @@ budget alone. Bridge teardown, the wait for a blocking worker, applying its
 event and synchronous metadata IO come on top. Either count them, or say that
 the interval is a cadence and not a bound.
 
-## NET-069 - Warnings from a successful remote stop are discarded
-
-A stop that succeeds on another machine can still print a warning, for example
-about a running deploy. shepr-remote/src/server_lifecycle.rs drops it, so
-`shepr stop --all` never shows it. Found by reading, not observed.
-
 ## NET-013 - Remote operators miss the boot log notice
 
 A server started over SSH drops its ready notice. shepr-remote/src/host.rs
@@ -160,17 +154,6 @@ R/preflight.rs also defines a test-only PreflightSsh, preflight and check_concur
   per session, keep external config behavior explicit, and isolate the size calculation behind
   one tested layout. A local fixture can check argv and boundary lengths. It cannot prove every
   installed SSH implementation.
-
-## NET-036 - Blank and padded SSH targets pass startup
-
-**Hygiene hunt, client-remote.**
-
-- **Whitespace-only targets pass startup.** shepr-config/machine.rs SshTarget::parse rejects
-  empty strings and controls but accepts spaces and padded targets. R/ssh.rs passes the exact
-  argument, R/ssh_paths.rs keys the socket by it and the error appears when that machine is
-  reached. The password heuristic also explicitly rejects some path-bearing URL forms. Refuse
-  blank and padded values at config load and pin the supported URL subset in docs/config.md and
-  parser tests. Keep opaque aliases within that subset.
 
 ## NET-037 - The relay fixture repeats the exit contract
 
@@ -269,32 +252,6 @@ Define the transport contract as Enqueued or RejectedBeforeEnqueue, with a separ
   followed by a new generation, and retain the typed shutdown or SSH cause alongside a secondary
   broken pipe.
 
-## NET-043 - Reconnect state is spread over flags and can strand a machine
-
-**Hygiene hunt, client-remote.**
-
-- **Connection state is spread over independent flags.** E/supervisor.rs ReconnectState combines
-  optional connector, generation, requested, requested_in_flight, watch_cancel, in_flight,
-  attempt_started and online_since. Both spawn paths return connector None on JoinError and
-  spawn_due skips that machine forever. The comment relies on C/fatal_panic ending the process,
-  installed in C/launch.rs for the TUI. G/session.rs constructs WindowSession with its own
-  runtime. I did not establish an equivalent fatal hook for every embedding. Use an enum with
-  ownership per phase, and explicit lost-worker handling that terminates or recreates an
-  attach-only connector without replaying an operator action. Test failed watch and failed
-  connect joins in a nonfatal host.
-
-**Design hunt, client-remote.**
-
-*Reconnect scheduling needs explicit phases*
-
-High confidence on the representable states. In E/supervisor.rs ReconnectState, in_flight, requested_in_flight, attempt_started, watch_cancel, generation, online_since, scheduled, next_attempt and an optional connector together encode a much smaller set of phases. spawn_due writes launch state separately for watch and connect. due_operation and next_retry_deadline independently implement which work takes priority, with the missing-connector guard outside due_operation. E/hub.rs supervisor_event returns the connector and records the outcome in separate calls.
-
-There is a concrete dead end. Both spawn_blocking join-error branches publish a failure with connector None. The moved SSH connector is lost. record_failure can schedule another attempt, request can accept an operator request, yet spawn_due and next_retry_deadline skip that endpoint forever. This requires a task failure while the loop survives. I did not verify which panic configurations allow it. Generation exhaustion also clears only the timer and merits an explicit terminal state if retained.
-
-Use a per-machine phase such as Scheduled(operation, at), Connecting(attempt), Watching(attempt, cancel), Connected(generation, since), Parked(reason). Keep a queued operator request orthogonal because it can arrive during a watch or attachment. Make the next wake and the operation come from one pending-work calculation. One generation-checked completion should restore resources and transition the phase. Retain enough immutable configuration to rebuild a lost connector or expose an explicit unrecoverable state. Never infer permission to Start or Restart from a lost worker. Preserve backoff measured from attempt start, stable-link reset, watch cancellation and priority of an explicit request.
-
-Keep transport connected distinct from presentation usable. Today record_status takes ClientEndpointStatus::Online at handshake while C/shell/endpoints.rs EndpointState waits for the matching snapshot. Name the former event Connected. Replace Connecting's connected bool plus optional generation with AwaitingConnection and AwaitingSnapshot(generation), both retaining the optional stale display. E/health.rs seeing reader activity before presentation is valuable and independent.
-
 ## NET-044 - Closing the client can race an authorized restart
 
 **Hygiene hunt, client-remote.**
@@ -387,23 +344,6 @@ Keep transport connected distinct from presentation usable. Today record_status 
   alongside the existing symlink test. The override test using /x/a.sock and /run/user/1/shepr
   can actually issue canonicalization calls against the host. Use ScratchDir and socket routes
   for both sides, including L/guidance.rs overridden_address tests.
-
-## NET-050 - The server watch looks in the wrong directory for an override
-
-**Hygiene hunt, client-remote.**
-
-- **The wait watches the wrong parent for an override.** R/server_wait.rs wait_for_server
-  combines paths.runtime_dir() with the selected socket's file_name. src/main.rs
-  resolve_bridge_paths uses AppPaths::resolve, which can honor an override in the remote
-  environment. Creation elsewhere then waits for SERVER_WAIT_RECHECK (30 seconds) or wakes on an
-  unrelated namesake. Derive the directory and name together from ServerAddress and test a
-  second parent. Also input_closed treats all non-interrupted read errors as a clean client
-  departure, and src/main.rs returns success for it. Preserve unexpected IO errors and test a
-  bad descriptor separately from EOF.
-
-**Design hunt, client-remote.**
-
-- High confidence. R/server_wait.rs wait_for_server watches paths.runtime_dir() with the basename of server_address().socket(), while its probe uses the actual socket. src/main.rs resolve_bridge_paths uses AppPaths::resolve, so an override in another directory can miss the immediate wake and wait for SERVER_WAIT_RECHECK. Derive both parent and name from ServerAddress. Test creation at an override with an existing, quiet runtime directory.
 
 ## NET-051 - Profile directories are spelled outside the layout owner
 

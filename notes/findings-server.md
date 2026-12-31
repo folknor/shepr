@@ -360,17 +360,11 @@ and column boundaries. Preserve pane_row normalization on a whole recut row.
   it near 16 MiB and render_client_full handles oversized grids. Describe
   transport ceilings separately from producer limits.
 
-## SRV-037 - Unused protocol size constants
+## SRV-037 - A protocol size alias serves only client tests
 
-**Hygiene hunt, server-core.**
-
-* MIN_SURFACE_DIMENSION in protocol/limits.rs is re-exported by lib.rs
-  but has no other repository reference I found. shepr-core/geometry.rs
-  GridSize uses nonzero axes and clamps to 1 directly. MAX_CELL_SIZE_PX
-  already aliases CellPx::MAX_DIMENSION but the uses I found outside
-  protocol are client tests. Remove the unused minimum and check public
-  re-exports for production callers as scripts/check_dead_test_helpers.py
-  does for test helpers. Keep deliberate test-only surface explicit.
+`MAX_CELL_SIZE_PX` in shepr-protocol/src/limits.rs is used only by tests in
+shepr-client/src/terminal_geometry.rs. Move them to `CellPx::MAX_DIMENSION` and
+remove the alias.
 
 ## SRV-038 - Codec limit errors travel as text
 
@@ -461,33 +455,6 @@ will consume a result.
   identical output for sequences with joiners, variation selectors,
   combining marks and CJK at every narrow width. Current server tests
   cover CJK.
-
-## SRV-044 - Panic and usage errors print unbounded private text
-
-**Hygiene hunt, server-core.**
-
-* bootstrap.rs log_panics records arbitrary panic Display text and
-  calls the previous hook. shepr-daemon/main.rs usage_error joins all
-  unexpected arguments verbatim. Neither has a size or sensitivity
-  boundary. A mistyped invocation can echo personal arguments. Limit
-  output to argument index or known flag and panic location, thread and
-  bounded reviewed details. Capture a long sentinel argument and panic
-  payload in isolated test processes. No actual secret was inspected.
-
-## SRV-045 - Startup errors lose their stage
-
-**Hygiene hunt, server-core.**
-
-* server/headless/bootstrap.rs RunServerError::Display and
-  shepr-daemon/main.rs report_server_error both collapse SessionTarget,
-  PaneLaunch, Socket, Runtime, Lease, Logging and SignalInstall to the
-  underlying IO display. A bare runtime construction error can lose
-  its stage. Final save errors are also mapped to Runtime by headless.rs.
-  DaemonExit classification belongs across this dependency boundary,
-  but stage and cause should travel together. Keep the exhaustive
-  mapping to launch vocabulary in the daemon and render a contextual
-  server error once. Test identical synthetic IO causes at different
-  stages and both already-running resource cases.
 
 ## SRV-046 - Pane and workspace creation share one event name
 

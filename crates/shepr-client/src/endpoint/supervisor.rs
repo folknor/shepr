@@ -184,12 +184,7 @@ impl ReconnectState {
         self.requested = None;
     }
 
-    fn connected(
-        &mut self,
-        target: ConnectTarget,
-        generation: ConnectionGeneration,
-        now: Instant,
-    ) {
+    fn connected(&mut self, target: ConnectTarget, generation: ConnectionGeneration, now: Instant) {
         self.requested = None;
         self.phase = Phase::Connected {
             target,
@@ -378,9 +373,9 @@ impl EndpointSupervisors {
                         .map(AttemptEnd::Connected),
                         // The deadline bounds executable resolution. Cancellation
                         // ends the wait itself, including during runtime shutdown.
-                        (Job::Watch(cancel), ConnectTarget::Ssh(ssh)) => {
-                            ssh.wait_for_server(deadline, &cancel).map(AttemptEnd::Watched)
-                        }
+                        (Job::Watch(cancel), ConnectTarget::Ssh(ssh)) => ssh
+                            .wait_for_server(deadline, &cancel)
+                            .map(AttemptEnd::Watched),
                         _ => unreachable!("only SSH machines wait for a server"),
                     }
                 })
@@ -446,7 +441,9 @@ impl EndpointSupervisors {
     ) -> Option<Result<AttemptEnd, shepr_launch::EndpointFailure>> {
         let state = self.endpoints.get_mut(&event.endpoint_id)?;
         let Phase::InFlight {
-            generation, started, ..
+            generation,
+            started,
+            ..
         } = state.phase
         else {
             return None;
@@ -822,11 +819,11 @@ mod tests {
         now: Instant,
     ) {
         let target = supervisors.begin_for_test(id, generation(position), now);
-        supervisors.endpoints.get_mut(id).expect("supervised").connected(
-            target,
-            generation(position),
-            now,
-        );
+        supervisors
+            .endpoints
+            .get_mut(id)
+            .expect("supervised")
+            .connected(target, generation(position), now);
     }
 
     #[test]
@@ -835,7 +832,8 @@ mod tests {
         let now = Instant::now();
         let id = ClientEndpointId::Ssh(machine().label);
         let mut supervisors = supervisors_for(&env, &[machine()], now);
-        let event = supervisors.failed_attempt(&id, generation(3), now, EndpointFailure::retry("lost"));
+        let event =
+            supervisors.failed_attempt(&id, generation(3), now, EndpointFailure::retry("lost"));
         let lost = |position| EndpointSupervisorEvent {
             endpoint_id: id.clone(),
             generation: generation(position),
@@ -848,7 +846,10 @@ mod tests {
         assert!(supervisors.complete(lost(3), now).is_none());
         let retry = now + INITIAL_RETRY_DELAY;
         assert_eq!(supervisors.next_retry_deadline(), Some(retry));
-        assert!(matches!(supervisors.begin_for_test(&id, generation(4), retry), ConnectTarget::Ssh(_)));
+        assert!(matches!(
+            supervisors.begin_for_test(&id, generation(4), retry),
+            ConnectTarget::Ssh(_)
+        ));
     }
 
     #[tokio::test]
@@ -911,7 +912,10 @@ mod tests {
         connected(&mut supervisors, &id, 6, now);
         let failed = now + STABLE_CONNECTION_PERIOD;
         assert!(supervisors.disconnected(&id, generation(6), failed));
-        assert_eq!(supervisors.next_retry_deadline(), Some(failed + INITIAL_RETRY_DELAY));
+        assert_eq!(
+            supervisors.next_retry_deadline(),
+            Some(failed + INITIAL_RETRY_DELAY)
+        );
     }
 
     #[test]
@@ -946,14 +950,30 @@ mod tests {
         let now = Instant::now();
         let id = ClientEndpointId::Ssh(machine().label);
         let mut supervisors = supervisors_for(&env, &[machine()], now);
-        let event = supervisors.failed_attempt(&id, generation(9), now, EndpointFailure::incompatible("old"));
+        let event = supervisors.failed_attempt(
+            &id,
+            generation(9),
+            now,
+            EndpointFailure::incompatible("old"),
+        );
         assert_eq!(supervisors.next_retry_deadline(), None);
         assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
         let retry_at = now + ATTENTION_RETRY_DELAY;
         assert_eq!(supervisors.next_retry_deadline(), Some(retry_at));
-        let event = supervisors.failed_attempt(&id, generation(10), retry_at, EndpointFailure::retry("link"));
-        assert!(matches!(supervisors.complete(event, retry_at), Some(Err(_))));
-        assert_eq!(supervisors.next_retry_deadline(), Some(retry_at + INITIAL_RETRY_DELAY));
+        let event = supervisors.failed_attempt(
+            &id,
+            generation(10),
+            retry_at,
+            EndpointFailure::retry("link"),
+        );
+        assert!(matches!(
+            supervisors.complete(event, retry_at),
+            Some(Err(_))
+        ));
+        assert_eq!(
+            supervisors.next_retry_deadline(),
+            Some(retry_at + INITIAL_RETRY_DELAY)
+        );
     }
 
     #[test]
@@ -990,18 +1010,28 @@ mod tests {
         let retry_at = now + ATTENTION_RETRY_DELAY;
         assert!(supervisors.request(&id, ConnectMode::Attach, retry_at));
         assert_eq!(supervisors.next_retry_deadline(), Some(retry_at));
-        assert_eq!(due(&supervisors, &id, retry_at), Some(Operation::Connect(ConnectMode::Attach)));
+        assert_eq!(
+            due(&supervisors, &id, retry_at),
+            Some(Operation::Connect(ConnectMode::Attach))
+        );
     }
 
     #[test]
     fn a_slow_failed_attempt_still_meets_the_retry_promise_from_any_moment() {
         assert!(ATTEMPT_BUDGET < MAX_RETRY_DELAY);
         let env = shepr_test_support::IsolatedEnv::new();
-        for failure in [EndpointFailure::retry("lost"), EndpointFailure::incompatible("old")] {
+        for failure in [
+            EndpointFailure::retry("lost"),
+            EndpointFailure::incompatible("old"),
+        ] {
             let started = Instant::now();
             let id = ClientEndpointId::Ssh(machine().label);
             let mut supervisors = supervisors_for(&env, &[machine()], started);
-            supervisors.endpoints.get_mut(&id).expect("machine").attempts = 30;
+            supervisors
+                .endpoints
+                .get_mut(&id)
+                .expect("machine")
+                .attempts = 30;
             let event = supervisors.failed_attempt(&id, generation(7), started, failure);
             let promised_at = started + Duration::from_millis(10);
             let gave_up = started + ATTEMPT_BUDGET;
@@ -1159,7 +1189,9 @@ mod tests {
             shepr_launch::guidance::build_mismatch_guidance(paths.server_address()).into();
         supervisors.add_local(paths.server_address().socket().into(), guidance, None, now);
         let Phase::Scheduled {
-            target: ConnectTarget::Local { mismatch_guidance, .. },
+            target: ConnectTarget::Local {
+                mismatch_guidance, ..
+            },
             ..
         } = &supervisors.endpoints[&ClientEndpointId::Local].phase
         else {
@@ -1206,7 +1238,10 @@ mod tests {
             Some(Err(&EndpointFailure::incompatible("old"))),
             now,
         );
-        assert_eq!(supervisors.next_retry_deadline(), Some(now + ATTENTION_RETRY_DELAY));
+        assert_eq!(
+            supervisors.next_retry_deadline(),
+            Some(now + ATTENTION_RETRY_DELAY)
+        );
     }
 
     #[test]
@@ -1233,11 +1268,15 @@ mod tests {
         );
         assert!(supervisors.disconnected(&ClientEndpointId::Local, generation(1), now));
         assert_eq!(
-            supervisors.endpoints[&ClientEndpointId::Local].pending().map(|(_, at)| at),
+            supervisors.endpoints[&ClientEndpointId::Local]
+                .pending()
+                .map(|(_, at)| at),
             Some(now + INITIAL_RETRY_DELAY)
         );
         assert_eq!(
-            supervisors.endpoints[&ClientEndpointId::Ssh(machine().label)].pending().map(|(_, at)| at),
+            supervisors.endpoints[&ClientEndpointId::Ssh(machine().label)]
+                .pending()
+                .map(|(_, at)| at),
             Some(now)
         );
     }
@@ -1262,7 +1301,10 @@ mod tests {
             EndpointFailure::incompatible("old"),
         );
         assert!(matches!(supervisors.complete(event, retry), Some(Err(_))));
-        assert_eq!(supervisors.next_retry_deadline(), Some(retry + ATTENTION_RETRY_DELAY));
+        assert_eq!(
+            supervisors.next_retry_deadline(),
+            Some(retry + ATTENTION_RETRY_DELAY)
+        );
     }
 
     fn due(
@@ -1297,9 +1339,15 @@ mod tests {
             retry_at,
             EndpointFailure::no_server("no server"),
         );
-        assert!(matches!(supervisors.complete(event, retry_at), Some(Err(_))));
+        assert!(matches!(
+            supervisors.complete(event, retry_at),
+            Some(Err(_))
+        ));
         let watch_at = retry_at + MAX_RETRY_DELAY;
-        assert_eq!(due(&supervisors, &id, watch_at), Some(Operation::WatchForServer));
+        assert_eq!(
+            due(&supervisors, &id, watch_at),
+            Some(Operation::WatchForServer)
+        );
         let event = EndpointSupervisorEvent {
             endpoint_id: id.clone(),
             generation: generation(4),
@@ -1325,7 +1373,7 @@ mod tests {
         assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
         let watch_at = supervisors.next_retry_deadline().expect("scheduled watch");
         let target = supervisors.begin_for_test(&id, generation(3), watch_at);
-        let cancel = supervisors.endpoints[&id].watch_cancel().expect("watch").clone();
+        let cancel = Arc::clone(supervisors.endpoints[&id].watch_cancel().expect("watch"));
         let asked = watch_at + Duration::from_secs(1);
         assert!(supervisors.request(&id, ConnectMode::Start, asked));
         assert!(cancel.load(Ordering::Acquire));
@@ -1339,8 +1387,12 @@ mod tests {
         };
         assert!(matches!(supervisors.complete(event, asked), Some(Ok(_))));
         assert_eq!(supervisors.next_retry_deadline(), Some(asked));
-        assert_eq!(due(&supervisors, &id, asked), Some(Operation::Connect(ConnectMode::Start)));
-        let event = supervisors.failed_attempt(&id, generation(4), asked, EndpointFailure::retry("lost"));
+        assert_eq!(
+            due(&supervisors, &id, asked),
+            Some(Operation::Connect(ConnectMode::Start))
+        );
+        let event =
+            supervisors.failed_attempt(&id, generation(4), asked, EndpointFailure::retry("lost"));
         assert_eq!(supervisors.pending_request(&id), None);
         assert!(supervisors.request_pending(&id));
         assert!(matches!(supervisors.complete(event, asked), Some(Err(_))));

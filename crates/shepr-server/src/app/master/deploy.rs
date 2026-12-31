@@ -49,6 +49,9 @@ async fn run(location: &Location, program: &str, args: &[&str], cwd: &Path) -> i
     collect(task).await
 }
 
+/// Every query reads its output whole or fails. The version, list, checkout and
+/// published tip are on the card or decide whether there is one, and a status
+/// report without its first line could describe another project.
 async fn collect(mut task: tokio::process::Child) -> io::Result<Output> {
     let stdout = task
         .stdout
@@ -183,64 +186,73 @@ async fn tree(loc: &Location, path: &Path) -> io::Result<String> {
     }
 }
 
-enum ReviewStep {
-    Import,
-    First,
-    Install,
-    Keep,
-    Seed,
+/// Deploy names an attempt by its start time, workstation and PID.
+fn attempt_id(line: &str) -> Option<&str> {
+    let id = line.strip_prefix("ATTEMPT_ID=\"")?.strip_suffix('"')?;
+    let (stamp, rest) = id.split_once('-')?;
+    let (host, pid) = rest.rsplit_once('-')?;
+    let (date, time) = stamp.strip_suffix('Z')?.split_once('T')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (date.len() == 8
+        && time.len() == 6
+        && [date, time, pid].into_iter().all(digits)
+        && !host.is_empty())
+    .then_some(id)
 }
 
-impl ReviewStep {
-    // Accept only whole diagnostics. A warning needs a reason the owner
-    // can review, and arbitrary tool prose cannot go on the card.
-    fn parse(line: &str) -> Option<Self> {
-        match line.strip_prefix("INFO: ")? {
-            "adds the import" => Some(Self::Import),
-            "first deploy" => Some(Self::First),
-            "installing yours" => Some(Self::Install),
-            "keeping the server's" => Some(Self::Keep),
-            "seeding missing files" => Some(Self::Seed),
-            _ => None,
-        }
-    }
+const KEEP_NEWER: &str = "keep newer server copy over the stale local one";
+const PORT_UNCHECKED: &str = "a config port was not checked";
+const UNFAMILIAR: &str = "deploy printed unfamiliar notes (its own dry run shows them)";
 
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Import => "add managed Caddy import",
-            Self::First => "first deploy",
-            Self::Install => "install local config",
-            Self::Keep => "keep server copy",
-            Self::Seed => "seed missing directory files",
-        }
+/// What one INFO line of the dry run puts on the card. The wording is that of
+/// deploy's plan_all, print_survey_notes and secrets::describe, matched
+/// around the project's own names and paths, which stay private. `None` is a
+/// line every survey prints or one that changes nothing.
+fn info_step(text: &str, surveying: &str) -> Option<&'static str> {
+    if text.ends_with(": matches the server") {
+        None
+    } else if text.ends_with(", installing yours") {
+        Some("install local config")
+    } else if text.ends_with(": no local copy, keeping the server's") {
+        Some("keep server copy")
+    } else if text.contains(": your local copy is OLDER than the server's ") {
+        Some(KEEP_NEWER)
+    } else if text.contains("/: seeding missing files from ") {
+        Some("seed missing directory files")
+    } else if text.ends_with(" does not exist yet: first deploy") {
+        Some("first deploy")
+    } else if text.contains("'s Caddyfile does not import the managed Caddy configs yet: ") {
+        Some("add managed Caddy import")
+    } else if text == surveying
+        || ["repo: ", "domain: ", "port: "]
+            .iter()
+            .any(|field| text.starts_with(field))
+    {
+        None
+    } else {
+        Some(UNFAMILIAR)
     }
 }
 
+/// The card's steps and the digest the approval is bound to.
+///
+/// An unfamiliar note is shown as such and still bound by the digest, so new
+/// wording in deploy cannot block every deploy. An unfamiliar warning is
+/// refused: deploy saw a problem, and the card cannot say which.
 fn plan(output: &Output, project: &str, entry: &Deployment) -> io::Result<(String, u64)> {
     let reject = || problem("Deploy refused the preview or returned an unfamiliar plan");
-    let mut assignments = output
+    // The provision and the deploy script each assign the same ID.
+    let mut ids = output
         .out
-        .split_inclusive('\n')
-        .filter(|line| line.starts_with("ATTEMPT_ID="));
-    let assignment = assignments.next().ok_or_else(reject)?;
-    let id = assignment
-        .trim_end_matches(['\r', '\n'])
-        .strip_prefix("ATTEMPT_ID=\"")
-        .and_then(|value| value.strip_suffix('"'))
-        .filter(|value| {
-            !value.is_empty()
-                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-        })
-        .ok_or_else(reject)?;
-    let (before, after) = output.out.split_once(assignment).ok_or_else(reject)?;
-    if assignments.next().is_some() || !before.ends_with('\n') {
+        .lines()
+        .filter(|line| line.starts_with("ATTEMPT_ID="))
+        .map(attempt_id);
+    let id = ids.next().flatten().ok_or_else(reject)?;
+    if ids.any(|other| other != Some(id)) {
         return Err(reject());
     }
-    let heading = format!(
-        "INFO: Deploying {project} ({}) to {}",
-        entry.kind,
-        entry.destination().unwrap_or_default()
-    );
+    let host = entry.destination().unwrap_or_default();
+    let heading = format!("INFO: Deploying {project} ({}) to {host}", entry.kind);
     if output.code != Some(0)
         || !output.out.starts_with("=== Provision script ===")
         || !output.out.contains("=== Generated deploy script ===")
@@ -249,28 +261,50 @@ fn plan(output: &Output, project: &str, entry: &Deployment) -> io::Result<(Strin
     {
         return Err(reject());
     }
-    // Attempt IDs contain wall time and PID. Compare everything else,
-    // including staged config digests, without persisting raw scripts.
+    // The scripts also spell the ID out in lock checks, staging paths and
+    // completion lines, so every copy changes between two surveys of one
+    // plan. Its time and PID make a coincidental copy implausible. Compare
+    // everything else, including staged config digests, without persisting
+    // raw scripts.
     let mut hash = DefaultHasher::new();
-    // Only the assignment value is volatile. Incidental copies in either
-    // stream are evidence, even when they happen to equal today's ID.
-    before.hash(&mut hash);
-    assignment["ATTEMPT_ID=\"".len() + id.len()..].hash(&mut hash);
-    after.hash(&mut hash);
+    output.out.replace(id, "<attempt>").hash(&mut hash);
     output.err.hash(&mut hash);
     let mut steps = vec!["Provision, build and activate"];
     if entry.kind != "static" {
         steps.push("start service");
     }
+    let surveying = format!("[{host}] Surveying {project} (read only)...");
+    let remote = format!("  [{host}] {project} survey stderr: ");
+    // The stale copy's fix and a config parse error run over several lines.
+    let mut continues = false;
     for line in output.err.lines() {
-        if line == heading || line.is_empty() {
-            continue;
-        }
-        let step = ReviewStep::parse(line).ok_or_else(reject)?;
-        if steps.contains(&step.label()) {
+        let step = if line == heading {
+            None
+        } else if let Some(text) = line.strip_prefix("INFO: ") {
+            info_step(text, &surveying)
+        } else if let Some(text) = line.strip_prefix("WARNING: ") {
+            if !text.contains(" was not checked against deploy.toml for ") {
+                return Err(problem(
+                    "Deploy printed a warning the card cannot describe. Run its dry run in a terminal",
+                ));
+            }
+            Some(PORT_UNCHECKED)
+        } else if line.starts_with("ERROR: ") {
             return Err(reject());
+        } else if line.starts_with(&remote) {
+            Some("the server printed diagnostics during the survey")
+        } else if continues || line.is_empty() {
+            continue;
+        } else {
+            Some(UNFAMILIAR)
+        };
+        continues = matches!(step, Some(KEEP_NEWER | PORT_UNCHECKED));
+        // Several config files can take the same step.
+        if let Some(step) = step
+            && !steps.contains(&step)
+        {
+            steps.push(step);
         }
-        steps.push(step.label());
     }
     Ok((steps.join(", "), hash.finish()))
 }
@@ -718,38 +752,104 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_evidence_is_never_a_tail() {
-        let mut bytes = vec![b'a'; MASTER_STREAM_LINE as usize];
+        let mut bytes = vec![b'a'; usize::try_from(MASTER_STREAM_LINE).expect("size")];
         assert!(drain_text(bytes.as_slice()).await.expect("read").is_ok());
         bytes.push(b'b');
         assert!(drain_text(bytes.as_slice()).await.expect("read").is_err());
         assert!(drain_text(&[0xff_u8][..]).await.expect("read").is_err());
     }
 
-    #[test]
-    fn only_the_assignment_can_vary_without_review() {
-        let entry: Deployment = serde_json::from_value(serde_json::json!({
+    fn deployment() -> Deployment {
+        serde_json::from_value(serde_json::json!({
             "type": "rust", "host": "green"
         }))
-        .expect("deployment");
-        let survey = |id: &str, script: &str, diagnostic: &str| {
-            let output = Output {
-                code: Some(0),
-                out: format!(
-                    "=== Provision script ===\nATTEMPT_ID=\"{id}\"\n=== Generated deploy script ===\n{script}\n=== End of script ==="
-                ),
-                err: format!("INFO: Deploying fern (rust) to green\n{diagnostic}"),
-            };
-            plan(&output, "fern", &entry)
+        .expect("deployment")
+    }
+
+    /// A dry run as deploy prints it: the ID in both scripts and in the text
+    /// around them, and the notes every survey carries.
+    fn survey(id: &str, script: &str, notes: &str) -> io::Result<(String, u64)> {
+        let part = |kind: &str, body: &str| {
+            format!(
+                "!= '{id}' ]; then\nSTAGING=\"$STAGING_ROOT/{id}\"\nATTEMPT_ID=\"{id}\"\n{body}\necho \"@@COMPLETE {kind} {id}\"\n"
+            )
         };
-        let first = survey("a", "a", "").expect("first");
-        assert_eq!(first, survey("b", "a", "").expect("new attempt"));
-        let changed = survey("b", "b", "").expect("changed script");
+        let output = Output {
+            code: Some(0),
+            out: format!(
+                "=== Provision script ===\n{}=== Generated deploy script ===\n{}=== End of script ===\n",
+                part("provision", ""),
+                part("deploy", script),
+            ),
+            err: format!(
+                "INFO: Deploying fern (rust) to green\nINFO: repo: garden/fern\nINFO: domain: fern.example.org\nINFO: port: 3000\nINFO: [green] Surveying fern (read only)...\n{notes}"
+            ),
+        };
+        plan(&output, "fern", &deployment())
+    }
+
+    const FIRST_ID: &str = "20260101T000000Z-desk.lan-41";
+
+    #[test]
+    fn a_plan_is_the_same_for_every_attempt_id_and_nothing_else() {
+        let first = survey(FIRST_ID, "a", "").expect("first");
+        assert_eq!(first.0, "Provision, build and activate, start service");
+        assert_eq!(
+            first,
+            survey("20260102T112233Z-desk.lan-7", "a", "").expect("next attempt")
+        );
+        let changed = survey(FIRST_ID, "b", "").expect("changed script");
         assert_eq!(first.0, changed.0);
         assert_ne!(first.1, changed.1);
-        assert!(survey("a", "", "WARNING: first deploy\nWARNING: first deploy").is_err());
-        assert!(survey("a", "", "INFO: first deploy\nINFO: first deploy").is_err());
-        assert!(survey("a", "", "INFO: attempt a").is_err());
-        assert!(survey("b", "", "INFO: attempt b").is_err());
+        // A short or shapeless ID could also be part of the plan.
+        assert!(survey("a", "a", "").is_err());
+        assert!(survey(FIRST_ID, "ATTEMPT_ID=\"20260102T112233Z-desk-7\"", "").is_err());
+    }
+
+    #[test]
+    fn the_card_names_deploys_real_notes_and_never_their_text() {
+        let base = "Provision, build and activate, start service";
+        let stale = "INFO: private.toml: your local copy is OLDER than the server's (the server changed after this workstation last agreed with it); keeping the server's.\n    Fix: deploy pull-config fern\n";
+        let port = "WARNING: the port in private.toml was not checked against deploy.toml for fern: TOML parse error at line 1, column 1\n  |\n1 | private\n  | ^\n";
+        for (notes, step) in [
+            ("INFO: private.toml: matches the server\n", None),
+            (
+                "INFO: /home/fern/app does not exist yet: first deploy\n",
+                Some("first deploy"),
+            ),
+            (
+                "INFO: green's Caddyfile does not import the managed Caddy configs yet: this deploy adds the import and keeps it only if Caddy validates the result\n",
+                Some("add managed Caddy import"),
+            ),
+            (
+                "INFO: private.toml: not on the server yet, installing yours\nINFO: private.env: you edited it since the server copy, installing yours\n",
+                Some("install local config"),
+            ),
+            (
+                "INFO: private.toml: no local copy, keeping the server's\nINFO: private/: no local copy, keeping the server's\n",
+                Some("keep server copy"),
+            ),
+            (stale, Some(KEEP_NEWER)),
+            (
+                "INFO: private/: seeding missing files from /private\n",
+                Some("seed missing directory files"),
+            ),
+            (port, Some(PORT_UNCHECKED)),
+            (
+                "  [green] fern survey stderr: private\n",
+                Some("the server printed diagnostics during the survey"),
+            ),
+            ("INFO: private\n", Some(UNFAMILIAR)),
+            ("private\n", Some(UNFAMILIAR)),
+        ] {
+            let (steps, _) = survey(FIRST_ID, "", notes).expect(notes);
+            let expected = step.map_or_else(|| base.to_owned(), |step| format!("{base}, {step}"));
+            assert_eq!(steps, expected, "{notes}");
+        }
+        for refused in ["WARNING: private\n", "ERROR: private\n"] {
+            let error = survey(FIRST_ID, "", refused).expect_err(refused);
+            assert!(!error.to_string().contains("private"));
+        }
     }
 
     #[tokio::test]

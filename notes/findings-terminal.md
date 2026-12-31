@@ -18,29 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TRM-010 - The palette preview can report the opposite polarity
-
-**Defect hunt, terminal.**
-
-*Palette preview reports a different polarity from the client*
-
-High confidence. This affects the diagnostic label. The samples themselves
-call the real palette derivation.
-
-shepr-palette-preview/src/render.rs Preview::theme_section compares WCAG
-relative luminance. shepr-term/src/host_tint.rs Polarity::of compares
-Oklch lightness. With background #ff0000 and foreground #888888 the
-preview says dark (0.2126 < about 0.2462), while derivation takes the
-light branch (about 0.628 > 0.627). Without a foreground the preview
-says unknown even though derivation uses a 0.6 lightness threshold.
-Expose the actual polarity decision to the preview.
-
-**Design hunt, terminal.**
-
-*The palette preview can describe the opposite polarity*
-
-High confidence. shepr-term/src/host_tint.rs Polarity::of compares Oklch lightness and has a threshold without foreground. Both UiPalette::derive and HostPillPalette::derive use it. shepr-palette-preview/src/render.rs Preview::theme_section compares relative luminance and prints unknown without foreground. For background #0000ff and foreground #505050, luminances are about 0.072 and 0.080, lightnesses about 0.452 and 0.431. The preview says dark while derivation takes the light branch. Swatches still come from the real derivation. Expose the chosen polarity and whether it was inferred. Keep luminance for contrast.
-
 ## TRM-011 - Both blit paths repeat the host transaction and link filtering
 
 **Defect hunt, terminal.**
@@ -153,24 +130,6 @@ The second parse still leaves shepr-client/src/input.rs classify_unix_input test
 
 Emit a parsed frame once with the evidence callers need. Use explicit legacy and CSI key origins, default mouse cells and unresolved SGR coordinates. Resolve SGR units with the reader's mode and geometry snapshot into either a host cell or a host pixel event. Preserve the existing no-extent drop and edge drag policy. Keep the one-report race across mode writes explicit. Have timeout paths construct the intended key or discarded frame directly. Advance a consumed cursor and compact once per batch. Keep raw spans only where exact replay is actually needed, such as unrelated bytes during a startup probe. Split the pure decoder, hold/timeout policy and probe collector around this interface. Held is a useful exclusive state already.
 
-## TRM-031 - Keyboard mode changes are not safe to retry
-
-**Hygiene hunt, terminal.**
-
-- **Keyboard setup and restore are coupled across crates.** shepr-termio/src/host_term/modes.rs set_host_keyboard_protocol updates active only after flush and pops before a replacement push. shepr-client/src/terminal_setup.rs HostModes separately arms restore before writing. A failed partial change can pop an outer entry on restore, explicitly accepted in the comment. Make the restore obligation part of the writer that owns HostKeyboardState and test refusal at every write and flush. Actual delivery after partial IO cannot be proved. host_modify_other_keys_mode is read once in shepr-client/src/loop_config.rs through the core registry. TMUX wins over WEZTERM_PANE or TERM_PROGRAM=wezterm. Stale inherited markers can select the wrong level, absent markers select none. Keep precedence tests and expose the selected reason without logging raw values. No second environment resolution rule found here.
-
-**Design hunt, terminal.**
-
-*A retry can pop somebody else's keyboard entry*
-
-High confidence in the path, unknown frequency on a real tty. In shepr-termio/src/host_term/modes.rs set_host_keyboard_protocol replaces an entry with separate pop and push writes, committing HostKeyboardState after flush. Its failure model assumes the client exits. In shepr-client/src/terminal_output.rs host_write_failure_action and record_host_mode_write retry transient mode failures. terminal_host.rs after_event runs sync_client_shell_keyboard_report_all again.
-
-Suppose the client has pushed its startup entry. Enabling report-all pops that entry successfully and the push returns WouldBlock before writing. The cached entry and terminal_setup.rs keyboard_report_all_active still describe the old state. A retry pops again, this time reaching the surrounding shell's entry. If the desired state reverts before retry, apply_keyboard_report_all can skip repair instead. The conservative exit mask helps with an uncertain final write but cannot make a pop idempotent.
-
-There are also two computations of the destination. HostKeyboardUpdate::restore_state predicts what HostKeyboardUpdate::apply plus the termio setters will install. They agree for the current startup paths. Runtime report-all separately calls record_keyboard_entry and keeps another active bit beside the flags. These are distinct from the legitimate distinction between desired, confirmed and possibly written modes.
-
-Give termio a transition from current to desired HostKeyboardState with one destination, ordered operations, and an explicit write outcome. Derive the pending restore mask from current and destination, then narrow it on confirmed success. Track completed operations and any bytes outstanding before allowing another mode write. At minimum distinguish no progress from an uncertain partial transition and never replay a pop from stale state. Keep the client's panic-safe mask, shell and pane preferences and exit policy there. Test with a writer stopping between pop and push, partway through each, and on flush, with both stable and reversed intent. Startup abort and runtime retry are different policies.
-
 ## TRM-032 - Clamped pixel grids map to different columns
 
 **Hygiene hunt, terminal.**
@@ -269,12 +228,6 @@ Use one bounded probe reader in termio based on shepr-client/src/terminal_setup.
 **Hygiene hunt, terminal.**
 
 - **Palette replies assume one pair per OSC.** shepr-termio/src/host_term/theme.rs parse_palette_color_response splits once, and raw_input.rs emits a one-element HostPaletteColors vector. The preview uses the same parser. A host combining pairs loses the entire response, whereas vte src/ansi.rs OSC 4 iterates pairs. raw_input.rs HostReplies counts messages against palette size plus two, without tracking distinct slots. Track actual returned slots and test combined, repeated and missing entries. I did not verify whether the owner's hosts combine replies.
-
-## TRM-043 - The preview command can panic and misdescribes its input
-
-**Hygiene hunt, terminal.**
-
-- **Preview CLI errors can panic.** shepr-palette-preview/src/main.rs std::env::args fails on non-UTF-8 arguments and print!/eprintln! can panic on a closed pipe or failed descriptor. The library print seal in brokkr.toml leaves binary entry points free. Use args_os with explicit refusal and fallible output, test invalid Unix arguments and failing writers, and extend the print rule to this binary. parse_color accepts bare hex (tested), 9/12-digit hash and variable rgb: widths via seq.rs. USAGE and the refusal name a narrower set. Generate accepted spellings from one description and table-test help examples.
 
 ## TRM-044 - The preview repeats theme and hue policy
 

@@ -739,12 +739,12 @@ mod tests {
             assert_eq!(pane.due - now, std::time::Duration::from_secs(seconds));
         }
     }
-}
 
-#[test]
-fn usage_discovery_omits_refused_paths() {
-    use shepr_core::env::{EnvVar, resolve_path};
-    let error = resolve_path(EnvVar::Home, Some(std::ffi::OsStr::new("private-sentinel")))
-        .expect_err("relative home");
-    assert_eq!(usage_refusal(&error), "relative path");
+    #[test]
+    fn usage_discovery_omits_refused_paths() {
+        use shepr_core::env::{EnvVar, resolve_path};
+        let error = resolve_path(EnvVar::Home, Some(std::ffi::OsStr::new("private-sentinel")))
+            .expect_err("relative home");
+        assert_eq!(usage_refusal(&error), "relative path");
+    }
 }

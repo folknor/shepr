@@ -92,6 +92,11 @@ pub(crate) fn remote_display_value(value: Option<&str>) -> RemoteText {
 /// itself, so stopping again would only add a round trip and a boot-changed
 /// race. The fleet stop has no successor to wait for: its caller reports "no
 /// server" only once the stopping one is really gone, so it waits on it.
+///
+/// The stop's notices are dropped here and passed on by the fleet stop. They
+/// tell an operator who leaves a machine without a server that a deploy runs
+/// on there. A Restart starts the successor, whose Master follows that deploy
+/// from its record, and a Restart has only a failure to report text through.
 pub(crate) fn stop_server_of_another_build(
     ssh: &RemoteSsh,
     executable: &RemoteExecutable,
@@ -159,7 +164,9 @@ pub(crate) fn stop_remote_server_with_ssh(
     stop_result(&output)
 }
 
-fn stop_result(output: &crate::process::CommandOutput) -> io::Result<(StopOutcome, Option<RemoteText>)> {
+fn stop_result(
+    output: &crate::process::CommandOutput,
+) -> io::Result<(StopOutcome, Option<RemoteText>)> {
     if !output.reached_shell {
         return Err(command_failed("remote stop wrapper did not start", output));
     }
