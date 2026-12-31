@@ -16,8 +16,8 @@ pub(crate) fn launch(
 
     init_client_logging(paths)?;
     // Admission and all prompts precede local startup and terminal takeover.
-    let connectors = preflight::run(loaded_config)
-        .map_err(|error| CliError::Client(error.into()))?;
+    let connectors =
+        preflight::run(loaded_config).map_err(|error| CliError::Client(error.into()))?;
     if let Some(notice) =
         shepr_client::ensure_local(paths, loaded_config.machines()).map_err(CliError::Launch)?
     {

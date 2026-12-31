@@ -73,28 +73,6 @@ one is not known.
 
 17. **Shared retry constants, separate attempt arithmetic.** app/session/host_checkpoint.rs and exit_checkpoint.rs failed_with_config both compute delay before saturating the failure counter, compare against the limit and arm now plus delay. Only the exit case distinguishes older generations. app/session.rs deadline and next_save combine both at the earliest due time, so an attempt may run ahead of one machine's nominal delay. Keep generation eligibility separate and share a retry state transition. Test mixed generations, a host request during exit backoff, and exhaustion. The existing injected-policy tests and core Backoff are useful foundations.
 
-## PAN-029 - The final save result is rebuilt from flags
-
-**Hygiene hunt, panes-persist.**
-
-18. **The final result is reconstructed outside its owner.** app/session.rs submit_final_session_save uses None both for disabled policy and inability to recapture protected pane identities. The latter warns and keeps the checkpoint. save_session_before_teardown_async returns Ok, and server/server/headless.rs derives the final outcome from three policy queries, reporting Ok even though no fresh write occurred. This is distinct from documented stopped, blocked and frozen skips. Return a typed final disposition including retained checkpoint and derive both the log and stop answer from it. Extend a_final_save_with_missing_checkpoint_identities_keeps_the_durable_layout to check the outcome. The identity failure is an invariant backstop, not a normal user path.
-
-**Design hunt, panes-persist.**
-
-*Carry final save evidence through shutdown*
-
-High confidence. The machine answer has less information than the writer and the logs.
-
-shepr-mux/persist/writer.rs and persist/error.rs distinguish unpublished I/O, PublishedNotDurable, backup blockage, refusal and abandonment. shepr-server/app/session.rs::finish_session_save acts on those outcomes for background work. submit_final_session_save returns the same None for frozen, unavailable and deliberately retaining a checkpoint. save_session_before_teardown_async returns Ok for those skips and wraps failures in io::Error. server/headless.rs converts the result to Option<String> for shepr-api/stop.rs::complete_final_save, then reconstructs a log outcome from stopped, blocked and frozen flags. server/headless/lifecycle.rs::freeze_for_host_shutdown logs Unsaved and freezes just as for Saved. The checkpoint result has been consumed, so a frozen stop cannot distinguish those cases. A stopped writer and a successful write can both yield final_save_error null. The existing test a_final_save_without_available_persistence_keeps_its_status_as_the_outcome makes the skip intentional.
-
-Use one FinalSaveOutcome carrying written, cleared, kept checkpoint, frozen with HostCheckpointOutcome, unavailable with status, or failed with SaveError. Bind the host outcome to the warning generation when freezing. Derive logging, run-loop failure policy and stop response from it. Keep the cross-build ServerStopCompleted shape and bare-ok handling in shepr-api/schema/response.rs and server/api_service.rs. Use the existing error field for actual failure guidance and a typed result for same-build consumers where needed. Do not infer durability from absence of an error. Cover frozen saved and unsaved, blocked, retired, published without directory sync, and retained checkpoint separately.
-
-## PAN-030 - Save failures are logged by several owners
-
-**Hygiene hunt, panes-persist.**
-
-19. **Write diagnostics have multiple owners.** mux/persist/writer.rs logs persist.save or persist.clear, app/session.rs logs policy results, and server/server/headless.rs logs persist.save with kind final. An attempted final failure can generate two errors, only one with the path. A failed directory sync after clear gets a clear-specific message there but returns PublishedNotDurable whose Display says the session was published. SaveError::Io often carries only an OS error. Keep one typed operation, stage, path and durability result through to the caller, emit one correlated completion per attempt and separate policy transitions. Verify log fields and stop text for clear, replace and sync failures. The reference's one kind=final record is accurate when filtered by kind.
-
 ## PAN-031 - The save worker can fall back to the event loop
 
 **Hygiene hunt, panes-persist.**

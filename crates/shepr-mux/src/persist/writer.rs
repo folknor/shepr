@@ -614,15 +614,14 @@ mod tests {
         // The layout rename happened; only the directory sync after it failed.
         files::save_to_path(&writer.path, &snapshot()).expect("test precondition");
         assert!(matches!(
-            writer
-                .finish_save(
-                    Ok(files::Published::NotDurable(io::Error::other(
-                        "directory sync failed",
-                    ))),
-                    &snapshot(),
-                    SnapshotPlan::PreserveAfterWrite,
-                    UNIX_EPOCH,
-                ),
+            writer.finish_save(
+                Ok(files::Published::NotDurable(io::Error::other(
+                    "directory sync failed",
+                ))),
+                &snapshot(),
+                SnapshotPlan::PreserveAfterWrite,
+                UNIX_EPOCH,
+            ),
             Err(SaveError::DirectorySync(_))
         ));
         assert_eq!(writer.backup_policy, SessionBackupPolicy::NoBackupNeeded);
@@ -636,13 +635,12 @@ mod tests {
             SessionBackupPolicy::PreserveExisting,
         );
         assert!(matches!(
-            failed
-                .finish_save(
-                    Err(io::Error::other("write failed")),
-                    &snapshot(),
-                    SnapshotPlan::PreserveAfterWrite,
-                    UNIX_EPOCH,
-                ),
+            failed.finish_save(
+                Err(io::Error::other("write failed")),
+                &snapshot(),
+                SnapshotPlan::PreserveAfterWrite,
+                UNIX_EPOCH,
+            ),
             Err(SaveError::Apply(_))
         ));
         assert_eq!(failed.backup_policy, SessionBackupPolicy::PreserveExisting);

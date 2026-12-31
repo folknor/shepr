@@ -362,6 +362,9 @@ impl Desktop {
         window: &gpui::Window,
         cx: &Context<'_, Self>,
     ) -> Div {
+        if self.panes_covered() && !self.menus.open() {
+            return root;
+        }
         // A reconnect cannot redirect a query or turn the next key into
         // terminal input. Leave dismissal to the user.
         if self.menus.open() && self.menus.destination.as_ref() != self.command_destination() {
@@ -441,6 +444,10 @@ impl Desktop {
         }
         if !self.menus.open() && destination.is_none_or(|d| d.panel.is_none()) {
             self.menus.revealed = None;
+            return root;
+        }
+        // Popups draw a context menu as native rows.
+        if self.context_destination().is_some() {
             return root;
         }
         let model = destination

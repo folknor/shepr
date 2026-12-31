@@ -55,7 +55,11 @@ pub fn report(health: Health) -> Report {
         Health::ApiKey => ("API key", None, "API key - no subscription"),
         Health::Unsupported => ("Unsupported", None, "unsupported login format"),
         Health::MissingProfileScope => ("No profile", None, "no profile for limits"),
-        Health::ClaudeHelperFailed => ("Helper failed", Some("check command"), "token command failed"),
+        Health::ClaudeHelperFailed => (
+            "Helper failed",
+            Some("check command"),
+            "token command failed",
+        ),
         Health::AwaitingReply => ("Awaiting limits", None, "no Claude reply limits yet"),
         Health::Unreadable => ("Unreadable", Some("unreadable"), "cannot read login file"),
         Health::InvalidFile => ("Bad login", Some("bad login"), "invalid login file"),
@@ -71,11 +75,13 @@ pub fn report(health: Health) -> Report {
         Health::ProbeFailed => ("Probe failed", None, "check agy usage --json"),
         Health::WorkerFailed => ("Worker failed", None, "check server log"),
         Health::Stale => ("Stale", None, "stale - awaiting update"),
-        Health::Http(code) => return Report {
-            badge: "HTTP error",
-            remedy: None,
-            message: format!("HTTP {code} - retrying"),
-        },
+        Health::Http(code) => {
+            return Report {
+                badge: "HTTP error",
+                remedy: None,
+                message: format!("HTTP {code} - retrying"),
+            };
+        }
     };
     Report {
         badge,
@@ -224,11 +230,21 @@ mod tests {
         let mut peer = reading.clone();
         peer.health = Health::Current;
         let accounts = super::super::merge(
-            [("desk", std::slice::from_ref(&reading)), ("away", std::slice::from_ref(&peer))]
-                .into_iter(),
+            [
+                ("desk", std::slice::from_ref(&reading)),
+                ("away", std::slice::from_ref(&peer)),
+            ]
+            .into_iter(),
         );
         assert_eq!(accounts.len(), 1);
         assert!(accounts[0].listed());
-        assert_eq!(accounts[0].hosts.iter().filter(|(_, h)| login_problem(*h).is_some()).count(), 1);
+        assert_eq!(
+            accounts[0]
+                .hosts
+                .iter()
+                .filter(|(_, h)| login_problem(*h).is_some())
+                .count(),
+            1
+        );
     }
 }

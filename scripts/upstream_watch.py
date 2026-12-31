@@ -47,17 +47,15 @@ BASELINE = ROOT / "scripts" / "upstream_baseline.txt"
 # upstream prefix maps to the same relative path under the shepr prefix.
 MAPPING = [
     ("src/integration/assets/", "crates/shepr-integration/src/assets/"),
-    # Upstream's module roots are the shepr crates' lib.rs.
+    # Upstream's module root is the shepr crate's lib.rs.
     ("src/integration/mod.rs", "crates/shepr-integration/src/lib.rs"),
     ("src/integration/", "crates/shepr-integration/src/"),
     ("src/detect/manifests/", "crates/shepr-detect/src/manifests/"),
-    ("src/detect/mod.rs", "crates/shepr-detect/src/lib.rs"),
     ("src/detect/", "crates/shepr-detect/src/"),
     # Upstream's published copies of the manifests, one file per agent under
     # the same names as the bundled ones.
     ("distribution/agent-detection/", "crates/shepr-detect/src/manifests/"),
     ("src/pane/agent_detection.rs", "crates/shepr-mux/src/pane/agent_detection.rs"),
-    ("src/server/autodetect.rs", "src/autodetect.rs"),
     # Host terminal input framing: escape disambiguation, split mouse reports,
     # held host replies.
     ("src/raw_input.rs", "crates/shepr-termio/src/input/raw_input.rs"),
@@ -65,7 +63,7 @@ MAPPING = [
 ]
 
 # (upstream path, shepr path or None, note). Watched upstream paths with no
-# same-named shepr counterpart: where the agent list, resume definitions, hook
+# same-named shepr counterpart, or with several: where the agent list, resume definitions, hook
 # wiring and the tests that exercise them live upstream. A change here is
 # reported with the shepr area to compare by hand; None means shepr has no
 # counterpart at all.
@@ -76,6 +74,8 @@ LOOSE = [
     ("scripts/test_hermes_integration_asset.py", "crates/shepr-integration/src/", "asset tests"),
     ("tests/auto_detect.rs", "crates/shepr-detect/src/", "detection tests"),
     ("src/detect.rs", "crates/shepr-detect/src/", "detection entry point"),
+    ("src/detect/mod.rs", "crates/shepr-detect/src/", "process recognition in process.rs, the rest in lib.rs"),
+    ("src/server/autodetect.rs", "crates/shepr-launch/src/local_server.rs", "finding or starting the local server"),
     ("src/integration.rs", "crates/shepr-integration/src/", "integration entry point"),
     ("src/agent", "crates/shepr-agent/src/", "agent list, resume definitions"),
     ("src/terminal/state.rs", "crates/shepr-mux/src/terminal/state/", "hook authority, sessions"),

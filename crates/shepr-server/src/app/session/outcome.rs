@@ -161,8 +161,11 @@ impl App {
             Ok(SaveOutcome::BlockedOnBackup(checkpoint)) => (Outcome::BlockedOnBackup, *checkpoint),
         };
         shepr_platform::structured_log!(
-            INFO, event = persist.save, outcome = (outcome),
-            kind, duration_ms,
+            INFO,
+            event = persist.save,
+            outcome = (outcome),
+            kind,
+            duration_ms,
             generation = frozen.and_then(|checkpoint| checkpoint.generation),
             host_checkpoint = frozen.map(|checkpoint| match checkpoint.outcome {
                 HostCheckpointOutcome::Saved => "saved",

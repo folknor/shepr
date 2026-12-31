@@ -55,16 +55,6 @@ pub fn low(left: Option<u8>) -> bool {
     matches!(left, Some(0..=10))
 }
 
-#[cfg(test)]
-mod low_tests {
-    #[test]
-    fn inclusive_boundary() {
-        for left in [Some(0), Some(9), Some(10), Some(11), None] {
-            assert_eq!(super::low(left), matches!(left, Some(0 | 9 | 10)));
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     Main,
@@ -131,6 +121,16 @@ impl Reading {
             Some("reset - awaiting update")
         } else {
             Some("no percentage reported")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn low_includes_its_boundary() {
+        for left in [Some(0), Some(9), Some(10), Some(11), None] {
+            assert_eq!(super::low(left), matches!(left, Some(0 | 9 | 10)));
         }
     }
 }

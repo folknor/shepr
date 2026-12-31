@@ -13,12 +13,15 @@ use serde_json::{Value, json};
 use shepr_api::MASTER_REPORT_BYTES;
 use shepr_api::client::{ApiClient, ApiClientError};
 use shepr_api::error::ApiErrorCode;
+use shepr_api::schema::drive::valid_prompt;
 use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveList, DrivePrompt, DriveStart, DriveStatus,
     DriveWorkspace, Method, PaneTarget, Request, ResponseResult,
 };
 use shepr_config::projects::Catalog;
-use shepr_launch::limits::{DRIVE_POLL, DRIVE_WAIT_SECONDS};
+use shepr_launch::limits::{
+    DRIVE_ENVELOPE_BYTES, DRIVE_ENVELOPE_TIMEOUT, DRIVE_POLL, DRIVE_WAIT_SECONDS,
+};
 use shepr_paths::AppPaths;
 use shepr_remote::fleet::{DriveReceiver, on_every_machine};
 
@@ -231,14 +234,13 @@ impl Delivery {
     }
 }
 
-// Leave room for JSON escaping and the pinned fleet alongside a prompt.
-const ENVELOPE_BYTES: u64 = 256 * 1024;
-
 fn envelope_bytes(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    reader.take(ENVELOPE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > ENVELOPE_BYTES {
+    reader
+        .take(DRIVE_ENVELOPE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > DRIVE_ENVELOPE_BYTES {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     Ok(bytes)
@@ -252,7 +254,8 @@ fn receive_bytes(
 ) -> std::io::Result<Vec<u8>> {
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let _ = send.send(envelope_bytes(reader));
+        // The receiver is gone only after the timeout already ended the call.
+        send.send(envelope_bytes(reader)).ok();
     })?;
     receive.recv_timeout(timeout).map_err(|error| match error {
         std::sync::mpsc::RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
@@ -261,23 +264,23 @@ fn receive_bytes(
 }
 
 pub(super) fn read_envelope<T: serde::de::DeserializeOwned>() -> std::io::Result<T> {
-    let bytes = receive_bytes(std::io::stdin(), Duration::from_secs(10))?;
+    let bytes = receive_bytes(std::io::stdin(), DRIVE_ENVELOPE_TIMEOUT)?;
     serde_json::from_slice(&bytes).map_err(std::io::Error::from)
 }
 
-// The authoritative server validator and its limit are private. Reject
-// malformed prompts here before either fleet lookup or receiver dispatch.
+// Refuse a malformed prompt before either fleet lookup or receiver dispatch.
+// The server applies the same rule to whatever reaches it.
 fn check_prompt(action: &Action) -> Result<(), &'static str> {
-    if let Action::Prompt(prompt) = action {
-        let text = &prompt.text;
-        if text.trim().is_empty()
-            || text.len() > 4096
-            || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-        {
-            return Err("invalid drive prompt");
+    let text = match action {
+        Action::Start(start) => &start.text,
+        Action::Prompt(prompt) => &prompt.text,
+        Action::List | Action::Project(_) | Action::Read(_) | Action::Wait { .. } => {
+            return Ok(());
         }
-    }
-    Ok(())
+    };
+    valid_prompt(text)
+        .then_some(())
+        .ok_or("invalid drive prompt")
 }
 
 pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> CliResult<i32> {
@@ -653,18 +656,26 @@ mod tests {
     }
 
     #[test]
-    fn prompt_limit_counts_utf8_bytes_before_routing() {
-        let check = |text: String| {
-            check_prompt(&Action::Prompt(DrivePrompt {
-                pane_id: "w1:p1".into(),
-                offer: "offer".into(),
-                text,
-            }))
-        };
-        assert!(check("ab".repeat(2048)).is_ok());
-        assert!(check("é".repeat(2049)).is_err());
-        assert!(check("a\rb".into()).is_err());
-        assert!(check(" \t".into()).is_err());
+    fn both_sends_are_checked_before_routing() {
+        for (text, valid) in [("task", true), ("a\rb", false)] {
+            for action in [
+                Action::Prompt(DrivePrompt {
+                    pane_id: "w1:p1".into(),
+                    offer: "offer".into(),
+                    text: text.into(),
+                }),
+                Action::Start(DriveStart {
+                    profile: None,
+                    expected_profile: None,
+                    agent: DriveAgent::Claude,
+                    project: "shepr".into(),
+                    text: text.into(),
+                }),
+            ] {
+                assert_eq!(check_prompt(&action).is_ok(), valid);
+            }
+        }
+        assert!(check_prompt(&Action::List).is_ok());
     }
 
     #[test]

@@ -769,7 +769,7 @@ impl Desktop {
             return;
         }
         let work = self.work();
-        let popup = self.popup_open();
+        let covered = self.input_owner().covers();
         let v = &mut self.voice;
         if v.listener.pending.as_ref().is_some_and(|p| p.id == id) {
             let Some(run) = v.listener.pending.take() else {
@@ -963,13 +963,7 @@ impl Desktop {
                 {
                     return;
                 }
-                let covered = self.settings.open
-                    || popup
-                    || self.menus.open()
-                    || self.usage_detail.is_some()
-                    || v.picker.is_some()
-                    || self.display.dialog.is_some()
-                    || self.display.question.is_some();
+                let covered = covered || v.picker.is_some();
                 let Some((_, _, scope, action)) = v.choices.rows.iter().find(|r| r.0 == id) else {
                     return;
                 };

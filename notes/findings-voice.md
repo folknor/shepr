@@ -18,6 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## VOX-100 - Hold-to-talk to Master ignores Settings and login prompts
+
+With Master as the target, hold-to-talk in shepr-gui/src/voice/hold.rs is
+refused while the command menu, the usage card or the microphone picker is open,
+but not while Settings or a login prompt is. The other voice paths ask the
+window's single owner of input. Whether the difference is intended is not known.
+Found by reading, not observed.
+
 ## VOX-058 - The speech model repeats a sentence on some alignments
 
 The recorded sentence of the window harness can come out twice in one result.
@@ -65,12 +73,6 @@ Use a bounded asynchronous probe with a final check of the original target and r
 **Hygiene hunt, voice.**
 
 - **Foreground probing happens on the server loop.** S/pane_input.rs foreground_agent calls platform foreground group helpers and shepr_detect::identify_agent_in_job synchronously. shepr-detect/src/lib.rs describes synchronous proc reads and the need for a blocking section. A missing group leader or inaccessible process causes paste only or interrupt refusal. A slow probe holds up unrelated panes. Hand in bounded observations, recheck generation and revision on return. Inject probes into dictate as interrupt already does. The test dictation_pastes_without_enter_even_before_the_dialog_state_tick separately checks detection, but a runtime without a foreground agent can short-circuit the actual submission branch.
-
-## VOX-023 - A late phrase means different things in different phases
-
-**Hygiene hunt, voice.**
-
-- **Late phrase behavior depends on the location of a recording in the GUI.** G/listener.rs accepts a match against finishing but only handles cancel there, returning before interrupt, navigation and other actions. Against the same released control still in recording it can run them. V/listening.rs complete deliberately waits for matching checks. A second press can therefore change the meaning of the first check. Define one action-by-phase table, test identical late matches with and without a subsequent hold. Never reassign a target.
 
 ## VOX-026 - Which agents and prompts take dictation is decided in several layers
 
@@ -231,18 +233,6 @@ The model inventory is distributed across repository reference/voice/install.py 
 **Hygiene hunt, voice.**
 
 - **Cache identities disagree.** G/names.rs keys prompts by WindowTarget and pane or host, with eight entries and no expiry. sync_prompt refreshes on route change and begin_voice refreshes after a wake has already used the prompt. N keys pane indexes by cwd, with 15 s refresh age and 600 s match age. A cd within one pane can use another project's vocabulary and a later correction can consult a different directory from the press. Index::answer rechecks only path existence, not type, uniqueness after additions or changed project metadata. Risk of stale correction even when transport identity is valid. Include a cwd/index generation in prompt and final evidence, refuse stale edits, and test cd, added duplicate basename and file-to-directory replacement. Cache insertion clears all eight entries even for refreshing an existing key. Replace in place and evict one key at capacity. Request time is used as insertion time even after queueing. Test delayed loads with injected time.
-
-## VOX-044 - Clients accept corrections under different checks
-
-**Hygiene hunt, voice.**
-
-- **Client acceptance diverges.** G/names.rs correction checks original, UTF-8 ranges, reconstructed text and one-line form. shepr-web/src/fleet.rs forwards Match.text by id alone. GUI reconstruction also permits an empty source span with a replacement if it reconstructs exactly. No evidence the current server emits such spans. Put validation next to P ResultData with shared fixtures for both consumers. Preserve GUI ordered drain and original fallback. The server's offset casts with expect are protected by the original-length bound.
-
-**Design hunt, voice.**
-
-Match currently returns original, rewritten text and spans. server/headless/names/matching.rs resolve builds the rewritten string. GUI/names.rs correction reconstructs it from original byte ranges and rejects mismatches, empty or noncanonical text, invalid UTF-8 boundaries and overlaps. shepr-web/src/fleet.rs forwards text by id alone. The JS deliver functions check view or Master state, but lack the original and spans for the same validation. These clients disagree about what makes an answer usable. For instance a replacement containing consecutive spaces fails the desktop canonical form check. shepr-git/src/names.rs filters controls, not repeated spaces.
-
-Have one checked edit applicator in the shared protocol or client library. Send accepted edits against the exact original and request identity. Keep the caller's original until application, verify identity and ordered nonempty ranges against it, and derive text and undo hints once. Keep ambiguity on the server. A malformed, stale or missing answer leaves words as heard. Preserve the live route recheck in GUI/names.rs drain_matches and each client's deadline. They address target changes and latency, separate from edit validity.
 
 ## VOX-047 - Voice preferences are keyed by repeated strings and labels
 

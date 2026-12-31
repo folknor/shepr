@@ -1,7 +1,9 @@
 //! Display the merged account names, readings and any announced reset. The identity used
 //! for merging stays on the host, even when several logins share a label.
 use serde_json::{Value, json};
-use shepr_client::usage::{Account, CODEX_RESETS_URL, RESET_SOURCE, explanation, limit, reply_age, reset_notice};
+use shepr_client::usage::{
+    Account, CODEX_RESETS_URL, RESET_SOURCE, explanation, limit, reply_age, reset_notice,
+};
 use shepr_protocol::usage::{CodexReset, Health};
 
 pub(super) fn snapshot(accounts: &[Account], reset: Option<CodexReset>) -> Value {
@@ -93,7 +95,12 @@ mod tests {
         );
         assert_eq!(row["hosts"][1]["message"], explanation(Health::Expired));
         assert!(row.get("identity").is_none());
-        for (left, expected) in [(Some(9), true), (Some(10), true), (Some(11), false), (None, false)] {
+        for (left, expected) in [
+            (Some(9), true),
+            (Some(10), true),
+            (Some(11), false),
+            (None, false),
+        ] {
             a.reading.windows[0].remaining_percent = left;
             assert_eq!(account(&a)["windows"][0]["low"], expected);
         }

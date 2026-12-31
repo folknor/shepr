@@ -18,6 +18,14 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## MST-040 - Spoken-name matching and profile choices are not fully typed
+
+Launch profiles now have one resolver. What remains: Master's policy still
+reaches the spoken-name matcher through a re-export of the headless transport
+(shepr-server/src/server/headless.rs), and a start still carries its profile and
+the reviewed profile as two optional wire fields instead of one choice between
+unprofiled, named and reviewed. The valid combinations are checked at launch.
+
 ## MST-061 - Deploy observation cannot be polled by a test
 
 An unreadable deploy record now settles as unknown after a bound. What remains:
@@ -226,35 +234,6 @@ Move the private call and result vocabulary below both binaries. Reuse schema/dr
 - Which returned identity belongs to a send? process.rs drive/link builds AgentLink for starts. policy.rs wait independently extracts machine, pane and submission for starts and prompts. preview accepts a remote start row with matching machine and any string submission, even without a pane. policy::accepted compares all three fields on a wait and excludes errors. crates/shepr-gui/src/master/view.rs receipt reconstructs the same triple on both reports to fold them. crates/shepr-client/src/master_pane.rs MasterPane::report additionally requires a nonempty start submission and no failure or error. The different thresholds for navigation, preview and acceptance are legitimate. The parsing of identity is inconsistent on incomplete rows. Introduce one SendIdentity with distinct SubmissionId, machine label and PublicPaneId. Bind a prompt result to its requested pane as well as its machine. Derive the start link, wait and receipt match from it. Keep live pane verification independent and immediate.
 - Which result proves delivery? src/cli/drive.rs check handles a replaced submission and Report::render gives failed launch priority over acceptance. policy::accepted uses a rendered word plus identity and error absence. The exact-match recheck is valuable. Carry a typed observation and one classification function, then require the matching observation at the batch boundary. Preserve unknown for missing evidence. A failed preview is advisory, as process::execute already recognizes. Keep it a different outcome type from send failure.
 
-## MST-040 - Two resolvers decide what a launch profile means
-
-**Hygiene hunt, master-server.**
-
-* policy::check builds LaunchProfile from JSON, including the Codex read-only fallback and available names. app/drive.rs resolve_profile repeats this on typed configuration, also rejects empty, leading-dash and control values and Claude sandbox settings. profile_args has a third read-only default. Master can display a card for settings the target will reject. Factor the pure resolver over typed profile data and invoke it independently on live target data before comparing the approved value. Keep the target recheck. Test malformed settings, local/global collisions and changed profile. Move named_profile out of server/headless/names/matching.rs into shared policy so app admission does not depend on a transport module.
-
-**Hygiene hunt, drive-api.**
-
-- server/app/master/policy.rs constructs LaunchProfile from JSON, server/app/drive.rs resolve_profile constructs it from typed settings, and profile_args supplies the Codex read-only default again. The first two separately select harnesses, list names and default sandbox. Only the target refuses Claude sandbox and empty, control-bearing or dash-leading settings. Even there an arbitrary other sandbox string passes. A typo can reach an approval or become a child launch problem. API/schema/drive.rs LaunchProfile also accepts unknown fields inside expected_profile despite the outer request's strictness. Use one validated harness-specific selection and one default before display and at recheck. Compare the selections as today. A shared low-level type or a server function taking the typed catalog projection avoids making API depend on config. Test wrong harness, typo, whitespace, duplicate profile and changed settings through both consumers.
-
-**Design hunt, drive-api.**
-
-The question "what does profile P mean for this project and agent?" has multiple owners.
-
-- config/projects.rs local_profiles checks layer overlap. Catalog::inventory retains the layers separately. effective_profiles reads the local layer again and merges them.
-- server/app/master/policy.rs check indexes the listed JSON by harness name, gathers available names and constructs LaunchProfile, defaulting Codex sandbox to read-only.
-- server/app/drive.rs resolve_profile selects the agent settings and enumerates names independently. It also rejects empty, leading-dash and control-containing values and Claude sandbox settings. The caller can describe and submit a profile the target will refuse. profile_args independently defaults missing Codex sandbox to read-only again and tests for workspace-write beyond the agent branch. The latter relies on the earlier Claude validation.
-- server/server/headless/names.rs profiles projects raw harness settings for a wider set of agents. That inventory can legitimately include agents drive cannot launch. Keep that distinction.
-
-Use a pure config-owned profile resolver on either a listed pair of layers or freshly loaded layers. Return validated agent-specific settings, with the effective sandbox explicit for a profiled Codex launch and no sandbox field for Claude. Preserve unprofiled defaults. Use one available-profiles query and a typed refusal. Keep the owner naming decision in Master and re-resolve on the target before comparing the reviewed value. Those are separate checks. Replace independent optional profile and expected_profile with Unprofiled, Named and Reviewed variants. The test helper server/app/drive.rs test_arguments asserts equality for one path. It cannot enforce these invariants.
-
-**Design hunt, master-server.**
-
-*One launch profile resolver, evaluated on two snapshots*
-
-High confidence. policy.rs check walks catalog.entries[project].profiles and catalog.profiles by JSON key, chooses a harness, builds the available list, selects settings and supplies the Codex read-only default. ../drive.rs resolve_profile does this again from Catalog::effective_profiles and typed settings, called by ../../server/headless/names.rs profile_start. The target rejects empty, leading-dash and control-containing settings and Claude sandbox settings. Master can display those as resolved and request approval. The lists also have different ordering. The target comparison in App::drive_start prevents a changed profile from running and should stay.
-
-Give the inventory and fresh lookup a shared operation on effective Profiles, DriveAgent and profile name returning a checked LaunchProfile or a typed reason. Keep merging and conflict rules in shepr-config projects. Keep latest-owner name evidence separate. policy currently reaches up into crate::server::headless::named_profile, implemented in server/headless/names/matching.rs. Move pure spoken-name matching to a module shared by both callers so application admission has no dependency on the headless transport. The pairwise test names_remote_profile_order checks a good profile through test_arguments. It does not align the two validators on invalid settings.
-
 ## MST-042 - Spoken and typed decisions are parsed in more than one place
 
 **Hygiene hunt, master-server.**
@@ -370,12 +349,6 @@ Put the 16384-byte order rule and 8192-event Turns bound in shepr-api/src/schema
 **Hygiene hunt, master-server.**
 
 * Tests deploy_cards_recheck_and_consume_one_attempt and deploy_survives_worker_stop_and_recovery_never_launches use fixture tools but real /usr/bin/python3, session detachment and file locks. The latter needs the simulated deploy to remain alive across a reopen and a 20 ms observation within a 500 ms sleep, then finish within five seconds. A slow runner can race it. Gate the fixture on an explicit release, inject a poll clock and keep one declared platform integration test. claude.rs fallback_is_host_local_and_never_overrides_explicit_credentials depends on /bin/sh and its printf, test and read behavior. Separate pure login selection from shell conformance. The test setup uses isolated homes and scratch directories. I found no test purpose requiring a write to another tool's real checkout or cache.
-
-## MST-054 - A deploy survey combines separate reads of the catalog
-
-**Hygiene hunt, master-server.**
-
-* deploy.rs inspect reads HOME each time, loads deployments, then Catalog::local reads the checkout again. It discards the resolved path except for is_none and reconstructs HOME/Programs/`PROJECT` in tree. publish reads HOME again. projects.rs Catalog::load already supplies that path for deploy entries, so agreement normally follows. Concurrent edits can combine surveys from different sources. deployments turns missing, malformed and unreadable files into the same missing-project error. Pass one validated deployment snapshot per survey including root and resolved path. Keep the fresh survey after approval. Test unreadable and changed manifests and path conflicts.
 
 ## MST-055 - Nothing ties the installed deploy tool's repository to the displayed tip
 

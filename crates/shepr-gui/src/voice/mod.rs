@@ -608,11 +608,7 @@ impl Desktop {
 
     fn wake_destination(&self) -> Option<Target> {
         let master_key = !self.voice.choices.pane;
-        let covered = self.display.question.is_some()
-            || self.display.dialog.is_some()
-            || self.menus.open()
-            || self.popup_open()
-            || self.usage_detail.is_some();
+        let covered = self.input_owner().covers();
         if self.settings.open
             || self.voice.picker.is_some()
             || (!master_key && (covered || self.master.open))

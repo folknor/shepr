@@ -62,9 +62,9 @@ pub(super) fn run_detect_command(command: &Command) -> super::CliResult<i32> {
     match command {
         Command::Capture { pane } => super::run_with_paths(false, |paths| capture(paths, pane)),
         Command::Explain(args) => match &args.source {
-            ExplainSource::Pane(pane) => super::run_with_paths(false, |paths| {
-                explain(paths, pane, args.json, args.verbose)
-            }),
+            ExplainSource::Pane(pane) => {
+                super::run_with_paths(false, |paths| explain(paths, pane, args.json, args.verbose))
+            }
             ExplainSource::File { path, agent } => {
                 run_file_explain(path, agent, args.json, args.verbose)
             }
@@ -137,17 +137,18 @@ fn print_explain_output(
     Ok(())
 }
 
-// Allow the full 64 MiB API response budget plus the CLI's trailing newline.
-const CAPTURE_BYTES: u64 = 64 * 1024 * 1024 + 1;
-
+/// `capture` prints part of one API answer. Its indentation and final newline
+/// take less than the envelope it leaves out, so the answer's ceiling holds
+/// every file it can write.
 fn read_capture(reader: impl std::io::Read) -> std::io::Result<String> {
     use std::io::Read;
+    let limit = shepr_api::MAX_RESPONSE_BYTES;
     let mut content = String::new();
-    reader.take(CAPTURE_BYTES + 1).read_to_string(&mut content)?;
-    if content.len() as u64 > CAPTURE_BYTES {
+    reader.take(limit as u64 + 1).read_to_string(&mut content)?;
+    if content.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "capture exceeds 64 MiB plus newline",
+            format!("capture exceeds {} MiB", limit >> 20),
         ));
     }
     Ok(content)

@@ -1834,7 +1834,12 @@ fn listed_and_live_profiles_agree_and_a_changed_review_stops_launch() {
         }));
         policy::check(
             Event::Approval { action },
-            &[Event::Owner { text: "use light".into() }, listing],
+            &[
+                Event::Owner {
+                    text: "use light".into(),
+                },
+                listing,
+            ],
             false,
             &mut None,
             false,
@@ -2417,9 +2422,9 @@ fn batch_requires_room_for_each_wait() {
 fn drive_proposals_use_utf8_bytes_and_literal_controls() {
     let mut action = start();
     for (value, valid) in [
-        ("ø".repeat(crate::limits::DRIVE_PROMPT_BYTES / 2), true),
+        ("ø".repeat(shepr_api::MAX_DRIVE_PROMPT_BYTES / 2), true),
         (
-            "ø".repeat(crate::limits::DRIVE_PROMPT_BYTES / 2) + "a",
+            "ø".repeat(shepr_api::MAX_DRIVE_PROMPT_BYTES / 2) + "a",
             false,
         ),
         ("a\rb".into(), false),

@@ -304,13 +304,15 @@ impl Render for Desktop {
         // Cover the whole frame so an outside press cannot drag the
         // title, resize the window or click a control behind a popup.
         let owner = self.input_owner();
-        let root = if matches!(
-            owner,
-            input::Owner::Pane | input::Owner::Panel | input::Owner::Commands
-        ) {
-            self.with_menus(root, window, cx)
-        } else {
+        // Settings and a popup leave the panes in view, so notices and shell
+        // dialogs stay drawn below them. Only the keyboard has moved.
+        let replaced = self.display.dialog.is_some()
+            || self.display.question.is_some()
+            || self.usage_detail.is_some();
+        let root = if replaced {
             root
+        } else {
+            self.with_menus(root, window, cx)
         };
         let root = self.with_popups(root, window, cx);
         let root = self.with_settings(root, window, cx);

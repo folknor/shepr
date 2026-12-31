@@ -18,6 +18,19 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## TRM-048 - A copy request does not say which screen its rows belong to
+
+The terminal now counts screen replacements, and a search that spans one is
+discarded. What remains: the count does not travel. A selection read, copy
+motion or search that is queued when the child switches screens, or switches out
+and back, resolves its rows against the wrong screen. The count has to go
+through the surface metadata, the client's kept selections and searches, the
+requests in shepr-protocol/src/command.rs and their replies, and be checked under
+the terminal lock. A replaced screen, an evicted row and an unreadable terminal
+also need answers of their own. The client sends from
+shepr-client/src/shell/navigation/actions.rs, and the pane read interface is
+shepr-mux/src/pane/runtime/read.rs.
+
 ## TRM-011 - Both blit paths repeat the host transaction and link filtering
 
 **Defect hunt, terminal.**
@@ -256,22 +269,6 @@ The set of hues sharing an accent chroma is another decision. shepr-client/src/s
 **Hygiene hunt, terminal.**
 
 - Two test helpers named parse_raw_input_bytes_sync live in shepr-termio/src/input/raw_input.rs and shepr-test-fixtures/src/termio.rs. Both use the default framer and one flush. The test-fixtures crate depends on termio, and termio's local helpers are cfg(test), so there is a real boundary. Neither simulates the host's for_host_input plus follow-up wait. Keep these helpers labelled as one-read/one-flush fixtures and run a shared byte corpus through both and the actual host schedule. Avoid a new production API solely for this duplication.
-
-## TRM-048 - Row numbers do not say which screen they belong to
-
-**Design hunt, terminal.**
-
-*Absolute rows lose their screen at the command boundary*
-
-High confidence in the representation and race. I did not observe an actual stale copy. shepr-term/src/coords.rs distinguishes AbsRow, ScreenRow and ViewportRow well. But shepr-vt/src/rows.rs RowOrigin deliberately stops counting on the alternate screen and with disabled history. Terminal::{history_origin,absolute_row_for_screen,screen_row_for_absolute} in lib.rs use the same number space throughout. An alternate row can be numerically identical to a retained primary row. shepr-term/src/selection.rs Selection<P> binds a pane only.
-
-The question "do these points still refer to this screen?" is answered independently in shepr-client/src/shell/input/selection.rs surface_presented and shell/copy/mod.rs surface_presented by comparing presented size and alternate_screen_active. Both clear on observed changes. shepr-mux/src/pane/terminal/backend.rs search_text_window compares columns and active screen between lock holds. It starts with the screen found at execution. Height matters for the two client layouts and need not invalidate a logical search. The shared problem is that none can detect an intervening switch back from those observations alone.
-
-More importantly, shepr-protocol/src/command.rs PaneSelectionReadParams, PaneCopyMotionParams and PaneCopySearchParams send naked PaneTextPoints. shepr-server/src/app/api/panes/copy.rs pane_selection_text reconstructs a range and shepr-mux/src/pane/terminal/helpers.rs terminal_extract_selection resolves it against the current grid. A selection on primary row zero without history can read alternate row zero if the child switches after the frame and before the read. The client's later invalidation is too late. An evicted row and an unreadable core also collapse through Option into Unavailable(String).
-
-Mint a screen generation in the adapter on actual screen replacement, including reset. Attach it once to a pane's row space in surface metadata, carry it with retained selections, search results and requests, and check it under the core lock, including across search chunks. Give stale screen, evicted row and unreadable core distinct outcomes through the endpoint. Keep ordinary selections live through edits and primary scrolling. A per-byte content revision would invalidate too much. Make viewport-only semantics explicit for disabled history and alternate rows. Exercise a queued read across one swap, a swap out and back, eviction and a harmless rewrite.
-
-A smaller trap here is AbsRow::viewport_row(top). Below means the difference overflows u16. A point 30 rows down in a 24-row view returns At. shepr-client/src/shell/input/mouse.rs compensates with a separate height check. Put the bounded conversion on a viewport with top and actual presented height, leaving the unbounded difference as an offset.
 
 ## TRM-049 - Two key encoders answer differently
 

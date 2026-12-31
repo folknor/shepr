@@ -99,10 +99,8 @@ impl App {
         };
         let capture = detection_capture(pane)
             .map_err(|error| detection_read_error(&target.pane_id, error))?;
-        let screen_explain = shepr_detect::manifest::explain_with_input(
-            agent,
-            capture.detection_input(),
-        );
+        let screen_explain =
+            shepr_detect::manifest::explain_with_input(agent, capture.detection_input());
         // Effective ownership, the latest mux gate, and a fresh screen
         // evaluation answer separate questions.
         let state_source = match owner {
@@ -274,9 +272,16 @@ mod tests {
             "detect_explain",
             AppMethod::DetectExplain(PaneTarget { pane_id: pane }),
         );
-        for field in ["screen_state", "matched_rule"] {
-            assert_eq!(offline[field], explain["result"]["explain"][field]);
-        }
+        // A saved capture has no pane state beside its screen verdict, so
+        // that verdict is its `state`.
+        assert_eq!(
+            offline["state"],
+            explain["result"]["explain"]["screen_state"]
+        );
+        assert_eq!(
+            offline["matched_rule"],
+            explain["result"]["explain"]["matched_rule"]
+        );
         assert_eq!(explain["result"]["explain"]["screen_state"], "blocked");
         assert_eq!(
             explain["result"]["explain"]["matched_rule"]["id"],

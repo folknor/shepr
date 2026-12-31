@@ -112,8 +112,8 @@ owner = "owner@example.org"
 - `listen` is a loopback socket address with a fixed port.
 - `origin` is the exact browser origin, including any nondefault port,
   without a path or trailing slash. Write the host name in lowercase. An
-  address, an internationalized name or port 443 is refused. Serve the app
-  at the root.
+  address, an internationalized name (also in its `xn--` form) or port 443
+  is refused. Serve the app at the root.
 - `owner` is the exact Tailscale user login. The service expects the
   trusted Serve proxy to supply `Tailscale-User-Login`, preserve Host
   and forward WebSocket upgrades. The socket also checks Origin. Access

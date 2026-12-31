@@ -76,6 +76,8 @@ fn replace(path: &Path, source: &str) -> io::Result<()> {
     result
 }
 
+const PREVIOUS: &str = "previous.lua";
+
 #[derive(Clone)]
 struct Files(PathBuf);
 
@@ -94,15 +96,14 @@ impl Files {
     }
 
     fn previous(&self) -> PathBuf {
-        self.0.join("previous.lua")
+        self.0.join(PREVIOUS)
     }
 
     // Newest first, including the immediate predecessor.
-    fn history(&self) -> impl DoubleEndedIterator<Item = PathBuf> + ExactSizeIterator + '_ {
-        const DEPTH: usize = 8;
-        (0..DEPTH).map(|n| match n {
-            0 => self.previous(),
-            _ => self.0.join(format!("undo-{n}.lua")),
+    fn slots() -> impl DoubleEndedIterator<Item = String> + ExactSizeIterator {
+        (0..limits::LAYOUT_HISTORY).map(|n| match n {
+            0 => PREVIOUS.to_owned(),
+            _ => format!("undo-{n}.lua"),
         })
     }
 
@@ -127,8 +128,10 @@ impl Files {
         let Some(saved) = saved else { return Ok(()) };
         let rotating = directory.join("rotate");
         fs::hard_link(saved, &rotating)?;
-        let mut older = self.history().skip(1).rev();
-        let mut dest = older.next().expect("history has older slots");
+        let mut older = Self::slots().skip(1).rev().map(|slot| self.0.join(slot));
+        let Some(mut dest) = older.next() else {
+            return Ok(());
+        };
         for from in older {
             if let Err(error) = fs::rename(&from, &dest)
                 && error.kind() != io::ErrorKind::NotFound
@@ -151,9 +154,9 @@ impl Files {
         check: impl Fn(&str) -> io::Result<()>,
     ) -> io::Result<(Option<String>, Vec<String>)> {
         let mut skipped = Vec::new();
-        for path in self.history() {
+        for slot in Self::slots() {
             // An incomplete check cannot justify consuming a newer step.
-            let slot = path.file_name().expect("history basename").to_string_lossy();
+            let path = self.0.join(&slot);
             let blocked = |error: io::Error| {
                 io::Error::new(
                     error.kind(),
@@ -191,7 +194,8 @@ impl Files {
 
     fn pop_backup(&self) -> io::Result<()> {
         let mut dest = self.previous();
-        for (index, from) in self.history().skip(1).enumerate() {
+        for (index, slot) in Self::slots().skip(1).enumerate() {
+            let from = self.0.join(slot);
             match fs::rename(&from, &dest) {
                 Ok(()) => dest = from,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -352,8 +356,9 @@ impl Files {
         let mut slots = Vec::new();
         let mut preserve = false;
         let result = (|| {
-            for path in self.history() {
-                let saved = directory.join(path.file_name().expect("history basename"));
+            for slot in Self::slots() {
+                let path = self.0.join(&slot);
+                let saved = directory.join(slot);
                 let snapshot = match fs::hard_link(&path, &saved) {
                     Ok(()) => Some(saved),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,

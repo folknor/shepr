@@ -39,7 +39,6 @@ impl Launched {
 
         let (prepared, initial_host_geometry) = Prepared::connect(
             paths,
-            config.machines(),
             connectors,
             crate::attach::Presentation::Surface {
                 mouse_capture: settings.mouse_capture_active(),
@@ -478,7 +477,6 @@ mod tests {
         };
         let (prepared, ()) = Prepared::connect(
             paths,
-            config.machines(),
             connectors,
             crate::attach::Presentation::Surface {
                 mouse_capture: false,

@@ -1176,12 +1176,7 @@ impl Desktop {
         } else {
             "Opening mic / Off"
         };
-        let obscured = self.settings.open
-            || self.display.dialog.is_some()
-            || self.display.question.is_some()
-            || self.menus.open()
-            || self.popup_open()
-            || self.usage_detail.is_some();
+        let obscured = self.input_owner().covers();
         let detail = if let Some(error) = self.voice.listen_error() {
             Some(error.to_owned())
         } else if obscured {

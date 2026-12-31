@@ -18,6 +18,12 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## WIN-034 - The log name and preference keys are still spelled by hand
+
+Layout files and their history now have one owner. What remains: the log
+basename in shepr-gui/src/main.rs, and the preference keys that Settings and
+voice each spell as strings.
+
 ## WIN-079 - The first typed non-ASCII letter is sometimes lost in the harness
 
 In the private window harness the first `æ` typed by `xdotool type` was sometimes
@@ -133,23 +139,11 @@ Desktop::watch_layout stores Result<Report, _> and reassigns report.and_then(...
 
 Extract a window registry independent of layout editing. Keep the live lease through a failed publication, retry status separately and expose a live window with missing or stale status. Use a typed WindowId, logical viewport, requested and active revision variants including Emergency, and evaluation result. live/shot.rs select and live/tree.rs command independently require a sole window or matching --window PID. They agree on selection, differ on diagnostics and share no owner. Put selection in the registry. Keep human status formatting at the edge.
 
-## WIN-034 - Layout file names and history depth are repeated
-
-**Hygiene hunt, window.**
-
-- **The path and history inventory is distributed.** live.rs path, remember, pop_backup, reset, change and publish_pair and live/command.rs Inspect repeat previous.lua, undo-N.lua, edit.lock and the 7 older slots behind the documented 8. main.rs owns the log basename, live/shot.rs owns shots, and Settings uses string preference keys. Introduce a GUI paths type rooted once in AppPaths::gui_directory, with history depth and one slot iterator. Extend brokkr.toml profile-file-paths-come-from-shepr-paths or seal the basenames locally. The history walk test already verifies the current count. Keep user-specified shot output and candidate paths caller-owned.
-
 ## WIN-035 - Layout files behave differently behind symlinks and without procfs
 
 **Hygiene hunt, window.**
 
 - **Read behavior depends on procfs and symlinks.** live.rs read uses platform open_regular_file, which pins and reopens through /proc/self/fd. Missing procfs causes a contextual refusal even for plain source. A symlink is followed for read but replaced or moved as a link by apply or reset. A relative target can subsequently change underneath history. is_symlink in the NotFound guard also hides stat errors. Document or explicitly reject unsupported override kinds and test dangling links, link target changes and reopen errors. The platform helper already protects against blocking FIFO opens.
-
-## WIN-036 - The layout command mixes output channels and trims data
-
-**Hygiene hunt, window.**
-
-- **The CLI has inconsistent result channels.** live/command.rs cli emits all errors on stdout, trims trailing whitespace even from default source and actual shot paths, and omits meters from the unknown-command hint. shot accepts OS byte paths but display() is lossy. A valid path ending in spaces is printed incorrectly. master needs stdout on failure because shepr-server/app/master/process.rs layout reads it. Separate machine, raw source/path and operator output contracts. Test byte round trips, trailing spaces and failure streams. The private master reader uses take(EDIT_BYTES) with no sentinel byte, so a valid prefix ending at the cap can hide trailing data. Test a padded valid prefix plus another byte and refuse overflow explicitly.
 
 ## WIN-037 - The window accepts any sibling layout worker
 
@@ -162,12 +156,6 @@ Extract a window registry independent of layout editing. Keep the live lease thr
 **Hygiene hunt, window.**
 
 - **Limits are only partly centralized.** shepr-layout/limits.rs owns most budgets, but lib.rs embeds ChildBudget 2, main.rs diagnostic takes five extra lines, decode.rs clips labels to 64 bytes and repeats 9..28 and 0..24. layout.rs owns 960 by 600 and 160 by 84 separately from main.rs minimum window 360 by 240. docs/layout.md repeats source, depth, nodes, cost, deadline, memory, dellingr version, style ranges, geometry, undo and timing. The version agrees with the exact Cargo.toml pin. Move semantic bounds into named policies and check the guide against them. Existing layout_manual_runs_at_both_sizes and shipped_layouts_and_styles execute example branches, not the prose constraints. No separate defect found in the three example scripts, their deliberate breakpoints, or frame.rs decoration handling.
-
-## WIN-039 - The layout worker can panic on its arguments
-
-**Hygiene hunt, window.**
-
-- **The worker's private argument contract can panic.** main.rs checks --version with args_os then run uses std::env::args, which panics on non-UTF-8 argv, and ignores surplus arguments. The GUI emits exactly two decimal integers, so this concerns direct or erroneous invocation. Parse two OsStrings fallibly and reject extras. Test invalid bytes and wrong arity.
 
 ## WIN-040 - Layout failures are attributed by guesswork
 
@@ -269,20 +257,6 @@ High confidence. shepr-config/keybinds/window.rs `DEFAULTS` names window actions
 There is an actual difference for workspace navigation. In Master, keyboard allows master_navigation for prefix actions. For direct shell shortcuts it consumes even PreviousWorkspace and NextWorkspace without dispatch. The command palette allows those actions and indexed workspace switches. Default Ctrl+Tab is direct. The comment says direct shortcuts are reserved. Preserve that distinction explicitly if intended and avoid advertising a key as executable in a mode that only reserves it. Desktop::disabled and local_command also independently decide limits, meters, next-machine and attention availability. Attention already uses next_blocked in both places. Next-machine scans twice. Run::Local("commands") is disabled in its own menu, while the keyboard path requires a terminal destination and open_commands additionally requires focus.
 
 Define typed native and transcript actions in the binding vocabulary, parse TOML names once, attach presentation metadata in the GUI and use an exhaustive resolver taking input source and current view. Return executable action, reserved key, or unavailable reason. Keep spoken eligibility explicit and default closed. Pass a named CommandContext in place of sidebar.rs command_counts returning three usize values unpacked into shepr-client/shell/window.rs disabled_reason. Include the session action in the same inventory. Test the matrix of direct, prefix and palette behavior, including reset and Master redo.
-
-## WIN-053 - Panels, popups and input disagree about who has the keyboard
-
-**Hygiene hunt, window.**
-
-- **Paint and command policy live in several overlays.** Desktop::pane_input, main.rs render modal, content, input.rs commit and EntityInputHandler::paste, master/jump.rs jump_obstructed and master/review.rs ready enumerate overlapping but different sets of panels, login, usage, settings and composition state. For example commit checks usage, settings and menus before Master but never checks login itself. Ordinary terminal input has a separate pane_input guard. A delayed IME commit during a dialog depends on GPUI routing. Use one modal state projection with named capabilities, then table-test transitions including composition while login appears. I did not reproduce misdelivery.
-
-**Design hunt, window.**
-
-*Local popups have keyboard ownership but can pass other input to the pane*
-
-High confidence in the different gates, medium confidence in which GPUI event sequences reach them. main.rs pane_input excludes Master, settings, usage, command menu and login/restart. Menus::open means a command destination exists. A local sidebar popup instead lives in menus.popup.local. menus/popup.rs popup_open includes it and shell context menus. menu_key consumes popup keys. Desktop::render considers a popup modal for title gestures, Desktop::content cancels jumps for it and master/review.rs excludes it. pane_input omits it. input.rs EntityInputHandler::paste and commit also omit it and can reach send_input with a painted surface. Focus may remain on the underlying terminal. Shell-owned panels intentionally need a path to their own input.
-
-Represent the local input owner explicitly. Resolve keyboard, IME commit, paste, mouse, focus reporting and review visibility from that owner and the painted shell destination. Give separate capabilities to local popups and shell dialogs. Keep reset outside Lua. Exercise primary paste and compose completion during a local popup and a server context menu. Also replace popup.rs rows guessing every disabled panel row means "Zoom needs at least two panes" with a reason supplied by shepr-client's WindowButton producer. Today the button preserves enabled but loses why.
 
 ## WIN-054 - Font sizes, families and colours are repeated
 

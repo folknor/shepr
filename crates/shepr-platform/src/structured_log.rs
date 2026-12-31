@@ -104,8 +104,6 @@ outcomes! {
     Unexpected => "unexpected",
     /// Only part of the work took effect.
     Partial => "partial",
-    /// A save landed but its durability was not confirmed.
-    NotDurable => "not_durable",
     /// Saves are held because the backup could not be taken.
     BlockedOnBackup => "blocked_on_backup",
     /// Saves are frozen for a host shutdown.
@@ -134,8 +132,9 @@ outcomes! {
 ///
 /// ```ignore
 /// shepr_platform::structured_log!(
-///     WARN, event = persist.save, outcome = NotDurable,
-///     path = %path.display(), error = %error, "session saved but not confirmed durable"
+///     // shout-ok: a tracing level is spelled this way
+///     ERROR, event = persist.save, outcome = Error,
+///     path = %path.display(), error = %error, "session save failed"
 /// );
 /// ```
 #[macro_export]

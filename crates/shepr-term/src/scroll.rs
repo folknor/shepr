@@ -391,7 +391,10 @@ mod tests {
         assert_eq!(position(130), ViewportPosition::Below);
         assert_eq!(position(136), ViewportPosition::Below);
         assert_eq!(position(u64::MAX), ViewportPosition::Below);
-        assert_eq!(metrics.viewport_position(AbsRow(106), 0), ViewportPosition::Below);
+        assert_eq!(
+            metrics.viewport_position(AbsRow(106), 0),
+            ViewportPosition::Below
+        );
     }
 
     #[test]

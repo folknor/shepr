@@ -146,7 +146,10 @@ mod argument_tests {
     #[test]
     fn exactly_two_numeric_dimensions() {
         let parse = |args: Vec<OsString>| dimensions(args.into_iter());
-        assert_eq!(parse(vec!["12".into(), "34".into()]).expect("size"), [12, 34]);
+        assert_eq!(
+            parse(vec!["12".into(), "34".into()]).expect("size"),
+            [12, 34]
+        );
         assert!(parse(vec!["12".into()]).is_err());
         assert!(parse(vec!["12".into(), "34".into(), "56".into()]).is_err());
         assert!(parse(vec!["12".into(), OsString::from_vec(vec![0xff])]).is_err());

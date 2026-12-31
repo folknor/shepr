@@ -135,6 +135,13 @@ pub const DRIVE_POLL: Duration = Duration::from_millis(500);
 /// Bound the life of a wait even if the requesting process disappears.
 pub const DRIVE_WAIT_SECONDS: u64 = 300;
 
+/// Largest private drive call read from stdin. Leaves room for JSON escaping
+/// and the pinned fleet alongside a prompt.
+pub const DRIVE_ENVELOPE_BYTES: u64 = 256 * 1024;
+/// How long the reader of a private drive call waits for the end of it. The
+/// caller has the whole call ready, so only a broken one comes near this.
+pub const DRIVE_ENVELOPE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One explicit drive preview may fetch across the whole cowbell fleet.
 pub const DRIVE_PROJECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Leave space for the drive envelope in the master tool response.

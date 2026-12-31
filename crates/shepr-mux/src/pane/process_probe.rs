@@ -25,7 +25,12 @@ pub(super) enum Foreground<'a> {
 impl<'a> Foreground<'a> {
     pub(super) fn from_job(job: Option<&'a shepr_platform::ForegroundJob>, shell_pid: Pid) -> Self {
         match job {
-            Some(job) if job.processes.iter().any(|process| process.instance.pid == shell_pid) => {
+            Some(job)
+                if job
+                    .processes
+                    .iter()
+                    .any(|process| process.instance.pid == shell_pid) =>
+            {
                 Self::Shell
             }
             Some(job) => Self::Job(job),

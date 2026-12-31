@@ -1112,7 +1112,10 @@ mod tests {
         }
         assert_eq!(zoom.disabled_reason, Some(NEEDS_SPLIT));
         assert_eq!(
-            menu.rows.iter().filter(|row| row.disabled_reason.is_some()).count(),
+            menu.rows
+                .iter()
+                .filter(|row| row.disabled_reason.is_some())
+                .count(),
             1
         );
         assert!(shell.window_action(zoom.press(dest.clone())).is_none());

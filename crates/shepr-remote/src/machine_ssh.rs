@@ -338,13 +338,6 @@ impl MachineSshConnector {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(paths: &shepr_paths::AppPaths, machine: &MachineConfig) -> Self {
-        let connector = Self::prepare_for_launch(paths, machine, RemoteSsh::for_test);
-        assert!(connector.state.ssh.is_some(), "stand-in SSH setup failed");
-        connector
-    }
-
     fn prepare_for_launch(
         paths: &shepr_paths::AppPaths,
         machine: &MachineConfig,
@@ -743,6 +736,15 @@ fn is_launch_fatal_setup_error(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+impl MachineSshConnector {
+    pub(crate) fn for_test(paths: &shepr_paths::AppPaths, machine: &MachineConfig) -> Self {
+        let connector = Self::prepare_for_launch(paths, machine, RemoteSsh::for_test);
+        assert!(connector.state.ssh.is_some(), "stand-in SSH setup failed");
+        connector
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::discovery::DiscoverySteps;
@@ -993,13 +995,13 @@ mod tests {
             ],
         );
         env.set("PATH", scratch.path());
-        let outcomes = crate::run_machine_preflight(
-            std::slice::from_mut(&mut connector),
-            Some(&mut |_| {}),
-        );
+        let outcomes =
+            crate::run_machine_preflight(std::slice::from_mut(&mut connector), Some(&mut |_| {}));
         assert!(matches!(outcomes[0].authentication, Some(Ok(()))));
         assert!(outcomes[0].check.needs_authentication());
-        let (ssh, _) = connector.transport(std::time::Instant::now()).expect("reuse");
+        let (ssh, _) = connector
+            .transport(std::time::Instant::now())
+            .expect("reuse");
         assert_eq!(ssh.options().config_path, config);
     }
 

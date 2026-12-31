@@ -91,7 +91,8 @@ impl Host for ClientState<Window> {
 pub struct WindowSession(ClientLoop<Window>);
 
 impl WindowSession {
-    /// Use the connectors returned by startup preflight, in config order.
+    /// Use the connectors admitted from this config. They decide which
+    /// machines the window has.
     pub fn fleet(
         config: &ValidatedClientConfig,
         grid: HostGeometry,
@@ -127,11 +128,10 @@ impl WindowSession {
         presentation: crate::attach::Presentation,
     ) -> Result<Self, ClientRunError> {
         let observing = matches!(presentation, crate::attach::Presentation::Observer);
-        let machines = config.machines();
         let grid = crate::terminal_geometry::bounded_cell_geometry(grid);
         let mouse_capture = config.ui().mouse_capture;
         let (mut prepared, ()) =
-            Prepared::connect(config.paths(), machines, connectors, presentation, || {
+            Prepared::connect(config.paths(), connectors, presentation, || {
                 Ok(((), grid, size(grid)))
             })?;
         let mut shell_config = ClientShellConfig::from_validated_config(config);

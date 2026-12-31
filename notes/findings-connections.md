@@ -118,27 +118,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   action state. Test two labels, same target, and swapped targets under unchanged labels.
   Arbitrary SSH aliases cannot be deduplicated reliably from config alone.
 
-## NET-034 - Machine setup is built twice and matched up by order
-
-**Hygiene hunt, client-remote.**
-
-- **Admission does real setup twice.** src/tui.rs drops admitted_connectors immediately.
-  R/machine_ssh.rs prepare_for_launch already creates configs, then R/preflight.rs builds new
-  transports. Each creation can sweep the runtime tree. State can change between admission and
-  the later fatal setup check, after operator prompts. Pass the admitted connectors to preflight
-  or factor out a pure path validation step. Test one creation per target and no prompts on
-  deterministic refusal.
-
-**Design hunt, client-remote.**
-
-*A machine should keep its identity and transport through preflight*
-
-High confidence on structure. src/tui.rs launch creates and discards admitted_connectors before src/preflight.rs builds another set. R/preflight.rs MachineSshPreflight::run maintains parallel slices of machines and probes, checks selected indices, zips checks back into outcomes, zips outcomes with probes and returns two vectors. R/machine_ssh.rs MachineProbe::check temporarily takes its own ssh, then from_preflight moves it into ConnectorState.ssh beside a probe that still has an ssh slot. The connector separately stores label and target. C/attach.rs Prepared::connect accepts an independent machine slice and checks label order only. Same labels with swapped SSH targets would pass. I found no production caller doing that.
-
-Build an admitted fleet once from ValidatedClientConfig. Each entry owns one MachineConfig, managed transport and executable resolution state. Run preflight on selected mutable entries, returning notices and leaving the actual connectors ready to move into supervisors. Keep fatal setup validation before any prompts or local restart. Let the window skip the prompt pass. Derive entries and labels from that same collection. This eliminates the transient impossible transport states, duplicate config creation and the need for a caller to reconstruct machine association by order.
-
-R/preflight.rs also defines a test-only PreflightSsh, preflight and check_concurrently. The test every_machine_is_checked_at_once exercises the test scheduler. The sequencing helper is shared, but the real check_round's selected-index traversal, parallelism and per-round deadline are bypassed. Inject the per-machine check and clock into the actual round runner. Test nonadjacent authenticated entries and connector reuse there.
-
 ## NET-035 - SSH behaviour depends on ambient tools and config
 
 **Hygiene hunt, client-remote.**
@@ -194,39 +173,6 @@ R/preflight.rs also defines a test-only PreflightSsh, preflight and check_concur
   oldest correlation at 32 after sending. This includes Master and live probes.
   Refuse before sending or explicitly settle the displaced waiter as unknown.
   Test the 33rd request and a late answer to the first.
-
-## NET-039 - A refused send is reported as possibly delivered
-
-**Hygiene hunt, client-remote.**
-
-- **Failed admission becomes uncertain delivery.** E/connection_io/writer.rs send returns errors
-  for stopped, encode failure, byte cap or channel rejection before enqueue. E/registry.rs
-  send_to returns NotSent and removes the connection. E/commands.rs send_next nevertheless
-  records possibly_sent. This reports interruption for work known never to have entered the
-  native writer. Specify a transport result distinguishing rejected, queued and unknown, and
-  reserve uncertainty for accepted work. Test a full writer and failed encoding versus a write
-  failure after queueing.
-
-**Design hunt, client-remote.**
-
-*Sending and admission use misleading evidence*
-
-High confidence for native transport. E/registry.rs send_to calls a successful queue admission Sent. E/commands.rs send_next classifies NotSent as possibly_sent. E/connection_io/writer.rs NativeEndpointTransport::send fails before accepting this frame on stopped writer, encoding failure, byte limit or batch enqueue refusal. A previously accepted frame may indeed have been partly written. That uncertainty belongs to earlier accepted work. E/hub.rs window_request instead returns false on that same refusal.
-
-Define the transport contract as Enqueued or RejectedBeforeEnqueue, with a separate uncertain outcome only for implementations that really need it. Treat accepted commands as potentially delivered until acknowledged. Preserve connection revocation on overflow and never retry uncertain input. Check that a full queue marks the refused command unsent and an earlier outstanding request interrupted. I did not audit every shell message derived from DropReason.
-
-## NET-040 - The endpoint write deadline depends on the IO result
-
-**Hygiene hunt, client-remote.**
-
-- **The effective write deadline depends on the IO result.** E/connection_io/writer.rs
-  write_frame checks time only after zero or WouldBlock. Partial positive writes and Interrupted
-  skip the check, and zero retries until timeout. C/handshake.rs switches to blocking mode and
-  writes the opening before setting a read deadline. The current hello is small and a fresh
-  socket usually buffers it, so the latter is a conditional risk. Use a single deadline-aware
-  write primitive, fail WriteZero promptly and inject a clock for tests with tiny progress,
-  repeated interruptions and a blocked opening. C/limits.rs names a frame timeout, not just an
-  inactivity interval.
 
 ## NET-041 - The first health window starts before the connection does
 

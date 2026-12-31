@@ -30,7 +30,7 @@ use autosave::Autosave;
 use exit_checkpoint::PaneExitCheckpoint;
 pub(crate) use host_checkpoint::HostCheckpointOutcome;
 use host_checkpoint::HostShutdownCheckpoint;
-use outcome::{FrozenCheckpoint, SaveOutcome, SaveOperation, SaveResult};
+use outcome::{FrozenCheckpoint, SaveOperation, SaveOutcome, SaveResult};
 use shepr_mux::persist::{CapturedLayout, SaveError};
 
 /// Identity of a pane-exit checkpoint request, minted by `PaneExitCheckpoint`.
@@ -391,8 +391,10 @@ impl App {
         generation: Option<u64>,
         outcome: HostCheckpointOutcome,
     ) {
-        self.session_saver
-            .freeze(FrozenCheckpoint { generation, outcome });
+        self.session_saver.freeze(FrozenCheckpoint {
+            generation,
+            outcome,
+        });
     }
 
     /// Restores the saver's own pre-freeze policy.
@@ -459,22 +461,6 @@ impl App {
             self.finish_session_save(save.kind, save.operation, result);
         }
         true
-    }
-
-    /// Whether session saves have stopped for the rest of this boot: the
-    /// persister refused a save it can never run, so later layout changes
-    /// are not restored on the next start.
-    #[cfg(test)]
-    fn session_saves_stopped(&self) -> bool {
-        self.session_save_status() == shepr_protocol::SessionSaveStatus::Stopped
-    }
-
-    /// Whether the backup required before replacing the saved session failed
-    /// for a lasting reason. The server stops saving for this boot so the
-    /// client can tell the operator to fix the logged cause and restart.
-    #[cfg(test)]
-    fn session_saves_blocked_on_backup(&self) -> bool {
-        self.session_save_status() == shepr_protocol::SessionSaveStatus::BlockedOnBackup
     }
 
     /// The session save condition every client projection carries.
@@ -546,8 +532,11 @@ impl App {
             }
             Err(error) if error.cause.is_blocked_on_backup() => {
                 shepr_platform::structured_log!(
-                    WARN, event = persist.policy, outcome = BlockedOnBackup,
-                    kind = save_kind, generation,
+                    WARN,
+                    event = persist.policy,
+                    outcome = BlockedOnBackup,
+                    kind = save_kind,
+                    generation,
                     "session saves blocked; fix the required backup failure and restart the server"
                 );
                 self.session_saver.block_persistence_on_backup();
@@ -556,8 +545,11 @@ impl App {
             }
             Err(error) if !error.cause.is_retryable() => {
                 shepr_platform::structured_log!(
-                    WARN, event = persist.policy, outcome = Stopped,
-                    kind = save_kind, generation,
+                    WARN,
+                    event = persist.policy,
+                    outcome = Stopped,
+                    kind = save_kind,
+                    generation,
                     "disabling session saves for this boot"
                 );
                 self.session_saver.stop_persistence();
@@ -604,9 +596,7 @@ impl App {
     /// Runs on the event loop, so it takes only what must be read here: the
     /// structural snapshot and a probe of each shell's cwd. No /proc file is
     /// read; reading the cwds is the persister's work.
-    fn capture_session_save(
-        &self,
-    ) -> Result<shepr_mux::persist::SessionCapture, SaveError> {
+    fn capture_session_save(&self) -> Result<shepr_mux::persist::SessionCapture, SaveError> {
         shepr_mux::persist::capture_job(
             self.state.workspaces(),
             &self.terminal_runtimes,
@@ -981,6 +971,14 @@ impl SessionSaver {
 
 #[cfg(test)]
 impl App {
+    fn session_saves_stopped(&self) -> bool {
+        self.session_save_status() == shepr_protocol::SessionSaveStatus::Stopped
+    }
+
+    fn session_saves_blocked_on_backup(&self) -> bool {
+        self.session_save_status() == shepr_protocol::SessionSaveStatus::BlockedOnBackup
+    }
+
     /// Drives the production reap until the current save completes.
     /// Synchronous event fixtures retain this driver because converting their
     /// callers to async would cross the app and pane-lifecycle test scopes.
@@ -1205,7 +1203,10 @@ mod tests {
             app.freeze_session_saves(generation, outcome);
             assert_eq!(
                 app.save_session_for_exit(None).await.expect("frozen"),
-                SaveOutcome::Frozen(FrozenCheckpoint { generation, outcome })
+                SaveOutcome::Frozen(FrozenCheckpoint {
+                    generation,
+                    outcome
+                })
             );
             app.thaw_session_saves();
         }
@@ -1480,11 +1481,19 @@ mod tests {
 
         let generation = app.session_saver.exit.request(true).expect("held");
         for _ in 1..CHECKPOINT_MAX_FAILURES {
-            app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
+            app.finish_session_save(
+                exit_kind(generation),
+                SaveOperation::Replace(1),
+                disk_full(),
+            );
             assert!(!app.pane_exit_checkpoint_generation_settled(generation));
             assert!(app.session_saver.exit.retry_at().is_some());
         }
-        app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
+        app.finish_session_save(
+            exit_kind(generation),
+            SaveOperation::Replace(1),
+            disk_full(),
+        );
         assert!(app.pane_exit_checkpoint_generation_settled(generation));
         assert_eq!(app.request_pane_exit_checkpoint(), None);
         app.finish_session_save(SaveKind::Autosave, SaveOperation::Replace(1), Ok(()));
@@ -1530,9 +1539,10 @@ mod tests {
         app.finish_session_save(
             exit_kind(generation),
             SaveOperation::Replace(1),
-            Err(SaveError::BlockedOnBackup(
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
-            )),
+            Err(SaveError::BlockedOnBackup(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ))),
         );
 
         assert!(app.session_saves_blocked_on_backup());
@@ -1808,7 +1818,11 @@ mod tests {
         // Clear the earlier retry, so the next failure exposes its full delay.
         app.session_saver.autosave.clear();
         let generation = app.session_saver.exit.request(true).expect("held");
-        app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
+        app.finish_session_save(
+            exit_kind(generation),
+            SaveOperation::Replace(1),
+            disk_full(),
+        );
         assert_eq!(
             app.session_saver.exit.retry_at(),
             Some(app.clock.now + checkpoint_retry_delay(0))
@@ -1830,7 +1844,11 @@ mod tests {
     fn a_host_request_starts_at_once_during_a_pane_exit_retry() {
         let (mut app, _, _) = two_pane_app("host-expedites");
         let generation = app.session_saver.exit.request(true).expect("held");
-        app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
+        app.finish_session_save(
+            exit_kind(generation),
+            SaveOperation::Replace(1),
+            disk_full(),
+        );
         assert!(app.session_saver.exit.retry_at().is_some());
         app.request_host_shutdown_checkpoint();
         assert!(app.session_saver.save_in_flight());

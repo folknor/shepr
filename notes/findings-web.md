@@ -18,6 +18,12 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## WEB-020 - Opening a pane switches tabs without a last check
+
+fleet.js now checks the view once its first frame is verified. What remains: the
+callback in app.js gets only a boolean, so it cannot check that the verified view
+is still the current one right before it switches tabs.
+
 ## WEB-034 - A lost end of a phone recording shows only as a timeout
 
 Recording failures now carry their own codes. What remains: when the last answer
@@ -46,13 +52,6 @@ loss for Master orders only. There is no scenario for a name correction that
 turns an answer into or out of a decision word (it needs a simulated recording
 and a name reply in scripts/web/browser.cjs), nor for capture loss during a pane
 dictation or an approval.
-
-## WEB-100 - The declared origin accepts and refuses the wrong host labels
-
-`canonical_authority` in shepr-web/src/deploy.rs accepts host labels that start
-or end with a hyphen, and refuses a last label that starts with a digit even
-when it holds letters. Its comment describes a narrower rule about numeric
-labels. Found by reading, not observed.
 
 ## WEB-013 - Every socket creates a full fleet observer
 
@@ -108,16 +107,6 @@ labels. Found by reading, not observed.
 High confidence. main.rs Browser::receive removes type by mutating a Value. master.rs then deserializes a strict Input, but fleet.rs carries Value through command, input, link and names. A missing view means a host lookup, malformed modifier fields become false and a missing takeover flag becomes release. On output master.rs render serializes a complete event then removes action keys by spelling, fleet.rs run reads back its own serialized op to decide to discard the view, and poll alternates between a string and an object for draft.
 
 Use a web-only, tagged inbound enum with strict per-operation payloads and explicit host and pane destinations. Make outbound events typed projections, including optional rendered draft, routing evidence and causes. Build the limited action view directly from Action::description and the candidate policy. Keep the narrow API allowlist and do not expose private deployment output. Serialize once at the socket edge. In JS, dispatch by subsystem to a Master controller, a pane controller and a recording controller. app.js currently owns reconnect, read scheduling, receipt knowledge, transcript DOM, approval review, navigation, dictation and usage cards. Put DOM and scroll measurements at the edges of those controllers. Test message ordering using fake timers and a scripted transport, retaining scripts/web for actual rendering and device integration.
-
-## WEB-020 - A disabled button stands in for a verified frame
-
-**Hygiene hunt, web-chat.**
-
-- fleet.js uses take.disabled as evidence that the first verified frame has
-  arrived. displayText can defer rendering during selection, and opening
-  success, view.verified and select('fleet') are distinct steps. Use an
-  explicit opening state resolved by a matching text response, with a final
-  view identity check. Test selection and manual navigation during opening.
 
 ## WEB-027 - The phone shows machine labels meant for other clients
 
@@ -270,27 +259,6 @@ Language travels from a button's display text through a string comparison in mai
   default. Derive harness fields once, share the route and test a real
   in-process router response against the probe, including truncation,
   mismatch and the intentionally identity-only health semantics.
-
-## WEB-042 - A failed web deploy hides what went wrong
-
-**Hygiene hunt, web-chat.**
-
-- deploy discards every probe error and false result, sleeps 250 ms after
-  each attempt with 2 s probes, and times the whole restart plus loop at
-  30 s. A hanging systemctl and a stale build produce the same deadline
-  message. Spawn errors and main.rs bind errors lack unit or address
-  context. Keep stage, address, expected and observed safe build identities
-  and last failure classification. Inject restart, probe and time for
-  deterministic tests. A timed-out systemctl client does not prove the
-  manager canceled the job. Do not retry a restart as a probe.
-
-**Design hunt, web-chat.**
-
-*Deployment has a sound boundary with a small type opportunity*
-
-High confidence. shepr-web/src/deploy.rs is the web service restart and matching-build probe. Master deployment requests travel through the limited Master adapter. These are different operations and should remain separate. Declaration::read distinguishes a missing file from invalid setup, parse validates a fixed loopback listener, and matching uses the shared build comparison. The health check and authenticated browser routes have different jobs.
-
-Declaration stores validated origin as String, reparses authority with split_once on every accepts call and infers the deployment mode again from optional owner. main.rs asset and upgrade choose the origin-check policy with false and true. Deserialize a raw declaration into a local or proxied browser policy with stored authority and required login for the latter. Give it named checks for asset and upgrade. This is a small improvement because parse is already a single private construction path. More useful operationally, deploy currently discards every probe error, wrong HTTP response and mismatched build until the same deadline explanation. Preserve the last typed observation for the final diagnostic while keeping the bounded restart and retry behaviour. No service changes are needed to make that distinction.
 
 ## WEB-044 - The web service keeps no structured log
 

@@ -7,7 +7,8 @@ use crate::{
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 pub(super) use shepr_client::usage::master_accounts;
 use shepr_client::usage::{
-    Account, CODEX_RESETS_URL, Standing, explanation, limit, report, login_problem, reply_age, reset_notice,
+    Account, CODEX_RESETS_URL, Standing, explanation, limit, login_problem, reply_age, report,
+    reset_notice,
 };
 use shepr_layout::Style;
 use shepr_protocol::{
@@ -30,7 +31,10 @@ fn notice(a: &Account) -> Option<(&'static str, bool)> {
         if a.reading.missing_percent_reason().is_some() {
             return Some(("No limits", false));
         }
-        return a.hosts.iter().any(|(_, h)| *h != Health::Current)
+        return a
+            .hosts
+            .iter()
+            .any(|(_, h)| *h != Health::Current)
             .then_some(("Check host", false));
     }
     let status = report(health);
@@ -55,7 +59,11 @@ fn reset_banner(reset: CodexReset, style: Style, id: &'static str) -> impl IntoE
                 .child(div().font_weight(FontWeight::BOLD).child(title))
                 .child(div().text_color(rgb(style.working)).child(when)),
         )
-        .child(muted(style).underline().child(shepr_client::usage::RESET_SOURCE))
+        .child(
+            muted(style)
+                .underline()
+                .child(shepr_client::usage::RESET_SOURCE),
+        )
         .on_click(|_, _, cx| cx.open_url(CODEX_RESETS_URL))
 }
 
@@ -91,7 +99,9 @@ fn details(a: &Account, style: Style, reset: Option<CodexReset>) -> Div {
         body = body.child(muted(style).text_right().child("Left    Resets in"));
     }
     for (index, w) in sample.windows.iter().enumerate() {
-        let shepr_client::usage::Limit { name, left, reset, .. } = limit(sample, index);
+        let shepr_client::usage::Limit {
+            name, left, reset, ..
+        } = limit(sample, index);
         let color = if shepr_protocol::usage::low(left) {
             style.blocked
         } else if left.is_none() {

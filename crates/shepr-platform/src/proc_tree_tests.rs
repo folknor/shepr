@@ -324,10 +324,8 @@ fn foreground_members_observe_new_children_without_a_snapshot_cache() {
 #[test]
 fn proc_stat_parsing_keeps_group_leader_inputs_live() {
     assert_eq!(
-        ProcStat::parse(
-            "123 (name with ) paren) S 1 456 789 0 456 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
-        )
-        .and_then(live_process_fields),
+        ProcStat::parse("123 (name with ) paren) S 1 456 789 0 456 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+            .and_then(live_process_fields),
         Some((
             process_group_id(456),
             ProcGroupMember {
@@ -375,13 +373,14 @@ fn flat_process_facts_reject_reuse_or_changed_comm_during_argv_read() {
     let before = stat_record(201, 'S', 200, 100, 200);
     let (group, member) = live_process_fields(before.clone()).expect("live");
     let read = |after| {
-        member.clone().facts_from(
-            group,
-            |_| Some(vec!["codex".into()]),
-            |_| Some(after),
-        )
+        member
+            .clone()
+            .facts_from(group, |_| Some(vec!["codex".into()]), |_| Some(after))
     };
-    assert_eq!(read(before.clone()).expect("stable").instance, member.instance);
+    assert_eq!(
+        read(before.clone()).expect("stable").instance,
+        member.instance
+    );
     let mut reused = before.clone();
     reused.start_ticks += 1;
     assert_eq!(read(reused), None);

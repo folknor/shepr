@@ -5,7 +5,9 @@
 use shepr_agent::{
     AGENT_EXECUTABLE_SUFFIXES, Agent, normalized_agent_lookup_name, parse_agent_label,
 };
-use shepr_platform::{ForegroundJob, ForegroundProcess, Pid, ProcessInstance, is_shell_process_name};
+use shepr_platform::{
+    ForegroundJob, ForegroundProcess, Pid, ProcessInstance, is_shell_process_name,
+};
 use std::cmp::Reverse;
 
 /// Recognize only the supplied snapshot. Never use this flat view to

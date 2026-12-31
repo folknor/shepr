@@ -4344,7 +4344,11 @@ fn search_drops_matches_when_the_screen_is_replaced_between_chunks() {
     assert!(live.complete);
     assert_eq!(live.matches.len(), 1);
 
-    for bytes in [b"\x1b[?1049h".as_slice(), b"\x1b[?1049h\x1b[?1049l", b"\x1bc"] {
+    for bytes in [
+        b"\x1b[?1049h".as_slice(),
+        b"\x1b[?1049h\x1b[?1049l",
+        b"\x1bc",
+    ] {
         let stale = scan(bytes);
         assert!(!stale.complete);
         assert!(stale.matches.is_empty());

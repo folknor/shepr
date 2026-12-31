@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shepr_agent::Agent;
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
-use shepr_api::schema::drive::LaunchProfile;
+use shepr_api::schema::drive::{LaunchProfile, valid_prompt};
 use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveObservation, DrivePrompt, DriveStart, DriveStatus,
     ResponseResult,
@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use super::App;
-use crate::limits::{DRIVE_IO, DRIVE_PROMPT_BYTES};
+use crate::limits::DRIVE_IO;
 
 mod record;
 use record::{Record, View};
@@ -37,16 +37,6 @@ pub(super) struct Sessions(HashMap<PaneId, Record>);
 struct Prompt {
     id: String,
     expected: Option<String>,
-}
-
-/// Whether `text` can be sent to an agent. Master asks before it shows a
-/// proposal, so nothing is approved that the send would refuse.
-pub(super) fn valid_prompt(text: &str) -> bool {
-    !text.trim().is_empty()
-        && text.len() <= DRIVE_PROMPT_BYTES
-        && !text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
 impl Prompt {

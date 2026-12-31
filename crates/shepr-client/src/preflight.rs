@@ -9,8 +9,9 @@ use std::io;
 /// Checks deterministic SSH connector setup before startup preflight can prompt for
 /// authentication or offer to stop the local server. `MachineSshConnector` keeps transient
 /// setup failures retryable; only its launch-fatal classification refuses this launch.
-/// Windows can attach with these connectors directly. The TUI discards them
-/// before prompting, then attaches with the probes retained by SSH preflight.
+/// A window attaches with these connectors directly. The TUI first lends the
+/// same ones to the prompt pass, which leaves in them the transport and the
+/// executable it verified.
 pub fn admitted_connectors(
     config: &shepr_config::ValidatedClientConfig,
 ) -> io::Result<Vec<shepr_remote::MachineSshConnector>> {

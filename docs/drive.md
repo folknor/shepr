@@ -35,7 +35,8 @@ and rejects unknown fields.
 The result includes the chosen profile, model, effort and sandbox. Claude
 takes model and effort. When supplied, these settings must be nonempty
 and contain no whitespace, control characters or leading dash. Only Codex
-accepts a sandbox. It must be `read-only` (the default), `workspace-write` or `danger-full-access`.
+accepts a sandbox. It must be `read-only` (the default), `workspace-write`
+or `danger-full-access`.
 Profiled Codex launches set approval to `never`, request detailed reasoning
 summaries and enable workspace network access for `workspace-write`.
 Interactive Codex still reads its own rules and config.
@@ -72,8 +73,10 @@ resend on that basis. Manual and restored Codex sessions have no offer.
 A start opens a new workspace. Give one project name. Drive resolves it
 on the target with `$HOME/Programs/PROJECT` as fallback. Normal symlinks
 work. There is no checkout or sync. Prompts take up to 4096
-UTF-8 bytes and may contain tabs and newlines. Use `--` before a prompt
-beginning with a dash. Public CLI arguments can appear in process listings.
+UTF-8 bytes and may contain tabs and newlines, but no other control
+characters. The command refuses any other prompt, or an empty one,
+before it contacts a host. Use `--` before a prompt beginning with a dash.
+Public CLI arguments can appear in process listings.
 Master pipes a private JSON argument vector to the sibling CLI on stdin.
 The remote receiver accepts only local operations. The
 target interactive Claude process still carries its tagged first prompt

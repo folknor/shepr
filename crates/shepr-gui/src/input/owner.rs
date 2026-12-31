@@ -68,6 +68,12 @@ impl Owner {
         !matches!(self, Self::Pane | Self::Master | Self::Runs)
     }
 
+    /// Whether the window has drawn something of its own over the chat or the
+    /// panes. A shell panel is part of the pane surface, so it does not count.
+    pub(crate) fn covers(self) -> bool {
+        self.modal() && self != Self::Panel
+    }
+
     fn interrupts_jump(self, composing: bool) -> bool {
         self.modal() || composing
     }
@@ -152,7 +158,8 @@ mod tests {
             layers.popup = true;
             let popup = layers.owner();
             assert_eq!(popup, Owner::Popup);
-            assert!(popup.modal());
+            assert!(popup.modal() && popup.covers());
+            assert!(!before.covers());
             assert_eq!(popup.text_target(), None);
             for event in [&middle, &commit, &paste] {
                 assert!(!popup.host_input(event));
@@ -172,7 +179,13 @@ mod tests {
         for (mut layers, target) in [
             (Layers::default(), TextTarget::Host),
             (chat, TextTarget::Master),
-            (Layers { commands: true, ..chat }, TextTarget::Commands),
+            (
+                Layers {
+                    commands: true,
+                    ..chat
+                },
+                TextTarget::Commands,
+            ),
         ] {
             assert_eq!(layers.owner().text_target(), Some(target));
             assert!(layers.owner().interrupts_jump(true));

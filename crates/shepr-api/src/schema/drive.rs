@@ -32,6 +32,17 @@ pub struct DrivePrompt {
     pub text: String,
 }
 
+/// Whether `text` can be sent to an agent, as a first prompt or a follow-up.
+/// The CLI asks before it contacts a host and Master before it shows a
+/// proposal. The server asks again for every send, whoever the caller was.
+pub fn valid_prompt(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= crate::MAX_DRIVE_PROMPT_BYTES
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
 /// Claude Stop hook or Codex turn completion notification.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,6 +186,17 @@ impl LaunchProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_are_limited_in_utf8_bytes_and_literal_controls() {
+        let full = "\u{f8}".repeat(crate::MAX_DRIVE_PROMPT_BYTES / 2);
+        assert!(valid_prompt(&full));
+        assert!(!valid_prompt(&(full + "a")));
+        assert!(valid_prompt("a\n\tb"));
+        for refused in ["", " \t", "a\rb", "a\u{1b}b", "a\u{85}b"] {
+            assert!(!valid_prompt(refused), "{refused:?}");
+        }
+    }
 
     #[test]
     fn reviewed_profile_rejects_unknown_fields() {

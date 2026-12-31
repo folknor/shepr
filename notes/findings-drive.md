@@ -285,18 +285,6 @@ Two budgets deserve explicit treatment. shepr-launch/src/limits.rs allows a 60-s
 
 - drive_command, drive::parse, API/schema/drive.rs DriveAgent and server/app/master/process.rs args separately name the agents and select defaults. The hidden master command is literal in the CLI and sibling caller while receive has a shared invocation constant. Master reconstructs argv and inserts -- by counting the final three start positionals. The SSH hop already carries typed Action. Use one typed private request from the sibling through the target, leaving clap at the public edge. Exclude nested receive and fleet forwarding by construction. Test leading dashes, profile JSON, unknown agents, invalid waits and extra fields. The receiver currently accepts zero seconds and clamps excessive seconds via Action::budget while clap refuses both. Help spells 1-300 independently of DRIVE_WAIT_SECONDS and the 30-second default lives in spec.rs.
 
-## DRV-051 - Private stdin envelopes have no size or time limit
-
-**Hygiene hunt, drive-api.**
-
-- cli.rs MasterDrive and cli/drive.rs Receive both deserialize stdin to EOF with no size or time limit. Public prompt size is only enforced in the server after routing and catalog work. A broken pipe producer can keep the receiver waiting or allocate an arbitrarily large argument vector. Bound the private envelope before decoding, reject invalid prompt bytes before routing as well as at the socket and test a never-closed pipe and oversized input. Preserve MasterDrive's deliberate suppression of argument-bearing parser errors.
-
-## DRV-052 - Status loses summary errors and compares two hosts' clocks
-
-**Hygiene hunt, drive-api.**
-
-- In src/cli/status.rs print_full_status the JSON branch drops summary errors via Result::ok while text has the error available. A null summary can mean ineligible build, absent server or failure. render_machines says none configured even when validated config filtered all outbound machines or removed the local entry. Render availability separately from configuration and add an optional summary failure category. Test these states with existing JSON compatibility fixtures. machine_line computes remote uptime from the caller's SystemTime and remote boot wall time. A fast remote clock suppresses uptime and a slow one inflates it. Report remote-sampled elapsed time or qualify it as approximate. The future-boot unit test covers only one direction.
-
 ## DRV-053 - Server presence and counts have several representations
 
 **Hygiene hunt, drive-api.**
@@ -342,16 +330,6 @@ Put conversion from Pong to an answering state and ServerIdentity in shepr-api. 
 **Hygiene hunt, drive-api.**
 
 - src/preflight.rs confirm writes the question with a panicking macro before checking flush, maps read errors to a silent no and read_answer_line grows a Vec until newline or EOF. Keeping the server on uncertainty is right. Bound storage while draining just the first line, distinguish IO failure from refusal and test interrupted input, a long line and preserved type-ahead. stdin and stderr being terminals does not establish a common controlling terminal for SSH. Treat an unavailable prompt as an explicit outcome. src/main.rs random_nested_message also samples kernel entropy for presentation with fallback index zero. This is harmless ambient policy at the edge. Pass the selection to the formatter for deterministic tests if retained.
-
-## DRV-058 - Offline detect explain is resolved twice and reads without a bound
-
-**Hygiene hunt, drive-api.**
-
-- src/cli.rs run intercepts every file-based detect explain before resolving paths. The only call to src/cli/detect.rs run_detect_command is the later catch-all, so its ExplainSource::File arm is unreachable through current dispatch. Split local and socket command types at parse time. Keep the test that offline explanation needs no runtime. explain_file reads a whole arbitrary file into a String before decoding. Bound it against a documented capture size and test too-large and incomplete inputs. Both it and server/app/api/detect.rs manually reconstruct DetectionInput from capture evidence. Give DetectionCapture one conversion and test stored/live screen evaluation equivalence, keeping live ownership and gate annotations separate.
-
-**Design hunt, drive-api.**
-
-- **Detection, high confidence.** src/cli/spec.rs manifest_label evaluates an empty screen to get an agent, checks bundled_manifest_source and returns a String. src/cli/detect.rs explain_file resolves it again through explain_for_label. Expose the bundled-agent resolver in shepr-detect/src/manifest.rs and carry the typed choice to explain_with_input. Both explain_file and server/app/api/detect.rs handle_detect_explain assemble DetectionInput from the same three DetectionCapture fields. Put that projection on the capture. In api/schema/detection.rs replace the sequence of with_pane_decision, with_detector_gate and with_last_unapplied_hook_report with one optional live decision beside the screen verdict. Calling with_pane_decision twice today overwrites the screen verdict with the first effective state. I found no double call. Retain the separate effective state and fresh evidence.
 
 ## DRV-059 - Narrow hook vocabularies need a round-trip check
 

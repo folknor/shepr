@@ -134,15 +134,16 @@ fn dispatch(first: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<
     } else if first == "tree" {
         super::tree::command(args)?
     } else {
-        return Err(io::Error::other("expected shepr-gui layout, shot, tree or meters"));
+        return Err(io::Error::other(
+            "expected shepr-gui layout, shot, tree or meters",
+        ));
     };
     Ok(text.into_bytes())
 }
 
 fn path_line(path: std::path::PathBuf) -> Vec<u8> {
     let mut bytes = path.into_os_string().into_encoded_bytes();
-    bytes.push(b'
-');
+    bytes.push(b'\n');
     bytes
 }
 
@@ -173,17 +174,21 @@ pub(crate) fn cli() -> Option<std::process::ExitCode> {
     let master = first == "layout" && matches!(args.as_slice(), [name] if name == "master");
     let mut result = dispatch(&first, &args);
     let raw = first == "layout" && matches!(args.as_slice(), [name] if name == "default");
-    if !raw && let Ok(bytes) = &mut result && !bytes.ends_with(b"
-") {
-        bytes.push(b'
-');
+    if !raw
+        && let Ok(bytes) = &mut result
+        && !bytes.ends_with(b"\n")
+    {
+        bytes.push(b'\n');
     }
     // stdout-handoff-ok: the standalone command owns stdout.
-    Some(if emit(result, master, io::stdout().lock(), io::stderr().lock()).is_ok() {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    })
+    // stderr-relay-ok: and stderr, for its own error, before any window runs.
+    Some(
+        if emit(result, master, io::stdout().lock(), io::stderr().lock()).is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        },
+    )
 }
 
 fn edit(source: &str, edits: Vec<Edit>) -> io::Result<String> {
@@ -263,10 +268,12 @@ mod tests {
     #[test]
     fn master_input_checks_past_the_limit() {
         let mut input = serde_json::to_vec(&LayoutTool::Inspect).expect("request");
-        input.resize(shepr_layout::limits::EDIT_BYTES as usize, b' ');
+        let limit = usize::try_from(shepr_layout::limits::EDIT_BYTES).expect("limit");
+        input.resize(limit, b' ');
         assert!(read_tool(input.as_slice()).is_ok());
         input.push(b'x');
-        assert_eq!(read_tool(input.as_slice()).err().expect("overflow").to_string(), "Layout request too large");
+        let error = read_tool(input.as_slice()).expect_err("overflow");
+        assert_eq!(error.to_string(), "Layout request too large");
     }
 
     #[test]

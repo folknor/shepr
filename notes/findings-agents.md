@@ -246,30 +246,6 @@ missing NVML symbol from too many rows. `crates/shepr-gui/src/meters.rs` and
 
 - **Conservative cleanup can silently accumulate artifacts.** platform/owned_runtime.rs sweep skips unreadable parents, entries, markers and ambiguous owners, including when process_identity.rs cannot establish namespace continuity. Keeping an unproven entry is correct. Return counts by skip reason and rate-limit persistent IO failures so an unusable runtime root is distinguishable from live owners. Test repeated unreadable markers and recovery. Keep these artifacts in their shepr-owned runtime branches. I found no justification to sweep unrelated ignored directories or move scratch into another tool's tree.
 
-## AGT-065 - Two callers choose which foreground job names the agent
-
-**Design hunt, agents-host.**
-
-*One probe should choose the process and retain its identity. High confidence on the split, medium on races*
-
-Three sites know the leader wins. shepr-detect/src/lib.rs select_agent_process_in_job ranks a complete job. shepr-mux/src/pane/process_probe.rs probe_foreground_process_from_jobs and shepr-server/src/app/usage.rs scan independently decide that recognizing the leader alone suffices to skip a complete job. They agree today. Changing the ranking to prefer stronger evidence from a sibling would leave both fast paths behind. The usage reader's subsequent checks of the shell, provider, environment and fresh process facts are separate and worth keeping.
-
-The platform already has ProcessInstance in proc_environ.rs. ForegroundProcess and ProcGroupMember in proc_tree.rs split it back into pid and start_ticks. Stat, cmdline and then relative path resolution can see different occupants of a pid. In particular shepr-detect/src/lib.rs resolved_agent_from_path_token interprets a bare Pid by building a Linux /proc path itself. The start time on the returned selection describes the initial stat only. A process can also exec without changing incarnation.
-
-Move the leader shortcut and fallback behind a blocking shepr-detect probe with a lazy job supplier. Return the selected process facts and job context even when selection fails, so mux can still distinguish shell, other job and unavailable. Keep the held background lookup conditional. Move cwd-relative resolution into platform and pass ProcessInstance. Use a stable proc directory handle or check incarnation around reads where the evidence matters. Preserve usage's fresh recognition after the read. This also gives the process recognizer a natural module separate from screen detection and the crate root.
-
-**Design hunt, panes-persist.**
-
-*Share the foreground selection rule, preserve stricter evidence for actions*
-
-High confidence. shepr-mux/pane/process_probe.rs::probe_foreground_process and probe_foreground_process_from_jobs try the foreground group leader first and fall through to a full foreground job if that leader identifies no agent. shepr-server/app/usage.rs::scan independently makes exactly that choice. Both call shepr-detect/lib.rs::select_agent_process_in_job, which only decides within one job. The paths agree today. Changing the fallback at one site can attribute usage to a different agent from the detector.
-
-Move the lazy two-job selection into shepr-detect, returning selected process facts and the job evidence even when unidentified. Keep background incarnation checks in the detector and environment reads and freshness checks in usage. server/pane_input.rs::foreground_agent uses leader-only evidence for interruption and dictation. Preserve that narrower policy explicitly. The post-read process checks are valuable rechecks.
-
-**Design hunt, usage.**
-
-- app/usage.rs scan and shepr-mux/src/pane/process_probe.rs probe_foreground_process_from_jobs independently choose the recognized leader first and fall back to the shell foreground job. Both already delegate within-job selection to shepr_detect::select_agent_process_in_job. Move the lazy choice between jobs into shepr-detect too, returning the selected process and enough job evidence for mux. Preserve usage's fresh incarnation and environment checks before accepting evidence. Those are necessary rechecks. service_usage currently walks all workspaces and builds a hint map even before checking whether tracking exists, and send_sources clones and sorts discovered paths each pass. Consider invalidating discovery inputs on hint and runtime changes. I did not measure event-loop cost.
-
 ## AGT-067 - Detection verdicts lose their type on the way to arbitration
 
 **Design hunt, agents-host.**

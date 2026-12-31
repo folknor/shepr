@@ -198,12 +198,7 @@ impl Desktop {
         self.context_destination().is_some() || !self.menus.popup.local.is_empty()
     }
 
-    pub(super) fn popup_key(
-        &mut self,
-        k: &Keystroke,
-        kind: Kind,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub(super) fn popup_key(&mut self, k: &Keystroke, kind: Kind, cx: &mut Context<'_, Self>) {
         if kind == Kind::Release {
             return;
         }

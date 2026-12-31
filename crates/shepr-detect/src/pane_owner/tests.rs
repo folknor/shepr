@@ -122,7 +122,10 @@ fn held_mapping_precedes_leader_and_partial_scans_require_proof() {
     e.held = Some(agent(2, Agent::Claude));
     e.lines.partial = true;
     assert_eq!(winner(&e), agent(2, Agent::Claude));
-    assert_eq!(e.foreground_candidate().map(|c| c.identity), Some(winner(&e)));
+    assert_eq!(
+        e.foreground_candidate().map(|c| c.identity),
+        Some(winner(&e))
+    );
     e.lines.members.remove(&pid(3));
     e.held = None;
     assert_eq!(e.resolve().owner, Owner::Undecided);

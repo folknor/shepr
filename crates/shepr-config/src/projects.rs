@@ -256,8 +256,8 @@ impl Catalog {
         for p in self.entries.values_mut() {
             if let Some(path) = p.path.as_ref().filter(|_| p.present == Some(true)) {
                 if known {
-                    p.profiles = local_profiles(path)
-                        .and_then(|local| additions(&self.profiles, local));
+                    p.profiles =
+                        local_profiles(path).and_then(|local| additions(&self.profiles, local));
                 }
                 p.programs = programs(path, home);
             }

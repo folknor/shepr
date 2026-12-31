@@ -35,9 +35,11 @@ pub(crate) struct Prepared {
     local_mismatch_guidance: Arc<str>,
 }
 impl Prepared {
+    /// The connectors are the fleet of this launch. The machines the shell
+    /// lists come from them, so no entry can name another target than the one
+    /// its supervisor connects to.
     pub(crate) fn connect<T>(
         paths: &shepr_paths::AppPaths,
-        machines: &[shepr_config::MachineConfig],
         connectors: Vec<shepr_remote::MachineSshConnector>,
         presentation: Presentation,
         geometry: impl FnOnce() -> std::io::Result<(
@@ -53,19 +55,10 @@ impl Prepared {
         crate::logging::startup();
         shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Started, path = %socket_path.display(), "connecting to server");
 
-        // Both hosts also supply their shell configuration. Reject a stale
-        // fleet even when its labels still match the current configuration.
-        let admitted: Vec<_> = connectors
+        let machines: Vec<_> = connectors
             .iter()
             .map(|connector| connector.machine().clone())
             .collect();
-        if admitted.as_slice() != machines {
-            return Err(endpoint_setup_launch_error(&std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "preflight connectors do not match configured machines",
-            )));
-        }
-        let machines = admitted;
         let local_failure_policy = match presentation {
             Presentation::Surface { .. } => endpoint::LocalFailurePolicy::for_machines(&machines),
             Presentation::Observer => endpoint::LocalFailurePolicy::Reconnect,
@@ -295,37 +288,4 @@ enum LocalLaunchState {
     /// starts its first attempt at once.
     Unreached,
     Failed(shepr_launch::EndpointFailure),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unchanged_labels_do_not_admit_swapped_targets() {
-        let scratch = shepr_test_support::ScratchDir::new("attach-targets");
-        // Missing runtime setup stays retryable, so only the mismatch can refuse launch.
-        let root = scratch.socket_root().join("missing");
-        let paths = shepr_paths::AppPaths::rooted_at(&root, None, None).expect("scratch paths");
-        let machine = |label: &str, target: &str| shepr_config::MachineConfig {
-            label: shepr_config::MachineLabel::parse(label).expect("label"),
-            ssh: shepr_config::SshTarget::parse(target).expect("target"),
-            palette: shepr_config::DEFAULT_LOCAL_HUE,
-        };
-        let connectors = endpoint::EndpointSupervisors::fresh_connectors(
-            &paths,
-            &[machine("a", "first"), machine("b", "second")],
-        );
-        let result = Prepared::connect::<()>(
-            &paths,
-            &[machine("a", "second"), machine("b", "first")],
-            connectors,
-            Presentation::Observer,
-            || panic!("mismatch must fail before geometry"),
-        );
-        let Err(error) = result else {
-            panic!("swapped targets were accepted");
-        };
-        assert!(error.to_string().contains("do not match configured machines"));
-    }
 }

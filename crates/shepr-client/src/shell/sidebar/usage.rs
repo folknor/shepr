@@ -11,10 +11,11 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
 };
-#[cfg(test)]
-use shepr_protocol::usage::CodexReset;
 
-use crate::usage::{Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, login_problem, merge, reset_text};
+use crate::usage::{
+    Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, login_problem, merge,
+    reset_text,
+};
 
 pub(super) struct Panel {
     area: Rect,
@@ -287,7 +288,7 @@ mod tests {
     use super::*;
     use crate::endpoint::ClientEndpointId;
     use crate::shell::tests::{frame_rows, state_with_remote};
-    use shepr_protocol::usage::{Health, Provider, Reading, Scope, Window};
+    use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
 
     fn sample(id: u8, at: u64) -> Reading {
         Reading {
@@ -380,7 +381,10 @@ mod tests {
             (Some(0), "Banked reset still pending", "Banked pending"),
             (Some(90), "Banked reset in 1h 30m", "Banked in 1h 30m"),
         ] {
-            let reset = CodexReset { banked: true, minutes };
+            let reset = CodexReset {
+                banked: true,
+                minutes,
+            };
             assert_eq!(reset_text(reset, Some(30)).1, wide);
             assert_eq!(reset_text(reset, Some(19)).1, narrow);
         }
@@ -424,7 +428,12 @@ mod tests {
     #[test]
     fn low_figures_use_the_shared_boundary() {
         let mut reading = sample(1, 500);
-        for (left, tone) in [(Some(9), Tone::Bad), (Some(10), Tone::Bad), (Some(11), Tone::Good), (None, Tone::Muted)] {
+        for (left, tone) in [
+            (Some(9), Tone::Bad),
+            (Some(10), Tone::Bad),
+            (Some(11), Tone::Good),
+            (None, Tone::Muted),
+        ] {
             reading.windows[0].remaining_percent = left;
             let accounts = merge([("desk", std::slice::from_ref(&reading))].into_iter());
             assert!(plan(&accounts, 24, 2)[1].tone == tone);

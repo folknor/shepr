@@ -65,7 +65,9 @@ impl Declaration {
                 d.owner.is_none(),
                 "local development origin takes no proxy identity"
             );
-            Browser::Local { authority: local.to_owned() }
+            Browser::Local {
+                authority: local.to_owned(),
+            }
         } else {
             let authority = d.origin.strip_prefix("https://").unwrap_or_default();
             ensure!(
@@ -86,7 +88,10 @@ impl Declaration {
                 login,
             }
         };
-        Ok(Self { listen: d.listen, browser })
+        Ok(Self {
+            listen: d.listen,
+            browser,
+        })
     }
 
     pub(crate) fn read(path: &Path) -> Result<Option<Self>> {
@@ -127,22 +132,24 @@ impl Declaration {
             Browser::Local { authority } => format!("http://{authority}"),
             Browser::Proxy { authority, .. } => format!("https://{authority}"),
         };
-        self.accepts_asset(headers)
-            && headers.get("origin").is_some_and(|v| v == origin.as_str())
+        self.accepts_asset(headers) && headers.get("origin").is_some_and(|v| v == origin.as_str())
     }
 
     pub(crate) async fn deploy(&self) -> Result<()> {
         deploy_with(self.listen, restart(), probe, sleep, limits::DEPLOY)
             .await
-            .with_context(|| format!("deploy shepr-web.service at {}, expected build {BUILD_ID}", self.listen))
+            .with_context(|| {
+                format!(
+                    "deploy shepr-web.service at {}, expected build {BUILD_ID}",
+                    self.listen
+                )
+            })
     }
 }
 
 async fn restart() -> Result<()> {
-    let mut restart = tokio::process::Command::from(shepr_platform::child_command(
-        "systemctl",
-        Path::new("/"),
-    ));
+    let mut restart =
+        tokio::process::Command::from(shepr_platform::child_command("systemctl", Path::new("/")));
     let status = restart
         // The cowbell hook can run without a login environment.
         .env(
@@ -178,10 +185,13 @@ async fn deploy_with(
             });
             wait(limits::RETRY).await;
         }
-    }).await;
+    })
+    .await;
     match result {
         Ok(result) => result,
-        Err(_) if restarting => anyhow::bail!("systemctl restart timed out, manager job may still run"),
+        Err(_) if restarting => {
+            anyhow::bail!("systemctl restart timed out, manager job may still run")
+        }
         Err(_) => Err(last.unwrap_or_else(|| anyhow::anyhow!("first probe unfinished")))
             .context("health deadline passed, last failure"),
     }
@@ -209,7 +219,9 @@ fn canonical_authority(authority: &str) -> bool {
         .next()
         .is_some_and(|label| {
             !label.bytes().all(|b| b.is_ascii_digit())
-                && !label.strip_prefix("0x").is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && !label
+                    .strip_prefix("0x")
+                    .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
         })
         && port.is_none_or(|port| {
             port.parse::<u16>()
@@ -226,23 +238,25 @@ async fn probe(address: SocketAddr) -> Result<()> {
         )
         .await?;
     let mut reply = Vec::new();
-    stream
-        .take(limits::REPLY)
-        .read_to_end(&mut reply)
-        .await?;
+    stream.take(limits::REPLY).read_to_end(&mut reply).await?;
     matching(std::str::from_utf8(&reply).context("invalid health encoding")?)
 }
 
 fn matching(reply: &str) -> Result<()> {
-    let (headers, body) = reply.split_once("\r\n\r\n").context("incomplete health response")?;
-    let status = headers.strip_prefix("HTTP/1.1 ")
+    let (headers, body) = reply
+        .split_once("\r\n\r\n")
+        .context("incomplete health response")?;
+    let status = headers
+        .strip_prefix("HTTP/1.1 ")
         .and_then(|line| line.split_once(' '))
         .map(|(code, _)| code)
         .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
         .context("invalid health status")?;
     ensure!(status == "200", "health HTTP {status}");
     // Only the protocol parser can admit response data to diagnostics.
-    let observed = body.parse::<BuildIdentity>().context("invalid health build")?;
+    let observed = body
+        .parse::<BuildIdentity>()
+        .context("invalid health build")?;
     ensure!(observed.is_this_build(), "observed build {observed}");
     Ok(())
 }
@@ -376,8 +390,14 @@ mod tests {
         use std::{future::pending, time::Duration};
         let address = "127.0.0.1:8888".parse()?;
         let error = deploy_with(
-            address, pending(), |_| async { panic!("early probe") }, sleep, Duration::ZERO,
-        ).await.expect_err("restart deadline");
+            address,
+            pending(),
+            |_| async { panic!("early probe") },
+            sleep,
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("restart deadline");
         assert!(error.to_string().contains("restart timed out"));
 
         let mut attempts = 0;
@@ -402,7 +422,9 @@ mod tests {
                 }
             },
             Duration::ZERO,
-        ).await.expect_err("health deadline");
+        )
+        .await
+        .expect_err("health deadline");
         assert!(attempts >= 2);
         assert!(format!("{error:#}").contains("HTTP 503"));
         Ok(())
@@ -410,7 +432,7 @@ mod tests {
 
     #[test]
     fn probe_requires_success_and_exact_build() {
-        let reply = format!("HTTP/1.1 200 OK\r\n\r\n{}", BUILD_ID);
+        let reply = format!("HTTP/1.1 200 OK\r\n\r\n{BUILD_ID}");
         assert!(matching(&reply).is_ok());
         assert!(matching(&reply.replacen("200", "503", 1)).is_err());
         let stale = if BUILD_ID == "0000000000000000" {

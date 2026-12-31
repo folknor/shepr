@@ -18,6 +18,13 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
+## USE-043 - The reset announcement hides why there is none
+
+Reset wording and warning counts now have one owner. What remains: the tracker in
+shepr-usage/src/codex_resets.rs answers nothing for no announcement, a failed
+fetch and no result yet alike, and the wire still says banked or optional minutes
+instead of a typed state.
+
 ## USE-026 - Usage worker failures lack direct tests
 
 The end of the scheduler and failed starts are now reported. What remains:
@@ -297,84 +304,6 @@ Shrink the worker's public output with this change. model.rs Plan, ClaudeLimit.i
   updates can evict one window of another token. Name the actual budget and test eviction. The
   cloned cache is supplied by master/mod.rs master_request, which silently creates an unobserved
   default cache if usage is absent. Make a disabled sink explicit.
-
-## USE-041 - What counts as low is decided in four places
-
-**Hygiene hunt, usage.**
-
-- The low rule has four owners. client limits.rs USAGE_LOW_PERCENT is used by Figure::low, GUI
-  usage.rs details tests <= 10 directly, web assets/app.js showUsage tests <= 10, and server
-  app/master/readings.rs warning tests <= 10. docs/web.md and docs/drive.md also specify ten.
-  They agree today. Put the inclusive predicate on a checked percentage below the server and
-  clients, send a low flag to JS and check 9, 10, 11 and unknown in every adapter and the docs.
-  The current GUI detail uses the idle color for unknown while summary and TUI mute it and the
-  phone omits the bar.
-
-**Hygiene hunt, window.**
-
-- **Account thresholds and names have two sources.** usage.rs details uses p <= 10, summary calls Figure::low in shepr-client/usage/summary.rs backed by USAGE_LOW_PERCENT. shepr-web/src/assets/app.js and docs/web.md repeat 10. reset_banner prints codex-resets.com beside the shared CODEX_RESETS_URL, shepr-client/shell/sidebar/usage.rs has `SOURCE` and the web HTML has both. notice and explanation translate Health again alongside login_problem and Health::message. Keep common threshold, reset attribution and health semantics in the usage projection, allow short and long variants, and fixture-check web and docs at 9, 10, 11 and unknown. Existing code agrees on the threshold.
-
-**Hygiene hunt, web-chat.**
-
-- usage.rs correctly reuses shepr-client usage::limit, reply_age and
-  reset_notice and excludes raw identity. But app.js showUsage interprets
-  '?' and 'due' display text as protocol states. It repeats <= 10 from
-  shepr-gui usage.rs details and shepr-client limits.rs USAGE_LOW_PERCENT
-  used by usage/summary.rs Figure::low. shepr-server app/master/readings.rs
-  also uses 10 for low readings. docs/web.md promises that threshold.
-  Return typed reset state and low from the shared usage owner. Decide
-  explicitly if Master advice tracks the same threshold. Test null, 0,
-  10, 11 and elapsed readings across clients.
-
-**Design hunt, usage.**
-
-*Who calls a budget low?*
-
-All four answers are <= 10 today. shepr-client/src/usage/summary.rs Figure::low uses client limits.rs USAGE_LOW_PERCENT for the TUI line and GPUI summary. shepr-gui/src/usage.rs details, shepr-web/src/assets/app.js showUsage and shepr-server/src/app/master/readings.rs warning hardcode 10. Put is_low on the bounded remaining percentage in a production layer shared by protocol, client and server. Send the result with browser rows. The Master decision to warn only for a current host on a matching Start remains server policy. Test 0, 10, 11 and unknown once.
-
-**Design hunt, web-chat.**
-
-*Account details still repeat two policy choices*
-
-High confidence. shepr-web/src/usage.rs account and shepr-gui/src/usage.rs details independently hide windows unless Health::Current, add missing_percent_reason, and call limit and reply_age. shepr-client/src/usage/summary.rs Account::standing also gates figures on Current, and usage/master.rs master_accounts suppresses left for noncurrent accounts while preserving other timing data. Keep those different output needs. Provide a shared current-figures accessor and a detailed row with full label, age and reset state. The account merger, expiry calculation and reset_notice already have shared owners.
-
-What counts as low is answered by app.js showUsage, GUI details and Figure::low via shepr-client/src/limits.rs USAGE_LOW_PERCENT. All use <= 10. Carry the shared result to the phone. limit returns a tuple with reset prose, summary.rs independently maps remaining_minutes to '?' and 'due' and compact durations, and showUsage interprets those English sentinels. Use Unknown, Due or Remaining(minutes), retaining compact and full formatters. index.html also hardcodes the same announcement URL as shepr-client/src/usage.rs CODEX_RESETS_URL. Supply it with the reset notice. Keep the existing privacy boundary that omits raw account identity.
-
-## USE-042 - Login problems are worded differently by each client
-
-**Hygiene hunt, usage.**
-
-- protocol Health::message owns English UI text, client usage/summary.rs adds login_problem and
-  standing, GUI usage.rs adds urgent, notice and explanation, and web account sends the protocol
-  message directly. ClaudeHelperFailed becomes "sign in" in the TUI versus checking the hrafnar
-  command in GUI details. GUI summary ignores Standing::Reason text and can reduce a network
-  failure to "No limits". A verified account with failed refresh can have a reason in TUI but
-  only a generic badge in GUI. Some divergence is intentional for space and docs/layout.md
-  explicitly hides empty rows. Put severity, remedy, compact and detailed labels in one client
-  table, exhaustively match Health and test all views, including failures without verified
-  identity and a healthy peer. Leave the wire carrying facts.
-
-**Design hunt, usage.**
-
-*What should a login warning say?*
-
-Protocol Health::message owns operator prose, including agy version advice. Client summary.rs login_problem sets the urgent subset and short remedy. TUI warnings uses it. GUI urgent delegates but notice rematches the variants for badges and explanation adds remedies. GUI summary consumes Standing::Figures and discards Standing::Reason, so a verified network failure says 'No limits' there and 'check network - retrying' in the TUI. ClaudeHelperFailed gets 'sign in' in the TUI and advice to check the command in GUI details. The web sends only Health::message. Give shepr-client one health presentation mapping with urgency, short remedy, badge and detail. Leave truncation, whether to show a full card, colors and space pressure with each renderer. Keep Health a typed protocol outcome.
-
-## USE-043 - Reset notices are formatted twice and warnings miscounted
-
-**Hygiene hunt, usage.**
-
-- client usage.rs reset_notice and TUI reset_label independently distinguish untimed, elapsed
-  and future announcements. TUI collapses "Still pending" to "pending" and sometimes drops
-  "reset" for banked notices. docs/layout.md names the longer strings. GUI and web share the
-  full formatter. Keep width as an input to a shared formatter and snapshot all states in both
-  widths. TUI warnings deduplicate already formatted provider/host/remedy strings, then say "fix
-  N logins". Two failed logins with one remedy can count as one. Count distinct problems before
-  formatting or call them host warnings. Test duplicate logins and a one-row budget.
-
-**Design hunt, usage.**
-
-- In codex_resets.rs decode accepts only an explicit scheduled reset. Tracker, server readings::codex_reset and protocol CodexReset correctly keep the announcement independent of measured limits. Keep this invariant. Replace banked bool and Option<u64> sentinel minutes with a kind and explicit time pending, past projection still pending, or time remaining. Client reset_notice and TUI reset_label independently decode those three states today and agree. Keep narrow text formatting separate. Tracker::poll currently returns None for no announcement, failed fetch and no result yet. Its internal Failure drops nearly every cause. A typed internal fetch status would let diagnostics distinguish withdrawal, unavailable data and a failed refresh without displaying a stale banner or adding a new user warning.
 
 ## USE-044 - Readings sent with an order may differ from the last frame
 

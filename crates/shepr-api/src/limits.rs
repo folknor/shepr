@@ -51,8 +51,9 @@ pub(crate) const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_INITIAL_REQUEST_BYTES: usize = shepr_protocol::MAX_INITIAL_REQUEST_BYTES;
 
 /// Aggregate encoded answer ceiling, excluding LF. Lists and detection
-/// captures can span many panes, independently of the request size.
-pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// captures can span many panes, independently of the request size. The CLI
+/// reads a saved capture back under the same ceiling.
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Read chunk size for initial API request lines. A fixed chunk amortizes reads
 /// while keeping each stack buffer small and fixed.
@@ -73,6 +74,10 @@ pub const MAX_APP_REQUESTS_IN_FLIGHT: usize = 64;
 /// Largest Master order, in bytes. The server refuses a longer one, and the
 /// clients say so before sending.
 pub const MAX_MASTER_ORDER_BYTES: usize = 16384;
+
+/// Largest drive prompt, in UTF-8 bytes. Leaves space for Claude's
+/// notification framing and hook output limits.
+pub const MAX_DRIVE_PROMPT_BYTES: usize = 4096;
 
 /// Most bytes Master takes from one tool or model answer. The CLI cuts a long
 /// reply so that its report stays below this.

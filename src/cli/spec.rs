@@ -142,9 +142,10 @@ pub(super) fn drive_command() -> Command {
     let pane = Arg::new("pane")
         .required(true)
         .help("Public pane_id such as w2:p1");
-    let text = Arg::new("text")
-        .required(true)
-        .help("Quoted prompt, at most 4096 UTF-8 bytes");
+    let text = Arg::new("text").required(true).help(format!(
+        "Quoted prompt, at most {} UTF-8 bytes",
+        shepr_api::MAX_DRIVE_PROMPT_BYTES
+    ));
     group(COMMAND_DRIVE)
         .about("List machines and agents, drive Claude Code or Codex and check receipts (JSON)")
         .after_help(
@@ -252,7 +253,10 @@ fn detect_command() -> Command {
                 .arg(
                     path_option("file", "PATH")
                         .requires("agent")
-                        .help("Evaluate a saved capture locally, without a server (64 MiB plus newline maximum)"),
+                        .help(format!(
+                            "Evaluate a saved capture locally, without a server (at most {} MiB)",
+                            shepr_api::MAX_RESPONSE_BYTES >> 20
+                        )),
                 )
                 .arg(
                     option("agent", "LABEL")
