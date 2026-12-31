@@ -27,12 +27,18 @@ Add `--profile NAME` to select a hrafnar profile on the target. For example,
 uses the Codex entry of write-l4. Omit the option for the usual agent defaults.
 The JSON start accepts a `profile` string. A project can add profiles in
 `.hrafnar.toml`. Reusing a global name makes the selection invalid. Unknown
-names and missing harnesses stop the launch. Only Claude and Codex can start.
+names and missing harnesses stop the launch. Profile names must be nonempty
+and cannot contain slashes or control characters. Only Claude and Codex can
+start. The optional JSON `expected_profile` must match the selected profile
+and rejects unknown fields.
 
 The result includes the chosen profile, model, effort and sandbox. Claude
-takes model and effort. Codex also takes a sandbox (default read-only),
-never approval, detailed reasoning summaries and workspace network access
-for workspace-write. Interactive Codex still reads its own rules and config.
+takes model and effort. When supplied, these settings must be nonempty
+and contain no whitespace, control characters or leading dash. Only Codex
+accepts a sandbox. It must be `read-only` (the default), `workspace-write` or `danger-full-access`.
+Profiled Codex launches set approval to `never`, request detailed reasoning
+summaries and enable workspace network access for `workspace-write`.
+Interactive Codex still reads its own rules and config.
 Drive does not run hrafnar or copy its extra config, writable roots,
 environment, credentials, broker or cache settings.
 

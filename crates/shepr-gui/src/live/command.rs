@@ -15,12 +15,7 @@ fn command(args: &[std::ffi::OsString]) -> io::Result<String> {
         return Err(io::Error::other(usage));
     };
     let source = match (cmd.to_str(), rest) {
-        (Some("master"), []) => {
-            let input = io::stdin().lock().take(shepr_layout::limits::EDIT_BYTES);
-            return master(&files, serde_json::from_reader(input)?);
-        }
-        (Some("path"), []) => return Ok(files.path().display().to_string()),
-        (Some("default"), []) => return Ok(DEFAULT.into()),
+        (Some("master"), []) => return master(&files, read_tool(io::stdin().lock())?),
         (Some("check"), [] | [_]) | (Some("apply"), [_]) => {
             let source = if let Some(input) = rest.first() {
                 read(Path::new(input))
@@ -101,39 +96,96 @@ fn status(files: &Files, requested: &str, query: bool) -> io::Result<String> {
     }
 }
 
+fn read_tool(input: impl Read) -> io::Result<LayoutTool> {
+    let mut bytes = Vec::new();
+    input
+        .take(shepr_layout::limits::EDIT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > shepr_layout::limits::EDIT_BYTES {
+        return Err(io::Error::other("Layout request too large"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn dispatch(first: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Vec<u8>> {
+    if first == "layout" {
+        if let [name] = args {
+            if name == "default" {
+                return Ok(DEFAULT.as_bytes().to_vec());
+            }
+            if name == "path" {
+                let files = Files::local().map_err(io::Error::other)?;
+                return Ok(path_line(files.path()));
+            }
+        }
+        return command(args).map(String::into_bytes);
+    }
+    if first == "shot" {
+        return super::shot::command(args).map(path_line);
+    }
+    let text = if first == "--version" {
+        format!("shepr-gui {}", shepr_protocol::build_version())
+    } else if first == "meters" {
+        let tree = super::tree::command(args)?;
+        serde_json::from_str::<serde_json::Value>(&tree)?["meters"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("Enable performance meters and wait for a sample"))?
+    } else if first == "tree" {
+        super::tree::command(args)?
+    } else {
+        return Err(io::Error::other("expected shepr-gui layout, shot, tree or meters"));
+    };
+    Ok(text.into_bytes())
+}
+
+fn path_line(path: std::path::PathBuf) -> Vec<u8> {
+    let mut bytes = path.into_os_string().into_encoded_bytes();
+    bytes.push(b'
+');
+    bytes
+}
+
+fn emit(
+    result: io::Result<Vec<u8>>,
+    master: bool,
+    mut out: impl Write,
+    mut err: impl Write,
+) -> io::Result<()> {
+    match result {
+        Ok(bytes) => out.write_all(&bytes),
+        Err(error) => {
+            // Master reads the failure body from stdout even on a failed exit.
+            if master {
+                writeln!(out, "{error}")?;
+            } else {
+                writeln!(err, "{error}")?;
+            }
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn cli() -> Option<std::process::ExitCode> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next()?;
-    let result = if first == "--version" {
-        Ok(format!("shepr-gui {}", shepr_protocol::build_version()))
-    } else if first == "layout" {
-        command(&args.collect::<Vec<_>>())
-    } else if first == "meters" {
-        super::tree::command(&args.collect::<Vec<_>>()).and_then(|tree| {
-            serde_json::from_str::<serde_json::Value>(&tree)?["meters"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| io::Error::other("Enable performance meters and wait for a sample"))
-        })
-    } else if first == "tree" {
-        super::tree::command(&args.collect::<Vec<_>>())
-    } else if first == "shot" {
-        super::shot::command(&args.collect::<Vec<_>>())
-    } else {
-        Err(io::Error::other("expected shepr-gui layout, shot or tree"))
-    };
-    let (text, code) = match result {
-        Ok(text) => (text, std::process::ExitCode::SUCCESS),
-        Err(e) => (e.to_string(), std::process::ExitCode::FAILURE),
-    };
-    // stdout-handoff-ok: the standalone layout command owns stdout.
-    let mut out = io::stdout().lock();
-    Some(if writeln!(out, "{}", text.trim_end()).is_ok() {
-        code
+    let args = args.collect::<Vec<_>>();
+    let master = first == "layout" && matches!(args.as_slice(), [name] if name == "master");
+    let mut result = dispatch(&first, &args);
+    let raw = first == "layout" && matches!(args.as_slice(), [name] if name == "default");
+    if !raw && let Ok(bytes) = &mut result && !bytes.ends_with(b"
+") {
+        bytes.push(b'
+');
+    }
+    // stdout-handoff-ok: the standalone command owns stdout.
+    Some(if emit(result, master, io::stdout().lock(), io::stderr().lock()).is_ok() {
+        std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
     })
 }
+
 fn edit(source: &str, edits: Vec<Edit>) -> io::Result<String> {
     let mut next = source.to_owned();
     for e in edits {
@@ -207,6 +259,32 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
 mod tests {
     use super::*;
     use shepr_test_support::ScratchDir;
+
+    #[test]
+    fn master_input_checks_past_the_limit() {
+        let mut input = serde_json::to_vec(&LayoutTool::Inspect).expect("request");
+        input.resize(shepr_layout::limits::EDIT_BYTES as usize, b' ');
+        assert!(read_tool(input.as_slice()).is_ok());
+        input.push(b'x');
+        assert_eq!(read_tool(input.as_slice()).err().expect("overflow").to_string(), "Layout request too large");
+    }
+
+    #[test]
+    fn output_preserves_bytes_and_routes_failures() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"frame\xff  "));
+        assert_eq!(path_line(path.into()), b"frame\xff  \n");
+        let mut source = Vec::new();
+        emit(Ok(b"script  \n\n".to_vec()), false, &mut source, io::sink()).expect("source");
+        assert_eq!(source, b"script  \n\n");
+        for master in [false, true] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert!(emit(Err(io::Error::other("failed")), master, &mut out, &mut err).is_err());
+            assert_eq!(out.is_empty(), !master);
+            assert_eq!(err.is_empty(), master);
+        }
+    }
+
     #[test]
     fn unreadable_backup_only_withholds_undo() {
         let dir = ScratchDir::new("layout-inspect");

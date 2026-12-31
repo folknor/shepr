@@ -11,7 +11,7 @@ use crate::limits::{ENDPOINT_COMMAND_TIMEOUT, MAX_DELAYED_INPUT_BYTES};
 use crate::shell::{ClientShellEndpointError, ClientShellEndpointRequest};
 
 struct QueuedCommand {
-    /// Input behind this command waits for its wire send, never for its reply.
+    /// Input behind this command waits for writer admission, never for its reply.
     following: Vec<ClientMessage>,
     generation: ConnectionGeneration,
     boot_id: BootId,
@@ -43,10 +43,9 @@ pub(crate) struct EndpointCommandResult {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct EndpointCommandCancellation {
-    /// Commands rejected before a transport send was attempted.
+    /// Commands the transport never accepted.
     pub(crate) unsent: Vec<RequestId>,
-    /// Commands that were in flight or whose transport send failed. The server
-    /// may have received them, so their cancellation is reported as uncertain.
+    /// Commands accepted by the writer but still awaiting a reply.
     pub(crate) possibly_sent: Vec<RequestId>,
 }
 
@@ -171,12 +170,12 @@ impl EndpointCommands {
                 request_id: request_id.clone(),
                 command,
             };
-            if endpoints.send_to(endpoint_id, &message) != EndpointSendOutcome::Sent {
-                cancelled.possibly_sent.push(request_id);
+            if endpoints.send_to(endpoint_id, &message) == EndpointSendOutcome::Rejected {
+                cancelled.unsent.push(request_id);
                 continue;
             }
             for input in queued.following {
-                if endpoints.send_to(endpoint_id, &input) != EndpointSendOutcome::Sent {
+                if endpoints.send_to(endpoint_id, &input) == EndpointSendOutcome::Rejected {
                     break;
                 }
             }

@@ -25,11 +25,13 @@ use crate::limits::{CHECKPOINT_MAX_FAILURES, CHECKPOINT_RETRY_MIN};
 mod autosave;
 mod exit_checkpoint;
 mod host_checkpoint;
+mod outcome;
 use autosave::Autosave;
 use exit_checkpoint::PaneExitCheckpoint;
 pub(crate) use host_checkpoint::HostCheckpointOutcome;
 use host_checkpoint::HostShutdownCheckpoint;
-use shepr_mux::persist::CapturedLayout;
+use outcome::{FrozenCheckpoint, SaveOutcome, SaveOperation, SaveResult};
+use shepr_mux::persist::{CapturedLayout, SaveError};
 
 /// Identity of a pane-exit checkpoint request, minted by `PaneExitCheckpoint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,6 +53,7 @@ impl CheckpointGeneration {
 
 /// A save the persister is running, and what it was asked to make durable.
 struct InFlightSave {
+    operation: SaveOperation,
     pending: shepr_mux::persist::PendingSave,
     kind: SaveKind,
 }
@@ -165,25 +168,33 @@ enum SaveMode {
 #[derive(Clone, Copy)]
 struct SavePolicy {
     mode: SaveMode,
-    frozen: bool,
+    frozen: Option<FrozenCheckpoint>,
 }
 
 impl SavePolicy {
     fn new() -> Self {
         Self {
             mode: SaveMode::Persisting,
-            frozen: false,
+            frozen: None,
+        }
+    }
+
+    fn skip(self) -> Option<SaveOutcome> {
+        match self.mode {
+            SaveMode::Persisting => self.frozen.map(SaveOutcome::Frozen),
+            SaveMode::Stopped => Some(SaveOutcome::Stopped(self.frozen)),
+            SaveMode::BlockedOnBackup => Some(SaveOutcome::BlockedOnBackup(self.frozen)),
         }
     }
 
     fn allows_saves(self) -> bool {
-        self.mode == SaveMode::Persisting && !self.frozen
+        self.skip().is_none()
     }
 
     /// A stopped saver takes the request to fail it immediately, so the
     /// lifecycle stops waiting. Frozen savers ignore new requests.
     fn takes_host_checkpoint(self) -> bool {
-        !self.frozen
+        self.frozen.is_none()
     }
 
     /// The condition every client projection carries.
@@ -199,12 +210,12 @@ impl SavePolicy {
         self.mode != SaveMode::Persisting
     }
 
-    fn freeze(&mut self) {
-        self.frozen = true;
+    fn freeze(&mut self, checkpoint: FrozenCheckpoint) {
+        self.frozen = Some(checkpoint);
     }
 
     fn thaw(&mut self) {
-        self.frozen = false;
+        self.frozen = None;
     }
 
     fn stop(&mut self) {
@@ -362,8 +373,8 @@ impl SessionSaver {
     /// the layout they were held in (or ran out of retries). A save already in
     /// flight is not cancelled; it captured the pre-freeze session, so what
     /// it writes is still a pre-freeze state. Nothing starts after the freeze.
-    pub(crate) fn freeze(&mut self) {
-        self.policy.freeze();
+    fn freeze(&mut self, checkpoint: FrozenCheckpoint) {
+        self.policy.freeze(checkpoint);
         self.autosave.clear();
         self.exit.release_for_freeze();
     }
@@ -375,8 +386,13 @@ impl SessionSaver {
 
 impl App {
     /// Freezes the saver for a host shutdown.
-    pub(crate) fn freeze_session_saves(&mut self) {
-        self.session_saver.freeze();
+    pub(crate) fn freeze_session_saves(
+        &mut self,
+        generation: Option<u64>,
+        outcome: HostCheckpointOutcome,
+    ) {
+        self.session_saver
+            .freeze(FrozenCheckpoint { generation, outcome });
     }
 
     /// Restores the saver's own pre-freeze policy.
@@ -400,7 +416,7 @@ impl App {
     // post-exit layout. Keep the durable checkpoint if refreshing it fails.
     fn capture_final_session_save_job(
         &self,
-    ) -> Result<Option<shepr_mux::persist::PersistJob>, shepr_mux::persist::SaveError> {
+    ) -> Result<Option<shepr_mux::persist::PersistJob>, SaveError> {
         let Some(layout) = self
             .session_saver
             .exit
@@ -411,16 +427,7 @@ impl App {
                 .capture_session_save()
                 .map(|capture| Some(capture.into_job()));
         };
-        let job = layout.recapture(&self.terminal_runtimes);
-        if job.is_none() {
-            shepr_platform::structured_log!(
-                WARN,
-                event = persist.checkpoint,
-                outcome = Unavailable,
-                "could not pair fresh cwd probes with the saved pane-exit layout; keeping the durable checkpoint"
-            );
-        }
-        Ok(job)
+        Ok(layout.recapture(&self.terminal_runtimes))
     }
 
     /// Consumes the pure state mutation signal and applies persistence effects
@@ -449,7 +456,7 @@ impl App {
             return false;
         };
         if let Some(save) = self.session_saver.in_flight.take() {
-            self.finish_session_save(save.kind, result);
+            self.finish_session_save(save.kind, save.operation, result);
         }
         true
     }
@@ -457,14 +464,16 @@ impl App {
     /// Whether session saves have stopped for the rest of this boot: the
     /// persister refused a save it can never run, so later layout changes
     /// are not restored on the next start.
-    pub(crate) fn session_saves_stopped(&self) -> bool {
+    #[cfg(test)]
+    fn session_saves_stopped(&self) -> bool {
         self.session_save_status() == shepr_protocol::SessionSaveStatus::Stopped
     }
 
     /// Whether the backup required before replacing the saved session failed
     /// for a lasting reason. The server stops saving for this boot so the
     /// client can tell the operator to fix the logged cause and restart.
-    pub(crate) fn session_saves_blocked_on_backup(&self) -> bool {
+    #[cfg(test)]
+    fn session_saves_blocked_on_backup(&self) -> bool {
         self.session_save_status() == shepr_protocol::SessionSaveStatus::BlockedOnBackup
     }
 
@@ -473,22 +482,21 @@ impl App {
         self.state.session_save_status()
     }
 
-    pub(crate) fn session_saves_frozen(&self) -> bool {
-        self.session_saver.policy.frozen
-    }
-
     /// The one place a save's outcome is applied to the autosave backoff and
     /// both checkpoint machines.
     fn finish_session_save(
         &mut self,
         kind: SaveKind,
-        result: Result<(), shepr_mux::persist::SaveError>,
+        operation: SaveOperation,
+        result: Result<(), SaveError>,
     ) {
         let now = self.clock.now;
         let (save_kind, generation) = match &kind {
             SaveKind::Autosave => ("autosave", None),
             SaveKind::Checkpoint(ticket) => (
-                if ticket.host {
+                if ticket.host || ticket.exit.is_none() {
+                    // Cancelling a host-only request voids its ticket, but
+                    // the job already submitted is still a host checkpoint.
                     "host_checkpoint"
                 } else {
                     "pane_exit_checkpoint"
@@ -496,12 +504,14 @@ impl App {
                 ticket.exit.as_ref().map(|exit| exit.generation.0),
             ),
         };
+        let result = self.save_result(operation, result);
+        self.log_save(&result, save_kind, generation, None);
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 if let Some(failures) = self.session_saver.autosave.record_success() {
                     shepr_platform::structured_log!(
                         INFO,
-                        event = persist.save,
+                        event = persist.policy,
                         outcome = Recovered,
                         failures,
                         "session save recovered after failures"
@@ -534,46 +544,27 @@ impl App {
                     self.session_saver.autosave.clear();
                 }
             }
-            Err(error) if error.is_blocked_on_backup() => {
+            Err(error) if error.cause.is_blocked_on_backup() => {
                 shepr_platform::structured_log!(
-                    ERROR, event = persist.save, outcome = BlockedOnBackup,
-                    kind = save_kind, generation, directory = %self.paths.data_dir().display(),
-                    error = %error,
-                    "session saves are blocked because the required backup of the existing session failed at the reported stage; fix the reported cause and restart the server"
+                    WARN, event = persist.policy, outcome = BlockedOnBackup,
+                    kind = save_kind, generation,
+                    "session saves blocked; fix the required backup failure and restart the server"
                 );
                 self.session_saver.block_persistence_on_backup();
                 self.state
                     .record_session_save_status(self.session_saver.policy.save_status());
             }
-            Err(error) if !error.is_retryable() => {
+            Err(error) if !error.cause.is_retryable() => {
                 shepr_platform::structured_log!(
-                    ERROR, event = persist.save, outcome = Stopped,
-                    kind = save_kind, generation, directory = %self.paths.data_dir().display(),
-                    error = %error,
-                    "session persistence failed permanently; disabling session saves for this boot"
+                    WARN, event = persist.policy, outcome = Stopped,
+                    kind = save_kind, generation,
+                    "disabling session saves for this boot"
                 );
                 self.session_saver.stop_persistence();
                 self.state
                     .record_session_save_status(self.session_saver.policy.save_status());
             }
-            Err(error) => {
-                // A retryable write or capture failure re-arms the normal
-                // retry; a checkpoint's own retry is its machine's, below. A
-                // failed capture submitted nothing, so the last good file
-                // stays. (A refusal or abandonment took the branch above.)
-                if matches!(
-                    &error,
-                    shepr_mux::persist::SaveError::CaptureInconsistent { .. }
-                ) {
-                    // Capture failed before the mux writer received a job; this
-                    // layer owns that diagnostic. Writer failures are logged
-                    // by the mux, and only their retry policy is recorded here.
-                    shepr_platform::structured_log!(
-                        WARN, event = persist.capture, outcome = Error,
-                        kind = save_kind, generation, directory = %self.paths.data_dir().display(),
-                        error = %error, "session capture failed; keeping the previous session file"
-                    );
-                }
+            Err(_) => {
                 let (failures, _) = self.session_saver.autosave.record_failure(now);
                 if let SaveKind::Checkpoint(ticket) = kind {
                     if let Some(exit) = ticket.exit
@@ -600,9 +591,9 @@ impl App {
                 if let Some(at) = self.session_saver.deadline().wakeup(now) {
                     let delay = at.saturating_duration_since(now);
                     shepr_platform::structured_log!(
-                        DEBUG, event = persist.save, outcome = Retry,
+                        DEBUG, event = persist.policy, outcome = Retry,
                         kind = save_kind, generation, directory = %self.paths.data_dir().display(),
-                        error = %error, failures, retry_ms = delay.as_millis(),
+                        failures, retry_ms = delay.as_millis(),
                         "next session save scheduled"
                     );
                 }
@@ -615,7 +606,7 @@ impl App {
     /// read; reading the cwds is the persister's work.
     fn capture_session_save(
         &self,
-    ) -> Result<shepr_mux::persist::SessionCapture, shepr_mux::persist::SaveError> {
+    ) -> Result<shepr_mux::persist::SessionCapture, SaveError> {
         shepr_mux::persist::capture_job(
             self.state.workspaces(),
             &self.terminal_runtimes,
@@ -651,6 +642,7 @@ impl App {
                                 }),
                                 host,
                             }),
+                            SaveOperation::Capture,
                             Err(error),
                         );
                         return;
@@ -674,19 +666,28 @@ impl App {
                     Ok(capture) => {
                         self.spawn_session_save(capture.into_job(), SaveKind::Autosave);
                     }
-                    Err(error) => self.finish_session_save(SaveKind::Autosave, Err(error)),
+                    Err(error) => self.finish_session_save(
+                        SaveKind::Autosave,
+                        SaveOperation::Capture,
+                        Err(error),
+                    ),
                 }
             }
         }
     }
 
     fn spawn_session_save(&mut self, job: shepr_mux::persist::PersistJob, kind: SaveKind) {
+        let operation = SaveOperation::for_job(&job);
         let Some(persister) = self.session_saver.persister.as_mut() else {
-            self.finish_session_save(kind, Err(shepr_mux::persist::SaveError::Abandoned));
+            self.finish_session_save(kind, operation, Err(SaveError::Abandoned));
             return;
         };
         let pending = persister.submit(job, self.clock.wall_now);
-        self.session_saver.in_flight = Some(InFlightSave { pending, kind });
+        self.session_saver.in_flight = Some(InFlightSave {
+            operation,
+            pending,
+            kind,
+        });
     }
 
     /// Whether the current policy allows a pane exit checkpoint to start.
@@ -772,48 +773,15 @@ impl App {
         }
     }
 
-    fn submit_final_session_save(
-        &mut self,
-    ) -> Result<Option<shepr_mux::persist::PendingSave>, shepr_mux::persist::SaveError> {
-        if !self.session_saver.policy.allows_saves() {
-            self.session_saver.autosave.clear();
-            return Ok(None);
-        }
-
-        self.reconcile_checkpoint_owners();
-        let Some(job) = self.capture_final_session_save_job()? else {
-            self.session_saver.autosave.clear();
-            return Ok(None);
-        };
-        let Some(persister) = self.session_saver.persister.as_mut() else {
-            return Err(shepr_mux::persist::SaveError::Abandoned);
-        };
-        Ok(Some(persister.submit(job, self.clock.wall_now)))
-    }
-
-    fn finish_final_session_save(
-        &mut self,
-        result: Result<(), std::io::Error>,
-    ) -> Result<(), std::io::Error> {
-        // No autosave retry or projection is useful once the loop has ended.
-        // Clear the deadline here even if retirement is delayed by teardown;
-        // callers of the final save observe the same terminal scheduling state.
-        // Keep the previous atomic save on failure and report an unclean exit.
-        // The caller logs the final save once, its failure included.
-        self.session_saver.autosave.clear();
-        result
-    }
-
-    /// The final save of this boot. During a host
-    /// shutdown saving is frozen, so this writes nothing and the checkpoint
-    /// taken on the warning stands. A signal quit's instant adopts checkpoint
+    /// A freeze preserves the warning's checkpoint result, including failure.
+    /// A signal quit's instant adopts checkpoint
     /// candidates first: after a signal the panes' deaths were left
     /// unprocessed, so a pane whose agent died from the same kill just before
     /// it gets that identity back here.
     pub(crate) async fn save_session_for_exit(
         &mut self,
         signal_quit_at: Option<Instant>,
-    ) -> Result<(), std::io::Error> {
+    ) -> SaveResult {
         self.reconcile_checkpoint_owners();
         if let Some(signaled_at) = signal_quit_at {
             self.state
@@ -822,38 +790,34 @@ impl App {
         self.save_session_before_teardown_async().await
     }
 
-    pub(crate) async fn save_session_before_teardown_async(
-        &mut self,
-    ) -> Result<(), std::io::Error> {
+    pub(crate) async fn save_session_before_teardown_async(&mut self) -> SaveResult {
         if let Some(save) = self.session_saver.in_flight.take() {
             let result = wait_off_the_runtime(save.pending).await;
-            self.finish_session_save(save.kind, result);
+            self.finish_session_save(save.kind, save.operation, result);
         }
 
-        // Final teardown makes one attempt and returns its outcome to the
-        // lifecycle. Retrying here would hold the lease and all shutdown
-        // callers through extra unbounded filesystem IO; ordinary and warning
-        // checkpoints have retry schedules because their event loop stays live.
-        let pending = match self.submit_final_session_save() {
-            Ok(Some(pending)) => pending,
-            Ok(None) if self.session_saver.policy.is_unavailable() => {
-                // The persistence failure that disabled saves for this boot
-                // was already recorded when it happened. There is no new
-                // final-save attempt to fail; the final outcome carries the
-                // existing Stopped or BlockedOnBackup condition.
-                return self.finish_final_session_save(Ok(()));
-            }
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                return self.finish_final_session_save(Err(std::io::Error::other(error)));
-            }
+        // The joined save may have disabled persistence. These skips are
+        // successful stops, never evidence of a new durable write.
+        self.session_saver.autosave.clear();
+        if let Some(outcome) = self.session_saver.policy.skip() {
+            return Ok(outcome);
+        }
+
+        // One attempt only. Retrying would hold the lease and all stopping
+        // clients through additional unbounded filesystem work.
+        self.reconcile_checkpoint_owners();
+        let job = match self.capture_final_session_save_job() {
+            Ok(Some(job)) => job,
+            Ok(None) => return Ok(SaveOutcome::KeptCheckpoint),
+            Err(error) => return self.save_result(SaveOperation::Capture, Err(error)),
         };
-        // Keep a blocking task panic or cancellation as the error source.
-        let result = match tokio::task::spawn_blocking(move || pending.wait()).await {
-            Ok(result) => result.map_err(std::io::Error::other),
-            Err(error) => Err(std::io::Error::other(error)),
+        let operation = SaveOperation::for_job(&job);
+        let Some(persister) = self.session_saver.persister.as_mut() else {
+            return self.save_result(operation, Err(SaveError::Abandoned));
         };
-        self.finish_final_session_save(result)
+        let pending = persister.submit(job, self.clock.wall_now);
+        let result = wait_off_the_runtime(pending).await;
+        self.save_result(operation, result)
     }
 
     /// Normal async shutdown moves the writer's join off the runtime. Drop
@@ -873,7 +837,7 @@ impl App {
         }
         if let Some(save) = self.session_saver.in_flight.take() {
             let result = wait_off_the_runtime(save.pending).await;
-            self.finish_session_save(save.kind, result);
+            self.finish_session_save(save.kind, save.operation, result);
         }
         self.session_saver.autosave.clear();
         if let Some(mut persister) = self.session_saver.persister.take() {
@@ -899,7 +863,7 @@ impl App {
         }
         if let Some(save) = self.session_saver.in_flight.take() {
             let result = save.pending.wait();
-            self.finish_session_save(save.kind, result);
+            self.finish_session_save(save.kind, save.operation, result);
         }
         self.session_saver.autosave.clear();
         if let Some(persister) = self.session_saver.persister.as_mut() {
@@ -924,12 +888,10 @@ fn await_usage_writer(writer: &shepr_usage::WriterEnd) {
 
 /// Waits for a persister result on a blocking thread, so the async runtime
 /// keeps serving while the save finishes.
-async fn wait_off_the_runtime(
-    pending: shepr_mux::persist::PendingSave,
-) -> Result<(), shepr_mux::persist::SaveError> {
+async fn wait_off_the_runtime(pending: shepr_mux::persist::PendingSave) -> Result<(), SaveError> {
     match tokio::task::spawn_blocking(move || pending.wait()).await {
         Ok(result) => result,
-        Err(_) => Err(shepr_mux::persist::SaveError::Abandoned),
+        Err(error) => Err(SaveError::Wait(error)),
     }
 }
 
@@ -1003,7 +965,11 @@ impl SessionSaver {
 
     fn hold_test_kind(&mut self, kind: SaveKind) -> shepr_mux::persist::SaveCompletion {
         let (completion, pending) = shepr_mux::persist::PendingSave::channel();
-        self.in_flight = Some(InFlightSave { pending, kind });
+        self.in_flight = Some(InFlightSave {
+            operation: SaveOperation::Replace(1),
+            pending,
+            kind,
+        });
         completion
     }
 
@@ -1098,6 +1064,7 @@ mod tests {
                 exit: None,
                 host: true,
             }),
+            SaveOperation::Replace(1),
             disk_full(),
         );
         assert_eq!(
@@ -1109,6 +1076,7 @@ mod tests {
                 exit: None,
                 host: true,
             }),
+            SaveOperation::Replace(1),
             disk_full(),
         );
         assert_eq!(
@@ -1120,7 +1088,7 @@ mod tests {
     #[test]
     fn frozen_saves_retain_mutations_until_thawed() {
         let mut app = test_app();
-        app.freeze_session_saves();
+        app.freeze_session_saves(None, HostCheckpointOutcome::Saved);
         app.state.mark_session_dirty();
         app.sync_session_save_schedule();
         assert!(app.state.session_dirty());
@@ -1138,7 +1106,7 @@ mod tests {
         let _ = app.prepare_pane_exit(death);
         app.wait_for_session_save();
         assert!(app.preserves_pane_exit_checkpoint());
-        app.freeze_session_saves();
+        app.freeze_session_saves(None, HostCheckpointOutcome::Saved);
         app.state.mark_session_dirty();
         app.sync_session_save_schedule();
         assert!(!app.preserves_pane_exit_checkpoint());
@@ -1172,7 +1140,10 @@ mod tests {
             .save_session_before_teardown_async()
             .await
             .expect_err("the retired persister cannot save");
-        assert!(error.get_ref().is_some());
+        assert!(matches!(
+            error.cause,
+            SaveError::Refused(shepr_mux::persist::SaveRefusal::Retired)
+        ));
         assert!(app.session_saver.autosave_deadline().is_none());
         assert_ne!(
             app.session_saver.policy.save_status(),
@@ -1198,9 +1169,18 @@ mod tests {
             }
             app.state.record_session_save_status(status);
 
-            app.save_session_before_teardown_async()
+            let outcome = app
+                .save_session_before_teardown_async()
                 .await
                 .expect("an unavailable final save is a completed no-op");
+            assert_eq!(
+                outcome,
+                if status == shepr_protocol::SessionSaveStatus::Stopped {
+                    SaveOutcome::Stopped(None)
+                } else {
+                    SaveOutcome::BlockedOnBackup(None)
+                }
+            );
 
             assert_eq!(app.session_save_status(), status);
             assert!(!app.session_saver.save_in_flight());
@@ -1215,11 +1195,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn final_save_keeps_only_the_current_warnings_checkpoint_result() {
+        let mut app = test_app();
+        for (generation, outcome) in [
+            (Some(1), HostCheckpointOutcome::Saved),
+            (Some(2), HostCheckpointOutcome::Unsaved),
+        ] {
+            app.freeze_session_saves(generation, outcome);
+            assert_eq!(
+                app.save_session_for_exit(None).await.expect("frozen"),
+                SaveOutcome::Frozen(FrozenCheckpoint { generation, outcome })
+            );
+            app.thaw_session_saves();
+        }
+        assert_eq!(
+            app.save_session_for_exit(None).await.expect("thawed"),
+            SaveOutcome::Durable(SaveOperation::Clear)
+        );
+    }
+
     #[test]
     fn stopping_a_frozen_saver_survives_thaw() {
         let mut policy = SavePolicy::new();
         assert!(policy.allows_saves());
-        policy.freeze();
+        policy.freeze(FrozenCheckpoint {
+            generation: None,
+            outcome: HostCheckpointOutcome::Saved,
+        });
         assert!(!policy.allows_saves());
         assert!(!policy.takes_host_checkpoint());
         policy.stop();
@@ -1314,7 +1317,7 @@ mod tests {
     #[test]
     fn a_pane_exit_during_a_save_freeze_is_released_without_claiming_a_checkpoint() {
         let (mut app, exiting, _) = two_pane_app("frozen-exit");
-        app.freeze_session_saves();
+        app.freeze_session_saves(None, HostCheckpointOutcome::Saved);
 
         let death = interrupted_death(&app, exiting);
         let prepared = app.prepare_pane_exit(death).prepared;
@@ -1417,11 +1420,12 @@ mod tests {
         ))
         .expect("remove the checkpoint");
 
-        server
+        let outcome = server
             .app
             .save_session_before_teardown_async()
             .await
             .expect("final save");
+        assert_eq!(outcome, SaveOutcome::Durable(SaveOperation::Replace(1)));
 
         assert_eq!(
             saved_pane_counts(&server.app),
@@ -1444,11 +1448,12 @@ mod tests {
             .expect("saved checkpoint");
         *layout = CapturedLayout::new(layout.snapshot().clone(), std::collections::HashMap::new());
 
-        server
+        let outcome = server
             .app
             .save_session_before_teardown_async()
             .await
             .expect("final save");
+        assert_eq!(outcome, SaveOutcome::KeptCheckpoint);
 
         assert_eq!(saved_pane_counts(&server.app), vec![2]);
         assert!(server.app.preserves_pane_exit_checkpoint());
@@ -1465,10 +1470,8 @@ mod tests {
         })
     }
 
-    fn disk_full() -> Result<(), shepr_mux::persist::SaveError> {
-        Err(shepr_mux::persist::SaveError::Io(std::io::Error::other(
-            "disk full",
-        )))
+    fn disk_full() -> Result<(), SaveError> {
+        Err(SaveError::Apply(std::io::Error::other("disk full")))
     }
 
     #[test]
@@ -1477,14 +1480,14 @@ mod tests {
 
         let generation = app.session_saver.exit.request(true).expect("held");
         for _ in 1..CHECKPOINT_MAX_FAILURES {
-            app.finish_session_save(exit_kind(generation), disk_full());
+            app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
             assert!(!app.pane_exit_checkpoint_generation_settled(generation));
             assert!(app.session_saver.exit.retry_at().is_some());
         }
-        app.finish_session_save(exit_kind(generation), disk_full());
+        app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
         assert!(app.pane_exit_checkpoint_generation_settled(generation));
         assert_eq!(app.request_pane_exit_checkpoint(), None);
-        app.finish_session_save(SaveKind::Autosave, Ok(()));
+        app.finish_session_save(SaveKind::Autosave, SaveOperation::Replace(1), Ok(()));
         assert!(app.pane_exit_checkpoint_generation_settled(generation));
         let next = app
             .request_pane_exit_checkpoint()
@@ -1504,7 +1507,8 @@ mod tests {
 
         app.finish_session_save(
             exit_kind(generation),
-            Err(shepr_mux::persist::SaveError::Refused(
+            SaveOperation::Replace(1),
+            Err(SaveError::Refused(
                 shepr_mux::persist::SaveRefusal::StoppedAfterPanic,
             )),
         );
@@ -1525,7 +1529,8 @@ mod tests {
 
         app.finish_session_save(
             exit_kind(generation),
-            Err(shepr_mux::persist::SaveError::BlockedOnBackup(
+            SaveOperation::Replace(1),
+            Err(SaveError::BlockedOnBackup(
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
             )),
         );
@@ -1549,7 +1554,8 @@ mod tests {
 
         app.finish_session_save(
             exit_kind(generation),
-            Err(shepr_mux::persist::SaveError::CaptureInconsistent {
+            SaveOperation::Capture,
+            Err(SaveError::CaptureInconsistent {
                 workspace: "w1".into(),
                 detail: "layout and pane records disagree",
             }),
@@ -1620,6 +1626,7 @@ mod tests {
                 }),
                 host: true,
             }),
+            SaveOperation::Replace(1),
             disk_full(),
         );
         let earlier = now + checkpoint_retry_delay(0);
@@ -1683,6 +1690,7 @@ mod tests {
                     exit: None,
                     host: true,
                 }),
+                SaveOperation::Replace(1),
                 disk_full(),
             );
         }
@@ -1708,7 +1716,14 @@ mod tests {
         app.session_saver.cancel_host_checkpoint();
         assert!(app.session_saver.request_host_checkpoint());
         completion.complete(Ok(()));
-        app.reap_finished_session_save();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = crate::server::log_capture::Capture(std::sync::Arc::clone(&events));
+        tracing::subscriber::with_default(capture, || {
+            assert!(app.reap_finished_session_save());
+        });
+        assert!(events.lock().expect("capture").iter().any(|event| {
+            event.contains(r#"event="persist.save""#) && event.contains(r#"kind="host_checkpoint""#)
+        }));
         assert!(!app.session_saver.host.is_finished());
         assert!(app.session_saver.host.is_requested());
     }
@@ -1764,7 +1779,7 @@ mod tests {
         let generation = app.session_saver.exit.request(false).expect("held");
         let now = app.clock.now;
         app.session_saver.autosave.schedule(now);
-        app.session_saver.freeze();
+        app.freeze_session_saves(None, HostCheckpointOutcome::Saved);
         assert_eq!(app.session_saver.autosave_deadline(), None);
         assert!(app.session_saver.exit.is_released(generation));
         assert!(app.session_saver.next_save(app.clock.now).is_none());
@@ -1788,12 +1803,12 @@ mod tests {
     fn a_failed_pane_exit_checkpoint_retries_on_its_own_backoff() {
         let (mut app, _, _) = two_pane_app("own-backoff");
         for _ in 0..6 {
-            app.finish_session_save(SaveKind::Autosave, disk_full());
+            app.finish_session_save(SaveKind::Autosave, SaveOperation::Replace(1), disk_full());
         }
         // Clear the earlier retry, so the next failure exposes its full delay.
         app.session_saver.autosave.clear();
         let generation = app.session_saver.exit.request(true).expect("held");
-        app.finish_session_save(exit_kind(generation), disk_full());
+        app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
         assert_eq!(
             app.session_saver.exit.retry_at(),
             Some(app.clock.now + checkpoint_retry_delay(0))
@@ -1815,7 +1830,7 @@ mod tests {
     fn a_host_request_starts_at_once_during_a_pane_exit_retry() {
         let (mut app, _, _) = two_pane_app("host-expedites");
         let generation = app.session_saver.exit.request(true).expect("held");
-        app.finish_session_save(exit_kind(generation), disk_full());
+        app.finish_session_save(exit_kind(generation), SaveOperation::Replace(1), disk_full());
         assert!(app.session_saver.exit.retry_at().is_some());
         app.request_host_shutdown_checkpoint();
         assert!(app.session_saver.save_in_flight());
@@ -2089,7 +2104,7 @@ mod tests {
     /// Autosave scheduling and checkpoints, run on the app fixture
     /// `app::tests` shares (it sets the test shell).
     mod autosave_and_checkpoints {
-        use crate::app::session::SaveDeadline;
+        use crate::app::session::{SaveDeadline, SaveError, SaveOutcome};
         use crate::app::tests::test_app;
         use crate::app::*;
         use crate::limits::SESSION_SAVE_DEBOUNCE;
@@ -2202,10 +2217,11 @@ mod tests {
                 })
                 .await
             );
-            release.complete(Err(shepr_mux::persist::SaveError::Abandoned));
-            final_save
-                .await
-                .expect("the joined background failure leaves the final save a no-op");
+            release.complete(Err(SaveError::Abandoned));
+            assert_eq!(
+                final_save.await.expect("joined failure disables saving"),
+                SaveOutcome::Stopped(None)
+            );
             assert!(app.session_saves_stopped());
             assert!(!app.session_saver.save_in_flight());
         }

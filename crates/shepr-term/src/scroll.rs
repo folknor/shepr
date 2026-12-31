@@ -1,7 +1,7 @@
 //! Scroll positions and the scrollbar geometry the server draws and the
 //! client hit-tests.
 
-use crate::{AbsRow, ScreenRow, ViewportRow};
+use crate::{AbsRow, ScreenRow, ViewportPosition, ViewportRow};
 
 /// A bottom-based history viewport. Construction clamps the offset to retained history.
 /// The read-only fields are exposed through Deref; there is no mutable field access.
@@ -73,6 +73,17 @@ impl ScrollMetrics {
 
     pub fn viewport_top_row(self) -> AbsRow {
         self.history_origin.saturating_add(self.viewport_start().0)
+    }
+
+    /// The client may present fewer rows than the grid's viewport_rows.
+    pub fn viewport_position(self, row: AbsRow, height: u16) -> ViewportPosition {
+        match row.offset_from(self.viewport_top_row()) {
+            None => ViewportPosition::Above,
+            Some(offset) => match u16::try_from(offset) {
+                Ok(y) if y < height => ViewportPosition::At(ViewportRow(y)),
+                _ => ViewportPosition::Below,
+            },
+        }
     }
 
     /// Nearest retained viewport with this absolute top, including after eviction.
@@ -367,6 +378,21 @@ mod tests {
         ListScroll, ScrollTrack, ScrollbarPart, scrollbar_rows, scrollbar_start_from_drag_row,
         scrollbar_start_from_row, scrollbar_thumb, scrollbar_thumb_grab_offset,
     };
+
+    #[test]
+    fn viewport_position_uses_presented_height_and_scrolled_top() {
+        use crate::{AbsRow, ScrollMetrics, ViewportPosition, ViewportRow};
+
+        let metrics = ScrollMetrics::new(4, 10, 40, AbsRow(100));
+        let position = |row| metrics.viewport_position(AbsRow(row), 24);
+        assert_eq!(position(105), ViewportPosition::Above);
+        assert_eq!(position(106), ViewportPosition::At(ViewportRow(0)));
+        assert_eq!(position(129), ViewportPosition::At(ViewportRow(23)));
+        assert_eq!(position(130), ViewportPosition::Below);
+        assert_eq!(position(136), ViewportPosition::Below);
+        assert_eq!(position(u64::MAX), ViewportPosition::Below);
+        assert_eq!(metrics.viewport_position(AbsRow(106), 0), ViewportPosition::Below);
+    }
 
     #[test]
     fn track_height_is_clamped_so_the_far_edge_fits() {

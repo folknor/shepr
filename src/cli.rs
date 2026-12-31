@@ -241,11 +241,7 @@ pub(crate) fn print_help() {
 /// Runs one parsed CLI command. Launch modes are handled by `main` directly.
 pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
     match command {
-        CliCommand::Detect(detect::Command::Explain(detect::ExplainArgs {
-            source: detect::ExplainSource::File { path, agent },
-            json,
-            verbose,
-        })) => detect::run_file_explain(path, agent, *json, *verbose),
+        CliCommand::Detect(command) => detect::run_detect_command(command),
         CliCommand::ClientStatus { json } => {
             // This identity report reads only the binaries, never sockets or
             // runtime paths, so it works even where application paths cannot
@@ -266,15 +262,12 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
                 stop::run_stop_command(command, paths)
             })
         }
-        CliCommand::Detect(command) => run_with_paths(false, |paths| {
-            detect::run_detect_command(command.clone(), paths)
-        }),
         CliCommand::MasterDrive => {
             // Local caller only. Reuse public parsing without printing any
             // arguments on errors or allowing a nested receive operation.
             let invalid = || std::io::Error::other("invalid master drive request");
             let (mut args, fleet): (Vec<String>, fleet::Fleet) =
-                serde_json::from_reader(std::io::stdin().lock()).map_err(|_| invalid())?;
+                drive::read_envelope().map_err(|_| invalid())?;
             let show = args.get(1).is_some_and(|verb| verb == "show");
             if show {
                 args[1] = "read".into();

@@ -153,9 +153,10 @@ pub struct PaneScrollParams {
     pub offset_from_bottom: usize,
 }
 
-/// A terminal cell addressed by a stable absolute row: output and history
-/// eviction never make it name another line. Selections, copy-mode cursors
-/// and search matches all use it.
+/// A row is stable within a primary screen with history. On the alternate
+/// screen or without history it names a viewport position. Copy requests
+/// carry no screen generation, so a queued point can resolve on another
+/// screen before the client sees the switch.
 pub type PaneTextPoint = shepr_term::Point<shepr_term::AbsRow>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

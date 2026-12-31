@@ -25,7 +25,7 @@ pub(super) enum Foreground<'a> {
 impl<'a> Foreground<'a> {
     pub(super) fn from_job(job: Option<&'a shepr_platform::ForegroundJob>, shell_pid: Pid) -> Self {
         match job {
-            Some(job) if job.processes.iter().any(|process| process.pid == shell_pid) => {
+            Some(job) if job.processes.iter().any(|process| process.instance.pid == shell_pid) => {
                 Self::Shell
             }
             Some(job) => Self::Job(job),
@@ -47,10 +47,10 @@ pub(super) fn foreground_member_cwd_different_from_shell(
     // shell group can contain a nested shell with a different cwd; skipping
     // the pane shell here is candidate selection, not job classification.
     for process in job.processes {
-        if process.pid == shell_pid {
+        if process.instance.pid == shell_pid {
             continue;
         }
-        let Some(cwd) = readlink_process_cwd(process.pid) else {
+        let Some(cwd) = readlink_process_cwd(process.instance.pid) else {
             continue;
         };
         if shell_cwd != Some(&cwd) {

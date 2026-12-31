@@ -257,7 +257,8 @@ fn names(
     view: Option<&View>,
     msg: &Value,
     sequence: u64,
-) -> Option<()> {
+    id: u64,
+) -> Option<Lookup> {
     let (target, context) = if msg["view"].is_null() {
         (
             session
@@ -273,15 +274,21 @@ fn names(
         let v = view.filter(|v| v.control && msg["view"] == v.id && v.live(session))?;
         (v.target.clone(), names::Context::Pane(v.pane))
     };
+    let heard = msg["text"].as_str()?;
     let query = names::Query {
         id: sequence,
         context,
         operation: names::Operation::Match {
-            text: msg["text"].as_str()?.to_owned(),
+            text: heard.to_owned(),
             triggers: names::triggers(),
         },
     };
-    session.names(&target, query).then_some(())
+    session.names(&target, query).then(|| Lookup {
+        sequence,
+        id,
+        view: msg["view"].as_u64(),
+        heard: heard.to_owned(),
+    })
 }
 
 fn correction(id: u64, view: Option<u64>, text: Option<&str>) -> Value {
@@ -301,21 +308,33 @@ pub(crate) fn miss(msg: &Value) -> Value {
     )
 }
 
+struct Lookup {
+    sequence: u64,
+    id: u64,
+    view: Option<u64>,
+    heard: String,
+}
+
 #[derive(Default)]
 struct Browser {
     view: Option<View>,
     sequence: u64,
-    lookups: [Option<(u64, u64, Option<u64>)>; 2],
+    lookups: [Option<Lookup>; 2],
 }
 
 impl Browser {
-    fn finish(&mut self, sequence: u64) -> Option<(u64, Option<u64>)> {
-        let slot = self
+    fn finish(&mut self, sequence: u64, result: names::ResultData) -> Option<Value> {
+        let lookup = self
             .lookups
             .iter_mut()
-            .find(|slot| slot.is_some_and(|(n, ..)| n == sequence))?;
-        let (_, id, view) = slot.take()?;
-        Some((id, view))
+            .find(|slot| slot.as_ref().is_some_and(|l| l.sequence == sequence))?
+            .take()?;
+        let words = names::corrected(&lookup.heard, result, lookup.view.is_none());
+        Some(correction(
+            lookup.id,
+            lookup.view,
+            words.as_ref().map(|(text, _)| text.as_str()),
+        ))
     }
 
     fn close(&mut self, session: &mut WindowSession) {
@@ -335,14 +354,9 @@ impl Browser {
         match op {
             "names" => {
                 let id = msg["id"].as_u64()?;
-                let view = msg["view"].as_u64();
-                let slot = &mut self.lookups[usize::from(view.is_some())];
-                *slot = None;
-                if names(session, self.view.as_ref(), msg, self.sequence).is_none() {
-                    return Some(miss(msg));
-                }
-                *slot = Some((self.sequence, id, view));
-                return None;
+                let slot = &mut self.lookups[usize::from(msg["view"].is_u64())];
+                *slot = names(session, self.view.as_ref(), msg, self.sequence, id);
+                return slot.is_none().then(|| miss(msg));
             }
             "open" => {
                 self.close(session);
@@ -485,24 +499,13 @@ pub(crate) async fn run(
                             messages.push(message);
                         },
                         CommandKind::Names => {
-                            if let Some((id,view)) = browser.finish(id) {
-                                messages.push(correction(id,view,None));
-                            }
+                            messages.extend(browser.finish(id, names::ResultData::Unavailable));
                         }
                         _ => {}
                     }
                 }
                 for answer in update.names {
-                    if let Some((id,view)) = browser.finish(answer.id) {
-                        let text = match &answer.result {
-                            names::ResultData::Match { original, .. } => {
-                                let heard = original.clone();
-                                names::corrected(&heard,answer.result,view.is_none()).map(|(text,_)|text)
-                            }
-                            _ => None,
-                        };
-                        messages.push(correction(id,view,text.as_deref()));
-                    }
+                    messages.extend(browser.finish(answer.id, answer.result));
                 }
                 for answer in update.observed {
                     if let Some(v)=&mut browser.view && let Some(message)=v.reply(answer.id,answer.result){
@@ -528,14 +531,35 @@ mod tests {
 
     #[test]
     fn independent_name_answers_settle_once() {
+        let lookup = |sequence, view, heard: &str| {
+            Some(Lookup {
+                sequence,
+                id: 1,
+                view,
+                heard: heard.into(),
+            })
+        };
         let mut browser = Browser {
-            lookups: [Some((3, 1, None)), Some((4, 1, Some(9)))],
+            lookups: [lookup(3, None, "other"), lookup(4, Some(9), "lib")],
             ..Browser::default()
         };
-        assert_eq!(browser.finish(2), None);
-        assert_eq!(browser.finish(4), Some((1, Some(9))));
-        assert_eq!(browser.finish(4), None);
-        assert_eq!(browser.finish(3), Some((1, None)));
+        let answer = names::ResultData::Match {
+            original: "lib".into(),
+            text: "lib.rs".into(),
+            spans: vec![names::Span {
+                start: 0,
+                end: 3,
+                replacement: Some("lib.rs".into()),
+                profile: false,
+            }],
+        };
+        assert_eq!(browser.finish(2, answer.clone()), None);
+        assert_eq!(
+            browser.finish(4, answer.clone()),
+            Some(correction(1, Some(9), Some("lib.rs")))
+        );
+        assert_eq!(browser.finish(4, answer.clone()), None);
+        assert_eq!(browser.finish(3, answer), Some(correction(1, None, None)));
     }
 
     #[test]

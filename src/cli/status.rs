@@ -127,6 +127,7 @@ fn print_full_status(
         let local = StatusOverviewJson {
             local_client: client_status_json(),
             server: server_status_json(paths, &server),
+            summary_error: matches!(summary, Some(Err(_))).then(|| "request_failed".to_owned()),
             summary: summary.and_then(Result::ok).map(summary_json),
         };
         match machines {
@@ -176,8 +177,8 @@ fn render_machines(
         // `status --all` resolves the config paths to read client.toml, so the
         // path is always present here; without it the line names no file.
         let line = paths.client_config_file().map_or_else(
-            || "machines: none configured".to_owned(),
-            |file| format!("machines: none configured in {}", file.display()),
+            || "machines: no outbound machines".to_owned(),
+            |file| format!("machines: no outbound machines in {}", file.display()),
         );
         push_line(&mut out, &line);
         return out;
@@ -197,6 +198,12 @@ fn render_machines(
     out
 }
 
+// Cross-build reports carry the remote boot wall clock. Clock skew can
+// inflate this estimate or put the boot in the future.
+fn remote_process_facts(boot: &shepr_protocol::BootId, now: SystemTime) -> String {
+    process_facts(boot, Some((now, "approximately ")))
+}
+
 /// One machine's server as its own `shepr` reported it: its state, pid and
 /// uptime, its counts when it is of that host's build, then the builds when
 /// they disagree. A server that is not the build installed beside it was
@@ -212,10 +219,10 @@ fn machine_line(overview: &StatusOverviewJson, now: SystemTime) -> String {
         }
         ServerStatus::Starting(identity) => format!(
             "starting{}, restoring panes",
-            process_facts(&identity.boot_id, Some(now))
+            remote_process_facts(&identity.boot_id, now)
         ),
         ServerStatus::Running(identity) => {
-            let mut running = format!("running{}", process_facts(&identity.boot_id, Some(now)));
+            let mut running = format!("running{}", remote_process_facts(&identity.boot_id, now));
             if let Some(summary) = overview.summary {
                 running.push_str(&format!(
                     "   {}",
@@ -226,6 +233,8 @@ fn machine_line(overview: &StatusOverviewJson, now: SystemTime) -> String {
                         blocked_agents: summary.blocked_agents,
                     })
                 ));
+            } else if overview.summary_error.is_some() {
+                running.push_str("   counts unavailable");
             }
             running
         }
@@ -518,7 +527,7 @@ fn render_server(out: &mut String, overview: &Overview<'_>) {
             out,
             &format!(
                 "server: starting{}, restoring panes",
-                process_facts(&status.boot_id, Some(overview.now))
+                process_facts(&status.boot_id, Some((overview.now, "")))
             ),
         ),
         ServerPresence::Running(status) => {
@@ -526,7 +535,7 @@ fn render_server(out: &mut String, overview: &Overview<'_>) {
                 out,
                 &format!(
                     "server: running{}",
-                    process_facts(&status.boot_id, Some(overview.now))
+                    process_facts(&status.boot_id, Some((overview.now, "")))
                 ),
             );
             match &overview.summary {
@@ -552,13 +561,13 @@ fn render_server(out: &mut String, overview: &Overview<'_>) {
 
 /// `, pid N` and, given the time now, `, up 3h12m`, from what the boot
 /// identity records: the server's pid and the wall clock at its start.
-fn process_facts(boot_id: &shepr_protocol::BootId, now: Option<SystemTime>) -> String {
+fn process_facts(boot_id: &shepr_protocol::BootId, now: Option<(SystemTime, &str)>) -> String {
     let pid = format!(", pid {}", boot_id.process_id());
     let up = now
-        .and_then(|now| uptime(boot_id, now))
-        .map_or_else(String::new, |uptime| {
-            format!(", up {}", uptime_label(uptime))
-        });
+        .and_then(|(now, qualifier)| {
+            uptime(boot_id, now).map(|elapsed| format!(", up {qualifier}{}", uptime_label(elapsed)))
+        })
+        .unwrap_or_default();
     format!("{pid}{up}")
 }
 
@@ -1024,6 +1033,7 @@ mod tests {
                 socket: "/run/user/1000/shepr/shepr.sock".into(),
             },
             summary,
+            summary_error: None,
         }
     }
 
@@ -1031,6 +1041,10 @@ mod tests {
     fn a_machine_line_judges_the_remote_server_against_this_build() {
         let this = shepr_protocol::BUILD_ID;
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(BOOTED_AT + 3 * 3600 + 12 * 60);
+        let mut failed = remote_overview(this, Some(("running", this)), None);
+        failed.summary_error = Some("request_failed".into());
+        let future = machine_line(&failed, SystemTime::UNIX_EPOCH);
+        assert_eq!(future, "running, pid 41233   counts unavailable");
         let counts = ServerSummaryJson {
             workspaces: 3,
             panes: 7,
@@ -1042,7 +1056,7 @@ mod tests {
                 &remote_overview(this, Some(("running", this)), Some(counts)),
                 now
             ),
-            "running, pid 41233, up 3h12m   workspaces 3   panes 7   agents 4 (1 blocked)"
+            "running, pid 41233, up approximately 3h12m   workspaces 3   panes 7   agents 4 (1 blocked)"
         );
         assert_eq!(
             machine_line(&remote_overview(this, None, None), now),
@@ -1054,7 +1068,7 @@ mod tests {
                 &remote_overview(this, Some(("running", OTHER_BUILD)), None),
                 now
             ),
-            "running, pid 41233, up 3h12m; the server is not the installed build (server 5a1c09e2..., installed 38df64ce...): restart it to update"
+            "running, pid 41233, up approximately 3h12m; the server is not the installed build (server 5a1c09e2..., installed 38df64ce...): restart it to update"
                 .replace("38df64ce...", &short_build(this.parse().expect("build")))
         );
         // A host whose install and server agree, but on another build.
@@ -1103,7 +1117,7 @@ mod tests {
         );
         let empty = render_machines(&[], &paths, SystemTime::UNIX_EPOCH);
         assert!(
-            empty.starts_with("\nmachines: none configured in "),
+            empty.starts_with("\nmachines: no outbound machines in "),
             "{empty}"
         );
     }

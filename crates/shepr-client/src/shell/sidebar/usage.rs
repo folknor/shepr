@@ -11,9 +11,10 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
 };
+#[cfg(test)]
 use shepr_protocol::usage::CodexReset;
 
-use crate::usage::{Account, CODEX_RESETS_URL, Figure, Standing, countdown, login_problem, merge};
+use crate::usage::{Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, login_problem, merge, reset_text};
 
 pub(super) struct Panel {
     area: Rect,
@@ -66,24 +67,6 @@ struct Entry {
     rows: Vec<Line>,
 }
 
-const SOURCE: &str = "codex-resets.com";
-
-fn reset_label(reset: CodexReset, width: u16) -> String {
-    let kind = if reset.banked { "Banked" } else { "Reset" };
-    match reset.minutes {
-        None => format!("{kind} time pending"),
-        Some(0) => format!("{kind} pending"),
-        Some(minutes) => {
-            let time = countdown(minutes);
-            if reset.banked && display_width("Banked reset in ") + display_width(&time) <= width {
-                format!("Banked reset in {time}")
-            } else {
-                format!("{kind} in {time}")
-            }
-        }
-    }
-}
-
 /// Replaces the provider in `text` by its first letters when the whole does not fit, so the
 /// machine that tells two accounts apart stays readable.
 fn fit(account: &Account, text: String, width: u16) -> String {
@@ -121,6 +104,7 @@ fn entry(account: &Account, width: u16) -> Option<Entry> {
     })
 }
 
+/// One warning per provider, host and remedy. Several logins can share it.
 fn warnings(accounts: &[Account], width: u16) -> Vec<String> {
     let mut out = Vec::new();
     for account in accounts {
@@ -153,7 +137,7 @@ fn plan(accounts: &[Account], width: u16, budget: usize) -> Vec<Line> {
         }
         entries.sort_by_key(|entry| entry.rows[0].tone == Tone::Muted);
         if warnings.len() > 1 {
-            warnings = vec![format!("fix {} logins", warnings.len())];
+            warnings = vec![format!("{} warnings", warnings.len())];
         }
     }
     let mut room = budget - warnings.len().min(budget);
@@ -220,7 +204,7 @@ pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
             .iter()
             .filter(|e| e.state.usable())
             .find_map(|e| e.snapshot()?.codex_reset)
-            .map(|r| reset_label(r, width))
+            .map(|r| reset_text(r, Some(width)).1)
     } else {
         None
     };
@@ -383,6 +367,26 @@ mod tests {
     }
 
     #[test]
+    fn one_row_counts_distinct_host_warnings() {
+        let bad = failed(Provider::Claude, Health::Expired);
+        let rows = [bad.clone(), bad, failed(Provider::Claude, Health::Denied)];
+        assert_eq!(planned(&[("desk", &rows)], 24, 1), ["2 warnings||"]);
+    }
+
+    #[test]
+    fn reset_widths() {
+        for (minutes, wide, narrow) in [
+            (None, "Banked reset time pending", "Banked time pending"),
+            (Some(0), "Banked reset still pending", "Banked pending"),
+            (Some(90), "Banked reset in 1h 30m", "Banked in 1h 30m"),
+        ] {
+            let reset = CodexReset { banked: true, minutes };
+            assert_eq!(reset_text(reset, Some(30)).1, wide);
+            assert_eq!(reset_text(reset, Some(19)).1, narrow);
+        }
+    }
+
+    #[test]
     fn machines_without_figures_stay_out_and_a_broken_login_names_its_provider() {
         let quiet = [
             Health::Missing,
@@ -405,16 +409,26 @@ mod tests {
                     ("bygg", std::slice::from_ref(&shared)),
                     ("speilegg", &[expired, helper]),
                 ],
-                21,
+                25,
                 20,
             ),
             [
                 "Codex (2 hosts)||",
                 "81%||2h",
-                "Cl speilegg: sign in||",
-                "Co speilegg: sign in||",
+                "Cl speilegg: check command||",
+                "Codex speilegg: sign in||",
             ]
         );
+    }
+
+    #[test]
+    fn low_figures_use_the_shared_boundary() {
+        let mut reading = sample(1, 500);
+        for (left, tone) in [(Some(9), Tone::Bad), (Some(10), Tone::Bad), (Some(11), Tone::Good), (None, Tone::Muted)] {
+            reading.windows[0].remaining_percent = left;
+            let accounts = merge([("desk", std::slice::from_ref(&reading))].into_iter());
+            assert!(plan(&accounts, 24, 2)[1].tone == tone);
+        }
     }
 
     #[test]
@@ -485,9 +499,9 @@ mod tests {
         let rows = planned(&hosts, 24, 6);
         assert_eq!(rows.len(), 6);
         assert!(rows[0].ends_with("|+2"), "{rows:?}");
-        assert_eq!(rows[5], "fix 2 logins||");
+        assert_eq!(rows[5], "2 warnings||");
         let rows = planned(&hosts, 24, 3);
-        assert_eq!(rows[2], "fix 2 logins||+1");
+        assert_eq!(rows[2], "2 warnings||+1");
         assert_eq!(planned(&[("a", &broken[..2])], 24, 3)[2], "+1 accounts||");
     }
 

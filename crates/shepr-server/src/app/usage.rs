@@ -29,6 +29,8 @@ use std::time::Instant;
 
 use shepr_agent::Agent;
 use shepr_core::layout::PaneId;
+use shepr_detect::pane_owner::{self, AgentProcess};
+use shepr_mux::pane::PaneRuntimeRegistry;
 use shepr_platform::{Pid, ProcessInstance};
 use shepr_usage::{
     DiscoveredSource, OnUnwind, Provider, SourceLocator, SourceOrigin, UsageConfig, UsageSnapshot,
@@ -53,6 +55,9 @@ pub(crate) struct UsageTracking {
     server_sources: Vec<DiscoveredSource>,
     panes: HashMap<PaneId, PaneDiscovery>,
     sent: Option<Vec<DiscoveredSource>>,
+    /// Server sources are fixed. Only a pane gaining or losing a directory
+    /// can require another sort and deduplication.
+    sources_dirty: bool,
     active: Option<bool>,
     activation: u64,
     /// Scan threads alive, stuck or invalidated ones included; a slot frees
@@ -205,6 +210,7 @@ impl App {
             server_sources: server_sources(),
             panes: HashMap::new(),
             sent: None,
+            sources_dirty: true,
             active: None,
             activation: 0,
             scans_alive: 0,
@@ -231,7 +237,6 @@ impl App {
     /// scheduled or accepted, the pane shell's start time.
     pub(crate) fn service_usage(&mut self, active: bool) -> bool {
         let now = self.clock.now;
-        let hinted = self.usage_hinted_panes();
         let Some(usage) = self.usage.as_mut() else {
             return false;
         };
@@ -247,11 +252,12 @@ impl App {
                 usage.next_snapshot_read = now;
             }
         }
+        let hinted = Self::usage_hinted_panes(&self.state, &self.terminal_runtimes);
         usage.refresh_panes(&hinted, now);
         usage.take_results(now);
         if active {
             usage.expire_attempts(now);
-            usage.start_scans(now);
+            usage.start_scans(now, &self.terminal_runtimes);
         }
         usage.send_sources();
         // Left set while nobody is attached: the attach reads at once anyway.
@@ -338,11 +344,14 @@ impl App {
     }
 
     /// Every pane whose agent is Claude or Codex, with its shell's pid.
-    fn usage_hinted_panes(&self) -> HashMap<PaneId, (Pid, Provider)> {
+    fn usage_hinted_panes(
+        state: &super::AppState,
+        runtimes: &PaneRuntimeRegistry,
+    ) -> HashMap<PaneId, (Pid, Provider)> {
         let mut hinted = HashMap::new();
-        for workspace in self.state.workspaces().iter() {
+        for workspace in state.workspaces().iter() {
             for pane_id in workspace.tree().pane_ids() {
-                let Some(pane) = self.state.pane(pane_id) else {
+                let Some(pane) = state.pane(pane_id) else {
                     continue;
                 };
                 let ownership = pane.terminal().ownership();
@@ -353,8 +362,8 @@ impl App {
                 else {
                     continue;
                 };
-                let Some(shell) = self
-                    .lookup_runtime(pane_id)
+                let Some(shell) = runtimes
+                    .get(&pane_id)
                     .and_then(shepr_mux::pane::PaneRuntime::child_pid)
                 else {
                     continue;
@@ -371,7 +380,11 @@ impl UsageTracking {
     /// at once; a pane no longer running a tracked agent is dropped (the
     /// worker may still remember its directory).
     fn refresh_panes(&mut self, hinted: &HashMap<PaneId, (Pid, Provider)>, now: Instant) {
-        self.panes.retain(|pane, _| hinted.contains_key(pane));
+        self.panes.retain(|pane, state| {
+            let keep = hinted.contains_key(pane);
+            self.sources_dirty |= !keep && state.found.is_some();
+            keep
+        });
         for (pane, (shell, provider)) in hinted {
             match self.panes.get_mut(pane) {
                 Some(state) if state.hint == *provider && state.shell == *shell => {}
@@ -383,7 +396,7 @@ impl UsageTracking {
                     state.shell = *shell;
                     state.due = now;
                     state.uncertain_streak = 0;
-                    state.found = None;
+                    self.sources_dirty |= state.found.take().is_some();
                     state.attempt = None;
                 }
                 None => {
@@ -429,6 +442,7 @@ impl UsageTracking {
                         && same_shell
                         && source.locator.provider == pane.hint =>
                 {
+                    self.sources_dirty |= pane.found.as_ref() != Some(&source);
                     pane.found = Some(source);
                     true
                 }
@@ -445,7 +459,7 @@ impl UsageTracking {
                 pane.uncertain_streak = 0;
                 pane.due = now + USAGE_DISCOVERY_INTERVAL;
             } else {
-                pane.uncertain(now);
+                self.sources_dirty |= pane.uncertain(now);
             }
         }
     }
@@ -459,14 +473,14 @@ impl UsageTracking {
                 && now.saturating_duration_since(attempt.started) > USAGE_DISCOVERY_SCAN_DEADLINE
             {
                 pane.attempt = None;
-                pane.uncertain(now);
+                self.sources_dirty |= pane.uncertain(now);
             }
         }
     }
 
     /// Admits due panes, longest overdue first, while slots are free. A pane
     /// left waiting stays due and is admitted as slots free up.
-    fn start_scans(&mut self, now: Instant) {
+    fn start_scans(&mut self, now: Instant, runtimes: &PaneRuntimeRegistry) {
         let mut due: Vec<(Instant, PaneId)> = self
             .panes
             .iter()
@@ -486,7 +500,7 @@ impl UsageTracking {
             // The shell incarnation the scan is for, sampled now while the
             // pane runtime holds the child unreaped.
             let Ok(shell) = ProcessInstance::current(pane.shell) else {
-                pane.uncertain(now);
+                self.sources_dirty |= pane.uncertain(now);
                 continue;
             };
             self.next_attempt += 1;
@@ -496,6 +510,10 @@ impl UsageTracking {
                 provider: pane.hint,
                 shell,
             };
+            let held = runtimes
+                .get(&pane_id)
+                .and_then(|runtime| runtime.owner_watch().current())
+                .and_then(|observation| observation.owner);
             let tx = self.results_tx.clone();
             let started = std::thread::Builder::new()
                 .name("usage-discover".into())
@@ -510,7 +528,7 @@ impl UsageTracking {
                             })
                             .ok();
                     }));
-                    let outcome = scan(attempt.shell, attempt.provider);
+                    let outcome = scan(attempt.shell, attempt.provider, held);
                     tx.send(ScanResult {
                         pane: pane_id,
                         attempt: attempt.id,
@@ -526,13 +544,16 @@ impl UsageTracking {
             } else {
                 // A thread could not start: retried after a backoff, so the
                 // loop does not spin on it.
-                pane.uncertain(now);
+                self.sources_dirty |= pane.uncertain(now);
                 return;
             }
         }
     }
 
     fn send_sources(&mut self) {
+        if !std::mem::take(&mut self.sources_dirty) {
+            return;
+        }
         let mut sources: Vec<DiscoveredSource> = self
             .server_sources
             .iter()
@@ -553,8 +574,8 @@ impl UsageTracking {
 impl PaneDiscovery {
     /// Schedules a retry after an uncertain outcome, the delay doubling with
     /// each consecutive one up to the discovery interval.
-    fn uncertain(&mut self, now: Instant) {
-        self.found = None;
+    /// Returns whether this withdrew a confirmed source.
+    fn uncertain(&mut self, now: Instant) -> bool {
         self.due = now
             + shepr_usage::retry_delay(
                 USAGE_DISCOVERY_RETRY_START,
@@ -562,6 +583,7 @@ impl PaneDiscovery {
                 self.uncertain_streak,
             );
         self.uncertain_streak = self.uncertain_streak.saturating_add(1);
+        self.found.take().is_some()
     }
 }
 
@@ -635,28 +657,17 @@ fn server_sources() -> Vec<DiscoveredSource> {
 /// Recognizes the agent in a pane's foreground job, by the same selection
 /// as detection, and resolves the directory it uses from its environment.
 /// Blocking: runs on a discovery thread.
-fn scan(shell: ProcessInstance, hint: Provider) -> ScanOutcome {
+fn scan(shell: ProcessInstance, hint: Provider, held: Option<AgentProcess>) -> ScanOutcome {
     if !shell.is_live() {
         return ScanOutcome::Uncertain("the pane shell is gone");
     }
-    // The leader job first, as detection does; the shell's job only when the
-    // leader names no agent.
-    let leader_job = shepr_platform::foreground_process_group_id(shell.pid)
-        .and_then(shepr_platform::foreground_group_leader_job);
-    let from_leader = leader_job
-        .as_ref()
-        .and_then(shepr_detect::select_agent_process_in_job)
-        .map(|selected| (selected.agent, selected.process.clone()));
-    let selected = match from_leader {
-        Some(selected) => Some(selected),
-        None => shepr_platform::foreground_job(shell.pid).and_then(|job| {
-            shepr_detect::select_agent_process_in_job(&job)
-                .map(|selected| (selected.agent, selected.process.clone()))
-        }),
-    };
-    let Some((agent, process)) = selected else {
+    // The watch supplies only the incumbent. Re-establish its foreground
+    // line here, independently of detection and without publishing a tenure.
+    let evidence = pane_owner::observe(shell.pid, held, None);
+    let Some(candidate) = evidence.foreground_candidate() else {
         return ScanOutcome::Uncertain("no agent process in the foreground");
     };
+    let AgentProcess { agent, process } = candidate.identity;
     let Some(provider) = provider_of(agent) else {
         return ScanOutcome::Uncertain("the foreground agent is not tracked");
     };
@@ -664,14 +675,14 @@ fn scan(shell: ProcessInstance, hint: Provider) -> ScanOutcome {
         return ScanOutcome::Uncertain("the foreground agent is not the pane's reported agent");
     }
     let names: [&[u8]; 2] = [provider.override_variable().as_bytes(), b"HOME"];
-    let Ok(values) = shepr_platform::read_allowlisted_environ(process.instance(), &names) else {
+    let Ok(values) = shepr_platform::read_allowlisted_environ(process, &names) else {
         return ScanOutcome::Uncertain("the agent environment could not be read");
     };
     // The read is evidence only if the process is still what was recognized
     // and the pane still runs the same shell.
     let fresh = shepr_platform::process_facts(process.pid);
     let same = fresh.as_ref().is_some_and(|fresh| {
-        *fresh == process && shepr_detect::identify_agent_process(fresh) == Some(agent)
+        fresh == &candidate.facts && shepr_detect::identify_agent_process(fresh) == Some(agent)
     });
     if !same || !shell.is_live() {
         return ScanOutcome::Uncertain("the agent process changed during the scan");
@@ -734,7 +745,7 @@ mod tests {
             }),
         };
         for seconds in [5, 10, 20, 40, 60, 60] {
-            pane.uncertain(now);
+            assert_eq!(pane.uncertain(now), seconds == 5);
             assert!(pane.found.is_none());
             assert_eq!(pane.due - now, std::time::Duration::from_secs(seconds));
         }

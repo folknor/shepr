@@ -767,17 +767,22 @@ pub(super) async fn execute(
             operation,
             project,
             target,
-        } => super::deploy::inspect(location, operation, &project, &target, record).await,
+        } => {
+            let home = super::deploy::home()?;
+            super::deploy::inspect(location, &home, operation, &project, &target, record).await
+        }
         Action::Publish {
             ref project,
             ref target,
             ..
         } => {
             progress.send_replace(format!("Rechecking the plan for {project} on {target}."));
+            let home = super::deploy::home()?;
             let checked = tokio::time::timeout(
                 crate::limits::MASTER_CALL,
                 super::deploy::inspect(
                     location,
+                    &home,
                     shepr_api::schema::master::DeployOperation::Preview,
                     project,
                     target,
@@ -788,7 +793,7 @@ pub(super) async fn execute(
             .map_err(|_| io::Error::other("Deploy check timed out before launch"))??;
             match checked {
                 Event::Approval { action: reviewed } if reviewed == action => {
-                    super::deploy::publish(location, project, target, progress, record).await
+                    super::deploy::publish(location, &home, project, target, progress, record).await
                 }
                 mut changed => {
                     if let Event::Approval {

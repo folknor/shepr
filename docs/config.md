@@ -182,6 +182,8 @@ Master or the agent in the focused pane is working. Always also listens
 outside dictation. There is no speaker identification. Background speech
 can trigger a command or start an ordinary dictation. Use the keys if
 that is a risk. Stop and send follows the normal release checks.
+If a phrase from a recording is recognized after release, only Cancel
+still applies. It cancels that recording even if another has started.
 A command can remain in the transcript. The engine does not cut it out.
 If the machine is too busy to check part of a dictation for phrases, the
 window keeps the words for review instead of sending them.

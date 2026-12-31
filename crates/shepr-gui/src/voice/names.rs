@@ -264,7 +264,6 @@ impl Desktop {
 fn correction(heard: &str, answer: Option<ResultData>, master: bool) -> (String, Vec<String>) {
     answer
         .and_then(|answer| names::corrected(heard, answer, master))
-        .filter(|(text, _)| single_line(text) == *text)
         .map_or_else(
             || (heard.to_owned(), vec![]),
             |(text, changes)| {

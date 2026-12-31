@@ -25,8 +25,7 @@ fn evidence(group: u32, rows: &[(u32, u32, u32, &str)]) -> Evidence {
         .iter()
         .map(|&(n, parent, group, name)| {
             let process = ForegroundProcess {
-                pid: pid(n),
-                start_ticks: instance(n).start_ticks,
+                instance: instance(n),
                 name: name.into(),
                 argv: (name != "?").then(|| vec![name.into()]),
             };
@@ -36,7 +35,7 @@ fn evidence(group: u32, rows: &[(u32, u32, u32, &str)]) -> Evidence {
                     process: instance(n),
                     parent: Pid::new(parent),
                     group: Pgid::led_by(pid(group)),
-                    value: recognize(&process, &[]),
+                    value: recognize(process, &[]),
                 }),
             )
         })
@@ -123,9 +122,11 @@ fn held_mapping_precedes_leader_and_partial_scans_require_proof() {
     e.held = Some(agent(2, Agent::Claude));
     e.lines.partial = true;
     assert_eq!(winner(&e), agent(2, Agent::Claude));
+    assert_eq!(e.foreground_candidate().map(|c| c.identity), Some(winner(&e)));
     e.lines.members.remove(&pid(3));
     e.held = None;
     assert_eq!(e.resolve().owner, Owner::Undecided);
+    assert_eq!(e.foreground_candidate(), None);
     e.lines.partial = false;
     assert_eq!(winner(&e), agent(2, Agent::Claude));
 }
@@ -215,14 +216,13 @@ fn oversized_inline_payloads_need_complete_execution_flags() {
         ("bash", vec!["sh", "-lc"]),
     ] {
         let process = ForegroundProcess {
-            pid: pid(1),
-            start_ticks: 1,
+            instance: instance(1),
             name: name.into(),
             argv: None,
         };
         let args = prefix.into_iter().map(String::from).collect::<Vec<_>>();
-        assert_eq!(recognize(&process, &args), Recognition::Other);
-        assert_eq!(recognize(&process, &args[..1]), Recognition::Unknown);
+        assert_eq!(recognize(process.clone(), &args), Recognition::Other);
+        assert_eq!(recognize(process, &args[..1]), Recognition::Unknown);
     }
 }
 
@@ -247,4 +247,21 @@ fn the_leader_shortcut_requires_a_decisive_outer_agent() {
     assert!(!e.leader_decides());
     e.held = None;
     assert!(!e.leader_decides());
+}
+
+#[test]
+fn usage_gets_the_outer_agents_exact_facts_only_while_foreground() {
+    let mut e = evidence(
+        3,
+        &[(1, 0, 1, "bash"), (2, 1, 2, "claude"), (3, 2, 3, "claude")],
+    );
+    let selected = e.foreground_candidate().expect("outer owner");
+    assert_eq!(selected.identity, winner(&e));
+    assert_eq!(selected.facts.instance, instance(2));
+    assert_eq!(selected.facts.argv, Some(vec!["claude".to_owned()]));
+
+    e.held = Some(selected.identity);
+    e.lines.foreground = Pgid::new(1);
+    assert_eq!(winner(&e), agent(2, Agent::Claude));
+    assert_eq!(e.foreground_candidate(), None);
 }

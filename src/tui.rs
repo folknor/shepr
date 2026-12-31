@@ -14,14 +14,10 @@ pub(crate) fn launch(
 ) -> CliResult<ProcessExit> {
     ensure_terminal_geometry().map_err(CliError::Terminal)?;
 
-    // Log setup warnings even for the disposable connectors used to
-    // check admission before terminal preflight.
     init_client_logging(paths)?;
-    shepr_client::admitted_connectors(loaded_config)
+    // Admission and all prompts precede local startup and terminal takeover.
+    let connectors = preflight::run(loaded_config)
         .map_err(|error| CliError::Client(error.into()))?;
-    // Prompts and restart offers must run before the client takes the
-    // terminal: it connects to machines with BatchMode and cannot answer one.
-    let connectors = preflight::run(loaded_config, paths);
     if let Some(notice) =
         shepr_client::ensure_local(paths, loaded_config.machines()).map_err(CliError::Launch)?
     {

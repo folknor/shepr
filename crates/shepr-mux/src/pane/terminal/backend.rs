@@ -498,13 +498,20 @@ impl PaneTerminal {
         Some(terminal_scroll_metrics(&core.terminal))
     }
 
-    /// Chunked copy-mode search. The terminal lock is released between
-    /// chunks; rows are absolute, so output meanwhile does not move them. A
-    /// resize or screen switch between chunks (or an unreadable core) ends
-    /// the scan early, and the window then reports itself incomplete.
+    /// Search the screen active at the first lock hold. Primary history
+    /// can scroll between chunks. A replacement invalidates even matches
+    /// already collected, while an unreadable core ends the scan early.
     pub(crate) fn search_text_window(
         &self,
         request: TerminalTextSearch<'_>,
+    ) -> TerminalSearchWindow {
+        self.search_with_yield(request, std::thread::yield_now)
+    }
+
+    pub(super) fn search_with_yield(
+        &self,
+        request: TerminalTextSearch<'_>,
+        mut between_chunks: impl FnMut(),
     ) -> TerminalSearchWindow {
         let Some(mut search) = TextSearch::new(request) else {
             return TerminalSearchWindow::empty();
@@ -522,11 +529,15 @@ impl PaneTerminal {
             let cols = terminal.cols();
             let screen = terminal.active_screen();
             let total_rows = terminal.total_rows();
-            let (scan_cols, scan_screen) = *scan.get_or_insert((cols, screen));
-            if (scan_cols, scan_screen) != (cols, screen) {
-                // Re-wrapped or switched screens while the lock was
-                // released: the rest would not continue the same text.
-                break;
+            let generation = terminal.screen_generation();
+            let (_, _, initial) = *scan.get_or_insert((cols, screen, generation));
+            if initial != generation {
+                // Even a switch back to the same screen can replace every
+                // row. Discard old matches and any half-built logical line.
+                return TerminalSearchWindow {
+                    complete: false,
+                    ..TerminalSearchWindow::empty()
+                };
             }
             let origin = terminal.history_origin();
             let end = terminal.absolute_row_for_screen(ScreenRow(total_rows));
@@ -564,9 +575,9 @@ impl PaneTerminal {
             }
             next = Some(row);
             // Give the PTY reader waiting on the lock a chance to take it.
-            std::thread::yield_now();
+            between_chunks();
         }
-        if let (Some(line), Some((cols, screen))) = (builder.trailing_line(), scan) {
+        if let (Some(line), Some((cols, screen, _))) = (builder.trailing_line(), scan) {
             search.scan_line(line, cols, screen);
         }
         let mut window = search.finish();

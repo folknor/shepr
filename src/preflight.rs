@@ -25,6 +25,23 @@ use shepr_launch::status::RuntimeStatus;
 mod words;
 use words::{local_notice, local_offer, prompt_notice, result_notices};
 
+/// Admission may create managed configs. Keep those owners through the
+/// prompt pass and return them to the client, including on a headless launch.
+pub(crate) fn run(
+    config: &shepr_config::ValidatedClientConfig,
+) -> io::Result<Vec<shepr_remote::MachineSshConnector>> {
+    admit_then_prompt(config, |connectors| prompt(connectors, config.paths()))
+}
+
+fn admit_then_prompt(
+    config: &shepr_config::ValidatedClientConfig,
+    prompt: impl FnOnce(&mut [shepr_remote::MachineSshConnector]),
+) -> io::Result<Vec<shepr_remote::MachineSshConnector>> {
+    let mut connectors = shepr_client::admitted_connectors(config)?;
+    prompt(&mut connectors);
+    Ok(connectors)
+}
+
 /// Authenticates the machines that need it, then offers to restart a running
 /// local server of another build. Every question needs a terminal; without one
 /// nothing is asked and nothing is stopped.
@@ -33,15 +50,10 @@ use words::{local_notice, local_offer, prompt_notice, result_notices};
 /// and keeps retrying. Host keys are never accepted; a machine whose key is
 /// unknown or changed is named so the operator can fix it. A local server left
 /// running is reported by the launch that follows.
-pub(crate) fn run(
-    config: &shepr_config::ValidatedClientConfig,
-    paths: &shepr_paths::AppPaths,
-) -> Vec<shepr_remote::MachineSshConnector> {
+fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_paths::AppPaths) {
     // Questions go to stderr and answers come from stdin, and ssh prompts use
     // the terminal too, so asking needs both to be a terminal.
     let can_prompt = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    let machines = config.machines();
-    let ssh = shepr_remote::MachineSshPreflight::new(paths);
     let mut before_authentication = |machine: &MachineConfig| {
         crate::cli::print_notice(&prompt_notice(machine));
     };
@@ -50,7 +62,7 @@ pub(crate) fn run(
     } else {
         None
     };
-    let (outcomes, connectors) = ssh.run(machines, authentication_prompt);
+    let outcomes = shepr_remote::run_machine_preflight(connectors, authentication_prompt);
 
     let mut decide_local = |status: &RuntimeStatus| {
         if confirm(&local_offer(status)) {
@@ -76,7 +88,6 @@ pub(crate) fn run(
     {
         crate::cli::print_notice(&notice);
     }
-    connectors
 }
 
 /// Asks `question` on stderr and reads one line directly from stdin's file
@@ -146,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn connector_admission_rejects_an_impossible_control_socket_path() {
+    fn an_impossible_control_socket_path_refuses_launch_before_any_prompt() {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
 
@@ -179,7 +190,9 @@ mod tests {
             paths.clone(),
         );
 
-        let Err(error) = shepr_client::admitted_connectors(&config) else {
+        let Err(error) = admit_then_prompt(&config, |_| {
+            panic!("neither authentication nor local restart may be offered");
+        }) else {
             panic!("the SSH control socket path cannot fit");
         };
         assert!(

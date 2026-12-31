@@ -226,14 +226,63 @@ impl Delivery {
         if !self.build.is_this_build() {
             return Err("drive receiver build mismatch");
         }
+        check_prompt(&self.action)?;
         Ok(self.action)
     }
 }
 
+// Leave room for JSON escaping and the pinned fleet alongside a prompt.
+const ENVELOPE_BYTES: u64 = 256 * 1024;
+
+fn envelope_bytes(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(ENVELOPE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > ENVELOPE_BYTES {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+// A blocking stdin read can outlive the deadline. Only this one-shot CLI
+// process owns the reader, and it exits on timeout before dispatch.
+fn receive_bytes(
+    reader: impl std::io::Read + Send + 'static,
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(envelope_bytes(reader));
+    })?;
+    receive.recv_timeout(timeout).map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
+        std::sync::mpsc::RecvTimeoutError::Disconnected => std::io::ErrorKind::BrokenPipe,
+    })?
+}
+
+pub(super) fn read_envelope<T: serde::de::DeserializeOwned>() -> std::io::Result<T> {
+    let bytes = receive_bytes(std::io::stdin(), Duration::from_secs(10))?;
+    serde_json::from_slice(&bytes).map_err(std::io::Error::from)
+}
+
+// The authoritative server validator and its limit are private. Reject
+// malformed prompts here before either fleet lookup or receiver dispatch.
+fn check_prompt(action: &Action) -> Result<(), &'static str> {
+    if let Action::Prompt(prompt) = action {
+        let text = &prompt.text;
+        if text.trim().is_empty()
+            || text.len() > 4096
+            || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        {
+            return Err("invalid drive prompt");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> CliResult<i32> {
     let Command::Call { machine, action } = command else {
-        let delivery = serde_json::from_reader::<_, Delivery>(std::io::stdin().lock())
-            .map_err(std::io::Error::from)?;
+        let delivery: Delivery = read_envelope()?;
         // SSH discards the response on nonzero exit. A pre-dispatch
         // refusal is a complete report, even for a send.
         let result = match delivery.checked() {
@@ -244,6 +293,7 @@ pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> Cl
         return Ok(0);
     };
     let action = action.as_ref();
+    check_prompt(action).map_err(std::io::Error::other)?;
     let paths = AppPaths::resolve_with_config()?;
     let master = pinned.is_some();
     let show = pinned.as_ref().is_some_and(|(_, show)| *show);
@@ -592,6 +642,30 @@ fn check(status: DriveStatus, submission: &str, expired: bool) -> Option<Report>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_input_requires_eof_within_both_bounds() {
+        use std::os::unix::net::UnixStream;
+        let (reader, _writer) = UnixStream::pair().expect("local stream");
+        let error = receive_bytes(reader, Duration::from_millis(50)).expect_err("open writer");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(envelope_bytes(std::io::repeat(0)).is_err());
+    }
+
+    #[test]
+    fn prompt_limit_counts_utf8_bytes_before_routing() {
+        let check = |text: String| {
+            check_prompt(&Action::Prompt(DrivePrompt {
+                pane_id: "w1:p1".into(),
+                offer: "offer".into(),
+                text,
+            }))
+        };
+        assert!(check("ab".repeat(2048)).is_ok());
+        assert!(check("é".repeat(2049)).is_err());
+        assert!(check("a\rb".into()).is_err());
+        assert!(check(" \t".into()).is_err());
+    }
 
     #[test]
     fn replacement_receiver_refuses_the_initiating_build() {

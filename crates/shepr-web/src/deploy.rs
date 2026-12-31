@@ -3,6 +3,7 @@ use crate::limits;
 use anyhow::{Context, Result, ensure};
 use axum::http::HeaderMap;
 use serde::Deserialize;
+use shepr_protocol::{BUILD_ID, BuildIdentity};
 use std::{io, net::SocketAddr, path::Path};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -12,16 +13,26 @@ use tokio::{
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Declaration {
-    pub(crate) listen: SocketAddr,
+struct RawDeclaration {
+    listen: SocketAddr,
     origin: String,
     owner: Option<String>,
+}
+
+pub(crate) struct Declaration {
+    pub(crate) listen: SocketAddr,
+    browser: Browser,
+}
+
+enum Browser {
+    Local { authority: String },
+    Proxy { authority: String, login: String },
 }
 
 impl Declaration {
     fn parse(data: &str) -> Result<Self> {
         // TOML errors include source excerpts and values even in their causes.
-        let d: Self = toml::from_str(data).map_err(|error| {
+        let d: RawDeclaration = toml::from_str(data).map_err(|error| {
             // A missing field has no line of its own. Its span is the whole file.
             if let Some(name) = ["listen", "origin"]
                 .into_iter()
@@ -46,32 +57,36 @@ impl Declaration {
             d.listen.ip().is_loopback() && d.listen.port() != 0,
             "listen must be a fixed loopback address"
         );
-        let local = format!("http://{}", d.listen);
+        let local = d.listen.to_string();
         // Browsers leave the scheme's default port out.
         let local = local.strip_suffix(":80").unwrap_or(&local);
-        if d.origin == local {
+        let browser = if d.origin.strip_prefix("http://") == Some(local) {
             ensure!(
                 d.owner.is_none(),
                 "local development origin takes no proxy identity"
             );
+            Browser::Local { authority: local.to_owned() }
         } else {
+            let authority = d.origin.strip_prefix("https://").unwrap_or_default();
             ensure!(
-                d.origin
-                    .strip_prefix("https://")
-                    .is_some_and(canonical_authority),
+                canonical_authority(authority),
                 "expected the exact HTTPS origin a browser sends: a lowercase \
                  host name, no path and no default port"
             );
-            ensure!(
-                d.owner.as_deref().is_some_and(|s| {
+            let login = d
+                .owner
+                .filter(|s| {
                     !s.is_empty()
                         && s.trim() == s
                         && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-                }),
-                "set owner to the Serve login"
-            );
-        }
-        Ok(d)
+                })
+                .context("set owner to the Serve login")?;
+            Browser::Proxy {
+                authority: authority.to_owned(),
+                login,
+            }
+        };
+        Ok(Self { listen: d.listen, browser })
     }
 
     pub(crate) fn read(path: &Path) -> Result<Option<Self>> {
@@ -96,46 +111,79 @@ impl Declaration {
         Self::parse(&data)
     }
 
-    pub(crate) fn accepts(&self, headers: &HeaderMap, socket: bool) -> bool {
+    pub(crate) fn accepts_asset(&self, headers: &HeaderMap) -> bool {
         let value = |key: &str| headers.get(key).and_then(|v| v.to_str().ok());
-        let authority = self.origin.split_once("://").map(|(_, a)| a);
-        value("host") == authority
-            && (!socket || value("origin") == Some(self.origin.as_str()))
-            && self
-                .owner
-                .as_ref()
-                .is_none_or(|owner| value("tailscale-user-login") == Some(owner.as_str()))
+        match &self.browser {
+            Browser::Local { authority } => value("host") == Some(authority.as_str()),
+            Browser::Proxy { authority, login } => {
+                value("host") == Some(authority.as_str())
+                    && value("tailscale-user-login") == Some(login.as_str())
+            }
+        }
+    }
+
+    pub(crate) fn accepts_upgrade(&self, headers: &HeaderMap) -> bool {
+        let origin = match &self.browser {
+            Browser::Local { authority } => format!("http://{authority}"),
+            Browser::Proxy { authority, .. } => format!("https://{authority}"),
+        };
+        self.accepts_asset(headers)
+            && headers.get("origin").is_some_and(|v| v == origin.as_str())
     }
 
     pub(crate) async fn deploy(&self) -> Result<()> {
-        timeout(limits::DEPLOY, async {
-            let mut restart = tokio::process::Command::from(shepr_platform::child_command(
-                "systemctl",
-                Path::new("/"),
-            ));
-            let status = restart
-                // The cowbell hook can run without a login environment.
-                .env(
-                    shepr_core::env::EnvVar::XdgRuntimeDir,
-                    format!("/run/user/{}", shepr_platform::effective_uid()),
-                )
-                .kill_on_drop(true)
-                .args(["--user", "restart", "shepr-web.service"])
-                .status()
-                .await?;
-            ensure!(status.success(), "web restart failed with {status}");
-            loop {
-                if matches!(
-                    timeout(limits::PROBE, probe(self.listen)).await,
-                    Ok(Ok(true))
-                ) {
-                    return Ok(());
-                }
-                sleep(limits::RETRY).await;
-            }
-        })
+        deploy_with(self.listen, restart(), probe, sleep, limits::DEPLOY)
+            .await
+            .with_context(|| format!("deploy shepr-web.service at {}, expected build {BUILD_ID}", self.listen))
+    }
+}
+
+async fn restart() -> Result<()> {
+    let mut restart = tokio::process::Command::from(shepr_platform::child_command(
+        "systemctl",
+        Path::new("/"),
+    ));
+    let status = restart
+        // The cowbell hook can run without a login environment.
+        .env(
+            shepr_core::env::EnvVar::XdgRuntimeDir,
+            format!("/run/user/{}", shepr_platform::effective_uid()),
+        )
+        .kill_on_drop(true)
+        .args(["--user", "restart", "shepr-web.service"])
+        .status()
         .await
-        .context("web deployment deadline passed without a matching build")?
+        .context("run systemctl --user restart shepr-web.service")?;
+    ensure!(status.success(), "web restart failed with {status}");
+    Ok(())
+}
+
+async fn deploy_with(
+    address: SocketAddr,
+    restart: impl Future<Output = Result<()>>,
+    mut probe: impl AsyncFnMut(SocketAddr) -> Result<()>,
+    wait: impl AsyncFn(std::time::Duration),
+    budget: std::time::Duration,
+) -> Result<()> {
+    let mut last = None;
+    let mut restarting = true;
+    let result = timeout(budget, async {
+        restart.await?;
+        restarting = false;
+        loop {
+            last = Some(match timeout(limits::PROBE, probe(address)).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => error,
+                Err(_) => anyhow::anyhow!("health probe timed out"),
+            });
+            wait(limits::RETRY).await;
+        }
+    }).await;
+    match result {
+        Ok(result) => result,
+        Err(_) if restarting => anyhow::bail!("systemctl restart timed out, manager job may still run"),
+        Err(_) => Err(last.unwrap_or_else(|| anyhow::anyhow!("first probe unfinished")))
+            .context("health deadline passed, last failure"),
     }
 }
 
@@ -149,6 +197,9 @@ fn canonical_authority(authority: &str) -> bool {
     };
     host.split('.').all(|label| {
         !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && !label.starts_with("xn--")
             && label
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -156,14 +207,17 @@ fn canonical_authority(authority: &str) -> bool {
         // A numeric last label makes a browser read an IPv4 address.
         .rsplit('.')
         .next()
-        .is_some_and(|label| label.starts_with(|c: char| c.is_ascii_lowercase()))
+        .is_some_and(|label| {
+            !label.bytes().all(|b| b.is_ascii_digit())
+                && !label.strip_prefix("0x").is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
         && port.is_none_or(|port| {
             port.parse::<u16>()
                 .is_ok_and(|n| n != 0 && n != 443 && n.to_string() == port)
         })
 }
 
-async fn probe(address: SocketAddr) -> Result<bool> {
+async fn probe(address: SocketAddr) -> Result<()> {
     let mut stream = TcpStream::connect(address).await?;
     stream
         .write_all(
@@ -171,18 +225,26 @@ async fn probe(address: SocketAddr) -> Result<bool> {
                 .as_bytes(),
         )
         .await?;
-    let mut reply = String::new();
+    let mut reply = Vec::new();
     stream
         .take(limits::REPLY)
-        .read_to_string(&mut reply)
+        .read_to_end(&mut reply)
         .await?;
-    Ok(matching(&reply))
+    matching(std::str::from_utf8(&reply).context("invalid health encoding")?)
 }
-fn matching(reply: &str) -> bool {
-    reply.starts_with("HTTP/1.1 200 ")
-        && reply
-            .split_once("\r\n\r\n")
-            .is_some_and(|(_, id)| shepr_protocol::builds_match(id, shepr_protocol::BUILD_ID))
+
+fn matching(reply: &str) -> Result<()> {
+    let (headers, body) = reply.split_once("\r\n\r\n").context("incomplete health response")?;
+    let status = headers.strip_prefix("HTTP/1.1 ")
+        .and_then(|line| line.split_once(' '))
+        .map(|(code, _)| code)
+        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+        .context("invalid health status")?;
+    ensure!(status == "200", "health HTTP {status}");
+    // Only the protocol parser can admit response data to diagnostics.
+    let observed = body.parse::<BuildIdentity>().context("invalid health build")?;
+    ensure!(observed.is_this_build(), "observed build {observed}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -192,7 +254,13 @@ mod tests {
     #[test]
     fn declaration_matches_browser_serialization() {
         let local = "listen='127.0.0.1:80'\norigin='http://127.0.0.1'";
-        assert!(Declaration::parse(local).is_ok());
+        let dev = Declaration::parse(local).expect("default port");
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1".parse().expect("host"));
+        assert!(dev.accepts_asset(&headers));
+        assert!(!dev.accepts_upgrade(&headers));
+        headers.insert("origin", "http://127.0.0.1".parse().expect("origin"));
+        assert!(dev.accepts_upgrade(&headers));
         assert!(Declaration::parse(&local.replace("1'", "1:80'")).is_err());
         for host in [
             "Box.test",
@@ -203,6 +271,11 @@ mod tests {
             "user@box.test",
             "box..test",
             "127.1",
+            "-box.test",
+            "box-.test",
+            "box.0xff",
+            "box.0x",
+            "xn--bcher-kva.test",
             "b\u{f8}x.test",
             "",
         ] {
@@ -211,6 +284,7 @@ mod tests {
         }
         let config = "listen='[::1]:80'\norigin='https://box.test:8443'\nowner='login'";
         assert!(Declaration::parse(config).is_ok());
+        assert!(canonical_authority("box.3com"));
         assert!(Declaration::parse(&config.replace("login", "a\tb")).is_err());
     }
 
@@ -288,20 +362,65 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("host", "box.test".parse().expect("host"));
         h.insert("origin", "https://box.test".parse().expect("origin"));
-        assert!(!d.accepts(&h, true));
+        assert!(!d.accepts_upgrade(&h));
         h.insert("tailscale-user-login", "owner".parse().expect("owner"));
-        assert!(d.accepts(&h, true));
+        assert!(d.accepts_upgrade(&h));
         h.insert("origin", "https://other.test".parse().expect("other"));
-        assert!(!d.accepts(&h, true));
+        assert!(!d.accepts_upgrade(&h));
         assert!(Declaration::parse("listen='0.0.0.0:8888'\norigin='http://0.0.0.0:8888'").is_err());
         assert!(Declaration::parse("listen='127.0.0.1:8888'\norigin='https://box.test'").is_err());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn deployment_reports_stage_and_retries_only_health() -> Result<()> {
+        use std::{future::pending, time::Duration};
+        let address = "127.0.0.1:8888".parse()?;
+        let error = deploy_with(
+            address, pending(), |_| async { panic!("early probe") }, sleep, Duration::ZERO,
+        ).await.expect_err("restart deadline");
+        assert!(error.to_string().contains("restart timed out"));
+
+        let mut attempts = 0;
+        let waits = std::cell::Cell::new(0);
+        let error = deploy_with(
+            address,
+            async { Ok(()) },
+            |_| {
+                attempts += 1;
+                let attempt = attempts;
+                async move {
+                    if attempt == 1 {
+                        anyhow::bail!("first failure");
+                    }
+                    matching("HTTP/1.1 503 Busy\r\n\r\nprivate")
+                }
+            },
+            |_| async {
+                waits.set(waits.get() + 1);
+                if waits.get() == 2 {
+                    pending::<()>().await;
+                }
+            },
+            Duration::ZERO,
+        ).await.expect_err("health deadline");
+        assert!(attempts >= 2);
+        assert!(format!("{error:#}").contains("HTTP 503"));
+        Ok(())
+    }
+
     #[test]
     fn probe_requires_success_and_exact_build() {
-        let reply = format!("HTTP/1.1 200 OK\r\n\r\n{}", shepr_protocol::BUILD_ID);
-        assert!(matching(&reply));
-        assert!(!matching(&reply.replace("200", "503")));
-        assert!(!matching("HTTP/1.1 200 OK\r\n\r\nstale"));
+        let reply = format!("HTTP/1.1 200 OK\r\n\r\n{}", BUILD_ID);
+        assert!(matching(&reply).is_ok());
+        assert!(matching(&reply.replacen("200", "503", 1)).is_err());
+        let stale = if BUILD_ID == "0000000000000000" {
+            "1111111111111111"
+        } else {
+            "0000000000000000"
+        };
+        let error = matching(&reply.replace(BUILD_ID, stale)).expect_err("different build");
+        assert!(error.to_string().contains(stale));
+        let error = matching("HTTP/1.1 200 OK\r\n\r\nstale").expect_err("invalid");
+        assert!(!format!("{error:#}").contains("stale"));
     }
 }

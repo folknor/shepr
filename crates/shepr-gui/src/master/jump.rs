@@ -118,14 +118,7 @@ impl Desktop {
     }
 
     fn jump_obstructed(&self) -> bool {
-        self.settings.open
-            || self.menus.open()
-            || self.popup_open()
-            || self.usage_detail.is_some()
-            || self.display.dialog.is_some()
-            || self.display.question.is_some()
-            || self.voice.busy_for_jump()
-            || !self.marked.is_empty()
+        self.jump_interrupted() || self.voice.busy_for_jump()
     }
 
     pub(super) fn follow_order(&mut self, cx: &mut Context<'_, Self>) {

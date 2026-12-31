@@ -11,43 +11,6 @@ use super::files;
 use super::recovery::{self, SessionBackupPolicy, SnapshotPlan, SnapshotState};
 use super::schema::SessionSnapshot;
 
-// Session save and clear events use the shared subsystem.operation convention.
-
-fn session_saved(path: &Path, workspaces: usize) {
-    shepr_platform::structured_log!(
-        INFO, event = persist.save, outcome = Ok,
-        path = %path.display(),
-        workspaces,
-        "session saved"
-    );
-}
-
-fn session_save_failed(path: &Path, err: &str) {
-    shepr_platform::structured_log!(
-        ERROR, event = persist.save, outcome = Error,
-        path = %path.display(),
-        error = err,
-        "failed to save session"
-    );
-}
-
-fn session_cleared(path: &Path) {
-    shepr_platform::structured_log!(
-        INFO, event = persist.clear, outcome = Ok,
-        path = %path.display(),
-        "session cleared"
-    );
-}
-
-fn session_clear_failed(path: &Path, err: &str) {
-    shepr_platform::structured_log!(
-        ERROR, event = persist.clear, outcome = Error,
-        path = %path.display(),
-        error = err,
-        "failed to clear session"
-    );
-}
-
 // A failed publication can retry against a different link target or a
 // replacement at the same name. Reuse a durable copy only for that version.
 #[derive(PartialEq, Eq)]
@@ -123,9 +86,11 @@ impl SessionWriter {
             Ok(copied) => {
                 // Let recovery classify source errors first. A missing file
                 // also needs a second look if it appeared during the copy.
-                let source = source.map_err(SaveError::Io)?;
-                if copied != source.is_some() || BackupSource::observe(&self.path)? != source {
-                    return Err(SaveError::Io(io::Error::other(
+                let source = source.map_err(SaveError::Backup)?;
+                if copied != source.is_some()
+                    || BackupSource::observe(&self.path).map_err(SaveError::Backup)? != source
+                {
+                    return Err(SaveError::Backup(io::Error::other(
                         "session changed during backup",
                     )));
                 }
@@ -139,7 +104,7 @@ impl SessionWriter {
                 return Err(if lasting {
                     SaveError::BlockedOnBackup(error)
                 } else {
-                    SaveError::Io(error)
+                    SaveError::Backup(error)
                 });
             }
         }
@@ -163,10 +128,7 @@ impl SessionWriter {
         now: SystemTime,
         preserve_existing: impl FnOnce(&Path, SystemTime) -> Result<bool, recovery::BackupError>,
     ) -> Result<(), SaveError> {
-        if let Err(error) = self.preserve_unloaded_with(now, preserve_existing) {
-            session_save_failed(&self.path, &error.to_string());
-            return Err(error);
-        }
+        self.preserve_unloaded_with(now, preserve_existing)?;
         let snapshot_plan =
             recovery::plan_snapshot(&self.path, snapshot, now, &mut self.snapshot_fingerprints);
         let result = files::save_with_parents(&self.path, snapshot, &mut self.synced_parents);
@@ -186,18 +148,8 @@ impl SessionWriter {
             // directory entry may not be on disk yet. That is still our
             // committed layout, so the unloaded-file guard is released and
             // the snapshot step runs, exactly as for a durable save.
-            Ok(files::Published::NotDurable(err)) => {
-                shepr_platform::structured_log!(
-                    WARN, event = persist.save, outcome = NotDurable,
-                    path = %self.path.display(), error = %err,
-                    "session saved but not confirmed durable"
-                );
-                Some(SaveError::PublishedNotDurable(err))
-            }
-            Err(err) => {
-                session_save_failed(&self.path, &err.to_string());
-                return Err(SaveError::Io(err));
-            }
+            Ok(files::Published::NotDurable(err)) => Some(SaveError::DirectorySync(err)),
+            Err(err) => return Err(SaveError::Apply(err)),
         };
         self.preserved = None;
         self.snapshot_fingerprints.remember_current(snapshot);
@@ -208,13 +160,7 @@ impl SessionWriter {
             now,
             &mut self.snapshot_fingerprints,
         );
-        match failure {
-            None => {
-                session_saved(&self.path, snapshot.workspaces.len());
-                Ok(())
-            }
-            Some(failure) => Err(failure),
-        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Clears the layout, reporting a clear failure. `now` supplies the time
@@ -228,33 +174,14 @@ impl SessionWriter {
         now: SystemTime,
         clear: impl FnOnce(&Path) -> io::Result<files::ClearOutcome>,
     ) -> Result<(), SaveError> {
-        if let Err(error) = self.preserve_unloaded(now) {
-            session_clear_failed(&self.path, &error.to_string());
-            return Err(error);
-        }
+        self.preserve_unloaded(now)?;
         recovery::preserve_snapshot(&self.path, now, &mut self.snapshot_fingerprints);
-        let result = clear(&self.path);
-        if result.is_ok() {
-            self.preserved = None;
-        }
-        match result {
-            Ok(files::ClearOutcome::Durable) => {
-                self.snapshot_fingerprints.forget_current();
-                session_cleared(&self.path);
-                Ok(())
-            }
-            Ok(files::ClearOutcome::NotDurable(err)) => {
-                self.snapshot_fingerprints.forget_current();
-                session_clear_failed(
-                    &self.path,
-                    &format!("session was cleared, but syncing its directory failed: {err}"),
-                );
-                Err(SaveError::PublishedNotDurable(err))
-            }
-            Err(err) => {
-                session_clear_failed(&self.path, &err.to_string());
-                Err(SaveError::Io(err))
-            }
+        let cleared = clear(&self.path).map_err(SaveError::Apply)?;
+        self.preserved = None;
+        self.snapshot_fingerprints.forget_current();
+        match cleared {
+            files::ClearOutcome::Durable => Ok(()),
+            files::ClearOutcome::NotDurable(err) => Err(SaveError::DirectorySync(err)),
         }
     }
 }
@@ -440,7 +367,7 @@ mod tests {
             sync_calls.set(sync_calls.get() + 1);
             Err(io::Error::other("directory sync failed"))
         });
-        assert!(matches!(first, Err(SaveError::PublishedNotDurable(_))));
+        assert!(matches!(first, Err(SaveError::DirectorySync(_))));
         assert!(!writer.path.try_exists().expect("test stat"));
 
         let retry = writer.clear_with_directory_sync_for_test(|_| {
@@ -686,7 +613,7 @@ mod tests {
         let mut writer = writer(true);
         // The layout rename happened; only the directory sync after it failed.
         files::save_to_path(&writer.path, &snapshot()).expect("test precondition");
-        assert!(
+        assert!(matches!(
             writer
                 .finish_save(
                     Ok(files::Published::NotDurable(io::Error::other(
@@ -695,9 +622,9 @@ mod tests {
                     &snapshot(),
                     SnapshotPlan::PreserveAfterWrite,
                     UNIX_EPOCH,
-                )
-                .is_err()
-        );
+                ),
+            Err(SaveError::DirectorySync(_))
+        ));
         assert_eq!(writer.backup_policy, SessionBackupPolicy::NoBackupNeeded);
 
         // A save that never reached the target changes nothing.
@@ -708,16 +635,16 @@ mod tests {
                 .expect("lease"),
             SessionBackupPolicy::PreserveExisting,
         );
-        assert!(
+        assert!(matches!(
             failed
                 .finish_save(
                     Err(io::Error::other("write failed")),
                     &snapshot(),
                     SnapshotPlan::PreserveAfterWrite,
                     UNIX_EPOCH,
-                )
-                .is_err()
-        );
+                ),
+            Err(SaveError::Apply(_))
+        ));
         assert_eq!(failed.backup_policy, SessionBackupPolicy::PreserveExisting);
     }
 

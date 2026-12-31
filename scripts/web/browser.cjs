@@ -353,6 +353,46 @@ async function step(spec) {
                 await page.evaluate(() => { document.getElementById("warning").textContent = ""; });
             }
             return;
+        case "pane-opening":
+            return page.evaluate(async () => {
+                const {fleet} = await import("/fleet.js" + new URL(document.querySelector("script[type=module]").src).search);
+                const root = document.createElement("div");
+                document.body.append(root);
+                const selection = window.getSelection();
+                try {
+                    const host = {label:"host", boot:"boot", connection:1, panes:[{id:"w2:p1"}]};
+                    let request;
+                    const noop = () => {};
+                    const client = fleet(root, msg => {
+                        request = msg;
+                        return true;
+                    }, noop, noop, noop, noop);
+                    client.receive({op:"list", machines:[host]});
+                    const open = () => client.open("host", "w2:p1", {submission:1}, () => true, () => true, host);
+                    const first = open();
+                    await Promise.resolve();
+                    const screen = root.querySelector(".fleet-screen");
+                    selection.selectAllChildren(screen);
+                    client.receive({op:"text", runtime:"1", view:request.view, text:"ready"});
+                    if (!await first || screen.textContent === "ready") throw Error("Expected deferred frame");
+                    client.show();
+                    selection.removeAllRanges();
+                    document.dispatchEvent(new Event("selectionchange"));
+                    if (screen.textContent !== "ready") throw Error("Lost frame");
+                    client.hide();
+                    const second = open();
+                    await Promise.resolve();
+                    const old = request.view;
+                    client.show();
+                    root.querySelector(".fleet-row").click();
+                    client.receive({op:"text", runtime:"1", view:old, text:"obsolete"});
+                    if (await second || screen.textContent === "obsolete") throw Error("Replaced manual view");
+                    client.hide();
+                } finally {
+                    selection.removeAllRanges();
+                    root.remove();
+                }
+            });
         case "paste-order":
             return page.evaluate(async () => {
                 const {fleet} = await import("/fleet.js" + new URL(document.querySelector("script[type=module]").src).search);

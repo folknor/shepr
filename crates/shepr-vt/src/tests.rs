@@ -2238,6 +2238,33 @@ fn purges_retire_the_ids_of_purged_lines() {
 }
 
 #[test]
+fn screen_generation_tracks_replacements_even_within_one_write() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(10, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(1),
+    );
+    let initial = terminal.screen_generation();
+    terminal.write(b"before\rafter\x1b[?1049l");
+    write_line_range(&mut terminal, 0..1_200, 1);
+    assert!(terminal.history_origin() > AbsRow(0));
+    assert_eq!(terminal.screen_generation(), initial);
+
+    terminal.write(b"\x1b[?1049h");
+    let alternate = terminal.screen_generation();
+    assert_ne!(alternate, initial);
+    terminal.write(b"\x1b[?1049h");
+    assert_eq!(terminal.screen_generation(), alternate);
+    terminal.write(b"\x1b[?1049l\x1b[?1049h");
+    let replaced = terminal.screen_generation();
+    assert_ne!(replaced, alternate);
+    terminal.write(b"\x1bc");
+    let primary = terminal.screen_generation();
+    assert_ne!(primary, replaced);
+    terminal.write(b"\x1bc");
+    assert_ne!(terminal.screen_generation(), primary);
+}
+
+#[test]
 fn the_alternate_screen_leaves_primary_row_ids_alone() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(10, 3),
@@ -2275,6 +2302,7 @@ fn height_resizes_keep_row_ids_and_column_resizes_retire_them() {
     );
     write_line_range(&mut terminal, 0..1_500, 1);
 
+    let generation = terminal.screen_generation();
     // Height changes move lines between screen and history, evicting at the
     // history limit.
     terminal.resize(shepr_core::geometry::PaneGeometry::cells_only(10, 3));
@@ -2282,9 +2310,12 @@ fn height_resizes_keep_row_ids_and_column_resizes_retire_them() {
     terminal.resize(shepr_core::geometry::PaneGeometry::cells_only(10, 8));
     assert_rows_name_their_lines(&terminal, [terminal.history_origin(), AbsRow(1_499)]);
 
+    assert_eq!(terminal.screen_generation(), generation);
+
     // A column change re-wraps every line.
     let retained_end = terminal.absolute_row_for_screen(ScreenRow(terminal.total_rows()));
     terminal.resize(shepr_core::geometry::PaneGeometry::cells_only(12, 8));
+    assert_ne!(terminal.screen_generation(), generation);
     assert!(terminal.history_origin() >= retained_end);
     assert_eq!(absolute_row_text(&terminal, AbsRow(1_499)), None);
 }

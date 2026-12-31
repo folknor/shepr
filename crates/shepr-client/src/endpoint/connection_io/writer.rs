@@ -278,8 +278,8 @@ impl Drop for NativeEndpointTransport {
 }
 
 fn queue_full() -> io::Error {
-    // A message may already be partially written. Retrying or dropping only this message would
-    // lose input ordering; revoke the connection and recover through the normal lifecycle.
+    // An earlier frame may already be partially written. Revoke the connection
+    // so later input cannot overtake the refused frame.
     io::Error::new(
         io::ErrorKind::ConnectionAborted,
         shepr_launch::EndpointFailure::backpressure("endpoint output queue is full"),
@@ -311,31 +311,49 @@ fn write_batch(
 
 fn write_frame(
     writer: &mut impl io::Write,
-    mut frame: &[u8],
+    frame: &[u8],
     stopped: &AtomicBool,
 ) -> io::Result<()> {
-    // clock-io-ok: measure elapsed time while the worker writes a frame.
-    let deadline = Deadline::after(Instant::now(), ENDPOINT_WRITE_TIMEOUT);
-    while !frame.is_empty() && !stopped.load(Ordering::Acquire) {
-        let chunk = frame;
-        match writer.write(chunk) {
-            Ok(0) => {}
-            Ok(written) => {
-                frame = &frame[written..];
-                continue;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-        }
-        // clock-io-ok: check elapsed time after a blocked frame write.
-        if deadline.is_expired(Instant::now()) {
+    write_frame_until(
+        writer,
+        frame,
+        || stopped.load(Ordering::Acquire),
+        None,
+        // clock-io-ok: measure the whole frame on the worker's clock.
+        Instant::now,
+    )
+}
+
+/// Both the opening and subsequent frames use unbuffered, nonblocking sockets.
+/// Every attempt spends the same budget, even after progress or interruption.
+/// The opening also shares the attempt deadline with the welcome.
+pub(crate) fn write_frame_until(
+    writer: &mut impl io::Write,
+    mut frame: &[u8],
+    stopped: impl Fn() -> bool,
+    attempt: Option<Instant>,
+    mut now: impl FnMut() -> Instant,
+) -> io::Result<()> {
+    let limit = Deadline::after(now(), ENDPOINT_WRITE_TIMEOUT);
+    let deadline = attempt.map_or(limit, |end| limit.min(Deadline::at(end)));
+    while !frame.is_empty() && !stopped() {
+        if deadline.is_expired(now()) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "endpoint write timed out",
             ));
         }
-        std::thread::sleep(ENDPOINT_IO_POLL_INTERVAL);
+        match writer.write(frame) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => frame = &frame[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(remaining) = deadline.remaining(now()) {
+                    std::thread::sleep(ENDPOINT_IO_POLL_INTERVAL.min(remaining));
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -343,6 +361,7 @@ fn write_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoint::{ClientEndpointId, EndpointFailureStatus, EndpointHub, EndpointRegistry};
     use std::time::Duration;
 
     /// A client message carrying arbitrary text, for the queue and ordering tests.
@@ -416,7 +435,7 @@ mod tests {
         let input = paste("queued input".to_owned());
         assert_eq!(
             registry.send_to(&crate::endpoint::ClientEndpointId::Local, &input),
-            crate::endpoint::EndpointSendOutcome::Sent
+            crate::endpoint::EndpointSendOutcome::Enqueued
         );
         drop(registry);
         let (first, second) = received
@@ -505,6 +524,62 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("worker lifetime is released without peer reads");
         drop(peer);
+    }
+
+    #[test]
+    fn progress_and_interruptions_spend_the_same_frame_budget() {
+        struct Writer {
+            interrupted: bool,
+            attempts: usize,
+        }
+        impl io::Write for Writer {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.attempts += 1;
+                assert!(self.attempts <= 2, "write attempted at the deadline");
+                if self.interrupted {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(1)
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for interrupted in [false, true] {
+            let mut writer = Writer {
+                interrupted,
+                attempts: 0,
+            };
+            let start = Instant::now();
+            let mut clock = [
+                start,
+                start,
+                start + ENDPOINT_WRITE_TIMEOUT / 2,
+                start + ENDPOINT_WRITE_TIMEOUT,
+            ]
+            .into_iter();
+            let error = write_frame_until(
+                &mut writer,
+                b"abc",
+                || false,
+                None,
+                || clock.next().expect("deadline must end the write"),
+            )
+            .expect_err("no time remains for a third write");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(writer.attempts, 2);
+        }
+    }
+
+    #[test]
+    fn zero_progress_on_a_nonempty_frame_is_a_write_error() {
+        let mut empty: &mut [u8] = &mut [];
+        let error = write_frame(&mut empty, b"frame", &AtomicBool::new(false))
+            .expect_err("a full slice accepts zero bytes");
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
 
     #[test]
@@ -665,6 +740,98 @@ mod tests {
         shepr_protocol::write_message(&mut expected, &last).expect("test precondition");
         assert_eq!(received, expected);
         assert_eq!(transport.queued_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn refused_commands_are_unsent_and_revoke_the_connection() {
+        use crate::endpoint::commands::EndpointCommands;
+        use shepr_protocol::command::{EndpointCommand, WorkspaceRenameParams};
+
+        for oversized in [false, true] {
+            let (mut transport, _receiver) = queued_transport(1);
+            if !oversized {
+                transport
+                    .send(&paste("x".repeat(MAX_BATCH_BYTES)))
+                    .expect("fill queue");
+            }
+            let generation = crate::tests::test_generation(1);
+            let mut registry = EndpointRegistry::new(transport, generation);
+            let mut commands = EndpointCommands::default();
+            let id = shepr_protocol::RequestId::allocate();
+            let endpoint = ClientEndpointId::Local;
+            commands.enqueue(
+                endpoint.clone(),
+                generation,
+                crate::tests::test_boot_id("boot"),
+                Box::new(crate::shell::ClientShellEndpointRequest {
+                    id: id.clone(),
+                    command: EndpointCommand::WorkspaceRename(WorkspaceRenameParams {
+                        workspace_id: shepr_test_fixtures::id("w1"),
+                        label: oversized.then(|| "x".repeat(shepr_protocol::MAX_FRAME_SIZE)),
+                    }),
+                }),
+            );
+            let cancelled = commands.send_next(&endpoint, &mut registry, Instant::now());
+            assert_eq!(cancelled.unsent, vec![id]);
+            assert!(cancelled.possibly_sent.is_empty());
+            assert!(!registry.accepts(&endpoint, generation));
+            let expected = if oversized {
+                io::ErrorKind::InvalidData
+            } else {
+                io::ErrorKind::ConnectionAborted
+            };
+            assert_eq!(registry.take_failures()[0].kind, expected);
+        }
+    }
+
+    #[test]
+    fn refused_input_leaves_an_admitted_request_uncertain() {
+        let (transport, _receiver) = queued_transport(1);
+        let mut hub = EndpointHub::for_registry(EndpointRegistry::new(
+            transport,
+            crate::tests::test_generation(1),
+        ));
+        let (mut state, actions) = crate::shell::tests::pending_request();
+        hub.dispatch(&mut state, actions, Instant::now());
+        // The command occupies the only slot. This input needs a new batch.
+        hub.send_shown(&state, paste("x".repeat(MAX_BATCH_BYTES)));
+        assert_eq!(
+            hub.registry_mut().take_failures()[0].kind,
+            io::ErrorKind::ConnectionAborted
+        );
+        hub.requests_lost(
+            &mut state,
+            &ClientEndpointId::Local,
+            EndpointFailureStatus::Reconnecting,
+        );
+        assert_eq!(state.visible_notice_title(), Some("Action interrupted"));
+    }
+
+    #[test]
+    fn worker_failure_after_admission_interrupts_the_request() {
+        let (stream, peer) = streams();
+        drop(peer);
+        let (lifetime, exited) = mpsc::channel::<()>();
+        let transport = NativeEndpointTransport::with_lifetime(stream, lifetime).expect("writer");
+        let mut hub = EndpointHub::for_registry(EndpointRegistry::new(
+            transport,
+            crate::tests::test_generation(1),
+        ));
+        let (mut state, actions) = crate::shell::tests::pending_request();
+        hub.dispatch(&mut state, actions, Instant::now());
+        assert!(state.has_open_requests());
+        assert_eq!(
+            exited.recv_timeout(Duration::from_secs(3)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(hub.registry_mut().take_failures().len(), 1);
+        hub.requests_lost(
+            &mut state,
+            &ClientEndpointId::Local,
+            EndpointFailureStatus::Reconnecting,
+        );
+        assert!(!state.has_open_requests());
+        assert_eq!(state.visible_notice_title(), Some("Action interrupted"));
     }
 
     #[test]

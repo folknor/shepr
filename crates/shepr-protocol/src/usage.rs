@@ -49,39 +49,19 @@ pub enum Health {
     Stale,
 }
 
-impl Health {
-    /// Short enough for the default terminal sidebar. The heading names the host.
-    pub fn message(self) -> String {
-        match self {
-            Self::Current => "",
-            Self::Pending => "checking usage",
-            Self::Missing => "no login file - sign in",
-            Self::LoggedOut => "signed out - sign in",
-            Self::Expired => "expired - sign in again",
-            Self::Rejected => "rejected - sign in again",
-            Self::Denied => "denied - check access",
-            Self::ApiKey => "API key - no subscription",
-            Self::Unsupported => "unsupported login format",
-            Self::MissingProfileScope => "no profile for limits",
-            Self::ClaudeHelperFailed => "token command failed",
-            Self::AwaitingReply => "no Claude reply limits yet",
-            Self::Unreadable => "cannot read login file",
-            Self::InvalidFile => "invalid login file",
-            Self::Network => "check network - retrying",
-            Self::Timeout => "timed out - retrying",
-            Self::InvalidResponse => "bad response - retrying",
-            Self::Http(code) => return format!("HTTP {code} - retrying"),
-            Self::Throttled => "rate limited - waiting",
-            Self::InstallAgy => "install agy",
-            Self::KeyringLocked => "keyring locked",
-            Self::KeyringUnreachable => "keyring unreachable",
-            Self::UpdateAgy => "update agy to 1.5.22+",
-            Self::AskAdmin => "ask admin for quota",
-            Self::ProbeFailed => "check agy usage --json",
-            Self::WorkerFailed => "check server log",
-            Self::Stale => "stale - awaiting update",
+/// The sidebar, phone and Master warn at the same boundary. An elapsed
+/// window has no percentage left to judge.
+pub fn low(left: Option<u8>) -> bool {
+    matches!(left, Some(0..=10))
+}
+
+#[cfg(test)]
+mod low_tests {
+    #[test]
+    fn inclusive_boundary() {
+        for left in [Some(0), Some(9), Some(10), Some(11), None] {
+            assert_eq!(super::low(left), matches!(left, Some(0 | 9 | 10)));
         }
-        .into()
     }
 }
 

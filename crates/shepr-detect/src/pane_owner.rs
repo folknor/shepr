@@ -1,15 +1,15 @@
-//! Blocking evidence collection and a pure decision shared by detector and
-//! report probes. The peer finding survives a different foreground winner.
+//! Blocking evidence collection and a pure decision shared by detection,
+//! report probes and usage discovery. The peer finding survives a different
+//! foreground winner.
 
-use super::{
-    Agent, ForegroundProcess, Pid, ProcessPriority, Runtime, identified_display_name,
-    identify_process, process_priority,
+use super::process::{
+    ProcessPriority, Runtime, identified_display_name, identify_process, process_priority, rank,
 };
+use shepr_agent::Agent;
 use shepr_platform::{
-    ProcessInstance,
+    ForegroundProcess, Pid, ProcessInstance,
     process_lines::{self, LineError, Missing, ProcessLines},
 };
-use std::cmp::Reverse;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentProcess {
@@ -21,6 +21,8 @@ pub struct AgentProcess {
 pub struct Candidate {
     pub identity: AgentProcess,
     pub display_name: String,
+    /// The exact input to recognition, for comparison after an environment read.
+    pub facts: ForegroundProcess,
     priority: ProcessPriority,
 }
 
@@ -31,18 +33,19 @@ enum Recognition {
     Unknown,
 }
 
-fn recognize(process: &ForegroundProcess, prefix: &[String]) -> Recognition {
-    if let Some(id) = identify_process(process) {
+fn recognize(process: ForegroundProcess, prefix: &[String]) -> Recognition {
+    if let Some(id) = identify_process(&process) {
         return Recognition::Agent(Candidate {
             identity: AgentProcess {
-                process: process.instance(),
+                process: process.instance,
                 agent: id.agent,
             },
-            display_name: identified_display_name(process, id),
+            display_name: identified_display_name(&process, id),
             priority: process_priority(id),
+            facts: process,
         });
     }
-    if process.argv.is_some() || inline_command(process, prefix) {
+    if process.argv.is_some() || inline_command(&process, prefix) {
         Recognition::Other
     } else {
         Recognition::Unknown
@@ -172,6 +175,15 @@ impl Evidence {
         self.lines.foreground
     }
 
+    /// Usage needs a positive foreground line. An incumbent reached through
+    /// that line still wins, but a background owner alone supplies no directory.
+    pub fn foreground_candidate(&self) -> Option<&Candidate> {
+        match self.choose(Owner::NoAgent) {
+            Owner::Agent(candidate) => Some(candidate),
+            Owner::NoAgent | Owner::Undecided => None,
+        }
+    }
+
     pub fn resolve(&self) -> Resolution<'_> {
         let (held, fallback) = self.held.map_or((None, Owner::NoAgent), |id| {
             let (status, fallback) = self.check_held(id);
@@ -252,10 +264,10 @@ impl Evidence {
             if self.held == Some(candidate.identity) {
                 return Owner::Agent(candidate);
             }
-            let rank = (
+            let rank = rank(
                 pid == group.leader_pid(),
                 candidate.priority,
-                Reverse(candidate.identity.process.pid),
+                candidate.identity.process.pid,
             );
             if best.is_none_or(|(score, _)| rank > score) {
                 best = Some((rank, candidate));

@@ -3,7 +3,7 @@
 
 pub mod lines;
 
-use crate::{Pgid, Pid, ProcStat, ProcState};
+use crate::{Pgid, Pid, ProcStat, ProcState, ProcessInstance};
 use std::{
     collections::{HashSet, VecDeque},
     io::Read,
@@ -33,21 +33,21 @@ use crate::limits::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForegroundProcess {
-    pub pid: Pid,
+    pub instance: ProcessInstance,
     pub name: String,
     pub argv: Option<Vec<String>>,
-    /// The process start time from the same stat read as `name`, which makes
-    /// `(pid, start_ticks)` the incarnation these facts describe.
-    pub start_ticks: u64,
 }
 
-impl ForegroundProcess {
-    /// The process incarnation these facts were read from.
-    pub fn instance(&self) -> crate::ProcessInstance {
-        crate::ProcessInstance {
-            pid: self.pid,
-            start_ticks: self.start_ticks,
+impl ProcessInstance {
+    /// Blocking. Resolve through the target's cwd only while the same
+    /// incarnation owns it. Neither this nor a stat recheck excludes exec.
+    pub fn resolve_relative_path(self, path: &Path) -> Option<PathBuf> {
+        if path.is_absolute() || !self.is_live() {
+            return None;
         }
+        let cwd = PathBuf::from(format!("/proc/{}/cwd", self.pid));
+        let resolved = std::fs::canonicalize(cwd.join(path)).ok()?;
+        self.is_live().then_some(resolved)
     }
 }
 
@@ -55,17 +55,8 @@ impl ForegroundProcess {
 /// read fresh: for re-recognizing a process selected earlier. `None` when it
 /// is gone or unreadable.
 pub fn process_facts(pid: Pid) -> Option<ForegroundProcess> {
-    let (_, name, state, start_ticks) = process_pgrp_comm_and_state(pid)?;
-    let argv = state
-        .allows_remote_memory_read()
-        .then(|| process_argv(pid))
-        .flatten();
-    Some(ForegroundProcess {
-        pid,
-        name,
-        argv,
-        start_ticks,
-    })
+    let (group, member) = live_process_fields(ProcStat::read(pid).ok()?)?;
+    member.facts(group)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,10 +98,45 @@ impl ForegroundScanBudget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProcGroupMember {
-    pid: Pid,
+    instance: ProcessInstance,
     comm: String,
     state: ProcState,
-    start_ticks: u64,
+}
+
+impl ProcGroupMember {
+    // Unlike process_lines, flat snapshots have no later validation pass.
+    // Reject the whole member if argv might have come from another occupant.
+    fn facts(self, group: Pgid) -> Option<ForegroundProcess> {
+        self.facts_from(group, process_argv, |pid| ProcStat::read(pid).ok())
+    }
+
+    fn facts_from(
+        self,
+        group: Pgid,
+        read_argv: impl FnOnce(Pid) -> Option<Vec<String>>,
+        reread: impl FnOnce(Pid) -> Option<ProcStat>,
+    ) -> Option<ForegroundProcess> {
+        let pid = self.instance.pid;
+        // cmdline can block in access_remote_vm for an uninterruptible task.
+        let argv = self
+            .state
+            .allows_remote_memory_read()
+            .then(|| read_argv(pid))
+            .flatten();
+        let after = reread(pid)?;
+        if after.state.is_finished()
+            || after.start_ticks != self.instance.start_ticks
+            || after.process_group != group
+            || after.comm != self.comm
+        {
+            return None;
+        }
+        Some(ForegroundProcess {
+            instance: self.instance,
+            name: self.comm,
+            argv,
+        })
+    }
 }
 
 pub fn foreground_job(child_pid: Pid) -> Option<ForegroundJob> {
@@ -142,7 +168,7 @@ pub fn scan_foreground_job(child_pid: Pid) -> ForegroundScan {
             live_process_group_member,
             &mut partial,
         )?;
-        foreground_job_from_members(group, members, process_argv)
+        foreground_job_from_members(group, members, &mut partial)
     });
     ForegroundScan { job, partial }
 }
@@ -150,24 +176,14 @@ pub fn scan_foreground_job(child_pid: Pid) -> ForegroundScan {
 fn foreground_job_from_members(
     process_group_id: Pgid,
     members: Vec<ProcGroupMember>,
-    mut read_argv: impl FnMut(Pid) -> Option<Vec<String>>,
+    partial: &mut bool,
 ) -> Option<ForegroundJob> {
     let processes = members
         .into_iter()
-        .map(|member| {
-            // Reading procfs cmdline enters access_remote_vm, which can block on a
-            // process that is exiting or in uninterruptible sleep.
-            let argv = member
-                .state
-                .allows_remote_memory_read()
-                .then(|| read_argv(member.pid))
-                .flatten();
-            ForegroundProcess {
-                pid: member.pid,
-                name: member.comm,
-                argv,
-                start_ticks: member.start_ticks,
-            }
+        .filter_map(|member| {
+            let facts = member.facts(process_group_id);
+            *partial |= facts.is_none();
+            facts
         })
         .collect::<Vec<_>>();
 
@@ -201,7 +217,7 @@ fn foreground_process_group_members_from(
     .into_iter()
     .filter_map(|pid| live_member(process_group_id, pid))
     .collect::<Vec<_>>();
-    members.sort_unstable_by_key(|member| member.pid);
+    members.sort_unstable_by_key(|member| member.instance.pid);
     (!members.is_empty()).then_some(members)
 }
 
@@ -369,34 +385,17 @@ fn push_pid_token(pids: &mut Vec<Pid>, token: &mut Vec<u8>, budget: &mut Foregro
 }
 
 fn live_process_group_member(process_group_id: Pgid, pid: Pid) -> Option<ProcGroupMember> {
-    let (pgrp, comm, state, start_ticks) = process_pgrp_comm_and_state(pid)?;
-    (pgrp == process_group_id).then_some(ProcGroupMember {
-        pid,
-        comm,
-        state,
-        start_ticks,
-    })
+    let (group, member) = live_process_fields(ProcStat::read(pid).ok()?)?;
+    (group == process_group_id).then_some(member)
 }
 
+/// Input actions require the leader itself. Never substitute a sibling.
 pub fn foreground_group_leader_job(process_group_id: Pgid) -> Option<ForegroundJob> {
-    let leader_pid = process_group_id.leader_pid();
-    let (pgrp, name, state, start_ticks) = process_pgrp_comm_and_state(leader_pid)?;
-    if pgrp != process_group_id {
-        return None;
-    }
-
-    let argv = state
-        .allows_remote_memory_read()
-        .then(|| process_argv(leader_pid))
-        .flatten();
+    let member = live_process_group_member(process_group_id, process_group_id.leader_pid())?;
+    let leader = member.facts(process_group_id)?;
     Some(ForegroundJob {
         process_group_id,
-        processes: vec![ForegroundProcess {
-            pid: leader_pid,
-            name,
-            argv,
-            start_ticks,
-        }],
+        processes: vec![leader],
     })
 }
 
@@ -404,16 +403,20 @@ pub fn foreground_process_group_id(child_pid: Pid) -> Option<Pgid> {
     ProcStat::read(child_pid).ok()?.foreground_group
 }
 
-fn process_pgrp_comm_and_state(pid: Pid) -> Option<(Pgid, String, ProcState, u64)> {
-    live_process_fields(ProcStat::read(pid).ok()?)
-}
-
 // Filter observations after traversal so a dead leader's children stay reachable.
-fn live_process_fields(stat: ProcStat) -> Option<(Pgid, String, ProcState, u64)> {
+fn live_process_fields(stat: ProcStat) -> Option<(Pgid, ProcGroupMember)> {
     if stat.state.is_finished() {
         return None;
     }
-    Some((stat.process_group, stat.comm, stat.state, stat.start_ticks))
+    let member = ProcGroupMember {
+        instance: ProcessInstance {
+            pid: stat.pid,
+            start_ticks: stat.start_ticks,
+        },
+        comm: stat.comm,
+        state: stat.state,
+    };
+    Some((stat.process_group, member))
 }
 
 /// The argv of `pid`, or `None` when it is empty, unreadable or longer than
@@ -470,11 +473,6 @@ fn cwd_from_link(link: &Path) -> Option<PathBuf> {
         }
     }
     Some(path)
-}
-
-#[cfg(test)]
-fn process_pgrp_comm_and_state_from_stat(stat: &str) -> Option<(Pgid, String, ProcState, u64)> {
-    live_process_fields(ProcStat::parse(stat)?)
 }
 
 /// The production traversal driven by numeric test fixtures.

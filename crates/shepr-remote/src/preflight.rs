@@ -5,21 +5,18 @@
 //! wait for user presence; when a full bounded SSH command times out before a
 //! remote result, preflight offers foreground SSH for that candidate. This
 //! step runs once before the client takes over the terminal:
-//! [`MachineSshPreflight::run`] checks every machine concurrently and without
-//! prompting, walks the ones that need
-//! authentication one at a time and runs interactive ssh on shepr's own control
-//! socket for each, then checks those machines again, since the first check
-//! could not see past the prompt. `ControlPersist` keeps the authenticated
+//! [`run_machine_preflight`] checks machines in parallel without prompting,
+//! runs interactive ssh on shepr's control socket for each machine that needs
+//! authentication, one at a time, then rechecks successful logins.
+//! `ControlPersist` keeps the authenticated
 //! master alive after that ssh exits, so the client's connectors reuse it.
 //!
 //! The check starts nothing on a machine, and a machine's server of another
 //! build is not handled here: the client shows it with a Restart entry.
 //!
-//! A test-only SSH seam exercises parallel checks, prompt serialization and
-//! classification without a host. Production checks borrow each machine's
-//! probe directly into its scoped worker. This crate does not print or read the
-//! terminal: the caller announces each prompt through the callback and reports
-//! the returned outcomes.
+//! Workers borrow admitted connectors in place. Each result travels with
+//! its connector until the last check, leaving only notices for the caller.
+//! The caller announces prompts and reports outcomes on its own terminal.
 
 use std::io;
 use std::time::Instant;
@@ -27,8 +24,7 @@ use std::time::Instant;
 use shepr_launch::{EndpointFailure, FailureCause, FailureDisposition, SshFailureClass};
 
 use crate::machine::MachineConfig;
-use crate::machine_ssh::{MachineProbe, MachineSshConnector};
-use crate::ssh::ssh_authentication_command;
+use crate::machine_ssh::MachineSshConnector;
 
 /// What the non-interactive check found out about one machine. A failed check
 /// carries its neutral endpoint failure; presentation derives the operator
@@ -121,51 +117,62 @@ pub struct PreflightOutcome {
     pub authentication: Option<Result<(), AuthenticationError>>,
 }
 
-fn preflight_with_checks(
-    machines: &[MachineConfig],
-    mut check_round: impl FnMut(&[usize]) -> Vec<MachineCheck>,
-    mut authenticate: impl FnMut(&MachineConfig) -> Result<(), AuthenticationError>,
-    mut before_authentication: Option<&mut dyn FnMut(&MachineConfig)>,
+/// Run after admitting the entire fleet. With no terminal callback, only
+/// batch checks run. Supervisors take these same connectors after preflight.
+pub fn run_machine_preflight(
+    connectors: &mut [MachineSshConnector],
+    before_authentication: Option<&mut dyn FnMut(&MachineConfig)>,
 ) -> Vec<PreflightOutcome> {
-    let all: Vec<usize> = (0..machines.len()).collect();
-    let checks = check_round(&all);
-    let mut outcomes: Vec<PreflightOutcome> = machines
-        .iter()
-        .zip(checks)
-        .map(|(machine, check)| {
-            let authentication = if check.needs_authentication() {
-                if let Some(before_authentication) = before_authentication.as_deref_mut() {
-                    before_authentication(machine);
-                    Some(authenticate(machine))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            PreflightOutcome {
-                machine: machine.clone(),
-                check,
-                authentication,
-            }
-        })
-        .collect();
+    preflight_with_checks(
+        connectors,
+        before_authentication,
+        Instant::now, // clock-io-ok: each worker bounds its own SSH commands.
+        MachineSshConnector::check,
+        MachineSshConnector::authenticate,
+    )
+}
 
-    // These checks did not return a remote result. Look again after the
-    // foreground attempt, now that the authenticated master is open.
-    let authenticated: Vec<usize> = outcomes
-        .iter()
-        .enumerate()
-        .filter(|(_, outcome)| matches!(outcome.authentication, Some(Ok(()))))
-        .map(|(index, _)| index)
-        .collect();
-    if !authenticated.is_empty() {
-        let checks = check_round(&authenticated);
-        for (index, check) in authenticated.into_iter().zip(checks) {
-            outcomes[index].check = check_after_authentication(check);
+fn preflight_with_checks(
+    connectors: &mut [MachineSshConnector],
+    before_authentication: Option<&mut dyn FnMut(&MachineConfig)>,
+    now: impl Fn() -> Instant + Sync,
+    check: impl Fn(&mut MachineSshConnector, Instant) -> io::Result<()> + Sync,
+    authenticate: impl Fn(&mut MachineSshConnector) -> Result<(), AuthenticationError>,
+) -> Vec<PreflightOutcome> {
+    // Start the budget inside the worker. Queue time and earlier prompts
+    // must not consume a later check's command budget.
+    let probe = |connector: &mut MachineSshConnector| {
+        let deadline = now() + crate::limits::PREFLIGHT_CHECK_BUDGET;
+        classify_check(check(connector, deadline))
+    };
+    let mut rows = crate::fleet::run_batch(connectors.iter_mut(), |connector| {
+        let outcome = PreflightOutcome {
+            check: probe(connector),
+            machine: connector.machine().clone(),
+            authentication: None,
+        };
+        (connector, outcome)
+    });
+    if let Some(announce) = before_authentication {
+        for (connector, outcome) in &mut rows {
+            if outcome.check.needs_authentication() {
+                announce(connector.machine());
+                outcome.authentication = Some(authenticate(connector));
+            }
         }
+        let authenticated = rows
+            .iter_mut()
+            .filter(|(_, outcome)| matches!(outcome.authentication, Some(Ok(()))));
+        crate::fleet::run_batch(authenticated, |(connector, outcome)| {
+            outcome.check = check_after_authentication(probe(connector));
+        });
     }
-    outcomes
+    rows.into_iter()
+        .map(|(connector, outcome)| {
+            connector.record_preflight(&outcome);
+            outcome
+        })
+        .collect()
 }
 
 fn check_after_authentication(check: MachineCheck) -> MachineCheck {
@@ -179,141 +186,6 @@ fn check_after_authentication(check: MachineCheck) -> MachineCheck {
         }
         check => check,
     }
-}
-
-/// The real SSH preflight: each retained probe is mutably borrowed by exactly
-/// one scoped worker per round, and `ssh_authentication_command` uses shepr's
-/// control socket. The launch hands each probe to its client's connector.
-pub struct MachineSshPreflight<'a> {
-    paths: &'a shepr_paths::AppPaths,
-}
-
-impl<'a> MachineSshPreflight<'a> {
-    /// Creates a preflight whose checks use this process's resolved paths.
-    pub fn new(paths: &'a shepr_paths::AppPaths) -> Self {
-        Self { paths }
-    }
-
-    /// Checks the configured machines and transfers each retained probe to its
-    /// client connector. Scoped workers borrow distinct probe slots directly,
-    /// so no lock is held around SSH or needed to hand state back afterward.
-    /// This is the production entry point called by the root client's startup
-    /// preflight, which owns terminal prompting.
-    pub fn run(
-        self,
-        machines: &[MachineConfig],
-        before_authentication: Option<&mut dyn FnMut(&MachineConfig)>,
-    ) -> (Vec<PreflightOutcome>, Vec<MachineSshConnector>) {
-        let mut probes: Vec<MachineProbe> = (0..machines.len())
-            .map(|_| MachineProbe::default())
-            .collect();
-        let outcomes = preflight_with_checks(
-            machines,
-            |indices| self.check_round(machines, &mut probes, indices),
-            |machine| self.authenticate(machine),
-            before_authentication,
-        );
-        let connectors = outcomes
-            .iter()
-            .zip(probes)
-            .map(|(outcome, probe)| MachineSshConnector::from_preflight(self.paths, outcome, probe))
-            .collect();
-        (outcomes, connectors)
-    }
-
-    fn check_round(
-        &self,
-        machines: &[MachineConfig],
-        probes: &mut [MachineProbe],
-        indices: &[usize],
-    ) -> Vec<MachineCheck> {
-        let mut selected = indices.iter().copied().peekable();
-        let jobs = machines
-            .iter()
-            .zip(probes)
-            .enumerate()
-            .filter_map(|(index, pair)| {
-                if selected.peek() != Some(&index) {
-                    return None;
-                }
-                selected.next();
-                Some(pair)
-            });
-        let paths = self.paths;
-        crate::fleet::run_batch(jobs, |(machine, probe)| {
-            classify_check(probe.check(paths, &machine.ssh, check_deadline()))
-        })
-    }
-
-    fn authenticate(&self, machine: &MachineConfig) -> Result<(), AuthenticationError> {
-        // The command's owner stays alive until the child has exited: OpenSSH
-        // reads its temporary config after spawn.
-        let mut authentication = ssh_authentication_command(self.paths, &machine.ssh)?;
-        let status = authentication.command.status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(AuthenticationError::Exited(status))
-        }
-    }
-}
-
-fn check_deadline() -> Instant {
-    // clock-io-ok: the deadline bounds real ssh IO for one machine check.
-    Instant::now() + crate::limits::PREFLIGHT_CHECK_BUDGET
-}
-
-/// SSH operations supplied by tests for the generic preflight driver.
-#[cfg(test)]
-trait PreflightSsh: Sync {
-    /// Called before each round of concurrent checks, so an implementation can
-    /// give the round its own time budget: the re-check after a prompt starts
-    /// long after the first check did.
-    fn start_round(&self) {}
-
-    /// Checks one machine without prompting and without starting anything.
-    /// Called by the same bounded workers as production checks.
-    fn check(&self, machine: &MachineConfig) -> io::Result<()>;
-
-    /// Runs interactive authentication for one machine in this terminal. Called
-    /// for one machine at a time, from the calling thread.
-    fn authenticate(&self, machine: &MachineConfig) -> Result<(), AuthenticationError>;
-}
-
-/// Test driver: checks every machine concurrently, then authenticates the ones that need it
-/// one after another, in configuration order, then checks those again.
-/// `before_authentication` runs just before each prompt so the caller can say
-/// which machine it is for. When it is absent, no prompt runs and machines
-/// needing authentication are reported as such.
-///
-/// Each outcome owns its machine configuration. A machine whose prompt
-/// succeeded carries the check that followed it; one whose prompt failed keeps
-/// the check that asked for it.
-#[cfg(test)]
-fn preflight(
-    machines: &[MachineConfig],
-    ssh: &dyn PreflightSsh,
-    before_authentication: Option<&mut dyn FnMut(&MachineConfig)>,
-) -> Vec<PreflightOutcome> {
-    preflight_with_checks(
-        machines,
-        |indices| {
-            let round: Vec<&MachineConfig> =
-                indices.iter().map(|&index| &machines[index]).collect();
-            check_concurrently(ssh, &round)
-        },
-        |machine| ssh.authenticate(machine),
-        before_authentication,
-    )
-}
-
-/// One test round using the production scheduler.
-#[cfg(test)]
-fn check_concurrently(ssh: &dyn PreflightSsh, machines: &[&MachineConfig]) -> Vec<MachineCheck> {
-    ssh.start_round();
-    crate::fleet::run_batch(machines.iter().copied(), |machine| {
-        classify_check(ssh.check(machine))
-    })
 }
 
 #[cfg(test)]
@@ -355,7 +227,6 @@ mod tests {
         failing_authentication: Vec<&'static str>,
         authenticated: Mutex<Vec<String>>,
         check_counts: Mutex<HashMap<String, usize>>,
-        rounds: AtomicUsize,
         checks_active: AtomicUsize,
         max_checks_active: AtomicUsize,
         prompts_active: AtomicUsize,
@@ -370,7 +241,6 @@ mod tests {
                 failing_authentication: Vec::new(),
                 authenticated: Mutex::new(Vec::new()),
                 check_counts: Mutex::new(HashMap::new()),
-                rounds: AtomicUsize::new(0),
                 checks_active: AtomicUsize::new(0),
                 max_checks_active: AtomicUsize::new(0),
                 prompts_active: AtomicUsize::new(0),
@@ -402,11 +272,40 @@ mod tests {
         max.fetch_max(now, Ordering::SeqCst);
     }
 
-    impl PreflightSsh for FakeSsh {
-        fn start_round(&self) {
-            self.rounds.fetch_add(1, Ordering::SeqCst);
-        }
+    fn preflight(
+        machines: &[MachineConfig],
+        ssh: &FakeSsh,
+        announce: Option<&mut dyn FnMut(&MachineConfig)>,
+    ) -> Vec<PreflightOutcome> {
+        let scratch = shepr_test_support::ScratchDir::new("preflight");
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+            .expect("scratch paths");
+        let mut connectors: Vec<_> = machines
+            .iter()
+            .map(|machine| MachineSshConnector::for_test(&paths, machine))
+            .collect();
+        let start = Instant::now();
+        let after_prompt = start + Duration::from_secs(120);
+        let now = || {
+            if locked(&ssh.authenticated).is_empty() {
+                start
+            } else {
+                after_prompt
+            }
+        };
+        preflight_with_checks(
+            &mut connectors,
+            announce,
+            now,
+            |connector, deadline| {
+                assert_eq!(deadline, now() + crate::limits::PREFLIGHT_CHECK_BUDGET);
+                ssh.check(connector.machine())
+            },
+            |connector| ssh.authenticate(connector.machine()),
+        )
+    }
 
+    impl FakeSsh {
         fn check(&self, machine: &MachineConfig) -> io::Result<()> {
             enter(&self.checks_active, &self.max_checks_active);
             // Long enough for every concurrent check to be in flight together.
@@ -507,16 +406,15 @@ mod tests {
 
     #[test]
     fn a_machine_is_checked_again_after_its_prompt_succeeded() {
-        let machines = [machine("ok"), machine("a"), machine("b")];
+        let machines = [machine("a"), machine("ok"), machine("b")];
         let ssh = FakeSsh::new(&["a", "b"]);
         let outcomes = preflight(&machines, &ssh, Some(&mut |_| {}));
         // Two rounds: every machine, then the two that were prompted.
-        assert_eq!(ssh.rounds.load(Ordering::SeqCst), 2);
         assert_eq!(ssh.checks_of("ok"), 1);
         assert_eq!(ssh.checks_of("a"), 2);
         assert_eq!(ssh.checks_of("b"), 2);
         // What the first check could not see past is found by the second.
-        assert!(matches!(outcomes[1].check, MachineCheck::Ready));
+        assert!(matches!(outcomes[0].check, MachineCheck::Ready));
         assert!(matches!(outcomes[2].check, MachineCheck::Ready));
     }
 
@@ -526,7 +424,6 @@ mod tests {
         let mut ssh = FakeSsh::new(&["a"]);
         ssh.failing_authentication = vec!["a"];
         let outcomes = preflight(&machines, &ssh, Some(&mut |_| {}));
-        assert_eq!(ssh.rounds.load(Ordering::SeqCst), 1);
         assert_eq!(ssh.checks_of("a"), 1);
         assert!(outcomes[0].check.needs_authentication());
     }
@@ -551,7 +448,6 @@ mod tests {
                 .iter()
                 .all(|outcome| outcome.authentication.is_none())
         );
-        assert_eq!(ssh.rounds.load(Ordering::SeqCst), 1);
     }
 
     #[test]

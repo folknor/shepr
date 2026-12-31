@@ -151,6 +151,7 @@ super::master::opaque!(
 );
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchProfile {
     pub name: String,
     pub model: Option<String>,
@@ -174,6 +175,17 @@ impl LaunchProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_profile_rejects_unknown_fields() {
+        let mut request = serde_json::json!({
+            "project": "/fern", "text": "review", "profile": "light",
+            "expected_profile": {"name": "light"}
+        });
+        assert!(serde_json::from_value::<DriveStart>(request.clone()).is_ok());
+        request["expected_profile"]["sandox"] = "read-only".into();
+        assert!(serde_json::from_value::<DriveStart>(request).is_err());
+    }
 
     #[test]
     fn nested_diagnostics_omit_drive_payloads_but_json_keeps_them() {

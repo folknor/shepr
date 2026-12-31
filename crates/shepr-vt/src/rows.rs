@@ -52,6 +52,8 @@ pub(super) struct RowOrigin {
     /// Lines that have left the top of the primary screen's retained buffer
     /// since the terminal was created: the absolute id of screen row 0.
     evicted: u64,
+    /// Changes even when a swap out and back preserves the primary origin.
+    pub(super) generation: u64,
     /// The row followed across the batch in progress, if one is.
     anchor: Option<Anchor>,
     /// Rows the primary grid held when last observed while active. RIS on the
@@ -224,6 +226,10 @@ impl RowOrigin {
             .saturating_add(u64::try_from(lines).unwrap_or(u64::MAX));
     }
 
+    pub(super) fn replace_screen(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Counts every line of the primary screen as gone: RIS, and reflows
     /// that re-wrap every line so that no earlier id may keep naming one.
     pub(super) fn invalidate_primary<T: EventListener>(&mut self, term: &Term<T>) {
@@ -232,6 +238,7 @@ impl RowOrigin {
         } else {
             self.primary_total
         };
+        self.replace_screen();
         self.evict(total);
     }
 }

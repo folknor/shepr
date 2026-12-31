@@ -144,10 +144,12 @@ mod tests {
                 shepr_platform::Pid::new(shell_pid).expect("test shell pid"),
             ),
             processes: vec![shepr_platform::ForegroundProcess {
-                pid: shepr_platform::Pid::new(shell_pid).expect("test shell pid"),
+                instance: shepr_platform::ProcessInstance {
+                    pid: shepr_platform::Pid::new(shell_pid).expect("test shell pid"),
+                    start_ticks: 0,
+                },
                 name: "zsh".to_string(),
                 argv: Some(vec!["zsh".to_string()]),
-                start_ticks: 0,
             }],
         }
     }
@@ -165,10 +167,12 @@ mod tests {
             Some(&shepr_platform::ForegroundJob {
                 process_group_id: shepr_platform::Pgid::new(42).expect("test group"),
                 processes: vec![shepr_platform::ForegroundProcess {
-                    pid: shepr_platform::Pid::new(42).expect("test pid"),
+                    instance: shepr_platform::ProcessInstance {
+                        pid: shepr_platform::Pid::new(42).expect("test pid"),
+                        start_ticks: 0,
+                    },
                     name: "droid".to_string(),
                     argv: Some(vec!["droid".to_string()]),
-                    start_ticks: 0,
                 }],
             }),
         ));

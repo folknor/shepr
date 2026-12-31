@@ -58,16 +58,15 @@ pub(super) fn parse(matches: &ArgMatches) -> Option<Command> {
     }
 }
 
-pub(super) fn run_detect_command(
-    command: Command,
-    paths: &shepr_paths::AppPaths,
-) -> super::CliResult<i32> {
+pub(super) fn run_detect_command(command: &Command) -> super::CliResult<i32> {
     match command {
-        Command::Capture { pane } => capture(paths, &pane),
-        Command::Explain(args) => match args.source {
-            ExplainSource::Pane(pane) => explain(paths, &pane, args.json, args.verbose),
+        Command::Capture { pane } => super::run_with_paths(false, |paths| capture(paths, pane)),
+        Command::Explain(args) => match &args.source {
+            ExplainSource::Pane(pane) => super::run_with_paths(false, |paths| {
+                explain(paths, pane, args.json, args.verbose)
+            }),
             ExplainSource::File { path, agent } => {
-                run_file_explain(&path, &agent, args.json, args.verbose)
+                run_file_explain(path, agent, args.json, args.verbose)
             }
         },
     }
@@ -138,13 +137,29 @@ fn print_explain_output(
     Ok(())
 }
 
+// Allow the full 64 MiB API response budget plus the CLI's trailing newline.
+const CAPTURE_BYTES: u64 = 64 * 1024 * 1024 + 1;
+
+fn read_capture(reader: impl std::io::Read) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut content = String::new();
+    reader.take(CAPTURE_BYTES + 1).read_to_string(&mut content)?;
+    if content.len() as u64 > CAPTURE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capture exceeds 64 MiB plus newline",
+        ));
+    }
+    Ok(content)
+}
+
 /// Evaluates a saved capture against an agent's compiled manifest. Runs in
 /// the CLI process and needs no server.
 pub(super) fn explain_file(
     path: &Path,
     agent_label: &str,
 ) -> super::CliResult<DetectionExplanation> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match std::fs::File::open(path).and_then(read_capture) {
         Ok(content) => content,
         Err(err) => {
             return Err(super::CliError::Message(format!(
@@ -162,15 +177,7 @@ pub(super) fn explain_file(
             ),
         )
     })?;
-    Ok(shepr_detect::manifest::explain_for_label(
-        agent_label,
-        shepr_detect::manifest::DetectionInput {
-            screen: &capture.screen,
-            osc_title: capture.osc_title_evidence(),
-            osc_progress: capture.osc_progress_evidence(),
-        },
-    )
-    .into())
+    Ok(shepr_detect::manifest::explain_for_label(agent_label, capture.detection_input()).into())
 }
 
 /// One line saying what became of the report, which report it was and how
@@ -502,6 +509,15 @@ mod tests {
             "rejected (out_of_order): session start (startup) \
              from shepr:codex, 3.2s ago"
         );
+    }
+
+    #[test]
+    fn capture_rejects_excess_and_incomplete_json() {
+        let scratch = crate::test_support::ScratchDir::new("short-capture");
+        let path = scratch.join("capture.json");
+        std::fs::write(&path, b"{").expect("write partial capture");
+        assert!(explain_file(&path, "codex").is_err());
+        assert!(read_capture(std::io::repeat(b' ')).is_err());
     }
 
     #[test]

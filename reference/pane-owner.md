@@ -8,7 +8,7 @@ the next prompt to the wrong process.
 
 ## Process evidence
 
-The detector and report probes use the same resolver in
+The detector, report probes and usage discovery use the same resolver in
 `shepr_detect::pane_owner`. A process line includes both the process and
 the pane root. An agent identity includes pid, start ticks and agent kind.
 
@@ -31,11 +31,21 @@ the pane root. An agent identity includes pid, start ticks and agent kind.
   no depth limit or launcher exception. A background sibling can have a
   sole agent on its line without owning the pane.
 
+Usage discovery samples the incumbent from the runtime and requires a
+fresh foreground line to the selected agent. A retained background owner
+alone supplies no directory. After reading the allowlisted environment,
+discovery checks the shell incarnation and the selected process's identity,
+name, argv and recognition again. An exec can preserve all of these facts.
+
+Interruption and automatic submission of dictation require recognition of
+the group leader itself. They never borrow an ancestor or sibling's identity.
+
 ## Publication and admission
 
-Each runtime has an `OwnerWatch`. The probe lock serialises scans and
-their commits. A separate short lock publishes the current observation
-and latest positive change. Readers never wait on process I/O. Every
+Each runtime has an `OwnerWatch`. The probe lock serialises detector and
+report scans and their commits. Usage discovery never publishes.
+A separate short lock publishes the current observation and latest
+positive change. Readers never wait on process I/O. Every
 commit advances the revision. Every change of identity, including loss
 of the owner, advances the tenure. If A returns after B, a consumer that
 missed B must still discard A's old authority.

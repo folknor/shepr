@@ -36,6 +36,7 @@ pub struct Limit {
     pub name: String,
     pub left: Option<u8>,
     pub reset: String,
+    pub minutes: Option<u64>,
 }
 
 pub fn limit(reading: &Reading, index: usize) -> Limit {
@@ -51,7 +52,8 @@ pub fn limit(reading: &Reading, index: usize) -> Limit {
     } else {
         label
     };
-    let reset = match window.remaining_minutes(reading.minute) {
+    let minutes = window.remaining_minutes(reading.minute);
+    let reset = match minutes {
         None => "?".into(),
         Some(0) => "due".into(),
         Some(m) => super::countdown(m),
@@ -62,6 +64,7 @@ pub fn limit(reading: &Reading, index: usize) -> Limit {
             .left(reading.minute)
             .filter(|_| reading.health == Health::Current),
         reset,
+        minutes,
     }
 }
 

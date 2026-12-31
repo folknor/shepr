@@ -252,7 +252,7 @@ fn detect_command() -> Command {
                 .arg(
                     path_option("file", "PATH")
                         .requires("agent")
-                        .help("Evaluate a saved capture locally, without a server"),
+                        .help("Evaluate a saved capture locally, without a server (64 MiB plus newline maximum)"),
                 )
                 .arg(
                     option("agent", "LABEL")

@@ -666,9 +666,9 @@ impl HeadlessServer {
         // final save. SIGINT and SIGTERM only latch the stop (see
         // `spawn_signal_task`; SIGHUP is ignored); SIGKILL is the escape hatch.
         //
-        // Save session on exit. During a host shutdown saving is frozen, so
-        // this writes nothing and the checkpoint taken on the warning stands;
-        // the writer is still retired.
+        // A frozen saver reports the warning's result without writing again.
+        // The cross-build stop answer carries only an attempted save's error.
+        // A successful stop alone says nothing about durability.
         self.refresh_app_clock();
         let final_save_started = self.app.clock().now;
         let final_save = self
@@ -682,40 +682,15 @@ impl HeadlessServer {
         // The save can take seconds; the duration below and the teardown wait
         // after it read a fresh sample.
         self.refresh_app_clock();
-        // One event per final save: its failure at error level with the cause,
-        // anything else at info level.
         let duration_ms = self
             .app
             .clock()
             .now
             .saturating_duration_since(final_save_started)
             .as_millis();
-        if let Err(error) = &final_save {
-            shepr_platform::structured_log!(
-                ERROR, event = persist.save, outcome = Error,
-                kind = "final", duration_ms, %error,
-                "final session save failed"
-            );
-        } else {
-            shepr_platform::structured_log!(
-                INFO,
-                event = persist.save,
-                outcome = (if self.app.session_saves_stopped() {
-                    shepr_platform::Outcome::Stopped
-                } else if self.app.session_saves_blocked_on_backup() {
-                    shepr_platform::Outcome::BlockedOnBackup
-                } else if self.app.session_saves_frozen() {
-                    shepr_platform::Outcome::Frozen
-                } else {
-                    shepr_platform::Outcome::Ok
-                }),
-                kind = "final",
-                duration_ms,
-                "final session save finished"
-            );
-        }
+        self.app.log_final_save(&final_save, duration_ms);
         if let Err(error) = final_save {
-            run_error.get_or_insert(RunServerError::FinalSave(error));
+            run_error.get_or_insert(RunServerError::FinalSave(std::io::Error::other(error)));
         }
         // The production headless runtime is multi-threaded. Hand this worker
         // back to Tokio while the tracker waits on its condition variable, so

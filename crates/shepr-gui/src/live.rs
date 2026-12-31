@@ -89,6 +89,23 @@ impl Files {
         Ok(Self(paths.gui_directory()))
     }
 
+    fn edit_lock(&self) -> PathBuf {
+        self.0.join("edit.lock")
+    }
+
+    fn previous(&self) -> PathBuf {
+        self.0.join("previous.lua")
+    }
+
+    // Newest first, including the immediate predecessor.
+    fn history(&self) -> impl DoubleEndedIterator<Item = PathBuf> + ExactSizeIterator + '_ {
+        const DEPTH: usize = 8;
+        (0..DEPTH).map(|n| match n {
+            0 => self.previous(),
+            _ => self.0.join(format!("undo-{n}.lua")),
+        })
+    }
+
     fn path(&self) -> PathBuf {
         self.0.join("layout.lua")
     }
@@ -110,15 +127,17 @@ impl Files {
         let Some(saved) = saved else { return Ok(()) };
         let rotating = directory.join("rotate");
         fs::hard_link(saved, &rotating)?;
-        let older = |n| self.0.join(format!("undo-{n}.lua"));
-        for n in (1..7).rev() {
-            if let Err(error) = fs::rename(older(n), older(n + 1))
+        let mut older = self.history().skip(1).rev();
+        let mut dest = older.next().expect("history has older slots");
+        for from in older {
+            if let Err(error) = fs::rename(&from, &dest)
                 && error.kind() != io::ErrorKind::NotFound
             {
                 return Err(error);
             }
+            dest = from;
         }
-        fs::rename(rotating, older(1))
+        fs::rename(rotating, dest)
     }
 
     // Inspect and undo must agree on the revision offered to Master. Only
@@ -132,11 +151,9 @@ impl Files {
         check: impl Fn(&str) -> io::Result<()>,
     ) -> io::Result<(Option<String>, Vec<String>)> {
         let mut skipped = Vec::new();
-        let slots = std::iter::once("previous.lua".to_owned())
-            .chain((1..=7).map(|n| format!("undo-{n}.lua")));
-        for slot in slots {
+        for path in self.history() {
             // An incomplete check cannot justify consuming a newer step.
-            let path = self.0.join(&slot);
+            let slot = path.file_name().expect("history basename").to_string_lossy();
             let blocked = |error: io::Error| {
                 io::Error::new(
                     error.kind(),
@@ -173,13 +190,12 @@ impl Files {
     }
 
     fn pop_backup(&self) -> io::Result<()> {
-        let mut dest = self.0.join("previous.lua");
-        for n in 1..=7 {
-            let from = self.0.join(format!("undo-{n}.lua"));
+        let mut dest = self.previous();
+        for (index, from) in self.history().skip(1).enumerate() {
             match fs::rename(&from, &dest) {
                 Ok(()) => dest = from,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if n == 1 {
+                    if index == 0 {
                         fs::remove_file(dest)?;
                     }
                     break;
@@ -195,7 +211,7 @@ impl Files {
     // the notice returned says where. Edits still refuse, since they would
     // replace a working layout without a way back.
     fn reset(&self, expected: Option<&str>) -> io::Result<Option<String>> {
-        let _guard = acquire_flock_lock(&self.0.join("edit.lock"), LockWait::FailIfHeld)?;
+        let _guard = acquire_flock_lock(&self.edit_lock(), LockWait::FailIfHeld)?;
         if let Some(expected) = expected {
             self.guard_revision(expected)?;
         }
@@ -209,7 +225,7 @@ impl Files {
         }
         let Err(history) = self.transaction(|directory, saved| {
             self.remember(directory, saved)?;
-            fs::rename(self.path(), self.0.join("previous.lua"))
+            fs::rename(self.path(), self.previous())
         }) else {
             return Ok(None);
         };
@@ -230,7 +246,7 @@ impl Files {
         source: Option<String>,
         expected: Option<(&str, Option<&str>)>,
     ) -> io::Result<(Option<String>, Option<String>)> {
-        let _guard = acquire_flock_lock(&self.0.join("edit.lock"), LockWait::FailIfHeld)?;
+        let _guard = acquire_flock_lock(&self.edit_lock(), LockWait::FailIfHeld)?;
         let undo = source.is_none();
         let (target, skipped) = match source {
             Some(s) => (Some(s), Vec::new()),
@@ -318,7 +334,7 @@ impl Files {
             stage(&backup, old)?;
             stage(&active, next)?;
             self.remember(directory, saved)?;
-            rename(&backup, &self.0.join("previous.lua"))?;
+            rename(&backup, &self.previous())?;
             rename(&active, &self.path())
         })
     }
@@ -336,14 +352,8 @@ impl Files {
         let mut slots = Vec::new();
         let mut preserve = false;
         let result = (|| {
-            for n in 0..=7 {
-                let name = if n == 0 {
-                    "previous.lua".to_owned()
-                } else {
-                    format!("undo-{n}.lua")
-                };
-                let path = self.0.join(&name);
-                let saved = directory.join(name);
+            for path in self.history() {
+                let saved = directory.join(path.file_name().expect("history basename"));
                 let snapshot = match fs::hard_link(&path, &saved) {
                     Ok(()) => Some(saved),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,

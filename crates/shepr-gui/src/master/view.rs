@@ -537,12 +537,7 @@ impl Desktop {
             );
         }
         root = root.child(self.transcript(t, accessible, cx));
-        let uncovered = !self.settings.open
-            && !self.menus.open()
-            && self.usage_detail.is_none()
-            && !self.popup_open()
-            && self.display.question.is_none()
-            && self.display.dialog.is_none();
+        let uncovered = self.input_owner() == crate::input::Owner::Master;
         let ready = self.marked.is_empty() && uncovered && m.prepare(None).is_ok();
         t.painted_session.set(None);
         if let Some(Event::Approval { action }) = t.events.last()

@@ -95,7 +95,7 @@ impl Readings {
                 continue;
             }
             for w in &account.windows {
-                if let Some(left) = w.left.filter(|left| *left <= 10)
+                if let Some(left) = w.left.filter(|left| shepr_protocol::usage::low(Some(*left)))
                     && w.reset_minutes
                         .zip(minutes)
                         .is_none_or(|(reset, n)| reset > n)
@@ -213,6 +213,11 @@ mod tests {
             r.warning_at(&action, Some(220))
                 .is_some_and(|s| s.contains("reported 7% left (seen 5 min ago)"))
         );
+        for (left, expected) in [(Some(9), true), (Some(10), true), (Some(11), false), (None, false)] {
+            r.current[0].windows[0].left = left;
+            assert_eq!(r.warning_at(&action, Some(220)).is_some(), expected);
+        }
+        r.current[0].windows[0].left = Some(7);
         assert!(r.warning_at(&action, Some(3700)).is_none());
         if let Action::Start { agent, .. } = &mut action {
             *agent = DriveAgent::Codex;

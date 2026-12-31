@@ -158,7 +158,7 @@ if __name__ == "__main__":
     tree = run("--scenario", "approval", "deny-elsewhere", "text:Denied", "turns:1", "tree")
     assert 'button "Approve"' not in tree and 'button "Deny"' not in tree, tree
     run("tap:Record", "text:Microphone permission denied", "turns:0")
-    run("pane-transcripts", "paste-order", "build-binding", "turns:0")
+    run("pane-transcripts", "pane-opening", "paste-order", "build-binding", "turns:0")
     run("fill:Hello", "turn-press", "turns:0")
     run("--scenario", "long", "until:heading=Review of fern", "until:heading=Results",
         "until:columnheader=Outcome", "until:cell=Waiting", "turns:1")

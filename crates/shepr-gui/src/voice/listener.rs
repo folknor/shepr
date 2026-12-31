@@ -970,30 +970,27 @@ impl Desktop {
                     || v.picker.is_some()
                     || self.display.dialog.is_some()
                     || self.display.question.is_some();
-                let earlier = recording.as_ref().and_then(|control| {
-                    v.finishing
-                        .iter_mut()
-                        .find(|r| Arc::ptr_eq(&r.control, control))
-                });
-                let dictating = earlier.is_some() || recording.as_ref().is_some_and(same);
-                if recording.is_some() != dictating || (!dictating && v.recording.is_some()) {
-                    return;
-                }
                 let Some((_, _, scope, action)) = v.choices.rows.iter().find(|r| r.0 == id) else {
                     return;
                 };
-                let interrupt = action.starts_with("interrupt");
-                // Cancelling a recording only ever holds words back. An open
-                // dialog or a change of work must not release them instead.
-                let cancel = dictating && action == "cancel";
-                if (covered && !cancel) || (*scope == 2 && !dictating) {
+                let (scope, action) = (*scope, action.clone());
+                let dictating = recording.is_some();
+                match v.phrase_action(recording.as_ref(), &action) {
+                    PhraseAction::Ignore => return,
+                    PhraseAction::Cancelled => {
+                        cx.notify();
+                        return;
+                    }
+                    PhraseAction::Dispatch => {}
+                }
+                if covered || (scope == 2 && !dictating) {
                     return;
                 }
-                if !cancel
-                    && (*scope == 1 || interrupt)
+                let interrupt = action.starts_with("interrupt");
+                if (scope == 1 || interrupt)
                     && (v.listener.run.as_ref().is_none_or(|r| r.busy_pending > 0)
                         || v.listener.busy != work
-                        || (*scope == 1 && !work.available(action)))
+                        || (scope == 1 && !work.available(&action)))
                 {
                     if interrupt {
                         v.notify_briefly("Interrupt skipped. Work changed or unavailable.", cx);
@@ -1001,15 +998,8 @@ impl Desktop {
                     }
                     return;
                 }
-                if let Some(earlier) = earlier {
-                    if action == "cancel" {
-                        earlier.stop(true);
-                    }
-                    return;
-                }
-                match action.clone().as_str() {
-                    "cancel" if dictating => v.cancel(),
-                    "send" if dictating => self.finish_voice(),
+                match action.as_str() {
+                    "send" => self.finish_voice(),
                     name if TRANSCRIPT.iter().any(|c| c.0 == name && c.2) && self.master.open => {
                         self.master.navigate_transcript(name, cx);
                     }
@@ -1026,7 +1016,49 @@ impl Desktop {
         cx.notify();
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum PhraseAction {
+    Ignore,
+    Cancelled,
+    Dispatch,
+}
+
 impl Dictation {
+    // Room commands require no current recording. During capture all actions
+    // are eligible for the usual scope and work checks. After release only
+    // Cancel can still affect the original recording. A late command must
+    // never act on a newer hold or on the view behind it.
+    fn phrase_action(&mut self, control: Option<&Arc<Control>>, action: &str) -> PhraseAction {
+        let Some(control) = control else {
+            return if self.recording.is_none() && !matches!(action, "cancel" | "send") {
+                PhraseAction::Dispatch
+            } else {
+                PhraseAction::Ignore
+            };
+        };
+        let Some(r) = self
+            .recording
+            .iter_mut()
+            .chain(&mut self.finishing)
+            .find(|r| Arc::ptr_eq(&r.control, control))
+        else {
+            return PhraseAction::Ignore;
+        };
+        if control.cancelled() {
+            PhraseAction::Ignore
+        } else if action == "cancel" {
+            // An open dialog or a change of work must not release words
+            // the owner cancelled.
+            r.stop(true);
+            PhraseAction::Cancelled
+        } else if r.ending {
+            PhraseAction::Ignore
+        } else {
+            PhraseAction::Dispatch
+        }
+    }
+
     pub(super) fn save_choices(&mut self, previous: &Choices) {
         self.listener
             .saved("speech.json", self.choices.save(previous));
@@ -1036,6 +1068,42 @@ impl Dictation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_phrases_follow_release_even_after_another_hold() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        for another in [false, true] {
+            let mut voice = Dictation::new(&mut Vec::new());
+            let first = voice.test_wake();
+            let commands = ["send", "interrupt", "next_machine", "master_next"];
+            for action in commands {
+                assert_eq!(
+                    voice.phrase_action(Some(&first), action),
+                    PhraseAction::Dispatch
+                );
+            }
+            voice.stop(false);
+            let next = another.then(|| voice.test_wake());
+            for action in commands {
+                assert_eq!(
+                    voice.phrase_action(Some(&first), action),
+                    PhraseAction::Ignore
+                );
+            }
+            assert_eq!(
+                voice.phrase_action(Some(&first), "cancel"),
+                PhraseAction::Cancelled
+            );
+            assert!(first.cancelled());
+            if let Some(next) = next {
+                assert!(!next.cancelled());
+                assert_eq!(
+                    voice.phrase_action(Some(&next), "send"),
+                    PhraseAction::Dispatch
+                );
+            }
+        }
+    }
 
     #[test]
     fn failed_off_survives_navigation_and_other_saves() -> io::Result<()> {

@@ -11,7 +11,9 @@ use shepr_layout::{Layout, limits};
 include!(concat!(env!("OUT_DIR"), "/build_identity.rs"));
 
 fn main() -> Result<()> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--version") {
+        ensure!(args.nth(1).is_none(), "unexpected version argument");
         // stdout-handoff-ok: only the standalone version probe uses this branch.
         writeln!(
             io::stdout().lock(),
@@ -22,13 +24,9 @@ fn main() -> Result<()> {
     }
     shepr_platform::limit_worker(limits::MEMORY_MIB * 1024 * 1024, limits::CPU_SECONDS)
         .context("setting layout worker limits")?;
-    let mut args = std::env::args().skip(1);
+    let [width, height] = dimensions(args)?;
     let mut lua = State::raw();
-    for name in ["width", "height"] {
-        let value: u32 = args
-            .next()
-            .context("expected window width and height")?
-            .parse()?;
+    for (name, value) in [("width", width), ("height", height)] {
         lua.push_number(value.into())?;
         lua.set_global(name)?;
     }
@@ -124,4 +122,33 @@ fn diagnostic(source: &str, message: &str) -> String {
         at.push_str(&format!(", {line}"));
     }
     format!("{at} (possible source) {message}")
+}
+
+fn dimensions(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<[u32; 2]> {
+    let mut values = [0; 2];
+    for value in &mut values {
+        *value = args
+            .next()
+            .context("expected window width and height")?
+            .to_str()
+            .context("invalid window dimension")?
+            .parse()?;
+    }
+    ensure!(args.next().is_none(), "unexpected layout argument");
+    Ok(values)
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::dimensions;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    #[test]
+    fn exactly_two_numeric_dimensions() {
+        let parse = |args: Vec<OsString>| dimensions(args.into_iter());
+        assert_eq!(parse(vec!["12".into(), "34".into()]).expect("size"), [12, 34]);
+        assert!(parse(vec!["12".into()]).is_err());
+        assert!(parse(vec!["12".into(), "34".into(), "56".into()]).is_err());
+        assert!(parse(vec!["12".into(), OsString::from_vec(vec![0xff])]).is_err());
+    }
 }

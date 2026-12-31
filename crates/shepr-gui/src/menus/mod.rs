@@ -2,7 +2,7 @@
 //! The window owns popup gestures and command queries. Shell dialogs keep editors,
 //! selection, confirmation and endpoint checks as terminal input.
 mod popup;
-use crate::{Action, Desktop, terminal};
+use crate::{Action, Desktop, input::Owner, terminal};
 use gpui::{
     Context, Div, FontWeight, Keystroke, MouseButton, ScrollHandle, div, prelude::*, px, rgb, rgba,
 };
@@ -274,24 +274,23 @@ impl Desktop {
 
     pub(super) fn menu_key(
         &mut self,
+        owner: Owner,
         k: &Keystroke,
         kind: Kind,
         window: &mut gpui::Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if kind == Kind::Press
-            && !self.popup_open()
-            && self.display.destination().is_none_or(|d| d.panel.is_none())
-        {
-            self.menus.popup.anchor = None;
-        }
-        if self.popup_key(k, kind, cx) {
+        if owner == Owner::Popup {
+            self.popup_key(k, kind, cx);
             return true;
         }
-        let m = k.modifiers;
-        if !self.menus.open() {
+        if kind == Kind::Press && owner != Owner::Panel {
+            self.menus.popup.anchor = None;
+        }
+        if owner != Owner::Commands {
             return false;
         }
+        let m = k.modifiers;
         if kind == Kind::Release {
             return true;
         }
@@ -363,9 +362,6 @@ impl Desktop {
         window: &gpui::Window,
         cx: &Context<'_, Self>,
     ) -> Div {
-        if self.panes_covered() && !self.menus.open() {
-            return root;
-        }
         // A reconnect cannot redirect a query or turn the next key into
         // terminal input. Leave dismissal to the user.
         if self.menus.open() && self.menus.destination.as_ref() != self.command_destination() {
@@ -447,10 +443,9 @@ impl Desktop {
             self.menus.revealed = None;
             return root;
         }
-        if self.context_destination().is_some() {
-            return root;
-        }
-        let model = destination.and_then(|d| d.panel.as_ref());
+        let model = destination
+            .filter(|_| !self.menus.open())
+            .and_then(|d| d.panel.as_ref());
         let dialog = model.is_some_and(|p| p.is_dialog());
         let mut panel = card()
             .w(self.settings.ui(if dialog { 340. } else { 560. }))
@@ -527,11 +522,11 @@ impl Desktop {
                         i,
                         item.label.clone(),
                         item.detail.clone(),
-                        item.enabled && model.selected == Some(i),
+                        item.disabled_reason.is_none() && model.selected == Some(i),
                     )
                     .aria_label(item.accessible_name())
-                    .aria_disabled(!item.enabled)
-                    .when(item.enabled, |d| {
+                    .aria_disabled(item.disabled_reason.is_some())
+                    .when(item.disabled_reason.is_none(), |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(rgb(style.hover)))
                             .on_click(cx.listener(move |this, _, _, _| {

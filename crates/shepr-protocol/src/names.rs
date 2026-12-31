@@ -150,6 +150,14 @@ pub enum ResultData {
     Unavailable,
 }
 
+/// Paste must never encode Enter, escape sequences or another terminal key.
+pub fn single_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The corrected words and each change, rebuilt from the spans of a match.
 /// `None` when the answer is about other words or does not explain its text,
 /// so an ambiguous span can never change anything.
@@ -181,6 +189,9 @@ pub fn corrected(
         let (start, end) = (span.start as usize, span.end as usize);
         let (before, from) = (heard.get(copied..start)?, heard.get(start..end)?);
         let name = span.replacement.as_deref().unwrap_or(from);
+        if from.is_empty() || name.is_empty() {
+            return None;
+        }
         rebuilt.push_str(before);
         rebuilt.push_str(name);
         delivered.push_str(before);
@@ -194,7 +205,38 @@ pub fn corrected(
     }
     rebuilt.push_str(&heard[copied..]);
     delivered.push_str(&heard[copied..]);
-    (rebuilt == text).then_some((delivered, changes))
+    // Check the words that will actually be delivered after preserving profiles.
+    (rebuilt == text && single_line(&delivered) == delivered).then_some((delivered, changes))
+}
+
+#[test]
+fn corrections_require_whole_source_characters_and_canonical_output() {
+    let heard = "a \u{f8} b";
+    let edit = |start, end, name: &str| Span {
+        start,
+        end,
+        replacement: Some(name.into()),
+        profile: false,
+    };
+    for (text, spans) in [
+        ("a x\u{f8} b", vec![edit(2, 2, "x")]),
+        ("a x b", vec![edit(2, 3, "x")]),
+        ("a x b", vec![edit(2, 8, "x")]),
+        ("a xy b", vec![edit(2, 4, "x"), edit(2, 4, "y")]),
+        ("a x b", vec![edit(2, 4, "y")]),
+        ("a b", vec![edit(2, 5, "")]),
+        ("a x  y b", vec![edit(2, 4, "x  y")]),
+        ("a x\ny b", vec![edit(2, 4, "x\ny")]),
+    ] {
+        for master in [false, true] {
+            let answer = ResultData::Match {
+                original: heard.into(),
+                text: text.into(),
+                spans: spans.clone(),
+            };
+            assert!(corrected(heard, answer, master).is_none());
+        }
+    }
 }
 
 #[test]
@@ -222,7 +264,7 @@ fn words_for_master_keep_a_profile_as_spoken() {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
-    /// UTF-8 byte offsets in the original, end exclusive.
+    /// Nonempty, ordered, disjoint UTF-8 byte ranges in the original, end exclusive.
     pub start: u32,
     pub end: u32,
     pub replacement: Option<String>,

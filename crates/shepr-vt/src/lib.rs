@@ -752,6 +752,13 @@ impl Terminal {
         }
     }
 
+    /// Compare within one terminal across reads. Swaps, RIS and reflows
+    /// replace the row space. Edits and scrolling leave it live, so callers
+    /// must still check individual rows for eviction.
+    pub fn screen_generation(&self) -> u64 {
+        self.rows.generation
+    }
+
     pub fn total_rows(&self) -> usize {
         self.emu.term.total_lines()
     }

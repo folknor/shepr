@@ -7,7 +7,7 @@ use crate::{
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 pub(super) use shepr_client::usage::master_accounts;
 use shepr_client::usage::{
-    Account, CODEX_RESETS_URL, Standing, limit, login_problem, reply_age, reset_notice,
+    Account, CODEX_RESETS_URL, Standing, explanation, limit, report, login_problem, reply_age, reset_notice,
 };
 use shepr_layout::Style;
 use shepr_protocol::{
@@ -26,40 +26,15 @@ fn notice(a: &Account) -> Option<(&'static str, bool)> {
         .map(|(_, h)| *h)
         .find(|h| urgent(*h))
         .unwrap_or(a.reading.health);
-    let label = match health {
-        Health::Expired => "Expired",
-        Health::Rejected => "Rejected",
-        Health::Denied => "Denied",
-        Health::ClaudeHelperFailed => "Helper failed",
-        Health::InvalidFile | Health::Unreadable | Health::LoggedOut | Health::Missing => {
-            "Signed out"
+    if health == Health::Current {
+        if a.reading.missing_percent_reason().is_some() {
+            return Some(("No limits", false));
         }
-        Health::Pending => "Checking",
-        Health::AwaitingReply => "Awaiting limits",
-        Health::Current if a.reading.missing_percent_reason().is_some() => "No limits",
-        Health::Current if a.hosts.iter().any(|(_, h)| *h != Health::Current) => "Check host",
-        Health::Current => return None,
-        _ => "No limits",
-    };
-    Some((label, urgent(health)))
-}
-
-fn explanation(health: Health) -> String {
-    let advice = match health {
-        Health::AwaitingReply => {
-            return "This login does not report limits by itself. Figures appear when shepr sees them in a matching Claude pane or Master reply.".into();
-        }
-        Health::MissingProfileScope => "Use a login with user:profile for limits.",
-        Health::ClaudeHelperFailed => {
-            "Check the hrafnar token command on this host before launching Claude."
-        }
-        Health::InvalidFile | Health::Unreadable | Health::Unsupported => {
-            "Check the login file and sign in with the provider CLI."
-        }
-        Health::ApiKey => "Use a subscription login for limits.",
-        _ => return health.message(),
-    };
-    format!("{}. {advice}", health.message())
+        return a.hosts.iter().any(|(_, h)| *h != Health::Current)
+            .then_some(("Check host", false));
+    }
+    let status = report(health);
+    Some((status.badge, status.remedy.is_some()))
 }
 
 fn reset_banner(reset: CodexReset, style: Style, id: &'static str) -> impl IntoElement {
@@ -80,7 +55,7 @@ fn reset_banner(reset: CodexReset, style: Style, id: &'static str) -> impl IntoE
                 .child(div().font_weight(FontWeight::BOLD).child(title))
                 .child(div().text_color(rgb(style.working)).child(when)),
         )
-        .child(muted(style).underline().child("codex-resets.com"))
+        .child(muted(style).underline().child(shepr_client::usage::RESET_SOURCE))
         .on_click(|_, _, cx| cx.open_url(CODEX_RESETS_URL))
 }
 
@@ -116,9 +91,11 @@ fn details(a: &Account, style: Style, reset: Option<CodexReset>) -> Div {
         body = body.child(muted(style).text_right().child("Left    Resets in"));
     }
     for (index, w) in sample.windows.iter().enumerate() {
-        let shepr_client::usage::Limit { name, left, reset } = limit(sample, index);
-        let color = if left.is_some_and(|p| p <= 10) {
+        let shepr_client::usage::Limit { name, left, reset, .. } = limit(sample, index);
+        let color = if shepr_protocol::usage::low(left) {
             style.blocked
+        } else if left.is_none() {
+            style.muted
         } else {
             style.idle
         };
@@ -224,6 +201,7 @@ fn summary(a: &Account, style: Style) -> Div {
     let (mut left, mut right) = (div(), div().text_color(rgb(style.muted)));
     if let Some(f) = tightest {
         left = left
+            .when(f.left.is_none(), |d| d.text_color(rgb(style.muted)))
             .when(f.low(), |d| d.text_color(rgb(style.blocked)))
             .child(f.left.map_or_else(|| "?".into(), |v| format!("{v}%")));
         right = right.child(until(f.minutes));
@@ -512,6 +490,8 @@ mod tests {
             reset_at: None,
         });
         assert_eq!(notice(&a), Some(("Check host", false)));
+        a.reading.health = Health::Network;
+        assert_eq!(notice(&a), Some(("Network error", false)));
         a.hosts[0].1 = Health::Expired;
         assert_eq!(notice(&a), Some(("Expired", true)));
     }

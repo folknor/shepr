@@ -237,6 +237,8 @@ function showUsage(accounts, reset) {
   $('codex-reset').hidden = !reset;
   $('reset-title').textContent = reset?.title ?? '';
   $('reset-eta').textContent = reset?.when ?? '';
+  $('reset-source').textContent = reset?.source ?? '';
+  if (reset) $('reset-source').href = reset.url;
   const list = $('accounts');
   if (!accounts.length) {
     list.textContent = 'No accounts reported by connected machines.';
@@ -253,16 +255,15 @@ function showUsage(accounts, reset) {
     }
     card.append(heading);
     if (account.reason) card.append(node('p', account.reason));
-    for (const {label, left, reset, age} of account.windows) {
+    for (const {label, left, low, reset, age} of account.windows) {
       const row = document.createElement('div');
       row.className = 'budget';
       const title = node('b', label);
       if (age) title.append(node('small', 'Seen ' + age));
-      row.append(title, node('span', reset === '?' ? 'Reset unknown' :
-        reset === 'due' ? 'Reset due' : 'Resets in ' + reset));
+      row.append(title, node('span', reset));
       row.append(node('strong', left == null ? '?' : left + '%'));
       if (left != null) {
-        if (left <= 10) row.classList.add('low');
+        if (low) row.classList.add('low');
         const bar = document.createElement('progress');
         bar.max = 100;
         bar.value = left;

@@ -22,8 +22,7 @@ pub struct Figure {
 impl Figure {
     /// Running out.
     pub fn low(&self) -> bool {
-        self.left
-            .is_some_and(|left| left <= crate::limits::USAGE_LOW_PERCENT)
+        shepr_protocol::usage::low(self.left)
     }
 }
 
@@ -37,19 +36,74 @@ pub enum Standing {
     Nothing,
 }
 
-/// What the owner has to do about a login that stopped working. `None` for a health that
-/// is not a broken login. The token helper runs only once the saved login is missing or
-/// expired, so signing in is the remedy for its failure too.
+/// A remedy marks an actionable host warning, even without a verified identity.
+pub struct Report {
+    pub badge: &'static str,
+    pub remedy: Option<&'static str>,
+    pub message: String,
+}
+
+pub fn report(health: Health) -> Report {
+    let (badge, remedy, message) = match health {
+        Health::Current => ("Current", None, ""),
+        Health::Pending => ("Checking", None, "checking usage"),
+        Health::Missing => ("Signed out", None, "no login file - sign in"),
+        Health::LoggedOut => ("Signed out", Some("sign in"), "signed out - sign in"),
+        Health::Expired => ("Expired", Some("sign in"), "expired - sign in again"),
+        Health::Rejected => ("Rejected", Some("sign in"), "rejected - sign in again"),
+        Health::Denied => ("Denied", Some("denied"), "denied - check access"),
+        Health::ApiKey => ("API key", None, "API key - no subscription"),
+        Health::Unsupported => ("Unsupported", None, "unsupported login format"),
+        Health::MissingProfileScope => ("No profile", None, "no profile for limits"),
+        Health::ClaudeHelperFailed => ("Helper failed", Some("check command"), "token command failed"),
+        Health::AwaitingReply => ("Awaiting limits", None, "no Claude reply limits yet"),
+        Health::Unreadable => ("Unreadable", Some("unreadable"), "cannot read login file"),
+        Health::InvalidFile => ("Bad login", Some("bad login"), "invalid login file"),
+        Health::Network => ("Network error", None, "check network - retrying"),
+        Health::Timeout => ("Timed out", None, "timed out - retrying"),
+        Health::InvalidResponse => ("Bad response", None, "bad response - retrying"),
+        Health::Throttled => ("Rate limited", None, "rate limited - waiting"),
+        Health::InstallAgy => ("Install agy", None, "install agy"),
+        Health::KeyringLocked => ("Keyring locked", None, "keyring locked"),
+        Health::KeyringUnreachable => ("Keyring offline", None, "keyring unreachable"),
+        Health::UpdateAgy => ("Update agy", None, "update agy to 1.5.22+"),
+        Health::AskAdmin => ("Ask admin", None, "ask admin for quota"),
+        Health::ProbeFailed => ("Probe failed", None, "check agy usage --json"),
+        Health::WorkerFailed => ("Worker failed", None, "check server log"),
+        Health::Stale => ("Stale", None, "stale - awaiting update"),
+        Health::Http(code) => return Report {
+            badge: "HTTP error",
+            remedy: None,
+            message: format!("HTTP {code} - retrying"),
+        },
+    };
+    Report {
+        badge,
+        remedy,
+        message: message.into(),
+    }
+}
+
 pub fn login_problem(health: Health) -> Option<&'static str> {
-    Some(match health {
-        Health::Expired | Health::Rejected | Health::LoggedOut | Health::ClaudeHelperFailed => {
-            "sign in"
+    report(health).remedy
+}
+
+pub fn explanation(health: Health) -> String {
+    let advice = match health {
+        Health::AwaitingReply => {
+            return "This login does not report limits by itself. Figures appear when shepr sees them in a matching Claude pane or Master reply.".into();
         }
-        Health::Denied => "denied",
-        Health::Unreadable => "unreadable",
-        Health::InvalidFile => "bad login",
-        _ => return None,
-    })
+        Health::MissingProfileScope => "Use a login with user:profile for limits.",
+        Health::ClaudeHelperFailed => {
+            "Check the hrafnar token command on this host before launching Claude."
+        }
+        Health::InvalidFile | Health::Unreadable | Health::Unsupported => {
+            "Check the login file and sign in with the provider CLI."
+        }
+        Health::ApiKey => "Use a subscription login for limits.",
+        _ => return report(health).message,
+    };
+    format!("{}. {advice}", report(health).message)
 }
 
 fn tag(window: &Window) -> String {
@@ -136,7 +190,7 @@ impl Account {
             | Health::AwaitingReply
             | Health::ApiKey
             | Health::MissingProfileScope => Standing::Nothing,
-            health if verified => Standing::Reason(health.message()),
+            health if verified => Standing::Reason(report(health).message),
             _ => Standing::Nothing,
         }
     }
@@ -145,5 +199,36 @@ impl Account {
     pub fn listed(&self) -> bool {
         self.hosts.iter().any(|(_, h)| login_problem(*h).is_some())
             || self.standing() != Standing::Nothing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_advice_survives_without_identity_and_with_a_healthy_peer() {
+        let mut reading = shepr_protocol::usage::Reading {
+            provider: shepr_protocol::usage::Provider::Claude,
+            identity: None,
+            health: Health::ClaudeHelperFailed,
+            observed_at: None,
+            minute: 0,
+            windows: vec![],
+        };
+        let accounts = super::super::merge([("desk", std::slice::from_ref(&reading))].into_iter());
+        assert!(accounts[0].listed());
+        assert_eq!(login_problem(reading.health), Some("check command"));
+        assert!(explanation(reading.health).contains("token command"));
+        reading.identity = Some([1; 32]);
+        let mut peer = reading.clone();
+        peer.health = Health::Current;
+        let accounts = super::super::merge(
+            [("desk", std::slice::from_ref(&reading)), ("away", std::slice::from_ref(&peer))]
+                .into_iter(),
+        );
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].listed());
+        assert_eq!(accounts[0].hosts.iter().filter(|(_, h)| login_problem(*h).is_some()).count(), 1);
     }
 }

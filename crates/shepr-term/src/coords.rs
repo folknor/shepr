@@ -16,7 +16,7 @@ impl ViewportRow {
     }
 }
 
-/// The position of a stable row relative to a viewport's top row.
+/// A row relative to the presented viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewportPosition {
     Above,
@@ -33,8 +33,9 @@ pub enum ViewportPosition {
 #[serde(transparent)]
 pub struct ScreenRow(pub usize);
 
-/// A stable row identity. Rows below the terminal's current history origin
-/// have been evicted and are no longer readable.
+/// A row in one terminal screen generation. With primary history, rows
+/// below the origin have been evicted. Without history and on the alternate
+/// screen the offset from the origin names a live viewport position.
 ///
 /// The field stays public and the arithmetic saturating on purpose: callers
 /// clamp to the retained rows, and viewport conversion already reports
@@ -82,13 +83,8 @@ impl AbsRow {
         Self(top.0.saturating_add(u64::from(row.0)))
     }
 
-    /// Convert this stable row identity to a viewport-relative position.
-    pub fn viewport_row(self, top: Self) -> ViewportPosition {
-        let Some(offset) = self.0.checked_sub(top.0) else {
-            return ViewportPosition::Above;
-        };
-        u16::try_from(offset).map_or(ViewportPosition::Below, |row| {
-            ViewportPosition::At(ViewportRow(row))
-        })
+    /// Unbounded offset from the top, absent for rows above it.
+    pub fn offset_from(self, top: Self) -> Option<u64> {
+        self.0.checked_sub(top.0)
     }
 }

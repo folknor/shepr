@@ -1,14 +1,14 @@
 //! Display the merged account names, readings and any announced reset. The identity used
 //! for merging stays on the host, even when several logins share a label.
 use serde_json::{Value, json};
-use shepr_client::usage::{Account, limit, reply_age, reset_notice};
+use shepr_client::usage::{Account, CODEX_RESETS_URL, RESET_SOURCE, explanation, limit, reply_age, reset_notice};
 use shepr_protocol::usage::{CodexReset, Health};
 
 pub(super) fn snapshot(accounts: &[Account], reset: Option<CodexReset>) -> Value {
     let rows: Vec<_> = accounts.iter().map(account).collect();
     let notice = reset.map(|reset| {
         let (title, when) = reset_notice(reset);
-        json!({"title":title, "when":when})
+        json!({"title":title, "when":when, "source":RESET_SOURCE, "url":CODEX_RESETS_URL})
     });
     json!({"type":"usage", "accounts":rows, "codexReset":notice})
 }
@@ -17,7 +17,7 @@ fn account(a: &Account) -> Value {
     let hosts: Vec<_> = a
         .hosts
         .iter()
-        .map(|(name, health)| json!({"name":name, "message":health.message()}))
+        .map(|(name, health)| json!({"name":name, "message":explanation(*health)}))
         .collect();
     let r = &a.reading;
     let mut windows = Vec::new();
@@ -27,7 +27,12 @@ fn account(a: &Account) -> Value {
         for (index, w) in r.windows.iter().enumerate() {
             let detail = limit(r, index);
             windows.push(json!({
-                "label":detail.name, "left":detail.left, "reset":detail.reset,
+                "label":detail.name, "left":detail.left, "reset":match detail.minutes {
+                    None => "Reset unknown".to_owned(),
+                    Some(0) => "Reset due".to_owned(),
+                    Some(_) => format!("Resets in {}", detail.reset),
+                },
+                "low":shepr_protocol::usage::low(detail.left),
                 "age":reply_age(w, r.minute)
             }));
         }
@@ -49,7 +54,7 @@ mod tests {
         let shown = snapshot(&[], Some(notice));
         assert_eq!(
             shown["codexReset"],
-            json!({"title":"Codex banked reset","when":"in 30m"})
+            json!({"title":"Codex banked reset","when":"in 30m","source":RESET_SOURCE,"url":CODEX_RESETS_URL})
         );
         let cleared = snapshot(&[], None);
         assert_eq!(cleared["codexReset"], Value::Null);
@@ -84,15 +89,23 @@ mod tests {
         let row = account(&a);
         assert_eq!(
             row["windows"][0],
-            json!({"label":"5h","left":0,"reset":"5m","age":"2m ago"})
+            json!({"label":"5h","left":0,"reset":"Resets in 5m","low":true,"age":"2m ago"})
         );
-        assert_eq!(row["hosts"][1]["message"], Health::Expired.message());
+        assert_eq!(row["hosts"][1]["message"], explanation(Health::Expired));
         assert!(row.get("identity").is_none());
+        for (left, expected) in [(Some(9), true), (Some(10), true), (Some(11), false), (None, false)] {
+            a.reading.windows[0].remaining_percent = left;
+            assert_eq!(account(&a)["windows"][0]["low"], expected);
+        }
+        a.reading.windows[0].remaining_percent = Some(9);
         a.reading.minute = 25;
         let due = account(&a);
         assert_eq!(due["reason"], "reset - awaiting update");
         assert!(due["windows"][0]["left"].is_null());
-        assert_eq!(due["windows"][0]["reset"], "due");
+        assert_eq!(due["windows"][0]["reset"], "Reset due");
+        assert_eq!(due["windows"][0]["low"], false);
+        a.reading.windows[0].reset_at = None;
+        assert_eq!(account(&a)["windows"][0]["reset"], "Reset unknown");
         a.reading.health = Health::Stale;
         assert_eq!(account(&a)["windows"], json!([]));
         assert_eq!(snapshot(&[], None)["accounts"], json!([]));

@@ -182,6 +182,23 @@ impl<T: EventListener> CoreHandler<'_, T> {
         self.rows.begin(self.term);
     }
 
+    /// Count actual transitions at replay time. Repeated 1049 sets or resets
+    /// are harmless, and one parser batch can switch twice.
+    fn swap_screen(&mut self, mode: PrivateMode, enable: bool) {
+        self.settle_rows();
+        let primary = super::primary_screen_active(self.term);
+        if enable {
+            Handler::set_private_mode(self.term, mode);
+        } else {
+            Handler::unset_private_mode(self.term, mode);
+            self.history.resume_primary(self.term, self.effects);
+        }
+        if primary != super::primary_screen_active(self.term) {
+            self.rows.replace_screen();
+        }
+        self.resume_rows();
+    }
+
     /// Reports an upper bound on the lines the call just run pushed into the
     /// primary screen's history (see `RowOrigin::note_pushed`).
     fn pushed_rows(&mut self, lines: usize) {
@@ -576,11 +593,7 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
                 self.modes.sync_update_in_replay = true;
             }
             PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
-                // The row tracker follows the active grid; settle it before
-                // the swap and pick it up again on the other side.
-                self.settle_rows();
-                Handler::set_private_mode(self.term, mode);
-                self.resume_rows();
+                self.swap_screen(mode, true);
                 return;
             }
             // Including 1006, the base SGR mode for 1016's pixel coordinates:
@@ -609,10 +622,7 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
                 self.modes.sync_update_in_replay = false;
             }
             PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
-                self.settle_rows();
-                Handler::unset_private_mode(self.term, mode);
-                self.history.resume_primary(self.term, self.effects);
-                self.resume_rows();
+                self.swap_screen(mode, false);
                 return;
             }
             _ => {}

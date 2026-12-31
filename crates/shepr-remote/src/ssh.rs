@@ -270,32 +270,6 @@ fn window_command_with_config(
     login
 }
 
-pub fn ssh_authentication_command(
-    paths: &shepr_paths::AppPaths,
-    target: &SshTarget,
-) -> io::Result<SshAuthenticationCommand> {
-    let control_dir = SshControlDir::runtime(paths)
-        .map_err(|error| local_setup_error("could not prepare local SSH configuration", error))?;
-    let config = write_managed_ssh_config(target, control_dir)
-        .map_err(|error| local_setup_error("could not prepare local SSH configuration", error))?;
-    Ok(authentication_command_with_config(target, config))
-}
-
-fn authentication_command_with_config(
-    target: &SshTarget,
-    config: ManagedSshConfig,
-) -> SshAuthenticationCommand {
-    let mut command = ssh_invocation(target, &config.options, SshMode::Interactive);
-    command
-        .env(shepr_core::env::ChildEnv::SshAskpassRequire, "never")
-        .env_remove(shepr_core::env::ChildEnv::SshAskpass);
-    command.arg("exit");
-    SshAuthenticationCommand {
-        command,
-        _config: config,
-    }
-}
-
 /// A configured machine's ssh, always in BatchMode: its commands do not open
 /// authentication prompts. An agent can still wait for security-key presence
 /// until the bounded command timeout; preflight then tries foreground SSH.
@@ -357,6 +331,17 @@ impl RemoteSsh {
 
     pub(crate) fn options(&self) -> &ManagedSshOptions {
         &self.managed_config.options
+    }
+
+    /// The connector holds the same config through the foreground child and
+    /// the batch check that follows it. Only the prompt policy changes.
+    pub(crate) fn authentication_command(&self) -> Command {
+        let mut command = ssh_invocation(&self.target, self.options(), SshMode::Interactive);
+        command
+            .env(shepr_core::env::ChildEnv::SshAskpassRequire, "never")
+            .env_remove(shepr_core::env::ChildEnv::SshAskpass)
+            .arg("exit");
+        command
     }
 
     fn command(&self) -> Command {

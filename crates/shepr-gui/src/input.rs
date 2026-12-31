@@ -2,11 +2,14 @@
 //! chooses between a pane, a binding, selection, copy mode and an overlay.
 pub(crate) mod commands;
 pub(crate) mod gesture;
+mod owner;
 use super::{Action, Desktop, Grid};
 use gpui::{
     Bounds, ClipboardItem, Context, Div, EntityInputHandler, Keystroke, Modifiers, MouseButton,
     Pixels, Point, ScrollDelta, UTF16Selection, Window, prelude::*,
 };
+pub(crate) use owner::Owner;
+use owner::TextTarget;
 use shepr_client::{WindowAction, WindowInput};
 use shepr_protocol::{
     ClientKeyCode as Code, ClientKeyKind as Kind, ClientMouseButton as Button,
@@ -123,8 +126,13 @@ impl Desktop {
     }
 
     fn send_input(&self, event: WindowInput, cx: &mut Context<'_, Self>) {
-        if self.pane_input()
+        if self.input_owner().host_input(&event)
             && let Some(surface) = self.painted.borrow().as_ref()
+            && let Some(latest) = &self.display.surface
+            // Leave drag and release leases to the shell. Never cross a
+            // panel transition between the last paint and the next one.
+            && ((surface.destination.panel.is_none() && latest.destination.panel.is_none())
+                || surface.destination == latest.destination)
             && self
                 .actions
                 .send(Action::Dispatch(WindowAction::Host(
@@ -171,7 +179,12 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if let Some(i) = self.usage_detail {
+        let owner = self.input_owner();
+        if matches!(owner, Owner::Prompt | Owner::Settings) {
+            cx.stop_propagation();
+            return;
+        }
+        if let Owner::Usage(i) = owner {
             if kind != Kind::Release {
                 let last = self.display.accounts.len().saturating_sub(1);
                 match k.key.as_str() {
@@ -193,10 +206,11 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if self.menu_key(k, kind, window, cx) {
+        if self.menu_key(owner, k, kind, window, cx) {
             cx.stop_propagation();
             return;
         }
+        let master = owner == Owner::Master;
         let terminal = self.display.destination().is_some_and(|d| d.terminal);
         let prefix = self
             .display
@@ -204,16 +218,16 @@ impl Desktop {
             .bindings
             .as_ref()
             .is_some_and(|keys| key(k, kind).is_some_and(|k| keys.prefix.matches(&k)));
-        if prefix && (self.master.open || terminal || self.display.destination().is_none()) {
+        if prefix && (master || terminal || self.display.destination().is_none()) {
             if kind == Kind::Press {
                 if self.prefix
-                    && !self.master.open
+                    && !master
                     && let Some(key) = key(k, kind)
                 {
                     self.send_input(WindowInput::Key(key.clone()), cx);
                     self.send_input(WindowInput::Key(key), cx);
                 }
-                if self.master.open {
+                if master {
                     self.consumed_keys.insert(k.key.clone(), false);
                 }
                 self.prefix = !self.prefix;
@@ -221,7 +235,7 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if self.master.open
+        if master
             && let Some((name, _, _)) = commands::TRANSCRIPT
                 .iter()
                 .find(|(name, _, _)| self.window_binding(name, k))
@@ -241,14 +255,14 @@ impl Desktop {
         {
             if kind == Kind::Press {
                 self.prefix = false;
-                if !self.master.open || commands::master_command(name) {
+                if !master || commands::master_command(name) {
                     self.local_command(name, window, cx);
                 }
             }
             cx.stop_propagation();
             return;
         }
-        if self.runs.is_open() {
+        if owner == Owner::Runs {
             // Every other binding acts on a pane behind the conversation.
             if kind != Kind::Release {
                 self.prefix = false;
@@ -264,17 +278,17 @@ impl Desktop {
         if self.prefix {
             if kind == Kind::Press {
                 self.prefix = false;
-                if self.master.open {
+                if master {
                     self.consumed_keys.insert(k.key.clone(), false);
                 }
                 if let Some(keys) = &self.display.nav.bindings
                     && let Some(k) = key(k, kind)
                     && let Some(action) =
                         shepr_termio::input::resolve_prefix_binding(&keys.keybinds, &k)
-                    && (!self.master.open || commands::master_navigation(action))
+                    && (!master || commands::master_navigation(action))
                     && let Some(dest) = self.display.destination().cloned()
                 {
-                    if self.master.open && action != KeybindAction::ToggleSidebar {
+                    if master && action != KeybindAction::ToggleSidebar {
                         self.show_master(false, cx);
                     }
                     let _result = self
@@ -285,7 +299,7 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        if self.master.open {
+        if master {
             // Sidebar visibility belongs to the window. Reserve the other
             // shell shortcuts so they cannot act on a hidden pane.
             if let Some(keys) = &self.display.nav.bindings
@@ -314,7 +328,7 @@ impl Desktop {
                 }
             } else if !self.marked.is_empty() && kind != Kind::Release {
                 if let Some(text) = &k.key_char {
-                    self.commit(text, cx);
+                    self.insert_text(text, false, cx);
                 } else if k.key == "escape" {
                     self.marked.clear();
                     cx.notify();
@@ -361,7 +375,7 @@ impl Desktop {
         } else if !self.marked.is_empty() && kind != Kind::Release {
             // Linux compose can deliver the final string as a key_char.
             if let Some(text) = &k.key_char {
-                self.commit(text, cx);
+                self.insert_text(text, false, cx);
             } else if k.key == "escape" {
                 self.marked.clear();
                 cx.notify();
@@ -370,7 +384,7 @@ impl Desktop {
             && single(text).is_none()
             && kind != Kind::Release
         {
-            self.commit(text, cx);
+            self.insert_text(text, false, cx);
         } else if let Some(key) = key(k, kind) {
             self.send_input(WindowInput::Key(key), cx);
         }
@@ -425,7 +439,9 @@ impl Desktop {
         let mut root = self
             .keys(root, cx)
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, w, cx| {
-                if e.pressed_button.is_some() && e.pressed_button != this.pressed {
+                if !this.pane_input()
+                    || (e.pressed_button.is_some() && e.pressed_button != this.pressed)
+                {
                     return;
                 }
                 let kind = e
@@ -435,6 +451,9 @@ impl Desktop {
                 this.mouse(kind, e.position, e.modifiers, w, cx);
             }))
             .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, w, cx| {
+                if !this.pane_input() {
+                    return;
+                }
                 let delta = match e.delta {
                     ScrollDelta::Lines(p) => p.map(|v| v.clamp(-1., 1.)),
                     delta => {
@@ -485,6 +504,9 @@ impl Desktop {
                 .on_mouse_down(
                     b,
                     cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                        if !this.pane_input() {
+                            return;
+                        }
                         this.pressed = Some(b);
                         this.mouse(Mouse::Down(id), e.position, e.modifiers, w, cx);
                     }),
@@ -495,22 +517,24 @@ impl Desktop {
         root
     }
 
-    fn commit(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+    fn insert_text(&mut self, text: &str, paste: bool, cx: &mut Context<'_, Self>) {
         if !text.is_empty() {
             self.owner_input();
         }
         self.marked.clear();
-        if self.usage_detail.is_some() {
-            return;
-        }
-        if self.settings.open {
-            self.filter_fonts(text, cx);
-        } else if self.menus.open() {
-            self.menus.insert(text);
-        } else if self.master.open {
-            self.master.commit(text);
-        } else if !text.is_empty() {
-            self.send_input(WindowInput::Commit(text.to_owned()), cx);
+        match self.input_owner().text_target() {
+            Some(TextTarget::Settings) => self.filter_fonts(text, cx),
+            Some(TextTarget::Commands) => self.menus.insert(text),
+            Some(TextTarget::Master) if paste => self.master.paste(text),
+            Some(TextTarget::Master) => self.master.commit(text),
+            Some(TextTarget::Host) => {
+                if paste {
+                    self.send_input(WindowInput::Paste(text.to_owned()), cx);
+                } else if !text.is_empty() {
+                    self.send_input(WindowInput::Commit(text.to_owned()), cx);
+                }
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -550,17 +574,8 @@ impl EntityInputHandler for Desktop {
         cx.notify();
     }
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.owner_input();
         if let Some(text) = item.text() {
-            if self.settings.open || self.usage_detail.is_some() || self.menus.open() {
-                self.commit(&text, cx);
-            } else if self.master.open {
-                self.marked.clear();
-                self.master.paste(&text);
-                cx.notify();
-            } else {
-                self.send_input(WindowInput::Paste(text), cx);
-            }
+            self.insert_text(&text, true, cx);
         }
     }
     fn replace_text_in_range(
@@ -570,7 +585,7 @@ impl EntityInputHandler for Desktop {
         _: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.commit(text, cx);
+        self.insert_text(text, false, cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -583,7 +598,11 @@ impl EntityInputHandler for Desktop {
         if !text.is_empty() {
             self.owner_input();
         }
-        text.clone_into(&mut self.marked);
+        if self.input_owner().text_target().is_some() {
+            text.clone_into(&mut self.marked);
+        } else {
+            self.marked.clear();
+        }
         cx.notify();
     }
     fn bounds_for_range(
@@ -593,7 +612,7 @@ impl EntityInputHandler for Desktop {
         w: &mut Window,
         _: &mut Context<'_, Self>,
     ) -> Option<Bounds<Pixels>> {
-        if self.master.open {
+        if !self.pane_input() {
             return Some(bounds);
         }
         let mut cell =

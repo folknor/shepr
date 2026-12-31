@@ -317,8 +317,6 @@ pub(crate) const GLOBAL_LAUNCHER_HIT_WIDTH: u16 = 6;
 pub(crate) const AGENT_PANEL_HEADER_ROWS: u16 = 3;
 /// Agent rows the account limits leave free: one agent in the default two-row layout.
 pub(crate) const USAGE_MIN_AGENT_ROWS: u16 = 2;
-/// A limit with this percentage left or less is drawn as running out.
-pub(crate) const USAGE_LOW_PERCENT: u8 = 10;
 /// Minimum height retained by each section of the expanded sidebar. The sections split only
 /// when the sidebar is tall enough for both minimums.
 pub(crate) const MIN_EXPANDED_SIDEBAR_SECTION_ROWS: u16 = 3;

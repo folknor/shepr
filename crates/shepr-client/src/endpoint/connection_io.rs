@@ -1,5 +1,5 @@
 mod writer;
-pub(crate) use writer::{EndpointReadActivity, NativeEndpointTransport};
+pub(crate) use writer::{EndpointReadActivity, NativeEndpointTransport, write_frame_until};
 
 use crate::errors::{ClientRunError, endpoint_connection_launch_error};
 use crate::events::ClientLoopEvent;

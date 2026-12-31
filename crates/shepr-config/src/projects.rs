@@ -160,15 +160,20 @@ fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Option<T> {
     toml::from_str(&crate::io::read_registry(file)?).ok()
 }
 
-pub fn deployments(home: &Path) -> Option<BTreeMap<String, Deployment>> {
-    let mut config: Deploy = read(&home.join("Programs/deploy/deploy.toml"))?;
+type Deployments = Result<BTreeMap<String, Deployment>, &'static str>;
+
+fn deployments(home: &Path) -> Deployments {
+    let source = crate::io::read_registry(&home.join("Programs/deploy/deploy.toml"))
+        .ok_or("Local deploy manifest missing or unreadable")?;
+    let mut config: Deploy =
+        toml::from_str(&source).map_err(|_| "Malformed local deploy manifest")?;
     let default = config.defaults.and_then(|d| d.host);
     for entry in config.projects.values_mut() {
         if entry.host.is_none() {
             entry.host.clone_from(&default);
         }
     }
-    Some(config.projects)
+    Ok(config.projects)
 }
 
 /// Whether `name` can name one project: a single path component without
@@ -198,7 +203,28 @@ fn registered(home: &Path, value: &str) -> Option<PathBuf> {
 
 impl Catalog {
     pub fn local(home: &Path) -> Self {
-        let config = env::xdg_config_home_with(|key| env::read_path(key).map_err(Into::into)).ok();
+        Self::sources(home).0
+    }
+
+    /// Keep private deployment details out of the serializable catalog. Select
+    /// from the very map that contributed the checkout path to this catalog.
+    pub fn deployment(home: &Path, name: &str) -> Result<(Deployment, PathBuf), &'static str> {
+        let (catalog, projects) = Self::sources(home);
+        let entry = projects?
+            .remove(name)
+            .ok_or("Project missing from local deploy checkout")?;
+        let path = catalog
+            .resolve(home, name)
+            .ok_or("Conflicting or invalid local deployment path")?;
+        Ok((entry, path))
+    }
+
+    fn sources(home: &Path) -> (Self, Deployments) {
+        let config = env::xdg_config_home_with(|key| match key {
+            env::EnvVar::Home => Ok(Some(home.to_owned())),
+            _ => env::read_path(key).map_err(Into::into),
+        })
+        .ok();
         let host = shepr_platform::host_names();
         Self::load(
             home,
@@ -230,7 +256,8 @@ impl Catalog {
         for p in self.entries.values_mut() {
             if let Some(path) = p.path.as_ref().filter(|_| p.present == Some(true)) {
                 if known {
-                    p.profiles = local_profiles(path, &self.profiles);
+                    p.profiles = local_profiles(path)
+                        .and_then(|local| additions(&self.profiles, local));
                 }
                 p.programs = programs(path, home);
             }
@@ -273,7 +300,7 @@ impl Catalog {
         Some(entry)
     }
 
-    fn load(home: &Path, config: Option<&Path>, host: Option<&str>) -> Self {
+    fn load(home: &Path, config: Option<&Path>, host: Option<&str>) -> (Self, Deployments) {
         let mut catalog = Self {
             host: host.map(str::to_owned),
             ..Self::default()
@@ -310,7 +337,8 @@ impl Catalog {
         if catalog.cowbell(&root, host).is_none() {
             catalog.unknown.push("cowbell checkout".into());
         }
-        if let Some(projects) = deployments(home) {
+        let deployments = deployments(home);
+        if let Ok(projects) = &deployments {
             for (name, project) in projects {
                 let target = project.target();
                 if target.is_none() {
@@ -332,7 +360,7 @@ impl Catalog {
                 Err(_) => None,
             });
         }
-        catalog
+        (catalog, deployments)
     }
 
     fn hrafnar(&mut self, home: &Path, config: Option<&Path>, host: Option<&str>) -> Option<()> {
@@ -417,14 +445,26 @@ impl Catalog {
     }
 }
 
-fn local_profiles(path: &Path, global: &Profiles) -> Option<Profiles> {
+fn local_profiles(path: &Path) -> Option<Profiles> {
     let file = path.join(".hrafnar.toml");
     let layer: Layer = match fs::symlink_metadata(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Layer::default(),
         Ok(_) => read(&file)?,
         Err(_) => return None,
     };
-    (!layer.profiles.keys().any(|n| global.contains_key(n))).then_some(layer.profiles)
+    Some(layer.profiles)
+}
+
+// Inventory keeps the layers separate. Recheck the same constraint when
+// consuming a listing, even if the producer already checked its local file.
+fn additions(global: &Profiles, local: Profiles) -> Option<Profiles> {
+    (!local.keys().any(|n| global.contains_key(n))).then_some(local)
+}
+
+pub fn merge_profiles(mut global: Profiles, local: Profiles) -> Option<Profiles> {
+    let local = additions(&global, local)?;
+    global.extend(local);
+    Some(global)
 }
 
 #[derive(Deserialize, Default)]
@@ -665,9 +705,7 @@ impl Catalog {
         {
             return None;
         }
-        let mut profiles = local_profiles(path, &self.profiles)?;
-        profiles.extend(self.profiles.clone());
-        Some(profiles)
+        merge_profiles(self.profiles.clone(), local_profiles(path)?)
     }
 }
 
@@ -684,6 +722,55 @@ fn observe(path: &Path) -> Observation {
 mod tests {
     use super::*;
     #[test]
+    fn deployment_uses_one_manifest_and_checks_the_catalog_path() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let home = env.home();
+        let manifest = home.join("Programs/deploy/deploy.toml");
+        fs::create_dir_all(&manifest).expect("non-file registry");
+        let lookup = || Catalog::deployment(&home, "fern");
+        assert_eq!(
+            lookup().err(),
+            Some("Local deploy manifest missing or unreadable")
+        );
+        fs::remove_dir(&manifest).expect("remove directory");
+        fs::write(&manifest, "[private").expect("malformed");
+        assert_eq!(lookup().err(), Some("Malformed local deploy manifest"));
+        fs::write(&manifest, "[projects]").expect("empty");
+        assert_eq!(
+            lookup().err(),
+            Some("Project missing from local deploy checkout")
+        );
+
+        let write = |host| {
+            fs::write(
+                &manifest,
+                format!("[defaults]\nhost='{host}'\n[projects.fern]\ntype='rust'"),
+            )
+            .expect("manifest");
+        };
+        write("green");
+        let (before, path) = lookup().expect("first survey");
+        write("blue");
+        let (after, _) = lookup().expect("fresh survey");
+        assert_eq!(before.destination().as_deref(), Some("green"));
+        assert_eq!(after.destination().as_deref(), Some("blue"));
+        assert_eq!(path, home.join("Programs/fern"));
+
+        let config = home.join(".config/hrafnar");
+        fs::create_dir_all(&config).expect("registry");
+        let host = shepr_platform::host_names().expect("local host");
+        fs::write(
+            config.join("config.toml"),
+            format!("[_hosts.'{}'.projects]\nfern='~/garden'", host.short()),
+        )
+        .expect("conflicting path");
+        assert_eq!(
+            lookup().err(),
+            Some("Conflicting or invalid local deployment path")
+        );
+    }
+
+    #[test]
     fn host_membership_conflicts_and_missing_sources() {
         let scratch = shepr_test_support::ScratchDir::new("catalog");
         let home = scratch.path();
@@ -696,7 +783,7 @@ mod tests {
         ] {
             fs::create_dir_all(home.join(dir)).expect("directory");
         }
-        let load = || Catalog::load(home, Some(home), Some("desk"));
+        let load = || Catalog::load(home, Some(home), Some("desk")).0;
         assert_eq!(load().unknown.len(), 3);
         fs::write(home.join("Programs/cowbell/cowbell.toml"),format!("root='{}'\nuser='sage'\nhosts=['desk']\nrepos=['fern','oak']\n[only]\ndesk=['fern']",home.join("Programs").display())).expect("manifest");
         fs::write(home.join("Programs/deploy/deploy.toml"),"[defaults]\nhost='Green'\n[projects.fern]\ntype='rust'\n[projects.elm]\ntype='static'\nhost='blue'").expect("deploy");
@@ -822,18 +909,27 @@ mod inventory_tests {
             "Programs/cowbell/cowbell.toml",
             "root='/garden'\nuser='x'\nhosts=['desk','lab']\nrepos=['oak']\n[skip]\nlab=['oak']\n[build]\ninstall=['oak']\n[after]\noak=['private']",
         );
-        let c = Catalog::load(root, Some(root), Some("desk"));
+        let c = Catalog::load(root, Some(root), Some("desk")).0;
         assert_eq!(c.fleet["oak"].builds, ["desk"]);
         assert!(c.fleet["oak"].after);
         write(".hrafnar.toml", "[profiles.b.agy]\nmodel='m'");
         assert!(
-            local_profiles(root, &c.profiles)
+            local_profiles(root)
+                .and_then(|local| additions(&c.profiles, local))
                 .expect("additional")
                 .contains_key("b")
         );
         write(".hrafnar.toml", "[profiles.a.claude]");
-        assert!(local_profiles(root, &c.profiles).is_none());
+        assert!(
+            local_profiles(root)
+                .and_then(|local| additions(&c.profiles, local))
+                .is_none()
+        );
         write(".hrafnar.toml", "private=[");
-        assert!(local_profiles(root, &c.profiles).is_none());
+        assert!(
+            local_profiles(root)
+                .and_then(|local| additions(&c.profiles, local))
+                .is_none()
+        );
     }
 }

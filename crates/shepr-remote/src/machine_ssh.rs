@@ -14,7 +14,7 @@ use crate::limits::{
     PIPE_DRAIN_GRACE, SERVER_WAIT_MAX, SERVER_WATCH_POLL_INTERVAL, SSH_COMMAND_TIMEOUT,
     SSH_STDERR_CAPTURE_LIMIT, SSH_WAIT_STDOUT_CAPTURE_LIMIT,
 };
-use crate::machine::{MachineLabel, RemoteExecutable, SshMetadataCache, SshTarget};
+use crate::machine::{MachineConfig, MachineLabel, RemoteExecutable, SshMetadataCache, SshTarget};
 use crate::process::{PipeCapture, kill_and_reap};
 use crate::server_lifecycle::{remote_server_status, stop_server_of_another_build};
 use crate::ssh::{RemoteSsh, SshMode, ssh_invocation};
@@ -49,8 +49,7 @@ fn ensure_managed_ssh(
 /// trips across transient network failures and authentication waits, and clearing them
 /// after SSH process failures such as authentication rejection or host-key errors.
 #[derive(Default)]
-pub(crate) struct MachineProbe {
-    ssh: Option<RemoteSsh>,
+struct MachineProbe {
     executable: ProbeExecutable,
     discovery: DiscoveryProgress,
 }
@@ -65,27 +64,6 @@ enum ProbeExecutable {
 }
 
 impl MachineProbe {
-    /// The startup check: resolves the remote executable and reads the
-    /// server's status through it, without starting or judging anything. It
-    /// exists to find out, before the client takes the terminal, whether the
-    /// machine needs an authentication prompt.
-    pub(crate) fn check(
-        &mut self,
-        paths: &shepr_paths::AppPaths,
-        target: &SshTarget,
-        deadline: std::time::Instant,
-    ) -> io::Result<()> {
-        ensure_managed_ssh(&mut self.ssh, target, paths, deadline)?;
-        let Some(mut ssh) = self.ssh.take() else {
-            return Err(io::Error::other("machine SSH transport is unavailable"));
-        };
-        ssh.set_attempt_deadline(deadline);
-        let cache = SshMetadataCache::new(paths, target);
-        let result = self.advance(&ssh, &cache).map(|_| ());
-        self.ssh = Some(ssh);
-        result
-    }
-
     fn advance(
         &mut self,
         ssh: &RemoteSsh,
@@ -320,8 +298,7 @@ pub enum ServerWatchEnd {
 /// resolved over several bounded attempts.
 pub struct MachineSshConnector {
     paths: shepr_paths::AppPaths,
-    label: MachineLabel,
-    target: SshTarget,
+    machine: MachineConfig,
     state: ConnectorState,
 }
 
@@ -353,25 +330,80 @@ impl StoredSetupError {
 }
 
 impl MachineSshConnector {
-    pub fn new(paths: &shepr_paths::AppPaths, label: &MachineLabel, target: &SshTarget) -> Self {
-        let mut connector = Self {
-            paths: paths.clone(),
-            label: label.clone(),
-            target: target.clone(),
-            state: ConnectorState::default(),
-        };
-        connector.prepare_for_launch();
+    pub fn new(paths: &shepr_paths::AppPaths, machine: &MachineConfig) -> Self {
+        // clock-io-ok: bounded commands replace this expired deadline before use.
+        let deadline = std::time::Instant::now();
+        Self::prepare_for_launch(paths, machine, |target, paths| {
+            RemoteSsh::new(target, paths, deadline)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(paths: &shepr_paths::AppPaths, machine: &MachineConfig) -> Self {
+        let connector = Self::prepare_for_launch(paths, machine, RemoteSsh::for_test);
+        assert!(connector.state.ssh.is_some(), "stand-in SSH setup failed");
         connector
     }
 
-    pub(crate) fn from_preflight(
+    fn prepare_for_launch(
         paths: &shepr_paths::AppPaths,
-        outcome: &crate::preflight::PreflightOutcome,
-        mut probe: MachineProbe,
+        machine: &MachineConfig,
+        setup: impl FnOnce(SshTarget, &shepr_paths::AppPaths) -> io::Result<RemoteSsh>,
     ) -> Self {
+        let mut state = ConnectorState::default();
+        match setup(machine.ssh.clone(), paths) {
+            Ok(ssh) => state.ssh = Some(ssh),
+            Err(error) if is_launch_fatal_setup_error(&error) => {
+                state.launch_fatal_setup_error = Some(StoredSetupError::capture(&error));
+            }
+            Err(error) => {
+                shepr_platform::structured_log!(
+                    WARN, event = remote.ssh_setup, outcome = Retry,
+                    %error,
+                    machine = %machine.label,
+                    target = %machine.ssh,
+                    "machine SSH setup failed transiently; it will be retried"
+                );
+            }
+        }
+        Self {
+            paths: paths.clone(),
+            machine: machine.clone(),
+            state,
+        }
+    }
+
+    pub fn machine(&self) -> &MachineConfig {
+        &self.machine
+    }
+
+    pub fn label(&self) -> &MachineLabel {
+        &self.machine.label
+    }
+
+    /// Resolve the installed pair and read status without starting a server.
+    /// Both rounds and later supervisor attempts share this transport and probe.
+    pub(crate) fn check(&mut self, deadline: std::time::Instant) -> io::Result<()> {
+        let cache = SshMetadataCache::new(&self.paths, &self.machine.ssh);
+        let (ssh, probe) = self.transport(deadline)?;
+        probe.advance(ssh, &cache).map(|_| ())
+    }
+
+    pub(crate) fn authenticate(&mut self) -> Result<(), crate::AuthenticationError> {
+        // Earlier prompts can outlive the config file. Use normal recovery.
+        // clock-io-ok: interactive login runs no bounded discovery commands.
+        let (ssh, _) = self.transport(std::time::Instant::now())?;
+        let status = ssh.authentication_command().status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(crate::AuthenticationError::Exited(status))
+        }
+    }
+
+    pub(crate) fn record_preflight(&mut self, outcome: &crate::preflight::PreflightOutcome) {
         use crate::preflight::MachineCheck;
-        let machine = &outcome.machine;
-        let preflight_failure = match &outcome.check {
+        self.state.preflight_failure = match &outcome.check {
             MachineCheck::HostKey(failure) => Some(failure.clone()),
             MachineCheck::NeedsAuthentication(failure) if failure.requires_authentication() => {
                 Some(failure.clone())
@@ -388,26 +420,6 @@ impl MachineSshConnector {
             }
             _ => None,
         };
-        let ssh = probe.ssh.take();
-        let mut connector = Self {
-            paths: paths.clone(),
-            label: machine.label.clone(),
-            target: machine.ssh.clone(),
-            state: ConnectorState {
-                ssh,
-                probe,
-                launch_fatal_setup_error: None,
-                preflight_failure,
-            },
-        };
-        if connector.state.ssh.is_none() {
-            connector.prepare_for_launch();
-        }
-        connector
-    }
-
-    pub fn label(&self) -> &MachineLabel {
-        &self.label
     }
 
     /// Reports a deterministic local setup failure found while constructing this
@@ -418,25 +430,6 @@ impl MachineSshConnector {
             .launch_fatal_setup_error
             .as_ref()
             .map(StoredSetupError::to_io_error)
-    }
-
-    fn prepare_for_launch(&mut self) {
-        // clock-io-ok: launch validates config only; each attempt replaces this expired deadline.
-        match RemoteSsh::new(self.target.clone(), &self.paths, std::time::Instant::now()) {
-            Ok(ssh) => self.state.ssh = Some(ssh),
-            Err(error) if is_launch_fatal_setup_error(&error) => {
-                self.state.launch_fatal_setup_error = Some(StoredSetupError::capture(&error));
-            }
-            Err(error) => {
-                shepr_platform::structured_log!(
-                    WARN, event = remote.ssh_setup, outcome = Retry,
-                    %error,
-                    machine = %self.label,
-                    target = %self.target,
-                    "machine SSH setup failed transiently; it will be retried"
-                );
-            }
-        }
     }
 
     /// The machine's transport, set up when it is missing or its config file
@@ -456,7 +449,7 @@ impl MachineSshConnector {
         // ssh with a path that no longer exists. If logind removed the XDG runtime
         // root itself, the resulting NotFound is shown as Attention and retried;
         // setup rebuilds once that root returns.
-        ensure_managed_ssh(&mut state.ssh, &self.target, &self.paths, deadline)?;
+        ensure_managed_ssh(&mut state.ssh, &self.machine.ssh, &self.paths, deadline)?;
         let ConnectorState { ssh, probe, .. } = &mut *state;
         // Setup above either stored the transport or returned its setup error. Keep
         // this checked arm instead of panicking if the connector state changes later.
@@ -496,8 +489,8 @@ impl MachineSshConnector {
         {
             return Err(io::Error::other(failure));
         }
-        let metadata_cache = SshMetadataCache::new(&self.paths, &self.target);
-        let target = self.target.clone();
+        let metadata_cache = SshMetadataCache::new(&self.paths, &self.machine.ssh);
+        let target = self.machine.ssh.clone();
         // The bridge handshake has its own caller deadline. Reserve teardown
         // for automatic discovery even if the final command uses all its time.
         let discovery_deadline = if mode == ConnectMode::Attach {
@@ -562,8 +555,8 @@ impl MachineSshConnector {
         cancel: &AtomicBool,
         budget: std::time::Duration,
     ) -> io::Result<ServerWatchEnd> {
-        let metadata_cache = SshMetadataCache::new(&self.paths, &self.target);
-        let target = self.target.clone();
+        let metadata_cache = SshMetadataCache::new(&self.paths, &self.machine.ssh);
+        let target = self.machine.ssh.clone();
         let (ssh, probe) = self.transport(deadline)?;
         let remote = probe.resolve_remote(ssh, &metadata_cache)?;
         let mut command = ssh_invocation(&target, ssh.options(), SshMode::Batch);
@@ -838,8 +831,8 @@ mod tests {
             )),
             authentication: None,
         };
-        let mut connector =
-            MachineSshConnector::from_preflight(&paths, &outcome, MachineProbe::default());
+        let mut connector = MachineSshConnector::for_test(&paths, &outcome.machine);
+        connector.record_preflight(&outcome);
         let error = connector
             .connect(std::time::Instant::now(), ConnectMode::Attach, |_| Ok(()))
             .expect_err("refused");
@@ -853,8 +846,8 @@ mod tests {
         outcome.authentication = Some(Err(crate::AuthenticationError::CouldNotRun(
             io::Error::other("foreground login failed"),
         )));
-        let mut connector =
-            MachineSshConnector::from_preflight(&paths, &outcome, MachineProbe::default());
+        let mut connector = MachineSshConnector::for_test(&paths, &outcome.machine);
+        connector.record_preflight(&outcome);
         let error = connector
             .connect(std::time::Instant::now(), ConnectMode::Attach, |_| Ok(()))
             .expect_err("failed login must wait for the operator");
@@ -872,16 +865,13 @@ mod tests {
             palette: shepr_config::DEFAULT_LOCAL_HUE,
         };
         let executable = executable("/usr/bin/shepr");
-        let probe = MachineProbe {
-            executable: ProbeExecutable::Verified(executable.clone()),
-            ..MachineProbe::default()
-        };
-        let outcome = crate::preflight::PreflightOutcome {
+        let mut connector = MachineSshConnector::for_test(&paths, &machine);
+        connector.state.probe.executable = ProbeExecutable::Verified(executable.clone());
+        connector.record_preflight(&crate::preflight::PreflightOutcome {
             machine: machine.clone(),
             check: crate::preflight::MachineCheck::Ready,
             authentication: None,
-        };
-        let mut connector = MachineSshConnector::from_preflight(&paths, &outcome, probe);
+        });
         let cache = SshMetadataCache::new(&paths, &machine.ssh);
         let resolved = connector
             .state
@@ -950,15 +940,67 @@ mod tests {
     }
 
     fn test_connector(paths: &shepr_paths::AppPaths, target: &SshTarget) -> MachineSshConnector {
-        MachineSshConnector {
-            paths: paths.clone(),
-            label: MachineLabel::parse("build").expect("label"),
-            target: target.clone(),
-            state: ConnectorState {
-                ssh: Some(RemoteSsh::for_test(target.clone(), paths).expect("stand-in SSH")),
-                ..ConnectorState::default()
+        MachineSshConnector::for_test(
+            paths,
+            &MachineConfig {
+                label: MachineLabel::parse("build").expect("label"),
+                ssh: target.clone(),
+                palette: shepr_config::DEFAULT_LOCAL_HUE,
             },
-        }
+        )
+    }
+
+    #[test]
+    fn both_batch_checks_and_the_prompt_use_the_admitted_config() {
+        use crate::shell_command::AccountShellCommand;
+        use shepr_test_support::fixture::{self, Step};
+
+        let env = shepr_test_support::IsolatedEnv::new();
+        let scratch = shepr_test_support::ScratchDir::new("preflight-reuse");
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+            .expect("scratch paths");
+        let target = SshTarget::parse("build.example").expect("target");
+        let mut connector = test_connector(&paths, &target);
+        let ssh = connector.state.ssh.as_ref().expect("admitted SSH");
+        let config = ssh.options().config_path.clone();
+        // Match the complete argv including -F. A replacement config gets
+        // a fresh directory and fails the fixture's dispatch.
+        let args = |command: &std::process::Command| {
+            command
+                .get_args()
+                .map(|arg| arg.to_str().expect("SSH argument").to_owned())
+                .collect()
+        };
+        let mut batch = ssh_invocation(&target, ssh.options(), SshMode::Batch);
+        batch.arg(AccountShellCommand::posix_script_stdin().as_str());
+        let _ssh = fixture::stand_in(
+            scratch.path(),
+            "ssh",
+            &[
+                Step::When {
+                    operands: args(&batch),
+                    steps: vec![
+                        Step::Drain,
+                        Step::PrintErr("Permission denied (publickey).".into()),
+                        Step::Exit(255),
+                    ],
+                },
+                Step::When {
+                    operands: args(&ssh.authentication_command()),
+                    steps: vec![Step::Exit(0)],
+                },
+                Step::Exit(42),
+            ],
+        );
+        env.set("PATH", scratch.path());
+        let outcomes = crate::run_machine_preflight(
+            std::slice::from_mut(&mut connector),
+            Some(&mut |_| {}),
+        );
+        assert!(matches!(outcomes[0].authentication, Some(Ok(()))));
+        assert!(outcomes[0].check.needs_authentication());
+        let (ssh, _) = connector.transport(std::time::Instant::now()).expect("reuse");
+        assert_eq!(ssh.options().config_path, config);
     }
 
     fn installed_status(build_id: shepr_protocol::BuildIdentity) -> String {

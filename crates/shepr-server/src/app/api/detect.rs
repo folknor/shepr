@@ -101,11 +101,7 @@ impl App {
             .map_err(|error| detection_read_error(&target.pane_id, error))?;
         let screen_explain = shepr_detect::manifest::explain_with_input(
             agent,
-            shepr_detect::manifest::DetectionInput {
-                screen: &capture.screen,
-                osc_title: capture.osc_title_evidence(),
-                osc_progress: capture.osc_progress_evidence(),
-            },
+            capture.detection_input(),
         );
         // Effective ownership, the latest mux gate, and a fresh screen
         // evaluation answer separate questions.
@@ -267,11 +263,20 @@ mod tests {
             "{detection_text:?}"
         );
 
+        let stored: shepr_api::schema::DetectionCapture =
+            serde_json::from_value(capture["result"]["capture"].clone()).expect("saved capture");
+        let offline = shepr_api::schema::DetectionExplanation::from(
+            shepr_detect::manifest::explain_for_label("codex", stored.detection_input()),
+        );
+        let offline = serde_json::to_value(offline).expect("offline explanation");
         let explain = request(
             &mut app,
             "detect_explain",
             AppMethod::DetectExplain(PaneTarget { pane_id: pane }),
         );
+        for field in ["screen_state", "matched_rule"] {
+            assert_eq!(offline[field], explain["result"]["explain"][field]);
+        }
         assert_eq!(explain["result"]["explain"]["screen_state"], "blocked");
         assert_eq!(
             explain["result"]["explain"]["matched_rule"]["id"],

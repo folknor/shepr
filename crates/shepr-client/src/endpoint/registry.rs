@@ -11,6 +11,9 @@ use crate::limits::ENDPOINT_DETACH_FLUSH_TIMEOUT;
 use shepr_protocol::{ClientMessage, ConnectionGeneration};
 
 pub(crate) trait EndpointTransport: Send {
+    /// Ok admits this frame to the writer. Err guarantees this frame never
+    /// entered the queue. Failures after admission surface through take_error
+    /// and leave delivery of all outstanding frames uncertain.
     fn send(&mut self, message: &ClientMessage) -> io::Result<()>;
 
     fn disconnect(&mut self);
@@ -65,8 +68,8 @@ impl std::error::Error for EndpointTransportFailure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndpointSendOutcome {
-    Sent,
-    NotSent,
+    Enqueued,
+    Rejected,
 }
 
 pub(crate) struct EndpointRegistry {
@@ -315,7 +318,7 @@ impl EndpointRegistry {
                 .get(endpoint_id)
                 .is_some_and(|connection| connection.detach_sent)
         {
-            return EndpointSendOutcome::Sent;
+            return EndpointSendOutcome::Enqueued;
         }
         let result = self
             .connections
@@ -327,11 +330,11 @@ impl EndpointRegistry {
                 if is_detach && let Some(connection) = self.connections.get_mut(endpoint_id) {
                     connection.detach_sent = true;
                 }
-                EndpointSendOutcome::Sent
+                EndpointSendOutcome::Enqueued
             }
             Err(error) => {
                 self.record_failure(endpoint_id, &error);
-                EndpointSendOutcome::NotSent
+                EndpointSendOutcome::Rejected
             }
         }
     }
@@ -564,7 +567,7 @@ mod tests {
 
         assert_eq!(
             registry.send_to(&ssh_id, &ClientMessage::ClientShellFocus { focused: true }),
-            EndpointSendOutcome::NotSent
+            EndpointSendOutcome::Rejected
         );
         assert!(registry.connection(&ssh_id).is_none());
         assert!(registry.connection(&ClientEndpointId::Local).is_some());
@@ -575,7 +578,7 @@ mod tests {
                 &ClientEndpointId::Local,
                 &ClientMessage::ClientShellFocus { focused: true }
             ),
-            EndpointSendOutcome::Sent
+            EndpointSendOutcome::Enqueued
         );
         assert_eq!(local_sent.lock().expect("test precondition").len(), 1);
     }
@@ -947,7 +950,7 @@ mod tests {
                 &ClientEndpointId::Local,
                 &ClientMessage::ClientShellFocus { focused: true }
             ),
-            EndpointSendOutcome::NotSent
+            EndpointSendOutcome::Rejected
         );
         assert_eq!(registry.next_service_deadline(now), Some(now));
         assert_eq!(registry.take_failures().len(), 1);
@@ -1001,11 +1004,11 @@ mod tests {
 
         assert_eq!(
             registry.send_to(&ClientEndpointId::Local, &ClientMessage::Detach),
-            EndpointSendOutcome::Sent
+            EndpointSendOutcome::Enqueued
         );
         assert_eq!(
             registry.send_to(&ClientEndpointId::Local, &ClientMessage::Detach),
-            EndpointSendOutcome::Sent
+            EndpointSendOutcome::Enqueued
         );
         drop(registry);
 

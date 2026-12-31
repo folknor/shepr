@@ -364,12 +364,11 @@ impl ClientShellState {
                                     hit.content_rect.y.saturating_add(click.viewport_row) != row
                                 })
                     },
-                    |metrics| match anchor.row.viewport_row(metrics.viewport_top_row()) {
+                    |metrics| match metrics.viewport_position(anchor.row, hit.content_rect.height) {
                         shepr_term::ViewportPosition::Above
                         | shepr_term::ViewportPosition::Below => true,
                         shepr_term::ViewportPosition::At(anchor_row) => {
-                            anchor_row.0 >= hit.content_rect.height
-                                || hit.content_rect.y.checked_add(anchor_row.0) != Some(row)
+                            hit.content_rect.y.checked_add(anchor_row.0) != Some(row)
                         }
                     },
                 );

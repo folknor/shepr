@@ -94,15 +94,6 @@ impl Desktop {
         }
     }
 
-    fn pane_input(&self) -> bool {
-        !self.panes_covered()
-            && !self.settings.open
-            && self.usage_detail.is_none()
-            && !self.menus.open()
-            && self.display.dialog.is_none()
-            && self.display.question.is_none()
-    }
-
     fn new(
         startup: String,
         config: shepr_config::ValidatedClientConfig,
@@ -216,6 +207,9 @@ impl Desktop {
                             this.usage_detail =
                                 usage::relocate(index, &this.display.accounts, &display.accounts);
                         }
+                        if display.question != this.display.question {
+                            this.marked.clear();
+                        }
                         this.check_jump_connection(&display);
                         this.display = display;
                         cx.notify();
@@ -309,10 +303,11 @@ impl Render for Desktop {
         let root = frame.draw(content, &self.settings, window, cx);
         // Cover the whole frame so an outside press cannot drag the
         // title, resize the window or click a control behind a popup.
-        let root = if self.display.dialog.is_none()
-            && self.display.question.is_none()
-            && self.usage_detail.is_none()
-        {
+        let owner = self.input_owner();
+        let root = if matches!(
+            owner,
+            input::Owner::Pane | input::Owner::Panel | input::Owner::Commands
+        ) {
             self.with_menus(root, window, cx)
         } else {
             root
@@ -320,13 +315,7 @@ impl Render for Desktop {
         let root = self.with_popups(root, window, cx);
         let root = self.with_settings(root, window, cx);
         let root = self.listen_indicator(root, cx);
-        let modal = self.settings.open
-            || self.popup_open()
-            || self.menus.open()
-            || self
-                .display
-                .destination()
-                .is_some_and(|d| d.panel.is_some());
+        let modal = owner.modal();
         // Capture before a child can consume a click or a drag. GPUI
         // also translates external drops into drag and mouse-up events.
         let input = cx.listener(|d, _: &(), _, _| d.owner_input());
@@ -430,12 +419,7 @@ impl Desktop {
         {
             self.usage_detail = None;
         }
-        if self.settings.open
-            || self.menus.open()
-            || self.popup_open()
-            || self.usage_detail.is_some()
-            || !self.marked.is_empty()
-        {
+        if self.jump_interrupted() {
             self.master.interrupt_jump();
         }
         let message = self.check_chat_pane(window, cx);
@@ -727,14 +711,7 @@ impl Desktop {
                     )
                     .size_full(),
                 );
-            if !self.marked.is_empty()
-                && self.usage_detail.is_none()
-                && !self.menus.open()
-                && !self.settings.open
-                && d.surface
-                    .as_ref()
-                    .is_none_or(|s| s.destination.panel.is_none())
-            {
+            if !self.marked.is_empty() && self.pane_input() {
                 root = root.child(
                     div()
                         .absolute()

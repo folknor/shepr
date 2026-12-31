@@ -24,10 +24,10 @@ pub use limits::{
 };
 pub use machine::SshTarget;
 pub use machine_ssh::{ConnectMode, MachineSshConnection, MachineSshConnector, ServerWatchEnd};
-pub use preflight::{AuthenticationError, MachineCheck, MachineSshPreflight, PreflightOutcome};
+pub use preflight::{AuthenticationError, MachineCheck, PreflightOutcome, run_machine_preflight};
 pub use relay::RemoteBridgeOutcome;
 pub use server_wait::{ServerWaitEnd, wait_for_server};
 pub use ssh::{
-    SshAuthenticationCommand, release_ssh_resources_before_exit, ssh_authentication_command,
-    ssh_check_command, window_authentication_command,
+    SshAuthenticationCommand, release_ssh_resources_before_exit, ssh_check_command,
+    window_authentication_command,
 };

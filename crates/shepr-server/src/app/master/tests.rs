@@ -1377,7 +1377,7 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     );
     let (tx, mut rx) = watch::channel(String::new());
     tokio::select! {
-        result=deploy::publish(&original.location,"fern","green",&tx,&record)=>panic!("early exit {:?}",result.err()),
+        result=deploy::publish(&original.location,&home,"fern","green",&tx,&record)=>panic!("early exit {:?}",result.err()),
         changed=rx.changed()=>changed.expect("supervisor started"),
     }
     drop(original);
@@ -1412,7 +1412,7 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
             .contains("watering")
     );
     assert!(
-        deploy::publish(&last.location, "fern", "green", &tx, &record)
+        deploy::publish(&last.location, &home, "fern", "green", &tx, &record)
             .await
             .is_err()
     );
@@ -1802,6 +1802,88 @@ fn only_one_start_can_open_even_across_preflight_and_wait() {
             })
         );
     }
+}
+
+#[test]
+fn listed_and_live_profiles_agree_and_a_changed_review_stops_launch() {
+    use crate::app::drive::{check_review, resolve_profile};
+    use shepr_api::schema::{DriveAgent, DriveStart};
+    use shepr_config::projects::Catalog;
+    use std::fs;
+
+    let env = shepr_test_support::IsolatedEnv::new();
+    let home = env.home();
+    let root = home.join("Programs/fern");
+    let config = home.join(".config/hrafnar");
+    fs::create_dir_all(&root).expect("project");
+    fs::create_dir_all(&config).expect("registry");
+    let registry = config.join("config.toml");
+    let local = root.join(".hrafnar.toml");
+    let proposal = |agent, catalog: &Catalog| {
+        let action = Action::Start {
+            profile: Some("light".into()),
+            resolved: None,
+            show: false,
+            agent,
+            machine: "desk".into(),
+            project: "fern".into(),
+            text: "review".into(),
+        };
+        let listing = report(json!({
+            "machine": "desk", "workspaces": [], "projects": ["fern"], "catalog": catalog
+        }));
+        policy::check(
+            Event::Approval { action },
+            &[Event::Owner { text: "use light".into() }, listing],
+            false,
+            &mut None,
+            false,
+        )
+    };
+    let mut request = DriveStart {
+        agent: DriveAgent::Codex,
+        project: root.display().to_string(),
+        text: "review".into(),
+        profile: Some("light".into()),
+        expected_profile: None,
+    };
+    for (agent, harness, settings, extra) in [
+        (DriveAgent::Codex, "claude", "", ""),
+        (DriveAgent::Codex, "codex", "model=''", ""),
+        (DriveAgent::Codex, "codex", "model='-m'", ""),
+        (DriveAgent::Codex, "codex", "effort='high '", ""),
+        (DriveAgent::Codex, "codex", r#"model="x\u0007""#, ""),
+        (DriveAgent::Codex, "codex", "sandbox='read-onyl'", ""),
+        (DriveAgent::Claude, "claude", "sandbox='read-only'", ""),
+        (DriveAgent::Codex, "codex", "", "[profiles.light.claude]"),
+    ] {
+        request.agent = agent;
+        fs::write(&registry, format!("[profiles.light.{harness}]\n{settings}")).expect("settings");
+        fs::write(&local, extra).expect("project settings");
+        let catalog = Catalog::inventory(&home);
+        assert!(matches!(proposal(agent, &catalog), Event::Answer { .. }));
+        assert!(resolve_profile(&Catalog::local(&home), &request).is_err());
+    }
+
+    request.agent = DriveAgent::Codex;
+    fs::write(&registry, "[profiles.light.codex]").expect("defaults");
+    fs::write(&local, "").expect("no conflict");
+    let Event::Approval {
+        action: Action::Start {
+            resolved: Some(review),
+            ..
+        },
+    } = proposal(request.agent, &Catalog::inventory(&home))
+    else {
+        panic!("expected a checked profile");
+    };
+    assert_eq!(review.sandbox.as_deref(), Some("read-only"));
+    request.expected_profile = Some(review);
+    let live = resolve_profile(&Catalog::local(&home), &request).expect("unchanged");
+    assert!(check_review(&request, Some(&live)).is_ok());
+    fs::write(&registry, "[profiles.light.codex]\nmodel='new'").expect("changed");
+    let live = resolve_profile(&Catalog::local(&home), &request).expect("new settings");
+    assert!(check_review(&request, Some(&live)).is_err());
 }
 
 #[test]

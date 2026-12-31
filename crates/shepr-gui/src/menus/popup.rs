@@ -147,7 +147,7 @@ impl Desktop {
         let action = if let Some(dest) = self.context_destination() {
             let Some(panel) = &dest.panel else { return };
             let button = match index {
-                Some(i) => panel.rows.get(i).filter(|b| b.enabled),
+                Some(i) => panel.rows.get(i).filter(|b| b.disabled_reason.is_none()),
                 None => panel.buttons.first(),
             };
             button.map(|b| Action::Dispatch(b.press(dest.clone())))
@@ -177,7 +177,7 @@ impl Desktop {
                     label: &r.label,
                     keys: &r.detail,
                     separator: r.separator_before(),
-                    reason: (!r.enabled).then_some("Zoom needs at least two panes"),
+                    reason: r.disabled_reason,
                 })
                 .collect();
         }
@@ -203,12 +203,9 @@ impl Desktop {
         k: &Keystroke,
         kind: Kind,
         cx: &mut Context<'_, Self>,
-    ) -> bool {
-        if !self.popup_open() {
-            return false;
-        }
+    ) {
         if kind == Kind::Release {
-            return true;
+            return;
         }
         let current = self.menus.popup.selected;
         match k.key.as_str() {
@@ -224,7 +221,6 @@ impl Desktop {
             }
             _ => {}
         }
-        true
     }
 
     pub(crate) fn with_popups(
@@ -245,7 +241,7 @@ impl Desktop {
                     this.menus.popup.right_down = false;
                 }
             }));
-        if !self.popup_open() {
+        if self.input_owner() != Owner::Popup {
             return root;
         }
         self.pressed = None;

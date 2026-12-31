@@ -22,7 +22,7 @@ fn preamble_error(error: shepr_protocol::preamble::PreambleError) -> HandshakeEr
 /// The welcome accepts or refuses the connection and carries no config.
 /// A malformed welcome is a protocol failure of the handshake.
 ///
-/// `deadline`, when given, caps the wait for the reply below the policy's read timeout.
+/// `deadline`, when given, caps both the opening write and the wait for the reply.
 pub(crate) fn do_handshake_for_endpoint(
     stream: &mut LocalStream,
     hello: EndpointClientHello,
@@ -30,7 +30,7 @@ pub(crate) fn do_handshake_for_endpoint(
     deadline: Option<std::time::Instant>,
 ) -> Result<(), HandshakeError> {
     stream
-        .set_nonblocking(false)
+        .set_nonblocking(true)
         .map_err(HandshakeError::EndpointSetup)?;
 
     let hello = ClientMessage::EndpointHello(hello);
@@ -39,13 +39,15 @@ pub(crate) fn do_handshake_for_endpoint(
     // would not decode.
     let mut opening = shepr_protocol::preamble::local_preamble().to_vec();
     opening.extend_from_slice(&shepr_protocol::encode_frame(&hello).map_err(hello_write_error)?);
-    {
-        use std::io::Write as _;
-        stream
-            .write_all(&opening)
-            .and_then(|()| stream.flush())
-            .map_err(|error| hello_write_error(shepr_protocol::FramingError::Io(error)))?;
-    }
+    crate::endpoint::connection_io::write_frame_until(
+        stream,
+        &opening,
+        || false,
+        deadline,
+        // clock-io-ok: the opening shares the real attempt deadline.
+        std::time::Instant::now,
+    )
+    .map_err(|error| hello_write_error(shepr_protocol::FramingError::Io(error)))?;
 
     let read_timeout = endpoint_policy.handshake_read_timeout();
     // One deadline for the preamble and the whole Welcome frame together, not a
@@ -404,6 +406,38 @@ mod tests {
         drop(client);
         peer.join().expect("test precondition");
         error
+    }
+
+    #[test]
+    fn an_attempt_deadline_caps_a_blocked_opening() {
+        use std::io::Write as _;
+
+        let (mut client, _server) = socket_pair("blocked-opening");
+        client.set_nonblocking(true).expect("nonblocking fill");
+        // Bound the test even if the opening switches back to blocking IO.
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("test guard");
+        loop {
+            match client.write(&[0; 4096]) {
+                Ok(0) => panic!("closed test socket"),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("filling test socket: {error}"),
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        let error = do_handshake(&mut client, test_hello(false), Some(deadline))
+            .expect_err("the peer never drains the opening");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        match error {
+            HandshakeError::ConnectionFailed(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected an opening write timeout, got {other}"),
+        }
     }
 
     #[test]

@@ -4319,6 +4319,40 @@ fn trim_trailing_blank_rows_drops_empty_viewport_tail() {
     assert_eq!(rows, vec!["hello".to_string()]);
 }
 
+#[test]
+fn search_drops_matches_when_the_screen_is_replaced_between_chunks() {
+    let scan = |bytes: &[u8]| {
+        let mut terminal = shepr_vt::Terminal::new(
+            shepr_core::geometry::PaneGeometry::cells_only(10, 3),
+            shepr_core::scrollback::ScrollbackBudget::new(4_000_000),
+        );
+        write_numbered_lines(&mut terminal, crate::limits::SCAN_CHUNK_ROWS);
+        let pane = PaneTerminal::new(terminal);
+        let request = terminal_text_search(
+            "000000",
+            true,
+            TerminalSearchDirection::Forward,
+            Point::new(AbsRow(0), 0),
+            None,
+            8,
+        );
+        pane.search_with_yield(request, || {
+            pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), bytes);
+        })
+    };
+    let live = scan(b"rewrite");
+    assert!(live.complete);
+    assert_eq!(live.matches.len(), 1);
+
+    for bytes in [b"\x1b[?1049h".as_slice(), b"\x1b[?1049h\x1b[?1049l", b"\x1bc"] {
+        let stale = scan(bytes);
+        assert!(!stale.complete);
+        assert!(stale.matches.is_empty());
+        assert_eq!(stale.total, 0);
+        assert_eq!(stale.current, None);
+    }
+}
+
 /// Once history is full every line of output evicts one; absolute rows still
 /// name the lines they named before.
 #[test]

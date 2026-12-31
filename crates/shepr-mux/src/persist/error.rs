@@ -24,11 +24,14 @@ pub enum SaveError {
     /// itself. The operator must fix the reported cause and restart this
     /// server before saves can resume.
     BlockedOnBackup(io::Error),
-    /// The write, or a required backup before it, failed before the layout was
-    /// known to have been published.
-    Io(io::Error),
-    /// The layout was published but could not be confirmed durable.
-    PublishedNotDurable(io::Error),
+    /// A retryable failure before the required recovery copy was confirmed.
+    Backup(io::Error),
+    /// The requested replacement or clear failed before publication.
+    Apply(io::Error),
+    /// The requested state is visible but its durability is unconfirmed.
+    DirectorySync(io::Error),
+    /// The blocking waiter failed, leaving the writer's result unknown.
+    Wait(tokio::task::JoinError),
     /// The worker ended before it reported this job's result.
     Abandoned,
     /// The persister accepted no further jobs in its current state.
@@ -40,19 +43,16 @@ impl SaveError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::CaptureInconsistent { .. } | Self::Io(_) | Self::PublishedNotDurable(_)
+            Self::CaptureInconsistent { .. }
+                | Self::Backup(_)
+                | Self::Apply(_)
+                | Self::DirectorySync(_)
         )
     }
 
     /// Whether a lasting failure of the required backup ended saving.
     pub fn is_blocked_on_backup(&self) -> bool {
         matches!(self, Self::BlockedOnBackup(_))
-    }
-}
-
-impl From<io::Error> for SaveError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
     }
 }
 
@@ -65,13 +65,14 @@ impl std::fmt::Display for SaveError {
                     "cannot capture inconsistent workspace {workspace}: {detail}"
                 )
             }
-            Self::BlockedOnBackup(error) => {
+            Self::BlockedOnBackup(error) | Self::Backup(error) => {
                 write!(f, "cannot make the required session backup: {error}")
             }
-            Self::Io(error) => std::fmt::Display::fmt(error, f),
-            Self::PublishedNotDurable(error) => {
-                write!(f, "session was published but may not be durable: {error}")
+            Self::Apply(error) => std::fmt::Display::fmt(error, f),
+            Self::DirectorySync(error) => {
+                write!(f, "directory sync failed, durability unconfirmed: {error}")
             }
+            Self::Wait(error) => write!(f, "waiting for the session writer failed: {error}"),
             Self::Abandoned => f.write_str("session persister ended before finishing the save"),
             Self::Refused(SaveRefusal::StoppedAfterPanic) => {
                 f.write_str("session persister stopped after a save panicked; no further saves run")
@@ -86,9 +87,11 @@ impl std::fmt::Display for SaveError {
 impl std::error::Error for SaveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::BlockedOnBackup(error) | Self::Io(error) | Self::PublishedNotDurable(error) => {
-                Some(error)
-            }
+            Self::BlockedOnBackup(error)
+            | Self::Backup(error)
+            | Self::Apply(error)
+            | Self::DirectorySync(error) => Some(error),
+            Self::Wait(error) => Some(error),
             Self::CaptureInconsistent { .. } | Self::Abandoned | Self::Refused(_) => None,
         }
     }

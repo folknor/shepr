@@ -255,6 +255,8 @@ two rows are free. A banked reset grants a credit. The countdown uses
 speilegg's clock and leaves each account's own limits and timers alone.
 "Time pending" means the announcement gave no time. "Still pending"
 means the projected time passed while the announcement remains active.
+The terminal shortens "Still pending" to "pending" when space runs out.
+Its warning count groups logins with the same provider, machine and remedy.
 
 While clients are attached, speilegg checks the public status from
 [Codex Resets](https://codex-resets.com) for the whole fleet. It sends

@@ -24,7 +24,7 @@ use crate::limits::REVIEW_BYTES;
 use crate::{Action, Desktop, session::SpeechReply};
 use gpui::{Context, Div, Keystroke, prelude::*};
 use shepr_client::WindowDestination;
-use shepr_protocol::ClientKeyKind as Kind;
+use shepr_protocol::{ClientKeyKind as Kind, names::single_line};
 use shepr_voice::{Control, Language, Outcome, Progress};
 use std::sync::Arc;
 use worker::{Issue, Update, Worker};
@@ -104,14 +104,6 @@ fn transcript(result: Result<Outcome, String>, heard: String) -> (String, Option
         Ok(Outcome::NoSpeech | Outcome::Cancelled) => (String::new(), None),
         Err(error) => (heard, Some(format!("Dictation stopped: {error}"))),
     }
-}
-
-// Paste must never encode Enter, escape sequences or another terminal key.
-fn single_line(text: &str) -> String {
-    text.split(|c: char| c.is_control() || c.is_whitespace())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 struct ResultText {

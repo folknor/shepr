@@ -269,6 +269,9 @@ pub struct StatusOverviewJson {
     /// the default keeps `status --all` reading such a host.
     #[serde(default)]
     pub summary: Option<ServerSummaryJson>,
+    /// Older reporters give no reason for missing counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -284,6 +287,12 @@ mod status_tests {
         let overview: StatusOverviewJson =
             serde_json::from_value(value).expect("an older overview reads");
         assert_eq!(overview.summary, None);
+        assert_eq!(overview.summary_error, None);
+        let mut value = serde_json::to_value(&overview).expect("status");
+        assert!(value.get("summary_error").is_none());
+        value["summary_error"] = serde_json::json!("request_failed");
+        let failed: StatusOverviewJson = serde_json::from_value(value).expect("failed summary");
+        assert_eq!(failed.summary_error.as_deref(), Some("request_failed"));
         assert_eq!(overview.server.presence(), ServerPresenceJson::Gone);
     }
 

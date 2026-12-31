@@ -28,6 +28,8 @@ fn shortcut(config: &shepr_config::LiveKeybindConfig, label: Option<String>) -> 
     )
 }
 
+const NEEDS_SPLIT: &str = "Split the workspace into two or more panes first";
+
 impl WindowCommand {
     pub fn new_workspace_keys(config: &shepr_config::LiveKeybindConfig) -> String {
         shortcut(config, config.keybinds.new_workspace.label())
@@ -95,7 +97,7 @@ impl WindowCommand {
             | A::ResizePaneRight
                 if panes < 2 =>
             {
-                Some("Split the workspace into two or more panes first")
+                Some(NEEDS_SPLIT)
             }
             _ => None,
         }
@@ -145,7 +147,7 @@ enum Subject {
 pub struct WindowButton {
     pub label: String,
     pub detail: String,
-    pub enabled: bool,
+    pub disabled_reason: Option<&'static str>,
     subject: Subject,
     choice: Choice,
 }
@@ -222,7 +224,7 @@ impl WindowPanel {
         self.buttons.push(WindowButton {
             label: label.into(),
             detail: String::new(),
-            enabled: true,
+            disabled_reason: None,
             subject: subject.clone(),
             choice: Choice::Key(code, KeyModifiers::NONE),
         });
@@ -296,7 +298,10 @@ impl ClientShellState {
                                 _ => None,
                             },
                         ),
-                        enabled: item.enabled,
+                        disabled_reason: (!item.enabled).then_some(match item.action {
+                            ContextMenuAction::Zoom => NEEDS_SPLIT,
+                            _ => "Unavailable",
+                        }),
                         subject: subject.clone(),
                         choice: Choice::Item(index, item.action),
                     })
@@ -346,7 +351,7 @@ impl ClientShellState {
                         detail: format!("{state}  {}  {}", row.detail, row.meta)
                             .trim()
                             .to_owned(),
-                        enabled: true,
+                        disabled_reason: None,
                         subject: subject.clone(),
                         choice: Choice::Go(row.target, target),
                     });
@@ -415,7 +420,7 @@ impl ClientShellState {
                         panel.rows.push(WindowButton {
                             label: format!("{group}    {}", row.label),
                             detail: row.keys,
-                            enabled: false,
+                            disabled_reason: Some("Shortcut reference"),
                             subject: Subject::Help,
                             choice: Choice::Key(KeyCode::Esc, KeyModifiers::NONE),
                         });
@@ -432,7 +437,7 @@ impl ClientShellState {
     fn press_button(&mut self, button: WindowButton, outcome: &mut ClientShellInput) -> Option<()> {
         let panel = self.window_panel()?;
         if !panel.rows.iter().chain(&panel.buttons).any(|b| {
-            b.enabled
+            b.disabled_reason.is_none()
                 && b.subject == button.subject
                 && b.choice == button.choice
                 && b.label == button.label
@@ -1105,7 +1110,11 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(!zoom.enabled);
+        assert_eq!(zoom.disabled_reason, Some(NEEDS_SPLIT));
+        assert_eq!(
+            menu.rows.iter().filter(|row| row.disabled_reason.is_some()).count(),
+            1
+        );
         assert!(shell.window_action(zoom.press(dest.clone())).is_none());
         assert!(shell.window_action(dialog.buttons[1].press(dest)).is_none());
         assert!(shell.ledger.is_empty());

@@ -185,7 +185,7 @@ impl EndpointHub {
             boot_id: target.boot.clone(),
             command,
         };
-        if self.registry.send_to(&target.endpoint, &msg) != super::EndpointSendOutcome::Sent {
+        if self.registry.send_to(&target.endpoint, &msg) == super::EndpointSendOutcome::Rejected {
             self.window_requests.pop_back();
             return false;
         }
@@ -1218,12 +1218,10 @@ mod tests {
             let dispatched = hub.dispatch(&mut state, actions, Instant::now());
             assert!(dispatched.repaint.is_needed());
             assert!(!state.has_open_requests());
-            // A request refused before it entered the send queue has a known
-            // outcome and is not reported as interrupted; one whose send failed
-            // may have reached the server.
+            assert_eq!(state.visible_notice_title(), None);
             assert_eq!(
-                state.visible_notice_title() == Some("Action interrupted"),
-                fail_send
+                hub.registry_mut().take_failures().len(),
+                usize::from(fail_send)
             );
             assert_eq!(
                 hub.commands_mut().disconnect(&ClientEndpointId::Local),

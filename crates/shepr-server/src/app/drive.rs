@@ -11,6 +11,7 @@ use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveObservation, DrivePrompt, DriveStart, DriveStatus,
     ResponseResult,
 };
+use shepr_config::projects::{Profile, Profiles, Settings};
 use shepr_core::{absolute_path::AbsolutePath, layout::PaneId};
 use shepr_paths::BuildProfile;
 use shepr_platform::unpredictable_token;
@@ -154,14 +155,7 @@ impl App {
         profile: Option<LaunchProfile>,
         geometry: super::SpawnGeometry,
     ) -> ApiResult {
-        if params.profile.as_deref() != profile.as_ref().map(|p| p.name.as_str())
-            || params
-                .expected_profile
-                .as_ref()
-                .is_some_and(|p| Some(p) != profile.as_ref())
-        {
-            return Err(invalid("missing or changed profile"));
-        }
+        check_review(&params, profile.as_ref())?;
         let cwd = AbsolutePath::new(params.project)
             .map_err(|_| invalid("expected absolute project path"))?;
         let submission = Prompt::new(&params.text)?;
@@ -380,8 +374,12 @@ async fn deliver(address: String, rx: oneshot::Receiver<String>, ready: Arc<Atom
     }
 }
 
-fn profile_args(agent: DriveAgent, p: &LaunchProfile, args: &mut Vec<String>) {
-    if agent == DriveAgent::Codex {
+fn profile_args(
+    agent: DriveAgent,
+    p: &LaunchProfile,
+    args: &mut Vec<String>,
+) -> Result<(), ApiError> {
+    let workspace_write = if agent == DriveAgent::Codex {
         args.extend(
             [
                 "-c",
@@ -394,11 +392,15 @@ fn profile_args(agent: DriveAgent, p: &LaunchProfile, args: &mut Vec<String>) {
         // Interactive Codex rejects exec's --ignore-user-config and
         // --ignore-rules. Select the sandbox explicitly so a user setting
         // cannot supersede a read-only default_permissions profile.
-        args.extend([
-            "--sandbox".into(),
-            p.sandbox.as_deref().unwrap_or("read-only").into(),
-        ]);
-    }
+        let sandbox = p
+            .sandbox
+            .as_deref()
+            .ok_or_else(|| invalid("missing Codex sandbox"))?;
+        args.extend(["--sandbox".into(), sandbox.into()]);
+        sandbox == "workspace-write"
+    } else {
+        false
+    };
     if let Some(model) = &p.model {
         args.extend([
             if agent == DriveAgent::Codex {
@@ -420,12 +422,13 @@ fn profile_args(agent: DriveAgent, p: &LaunchProfile, args: &mut Vec<String>) {
             args.extend(["--effort".into(), effort.clone()]);
         }
     }
-    if p.sandbox.as_deref() == Some("workspace-write") {
+    if workspace_write {
         args.extend([
             "-c".into(),
             "sandbox_workspace_write.network_access=true".into(),
         ]);
     }
+    Ok(())
 }
 
 fn launch_arguments(
@@ -458,11 +461,12 @@ fn launch_arguments(
         ),
     };
     if let Some(p) = profile {
-        profile_args(agent, p, &mut args);
+        profile_args(agent, p, &mut args)?;
     }
     args.extend(["--".into(), submission.message()]);
     Ok((kind, conversation, args))
 }
+
 pub(crate) fn resolve_profile(
     c: &shepr_config::projects::Catalog,
     p: &DriveStart,
@@ -471,52 +475,89 @@ pub(crate) fn resolve_profile(
         .effective_profiles(std::path::Path::new(&p.project))
         .ok_or("Unknown project or unreadable or conflicting profiles")?;
     let name = p.profile.as_deref().ok_or("Missing profile")?;
-    let codex = p.agent == DriveAgent::Codex;
-    let available = profiles
-        .iter()
-        .filter(|(_, v)| {
-            if codex {
-                v.codex.is_some()
-            } else {
-                v.claude.is_some()
-            }
-        })
-        .map(|(n, _)| n.clone())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let Some((profile, s)) = profiles.get(name).and_then(|v| {
-        Some((
-            v,
-            if codex {
-                v.codex.as_ref()?
-            } else {
-                v.claude.as_ref()?
-            },
-        ))
-    }) else {
-        return Err(format!(
-            "Unknown profile for {:?}. Available: {available}. agy launches are unsupported.",
-            p.agent
-        ));
-    };
-    if [&s.model, &s.effort, &s.sandbox]
-        .into_iter()
-        .flatten()
-        .any(|s| s.is_empty() || s.starts_with('-') || s.contains(char::is_control))
-        || (!codex && s.sandbox.is_some())
-    {
-        return Err("Invalid profile settings".into());
+    select_profile(&profiles, p.agent, name).map_err(|error| error.to_string())
+}
+
+pub(super) enum ProfileError {
+    Unavailable(DriveAgent, Vec<String>),
+    Invalid,
+}
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(agent, names) => write!(
+                f,
+                "Unknown profile for {agent:?}. Available: {}. agy launches are unsupported.",
+                names.join(", ")
+            ),
+            Self::Invalid => f.write_str("Invalid profile settings"),
+        }
     }
+}
+
+/// Both the listed inventory and the target's fresh lookup use this selection.
+/// Unprofiled starts bypass it and keep the agent's own defaults.
+pub(super) fn select_profile(
+    profiles: &Profiles,
+    agent: DriveAgent,
+    name: &str,
+) -> Result<LaunchProfile, ProfileError> {
+    let harness: fn(&Profile) -> Option<&Settings> = match agent {
+        DriveAgent::Codex => |p| p.codex.as_ref(),
+        DriveAgent::Claude => |p| p.claude.as_ref(),
+    };
+    let Some((profile, settings)) = profiles.get(name).and_then(|p| Some((p, harness(p)?))) else {
+        let names = profiles
+            .iter()
+            .filter(|(_, p)| harness(p).is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
+        return Err(ProfileError::Unavailable(agent, names));
+    };
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains(char::is_control)
+        || [&settings.model, &settings.effort]
+            .into_iter()
+            .flatten()
+            .any(|s| {
+                s.is_empty()
+                    || s.starts_with('-')
+                    || s.contains(char::is_whitespace)
+                    || s.contains(char::is_control)
+            })
+    {
+        return Err(ProfileError::Invalid);
+    }
+    let sandbox = match (agent, settings.sandbox.as_deref()) {
+        (DriveAgent::Claude, None) => None,
+        (DriveAgent::Codex, None) => Some("read-only".into()),
+        (
+            DriveAgent::Codex,
+            Some(mode @ ("read-only" | "workspace-write" | "danger-full-access")),
+        ) => Some(mode.into()),
+        _ => return Err(ProfileError::Invalid),
+    };
     Ok(LaunchProfile {
         name: name.into(),
-        model: s.model.clone(),
-        effort: s.effort.clone(),
-        sandbox: s
-            .sandbox
-            .clone()
-            .or_else(|| codex.then(|| "read-only".into())),
+        model: settings.model.clone(),
+        effort: settings.effort.clone(),
+        sandbox,
         comment: profile.comment.clone(),
     })
+}
+
+pub(super) fn check_review(
+    params: &DriveStart,
+    live: Option<&LaunchProfile>,
+) -> Result<(), ApiError> {
+    match (&params.profile, &params.expected_profile, live) {
+        (None, None, None) => Ok(()),
+        (Some(name), None, Some(p)) if name == &p.name => Ok(()),
+        (Some(name), Some(expected), Some(p)) if name == &p.name && expected == p => Ok(()),
+        _ => Err(invalid("missing or changed profile")),
+    }
 }
 
 #[cfg(test)]
@@ -525,7 +566,7 @@ pub(super) fn test_arguments(
     c: &shepr_config::projects::Catalog,
 ) -> (String, Vec<String>) {
     let selected = resolve_profile(c, p).expect("target profile");
-    assert_eq!(p.expected_profile.as_ref(), Some(&selected));
+    check_review(p, Some(&selected)).expect("review");
     let submission = Prompt::new(&p.text).expect("submission");
     let (_, _, args) = launch_arguments(p.agent, Some(&selected), &submission).expect("launch");
     (submission.id, args)

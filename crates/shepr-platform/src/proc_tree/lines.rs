@@ -86,7 +86,7 @@ pub fn collect<T>(
     root: Pid,
     held: Option<Pid>,
     peer: Option<Pid>,
-    mut classify: impl FnMut(&ForegroundProcess, &[String]) -> T,
+    mut classify: impl FnMut(ForegroundProcess, &[String]) -> T,
 ) -> ProcessLines<T> {
     collect_from(
         root,
@@ -113,12 +113,14 @@ pub fn collect<T>(
                 .flatten();
             let (argv, prefix) = arguments(bytes.as_deref());
             let process = ForegroundProcess {
-                pid: stat.pid,
+                instance: ProcessInstance {
+                    pid: stat.pid,
+                    start_ticks: stat.start_ticks,
+                },
                 name: stat.comm.clone(),
-                start_ticks: stat.start_ticks,
                 argv,
             };
-            classify(&process, &prefix)
+            classify(process, &prefix)
         },
     )
 }

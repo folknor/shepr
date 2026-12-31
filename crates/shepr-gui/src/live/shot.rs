@@ -35,7 +35,7 @@ fn select(windows: &[(String, String)], pid: Option<&str>) -> io::Result<String>
     Err(io::Error::other(message))
 }
 
-pub(super) fn command(args: &[OsString]) -> io::Result<String> {
+pub(super) fn command(args: &[OsString]) -> io::Result<PathBuf> {
     let usage = "shepr-gui shot [--window PID] [--output FILE]";
     let (mut pid, mut output) = (None, None);
     for pair in args.chunks(2) {
@@ -71,7 +71,7 @@ impl Files {
         )))
     }
 
-    fn request(&self, id: &str, output: Option<PathBuf>) -> io::Result<String> {
+    fn request(&self, id: &str, output: Option<PathBuf>) -> io::Result<PathBuf> {
         let path = match output {
             Some(path) => path,
             None => self.default_path(id)?,
@@ -87,7 +87,7 @@ impl Files {
             .read_to_string(&mut reply)
             .map_err(|e| io::Error::other(format!("window {id} did not confirm capture: {e}")))?;
         match reply.as_str() {
-            "ok" => Ok(path.display().to_string()),
+            "ok" => Ok(path),
             "" => Err(io::Error::other("window closed during capture")),
             _ => Err(io::Error::other(format!("{}: {reply}", path.display()))),
         }

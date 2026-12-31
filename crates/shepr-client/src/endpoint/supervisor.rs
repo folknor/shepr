@@ -287,17 +287,14 @@ impl EndpointSupervisors {
         Ok(supervisors)
     }
 
-    /// Connectors for a launch that ran no preflight: each starts with no verified
-    /// transport or executable.
+    /// Both hosts admit the same connectors. Only the TUI probes them before attach.
     pub(crate) fn fresh_connectors(
         paths: &shepr_paths::AppPaths,
         machines: &[shepr_config::MachineConfig],
     ) -> Vec<shepr_remote::MachineSshConnector> {
         machines
             .iter()
-            .map(|machine| {
-                shepr_remote::MachineSshConnector::new(paths, &machine.label, &machine.ssh)
-            })
+            .map(|machine| shepr_remote::MachineSshConnector::new(paths, machine))
             .collect()
     }
 

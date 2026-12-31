@@ -279,11 +279,16 @@ fn authentication_command_uses_shared_transport_without_askpass_or_host_key_rela
     let paths = test_app_paths();
     let config = write_test_managed_ssh_config(&example_target(), &paths, test_control_dir())
         .expect("test precondition");
-    let authentication = authentication_command_with_config(
-        &SshTarget::parse("example").expect("test precondition"),
+    let ssh = RemoteSsh::test_with_state(
+        SshTarget::parse("example").expect("test precondition"),
         config,
     );
-    let command = &authentication.command;
+    let command = ssh.authentication_command();
+    assert!(
+        command
+            .get_args()
+            .any(|arg| arg == ssh.options().config_path.as_os_str())
+    );
     assert_eq!(command.get_program(), "ssh");
     let args = command
         .get_args()
@@ -499,16 +504,14 @@ fn ssh_modes_override_user_remote_command_and_quiet_logging() {
     // The managed config includes the user's file, whose RemoteCommand and
     // LogLevel would apply unless the command line overrides them.
     assert!(managed_contents.contains("Include ~/.ssh/config"));
-    let ssh = RemoteSsh::test_with_state(target.clone(), config);
+    let ssh = RemoteSsh::test_with_state(target, config);
     let batch_args = ssh
         .command()
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    let auth_config = write_test_managed_ssh_config(&example_target(), &paths, test_control_dir())
-        .expect("write config");
-    let auth_args = authentication_command_with_config(&target, auth_config)
-        .command
+    let auth_args = ssh
+        .authentication_command()
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();

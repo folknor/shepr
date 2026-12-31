@@ -9,12 +9,12 @@
 //! server. Its lock and exit record say how the attempt went, never a PID. An
 //! outcome they do not show is unknown, and nothing is ever run again for it.
 use shepr_api::schema::master::{Action, DeployOperation, Event};
-use shepr_config::projects::{Catalog, Deployment, deployments};
+use shepr_config::projects::{Catalog, Deployment};
 use shepr_core::env::{EnvVar, read_path};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -494,40 +494,35 @@ async fn service_logs(
     Ok(status.code())
 }
 
+pub(super) fn home() -> io::Result<PathBuf> {
+    read_path(EnvVar::Home)
+        .ok()
+        .flatten()
+        .ok_or_else(|| problem("Missing home"))
+}
+
 pub(super) async fn inspect(
     loc: &Location,
+    home: &Path,
     operation: DeployOperation,
     project: &str,
     target: &str,
     record: &Path,
 ) -> io::Result<Event> {
-    let home = read_path(EnvVar::Home)
-        .ok()
-        .flatten()
-        .ok_or_else(|| problem("Missing home"))?;
-    let Some((name, entry)) =
-        deployments(&home).and_then(|mut entries| entries.remove_entry(project))
-    else {
-        return Err(problem("Project missing from local deploy checkout"));
-    };
+    let (entry, path) = Catalog::deployment(home, project).map_err(problem)?;
     let Some(destination) = entry.target() else {
         return Err(problem("Unknown deploy target"));
     };
-    let project = name.as_str();
-    if !line_id(project)
-        || destination.destination != target
-        || entry.kind == "release"
-        || Catalog::local(&home).resolve(&home, project).is_none()
-    {
+    if !line_id(project) || destination.destination != target || entry.kind == "release" {
         return Err(problem(
-            "Check the project and local target. Conflicting paths and release projects are unsupported",
+            "Check the project and local target. Release projects are unsupported",
         ));
     }
-    let version = run(loc, "deploy", &["--version"], &home).await?;
+    let version = run(loc, "deploy", &["--version"], home).await?;
     if version.code != Some(0) || version.out.trim() != "deploy 0.1.0" {
         return Err(problem("Unsupported deploy version"));
     }
-    let list = run(loc, "deploy", &["list"], &home).await?;
+    let list = run(loc, "deploy", &["list"], home).await?;
     let prefix = format!("  {project} ({}) -> ", entry.kind);
     let suffix = format!(" [host: {}]", entry.destination().unwrap_or_default());
     if list.code != Some(0)
@@ -541,7 +536,7 @@ pub(super) async fn inspect(
         ));
     }
     if operation == DeployOperation::Status {
-        let output = run(loc, "deploy", &["status", project], &home).await?;
+        let output = run(loc, "deploy", &["status", project], home).await?;
         let heading = format!(
             "{project} ({}) on {}",
             entry.kind,
@@ -561,7 +556,7 @@ pub(super) async fn inspect(
         }
         // Journal lines are arbitrary text. Even a single familiar word
         // misreads "not ready" or "failed over", so chat gets only the result.
-        let state = if service_logs(loc, project, &home, record).await? == Some(0) {
+        let state = if service_logs(loc, project, home, record).await? == Some(0) {
             "succeeded. Read it with Show private output in a window on this host"
         } else {
             "returned no reliable result"
@@ -570,10 +565,10 @@ pub(super) async fn inspect(
             text: format!("{project} on {target}. The logs query {state}."),
         });
     }
-    let output = run(loc, "deploy", &["deploy", project, "--dry-run"], &home).await?;
+    let output = run(loc, "deploy", &["deploy", project, "--dry-run"], home).await?;
     let (steps, binding) = plan(&output, project, &entry)?;
-    let tree = tree(loc, &home.join("Programs").join(project)).await?;
-    let sha = published(loc, &home, &entry).await?;
+    let tree = tree(loc, &path).await?;
+    let sha = published(loc, home, &entry).await?;
     let steps = format!(
         "{steps}. Deploy fetches again. The branch and server plan may change after the final check."
     );
@@ -605,15 +600,12 @@ os.replace(sys.argv[2], sys.argv[3])
 
 pub(super) async fn publish(
     loc: &Location,
+    home: &Path,
     project: &str,
     target: &str,
     progress: &tokio::sync::watch::Sender<String>,
     record: &Path,
 ) -> io::Result<Event> {
-    let home = read_path(EnvVar::Home)
-        .ok()
-        .flatten()
-        .ok_or_else(|| problem("Missing home"))?;
     let lease = shepr_platform::create_private_file(&record.with_extension("running"))?;
     lease
         .try_lock()

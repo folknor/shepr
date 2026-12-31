@@ -72,7 +72,7 @@ pub(crate) fn pane_login(proof: &ReportEvidence, peer: ProcessInstance) -> Optio
     let reporter = read_allowlisted_environ(peer, LOGIN).ok()?;
     let login = matching_login(&owner, &reporter, process.pid.get(), &super::directory()?)?;
     let fresh = shepr_platform::process_facts(process.pid)?;
-    (fresh.instance() == process
+    (fresh.instance == process
         && shepr_detect::identify_agent_process(&fresh) == Some(Agent::Claude))
     .then_some(login)
 }

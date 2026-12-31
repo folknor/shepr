@@ -332,7 +332,7 @@ impl ShutdownLifecycle {
                 "host shutdown checkpoint saved; freezing session saves"
             );
         }
-        app.freeze_session_saves();
+        app.freeze_session_saves(generation.map(WarningGeneration::as_u64), outcome);
         if let (Some(monitor), Some(generation)) = (self.monitor.as_ref(), generation) {
             monitor.release_delay_lock(generation);
         }

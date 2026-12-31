@@ -67,7 +67,9 @@ async fn main() -> Result<()> {
                 .join("\n")
         )
     })?;
-    let listener = tokio::net::TcpListener::bind(d.listen).await?;
+    let listener = tokio::net::TcpListener::bind(d.listen)
+        .await
+        .with_context(|| format!("bind shepr-web at {}", d.listen))?;
     let state = Arc::new(App {
         d,
         models: Arc::default(),
@@ -93,7 +95,7 @@ fn matches_build(uri: &axum::http::Uri) -> bool {
 }
 
 async fn asset(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
-    if !app.d.accepts(&headers, false) {
+    if !app.d.accepts_asset(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if (uri.path().ends_with(".js") || uri.path().ends_with(".css")) && !matches_build(&uri) {
@@ -146,7 +148,7 @@ async fn upgrade(
     uri: axum::http::Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !app.d.accepts(&headers, true) {
+    if !app.d.accepts_upgrade(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if !matches_build(&uri) {

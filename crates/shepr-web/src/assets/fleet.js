@@ -302,7 +302,9 @@ export function fleet(root, send, record, cancel, review, check) {
       }
       if (opening) {
         if (view !== opening || opening.failed) break;
-        if (opening.hasText && ready()) {
+        // A matching runtime frame can arrive while selection holds the DOM
+        // still. Takeover also disables the button independently of delivery.
+        if (opening.hasText && ready() && view === opening && !opening.failed) {
           opening.verified = true;
           return true;
         }

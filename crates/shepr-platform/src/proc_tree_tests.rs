@@ -9,6 +9,13 @@ fn process_id(value: u32) -> Pid {
     Pid::new(value).expect("test process id")
 }
 
+fn instance(value: u32) -> ProcessInstance {
+    ProcessInstance {
+        pid: process_id(value),
+        start_ticks: 0,
+    }
+}
+
 fn process_group_id(value: u32) -> Pgid {
     Pgid::new(value).expect("test process group")
 }
@@ -59,10 +66,9 @@ fn foreground_members_follow_the_pane_tree_and_filter_by_process_group() {
             member_reads.borrow_mut().push(pid);
             let (pgrp, comm) = processes.get(&pid)?;
             (*pgrp == process_group_id).then(|| ProcGroupMember {
-                pid: process_id(pid),
+                instance: instance(pid),
                 comm: (*comm).to_string(),
                 state: ProcState::Sleeping,
-                start_ticks: 0,
             })
         },
     )
@@ -71,7 +77,7 @@ fn foreground_members_follow_the_pane_tree_and_filter_by_process_group() {
     assert_eq!(
         members
             .into_iter()
-            .map(|member| (member.pid.get(), member.comm))
+            .map(|member| (member.instance.pid.get(), member.comm))
             .collect::<Vec<_>>(),
         vec![
             (200, "leader".to_string()),
@@ -118,10 +124,9 @@ fn foreground_tree_traversal_is_bounded_by_the_scan_limit() {
             // Every visited pid triggers a /proc/<pid>/stat read; count them.
             stat_reads.borrow_mut().push(pid);
             (process_group_id == 2).then(|| ProcGroupMember {
-                pid: process_id(pid),
+                instance: instance(pid),
                 comm: format!("p{pid}"),
                 state: ProcState::Sleeping,
-                start_ticks: 0,
             })
         },
     )
@@ -139,13 +144,13 @@ fn foreground_tree_traversal_is_bounded_by_the_scan_limit() {
     // The foreground-group leader and its descendants are visited before the
     // shell's unrelated backlog, so the detected agent survives truncation.
     assert!(
-        members.iter().any(|member| member.pid.get() == 2),
+        members.iter().any(|member| member.instance.pid.get() == 2),
         "group leader must survive truncation"
     );
     assert!(
         members
             .iter()
-            .any(|member| member.pid.get() == agent_child_pid),
+            .any(|member| member.instance.pid.get() == agent_child_pid),
         "leader descendants must be visited before unrelated shell descendants"
     );
 }
@@ -174,10 +179,9 @@ fn foreground_tree_traversal_shares_the_scan_limit_between_roots() {
         |process_group_id, pid| {
             stat_reads.borrow_mut().push(pid);
             (process_group_id == 2).then(|| ProcGroupMember {
-                pid: process_id(pid),
+                instance: instance(pid),
                 comm: format!("p{pid}"),
                 state: ProcState::Sleeping,
-                start_ticks: 0,
             })
         },
     )
@@ -187,7 +191,7 @@ fn foreground_tree_traversal_shares_the_scan_limit_between_roots() {
     assert!(
         members
             .iter()
-            .any(|member| member.pid.get() == pipeline_pid),
+            .any(|member| member.instance.pid.get() == pipeline_pid),
         "shell-side foreground members must survive an oversized leader subtree"
     );
 }
@@ -262,10 +266,9 @@ fn foreground_members_degrade_to_the_direct_group_leader() {
         |_, _, _budget| Vec::new(),
         |process_group_id, pid| {
             (pid == process_group_id).then(|| ProcGroupMember {
-                pid: process_id(pid),
+                instance: instance(pid),
                 comm: "leader".to_string(),
                 state: ProcState::Sleeping,
-                start_ticks: 0,
             })
         },
     )
@@ -274,10 +277,9 @@ fn foreground_members_degrade_to_the_direct_group_leader() {
     assert_eq!(
         members,
         vec![ProcGroupMember {
-            pid: process_id(200),
+            instance: instance(200),
             comm: "leader".to_string(),
             state: ProcState::Sleeping,
-            start_ticks: 0,
         }]
     );
 }
@@ -301,17 +303,16 @@ fn foreground_members_observe_new_children_without_a_snapshot_cache() {
                 [200, 201]
                     .contains(&pid)
                     .then(|| ProcGroupMember {
-                        pid: process_id(pid),
+                        instance: instance(pid),
                         comm: format!("member-{pid}"),
                         state: ProcState::Sleeping,
-                        start_ticks: 0,
                     })
                     .filter(|_| process_group_id == 200)
             },
         )
         .expect("test precondition")
         .into_iter()
-        .map(|member| member.pid.get())
+        .map(|member| member.instance.pid.get())
         .collect::<Vec<_>>()
     };
 
@@ -323,14 +324,17 @@ fn foreground_members_observe_new_children_without_a_snapshot_cache() {
 #[test]
 fn proc_stat_parsing_keeps_group_leader_inputs_live() {
     assert_eq!(
-        process_pgrp_comm_and_state_from_stat(
+        ProcStat::parse(
             "123 (name with ) paren) S 1 456 789 0 456 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
-        ),
+        )
+        .and_then(live_process_fields),
         Some((
-            Pgid::new(456).expect("group"),
-            "name with ) paren".to_string(),
-            ProcState::Sleeping,
-            0
+            process_group_id(456),
+            ProcGroupMember {
+                instance: instance(123),
+                comm: "name with ) paren".into(),
+                state: ProcState::Sleeping,
+            }
         ))
     );
 }
@@ -358,34 +362,32 @@ fn finished_leader_and_members_leave_only_live_group_members() {
 
 #[test]
 fn foreground_job_does_not_read_remote_memory_for_uninterruptible_members() {
-    let argv_reads = RefCell::new(Vec::new());
-    let job = foreground_job_from_members(
-        process_group_id(200),
-        vec![
-            ProcGroupMember {
-                pid: process_id(200),
-                comm: "codex".to_string(),
-                state: ProcState::Uninterruptible,
-                start_ticks: 0,
-            },
-            ProcGroupMember {
-                pid: process_id(201),
-                comm: "helper".to_string(),
-                state: ProcState::Sleeping,
-                start_ticks: 0,
-            },
-        ],
-        |pid| {
-            argv_reads.borrow_mut().push(pid);
-            Some(vec![format!("process-{pid}")])
-        },
-    )
-    .expect("test precondition");
+    let before = stat_record(200, 'D', 200, 100, 200);
+    let (group, member) = live_process_fields(before.clone()).expect("live");
+    let process = member
+        .facts_from(group, |_| panic!("must not read argv"), |_| Some(before))
+        .expect("unchanged member");
+    assert_eq!(process.argv, None);
+}
 
-    assert_eq!(argv_reads.into_inner(), vec![process_id(201)]);
-    assert_eq!(job.processes[0].name, "codex");
-    assert_eq!(job.processes[0].argv, None);
-    assert_eq!(job.processes[1].argv, Some(vec!["process-201".to_string()]));
+#[test]
+fn flat_process_facts_reject_reuse_or_changed_comm_during_argv_read() {
+    let before = stat_record(201, 'S', 200, 100, 200);
+    let (group, member) = live_process_fields(before.clone()).expect("live");
+    let read = |after| {
+        member.clone().facts_from(
+            group,
+            |_| Some(vec!["codex".into()]),
+            |_| Some(after),
+        )
+    };
+    assert_eq!(read(before.clone()).expect("stable").instance, member.instance);
+    let mut reused = before.clone();
+    reused.start_ticks += 1;
+    assert_eq!(read(reused), None);
+    let mut changed = before;
+    changed.comm = "other".into();
+    assert_eq!(read(changed), None);
 }
 
 #[test]

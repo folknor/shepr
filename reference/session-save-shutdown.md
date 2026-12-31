@@ -31,6 +31,12 @@ has already replaced the old one. The first save of a boot also syncs every
 directory above the session file that it can open, since an earlier start may
 have created some of them. Later saves sync only the file's own directory.
 
+Each attempted save has one `persist.save` completion with the kind of save,
+session path and operation (`replace`, `clear` or `capture` if capture failed).
+Failures include the stage and cause. A `directory_sync` failure means the
+replacement or clear took effect but may not survive a crash. Retry and
+persistence policy changes are separate `persist.policy` events.
+
 Periodic snapshots copy the full file when due. The interval also applies to
 clears. A changed previous layout takes priority over its replacement. Only
 workspace count, ordered split trees, directions, ratios and public pane
@@ -108,8 +114,9 @@ then captures and submits the current layout immediately; it does not wait for
 the autosave debounce. A termination signal also lets the server adopt pane
 exit candidates observed at the signal time before this capture.
 
-The final save is skipped while host-shutdown saves are frozen, because the
-checkpoint from the warning is the layout to restore. If persistence stopped
+The final save is skipped while host-shutdown saves are frozen. The final
+log records whether the warning checkpoint was saved or unsaved and includes
+the warning generation when known. If persistence stopped
 or became blocked on a required backup earlier in this boot, the final save
 does not submit another write; it reports `stopped` or `blocked_on_backup` as
 the final outcome. The earlier persistence failure was already logged at error
@@ -118,14 +125,17 @@ notice. These outcomes mean shutdown completed, so the stop succeeds and its
 answer carries no error; they do not confirm that mutations made since the
 last durable save were persisted. A stop that failed for the rest of the boot
 would repeat one known fault on every stop and restart without telling the
-operator anything new. The
-`persist.save` log with `kind = "final"` records the save's outcome (`ok`,
-`error`, `stopped`, `blocked_on_backup` or `frozen`) and its duration, once per
-final save: a failure is logged at error level with its cause in the `error`
-field, any other outcome at info level. An error from an attempted final save
-is reported as an unclean exit, and to every client whose stop request the
-server accepted: the answer to `server.stop` and
-`server.stop_if_boot` waits for the final save and carries its error, if any.
+operator anything new.
+
+The `persist.save` log with `kind = "final"` records the duration and outcome
+once. A durable replacement or clear is `ok`. An attempted failure is `error`
+at error level. If a protected pane-exit layout lacks the identities needed to
+refresh it, the server retains the durable checkpoint and logs `unchanged` at
+warning level. This skip also succeeds without a new write. The remaining
+outcomes (`stopped`, `blocked_on_backup`, `frozen` and `ok`) use info level.
+An attempted final save that fails makes the exit unclean. Every accepted
+`server.stop` and `server.stop_if_boot` request waits for the final save and
+carries its error, if any.
 That wait is bounded by `FINAL_SAVE_ANSWER_TIMEOUT` in
 `crates/shepr-api/src/limits.rs`; past it the answer says the server has not
 reported its final save and may still be saving, though the save itself goes

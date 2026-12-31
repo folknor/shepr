@@ -5,6 +5,16 @@ use shepr_agent::AgentState;
 use shepr_detect::manifest::{DetectionExplain, FallbackReason, SkippedUpdateReason};
 use shepr_detect::ownership::HookRejection;
 
+impl super::response::DetectionCapture {
+    pub fn detection_input(&self) -> shepr_detect::manifest::DetectionInput<'_> {
+        shepr_detect::manifest::DetectionInput {
+            screen: &self.screen,
+            osc_title: self.osc_title_evidence(),
+            osc_progress: self.osc_progress_evidence(),
+        }
+    }
+}
+
 shepr_core::named_enum! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub enum ScreenDetectionSkipReason {

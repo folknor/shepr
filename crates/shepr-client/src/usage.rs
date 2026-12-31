@@ -4,8 +4,9 @@ mod master;
 mod summary;
 pub use master::{Limit, limit, master_accounts};
 use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
-pub use summary::{Figure, Standing, login_problem};
+pub use summary::{Figure, Report, Standing, explanation, login_problem, report};
 
+pub const RESET_SOURCE: &str = "codex-resets.com";
 pub const CODEX_RESETS_URL: &str = "https://codex-resets.com";
 
 pub(crate) fn countdown(minutes: u64) -> String {
@@ -19,17 +20,32 @@ pub(crate) fn countdown(minutes: u64) -> String {
 /// The provider's rolling limits and this public announcement have
 /// independent clocks. A banked reset grants a credit.
 pub fn reset_notice(reset: CodexReset) -> (&'static str, String) {
+    reset_text(reset, None)
+}
+
+/// A terminal has one row for both parts and already identifies Codex by the link.
+pub(crate) fn reset_text(reset: CodexReset, width: Option<u16>) -> (&'static str, String) {
     let title = if reset.banked {
         "Codex banked reset"
     } else {
         "Codex reset"
     };
-    let when = match reset.minutes {
+    let when: String = match reset.minutes {
         None => "Time pending".into(),
         Some(0) => "Still pending".into(),
         Some(m) => format!("in {}", countdown(m)),
     };
-    (title, when)
+    let Some(width) = width else {
+        return (title, when);
+    };
+    let kind = if reset.banked { "Banked reset" } else { "Reset" };
+    let full = format!("{kind} {}", when.to_ascii_lowercase());
+    if full.len() <= usize::from(width) {
+        return ("", full);
+    }
+    let short = if reset.banked { "Banked" } else { "Reset" };
+    let compact = when.trim_start_matches("Still ").to_ascii_lowercase();
+    ("", format!("{short} {compact}"))
 }
 
 /// One client's merged view. The entire newest sample wins, including

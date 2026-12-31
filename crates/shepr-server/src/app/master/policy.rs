@@ -1,8 +1,9 @@
 //! Admit typed proposals against facts in the current turn.
+use serde::Deserialize;
 use shepr_api::schema::master::{Action, Event, LayoutTool};
-use shepr_config::projects::valid_project_name;
+use shepr_config::projects::{Profiles, merge_profiles, valid_project_name};
 
-use crate::app::drive::valid_prompt;
+use crate::app::drive::{select_profile, valid_prompt};
 
 pub(super) fn valid_send(action: &Action) -> bool {
     match action {
@@ -356,58 +357,32 @@ pub(super) fn check(
                 {
                     if let Some(name) = profile.as_deref() {
                         let catalog = &row["catalog"];
-                        let Some(local) =
-                            catalog["entries"][project.as_str()]["profiles"].as_object()
-                        else {
+                        let local = &catalog["entries"][project.as_str()]["profiles"];
+                        let profiles = Profiles::deserialize(&catalog["profiles"])
+                            .ok()
+                            .zip(Profiles::deserialize(local).ok())
+                            .and_then(|(global, local)| merge_profiles(global, local));
+                        let Some(profiles) = profiles else {
                             return answer(format!(
                                 "Unknown or conflicting profiles for {project} on {machine}."
                             ));
                         };
-                        let Some(global) = catalog["profiles"].as_object() else {
-                            return answer("Unknown host profiles.".into());
-                        };
-                        let harness = if *agent == shepr_api::schema::DriveAgent::Codex {
-                            "codex"
-                        } else {
-                            "claude"
-                        };
-                        let available = global
-                            .iter()
-                            .chain(local)
-                            .filter(|(_, v)| v[harness].is_object())
-                            .map(|(k, _)| k.clone())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let p = local.get(name).or_else(|| global.get(name));
-                        let Some(p) = p.filter(|p| p[harness].is_object()) else {
-                            return answer(format!(
-                                "No {harness} profile {name} on {machine}. Available: {available}. agy launches are unsupported."
-                            ));
+                        let selected = match select_profile(&profiles, *agent, name) {
+                            Ok(selected) => selected,
+                            Err(error) => return answer(format!("{name} on {machine}: {error}")),
                         };
                         let owner = context.iter().rev().find_map(|e| match e {
                             Event::Owner { text } => Some(text),
                             _ => None,
                         });
                         if !owner.is_some_and(|order| {
-                            crate::server::headless::named_profile(
-                                order,
-                                name,
-                                global.keys().chain(local.keys()),
-                            )
+                            crate::server::headless::named_profile(order, name, profiles.keys())
                         }) {
                             return answer(format!(
                                 "Please name one unambiguous profile for {project} on {machine}."
                             ));
                         }
-                        let get = |k: &str| p[harness][k].as_str().map(str::to_owned);
-                        *resolved = Some(shepr_api::schema::drive::LaunchProfile {
-                            name: name.into(),
-                            model: get("model"),
-                            effort: get("effort"),
-                            sandbox: get("sandbox")
-                                .or_else(|| (harness == "codex").then(|| "read-only".into())),
-                            comment: p["comment"].as_str().map(str::to_owned),
-                        });
+                        *resolved = Some(selected);
                     }
                     None
                 }
