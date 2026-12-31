@@ -572,16 +572,29 @@ struct Update {
 // viewport accepts it, then retain local recovery until the file changes.
 struct Recovery {
     disk: Source,
+    failed: bool,
     notice: Option<String>,
     pending: bool,
 }
 
+impl Recovery {
+    fn accept_notice(&mut self) -> Option<String> {
+        self.pending = false;
+        if self.failed {
+            self.notice.clone()
+        } else {
+            self.notice.take()
+        }
+    }
+}
+
 impl Files {
     fn recover(&self) -> Recovery {
-        let (disk, notice) = match self.reset(None) {
-            Ok(notice) => (Ok(None), notice),
+        let (disk, failed, notice) = match self.reset(None) {
+            Ok(notice) => (Ok(None), false, notice),
             Err(e) => (
                 self.read(),
+                true,
                 Some(format!(
                     "Default only in this window. Cannot reset layout.lua: {e}"
                 )),
@@ -589,6 +602,7 @@ impl Files {
         };
         Recovery {
             disk,
+            failed,
             notice,
             pending: true,
         }
@@ -760,8 +774,9 @@ impl Desktop {
                             if r.pending && !this.master.open && !this.live.master_visible {
                                 this.show_master(true, cx);
                             }
-                            r.pending = false;
-                            r.notice.clone()
+                            // A successful fallback rename reports the saved path once.
+                            // Only a failed reset still needs a warning on resize.
+                            r.accept_notice()
                         });
                         Some(this.accept(update, notice, cx))
                     }) else {
@@ -802,7 +817,8 @@ mod tests {
                 .expect("pending recovery");
             assert!(update.local_default);
         }
-        failed.pending = false;
+        assert!(failed.accept_notice().is_some());
+        assert!(failed.accept_notice().is_some());
         let resized = files
             .poll(&previous, true, opening_size(), Some(&failed))
             .expect("resize");
@@ -811,7 +827,9 @@ mod tests {
         let mut reset = files.recover();
         fs::write(files.path(), "new").expect("competing edit");
         assert_eq!(reset.disk, Ok(None));
-        reset.pending = false;
+        reset.notice = Some("saved aside".into());
+        assert_eq!(reset.accept_notice().as_deref(), Some("saved aside"));
+        assert_eq!(reset.accept_notice(), None);
         let edit = files
             .poll(&reset.disk, false, opening_size(), Some(&reset))
             .expect("new publication");

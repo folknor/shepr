@@ -13,13 +13,20 @@ mod limits;
 mod query;
 mod render;
 
+use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use shepr_term::RgbColor;
 use shepr_term::host::{DefaultColorKind, TerminalTheme};
 use shepr_term::host_tint::HostHue;
 
-const USAGE: &str = "\
+const COLOR: &str = "hex with optional # and 1 to 4 digits per channel (equal widths, e.g. \
+    #abc, abcdef, #123456789, #123456789abc), or rgb:r/g/b with 1 to 4 hex digits each \
+    (e.g. rgb:a/bc/def0)";
+
+fn usage() -> String {
+    format!("\
 usage: shepr-palette-preview [OPTIONS]
 
 Previews the colours the shepr client derives from a terminal theme.
@@ -36,31 +43,50 @@ other options:
                         palettes in client.toml (default: all of them)
   -h, --help            this text
 
-COLOR is #rrggbb, #rgb or rgb:rrrr/gggg/bbbb.
+COLOR is {COLOR}.
 HUE is red, orange, yellow, green, cyan, blue, purple or magenta.
-";
+")
+}
 
 fn main() -> ExitCode {
-    let options = match Options::parse(std::env::args().skip(1)) {
-        Ok(Some(options)) => options,
-        Ok(None) => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Err(message) => {
-            eprintln!("shepr-palette-preview: {message}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    let (theme, source) = match options.theme {
-        Some(theme) => (theme, "from the arguments"),
-        None => match query::query_terminal_theme() {
-            Ok(theme) => (theme, "reported by this terminal"),
-            Err(error) => {
-                eprintln!("shepr-palette-preview: {error}");
-                return ExitCode::FAILURE;
+    run(std::env::args_os().skip(1), io::stdout(), io::stderr()).unwrap_or(ExitCode::FAILURE)
+}
+
+fn run(
+    args: impl Iterator<Item = OsString>,
+    mut out: impl Write,
+    mut err: impl Write,
+) -> io::Result<ExitCode> {
+    let args = args
+        .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
+        .collect::<Result<Vec<_>, _>>();
+    let parsed = args.map_err(String::from).and_then(Options::parse);
+    let text = match parsed {
+        Ok(Some(options)) => match render_options(options) {
+            Ok(text) => text,
+            Err(message) => {
+                writeln!(err, "shepr-palette-preview: {message}")?;
+                return Ok(ExitCode::FAILURE);
             }
         },
+        Ok(None) => usage(),
+        Err(message) => {
+            writeln!(err, "shepr-palette-preview: {message}\n\n{}", usage())?;
+            return Ok(ExitCode::from(2));
+        }
+    };
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn render_options(options: Options) -> Result<String, String> {
+    let (theme, source) = match options.theme {
+        Some(theme) => (theme, "from the arguments"),
+        None => (
+            query::query_terminal_theme().map_err(|error| error.to_string())?,
+            "reported by this terminal",
+        ),
     };
     let preview = render::Preview {
         theme: &theme,
@@ -68,19 +94,12 @@ fn main() -> ExitCode {
         accent: options.accent,
         hues: &options.hues,
     };
-    match preview.render() {
-        Some(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
-        }
-        None => {
-            eprintln!(
-                "shepr-palette-preview: no background ({source}); the client derives nothing \
-                 and draws with the terminal's own ANSI colours"
-            );
-            ExitCode::FAILURE
-        }
-    }
+    preview.render().ok_or_else(|| {
+        format!(
+            "no background ({source}); the client derives nothing \
+             and draws with the terminal's own ANSI colours"
+        )
+    })
 }
 
 struct Options {
@@ -153,7 +172,7 @@ fn parse_color(value: &str) -> Result<RgbColor, String> {
         format!("#{value}")
     };
     shepr_term::seq::parse_rgb_color(&spelled)
-        .ok_or_else(|| format!("{value} is not a colour (#rrggbb, #rgb or rgb:rrrr/gggg/bbbb)"))
+        .ok_or_else(|| format!("{value} is not a colour ({COLOR})"))
 }
 
 fn parse_hue(value: &str) -> Result<HostHue, String> {
@@ -217,6 +236,32 @@ mod tests {
             options.hues,
             [HostHue::Red, HostHue::Green, HostHue::Purple]
         );
+    }
+
+    #[test]
+    fn invalid_arguments_and_failed_writes_are_fallible() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let invalid = OsString::from_vec(vec![0xff]);
+        let mut err = Vec::new();
+        let code = run([invalid].into_iter(), io::sink(), &mut err).expect("diagnostic");
+        assert_eq!(code, ExitCode::from(2));
+        assert!(String::from_utf8(err).expect("text").contains("UTF-8"));
+
+        let help = [OsString::from("--help")];
+        assert!(run(help.into_iter(), &mut [] as &mut [u8], io::sink()).is_err());
+        let bad = [OsString::from("--bad")];
+        assert!(run(bad.into_iter(), io::sink(), &mut [] as &mut [u8]).is_err());
+    }
+
+    #[test]
+    fn colour_examples_in_help_and_errors_parse() {
+        let error = parse_color("wrong").expect_err("invalid");
+        for example in ["#abc", "abcdef", "#123456789", "#123456789abc", "rgb:a/bc/def0"] {
+            assert!(usage().contains(example));
+            assert!(error.contains(example));
+            assert!(parse_color(example).is_ok());
+        }
     }
 
     #[test]

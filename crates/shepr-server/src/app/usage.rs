@@ -141,7 +141,6 @@ impl App {
         let config = UsageConfig {
             fixture_port,
             claude_login: crate::claude::meter,
-            user_agent: format!("shepr/{}", env!("CARGO_PKG_VERSION")),
             registry: Some(self.paths.usage_sources_path()),
         };
         // A Claude reply shows its limits only once the credential reader has
@@ -574,6 +573,17 @@ fn provider_of(agent: Agent) -> Option<Provider> {
     }
 }
 
+fn usage_refusal(error: &shepr_core::env::EnvError) -> &'static str {
+    use shepr_core::env::EnvRefusal;
+    match &error.refusal {
+        EnvRefusal::NotUtf8 => "not UTF-8",
+        EnvRefusal::EmptySelector => "empty selector",
+        EnvRefusal::SurroundingWhitespace(_) => "surrounding whitespace",
+        EnvRefusal::NotAFlag(_) => "invalid flag",
+        EnvRefusal::NotAbsolute(_) => "relative path",
+    }
+}
+
 /// The directories the server's own environment names: each provider's
 /// default under HOME, and its override when the environment registry
 /// accepts one. A refused override names nothing, and never displaces the
@@ -587,7 +597,8 @@ fn server_sources() -> Vec<DiscoveredSource> {
                 WARN,
                 event = usage.discovery,
                 outcome = Refused,
-                %error,
+                variable = error.var.name(),
+                refusal = usage_refusal(&error),
                 "ignoring a refused environment value for usage discovery"
             );
             None
@@ -728,4 +739,12 @@ mod tests {
             assert_eq!(pane.due - now, std::time::Duration::from_secs(seconds));
         }
     }
+}
+
+#[test]
+fn usage_discovery_omits_refused_paths() {
+    use shepr_core::env::{EnvVar, resolve_path};
+    let error = resolve_path(EnvVar::Home, Some(std::ffi::OsStr::new("private-sentinel")))
+        .expect_err("relative home");
+    assert_eq!(usage_refusal(&error), "relative path");
 }

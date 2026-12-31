@@ -4,7 +4,6 @@
 //! until a server answers on this host and then exits, so the client can
 //! attach. It starts nothing.
 
-use std::ffi::OsStr;
 use std::io;
 use std::os::fd::RawFd;
 use std::path::Path;
@@ -33,22 +32,15 @@ pub enum ServerWaitEnd {
 }
 
 /// Waits on this host until a server answers as running, its client closes
-/// stdin, or the wait has run for its longest life. The runtime directory is
+/// stdin, or the wait has run for its longest life. The socket directory is
 /// watched with inotify, so the selected server's socket ends the wait as soon
 /// as it appears; unrelated entries are ignored. The server is also checked on
 /// a slow timer, which covers a server still starting when its socket appeared
-/// and a runtime directory that does not exist yet.
+/// and a socket directory that does not exist yet.
 pub fn wait_for_server(paths: &shepr_paths::AppPaths) -> io::Result<ServerWaitEnd> {
     let stdin = std::os::fd::AsRawFd::as_raw_fd(&std::io::stdin());
-    let socket_name = paths
-        .server_address()
-        .socket()
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "server socket has no name"))
-        .map_err(|error| classified_wait_failure(&error))?;
     wait_for_server_with(
-        paths.runtime_dir(),
-        socket_name,
+        paths.server_address().socket(),
         stdin,
         || {
             let presence = match local_server::server_presence(paths) {
@@ -130,12 +122,14 @@ struct WaitTimes {
 /// The wait itself, with what it watches, what it reads for the client going
 /// away and how it checks the server handed in.
 fn wait_for_server_with(
-    dir: &Path,
-    socket_name: &OsStr,
+    socket: &Path,
     input: RawFd,
     mut check_server: impl FnMut() -> io::Result<ServerSeen>,
     times: WaitTimes,
 ) -> io::Result<ServerWaitEnd> {
+    let (Some(dir), Some(socket_name)) = (socket.parent(), socket.file_name()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "server socket has no name"));
+    };
     // clock-io-ok: the longest life bounds a real wait on another process.
     let started = Instant::now();
     let mut watch = None;
@@ -155,14 +149,14 @@ fn wait_for_server_with(
                             tracing::debug!(
                                 directory = %dir.display(),
                                 %error,
-                                "could not watch runtime directory while waiting for a server"
+                                "could not watch socket directory while waiting for a server"
                             );
                         } else {
                             shepr_platform::structured_log!(
                                 WARN, event = remote.server_watch, outcome = Error,
                                 directory = %dir.display(),
                                 %error,
-                                "could not watch runtime directory while waiting for a server"
+                                "could not watch socket directory while waiting for a server"
                             );
                         }
                         watch_failure_logged = true;
@@ -193,7 +187,7 @@ fn wait_for_server_with(
             }
         };
         if wake == DirectoryWake::Invalidated {
-            // The runtime directory was removed or moved; the next pass
+            // The socket directory was removed or moved; the next pass
             // watches whatever directory has its pathname then.
             watch = None;
         }
@@ -212,7 +206,10 @@ fn input_closed(input: RawFd) -> io::Result<bool> {
             Ok(read) => return Ok(read == 0),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             // A reset or hung-up pipe is a client that went away too.
-            Err(_) => return Ok(true),
+            Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -248,7 +245,7 @@ mod tests {
     fn the_wait_rebuilds_its_watch_when_the_runtime_directory_is_replaced() {
         let scratch = shepr_test_support::ScratchDir::new("server-wait-replaced");
         let dir = scratch.join("runtime");
-        std::fs::create_dir(&dir).expect("runtime directory");
+        std::fs::create_dir(&dir).expect("socket directory");
         let socket = shepr_test_support::socket_route(&dir).join("server.sock");
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("open input");
         let (replace, replacement) = std::sync::mpsc::channel();
@@ -270,8 +267,7 @@ mod tests {
         // A failed watch recovery expires quickly instead of hanging the test.
         times.max = Duration::from_secs(3);
         let end = wait_for_server_with(
-            &dir,
-            OsStr::new("server.sock"),
+            &dir.join("server.sock"),
             raw(&input),
             || {
                 if let Some(replace) = replace.take() {
@@ -291,8 +287,10 @@ mod tests {
     fn the_wait_ends_when_a_server_socket_appears() {
         let scratch = shepr_test_support::ScratchDir::new("server-wait-socket");
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("an open input");
-        let socket = scratch.socket_root().join("server.sock");
-        let unrelated = scratch.join("client-lock.lock");
+        let selected = scratch.join("selected");
+        std::fs::create_dir(&selected).expect("second parent");
+        let socket = shepr_test_support::socket_route(&selected).join("server.sock");
+        let unrelated = scratch.join("server.sock");
         let (unrelated_created, wait_for_unrelated) = std::sync::mpsc::sync_channel(1);
         let binder = {
             let socket = socket.clone();
@@ -308,8 +306,7 @@ mod tests {
         let mut announce_unrelated = Some(unrelated_created);
         let started = Instant::now();
         let end = wait_for_server_with(
-            scratch.path(),
-            OsStr::new("server.sock"),
+            &selected.join("server.sock"),
             raw(&input),
             || {
                 checks += 1;
@@ -336,8 +333,7 @@ mod tests {
         let scratch = shepr_test_support::ScratchDir::new("server-wait-running");
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("an open input");
         let end = wait_for_server_with(
-            scratch.path(),
-            OsStr::new("server.sock"),
+            &scratch.join("server.sock"),
             raw(&input),
             || Ok(ServerSeen::Ready),
             watched_times(),
@@ -352,8 +348,7 @@ mod tests {
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("an open input");
         let mut checks = 0;
         let end = wait_for_server_with(
-            scratch.path(),
-            OsStr::new("server.sock"),
+            &scratch.join("server.sock"),
             raw(&input),
             || {
                 checks += 1;
@@ -373,13 +368,17 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_descriptor_is_a_read_failure() {
+        assert!(input_closed(-1).expect_err("bad fd").raw_os_error().is_some());
+    }
+
+    #[test]
     fn the_wait_ends_when_its_client_goes_away() {
         let scratch = shepr_test_support::ScratchDir::new("server-wait-client-gone");
         let (input, client) = std::os::unix::net::UnixStream::pair().expect("an input pair");
         drop(client);
         let end = wait_for_server_with(
-            scratch.path(),
-            OsStr::new("server.sock"),
+            &scratch.join("server.sock"),
             raw(&input),
             || Ok(ServerSeen::Absent),
             watched_times(),
@@ -394,8 +393,7 @@ mod tests {
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("an open input");
         let mut checks = 0;
         let end = wait_for_server_with(
-            &scratch.join("absent"),
-            OsStr::new("server.sock"),
+            &scratch.join("absent/server.sock"),
             raw(&input),
             || {
                 checks += 1;
@@ -415,8 +413,7 @@ mod tests {
         let scratch = shepr_test_support::ScratchDir::new("server-wait-expired");
         let (input, _client) = std::os::unix::net::UnixStream::pair().expect("an open input");
         let end = wait_for_server_with(
-            scratch.path(),
-            OsStr::new("server.sock"),
+            &scratch.join("server.sock"),
             raw(&input),
             || Ok(ServerSeen::Absent),
             WaitTimes {

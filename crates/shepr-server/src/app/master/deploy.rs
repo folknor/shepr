@@ -61,30 +61,36 @@ async fn collect(mut task: tokio::process::Child) -> io::Result<Output> {
     let (code, out, err) = tokio::try_join!(task.wait(), drain_text(stdout), drain_text(stderr))?;
     Ok(Output {
         code: code.code(),
-        out,
-        err,
+        out: out?,
+        err: err?,
     })
 }
 
 // Drain even after the limit. Closing a pipe can interrupt a real deploy.
-async fn drain_text(pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<String> {
-    Ok(String::from_utf8_lossy(&drain(pipe).await?).into_owned())
+async fn drain_text(pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<io::Result<String>> {
+    // Defer evidence errors until try_join has drained the other pipe too.
+    let (bytes, overflow) = drain(pipe).await?;
+    if overflow {
+        return Ok(Err(problem("Deploy check exceeded the output limit")));
+    }
+    Ok(String::from_utf8(bytes).map_err(|_| problem("Invalid deploy check encoding")))
 }
 
-async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
+    let mut overflow = false;
     let mut chunk = [0; crate::limits::DEPLOY_CHUNK];
     loop {
         let n = pipe.read(&mut chunk).await?;
         if n == 0 {
-            break;
+            return Ok((bytes, overflow));
         }
         bytes.extend_from_slice(&chunk[..n]);
         if bytes.len() as u64 > MASTER_STREAM_LINE {
+            overflow = true;
             bytes.drain(..MASTER_OUTPUT);
         }
     }
-    Ok(bytes)
 }
 
 pub(super) fn named(text: &str, name: &str) -> bool {
@@ -177,56 +183,94 @@ async fn tree(loc: &Location, path: &Path) -> io::Result<String> {
     }
 }
 
+enum ReviewStep {
+    Import,
+    First,
+    Install,
+    Keep,
+    Seed,
+}
+
+impl ReviewStep {
+    // Accept only whole diagnostics. A warning needs a reason the owner
+    // can review, and arbitrary tool prose cannot go on the card.
+    fn parse(line: &str) -> Option<Self> {
+        match line.strip_prefix("INFO: ")? {
+            "adds the import" => Some(Self::Import),
+            "first deploy" => Some(Self::First),
+            "installing yours" => Some(Self::Install),
+            "keeping the server's" => Some(Self::Keep),
+            "seeding missing files" => Some(Self::Seed),
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Import => "add managed Caddy import",
+            Self::First => "first deploy",
+            Self::Install => "install local config",
+            Self::Keep => "keep server copy",
+            Self::Seed => "seed missing directory files",
+        }
+    }
+}
+
 fn plan(output: &Output, project: &str, entry: &Deployment) -> io::Result<(String, u64)> {
     let reject = || problem("Deploy refused the preview or returned an unfamiliar plan");
-    let id = output
+    let mut assignments = output
         .out
-        .lines()
-        .find_map(|s| s.strip_prefix("ATTEMPT_ID=\"")?.strip_suffix('"'))
-        .filter(|s| !s.is_empty())
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with("ATTEMPT_ID="));
+    let assignment = assignments.next().ok_or_else(reject)?;
+    let id = assignment
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("ATTEMPT_ID=\"")
+        .and_then(|value| value.strip_suffix('"'))
+        .filter(|value| {
+            !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        })
         .ok_or_else(reject)?;
+    let (before, after) = output.out.split_once(assignment).ok_or_else(reject)?;
+    if assignments.next().is_some() || !before.ends_with('\n') {
+        return Err(reject());
+    }
+    let heading = format!(
+        "INFO: Deploying {project} ({}) to {}",
+        entry.kind,
+        entry.destination().unwrap_or_default()
+    );
     if output.code != Some(0)
         || !output.out.starts_with("=== Provision script ===")
         || !output.out.contains("=== Generated deploy script ===")
         || !output.out.trim_end().ends_with("=== End of script ===")
-        || !output.err.lines().any(|s| {
-            s == format!(
-                "INFO: Deploying {project} ({}) to {}",
-                entry.kind,
-                entry.destination().unwrap_or_default()
-            )
-        })
+        || !output.err.lines().any(|line| line == heading)
     {
         return Err(reject());
     }
     // Attempt IDs contain wall time and PID. Compare everything else,
     // including staged config digests, without persisting raw scripts.
     let mut hash = DefaultHasher::new();
-    output.out.replace(id, "<attempt>").hash(&mut hash);
+    // Only the assignment value is volatile. Incidental copies in either
+    // stream are evidence, even when they happen to equal today's ID.
+    before.hash(&mut hash);
+    assignment["ATTEMPT_ID=\"".len() + id.len()..].hash(&mut hash);
+    after.hash(&mut hash);
     output.err.hash(&mut hash);
-    let mut steps = vec!["Provision, build and activate".to_string()];
+    let mut steps = vec!["Provision, build and activate"];
     if entry.kind != "static" {
-        steps.push("start service".into());
+        steps.push("start service");
     }
     for line in output.err.lines() {
-        if line.contains("adds the import") {
-            steps.push("add managed Caddy import".into());
+        if line == heading || line.is_empty() {
+            continue;
         }
-        if line.contains("first deploy") {
-            steps.push("first deploy".into());
+        let step = ReviewStep::parse(line).ok_or_else(reject)?;
+        if steps.contains(&step.label()) {
+            return Err(reject());
         }
-        if line.contains("installing yours") {
-            steps.push("install local config".into());
-        }
-        if line.contains("keeping the server's") {
-            steps.push("keep server copy".into());
-        }
-        if line.contains("seeding missing files") {
-            steps.push("seed missing directory files".into());
-        }
-        if line.starts_with("WARNING:") {
-            steps.push("deploy reported a warning".into());
-        }
+        steps.push(step.label());
     }
     Ok((steps.join(", "), hash.finish()))
 }
@@ -409,7 +453,7 @@ async fn service_logs(
         .stdout(writer.try_clone()?)
         .stderr(writer)
         .spawn()?;
-    let (status, bytes) = tokio::try_join!(task.wait(), drain(reader))?;
+    let (status, (bytes, _)) = tokio::try_join!(task.wait(), drain(reader))?;
     use std::io::Write;
     let mut private = shepr_platform::create_private_file(&record.with_extension("out"))?;
     private.write_all(&bytes)?;
@@ -671,6 +715,42 @@ async fn observe_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn incomplete_evidence_is_never_a_tail() {
+        let mut bytes = vec![b'a'; MASTER_STREAM_LINE as usize];
+        assert!(drain_text(bytes.as_slice()).await.expect("read").is_ok());
+        bytes.push(b'b');
+        assert!(drain_text(bytes.as_slice()).await.expect("read").is_err());
+        assert!(drain_text(&[0xff_u8][..]).await.expect("read").is_err());
+    }
+
+    #[test]
+    fn only_the_assignment_can_vary_without_review() {
+        let entry: Deployment = serde_json::from_value(serde_json::json!({
+            "type": "rust", "host": "green"
+        }))
+        .expect("deployment");
+        let survey = |id: &str, script: &str, diagnostic: &str| {
+            let output = Output {
+                code: Some(0),
+                out: format!(
+                    "=== Provision script ===\nATTEMPT_ID=\"{id}\"\n=== Generated deploy script ===\n{script}\n=== End of script ==="
+                ),
+                err: format!("INFO: Deploying fern (rust) to green\n{diagnostic}"),
+            };
+            plan(&output, "fern", &entry)
+        };
+        let first = survey("a", "a", "").expect("first");
+        assert_eq!(first, survey("b", "a", "").expect("new attempt"));
+        let changed = survey("b", "b", "").expect("changed script");
+        assert_eq!(first.0, changed.0);
+        assert_ne!(first.1, changed.1);
+        assert!(survey("a", "", "WARNING: first deploy\nWARNING: first deploy").is_err());
+        assert!(survey("a", "", "INFO: first deploy\nINFO: first deploy").is_err());
+        assert!(survey("a", "", "INFO: attempt a").is_err());
+        assert!(survey("b", "", "INFO: attempt b").is_err());
+    }
 
     #[tokio::test]
     async fn project_cannot_borrow_its_parent_head() {

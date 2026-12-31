@@ -21,24 +21,28 @@ use shepr_config::ValidatedClientConfig;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+fn parse_command(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<&'static str> {
+    let first = args.next();
+    match (first.as_deref().and_then(std::ffi::OsStr::to_str), args.next()) {
+        (Some(command), None) => ["serve", "deploy", "--version"]
+            .into_iter()
+            .find(|name| *name == command),
+        _ => None,
+    }
+    .context("usage: shepr-web serve | deploy | --version")
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let [command] = args.as_slice() else {
-        bail!("usage: shepr-web serve | deploy | --version")
-    };
-    match command.as_str() {
-        "--version" => {
-            use std::io::Write as _;
-            writeln!(
-                std::io::stdout(),
-                "shepr-web {}",
-                shepr_protocol::build_version()
-            )?;
-            return Ok(());
-        }
-        "serve" | "deploy" => {}
-        _ => bail!("usage: shepr-web serve | deploy | --version"),
+    let command = parse_command(std::env::args_os().skip(1))?;
+    if command == "--version" {
+        use std::io::Write as _;
+        writeln!(
+            std::io::stdout(),
+            "shepr-web {}",
+            shepr_protocol::build_version()
+        )?;
+        return Ok(());
     }
     let path = shepr_core::pathutil::home_dir()?.join(".config/shepr-web/deploy.toml");
     let Some(d) = Declaration::read(&path).with_context(|| path.display().to_string())? else {
@@ -365,6 +369,25 @@ impl Browser {
 #[cfg(test)]
 mod admission {
     use super::*;
+
+    #[test]
+    fn command_requires_one_known_argument() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        for name in ["serve", "deploy", "--version"] {
+            assert_eq!(parse_command([OsString::from(name)].into_iter()).expect("command"), name);
+        }
+        for args in [
+            vec![],
+            vec![OsString::from_vec(vec![0xff])],
+            vec!["serve".into(), "deploy".into()],
+            vec!["unknown".into()],
+        ] {
+            let error = parse_command(args.into_iter()).expect_err("usage");
+            assert!(error.to_string().starts_with("usage:"));
+        }
+    }
 
     #[test]
     fn busy_requests_leave_room_for_release() -> Result<()> {

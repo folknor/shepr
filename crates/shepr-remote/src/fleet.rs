@@ -91,15 +91,16 @@ pub fn machine_status(
 }
 
 /// Stops `machine`'s server, whatever its build, naming the boot its status
-/// reported so a server that replaced it is left running.
+/// reported so a server that replaced it is left running. Returns any stderr
+/// notice alongside the reported outcome.
 pub fn stop_machine(
     paths: &shepr_paths::AppPaths,
     machine: &MachineConfig,
-) -> io::Result<StopOutcome> {
+) -> io::Result<(StopOutcome, Option<shepr_launch::RemoteText>)> {
     let mut ssh = fleet_ssh(paths, machine)?;
     let (executable, overview) = read_status(&ssh)?;
     let boot_id = match stop_plan(&overview.server.state)? {
-        StopPlan::Nothing => return Ok(StopOutcome::NoServer),
+        StopPlan::Nothing => return Ok((StopOutcome::NoServer, None)),
         StopPlan::Stop(boot_id) => boot_id,
     };
     // clock-io-ok: fleet stop grants a fresh stop window after status.

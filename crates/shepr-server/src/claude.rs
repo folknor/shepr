@@ -1,5 +1,6 @@
 //! The private exec step runs after pane chdir, outside the server loop.
 //! No credential or helper command goes into the launch plan or resume text.
+use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,48 @@ pub(crate) type ReportProof = (
 
 mod pane_login;
 pub(crate) use pane_login::pane_login;
+
+/// At server open only. launch_executable follows replacement installs but
+/// can also return a deleted path when there is no replacement. A pane may
+/// type this path into a terminal, where control bytes are input events.
+pub(crate) fn launcher(path: PathBuf) -> io::Result<String> {
+    use shepr_platform::ExecutableStatus;
+    let path = path.into_os_string().into_string().map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "launcher path is not UTF-8")
+    })?;
+    if path.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launcher path contains control characters",
+        ));
+    }
+    match shepr_platform::classify_executable(Path::new(&path)) {
+        ExecutableStatus::Executable => Ok(path),
+        ExecutableStatus::Missing => Err(io::ErrorKind::NotFound.into()),
+        ExecutableStatus::Uninspectable(kind) => Err(kind.into()),
+        ExecutableStatus::Directory | ExecutableStatus::NotExecutable => {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+}
+
+/// Drive passes argv directly and restore quotes it for the shell. Both
+/// must enter the host login step for Claude regardless of argv[0].
+pub(crate) fn pane_command(
+    launcher: &io::Result<String>,
+    agent: shepr_agent::Agent,
+    program: &str,
+    mut args: Vec<String>,
+) -> Result<(String, Vec<String>), String> {
+    if agent != shepr_agent::Agent::Claude {
+        return Ok((program.to_owned(), args));
+    }
+    let path = launcher
+        .as_ref()
+        .map_err(|error| format!("cannot use Claude launcher: {error}"))?;
+    args.insert(0, LAUNCH.into());
+    Ok((path.clone(), args))
+}
 
 fn directory() -> Option<PathBuf> {
     read_path(EnvVar::ClaudeConfigDir)
@@ -118,31 +161,48 @@ pub(crate) const MISSING: u8 = 2;
 pub(crate) const LOGIN_FAILED: u8 = 3;
 pub(crate) const NO_DIRECTORY: u8 = 4;
 
-fn refused(master: bool, code: u8, reason: &'static str) -> &'static str {
+fn refused(master: bool, code: u8, reason: impl Into<String>) -> String {
     if master {
         use std::io::Write as _;
         // stdout-handoff-ok: private launcher failure before exit.
         let mut pipe = std::io::stdout().lock();
         pipe.write_all(&[code]).and_then(|()| pipe.flush()).ok();
     }
-    reason
+    reason.into()
+}
+
+// Report only the failed stage and OS cause, never arguments or environment.
+fn os_failure(stage: &str, error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(errno) => format!("{stage} (errno {errno})"),
+        None => format!("{stage} ({})", error.kind()),
+    }
 }
 
 /// Called by the daemon before starting any server machinery.
-pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'static str {
-    let Ok(cwd) = std::env::current_dir() else {
-        return refused(
-            master,
-            NO_DIRECTORY,
-            "cannot enter Claude working directory",
-        );
+pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> String {
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            return refused(
+                master,
+                NO_DIRECTORY,
+                os_failure("cannot enter Claude working directory", &error),
+            );
+        }
     };
-    let mut paths: Vec<_> =
-        std::env::split_paths(&read_os(EnvVar::Path).ok().flatten().unwrap_or_default())
-            .filter(|p| p.is_absolute())
-            .collect();
-    if let Ok(Some(home)) = read_path(EnvVar::Home) {
-        paths.push(home.join(".local/bin"));
+    // PATH is raw and admits non-UTF-8 entries. HOME is interpreted and
+    // also governs login selection, even when PATH supplies the program.
+    let Ok(path) = read_os(EnvVar::Path) else {
+        return refused(master, MISSING, "cannot read PATH for Claude Code");
+    };
+    let mut paths: Vec<_> = std::env::split_paths(&path.unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .collect();
+    match read_path(EnvVar::Home) {
+        Ok(Some(home)) => paths.push(home.join(".local/bin")),
+        Ok(None) => {}
+        Err(_) => return refused(master, MISSING, "invalid HOME for Claude Code"),
     }
     let Some(program) = paths.iter().map(|p| p.join("claude")).find(|p| {
         shepr_platform::classify_executable(p) == shepr_platform::ExecutableStatus::Executable
@@ -177,7 +237,7 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'s
             .and_then(|()| pipe.flush())
             .is_err()
         {
-            return "cannot report Master login";
+            return "cannot report Master login".into();
         }
     }
     match selected {
@@ -187,17 +247,72 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> &'s
                 std::ffi::OsString::from_vec(bytes),
             );
         }
-        ClaudeLogin::HelperFailed => return "Claude token command failed",
+        ClaudeLogin::HelperFailed => return "Claude token command failed".into(),
         ClaudeLogin::File | ClaudeLogin::ApiKey => {}
     }
-    drop(child.exec());
-    "cannot start Claude Code"
+    os_failure("cannot start Claude Code", &child.exec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use shepr_test_support::IsolatedEnv;
+
+    #[test]
+    fn pane_dispatch_uses_identity_and_quotes_each_word_once() {
+        let path = Ok("/install dir/shepr-server".to_owned());
+        let args = vec!["--resume".to_owned(), "id with $spaces".to_owned()];
+        let (program, args) =
+            pane_command(&path, shepr_agent::Agent::Claude, "renamed claude", args)
+                .expect("launcher");
+        assert_eq!(
+            shepr_core::shell_quote::join_argv(std::iter::once(program).chain(args)),
+            "'/install dir/shepr-server' --exec-claude --resume 'id with $spaces'"
+        );
+        let missing = Err(io::ErrorKind::NotFound.into());
+        assert_eq!(
+            pane_command(&missing, shepr_agent::Agent::Codex, "stand-in", vec![])
+                .expect("independent program"),
+            ("stand-in".to_owned(), vec![])
+        );
+    }
+
+    #[test]
+    fn launcher_requires_an_executable_terminal_safe_path() {
+        let invalid = std::ffi::OsString::from_vec(vec![b'/', 0xff]);
+        for path in [PathBuf::from(invalid), PathBuf::from("/bad\rname")] {
+            assert_eq!(
+                launcher(path).expect_err("invalid path").kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let dir = shepr_test_support::ScratchDir::new("claude-launcher");
+        let installed = dir.path().join("shepr-server");
+        assert_eq!(
+            launcher(installed.clone()).expect_err("missing").kind(),
+            io::ErrorKind::NotFound
+        );
+        std::os::unix::fs::symlink(shepr_test_support::fixture::path(), &installed)
+            .expect("install launcher");
+        assert_eq!(
+            launcher(installed.clone()).expect("installed"),
+            installed.to_str().expect("test path")
+        );
+    }
+
+    #[test]
+    fn child_reports_invalid_home_and_only_the_stage_and_errno_for_os_errors() {
+        let env = IsolatedEnv::new();
+        env.set(EnvVar::Home, "relative");
+        env.set(EnvVar::Path, env.path());
+        assert_eq!(exec(std::iter::empty(), false), "invalid HOME for Claude Code");
+        let error = io::Error::from_raw_os_error(13);
+        assert_eq!(
+            os_failure("cannot start Claude Code", &error),
+            "cannot start Claude Code (errno 13)"
+        );
+        assert!(!os_failure("exec", &io::Error::other("private")).contains("private"));
+    }
 
     #[test]
     fn fallback_is_host_local_and_never_overrides_explicit_credentials() {

@@ -22,7 +22,7 @@ pub(crate) enum Host {
 
 /// What a request produced. HTTP evidence survives a failed transfer: a
 /// complete 429 header block is kept even when its body timed out.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Outcome {
     /// A 200 with a complete, bounded body and a completed transfer.
     Success(serde_json::Value),
@@ -95,18 +95,34 @@ fn failure(error: &straumr_http::Error) -> FailureClass {
     }
 }
 
-fn build(request: &Request, user_agent: &str, url: &str) -> Option<straumr_http::Request> {
+pub(super) const USER_AGENT: &str = concat!("shepr/", env!("CARGO_PKG_VERSION"));
+
+pub(super) fn target(url: &str, port: Option<std::num::NonZeroU16>) -> (String, SchemePolicy) {
+    match port {
+        Some(port) => (format!("http://127.0.0.1:{port}/{url}"), SchemePolicy::HttpsOrLoopback),
+        None => (url.to_owned(), SchemePolicy::HttpsOnly),
+    }
+}
+
+pub(super) fn anonymous(url: &str) -> Result<straumr_http::Request, straumr_http::Error> {
+    straumr_http::Request::get(url)?
+        .header("User-Agent", USER_AGENT)?
+        .header("Accept-Encoding", "identity")
+}
+
+pub(super) fn identity_encoded(response: &straumr_http::BlockingResponse) -> bool {
+    response.headers.get_all("Content-Encoding").iter()
+        .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
+}
+
+fn build(request: &Request, url: &str) -> Option<straumr_http::Request> {
     let token = request.bearer.expose();
-    if !valid_header_value(token) || !valid_header_value(user_agent.as_bytes()) {
+    if !valid_header_value(token) {
         return None;
     }
-    let mut get = straumr_http::Request::get(url)
+    let mut get = anonymous(url)
         .ok()?
         .bearer(std::str::from_utf8(token).ok()?)
-        .ok()?
-        .header("User-Agent", user_agent)
-        .ok()?
-        .header("Accept-Encoding", "identity")
         .ok()?;
     for (name, value) in &request.headers {
         if !valid_header_value(value.as_bytes()) {
@@ -136,11 +152,9 @@ pub(super) fn send(
 
 pub(crate) fn fetch(
     request: &Request,
-    user_agent: &str,
     fixture_port: Option<std::num::NonZeroU16>,
 ) -> Outcome {
-    let local;
-    let (url, scheme_policy) = if let Some(port) = fixture_port {
+    if fixture_port.is_some() {
         // A stray development setting must never redirect a real login.
         let token = request.bearer.expose();
         if !token
@@ -149,12 +163,9 @@ pub(crate) fn fetch(
         {
             return Outcome::Refused(Refusal::NonFixtureCredential);
         }
-        local = format!("http://127.0.0.1:{port}/{}", request.url);
-        (local.as_str(), SchemePolicy::HttpsOrLoopback)
-    } else {
-        (request.url, SchemePolicy::HttpsOnly)
-    };
-    let Some(get) = build(request, user_agent, url) else {
+    }
+    let (url, scheme_policy) = target(request.url, fixture_port);
+    let Some(get) = build(request, &url) else {
         return Outcome::Refused(Refusal::InvalidHeaderValue);
     };
     let response = match send(get, scheme_policy) {
@@ -173,12 +184,7 @@ pub(crate) fn fetch(
             retry_after: retry_after(hint, SystemTime::now()),
         };
     }
-    if !response
-        .headers
-        .get_all("Content-Encoding")
-        .iter()
-        .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
-    {
+    if !identity_encoded(&response) {
         return Outcome::InvalidBody(FailureClass::Response);
     }
     match response.bytes() {
@@ -214,10 +220,18 @@ mod tests {
             bearer: Secret::new(b"token".to_vec()),
             headers: vec![],
         };
-        assert!(build(&request, "shepr", request.url).is_some());
+        assert!(build(&request, request.url).is_some());
+        assert_eq!(
+            fetch(&request, std::num::NonZeroU16::new(1)),
+            Outcome::Refused(Refusal::NonFixtureCredential)
+        );
+        let outcome = Outcome::Success(serde_json::json!({"id": "private-sentinel"}));
+        assert!(!format!("{outcome:?}").contains("private-sentinel"));
         request
             .headers
             .push(("ChatGPT-Account-Id", "a\r\nx: b".into()));
-        assert!(build(&request, "shepr", request.url).is_none());
+        assert!(build(&request, request.url).is_none());
     }
 }
+
+private_debug!(Outcome);

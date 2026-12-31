@@ -3896,12 +3896,36 @@ fn inherited_identity_survives_only_for_the_exit_checkpoint() {
 }
 
 #[test]
+fn a_start_before_process_presence_cannot_be_promoted_by_detection() {
+    let mut terminal = test_terminal();
+    let now = Instant::now();
+    assert_eq!(
+        terminal.report_session_start_outcome_at(
+            &kimi_origin(),
+            kimi_root(),
+            Some(9),
+            startup_source(),
+            now,
+        ),
+        HookOutcome::Rejected(HookRejection::ProcessRequired)
+    );
+    terminal.change_owner(None, Some(Agent::Kimi), 1, false, now);
+    assert_eq!(terminal.reported_session(), None);
+    assert_eq!(
+        parked_disposition(&terminal),
+        Some(UnappliedHookDisposition::Rejected(
+            HookRejection::ProcessRequired
+        ))
+    );
+}
+
+#[test]
 fn pending_state_requires_a_matching_older_start_in_its_own_tenure() {
     for (skipped, seq, other, applies) in [
         (false, 9, false, true),
         (false, 10, false, false),
         (false, 11, false, false),
-        (false, 9, true, false),
+        (false, 8, true, false),
         (true, 9, false, false),
     ] {
         let mut terminal = test_terminal();
@@ -3935,11 +3959,15 @@ fn pending_state_requires_a_matching_older_start_in_its_own_tenure() {
             HookOutcome::Applied(_)
         ));
         if other {
+            assert!(!terminal.full_lifecycle_hook_authority_active());
+            assert_eq!(terminal.last_unapplied_hook_report(), None);
+            // A matching start still older than the report would promote it
+            // if the intervening selection had left it in the slot.
             assert!(matches!(
                 terminal.report_session_start_outcome_at(
                     &origin,
                     kimi_root(),
-                    Some(10),
+                    Some(9),
                     startup_source(),
                     now
                 ),

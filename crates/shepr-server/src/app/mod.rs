@@ -99,7 +99,7 @@ pub(crate) struct App {
     master: Option<master::Worker>,
     master_session: Option<shepr_config::ValidatedSessionConfig>,
     /// Resolve once, so launching a pane never stats the install directory.
-    claude_launcher: Option<String>,
+    claude_launcher: std::io::Result<String>,
     drive: drive::Sessions,
     clock: AppClock,
     terminal_runtimes: shepr_mux::pane::PaneRuntimeRegistry,
@@ -216,9 +216,7 @@ impl App {
             pane_teardowns,
             pane_launcher,
             master: None,
-            claude_launcher: shepr_platform::launch_executable()
-                .ok()
-                .and_then(|path| path.into_os_string().into_string().ok()),
+            claude_launcher: shepr_platform::launch_executable().and_then(crate::claude::launcher),
             master_session,
             paths,
             restore_notice,
@@ -419,7 +417,7 @@ impl App {
     pub(crate) fn use_test_daemon(&mut self) {
         let daemon = shepr_test_support::fixture::path().with_file_name("shepr-server");
         assert!(daemon.metadata().expect("test daemon").is_file());
-        self.claude_launcher = Some(daemon.to_str().expect("daemon path").to_owned());
+        self.claude_launcher = crate::claude::launcher(daemon);
     }
 
     pub(crate) fn test_paths(&self) -> &shepr_paths::AppPaths {

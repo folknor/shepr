@@ -62,6 +62,30 @@ impl Drop for Nvml {
     }
 }
 
+// A process can use several cards. Only a unique match identifies a handle
+// we can cache for the sampler lifetime. An unreadable candidate could match.
+fn unique<T>(count: u32, mut candidate: impl FnMut(u32) -> Option<Option<T>>) -> Option<T> {
+    let mut selected = None;
+    for index in 0..count {
+        if let Some(device) = candidate(index)? {
+            if selected.is_some() {
+                return None;
+            }
+            selected = Some(device);
+        }
+    }
+    selected
+}
+
+// Keep the fixed polling budget. Missing symbols, driver errors (including
+// insufficient space) and oversized replies all leave this metric unknown.
+fn checked_rows<T>(buffer: &[T], count: u32, status: Option<Status>) -> Option<&[T]> {
+    if status? != 0 {
+        return None;
+    }
+    buffer.get(..count as usize)
+}
+
 impl Nvml {
     pub(super) fn open(adapter: &str) -> Option<Self> {
         // SAFETY: NVML's Linux ABI. Only call successfully resolved symbols,
@@ -87,46 +111,33 @@ impl Nvml {
             if count(&mut n) != 0 {
                 return None;
             }
-            for i in 0..n {
+            api.device = unique(n, |i| {
                 let mut device = std::ptr::null_mut();
-                // limits-exempt: NVML_DEVICE_NAME_V2_BUFFER_SIZE in nvml.h.
-                let mut buf = [0u8; 128];
-                if handle(i, &mut device) != 0 {
-                    continue;
-                }
-                if n > 1
-                    && (name(device, buf.as_mut_ptr().cast(), 128) != 0
-                        || CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()? != adapter)
-                {
-                    continue;
-                }
-                if api.process_memory(device).is_some() {
-                    api.device = device;
-                    return Some(api);
-                }
-                // Never silently pick index zero among identical adapters.
-                if !api.device.is_null() {
+                if handle(i, &mut device) != 0 || device.is_null() {
                     return None;
                 }
-                api.device = device;
-            }
-            (!api.device.is_null()).then_some(api)
+                // limits-exempt: NVML_DEVICE_NAME_V2_BUFFER_SIZE in nvml.h.
+                let mut buf = [0u8; 128];
+                if name(device, buf.as_mut_ptr().cast(), 128) != 0 {
+                    return None;
+                }
+                let model = CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
+                Some((model == adapter).then_some(device))
+            })?;
+            Some(api)
         }
     }
     fn process_memory(&self, device: Device) -> Option<u64> {
         let mut rows = [Process::default(); crate::limits::NVML_PROCESSES];
         let mut count = u32::try_from(rows.len()).ok()?;
         // SAFETY: v3 writes nvmlProcessInfo_t, at most count entries.
-        unsafe {
-            let read = self
-                .library
+        let status = unsafe {
+            self.library
                 .get::<Processes>(b"nvmlDeviceGetGraphicsRunningProcesses_v3")
-                .ok()?;
-            if read(device, &mut count, rows.as_mut_ptr()) != 0 {
-                return None;
-            }
-        }
-        rows.get(..count as usize)?
+                .ok()
+                .map(|read| read(device, &mut count, rows.as_mut_ptr()))
+        };
+        checked_rows(&rows, count, status)?
             .iter()
             .find(|p| p.pid == std::process::id() && p.bytes != u64::MAX)
             .map(|p| p.bytes)
@@ -135,17 +146,14 @@ impl Nvml {
         let mut rows = [Sample::default(); crate::limits::NVML_SAMPLES];
         let mut count = u32::try_from(rows.len()).ok()?;
         // SAFETY: the sample buffer has count entries, device lives until shutdown.
-        unsafe {
-            let read = self
-                .library
+        let status = unsafe {
+            self.library
                 .get::<Samples>(b"nvmlDeviceGetProcessUtilization")
-                .ok()?;
-            if read(self.device, rows.as_mut_ptr(), &mut count, self.since) != 0 {
-                return None;
-            }
-        }
+                .ok()
+                .map(|read| read(self.device, rows.as_mut_ptr(), &mut count, self.since))
+        };
         latest(
-            rows.get(..count as usize)?,
+            checked_rows(&rows, count, status)?,
             std::process::id(),
             &mut self.since,
         )
@@ -192,6 +200,21 @@ fn latest(rows: &[Sample], pid: u32, since: &mut u64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_requires_one_proven_match() {
+        assert_eq!(unique(3, |i| Some((i == 2).then_some(i))), Some(2));
+        assert_eq!(unique(2, |i| Some(Some(i))), None);
+        assert_eq!(unique(2, |i| (i == 0).then_some(Some(i))), None);
+    }
+
+    #[test]
+    fn unsupported_and_overflow_are_unknown() {
+        assert_eq!(checked_rows(&[1], 1, None), None);
+        assert_eq!(checked_rows(&[1], 2, Some(0)), None);
+        assert_eq!(checked_rows(&[1], 2, Some(7)), None);
+        assert_eq!(checked_rows(&[1], 1, Some(0)), Some(&[1][..]));
+    }
+
     #[test]
     fn only_fresh_samples_from_this_process() {
         let mut since = 0;

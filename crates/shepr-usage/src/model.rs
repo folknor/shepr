@@ -10,7 +10,7 @@ use crate::source::{Provider, SourceLocator, SourceOrigin};
 
 /// One published state of the worker. `incarnation` changes when a worker is
 /// replaced, `revision` with every change within one.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct UsageSnapshot {
     pub incarnation: u64,
     pub activation: u64,
@@ -35,7 +35,7 @@ pub enum RegistryHealth {
 }
 
 /// Who a measurement belongs to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AccountKey {
     /// From an authenticated `/profile`, with the same token as `/usage`.
     Claude {
@@ -65,7 +65,7 @@ impl AccountKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AccountView {
     pub key: AccountKey,
     /// Plan facts as the provider reports them.
@@ -257,8 +257,8 @@ pub enum Availability {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadFailure {
-    /// Not a regular file, or owned by another user.
-    NotAcceptable,
+    NotRegular,
+    WrongOwner,
     TooLarge,
     Io(std::io::ErrorKind),
     NotJson,
@@ -314,4 +314,19 @@ impl CodexWindow {
         self.reset_at
             .or_else(|| observed_at.checked_add(self.reset_after?))
     }
+}
+
+private_debug!(UsageSnapshot);
+
+private_debug!(AccountKey);
+
+private_debug!(AccountView);
+
+#[test]
+fn debug_omits_account_identifiers() {
+    let key = AccountKey::Claude {
+        account_uuid: "private-sentinel".into(),
+        organization_uuid: "private-sentinel".into(),
+    };
+    assert!(!format!("{key:?}").contains("private-sentinel"));
 }

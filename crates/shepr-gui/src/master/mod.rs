@@ -656,8 +656,24 @@ impl Master {
         };
         let empty = self.chat.draft.is_empty();
         if self.chat.id == id {
+            let range = self.chat.range();
+            // Separate appended words in both undo states. In the middle of
+            // a draft the user controls the exact insertion or replacement.
+            let append = range.is_empty()
+                && range.end == self.chat.draft.len()
+                && self.chat.draft.ends_with(char::is_alphanumeric);
+            let separate = |words: &str| {
+                if append && words.starts_with(char::is_alphanumeric) {
+                    Some(format!(" {words}"))
+                } else {
+                    None
+                }
+            };
+            let spaced = separate(text);
+            let text = spaced.as_deref().unwrap_or(text);
             if let Some(original) = original {
-                let range = self.chat.range();
+                let spaced_original = separate(original);
+                let original = spaced_original.as_deref().unwrap_or(original);
                 // CRLF shrinks on insert and caret repair can cross a grapheme.
                 let suffix = self.chat.draft.len() - range.end;
                 self.chat.insert(original);
@@ -1197,6 +1213,20 @@ mod tests {
         assert_eq!(m.chat.draft, "newæ");
         m.chat.replay(false);
         assert_eq!(m.chat.draft, "a\nbæ");
+    }
+
+    #[test]
+    fn appended_speech_separates_words_in_both_undo_states() {
+        let mut m = master();
+        m.commit("check");
+        assert!(!m.speech_with_original("chat", None, "lib.rs", Some("lib dot rs")));
+        assert_eq!(m.chat.draft, "check lib.rs");
+        m.chat.replay(false);
+        assert_eq!(m.chat.draft, "check lib dot rs");
+        m.chat.replay(false);
+        assert_eq!(m.chat.draft, "check");
+        assert!(!m.speech("chat", None, "again"));
+        assert_eq!(m.chat.draft, "check again");
     }
 
     #[test]

@@ -165,17 +165,11 @@ impl App {
         let cwd = AbsolutePath::new(params.project)
             .map_err(|_| invalid("expected absolute project path"))?;
         let submission = Prompt::new(&params.text)?;
-        let (agent, conversation, mut args) =
+        let (agent, conversation, args) =
             launch_arguments(params.agent, profile.as_ref(), &submission)?;
-        let program = if agent == Agent::Claude {
-            args.insert(0, crate::claude::LAUNCH.into());
-            self.claude_launcher
-                .as_deref()
-                .ok_or_else(|| invalid("cannot locate Claude launcher"))?
-                .to_owned()
-        } else {
-            agent.executable().to_owned()
-        };
+        let (program, args) =
+            crate::claude::pane_command(&self.claude_launcher, agent, agent.executable(), args)
+                .map_err(|error| ApiError::new(ApiErrorCode::ServerUnavailable, error))?;
         let outcome = self
             .create_workspace_with_agent(&cwd, geometry, Some((&program, args)))
             .map_err(|_| {

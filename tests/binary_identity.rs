@@ -58,3 +58,17 @@ fn server_binary_rejects_unknown_arguments() {
         .expect("test precondition: the binary runs");
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn server_usage_identifies_the_extra_argument_without_echoing_it() {
+    let output = command_in_scratch(server_binary(), "server-usage")
+        .arg("--version")
+        .arg("private-argument".repeat(4096))
+        .output()
+        .expect("run server");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unexpected argument at position 2"));
+    assert!(!stderr.contains("private-argument"));
+}

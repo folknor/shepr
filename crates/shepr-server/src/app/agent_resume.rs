@@ -53,18 +53,18 @@ impl App {
             self.state.finish_agent_resume_launch(pane_id);
             return Ok(());
         };
-        // Quote the planner's validated command before typing it into the shell.
-        let mut resume_command = plan.to_shell_command();
-        if plan.agent() == shepr_agent::Agent::Claude
-            && let Some(args) = resume_command.strip_prefix("claude ")
-            && let Some(path) = self.claude_launcher.as_deref()
-        {
-            resume_command = format!(
-                "{} {} {args}",
-                shepr_core::shell_quote::quote(path),
-                crate::claude::LAUNCH
-            );
-        }
+        // Refuse before starting a shell. Keep the waiting plan intact and
+        // offer the operator its portable command for manual recovery.
+        let (program, args) = plan.command();
+        let (program, args) =
+            crate::claude::pane_command(&self.claude_launcher, plan.agent(), program, args.to_vec())
+                .map_err(|error| {
+                    EndpointError::Unavailable(format!(
+                        "{error}. Manual resume: {}",
+                        plan.to_shell_command()
+                    ))
+                })?;
+        let mut input = shepr_core::shell_quote::join_argv(std::iter::once(program).chain(args));
         shepr_platform::structured_log!(
             INFO, event = agent.resume, outcome = Started,
             public_pane_id = %public_id,
@@ -91,10 +91,47 @@ impl App {
             }
         };
 
-        let mut input = resume_command;
         input.push('\r');
         self.install_runtime(pane_id, runtime);
         self.hold_resume_command(pane_id, Bytes::from(input));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::WorkspaceFixture as _;
+    use shepr_agent::resume::{AgentSessionRef, PersistedAgentSession};
+    use shepr_agent::{AgentSource, IntegrationTarget};
+
+    #[test]
+    fn missing_launcher_keeps_the_choice_and_offers_manual_resume() {
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        app.claude_launcher = Err(std::io::ErrorKind::PermissionDenied.into());
+        let workspace = shepr_mux::workspace::Workspace::test_new("restore");
+        let pane_id = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        let session = PersistedAgentSession::new(
+            AgentSource::new(IntegrationTarget::Claude),
+            AgentSessionRef::id("two words").expect("session id"),
+        )
+        .expect("saved Claude session");
+        let terminal = app.state.terminal_mut(pane_id);
+        terminal
+            .ownership_mut()
+            .set_persisted_agent_session(session.clone());
+        terminal.plan_agent_resume(session.resume_plan());
+        let public_id = app.state.pane(pane_id).expect("pane").public_id();
+
+        let Err(EndpointError::Unavailable(message)) = app.start_restored_pane(public_id) else {
+            panic!("expected a launcher refusal");
+        };
+        assert!(message.contains("cannot use Claude launcher"));
+        assert!(message.ends_with("Manual resume: claude --resume 'two words'"));
+        assert!(app.pane_runtime(pane_id).is_none());
+        let terminal = app.state.terminal(pane_id).expect("waiting pane");
+        assert_eq!(terminal.agent_resume().waiting_agent(), Some(session.agent()));
+        assert_eq!(terminal.agent_resume().plan().expect("plan").key(), &session);
     }
 }

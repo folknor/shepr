@@ -73,7 +73,7 @@ impl UsageIo for SystemIo {
     }
 
     fn fetch(&self, request: Request) -> Outcome {
-        crate::transport::fetch(&request, &self.config.user_agent, self.config.fixture_port)
+        crate::transport::fetch(&request, self.config.fixture_port)
     }
 }
 
@@ -150,8 +150,6 @@ pub struct UsageConfig {
     pub fixture_port: Option<std::num::NonZeroU16>,
     /// Runs on a bounded reader, with the directory and saved login status.
     pub claude_login: ClaudeSelector,
-    /// The honest User-Agent sent with every request (`shepr/<version>`).
-    pub user_agent: String,
     /// Where remembered sources live; `None` remembers nothing across runs.
     pub registry: Option<PathBuf>,
 }

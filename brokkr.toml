@@ -310,16 +310,15 @@ message = "a new clippy seal escape; use the sanctioned alternative the seal's r
 # reaches no log file (a client-launched server daemon's stderr is only its
 # boot log, which a print after startup would fill). The CLI in
 # `src/` resets SIGPIPE before printing and is not held by this rule, nor is the
-# `shepr-daemon` executable's `main`, which reports its own boot failures, nor
-# the `shepr-palette-preview` development tool, whose output is the preview it
-# prints. The test-code excludes and `skip_after` spare tests;
+# `shepr-daemon` executable's `main`, which reports its own boot failures.
+# The test-code excludes and `skip_after` spare tests;
 # `check_skip_after_scopes.py` re-checks the production items under a file's
 # first `#[cfg(test)]`.
 [[textlint]]
 name = "library-crates-do-not-print"
 pattern = '\b(?:print|println|eprint|eprintln)!\s*[\(\[\{]'
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "crates/shepr-test-support/**", "crates/shepr-daemon/**", "crates/shepr-palette-preview/**", "crates/shepr-integration/src/bundle.rs"]
+exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "crates/shepr-test-support/**", "crates/shepr-daemon/**", "crates/shepr-integration/src/bundle.rs"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'
 region = "code"
 message = "a print macro panics on a closed pipe and reaches no log file; log through tracing, or return the text to the CLI to print"
@@ -328,7 +327,8 @@ message = "a print macro panics on a closed pipe and reaches no log file; log th
 # without a print macro: operator text belongs to the CLI in `src/`, and the
 # daemon's stderr reaches nobody once it is serving. The daemon's own `main`
 # is exempt: its startup errors are operator text, written without a panic on
-# a dead stderr. `io::stderr()`, `std::io::stderr()` and an
+# a dead stderr. The preview also writes its own CLI diagnostics fallibly.
+# `io::stderr()`, `std::io::stderr()` and an
 # imported bare `stderr()` all match; a `.stderr(..)` builder method does not.
 # A live stream relay (SSH prompts copied to the terminal while ssh runs, as
 # in `remote/process.rs`) is not operator text and carries the marker.
@@ -336,7 +336,7 @@ message = "a print macro panics on a closed pipe and reaches no log file; log th
 name = "library-crates-do-not-write-stderr"
 pattern = '(?:^|[^.\w])(?:(?:std::)?io::)?stderr\s*\(\s*\)'
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "crates/shepr-test-support/**", "crates/shepr-daemon/**"]
+exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "crates/shepr-test-support/**", "crates/shepr-daemon/**", "crates/shepr-palette-preview/src/main.rs"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'
 region = "code"
 allow_marker = "stderr-relay-ok"

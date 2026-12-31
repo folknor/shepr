@@ -59,7 +59,7 @@ pub enum MachineState {
     NeedsLogin,
     /// The window can ask OpenSSH to show an unknown key for verification.
     HostKey,
-    /// The machine answered and cannot be used until it is repaired there.
+    /// The diagnostic explains what needs repair here or on the machine.
     Unavailable,
 }
 
@@ -415,10 +415,12 @@ pub(in crate::shell) struct EndpointSnapshot {
 /// last snapshot for display, but cannot supply navigation or pane commands.
 #[derive(Clone, Debug)]
 pub(in crate::shell) enum EndpointState {
-    Connecting {
+    AwaitingConnection {
         last: Option<EndpointSnapshot>,
-        connected: bool,
-        generation: Option<ConnectionGeneration>,
+    },
+    AwaitingSnapshot {
+        last: Option<EndpointSnapshot>,
+        generation: ConnectionGeneration,
     },
     Online(EndpointSnapshot),
     Stale {
@@ -433,9 +435,10 @@ impl EndpointState {
     fn last(&self) -> Option<&EndpointSnapshot> {
         match self {
             Self::Online(snapshot) => Some(snapshot),
-            Self::Connecting { last, .. } | Self::Stale { last } | Self::Attention { last } => {
-                last.as_ref()
-            }
+            Self::AwaitingConnection { last }
+            | Self::AwaitingSnapshot { last, .. }
+            | Self::Stale { last }
+            | Self::Attention { last } => last.as_ref(),
         }
     }
 
@@ -449,7 +452,9 @@ impl EndpointState {
 
     pub(in crate::shell) fn status(&self) -> ClientEndpointStatus {
         match self {
-            Self::Connecting { .. } => ClientEndpointStatus::Connecting,
+            Self::AwaitingConnection { .. } | Self::AwaitingSnapshot { .. } => {
+                ClientEndpointStatus::Connecting
+            }
             Self::Online(_) => ClientEndpointStatus::Online,
             Self::Stale { .. } => ClientEndpointStatus::Reconnecting,
             Self::Attention { .. } => ClientEndpointStatus::Attention,
@@ -473,18 +478,12 @@ impl EndpointState {
         let last = Some(snapshot.clone());
         *self = match self {
             Self::Online(_) => Self::Online(snapshot),
-            Self::Connecting {
-                connected: true,
-                generation,
-                ..
-            } if *generation == Some(snapshot.generation) => Self::Online(snapshot),
-            Self::Connecting {
-                connected,
-                generation,
-                ..
-            } => Self::Connecting {
+            Self::AwaitingConnection { .. } => Self::AwaitingConnection { last },
+            Self::AwaitingSnapshot { generation, .. } if *generation == snapshot.generation => {
+                Self::Online(snapshot)
+            }
+            Self::AwaitingSnapshot { generation, .. } => Self::AwaitingSnapshot {
                 last,
-                connected: *connected,
                 generation: *generation,
             },
             Self::Stale { .. } => Self::Stale { last },
@@ -575,11 +574,7 @@ impl ClientShellState {
         for machine in machines {
             next.push(ClientShellEndpoint {
                 endpoint_id: ClientEndpointId::Ssh(machine.label.clone()),
-                state: EndpointState::Connecting {
-                    last: None,
-                    connected: false,
-                    generation: None,
-                },
+                state: EndpointState::AwaitingConnection { last: None },
                 agent_recency: HashMap::new(),
                 machine: MachineState::Connecting,
                 ssh_check: Some(shepr_remote::ssh_check_command(&machine.ssh)),
@@ -650,11 +645,7 @@ impl ClientShellState {
             .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
         {
             let last = endpoint.state.last().cloned();
-            endpoint.state = EndpointState::Connecting {
-                last,
-                connected: true,
-                generation: Some(generation),
-            };
+            endpoint.state = EndpointState::AwaitingSnapshot { last, generation };
             endpoint.machine = MachineState::Connecting;
         }
         self.clear_machine_diagnostic(endpoint_id);
@@ -978,11 +969,7 @@ pub(in crate::shell) fn endpoint_status_presentation(
 pub(in crate::shell) fn local_endpoint() -> ClientShellEndpoint {
     ClientShellEndpoint {
         endpoint_id: ClientEndpointId::Local,
-        state: EndpointState::Connecting {
-            last: None,
-            connected: false,
-            generation: None,
-        },
+        state: EndpointState::AwaitingConnection { last: None },
         agent_recency: HashMap::new(),
         machine: MachineState::Connecting,
         ssh_check: None,
@@ -1018,7 +1005,7 @@ impl ClientShellState {
             .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
             .and_then(|endpoint| {
                 endpoint.snapshot_generation().or(match &endpoint.state {
-                    EndpointState::Connecting { generation, .. } => *generation,
+                    EndpointState::AwaitingSnapshot { generation, .. } => Some(*generation),
                     _ => None,
                 })
             })
@@ -1026,13 +1013,7 @@ impl ClientShellState {
         if self.endpoints.iter().any(|endpoint| {
             &endpoint.endpoint_id == endpoint_id
                 && endpoint.endpoint_id.is_local()
-                && matches!(
-                    endpoint.state,
-                    EndpointState::Connecting {
-                        generation: None,
-                        ..
-                    }
-                )
+                && matches!(endpoint.state, EndpointState::AwaitingConnection { .. })
         }) {
             self.endpoint_connected(endpoint_id, generation);
         }
@@ -1303,10 +1284,12 @@ mod tests {
 
     #[test]
     fn a_reconnect_requires_its_own_generation_snapshot() {
-        let mut state = EndpointState::Connecting {
-            last: Some(snapshot(1)),
-            connected: true,
-            generation: Some(generation_at(2)),
+        let mut state = EndpointState::AwaitingConnection { last: None };
+        state.cache(snapshot(1));
+        assert!(state.stale());
+        state = EndpointState::AwaitingSnapshot {
+            last: state.last().cloned(),
+            generation: generation_at(2),
         };
         assert!(state.stale());
         state.cache(snapshot(1));

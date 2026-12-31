@@ -92,7 +92,7 @@ mod retained_surface;
 mod schedule;
 mod surface_interest;
 
-pub use bootstrap::{RunServerError, ServerReady, run_server};
+pub use bootstrap::{RunServerError, ServerReady, log_panics, run_server};
 use lifecycle::UnexpectedPhase;
 use lifecycle::{ShutdownLifecycle, ShutdownPhase};
 use schedule::WakeInputs;
@@ -715,7 +715,7 @@ impl HeadlessServer {
             );
         }
         if let Err(error) = final_save {
-            run_error.get_or_insert(RunServerError::Runtime(error));
+            run_error.get_or_insert(RunServerError::FinalSave(error));
         }
         // The production headless runtime is multi-threaded. Hand this worker
         // back to Tokio while the tracker waits on its condition variable, so
@@ -738,7 +738,7 @@ impl HeadlessServer {
         // The save and the teardown wait can each take seconds.
         self.refresh_app_clock();
         if let Err(error) = self.app.retire_session_writer_async().await {
-            run_error.get_or_insert(RunServerError::Runtime(error));
+            run_error.get_or_insert(RunServerError::WriterRetirement(error));
         }
         // A stop request's answer carries the final save result; the teardown
         // above has normally given it time to be written, and an exit under

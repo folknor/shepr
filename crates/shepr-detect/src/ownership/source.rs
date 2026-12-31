@@ -149,7 +149,10 @@ impl AgentProcessEvidence {
     }
 }
 
-// Only the current owner can report. Nothing here crosses a tenure boundary.
+// Nothing here crosses a tenure boundary. Only state can wait for a start.
+// A full-lifecycle start requires a present process and settles at admission,
+// so later process evidence cannot promote it. Diagnostics record the outcome
+// without having to predict which session a future start will select.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct HookHistory {
     pub(super) sequence: Option<HookSequence>,

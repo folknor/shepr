@@ -19,7 +19,7 @@ use shepr_platform::supervised::{
 };
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -234,15 +234,10 @@ fn cleanup_failed(error: &io::Error) {
 }
 
 fn read(file: &Path, limit: u64) -> io::Result<SecretBuffer> {
-    let mut buf = SecretBuffer(Vec::new());
-    shepr_platform::open_regular_file(file)?
-        .map_err(|_| io::ErrorKind::InvalidData)?
-        .take(limit + 1)
-        .read_to_end(&mut buf.0)?;
-    if buf.0.len() as u64 > limit {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(buf)
+    crate::reader::read_owned(file, limit).map_err(|reason| match reason {
+        crate::model::ReadFailure::Io(kind) => kind.into(),
+        _ => io::ErrorKind::InvalidData.into(),
+    })
 }
 
 pub struct Probe {

@@ -134,7 +134,7 @@ impl Sampler {
             .as_mut()
             .map_or_else(Gpu::default, nvml::Nvml::sample);
         if gpu.process_percent.is_none() || gpu.process_bytes.is_none() {
-            let drm = self.drm.sample(seconds);
+            let drm = self.drm.sample(now);
             gpu.process_percent = gpu.process_percent.or(drm.process_percent);
             gpu.process_bytes = gpu.process_bytes.or(drm.process_bytes);
         }

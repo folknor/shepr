@@ -59,7 +59,7 @@ pub(crate) const HANDSHAKE_FRAME_SIZE: usize = 64 * 1024;
 ///
 /// Keeping the request cap below the frame cap leaves room for the positional
 /// wire envelope while limiting client-controlled request buffers.
-pub const MAX_CLIENT_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_CLIENT_REQUEST_BYTES: usize = 1024 * 1024;
 /// Maximum text payload (bytes) the server accepts in one input message: the
 /// summed paste, committed text and generated key text of one
 /// `ClientShellPaneInput` batch.
@@ -182,12 +182,6 @@ pub const MAX_TRIGGERS: usize = 64;
 pub const MATCH_BYTES: usize = 8192;
 pub const MATCH_TOKENS: usize = 256;
 
-/// Minimum permitted width or height for a client-requested surface grid.
-///
-/// A surface used by the terminal renderer must be nonempty on each axis;
-/// empty terminal geometry is handled separately by render code.
-pub const MIN_SURFACE_DIMENSION: u16 = 1;
-
 /// Maximum hyperlinks carried by one pane surface.
 ///
 /// The cap allows many linked cells while independently bounding the
@@ -223,7 +217,7 @@ pub fn surface_grid_size(width: u16, height: u16) -> Option<usize> {
         .map(shepr_core::geometry::BoundedGridSize::cell_count)
 }
 
-/// Largest reported cell width or height in pixels.
+/// Client geometry tests use this alias. CellPx enforces the limit.
 ///
 /// The cap accepts unusually large display cells while rejecting geometry
 /// claims that would make pixel calculations unreasonable.

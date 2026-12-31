@@ -45,33 +45,6 @@ pub fn restore_host_kitty_keyboard_entry<W: Write>(writer: &mut W) -> io::Result
         .and_then(|()| writer.flush())
 }
 
-/// Selects the client's keyboard enhancement entry for shell input.
-///
-/// A first enable pushes without popping; later changes replace only the
-/// entry recorded in `active`.
-pub fn set_host_kitty_keyboard_report_all<W: Write>(
-    writer: &mut W,
-    active: &mut HostKeyboardState,
-    report_all_keys: bool,
-) -> io::Result<()> {
-    let mut flags = ime_compatible_keyboard_enhancement_flags();
-    if report_all_keys {
-        flags.insert(KittyKeyboardFlags::REPORT_ALL_KEYS);
-        flags.insert(KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT);
-    }
-    let modify_other_keys_level = active.modify_other_keys_level;
-    set_host_keyboard_protocol(writer, active, flags, modify_other_keys_level)
-}
-
-pub fn set_host_modify_other_keys<W: Write>(
-    writer: &mut W,
-    active: &mut HostKeyboardState,
-    level: ModifyOtherKeysLevel,
-) -> io::Result<()> {
-    let flags = active.kitty_flags.unwrap_or(KittyKeyboardFlags::NONE);
-    set_host_keyboard_protocol(writer, active, flags, level)
-}
-
 /// The modifyOtherKeys mode the host terminal wants, from `TMUX`,
 /// `TERM_PROGRAM` and `WEZTERM_PANE` read under the environment policy.
 ///
@@ -86,28 +59,29 @@ pub fn host_modify_other_keys_mode()
     use std::os::unix::ffi::OsStrExt;
 
     let term_program = read_os(EnvVar::TermProgram)?;
-    Ok(host_modify_other_keys_mode_for_env(
+    let (level, reason) = host_modify_other_keys_mode_for_env(
         read_present(EnvVar::Tmux)?,
         term_program.as_deref().map(OsStrExt::as_bytes),
         read_present(EnvVar::WeztermPane)?,
-    ))
+    );
+    tracing::debug!(reason, ?level, "resolved host modifyOtherKeys mode");
+    Ok(level)
 }
 
 fn host_modify_other_keys_mode_for_env(
     in_tmux: bool,
     term_program: Option<&[u8]>,
     wezterm_pane: bool,
-) -> Option<ModifyOtherKeysLevel> {
+) -> (Option<ModifyOtherKeysLevel>, &'static str) {
     if in_tmux {
-        return Some(ModifyOtherKeysLevel::All);
+        (Some(ModifyOtherKeysLevel::All), "TMUX")
+    } else if wezterm_pane {
+        (Some(ModifyOtherKeysLevel::ExceptWellDefined), "WEZTERM_PANE")
+    } else if term_program.is_some_and(|program| program.eq_ignore_ascii_case(b"wezterm")) {
+        (Some(ModifyOtherKeysLevel::ExceptWellDefined), "TERM_PROGRAM")
+    } else {
+        (None, "no match")
     }
-
-    if wezterm_pane || term_program.is_some_and(|program| program.eq_ignore_ascii_case(b"wezterm"))
-    {
-        return Some(ModifyOtherKeysLevel::ExceptWellDefined);
-    }
-
-    None
 }
 
 pub fn ime_compatible_keyboard_enhancement_flags() -> KittyKeyboardFlags {
@@ -117,65 +91,175 @@ pub fn ime_compatible_keyboard_enhancement_flags() -> KittyKeyboardFlags {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct HostKeyboardState {
-    kitty_flags: Option<KittyKeyboardFlags>,
+pub struct KeyboardModes {
+    kitty_flags: KittyKeyboardFlags,
     modify_other_keys_level: ModifyOtherKeysLevel,
 }
 
-impl HostKeyboardState {
-    pub fn has_kitty_keyboard_entry(&self) -> bool {
-        self.kitty_flags.is_some()
+impl KeyboardModes {
+    pub fn has_kitty_keyboard_entry(self) -> bool {
+        !self.kitty_flags.is_empty()
     }
 
-    pub fn modify_other_keys_active(&self) -> bool {
+    pub fn modify_other_keys_active(self) -> bool {
         self.modify_other_keys_level != ModifyOtherKeysLevel::Off
     }
 }
 
-pub fn set_host_keyboard_protocol<W: Write>(
-    writer: &mut W,
-    active: &mut HostKeyboardState,
-    next_flags: KittyKeyboardFlags,
-    next_modify_other_keys_level: ModifyOtherKeysLevel,
-) -> io::Result<()> {
-    let next_kitty_flags = (!next_flags.is_empty()).then_some(next_flags);
-    if active.kitty_flags == next_kitty_flags
-        && active.modify_other_keys_level == next_modify_other_keys_level
-    {
-        return Ok(());
+#[derive(Clone, Copy)]
+pub enum HostKeyboardUpdate {
+    EnhancementFlags(KittyKeyboardFlags),
+    ModifyOtherKeys(ModifyOtherKeysLevel),
+    ReportAll(bool),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PendingWrite {
+    #[default]
+    None,
+    CancelPrefix,
+    Flush,
+}
+
+/// The host writer is a direct file descriptor. A CSI changes ownership only
+/// when its final byte is accepted. Publish each such change before another
+/// fallible operation, including flush. This tracks accepted bytes, with no
+/// claim that the terminal received or understood them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HostKeyboardState {
+    written: KeyboardModes,
+    flushed: KeyboardModes,
+    pending: PendingWrite,
+}
+
+impl HostKeyboardState {
+    pub fn reports_all_keys(&self) -> bool {
+        // A completed pop invalidates the old input mode even when the
+        // replacement push is still blocked.
+        self.pending != PendingWrite::Flush
+            && self.written.kitty_flags == self.flushed.kitty_flags
+            && self
+                .flushed
+                .kitty_flags
+                .contains(KittyKeyboardFlags::REPORT_ALL_KEYS)
     }
 
-    // `active` is updated only after a successful flush, on purpose. A failed
-    // host write is fatal to the client, and the final restore is driven by the
-    // client's own restore mask (`HostModes` in shepr-client), which is raised
-    // before every keyboard write and never narrowed by a failed one, so it
-    // over-approximates what shepr owns. The worst case after a write that
-    // fails part way is one extra pop at restore, which could remove an entry
-    // the shell or an outer multiplexer pushed if the terminal is still alive;
-    // leaking a pushed entry into the shell would be the worse bias. A stale
-    // `active` is never read again.
-    if active.kitty_flags != next_kitty_flags {
-        if active.kitty_flags.is_some() {
-            writer.write_all(HOST_KITTY_KEYBOARD_POP_SEQUENCE)?;
+    /// Publish the restore obligation after each complete sequence. On
+    /// error, keep this state and apply the latest request on retry.
+    pub fn apply(
+        &mut self,
+        writer: &mut impl Write,
+        update: HostKeyboardUpdate,
+        publish: impl FnMut(KeyboardModes),
+    ) -> io::Result<()> {
+        let mut next = self.written;
+        match update {
+            HostKeyboardUpdate::EnhancementFlags(flags) => next.kitty_flags = flags,
+            HostKeyboardUpdate::ModifyOtherKeys(level) => next.modify_other_keys_level = level,
+            HostKeyboardUpdate::ReportAll(enabled) => {
+                // A completed pop can leave a gap before the replacement push.
+                // Even a reversal must reinstall the base entry in that gap.
+                if enabled
+                    || self.written.has_kitty_keyboard_entry()
+                    || self.flushed.has_kitty_keyboard_entry()
+                {
+                    next.kitty_flags = ime_compatible_keyboard_enhancement_flags();
+                    if enabled {
+                        next.kitty_flags.insert(KittyKeyboardFlags::REPORT_ALL_KEYS);
+                        next.kitty_flags.insert(KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT);
+                    }
+                }
+            }
         }
-        if !next_flags.is_empty() {
-            write!(writer, "{}", shepr_term::seq::KittyPush(next_flags.bits()))?;
+        self.transition(writer, next, publish)
+    }
+
+    fn transition(
+        &mut self,
+        writer: &mut impl Write,
+        next: KeyboardModes,
+        mut publish: impl FnMut(KeyboardModes),
+    ) -> io::Result<()> {
+        if self.pending == PendingWrite::Flush {
+            self.flush(writer)?;
         }
+        // Other terminal traffic (including mouse retries) can intervene.
+        // Never resume a CSI suffix. CAN cancels even a lone ESC when the
+        // request reverses and there would otherwise be no new sequence.
+        if self.pending == PendingWrite::CancelPrefix {
+            writer.write_all(b"\x18")?;
+            self.pending = PendingWrite::None;
+        } else if self.written == next {
+            return Ok(());
+        }
+        if self.written.kitty_flags != next.kitty_flags {
+            if self.written.has_kitty_keyboard_entry() {
+                self.sequence(writer, HOST_KITTY_KEYBOARD_POP_SEQUENCE)?;
+                self.written.kitty_flags = KittyKeyboardFlags::NONE;
+                publish(self.written);
+            }
+            if next.has_kitty_keyboard_entry() {
+                let push = shepr_term::seq::KittyPush(next.kitty_flags.bits()).to_string();
+                self.sequence(writer, push.as_bytes())?;
+                self.written.kitty_flags = next.kitty_flags;
+                publish(self.written);
+            }
+        }
+        if self.written.modify_other_keys_level != next.modify_other_keys_level {
+            self.sequence(writer, next.modify_other_keys_level.set_sequence())?;
+            self.written.modify_other_keys_level = next.modify_other_keys_level;
+            publish(self.written);
+        }
+        self.flush(writer)
     }
-    if active.modify_other_keys_level != next_modify_other_keys_level {
-        writer.write_all(next_modify_other_keys_level.set_sequence())?;
+
+    fn flush(&mut self, writer: &mut impl Write) -> io::Result<()> {
+        self.pending = PendingWrite::Flush;
+        writer.flush()?;
+        self.pending = PendingWrite::None;
+        self.flushed = self.written;
+        Ok(())
     }
-    writer.flush()?;
-    *active = HostKeyboardState {
-        kitty_flags: next_kitty_flags,
-        modify_other_keys_level: next_modify_other_keys_level,
-    };
-    Ok(())
+
+    fn sequence(&mut self, writer: &mut impl Write, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match writer.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => {
+                    bytes = &bytes[count..];
+                    self.pending = if bytes.is_empty() {
+                        PendingWrite::None
+                    } else {
+                        PendingWrite::CancelPrefix
+                    };
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn set_host_keyboard_protocol(
+        writer: &mut impl Write,
+        active: &mut HostKeyboardState,
+        kitty_flags: KittyKeyboardFlags,
+        modify_other_keys_level: ModifyOtherKeysLevel,
+    ) -> io::Result<()> {
+        active.transition(
+            writer,
+            KeyboardModes {
+                kitty_flags,
+                modify_other_keys_level,
+            },
+            |_| {},
+        )
+    }
 
     #[test]
     fn keyboard_enhancement_flags_stay_ime_compatible() {
@@ -191,12 +275,40 @@ mod tests {
         let mut output = Vec::new();
         let mut active = HostKeyboardState::default();
 
-        set_host_kitty_keyboard_report_all(&mut output, &mut active, true)
+        active
+            .apply(&mut output, HostKeyboardUpdate::ReportAll(true), |_| {})
             .expect("test precondition");
-        set_host_kitty_keyboard_report_all(&mut output, &mut active, false)
+        active
+            .apply(&mut output, HostKeyboardUpdate::ReportAll(false), |_| {})
             .expect("test precondition");
 
         assert_eq!(output, b"\x1b[>31u\x1b[<1u\x1b[>7u");
+    }
+
+    #[test]
+    fn a_popped_report_all_entry_stops_reporting_and_can_be_reinstated() {
+        let mut active = HostKeyboardState::default();
+        let mut output = Vec::new();
+        active
+            .apply(&mut output, HostKeyboardUpdate::ReportAll(true), |_| {})
+            .expect("push");
+        let mut pop = [0; HOST_KITTY_KEYBOARD_POP_SEQUENCE.len()];
+        active
+            .apply(
+                &mut pop.as_mut_slice(),
+                HostKeyboardUpdate::ReportAll(false),
+                |_| {},
+            )
+            .expect_err("no room for the replacement");
+        assert_eq!(pop.as_slice(), HOST_KITTY_KEYBOARD_POP_SEQUENCE);
+        assert!(!active.reports_all_keys());
+
+        output.clear();
+        active
+            .apply(&mut output, HostKeyboardUpdate::ReportAll(true), |_| {})
+            .expect("reversed request");
+        assert_eq!(output, b"\x1b[>31u");
+        assert!(active.reports_all_keys());
     }
 
     #[test]
@@ -296,7 +408,7 @@ mod tests {
     fn modify_other_keys_mode_is_enabled_for_tmux() {
         assert_eq!(
             host_modify_other_keys_mode_for_env(true, Some(&b"WezTerm"[..]), true),
-            Some(ModifyOtherKeysLevel::All)
+            (Some(ModifyOtherKeysLevel::All), "TMUX")
         );
     }
 
@@ -304,11 +416,11 @@ mod tests {
     fn modify_other_keys_mode_is_enabled_for_wezterm_hosts() {
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, Some(&b"WezTerm"[..]), false),
-            Some(ModifyOtherKeysLevel::ExceptWellDefined)
+            (Some(ModifyOtherKeysLevel::ExceptWellDefined), "TERM_PROGRAM")
         );
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, None, true),
-            Some(ModifyOtherKeysLevel::ExceptWellDefined)
+            (Some(ModifyOtherKeysLevel::ExceptWellDefined), "WEZTERM_PANE")
         );
     }
 
@@ -316,11 +428,11 @@ mod tests {
     fn modify_other_keys_mode_is_not_enabled_for_unknown_hosts() {
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, Some(&b"ghostty"[..]), false),
-            None
+            (None, "no match")
         );
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, None, false),
-            None
+            (None, "no match")
         );
     }
 
@@ -328,11 +440,11 @@ mod tests {
     fn unknown_or_malformed_terminal_names_do_not_enable_modify_other_keys() {
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, Some(&b" WezTerm"[..]), false),
-            None
+            (None, "no match")
         );
         assert_eq!(
             host_modify_other_keys_mode_for_env(false, Some(&b"WezTerm\xff"[..]), false),
-            None
+            (None, "no match")
         );
     }
 

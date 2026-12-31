@@ -149,7 +149,8 @@ impl App {
     ///
     /// The one log line for the failure: `detail` carries the cause a caller
     /// observed (a send or launch-status error), so the caller does not log it
-    /// again.
+    /// again. The saved plan describes manual recovery. Its executable can
+    /// differ from the launcher chosen for dispatch, so do not log it as such.
     fn fail_agent_resume(
         &mut self,
         pane_id: PaneId,

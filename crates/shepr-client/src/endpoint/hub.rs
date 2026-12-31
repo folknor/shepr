@@ -246,52 +246,12 @@ impl EndpointHub {
         event: EndpointSupervisorEvent,
         now: Instant,
     ) -> Vec<HubEffect> {
-        match event {
-            EndpointSupervisorEvent::Status {
-                endpoint_id,
-                generation,
-                failure,
-                connector,
-            } => {
-                self.supervisors
-                    .return_connector(&endpoint_id, generation, connector);
-                self.attempt_failed(shell, &endpoint_id, generation, &failure, now)
-            }
-            EndpointSupervisorEvent::Watched {
-                endpoint_id,
-                generation,
-                result,
-                connector,
-            } => {
-                self.supervisors
-                    .return_connector(&endpoint_id, generation, connector);
-                match result {
-                    Ok(end) => {
-                        self.supervisors
-                            .watch_ended(&endpoint_id, generation, end, now);
-                        Vec::new()
-                    }
-                    Err(failure) => {
-                        self.attempt_failed(shell, &endpoint_id, generation, &failure, now)
-                    }
-                }
-            }
-            EndpointSupervisorEvent::Connected {
-                endpoint_id,
-                generation,
-                connection,
-                connector,
-            } => {
-                self.supervisors
-                    .return_connector(&endpoint_id, generation, connector);
-                if !self.supervisors.record_status(
-                    &endpoint_id,
-                    generation,
-                    ClientEndpointStatus::Online,
-                    now,
-                ) {
-                    return Vec::new();
-                }
+        let endpoint_id = event.endpoint_id.clone();
+        let generation = event.generation;
+        match self.supervisors.complete(event, now) {
+            None | Some(Ok(super::AttemptEnd::Watched(_))) => Vec::new(),
+            Some(Err(failure)) => self.attempt_failed(shell, &endpoint_id, generation, &failure),
+            Some(Ok(super::AttemptEnd::Connected(connection))) => {
                 shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Connected, endpoint = %endpoint_id, %generation, "endpoint connected");
                 self.lose_requests(|r| {
                     r.target.endpoint == endpoint_id && r.target.generation != generation
@@ -322,14 +282,8 @@ impl EndpointHub {
         endpoint_id: &ClientEndpointId,
         generation: ConnectionGeneration,
         failure: &shepr_launch::EndpointFailure,
-        now: Instant,
     ) -> Vec<HubEffect> {
-        let Some(status) = self
-            .supervisors
-            .record_failure(endpoint_id, generation, failure, now)
-        else {
-            return Vec::new();
-        };
+        let status = EndpointFailureStatus::after_failure(failure);
         if status == EndpointFailureStatus::Attention {
             shepr_platform::structured_log!(WARN, event = endpoint.attempt, outcome = NeedsAttention, endpoint = %endpoint_id, %generation, error = %failure, "endpoint needs attention");
         } else {
@@ -1590,22 +1544,27 @@ mod tests {
         shell.set_machines(std::slice::from_ref(&machine));
         // The launch attempt is the supervisor's first generation after Local's.
         let attempt = test_generation(2);
-        hub.supervisors.mark_in_flight(&id, attempt, now);
-        hub.supervisor_event(
-            &mut shell,
-            EndpointSupervisorEvent::Status {
-                endpoint_id: id.clone(),
-                generation: attempt,
-                failure: shepr_launch::EndpointFailure::no_server("no server"),
-                connector: None,
-            },
+        let event = hub.supervisors.failed_attempt(
+            &id,
+            attempt,
             now,
+            shepr_launch::EndpointFailure::no_server("no server"),
         );
+        hub.supervisor_event(&mut shell, event, now);
         assert_eq!(
             shell.machine_state(&id),
             Some(shell::MachineState::NotRunning)
         );
 
+        // The watch is already running when the operator asks to connect.
+        let now = hub.supervisors.next_retry_deadline().expect("watch scheduled");
+        let attempt = test_generation(3);
+        let event = hub.supervisors.failed_attempt(
+            &id,
+            attempt,
+            now,
+            shepr_launch::EndpointFailure::no_server("no server"),
+        );
         hub.dispatch(
             &mut shell,
             vec![shell::ClientShellAction::ConnectMachine(id.clone())],
@@ -1615,18 +1574,7 @@ mod tests {
             shell.machine_state(&id),
             Some(shell::MachineState::Starting)
         );
-        let attempt = test_generation(3);
-        hub.supervisors.mark_in_flight(&id, attempt, now);
-        hub.supervisor_event(
-            &mut shell,
-            EndpointSupervisorEvent::Status {
-                endpoint_id: id.clone(),
-                generation: attempt,
-                failure: shepr_launch::EndpointFailure::no_server("no server"),
-                connector: None,
-            },
-            now,
-        );
+        hub.supervisor_event(&mut shell, event, now);
         assert_eq!(
             shell.machine_state(&id),
             Some(shell::MachineState::Starting)

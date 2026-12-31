@@ -141,8 +141,8 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
     let fleet = super::fleet::load(paths)?;
     let remote = shepr_remote::fleet::on_every_machine(&fleet.machines, |machine| {
         match shepr_remote::fleet::stop_machine(paths, machine) {
-            Ok(outcome) => HostStop::Done(outcome),
-            Err(error) => HostStop::Failed(super::fleet::failure_label(&error)),
+            Ok((outcome, notice)) => (HostStop::Done(outcome), notice),
+            Err(error) => (HostStop::Failed(super::fleet::failure_label(&error)), None),
         }
     });
 
@@ -158,7 +158,7 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
         .machines
         .iter()
         .zip(&remote)
-        .map(|(machine, stop)| (machine.label.to_string(), stop.label()))
+        .map(|(machine, (stop, _))| (machine.label.to_string(), stop.label()))
         .collect::<Vec<_>>();
     // A stdout that cannot take the rows does not cancel the local stop the
     // operator asked for; the write error is returned once it has run.
@@ -167,6 +167,12 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
         label_width,
     ));
 
+    let remote_notices = fleet.machines.iter().zip(&remote).try_for_each(|(machine, (_, notice))| {
+        if let Some(notice) = notice {
+            write_notice(std::io::stderr().lock(), machine.label.as_str(), notice)?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
     let (local, notice) = with_notice(paths, std::io::stderr().lock(), || local_stop(paths));
     remote_written?;
     let local_row = [(local_label, local.label())];
@@ -177,12 +183,21 @@ fn stop_everywhere(paths: &shepr_paths::AppPaths) -> super::CliResult<i32> {
 
     let clean = remote
         .iter()
+        .map(|(stop, _)| stop)
         .chain(std::iter::once(&local))
         .all(HostStop::completed_cleanly);
     if clean {
+        remote_notices.map_err(super::CliError::Io)?;
         notice?;
     }
     Ok(i32::from(!clean))
+}
+
+fn write_notice(mut output: impl Write, label: &str, notice: &shepr_launch::RemoteText) -> std::io::Result<()> {
+    for line in notice.to_string().lines() {
+        writeln!(output, "{label}: {line}")?;
+    }
+    Ok(())
 }
 
 fn write_rows(rows: &str) -> super::CliResult<()> {
@@ -219,6 +234,14 @@ fn local_stop_error(error: ServerStopError) -> HostStop {
 mod tests {
     use super::*;
     use shepr_test_fixtures::*;
+
+    #[test]
+    fn every_remote_notice_line_names_its_machine() {
+        let mut output = Vec::new();
+        let notice = shepr_launch::RemoteText::from_untrusted("first\nsecond");
+        write_notice(&mut output, "gpu", &notice).expect("write notice");
+        assert_eq!(output, b"gpu: first\ngpu: second\n");
+    }
 
     #[test]
     fn uncertain_deploy_and_broken_warning_still_run_stop() {

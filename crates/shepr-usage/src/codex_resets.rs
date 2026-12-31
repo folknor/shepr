@@ -11,7 +11,6 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant, SystemTime},
 };
-use straumr_http::{Request, SchemePolicy};
 
 const STATUS: &str = "https://codex-resets.com/api/v1/status";
 
@@ -122,17 +121,9 @@ impl Failure {
 type Reply = Result<Cache, Failure>;
 
 fn fetch(port: Option<NonZeroU16>, cache: Cache) -> Reply {
-    let local;
-    let (url, policy) = if let Some(port) = port {
-        local = format!("http://127.0.0.1:{port}/{STATUS}");
-        (local.as_str(), SchemePolicy::HttpsOrLoopback)
-    } else {
-        (STATUS, SchemePolicy::HttpsOnly)
-    };
-    let mut get = Request::get(url)
-        .and_then(|r| r.header("User-Agent", concat!("shepr/", env!("CARGO_PKG_VERSION"))))
+    let (url, policy) = transport::target(STATUS, port);
+    let mut get = transport::anonymous(&url)
         .and_then(|r| r.header("Accept", "application/json"))
-        .and_then(|r| r.header("Accept-Encoding", "identity"))
         .map_err(|_| Failure::new(FailureKind::Build))?;
     if let Some(tag) = &cache.etag {
         get = get
@@ -168,6 +159,9 @@ fn fetch(port: Option<NonZeroU16>, cache: Cache) -> Reply {
             schedule: cache.schedule,
         }),
         200 => {
+            if !transport::identity_encoded(&response) {
+                return Err(Failure::new(FailureKind::Body));
+            }
             let body = response
                 .bytes()
                 .map_err(|_| Failure::new(FailureKind::Body))?;
@@ -430,6 +424,7 @@ mod tests {
                 ),
                 ("304 Not Modified", "ETag: \"v2\"", ""),
                 ("429 Too Many Requests", "Retry-After: 900", ""),
+                ("200 OK", "Content-Encoding: gzip", body.as_str()),
             ]
             .into_iter()
             .enumerate()
@@ -444,6 +439,9 @@ mod tests {
                     .take_while(|line| !line.is_empty())
                     .collect();
                 assert!(request[0].starts_with("get /https://codex-resets.com/api/v1/status "));
+                let agent = format!("user-agent: {}", transport::USER_AGENT.to_ascii_lowercase());
+                assert!(request.contains(&agent));
+                assert!(request.iter().any(|line| line == "accept-encoding: identity"));
                 for header in ["authorization:", "cookie:", "chatgpt-account-id:"] {
                     assert!(!request.iter().any(|line| line.starts_with(header)));
                 }
@@ -451,7 +449,7 @@ mod tests {
                     request
                         .iter()
                         .any(|line| line == &format!("if-none-match: \"v{i}\"")),
-                    i > 0
+                    i == 1 || i == 2
                 );
                 write!(socket, "HTTP/1.1 {code}\r\n{headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}", data.len()).expect("reply");
             }
@@ -470,6 +468,10 @@ mod tests {
             assert_eq!(tracker.poll(now, true).is_some(), i < 2);
             assert!(!tracker.pending());
         }
+        assert!(matches!(
+            fetch(Some(port), Cache::default()),
+            Err(Failure { kind: FailureKind::Body, .. })
+        ));
         mock.join().expect("mock server");
     }
 

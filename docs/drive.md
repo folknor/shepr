@@ -407,6 +407,9 @@ Master requests a read-only survey, then always asks before a real deploy.
 With `master_approve_all` it also asks before the survey and read requests.
 The approval covers one run, including another check of the published
 commit, local tree and survey. A changed plan needs a new decision.
+Master refuses incomplete or invalid UTF-8 survey output, unfamiliar diagnostics
+and warnings it cannot describe on the card. A change can affect private
+script details even when the listed steps look the same.
 Conflicts, a missing checkout or an unrecognized tool can stop the request
 before approval. Correct the problem and give a fresh order.
 

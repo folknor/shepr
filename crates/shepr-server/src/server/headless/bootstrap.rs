@@ -19,6 +19,8 @@ pub enum RunServerError {
     PaneLaunch(io::Error),
     Socket(io::Error),
     Runtime(io::Error),
+    FinalSave(io::Error),
+    WriterRetirement(io::Error),
     Lease(io::Error),
     Logging(io::Error),
     /// The termination signal handler could not be installed, so the loop
@@ -42,13 +44,15 @@ impl std::fmt::Display for RunServerError {
                 "another server holds the data directory {}",
                 directory.display()
             ),
-            Self::SessionTarget(error)
-            | Self::PaneLaunch(error)
-            | Self::Socket(error)
-            | Self::Runtime(error)
-            | Self::Lease(error)
-            | Self::Logging(error)
-            | Self::SignalInstall(error) => error.fmt(f),
+            Self::SessionTarget(error) => write!(f, "checking session target: {error}"),
+            Self::PaneLaunch(error) => write!(f, "initializing pane launches: {error}"),
+            Self::Socket(error) => write!(f, "binding server socket: {error}"),
+            Self::Runtime(error) => write!(f, "building server runtime: {error}"),
+            Self::FinalSave(error) => write!(f, "saving final session: {error}"),
+            Self::WriterRetirement(error) => write!(f, "retiring session writer: {error}"),
+            Self::Lease(error) => write!(f, "acquiring data directory lease: {error}"),
+            Self::Logging(error) => write!(f, "initializing server logging: {error}"),
+            Self::SignalInstall(error) => write!(f, "installing signal handlers: {error}"),
             Self::Shutdown(error) => error.fmt(f),
         }
     }
@@ -60,6 +64,8 @@ impl std::error::Error for RunServerError {
             Self::SessionTarget(error)
             | Self::PaneLaunch(error)
             | Self::Socket(error)
+            | Self::FinalSave(error)
+            | Self::WriterRetirement(error)
             | Self::Runtime(error)
             | Self::Lease(error)
             | Self::Logging(error)
@@ -278,19 +284,13 @@ fn start_server(
     })
 }
 
-/// Starts this server process's file logging at `server_log` and, when the
-/// log file opened, routes panics to it. A log file that cannot be opened
+/// Starts file logging. A log file that cannot be opened
 /// does not stop the server; the ready notice says so instead of naming a log
 /// that is not being written.
 fn start_file_logging(
     server_log: &std::path::Path,
 ) -> Result<shepr_platform::logging::FileLoggingOutcome, RunServerError> {
-    let file_logging =
-        shepr_platform::logging::init_file_logging(server_log).map_err(RunServerError::Logging)?;
-    if file_logging.unavailable.is_none() {
-        log_panics();
-    }
-    Ok(file_logging)
+    shepr_platform::logging::init_file_logging(server_log).map_err(RunServerError::Logging)
 }
 
 /// The boot identity of a server lifetime starting at `wall_now` in this
@@ -306,22 +306,25 @@ fn mint_boot_id(wall_now: std::time::SystemTime) -> shepr_protocol::BootId {
     shepr_protocol::BootId::from_process_clock(std::process::id(), since_epoch)
 }
 
-/// Makes every panic reach the server log through `tracing`, then runs the
-/// previous hook (the default one prints to stderr). A client-spawned server
-/// points its stderr at `/dev/null` once it is ready, so the log is the only
-/// place a later panic is recorded.
-fn log_panics() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
+/// Install before startup so even a failed logger leaves a safe stderr report.
+/// Payloads, thread names and previous hooks can expose arbitrary user text.
+/// Thread IDs and compiler locations identify the failure without that text.
+pub fn log_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write as _;
+        let thread = std::thread::current().id();
+        let location = info.location().map_or_else(
+            || "unknown".to_owned(),
+            |site| format!("{:.160}:{}:{}", site.file(), site.line(), site.column()),
+        );
+        writeln!(std::io::stderr(), "server panic on {thread:?} at {location}").ok();
         shepr_platform::structured_log!(
             ERROR,
             event = server.panic,
             outcome = Panicked,
-            thread = thread.name().unwrap_or("<unnamed>"),
-            "{info}"
+            thread = ?thread,
+            "server panic at {location}"
         );
-        previous(info);
     }));
 }
 
@@ -429,6 +432,46 @@ fn lease_error(error: shepr_platform::LeaseAcquireError) -> RunServerError {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn same_cause_keeps_its_stage() {
+        for (error, stage) in [
+            (RunServerError::Runtime(io::Error::other("busy")), "building server runtime"),
+            (RunServerError::FinalSave(io::Error::other("busy")), "saving final session"),
+            (RunServerError::WriterRetirement(io::Error::other("busy")), "retiring session writer"),
+        ] {
+            assert_eq!(error.to_string(), format!("{stage}: busy"));
+        }
+    }
+
+    #[test]
+    fn panic_report_omits_private_text() {
+        let output = shepr_test_support::command_in_scratch(
+            shepr_platform::launch_executable().expect("test executable"),
+            "panic-report",
+        )
+        .args(["--exact", "server::headless::bootstrap::startup_tests::panic_child", "--ignored", "--nocapture"])
+        .output()
+        .expect("run panic child");
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("server panic on"));
+        assert!(stderr.contains("bootstrap.rs"));
+        assert!(!stderr.contains("private-payload"));
+        assert!(!stderr.contains("private-name"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-payload"));
+    }
+
+    #[test]
+    #[ignore = "installs a process-wide panic hook in a child"]
+    fn panic_child() {
+        log_panics();
+        let child = std::thread::Builder::new()
+            .name("private-name".into())
+            .spawn(|| panic!("{}", "private-payload".repeat(4096)))
+            .expect("spawn");
+        assert!(child.join().is_err());
+    }
 
     #[test]
     fn only_release_servers_install_shared_agent_integrations() {

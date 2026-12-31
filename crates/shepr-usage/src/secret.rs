@@ -1,39 +1,29 @@
 //! A credential value confined to the usage subsystem.
 
-/// Bytes of a token or key. It has no `Display`, its `Debug` prints only its
-/// length, and its bytes are overwritten when it is dropped, so it cannot leak
-/// through a log line, an error message or a snapshot.
+/// Wipe only the live bytes in this allocation at drop. Earlier allocations
+/// released by growth and copies made by parsers are outside this guarantee.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Secret(Vec<u8>);
+pub(crate) struct SecretBuffer(pub(crate) Vec<u8>);
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Secret(SecretBuffer);
 
 impl Secret {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+        Self(SecretBuffer(bytes))
     }
 
     pub(crate) fn expose(&self) -> &[u8] {
-        &self.0
+        let SecretBuffer(bytes) = &self.0;
+        bytes
     }
 }
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Secret({} bytes)", self.0.len())
+        write!(formatter, "Secret({} bytes)", self.expose().len())
     }
 }
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        // Volatile writes the optimizer cannot drop as dead stores.
-        for byte in &mut self.0 {
-            // SAFETY: `byte` is a valid, exclusive reference into the buffer.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
-    }
-}
-
-/// A raw credential file, wiped on drop like [`Secret`].
-pub(crate) struct SecretBuffer(pub(crate) Vec<u8>);
 
 impl Drop for SecretBuffer {
     fn drop(&mut self) {

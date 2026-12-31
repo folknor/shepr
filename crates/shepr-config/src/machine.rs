@@ -7,6 +7,7 @@ use crate::limits::MAX_SSH_TARGET_BYTES;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SshTargetError {
     Empty,
+    Padded,
     StartsWithDash,
     ControlCharacters,
     TooLong,
@@ -17,6 +18,7 @@ impl fmt::Display for SshTargetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => formatter.write_str("SSH target must not be empty"),
+            Self::Padded => formatter.write_str("SSH target must not have surrounding whitespace"),
             Self::StartsWithDash => formatter.write_str("SSH target must not start with '-'"),
             Self::ControlCharacters => {
                 formatter.write_str("SSH target must not contain control characters")
@@ -42,8 +44,11 @@ pub struct SshTarget(String);
 impl SshTarget {
     pub fn parse(value: impl Into<String>) -> Result<Self, SshTargetError> {
         let value = value.into();
-        if value.is_empty() {
+        if value.trim().is_empty() {
             return Err(SshTargetError::Empty);
+        }
+        if value.trim() != value {
+            return Err(SshTargetError::Padded);
         }
         if value.starts_with('-') {
             return Err(SshTargetError::StartsWithDash);
@@ -198,8 +203,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssh_destinations_preserve_aliases_and_check_userinfo_before_the_last_at() {
+        for target in ["my alias", "ssh://user@host:22", "ssh://[::1]:22"] {
+            assert_eq!(SshTarget::parse(target).expect("target").as_str(), target);
+        }
+        assert_eq!(
+            SshTarget::parse("ssh://host:22/x@y"),
+            Err(SshTargetError::PasswordInAuthority)
+        );
+    }
+
+    #[test]
     fn ssh_target_rejects_unsafe_or_unsupported_values() {
-        assert_eq!(SshTarget::parse(""), Err(SshTargetError::Empty));
+        for target in ["", "   ", "\u{a0}"] {
+            assert_eq!(SshTarget::parse(target), Err(SshTargetError::Empty));
+        }
+        for target in [" host", "host ", "ssh://host:22\u{2003}"] {
+            assert_eq!(SshTarget::parse(target), Err(SshTargetError::Padded));
+        }
         assert_eq!(
             SshTarget::parse("-oProxyCommand=x"),
             Err(SshTargetError::StartsWithDash)

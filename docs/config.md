@@ -99,7 +99,9 @@ sample once. Add `--window PID` to select one of several windows.
 - CPU uses 100% per core. RSS is resident memory. Server always means the
   local server. The layout helper exits after each evaluation.
 - GPU and VRAM each identify the window or the whole card. Nvidia uses
-  the installed NVML library when available. DRM reports the busiest
+  the installed NVML library when the adapter name matches exactly one
+  card. DRM requires a single PCI device across the window process's
+  DRM descriptors with client IDs. It reports the busiest
   engine class and resident video memory when exposed by the driver.
   Missing figures show as unavailable or n/a.
 - While enabled, one background thread samples about once a second.
@@ -653,9 +655,12 @@ Rules:
   whitespace. Inner spaces and non-ASCII characters are fine.
 - Labels must be unique ignoring ASCII case (`Build` and `build` count as
   duplicates).
-- An ssh target must not be empty, start with `-`, contain control
+- An ssh target must not be blank, have surrounding whitespace, start with `-`, contain control
   characters, include a password (`user:password@host`), or be longer than
-  1024 bytes.
+  1024 bytes. Use `ssh://[user@]host[:port]` for URLs. Paths are unsupported.
+  shepr treats any colon before the last `@` after removing `ssh://` as a
+  password separator, so it rejects `ssh://host:22/x@y`. It passes the
+  destination as one argument to ssh, preserving internal spaces in aliases.
 - Any other field in an entry is an unknown key.
 
 shepr runs ssh through a generated config that includes your `~/.ssh/config`
@@ -685,7 +690,7 @@ workspaces or agents are listed:
 | Restart | The machine's server is another shepr build. Choosing it asks first: restarting ends every pane process on that machine, and the saved layout is restored with fresh shells and a choice for each agent. |
 | Offline | The machine did not answer. The badge before its name shows why; the client keeps trying. |
 | Log in | SSH refused the client. The client does not retry by itself, because repeated refused logins can get your address banned by the machine. Fix access (ssh to the machine yourself to check), then choose the entry to try again, or run `shepr` again to be prompted. |
-| Unavailable | The machine answered but cannot be used until it is fixed there. The badge before its name shows why. |
+| Unavailable | The badge before the name shows what needs repair. If the connection worker stopped unexpectedly, relaunch the client to reconnect to this machine. |
 
 Choose an entry with a click, or in navigate mode (`prefix+w`) by moving onto
 it and pressing Enter. In the expanded sidebar the badge before the name
@@ -797,6 +802,13 @@ Master uses Claude Code on speilegg. Drive starts and restored
 Claude panes use the server on the target host. Each looks for `claude`
 on the absolute entries of PATH, then in `~/.local/bin`. A command you type
 yourself in a shell still uses that shell's setup.
+
+The server checks its own launcher at startup. If it is missing, cannot
+execute or has a non-UTF-8 path or control characters in its path, Drive
+and restore refuse to start Claude. Restore keeps the pane waiting and
+reports the manual resume command. Restart the server after fixing the
+install. The launcher also refuses an invalid HOME, such as a relative
+path.
 
 If you already use hrafnar's global `claude_token_command`, there is nothing
 to add to either shepr file. On each host shepr reads

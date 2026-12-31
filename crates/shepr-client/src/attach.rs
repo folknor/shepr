@@ -236,25 +236,17 @@ impl Prepared {
             // A connection or a failed handshake or setup occupies the first generation, and
             // a failure is recorded as its outcome so the retry follows the normal backoff. An
             // unreached socket used no generation, so the supervisor attempts at once.
-            let generation = match &local_launch_state {
-                LocalLaunchState::Attached | LocalLaunchState::Failed(_) => Some(local_generation),
+            let outcome = match &local_launch_state {
+                LocalLaunchState::Attached => Some(Ok(local_generation)),
+                LocalLaunchState::Failed(failure) => Some(Err(failure)),
                 LocalLaunchState::Unreached => None,
             };
             supervisors.add_local(
                 paths.server_address().socket().to_path_buf(),
                 Arc::clone(&local_mismatch_guidance),
-                generation,
+                outcome,
                 launch_now,
             );
-            if let LocalLaunchState::Failed(failure) = &local_launch_state {
-                let status = endpoint::EndpointFailureStatus::after_failure(failure);
-                supervisors.record_status(
-                    &endpoint::ClientEndpointId::Local,
-                    local_generation,
-                    status.into(),
-                    launch_now,
-                );
-            }
         }
         match &local_launch_state {
             LocalLaunchState::Failed(failure) => {

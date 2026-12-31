@@ -23,7 +23,7 @@ const FIVE_HOURS: Duration = Duration::from_secs(5 * 60 * 60);
 const SEVEN_DAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The identity and plan `/profile` reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Profile {
     pub(crate) account_uuid: Option<String>,
     pub(crate) organization_uuid: Option<String>,
@@ -242,3 +242,5 @@ mod tests {
         assert_eq!(profile.plan.tier.as_deref(), Some("default_claude_max_5x"));
     }
 }
+
+private_debug!(Profile);

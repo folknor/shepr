@@ -98,7 +98,8 @@ The owner provisions speilegg, networking and access. Installing the
 five binaries leaves the web service disabled on undeclared hosts.
 Keep `~/.config/shepr-web/deploy.toml` local to speilegg, outside
 cowbell's synced files. The path is relative to HOME even when the
-model and client config directories use XDG settings.
+model and client config directories use XDG settings. The declaration must
+be a regular UTF-8 file of at most 16 KiB. Symlinks are refused.
 
 Example values for the owner to replace:
 

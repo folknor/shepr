@@ -301,6 +301,12 @@ struct Polarity {
     dark: bool,
 }
 
+/// Whether palette derivation treats the background as dark. Without a
+/// foreground it infers polarity from the background alone.
+pub fn is_dark(theme: &TerminalTheme) -> Option<bool> {
+    Polarity::of(theme).map(|polarity| polarity.dark)
+}
+
 impl Polarity {
     /// `None` when the terminal reported no background.
     fn of(theme: &TerminalTheme) -> Option<Self> {

@@ -68,7 +68,7 @@ pub enum SourceOrigin {
 
 /// One discovered credentials location. The path is kept as discovered,
 /// never canonicalized, so a symlink retarget is observed as such.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceLocator {
     pub provider: Provider,
     pub directory: PathBuf,
@@ -138,6 +138,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn debug_omits_the_directory() {
+        let locator = SourceLocator {
+            provider: Provider::Claude,
+            directory: "/private-sentinel".into(),
+        };
+        assert!(!format!("{locator:?}").contains("private-sentinel"));
+    }
+
+    #[test]
     fn an_absolute_override_wins_and_defaults_use_home() {
         assert_eq!(
             resolve_config_directory(Provider::Claude, Some(b"/srv/claude-b"), Some(b"/home/u")),
@@ -179,3 +188,5 @@ mod tests {
         }
     }
 }
+
+private_debug!(SourceLocator);

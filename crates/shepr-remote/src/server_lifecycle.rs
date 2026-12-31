@@ -100,7 +100,7 @@ pub(crate) fn stop_server_of_another_build(
     stop_for_restart(
         expected,
         remote_server_status(ssh, executable)?,
-        |boot_id| stop_remote_server_with_ssh(ssh, executable, boot_id),
+        |boot_id| stop_remote_server_with_ssh(ssh, executable, boot_id).map(|(outcome, _)| outcome),
     )
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn stop_remote_server_with_ssh(
     ssh: &RemoteSsh,
     executable: &RemoteExecutable,
     boot_id: &shepr_protocol::BootId,
-) -> io::Result<StopOutcome> {
+) -> io::Result<(StopOutcome, Option<RemoteText>)> {
     let args = RemoteCliCommand::ServerStop {
         expected_boot: boot_id,
     }
@@ -159,17 +159,20 @@ pub(crate) fn stop_remote_server_with_ssh(
     stop_result(&output)
 }
 
-fn stop_result(output: &crate::process::CommandOutput) -> io::Result<StopOutcome> {
+fn stop_result(output: &crate::process::CommandOutput) -> io::Result<(StopOutcome, Option<RemoteText>)> {
     if !output.reached_shell {
         return Err(command_failed("remote stop wrapper did not start", output));
     }
-    if output.status.success() {
-        return Ok(StopOutcome::Stopped);
-    }
-    if let Some(exit) = output.status.code().and_then(ServerStopExit::from_code) {
-        return Ok(exit.outcome());
-    }
-    Err(command_failed("remote server stop failed", output))
+    let outcome = if output.status.success() {
+        StopOutcome::Stopped
+    } else if let Some(exit) = output.status.code().and_then(ServerStopExit::from_code) {
+        exit.outcome()
+    } else {
+        return Err(command_failed("remote server stop failed", output));
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let notice = (!stderr.trim().is_empty()).then(|| RemoteText::from_untrusted(stderr.trim()));
+    Ok((outcome, notice))
 }
 
 #[cfg(test)]

@@ -750,11 +750,18 @@ fn args(action: &Action) -> Vec<String> {
 // need an explicit route here and their own admission in policy.
 pub(super) async fn execute(
     location: &Location,
-    action: Action,
+    mut action: Action,
     routes: &super::routes::Routes,
     progress: &watch::Sender<String>,
     record: &std::path::Path,
 ) -> io::Result<Event> {
+    const NOTICE: &str = "Plan changed. Review again. ";
+    // Compare the survey without the previous card's notice.
+    if let Action::Publish { steps, .. } = &mut action
+        && steps.starts_with(NOTICE)
+    {
+        steps.replace_range(..NOTICE.len(), "");
+    }
     match action {
         Action::Deployment {
             operation,
@@ -783,7 +790,15 @@ pub(super) async fn execute(
                 Event::Approval { action: reviewed } if reviewed == action => {
                     super::deploy::publish(location, project, target, progress, record).await
                 }
-                changed => Ok(changed),
+                mut changed => {
+                    if let Event::Approval {
+                        action: Action::Publish { steps, .. },
+                    } = &mut changed
+                    {
+                        steps.insert_str(0, NOTICE);
+                    }
+                    Ok(changed)
+                }
             }
         }
         Action::Bz { tool } => super::bz::execute(location, &tool).await,

@@ -198,6 +198,12 @@ fn line(buttons: &[Button], index: usize) -> usize {
         .saturating_sub(1)
 }
 impl Dictation {
+    fn listen_error(&self) -> Option<&str> {
+        let listener = &self.listener;
+        (listener.enabled && !listener.open()).then_some(listener.error.as_str())
+    }
+
+
     fn buttons(&self) -> Vec<Button> {
         let p = &self.panel;
         let c = &self.choices;
@@ -1145,7 +1151,8 @@ impl Desktop {
     }
     pub(crate) fn indicator_height(&self) -> gpui::Pixels {
         if self.voice.listener.enabled || self.voice.panel.trial.is_some() {
-            self.settings.ui(17.)
+            // The unavailable message adds a line even with no popup.
+            self.settings.ui(if self.voice.listen_error().is_some() { 34. } else { 17. })
         } else {
             gpui::px(0.)
         }
@@ -1172,8 +1179,8 @@ impl Desktop {
             || self.menus.open()
             || self.popup_open()
             || self.usage_detail.is_some();
-        let detail = if !v.listener.open() && v.listener.enabled {
-            Some(v.listener.error.clone())
+        let detail = if let Some(error) = self.voice.listen_error() {
+            Some(error.to_owned())
         } else if obscured {
             v.recording
                 .as_ref()
@@ -1201,8 +1208,10 @@ impl Desktop {
                     .text_color(rgb(0xd2fff1))
                     .px_2()
                     .max_w_full()
-                    .child(label)
-                    .when_some(detail, |d, message| d.child(div().child(message)))
+                    .child(div().truncate().child(label))
+                    .when_some(detail, |d, message| {
+                        d.child(div().truncate().child(message.replace(['\r', '\n'], " ")))
+                    })
                     .on_click(cx.listener(|d, _, _, cx| {
                         if d.voice.panel.trial.is_some() {
                             d.voice.panel.cancel_trial();
@@ -1220,6 +1229,16 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_listener_needs_a_detail_line_only_while_enabled() {
+        let mut voice = Dictation::new(&mut Vec::new());
+        voice.listener.error = "No microphone".into();
+        voice.listener.enabled = true;
+        assert_eq!(voice.listen_error(), Some("No microphone"));
+        voice.listener.enabled = false;
+        assert_eq!(voice.listen_error(), None);
+    }
 
     #[test]
     fn display_names_keep_case_and_hide_model_versions() {

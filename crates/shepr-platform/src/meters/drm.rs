@@ -1,16 +1,19 @@
 //! Count each DRM client once, even when the process duplicated the fd.
 use super::Gpu;
-use std::{collections::HashMap, fs};
+use std::{collections::HashMap, fs, time::Instant};
 
 #[derive(Default)]
-pub(super) struct Clients(HashMap<String, Client>);
+pub(super) struct Clients {
+    last: Option<Instant>,
+    clients: HashMap<(String, u64), Client>,
+}
 #[derive(Default)]
 struct Client {
     engines: HashMap<String, u64>,
     resident: Option<u64>,
 }
 
-fn parse(info: &str) -> Option<(String, Client)> {
+fn parse(info: &str) -> Option<((String, u64), Client)> {
     let mut id = None;
     let mut device = None;
     let mut client = Client::default();
@@ -22,7 +25,6 @@ fn parse(info: &str) -> Option<(String, Client)> {
         match key {
             "drm-client-id" => id = Some(value.parse::<u64>().ok()?),
             "drm-pdev" => device = Some(value),
-            "drm-driver" if device.is_none() => device = Some(value),
             _ if key.starts_with("drm-engine-") => {
                 if let Some(n) = value.strip_suffix(" ns").and_then(|v| v.parse().ok()) {
                     client.engines.insert(key.to_owned(), n);
@@ -47,32 +49,43 @@ fn parse(info: &str) -> Option<(String, Client)> {
             _ => {}
         }
     }
-    Some((format!("{}:{}", device?, id?), client))
+    Some(((device.filter(|v| !v.is_empty())?.to_owned(), id?), client))
 }
 
 impl Clients {
-    pub(super) fn sample(&mut self, seconds: f64) -> Gpu {
-        let clients = fs::read_dir("/proc/self/fdinfo")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let path = fs::read_link(std::path::Path::new("/proc/self/fd").join(e.file_name()))
-                    .ok()?;
-                path.starts_with("/dev/dri")
-                    .then(|| parse(&fs::read_to_string(e.path()).ok()?))?
-            })
-            .collect();
-        self.update(clients, seconds)
+    pub(super) fn sample(&mut self, now: Instant) -> Gpu {
+        let clients = fs::read_dir("/proc/self/fdinfo").ok().and_then(|entries| {
+            let mut clients = HashMap::new();
+            for entry in entries {
+                let entry = entry.ok()?;
+                let path = std::path::Path::new("/proc/self/fd").join(entry.file_name());
+                if fs::read_link(path).ok()?.starts_with("/dev/dri") {
+                    let (key, client) = parse(&fs::read_to_string(entry.path()).ok()?)?;
+                    clients.insert(key, client);
+                }
+            }
+            Some(clients)
+        });
+        self.update(clients.unwrap_or_default(), now)
     }
-    fn update(&mut self, clients: HashMap<String, Client>, seconds: f64) -> Gpu {
+
+    // NVML can skip DRM ticks. Only the interval between these counters counts.
+    fn update(&mut self, clients: HashMap<(String, u64), Client>, now: Instant) -> Gpu {
+        let seconds = self.last.replace(now).map_or(0., |t| now.duration_since(t).as_secs_f64());
+        let mut devices = clients.keys().map(|(device, _)| device);
+        if let Some(first) = devices.next()
+            && devices.any(|device| device != first)
+        {
+            self.clients.clear();
+            return Gpu::default();
+        }
         let mut totals = HashMap::new();
         let mut bytes = None;
         for (key, client) in &clients {
             if let Some(n) = client.resident {
                 bytes = Some(bytes.unwrap_or(0u64).saturating_add(n));
             }
-            if let Some(old) = self.0.get(key) {
+            if let Some(old) = self.clients.get(key) {
                 for (engine, ns) in &client.engines {
                     if let Some(delta) = old
                         .engines
@@ -90,7 +103,7 @@ impl Clients {
             .reduce(f64::max)
             .filter(|_| seconds > 0.)
             .map(|ns| ns / 1e7 / seconds);
-        self.0 = clients;
+        self.clients = clients;
         Gpu {
             process_percent: percent,
             process_bytes: bytes,
@@ -105,14 +118,20 @@ mod tests {
     #[test]
     fn duplicated_fds_and_counter_reset() {
         let mut drm = Clients::default();
-        let sample = |n| {
-            (0..2).filter_map(move |_|parse(&format!("drm-driver: xe\ndrm-client-id: 3\ndrm-resident-vram0: 12 KiB\ndrm-engine-render: {n} ns"))).collect()
+        let sample = |n| -> HashMap<_, _> {
+            (0..2).filter_map(move |_|parse(&format!("drm-pdev: A\ndrm-client-id: 3\ndrm-resident-vram0: 12 KiB\ndrm-engine-render: {n} ns"))).collect()
         };
-        let first = drm.update(sample(0), 1.);
+        let start = Instant::now();
+        let first = drm.update(sample(0), start);
         assert_eq!(first.process_bytes, Some(12288));
         assert!(first.process_percent.is_none());
-        assert_eq!(drm.update(sample(500000000), 2.).process_percent, Some(25.));
-        assert!(drm.update(sample(1), 1.).process_percent.is_none());
-        assert!(parse("pos: 0").is_none());
+        // Full NVML at one second skips the middle observation.
+        let later = start + std::time::Duration::from_secs(2);
+        assert_eq!(drm.update(sample(500000000), later).process_percent, Some(25.));
+        assert!(drm.update(sample(1), later + std::time::Duration::from_secs(1)).process_percent.is_none());
+        assert!(parse("drm-driver: xe\ndrm-client-id: 3").is_none());
+        let mut both = sample(1);
+        both.insert(("B".to_owned(), 3), Client::default());
+        assert!(drm.update(both, later).process_bytes.is_none());
     }
 }

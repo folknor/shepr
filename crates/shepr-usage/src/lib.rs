@@ -22,6 +22,17 @@
 /// Antigravity quota requires the CLI, which may renew Google access
 /// inside a private copy of the selected file login.
 pub mod agy;
+// Keep equality diagnostics available without dumping private payloads.
+macro_rules! private_debug {
+    ($name:ident) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "(redacted)"))
+            }
+        }
+    };
+}
+
 mod claude_api;
 mod codex_api;
 /// Public, scheduled Codex resets, independent of account credentials.

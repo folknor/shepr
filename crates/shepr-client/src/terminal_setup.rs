@@ -15,6 +15,7 @@ use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use shepr_core::geometry::HostCell;
 use shepr_term::mouse::HostMouseCapture;
+use shepr_termio::host_term::modes::{HostKeyboardState, HostKeyboardUpdate, KeyboardModes};
 
 // ---------------------------------------------------------------------------
 // Terminal setup / restore
@@ -107,25 +108,6 @@ impl io::Write for HostTerminalWriter {
     fn flush(&mut self) -> io::Result<()> {
         let mut file = self.0.as_ref();
         file.flush()
-    }
-}
-
-/// The keyboard encoder commits its state after flushing. Distinguish an
-/// untouched host from an uncertain update without decoding its byte stream.
-struct KeyboardWrite<'a, W> {
-    output: &'a mut W,
-    started: bool,
-}
-
-impl<W: io::Write> io::Write for KeyboardWrite<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let count = self.output.write(bytes)?;
-        self.started |= count != 0;
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
     }
 }
 
@@ -413,14 +395,14 @@ impl HostRestoreMask {
         self.0 & flag.bit() != 0
     }
 
-    fn replace_keyboard(self, restore: KeyboardRestore) -> Self {
+    fn replace_keyboard(self, restore: KeyboardModes) -> Self {
         let keyboard_bits =
             HostRestoreFlag::KittyKeyboardEntry.bit() | HostRestoreFlag::ModifyOtherKeys.bit();
         let mut next = self.0 & !keyboard_bits;
-        if restore.kitty_entry {
+        if restore.has_kitty_keyboard_entry() {
             next |= HostRestoreFlag::KittyKeyboardEntry.bit();
         }
-        if restore.modify_other_keys {
+        if restore.modify_other_keys_active() {
             next |= HostRestoreFlag::ModifyOtherKeys.bit();
         }
         Self(next)
@@ -433,60 +415,9 @@ impl HostRestoreMask {
 
 struct HostModesState {
     mouse: HostMouseMode,
-    keyboard: shepr_termio::host_term::modes::HostKeyboardState,
+    keyboard: HostKeyboardState,
     keyboard_event_types_confirmed: bool,
     pane_keyboard_report_all: bool,
-    keyboard_report_all_active: bool,
-}
-
-enum HostKeyboardUpdate {
-    EnhancementFlags(shepr_protocol::KittyKeyboardFlags),
-    ModifyOtherKeys(shepr_term::ModifyOtherKeysLevel),
-}
-
-/// Which keyboard protocol modes the host may hold and shepr must restore.
-#[derive(Clone, Copy)]
-struct KeyboardRestore {
-    kitty_entry: bool,
-    modify_other_keys: bool,
-}
-
-impl HostKeyboardUpdate {
-    fn restore_state(
-        &self,
-        keyboard: &shepr_termio::host_term::modes::HostKeyboardState,
-    ) -> KeyboardRestore {
-        match self {
-            Self::EnhancementFlags(flags) => KeyboardRestore {
-                kitty_entry: !flags.is_empty(),
-                modify_other_keys: false,
-            },
-            Self::ModifyOtherKeys(level) => KeyboardRestore {
-                kitty_entry: keyboard.has_kitty_keyboard_entry(),
-                modify_other_keys: *level != shepr_term::ModifyOtherKeysLevel::Off,
-            },
-        }
-    }
-
-    fn apply<W: io::Write>(
-        self,
-        writer: &mut W,
-        keyboard: &mut shepr_termio::host_term::modes::HostKeyboardState,
-    ) -> io::Result<()> {
-        match self {
-            Self::EnhancementFlags(flags) => {
-                shepr_termio::host_term::modes::set_host_keyboard_protocol(
-                    writer,
-                    keyboard,
-                    flags,
-                    shepr_term::ModifyOtherKeysLevel::Off,
-                )
-            }
-            Self::ModifyOtherKeys(level) => {
-                shepr_termio::host_term::modes::set_host_modify_other_keys(writer, keyboard, level)
-            }
-        }
-    }
 }
 
 enum HostRestoreAction<W> {
@@ -526,10 +457,9 @@ impl HostModes {
             inner: Arc::new(HostModesInner {
                 state: Mutex::new(HostModesState {
                     mouse: HostMouseMode::new(mouse_capture),
-                    keyboard: shepr_termio::host_term::modes::HostKeyboardState::default(),
+                    keyboard: HostKeyboardState::default(),
                     keyboard_event_types_confirmed: false,
                     pane_keyboard_report_all: false,
-                    keyboard_report_all_active: false,
                 }),
                 restore_state: AtomicU8::new(0),
                 window_title_written: AtomicBool::new(false),
@@ -552,39 +482,12 @@ impl HostModes {
         acquire_sequence(writer, sequence.as_bytes(), &self.inner.screen)
     }
 
-    fn record_keyboard_restore_state(&self, restore: KeyboardRestore) {
+    fn record_keyboard_restore_state(&self, restore: KeyboardModes) {
         self.inner
             .restore_state
             .update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 HostRestoreMask(current).replace_keyboard(restore).bits()
             });
-    }
-
-    fn keyboard_write<W: io::Write>(
-        &self,
-        writer: &mut W,
-        pending: KeyboardRestore,
-        apply: impl FnOnce(&mut KeyboardWrite<'_, W>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let previous = HostRestoreMask(self.inner.restore_state.load(Ordering::Acquire));
-        self.record_keyboard_restore_state(KeyboardRestore {
-            kitty_entry: previous.contains(HostRestoreFlag::KittyKeyboardEntry)
-                || pending.kitty_entry,
-            modify_other_keys: previous.contains(HostRestoreFlag::ModifyOtherKeys)
-                || pending.modify_other_keys,
-        });
-        let mut output = KeyboardWrite {
-            output: writer,
-            started: false,
-        };
-        let result = apply(&mut output);
-        if result.is_err() && !output.started {
-            self.record_keyboard_restore_state(KeyboardRestore {
-                kitty_entry: previous.contains(HostRestoreFlag::KittyKeyboardEntry),
-                modify_other_keys: previous.contains(HostRestoreFlag::ModifyOtherKeys),
-            });
-        }
-        result
     }
 
     fn record_restore_flag(&self, flag: HostRestoreFlag) {
@@ -669,7 +572,7 @@ impl HostModes {
         writer: &mut impl io::Write,
         flags: shepr_protocol::KittyKeyboardFlags,
     ) -> io::Result<()> {
-        self.set_keyboard_protocol(writer, HostKeyboardUpdate::EnhancementFlags(flags))
+        self.set_keyboard_protocol(writer, |_| HostKeyboardUpdate::EnhancementFlags(flags))
     }
 
     pub(super) fn set_keyboard_event_types_confirmed(&self, confirmed: bool) {
@@ -684,7 +587,7 @@ impl HostModes {
         shepr_termio::input::HostKeyboardInputMode {
             reports_event_types: state.keyboard_event_types_confirmed,
             reports_all_keys: state.keyboard_event_types_confirmed
-                && state.keyboard_report_all_active,
+                && state.keyboard.reports_all_keys(),
         }
     }
 
@@ -693,29 +596,19 @@ impl HostModes {
         writer: &mut impl io::Write,
         level: shepr_term::ModifyOtherKeysLevel,
     ) -> io::Result<()> {
-        self.set_keyboard_protocol(writer, HostKeyboardUpdate::ModifyOtherKeys(level))
+        self.set_keyboard_protocol(writer, |_| HostKeyboardUpdate::ModifyOtherKeys(level))
     }
 
     fn set_keyboard_protocol(
         &self,
         writer: &mut impl io::Write,
-        update: HostKeyboardUpdate,
+        request: impl FnOnce(&HostModesState) -> HostKeyboardUpdate,
     ) -> io::Result<()> {
         let mut state = self.state();
-        // A partial replacement can contain both a pop and a push. Only the
-        // encoder knows their boundaries. Keep the conservative mask on an
-        // uncertain write, and narrow it after a confirmed update.
-        let pending = update.restore_state(&state.keyboard);
-        let result = self.keyboard_write(writer, pending, |output| {
-            update.apply(output, &mut state.keyboard)
-        });
-        if result.is_ok() {
-            self.record_keyboard_restore_state(KeyboardRestore {
-                kitty_entry: state.keyboard.has_kitty_keyboard_entry(),
-                modify_other_keys: state.keyboard.modify_other_keys_active(),
-            });
-        }
-        result
+        let update = request(&state);
+        state.keyboard.apply(writer, update, |modes| {
+            self.record_keyboard_restore_state(modes);
+        })
     }
 
     /// Records whether the pane asks for every key to be reported. Nothing is
@@ -729,36 +622,11 @@ impl HostModes {
         writer: &mut impl io::Write,
         shell_requests_report_all: bool,
     ) -> io::Result<()> {
-        let mut state = self.state();
-        self.apply_keyboard_report_all(writer, &mut state, shell_requests_report_all)
-    }
-
-    /// Reports every key while the pane or the shell asks for it.
-    fn apply_keyboard_report_all(
-        &self,
-        writer: &mut impl io::Write,
-        state: &mut HostModesState,
-        shell_requests_report_all: bool,
-    ) -> io::Result<()> {
-        let desired = state.pane_keyboard_report_all || shell_requests_report_all;
-        if desired == state.keyboard_report_all_active {
-            return Ok(());
-        }
-        // Report-all replaces the client's current entry. The helper tracks
-        // whether that entry exists, so its first use never pops an outer one.
-        let pending = KeyboardRestore {
-            kitty_entry: true,
-            modify_other_keys: false,
-        };
-        self.keyboard_write(writer, pending, |output| {
-            shepr_termio::host_term::modes::set_host_kitty_keyboard_report_all(
-                output,
-                &mut state.keyboard,
-                desired,
+        self.set_keyboard_protocol(writer, |state| {
+            HostKeyboardUpdate::ReportAll(
+                state.pane_keyboard_report_all || shell_requests_report_all,
             )
-        })?;
-        state.keyboard_report_all_active = desired;
-        Ok(())
+        })
     }
 
     pub(super) fn write_window_title(
@@ -1043,7 +911,7 @@ impl HostModes {
     /// Whether shepr's current mode write asks the host to report every key.
     /// Production reads it only through [`Self::keyboard_input_mode`].
     pub(super) fn keyboard_report_all_active(&self) -> bool {
-        self.state().keyboard_report_all_active
+        self.state().keyboard.reports_all_keys()
     }
 }
 
@@ -1281,19 +1149,114 @@ mod tests {
         assert_eq!(PANICKING_RESTORES.load(Ordering::SeqCst), 2);
     }
 
+    /// Accept exactly the supplied prefix, then refuse writes and flushes.
+    struct RefuseAfter<'a>(&'a mut [u8]);
+
+    impl io::Write for RefuseAfter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
     #[test]
-    fn rejected_keyboard_push_does_not_pop_the_callers_entry() {
-        let modes = HostModes::new(false);
-        modes.set_pane_keyboard_report_all(true);
-        let mut writer = &mut [0_u8; 0][..];
-        assert!(
-            modes
-                .sync_shell_keyboard_report_all(&mut writer, false)
-                .is_err()
-        );
-        let mut restored = Vec::new();
-        modes.restore(&mut restored).expect("cleanup");
-        assert!(restored.is_empty());
+    fn startup_restores_only_completed_keyboard_sequences_even_on_flush_failure() {
+        let push = b"\x1b[>7u";
+        let set = b"\x1b[>4;2m";
+        for sequence in [push.as_slice(), set.as_slice()] {
+            for length in 0..=sequence.len() {
+                let modes = HostModes::new(false);
+                let flags =
+                    shepr_termio::host_term::modes::ime_compatible_keyboard_enhancement_flags();
+                let mut buffer = vec![0; length];
+                let mut writer = RefuseAfter(&mut buffer);
+                let result = if sequence == push {
+                    modes.set_keyboard_enhancement_flags(&mut writer, flags)
+                } else {
+                    modes
+                        .set_keyboard_enhancement_flags(&mut Vec::new(), flags)
+                        .expect("push");
+                    modes.set_modify_other_keys(&mut writer, shepr_term::ModifyOtherKeysLevel::All)
+                };
+                assert_eq!(result.expect_err("refused").kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(buffer, sequence[..length]);
+                let mut restored = Vec::new();
+                modes.restore(&mut restored).expect("cleanup");
+                let expected: &[u8] = match (sequence == push, length == sequence.len()) {
+                    (true, false) => b"",
+                    (false, true) => b"\x1b[>4;0m\x1b[<1u",
+                    _ => b"\x1b[<1u",
+                };
+                assert_eq!(restored, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_replacement_recovers_at_every_byte_and_flush_with_either_intent() {
+        let pop = b"\x1b[<1u";
+        let base = b"\x1b[>7u";
+        let all = b"\x1b[>31u";
+        let replacement = [pop.as_slice(), all.as_slice()].concat();
+        for length in 0..=replacement.len() {
+            for retry in [None, Some(true), Some(false)] {
+                let modes = HostModes::new(false);
+                modes
+                    .set_keyboard_enhancement_flags(
+                        &mut Vec::new(),
+                        shepr_termio::host_term::modes::ime_compatible_keyboard_enhancement_flags(),
+                    )
+                    .expect("startup");
+                let mut buffer = vec![0; length];
+                modes
+                    .sync_shell_keyboard_report_all(&mut RefuseAfter(&mut buffer), true)
+                    .expect_err("refused");
+                assert_eq!(buffer, replacement[..length]);
+                assert!(!modes.keyboard_report_all_active());
+
+                let popped = length >= pop.len();
+                let pushed = length == replacement.len();
+                if let Some(enabled) = retry {
+                    // A second refusal must preserve the gap or pending flush.
+                    if popped {
+                        modes
+                            .sync_shell_keyboard_report_all(&mut RefuseAfter(&mut []), true)
+                            .expect_err("still blocked");
+                    }
+                    let mut output = Vec::new();
+                    modes
+                        .sync_shell_keyboard_report_all(&mut output, enabled)
+                        .expect("retry");
+                    let mut expected = Vec::new();
+                    if length != 0 && length != pop.len() && !pushed {
+                        expected.push(0x18);
+                    }
+                    let desired: &[u8] = if enabled { all } else { base };
+                    if popped && !pushed {
+                        expected.extend_from_slice(desired);
+                    } else if enabled != pushed {
+                        expected.extend_from_slice(pop);
+                        expected.extend_from_slice(desired);
+                    }
+                    assert_eq!(output, expected, "length {length}, enabled {enabled}");
+                    assert_eq!(modes.keyboard_report_all_active(), enabled);
+                }
+
+                let mut restored = Vec::new();
+                modes.restore(&mut restored).expect("cleanup");
+                if retry.is_none() && popped && !pushed {
+                    assert!(restored.is_empty());
+                } else {
+                    assert_eq!(restored, pop);
+                }
+            }
+        }
     }
 
     #[test]

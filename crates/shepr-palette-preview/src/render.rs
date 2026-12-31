@@ -47,17 +47,18 @@ impl Preview<'_> {
             .theme
             .foreground
             .map_or_else(|| "not reported".to_owned(), hex);
-        let polarity = match self.theme.foreground {
-            Some(foreground)
-                if background.relative_luminance() < foreground.relative_luminance() =>
-            {
-                "dark"
-            }
-            Some(_) => "light",
-            None => "unknown polarity without a foreground",
+        let polarity = match shepr_term::host_tint::is_dark(self.theme) {
+            Some(true) => "dark",
+            Some(false) => "light",
+            None => return,
+        };
+        let inferred = if self.theme.foreground.is_none() {
+            " (inferred from background)"
+        } else {
+            ""
         };
         out.push_str(&format!(
-            "  background {}  foreground {foreground}  {polarity}\n",
+            "  background {}  foreground {foreground}  {polarity}{inferred}\n",
             hex(background)
         ));
         out.push_str(
@@ -399,6 +400,31 @@ mod tests {
             hues: &HostHue::ALL,
         };
         assert_eq!(preview.render(), None);
+    }
+
+    #[test]
+    fn preview_reports_palette_lightness_even_when_luminance_disagrees() {
+        let blue = RgbColor { r: 0, g: 0, b: 255 };
+        let grey = RgbColor { r: 80, g: 80, b: 80 };
+        assert!(blue.relative_luminance() < grey.relative_luminance());
+        for (foreground, expected) in [
+            (Some(grey), "foreground #505050  light"),
+            (None, "foreground not reported  dark (inferred from background)"),
+        ] {
+            let theme = TerminalTheme {
+                foreground,
+                ..theme(Some(blue))
+            };
+            let preview = Preview {
+                theme: &theme,
+                source: "test",
+                accent: HostHue::Blue,
+                hues: &HostHue::ALL,
+            };
+            let mut text = String::new();
+            preview.theme_section(&mut text, blue);
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     #[test]

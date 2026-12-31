@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{ClientEndpointId, ClientEndpointStatus, EndpointFailureStatus};
+use super::connection_io::EndpointConnectionIo;
+use super::{ClientEndpointId, EndpointFailureStatus};
 use crate::events::ClientLoopEvent;
 use crate::limits::{
     ATTEMPT_BUDGET, ATTENTION_RETRY_DELAY, INITIAL_RETRY_DELAY, MAX_RETRY_DELAY,
     RESTART_ATTEMPT_BUDGET, STABLE_CONNECTION_PERIOD, START_ATTEMPT_BUDGET,
 };
+use shepr_protocol::ConnectionGeneration;
 use shepr_remote::{ConnectMode, ServerWatchEnd};
 
 #[derive(Clone, Copy)]
@@ -19,189 +21,230 @@ pub(crate) struct EndpointConnectOptions {
     pub(crate) mouse_capture: bool,
 }
 
-pub(crate) enum EndpointSupervisorEvent {
-    Status {
-        endpoint_id: ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
-        failure: shepr_launch::EndpointFailure,
-        connector: Option<OwnedConnector>,
-    },
-    Connected {
-        endpoint_id: ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
-        connection: crate::endpoint::connection_io::EndpointConnectionIo,
-        connector: Option<OwnedConnector>,
-    },
-    /// A machine's wait for its server ended: the server may be there now,
-    /// the client cancelled the wait, or the wait failed (the link dropped).
-    Watched {
-        endpoint_id: ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
-        result: Result<ServerWatchEnd, shepr_launch::EndpointFailure>,
-        connector: Option<OwnedConnector>,
-    },
+pub(crate) struct EndpointSupervisorEvent {
+    pub(super) endpoint_id: ClientEndpointId,
+    pub(super) generation: ConnectionGeneration,
+    // Only a worker that unwound can lose its input.
+    target: Option<ConnectTarget>,
+    result: Result<AttemptEnd, shepr_launch::EndpointFailure>,
 }
 
-impl EndpointSupervisorEvent {
-    fn with_connector(self, connector: Option<OwnedConnector>) -> Self {
-        match self {
-            Self::Status {
-                endpoint_id,
-                generation,
-                failure,
-                ..
-            } => Self::Status {
-                endpoint_id,
-                generation,
-                failure,
-                connector,
-            },
-            Self::Connected {
-                endpoint_id,
-                generation,
-                connection,
-                ..
-            } => Self::Connected {
-                endpoint_id,
-                generation,
-                connection,
-                connector,
-            },
-            Self::Watched {
-                endpoint_id,
-                generation,
-                result,
-                ..
-            } => Self::Watched {
-                endpoint_id,
-                generation,
-                result,
-                connector,
-            },
-        }
-    }
+pub(super) enum AttemptEnd {
+    Connected(EndpointConnectionIo),
+    Watched(ServerWatchEnd),
 }
 
-/// A configured machine's connector, boxed so the events and targets that carry
-/// it between the loop and an attempt stay small.
-type OwnedConnector = Box<shepr_remote::MachineSshConnector>;
-
-// These variants carry different resources rather than another copy of endpoint policy: Local
-// owns its resolved socket and mismatch guidance, while SSH owns a connector returned by an
-// attempt.
 enum ConnectTarget {
-    /// The Local server socket, and the guidance a build mismatch on
-    /// it names: the plain `shepr` and `shepr stop` commands, plus the
-    /// socket override in effect. Resolved once from the client's paths, so the diagnostic every retry shows is the one the launch check
-    /// would have printed.
     Local {
         path: PathBuf,
         mismatch_guidance: Arc<str>,
     },
-    /// One connector per configured machine with the same target: it carries the
-    /// launch-time ssh settings, the temporary ssh config and the remembered remote
-    /// executable from one attempt to the next. An attempt takes ownership and returns it
-    /// in its event.
-    Ssh { connector: Option<OwnedConnector> },
+    // The connector keeps launch settings, managed config and executable discovery
+    // across attempts. Only the worker owns it while an operation runs.
+    Ssh(Box<shepr_remote::MachineSshConnector>),
 }
 
-// The attempt takes ownership of an SSH connector while it runs in a blocking task; this is an
-// ownership shape distinct from the endpoint's stable policy.
-enum AttemptTarget {
-    Local {
-        path: PathBuf,
-        mismatch_guidance: Arc<str>,
-    },
-    Ssh {
-        connector: OwnedConnector,
-        mode: ConnectMode,
-    },
-}
-
-impl AttemptTarget {
-    fn into_saved_connector(self) -> Option<OwnedConnector> {
-        match self {
-            Self::Local { .. } => None,
-            Self::Ssh { connector, .. } => Some(connector),
-        }
-    }
-}
-
-/// What a supervisor runs for an endpoint once its next attempt comes due.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scheduled {
-    /// A connection attempt that only attaches: nothing the client does by
-    /// itself starts a server on another host.
-    Attach,
-    /// A wait, on the machine, for a server to appear: for a machine that
-    /// answered but runs no server. Its end schedules an attaching attempt.
-    WatchForServer,
-}
-
-/// The operation a supervisor starts for an endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Connect(ConnectMode),
     WatchForServer,
 }
 
-// These clocks schedule connection attempts, not presentation availability. A successful
-// handshake starts the stability clock before its first snapshot arrives; the shell's
-// endpoint state alone decides whether the presentation is usable and what status to draw.
+enum Job {
+    Connect(ConnectMode, EndpointConnectOptions),
+    Watch(Arc<AtomicBool>),
+}
+
+enum Running {
+    Automatic,
+    Requested,
+    Watch(Arc<AtomicBool>),
+}
+
+enum Phase {
+    Scheduled {
+        target: ConnectTarget,
+        at: Instant,
+        watch: bool,
+    },
+    // Authentication or interactive host trust requires an operator request.
+    Parked(ConnectTarget),
+    InFlight {
+        generation: ConnectionGeneration,
+        started: Instant,
+        work: Running,
+    },
+    // The handshake starts the stability clock. Only the shell can promote
+    // the presentation to Online when this generation's snapshot arrives.
+    Connected {
+        target: ConnectTarget,
+        generation: ConnectionGeneration,
+        since: Instant,
+    },
+    Stopped,
+}
+
 struct ReconnectState {
-    target: ConnectTarget,
+    phase: Phase,
     attempts: u32,
-    next_attempt: Option<Instant>,
-    /// What runs when `next_attempt` comes due.
-    scheduled: Scheduled,
-    /// An operator's Connect or Restart and when it was asked for. It runs as soon as
-    /// nothing is in flight, ahead of anything scheduled.
+    // A request can arrive while a watch or an automatic attachment runs.
     requested: Option<(ConnectMode, Instant)>,
-    in_flight: bool,
-    /// The operator's request in flight, so a stale automatic outcome does not
-    /// overwrite what the machine's entry says about it.
-    requested_in_flight: bool,
-    /// Cancels the wait for a server in flight; `None` when no wait runs.
-    watch_cancel: Option<Arc<AtomicBool>>,
-    /// When the attempt in flight started; its failure schedules the retry from here.
-    attempt_started: Option<Instant>,
-    generation: Option<shepr_protocol::ConnectionGeneration>,
-    online_since: Option<Instant>,
 }
 
 impl ReconnectState {
-    fn new(target: ConnectTarget, now: Instant) -> Self {
-        Self {
-            target,
+    fn new(
+        target: ConnectTarget,
+        outcome: Option<Result<ConnectionGeneration, &shepr_launch::EndpointFailure>>,
+        now: Instant,
+    ) -> Self {
+        let mut state = Self {
+            phase: Phase::Stopped,
             attempts: 0,
-            next_attempt: Some(now),
-            scheduled: Scheduled::Attach,
             requested: None,
-            in_flight: false,
-            requested_in_flight: false,
-            watch_cancel: None,
-            attempt_started: None,
-            generation: None,
-            online_since: None,
+        };
+        // Only Local can have a foreground attempt at launch.
+        match outcome {
+            Some(Ok(generation)) => state.connected(target, generation, now),
+            Some(Err(failure)) => state.failed(target, failure, now, false),
+            None => state.schedule_attach(target, now),
+        }
+        state
+    }
+
+    fn schedule_attach(&mut self, target: ConnectTarget, at: Instant) {
+        self.phase = Phase::Scheduled {
+            target,
+            at,
+            watch: false,
+        };
+    }
+
+    /// The loop's wake and the launch decision use the same priority order.
+    fn pending(&self) -> Option<(Operation, Instant)> {
+        match (&self.phase, self.requested) {
+            (Phase::Scheduled { .. } | Phase::Parked(_), Some((mode, at))) => {
+                Some((Operation::Connect(mode), at))
+            }
+            (Phase::Scheduled { at, watch, .. }, None) => Some((
+                if *watch {
+                    Operation::WatchForServer
+                } else {
+                    Operation::Connect(ConnectMode::Attach)
+                },
+                *at,
+            )),
+            _ => None,
         }
     }
 
-    /// The operation to start now, if any: an operator's request first, then
-    /// whatever is scheduled once it is due. Taking a request consumes it.
-    fn due_operation(&mut self, now: Instant) -> Option<Operation> {
-        if self.in_flight {
-            return None;
+    fn begin(
+        &mut self,
+        generation: ConnectionGeneration,
+        started: Instant,
+        operation: Operation,
+        options: impl FnOnce() -> EndpointConnectOptions,
+    ) -> (ConnectTarget, Job) {
+        let (work, job) = match operation {
+            Operation::WatchForServer => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                (Running::Watch(Arc::clone(&cancel)), Job::Watch(cancel))
+            }
+            Operation::Connect(mode) => {
+                let work = if self.requested.take().is_some() {
+                    Running::Requested
+                } else {
+                    Running::Automatic
+                };
+                (work, Job::Connect(mode, options()))
+            }
+        };
+        let next = Phase::InFlight {
+            generation,
+            started,
+            work,
+        };
+        match std::mem::replace(&mut self.phase, next) {
+            Phase::Scheduled { target, .. } | Phase::Parked(target) => (target, job),
+            _ => unreachable!("only pending work can start"),
         }
-        if let Some((mode, _)) = self.requested.take() {
-            return Some(Operation::Connect(mode));
+    }
+
+    fn watch_cancel(&self) -> Option<&Arc<AtomicBool>> {
+        match &self.phase {
+            Phase::InFlight {
+                work: Running::Watch(cancel),
+                ..
+            } => Some(cancel),
+            _ => None,
         }
-        if self.next_attempt.is_none_or(|deadline| deadline > now) {
-            return None;
+    }
+
+    fn stop(&mut self) {
+        self.phase = Phase::Stopped;
+        self.requested = None;
+    }
+
+    fn connected(
+        &mut self,
+        target: ConnectTarget,
+        generation: ConnectionGeneration,
+        now: Instant,
+    ) {
+        self.requested = None;
+        self.phase = Phase::Connected {
+            target,
+            generation,
+            since: now,
+        };
+    }
+
+    /// Count a failed attempt from its start and a dropped connection from
+    /// the loss. A brief SSH connection must not reset the backoff.
+    fn failed(
+        &mut self,
+        target: ConnectTarget,
+        failure: &shepr_launch::EndpointFailure,
+        base: Instant,
+        window_login: bool,
+    ) {
+        use shepr_launch::{FailureCause, FailureDisposition};
+        // Repeated refused logins can get this client's address banned.
+        if let ConnectTarget::Ssh(ssh) = &target
+            && (failure.disposition() == FailureDisposition::Authentication
+                || (window_login && failure.disposition() == FailureDisposition::HostKey))
+        {
+            shepr_platform::structured_log!(
+                INFO, event = endpoint.attempt, outcome = Pending,
+                endpoint = %ssh.label(), "waiting for the operator to retry SSH login"
+            );
+            self.phase = Phase::Parked(target);
+            return;
         }
-        Some(match self.scheduled {
-            Scheduled::Attach => Operation::Connect(ConnectMode::Attach),
-            Scheduled::WatchForServer => Operation::WatchForServer,
-        })
+        let delay = match EndpointFailureStatus::after_failure(failure) {
+            // A version or configuration can be repaired outside this client.
+            EndpointFailureStatus::Attention => ATTENTION_RETRY_DELAY,
+            EndpointFailureStatus::Reconnecting => {
+                self.attempts = self.attempts.saturating_add(1);
+                retry_delay(self.attempts)
+            }
+        };
+        // Even a wait that ends immediately must not spin.
+        let watch = if let ConnectTarget::Ssh(ssh) = &target
+            && failure.cause() == FailureCause::NoServer
+        {
+            shepr_platform::structured_log!(
+                INFO, event = endpoint.server_wait, outcome = Pending,
+                endpoint = %ssh.label(), "endpoint wait for a server scheduled"
+            );
+            true
+        } else {
+            false
+        };
+        self.phase = Phase::Scheduled {
+            target,
+            at: base + delay,
+            watch,
+        };
     }
 }
 
@@ -212,15 +255,15 @@ pub(crate) struct EndpointSupervisors {
     endpoints: HashMap<ClientEndpointId, ReconnectState>,
     /// The newest generation issued: the reserved launch generation until a
     /// background attempt takes its successor.
-    last_generation: shepr_protocol::ConnectionGeneration,
+    last_generation: ConnectionGeneration,
     shutdown: Arc<AtomicBool>,
 }
 
 impl EndpointSupervisors {
     /// Reserves the first generation for the foreground Local attempt at launch.
     /// Background attempts start at its successor, including when Local failed.
-    pub(crate) const fn initial_local_generation() -> shepr_protocol::ConnectionGeneration {
-        shepr_protocol::ConnectionGeneration::FIRST
+    pub(crate) const fn initial_local_generation() -> ConnectionGeneration {
+        ConnectionGeneration::FIRST
     }
 
     /// Supervises one SSH endpoint per connector, keyed by its machine label. The
@@ -243,12 +286,7 @@ impl EndpointSupervisors {
             }
             supervisors.endpoints.insert(
                 ClientEndpointId::Ssh(connector.label().clone()),
-                ReconnectState::new(
-                    ConnectTarget::Ssh {
-                        connector: Some(connector),
-                    },
-                    now,
-                ),
+                ReconnectState::new(ConnectTarget::Ssh(connector), None, now),
             );
         }
         Ok(supervisors)
@@ -272,21 +310,17 @@ impl EndpointSupervisors {
         &mut self,
         path: PathBuf,
         mismatch_guidance: Arc<str>,
-        generation: Option<shepr_protocol::ConnectionGeneration>,
+        outcome: Option<Result<ConnectionGeneration, &shepr_launch::EndpointFailure>>,
         now: Instant,
     ) {
-        let mut state = ReconnectState::new(
-            ConnectTarget::Local {
-                path,
-                mismatch_guidance,
-            },
-            now,
+        let target = ConnectTarget::Local {
+            path,
+            mismatch_guidance,
+        };
+        self.endpoints.insert(
+            ClientEndpointId::Local,
+            ReconnectState::new(target, outcome, now),
         );
-        state.generation = generation;
-        if generation.is_some() {
-            state.next_attempt = None;
-        }
-        self.endpoints.insert(ClientEndpointId::Local, state);
     }
 
     pub(crate) fn spawn_due(
@@ -295,87 +329,26 @@ impl EndpointSupervisors {
         make_options: impl Fn() -> EndpointConnectOptions,
         event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
     ) {
-        // Built only when an attempt is due: deriving the shell layout on
-        // every loop pass would repeat that work for nothing.
+        // Deriving the shell layout is only necessary for a due connection.
         let mut options = None;
         for (endpoint_id, state) in &mut self.endpoints {
-            // No connector means an attempt lost it; nothing can start, and an
-            // operator's request must stay pending rather than be taken and dropped.
-            if matches!(
-                state.target,
-                ConnectTarget::Ssh {
-                    connector: None,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let requested = state.requested.is_some();
-            let Some(operation) = state.due_operation(now) else {
+            let Some((operation, _)) = state.pending().filter(|(_, at)| *at <= now) else {
                 continue;
             };
-            // Generations tell a live attempt's events from a stale one's, so
-            // a generation is never reused. Running out is unreachable (one per
-            // connection attempt); should it happen, the endpoint stops
-            // retrying rather than issuing a duplicate.
             let Some(generation) = self.last_generation.checked_next() else {
                 shepr_platform::structured_log!(
                     ERROR, event = endpoint.generation, outcome = Exhausted,
                     endpoint = ?endpoint_id,
                     "connection generations exhausted; not starting another attempt"
                 );
-                state.next_attempt = None;
+                state.stop();
                 continue;
             };
-            shepr_platform::structured_log!(INFO, event = endpoint.operation, outcome = Started, endpoint = %endpoint_id, %generation, mode = ?operation, "endpoint operation starting");
-            let target = match (&mut state.target, operation) {
-                (
-                    ConnectTarget::Local {
-                        path,
-                        mismatch_guidance,
-                    },
-                    _,
-                ) => AttemptTarget::Local {
-                    path: path.clone(),
-                    mismatch_guidance: Arc::clone(mismatch_guidance),
-                },
-                (ConnectTarget::Ssh { connector, .. }, Operation::Connect(mode)) => {
-                    let Some(connector) = connector.take() else {
-                        continue;
-                    };
-                    AttemptTarget::Ssh { connector, mode }
-                }
-                (ConnectTarget::Ssh { connector, .. }, Operation::WatchForServer) => {
-                    let Some(connector) = connector.take() else {
-                        continue;
-                    };
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    state.watch_cancel = Some(Arc::clone(&cancel));
-                    state.in_flight = true;
-                    state.requested_in_flight = false;
-                    state.attempt_started = Some(now);
-                    state.next_attempt = None;
-                    state.generation = Some(generation);
-                    self.last_generation = generation;
-                    spawn_server_watch(
-                        endpoint_id.clone(),
-                        generation,
-                        connector,
-                        cancel,
-                        now + ATTEMPT_BUDGET,
-                        event_tx.clone(),
-                        Arc::clone(&self.shutdown),
-                    );
-                    continue;
-                }
-            };
-            let options = *options.get_or_insert_with(&make_options);
-            state.in_flight = true;
-            state.requested_in_flight = requested;
-            state.attempt_started = Some(now);
-            state.next_attempt = None;
-            state.generation = Some(generation);
             self.last_generation = generation;
+            shepr_platform::structured_log!(INFO, event = endpoint.operation, outcome = Started, endpoint = %endpoint_id, %generation, mode = ?operation, "endpoint operation starting");
+            let (target, job) = state.begin(generation, now, operation, || {
+                *options.get_or_insert_with(&make_options)
+            });
             let endpoint_id = endpoint_id.clone();
             let event_tx = event_tx.clone();
             let shutdown = Arc::clone(&self.shutdown);
@@ -389,44 +362,31 @@ impl EndpointSupervisors {
                 if shutdown.load(Ordering::Acquire) {
                     return;
                 }
-                let task_endpoint_id = endpoint_id.clone();
-                // The attempt owns the saved connector and hands it back with
-                // its event. A panicking attempt loses it, but a panic ends
-                // the whole client (see `fatal_panic`), so that failure
-                // only has to report the attempt without one.
                 let reader_event_tx = event_tx.clone();
-                let result = on_blocking_thread(target, move |mut target| {
-                    let result = connect_once(
-                        &mut target,
-                        options,
-                        endpoint_id,
-                        generation,
-                        deadline,
-                        &reader_event_tx,
-                    );
-                    (target.into_saved_connector(), result)
+                let id = endpoint_id.clone();
+                let event = run_attempt(endpoint_id, generation, target, move |target| {
+                    match (job, target) {
+                        (Job::Connect(mode, options), target) => connect_once(
+                            target,
+                            mode,
+                            options,
+                            id,
+                            generation,
+                            deadline,
+                            &reader_event_tx,
+                        )
+                        .map(AttemptEnd::Connected),
+                        // The deadline bounds executable resolution. Cancellation
+                        // ends the wait itself, including during runtime shutdown.
+                        (Job::Watch(cancel), ConnectTarget::Ssh(ssh)) => {
+                            ssh.wait_for_server(deadline, &cancel).map(AttemptEnd::Watched)
+                        }
+                        _ => unreachable!("only SSH machines wait for a server"),
+                    }
                 })
                 .await;
-                let (connector, result) = match result {
-                    Ok(finished) => finished,
-                    Err((target, error)) => (
-                        target.and_then(AttemptTarget::into_saved_connector),
-                        Err(error),
-                    ),
-                };
-                let event = match result {
-                    Ok(event) => event.with_connector(connector),
-                    Err(error) => EndpointSupervisorEvent::Status {
-                        endpoint_id: task_endpoint_id,
-                        generation,
-                        failure: shepr_launch::EndpointFailure::from_error(&error),
-                        connector,
-                    },
-                };
                 if !shutdown.load(Ordering::Acquire) {
-                    // The send fails only once the client loop has exited and dropped its
-                    // receiver; the returned event then drops here, releasing any
-                    // connection it carries, which is all teardown needs.
+                    // The receiver goes only with the client loop.
                     event_tx
                         .send(ClientLoopEvent::EndpointSupervisor(event))
                         .await
@@ -436,35 +396,13 @@ impl EndpointSupervisors {
         }
     }
 
-    /// When `spawn_due` next has an attempt to start. It skips the same states `spawn_due`
-    /// skips, so a due attempt it cannot start never becomes a deadline the loop spins on.
-    /// An operator's request is due from when it was made.
     pub(crate) fn next_retry_deadline(&self) -> Option<Instant> {
         self.endpoints
             .values()
-            .filter(|state| !state.in_flight)
-            .filter(|state| {
-                !matches!(
-                    state.target,
-                    ConnectTarget::Ssh {
-                        connector: None,
-                        ..
-                    }
-                )
-            })
-            .filter_map(|state| {
-                state
-                    .requested
-                    .map(|(_, requested_at)| requested_at)
-                    .or(state.next_attempt)
-            })
+            .filter_map(|state| state.pending().map(|(_, at)| at))
             .min()
     }
 
-    /// Asks for an operator's Connect or Restart of a configured machine: it runs as
-    /// soon as nothing is in flight for that machine, and a wait for its server in
-    /// flight is cancelled for it. Refused (false) for the Local endpoint and for a
-    /// machine that is connected.
     pub(crate) fn request(
         &mut self,
         endpoint_id: &ClientEndpointId,
@@ -474,188 +412,102 @@ impl EndpointSupervisors {
         let Some(state) = self.endpoints.get_mut(endpoint_id) else {
             return false;
         };
-        if !matches!(state.target, ConnectTarget::Ssh { .. }) || state.online_since.is_some() {
+        if endpoint_id.is_local() || matches!(state.phase, Phase::Connected { .. } | Phase::Stopped)
+        {
             return false;
         }
-        shepr_platform::structured_log!(INFO, event = endpoint.operation, outcome = Accepted, endpoint = %endpoint_id, generation = ?state.generation, ?mode, "endpoint operator request accepted");
+        shepr_platform::structured_log!(INFO, event = endpoint.operation, outcome = Accepted, endpoint = %endpoint_id, ?mode, "endpoint operator request accepted");
         state.requested = Some((mode, now));
-        if let Some(cancel) = &state.watch_cancel {
+        if let Some(cancel) = state.watch_cancel() {
             cancel.store(true, Ordering::Release);
         }
         true
     }
 
-    /// Whether an operator's Connect or Restart for this endpoint is waiting or in
-    /// flight. An automatic outcome that lands meanwhile must not replace what the
-    /// machine's entry says about the operator's request.
     pub(crate) fn request_pending(&self, endpoint_id: &ClientEndpointId) -> bool {
-        self.endpoints
-            .get(endpoint_id)
-            .is_some_and(|state| state.requested.is_some() || state.requested_in_flight)
+        self.endpoints.get(endpoint_id).is_some_and(|state| {
+            state.requested.is_some()
+                || matches!(
+                    state.phase,
+                    Phase::InFlight {
+                        work: Running::Requested,
+                        ..
+                    }
+                )
+        })
     }
 
-    /// Records a failed attempt or a lost connection, schedules what follows it,
-    /// and returns the status it left, or `None` for a stale generation. A machine
-    /// that answered but runs no server is not retried: a wait for its server is
-    /// scheduled instead.
+    /// Accept the target and its outcome together, exactly once. Even a duplicate
+    /// for the latest generation cannot displace a connected or scheduled target.
+    pub(super) fn complete(
+        &mut self,
+        event: EndpointSupervisorEvent,
+        now: Instant,
+    ) -> Option<Result<AttemptEnd, shepr_launch::EndpointFailure>> {
+        let state = self.endpoints.get_mut(&event.endpoint_id)?;
+        let Phase::InFlight {
+            generation, started, ..
+        } = state.phase
+        else {
+            return None;
+        };
+        if generation != event.generation {
+            return None;
+        }
+        let Some(target) = event.target else {
+            // The TUI latches panics, but a WindowSession can survive one.
+            // The worker may already have acted. Drop even queued consent
+            // and expose a terminal diagnostic instead of replaying it.
+            state.stop();
+            return Some(Err(shepr_launch::EndpointFailure::fatal_local_setup(
+                "Connection worker stopped unexpectedly. Relaunch the client to reconnect.",
+            )));
+        };
+        match &event.result {
+            Ok(AttemptEnd::Connected(_)) => {
+                // Local retries quickly after every successful handshake.
+                if event.endpoint_id.policy().resets_attempts_on_online() {
+                    state.attempts = 0;
+                }
+                state.connected(target, generation, now);
+            }
+            Ok(AttemptEnd::Watched(end)) => {
+                shepr_platform::structured_log!(INFO, event = endpoint.server_wait, outcome = Ok, endpoint = %event.endpoint_id, %generation, ?end, "endpoint wait for a server ended");
+                // A request that cancelled the wait takes priority over attach.
+                state.schedule_attach(target, now);
+            }
+            Err(failure) => state.failed(target, failure, started.min(now), self.window_login),
+        }
+        Some(event.result)
+    }
+
     pub(crate) fn record_failure(
         &mut self,
         endpoint_id: &ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
+        generation: ConnectionGeneration,
         failure: &shepr_launch::EndpointFailure,
         now: Instant,
     ) -> Option<EndpointFailureStatus> {
+        let state = self.endpoints.get_mut(endpoint_id)?;
+        let (target, since) = match std::mem::replace(&mut state.phase, Phase::Stopped) {
+            Phase::Connected {
+                target,
+                generation: current,
+                since,
+            } if current == generation => (target, since),
+            other => {
+                state.phase = other;
+                return None;
+            }
+        };
         let status = EndpointFailureStatus::after_failure(failure);
-        if !self.record_status(endpoint_id, generation, status.into(), now) {
-            return None;
-        }
-        if (failure.disposition() == shepr_launch::FailureDisposition::Authentication
-            || (self.window_login
-                && failure.disposition() == shepr_launch::FailureDisposition::HostKey))
-            && let Some(state) = self.endpoints.get_mut(endpoint_id)
+        if status == EndpointFailureStatus::Reconnecting
+            && now.saturating_duration_since(since) >= STABLE_CONNECTION_PERIOD
         {
-            // A refused login is not retried by itself: each attempt offers every key
-            // and is refused, and on a host counting refusals (fail2ban, `MaxAuthTries`)
-            // that bans this client's address, turning a login problem into an outage
-            // for every client there. The machine's entry offers Retry instead.
-            shepr_platform::structured_log!(INFO, event = endpoint.attempt, outcome = Pending, endpoint = %endpoint_id, %generation, "endpoint refused authentication; waiting for the operator's retry");
-            state.next_attempt = None;
+            state.attempts = 0;
         }
-        if failure.cause() == shepr_launch::FailureCause::NoServer
-            && let Some(state) = self.endpoints.get_mut(endpoint_id)
-            && matches!(state.target, ConnectTarget::Ssh { .. })
-        {
-            // The backoff `record_status` scheduled stays: a wait that keeps ending at
-            // once cannot spin.
-            shepr_platform::structured_log!(INFO, event = endpoint.server_wait, outcome = Pending, endpoint = %endpoint_id, %generation, "endpoint wait for a server scheduled");
-            state.scheduled = Scheduled::WatchForServer;
-        }
+        state.failed(target, failure, now, self.window_login);
         Some(status)
-    }
-
-    /// A wait for a machine's server ended. A wait that ran to its end is followed
-    /// at once by an attaching attempt; a cancelled one leaves the operator's request
-    /// to run. False for a stale generation.
-    pub(crate) fn watch_ended(
-        &mut self,
-        endpoint_id: &ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
-        end: ServerWatchEnd,
-        now: Instant,
-    ) -> bool {
-        let Some(state) = self.endpoints.get_mut(endpoint_id) else {
-            return false;
-        };
-        if state.generation != Some(generation) {
-            return false;
-        }
-        shepr_platform::structured_log!(INFO, event = endpoint.server_wait, outcome = Ok, endpoint = %endpoint_id, %generation, ?end, "endpoint wait for a server ended");
-        state.in_flight = false;
-        state.watch_cancel = None;
-        state.attempt_started = None;
-        state.scheduled = Scheduled::Attach;
-        match end {
-            ServerWatchEnd::Ended => state.next_attempt = Some(now),
-            // A cancelled wait was cancelled for an operator's request, which runs
-            // next; should none be waiting, attach as after any other wait.
-            ServerWatchEnd::Cancelled => {
-                if state.requested.is_none() {
-                    state.next_attempt = Some(now);
-                }
-            }
-        }
-        true
-    }
-
-    /// Hands a finished attempt's connector back to its endpoint. Only a
-    /// panicked attempt comes back without one, and a panic ends the whole
-    /// client (see `fatal_panic`), so nothing is rebuilt. An attempt of an
-    /// endpoint no longer supervised drops it.
-    pub(crate) fn return_connector(
-        &mut self,
-        endpoint_id: &ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
-        connector: Option<OwnedConnector>,
-    ) {
-        let Some(state) = self.endpoints.get_mut(endpoint_id) else {
-            return;
-        };
-        if state.generation != Some(generation) {
-            return;
-        }
-        let ConnectTarget::Ssh { connector: owned } = &mut state.target else {
-            return;
-        };
-        if owned.is_none() {
-            *owned = connector;
-        }
-    }
-
-    pub(crate) fn record_status(
-        &mut self,
-        endpoint_id: &ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
-        status: ClientEndpointStatus,
-        now: Instant,
-    ) -> bool {
-        let Some(state) = self.endpoints.get_mut(endpoint_id) else {
-            return false;
-        };
-        if state.generation != Some(generation) {
-            return false;
-        }
-        // An attempt's own outcome counts its retry delay from when it started, so time
-        // spent inside a slow attempt is not waited out a second time. A connection that
-        // was established and later dropped counts from now.
-        let attempt_started = state.attempt_started.take();
-        let retry_base = if state.in_flight {
-            attempt_started.map_or(now, |started| started.min(now))
-        } else {
-            now
-        };
-        state.in_flight = false;
-        state.requested_in_flight = false;
-        state.watch_cancel = None;
-        state.scheduled = Scheduled::Attach;
-        match status {
-            ClientEndpointStatus::Online => {
-                // Connected: an operator's request still waiting has nothing to do.
-                state.requested = None;
-                // Local's attempts reset on every Online, unlike SSH's stable-period
-                // rule, so that reaching a Local server again after an outage
-                // retries quickly. A Local server that accepts and then dies
-                // repeatedly is retried every INITIAL_RETRY_DELAY, but only an
-                // external respawner can produce that (nothing in shepr restarts
-                // the server), and a retry costs one socket connect plus a
-                // handshake, never a server launch. A server that is gone fails
-                // the attempt and backs off normally.
-                if endpoint_id.policy().resets_attempts_on_online() {
-                    state.attempts = 0;
-                }
-                state.online_since.get_or_insert(now);
-                state.next_attempt = None;
-            }
-            ClientEndpointStatus::Attention => {
-                state.online_since = None;
-                // Configuration or a server version may be repaired outside this client,
-                // and the client UI has no manual reconnect for them (a refused login has
-                // one, and `record_failure` unschedules this retry for it). Local is included:
-                // restarting or upgrading its server is exactly such a repair, and with no
-                // retry a Local in attention stayed dead until the client restarted.
-                state.next_attempt = Some(retry_base + ATTENTION_RETRY_DELAY);
-            }
-            ClientEndpointStatus::Connecting | ClientEndpointStatus::Reconnecting => {
-                // A brief maintenance wake can complete a handshake without restoring the link.
-                if state.online_since.take().is_some_and(|connected| {
-                    now.saturating_duration_since(connected) >= STABLE_CONNECTION_PERIOD
-                }) {
-                    state.attempts = 0;
-                }
-                state.attempts = state.attempts.saturating_add(1);
-                state.next_attempt = Some(retry_base + retry_delay(state.attempts));
-            }
-        }
-        true
     }
 }
 
@@ -665,7 +517,7 @@ impl Drop for EndpointSupervisors {
         // A wait for a server blocks until cancelled; the runtime's shutdown
         // must not wait on one.
         for state in self.endpoints.values() {
-            if let Some(cancel) = &state.watch_cancel {
+            if let Some(cancel) = state.watch_cancel() {
                 cancel.store(true, Ordering::Release);
             }
         }
@@ -673,15 +525,16 @@ impl Drop for EndpointSupervisors {
 }
 
 fn connect_once(
-    target: &mut AttemptTarget,
+    target: &mut ConnectTarget,
+    mode: ConnectMode,
     options: EndpointConnectOptions,
     endpoint_id: ClientEndpointId,
-    generation: shepr_protocol::ConnectionGeneration,
+    generation: ConnectionGeneration,
     deadline: Instant,
     event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
-) -> Result<EndpointSupervisorEvent, std::io::Error> {
+) -> io::Result<EndpointConnectionIo> {
     match target {
-        AttemptTarget::Local {
+        ConnectTarget::Local {
             path,
             mismatch_guidance,
         } => {
@@ -712,7 +565,7 @@ fn connect_once(
                 event_tx,
             )
         }
-        AttemptTarget::Ssh { connector, mode } => connector.connect(deadline, *mode, |connected| {
+        ConnectTarget::Ssh(connector) => connector.connect(deadline, mode, |connected| {
             establish(
                 connected.stream()?,
                 EndpointLink::Ssh(connected),
@@ -726,48 +579,27 @@ fn connect_once(
     }
 }
 
-/// Runs a machine's wait for its server on a blocking task and reports how it
-/// ended, handing the connector back with the event. `deadline` bounds only the
-/// executable resolution before the wait; `cancel` ends the wait itself, and the
-/// supervisors set it when they are dropped, so a runtime shutting down never
-/// waits on it.
-fn spawn_server_watch(
+async fn run_attempt(
     endpoint_id: ClientEndpointId,
-    generation: shepr_protocol::ConnectionGeneration,
-    connector: OwnedConnector,
-    cancel: Arc<AtomicBool>,
-    deadline: Instant,
-    event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
-    shutdown: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        if shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        let task_endpoint_id = endpoint_id.clone();
-        let (connector, result) = match on_blocking_thread(connector, move |mut connector| {
-            let result = connector.wait_for_server(deadline, &cancel);
-            (Some(connector), result)
-        })
-        .await
-        {
-            Ok(finished) => finished,
-            Err((connector, error)) => (connector, Err(error)),
-        };
-        let event = EndpointSupervisorEvent::Watched {
-            endpoint_id: task_endpoint_id,
-            generation,
-            result: result.map_err(|error| shepr_launch::EndpointFailure::from_error(&error)),
-            connector,
-        };
-        if !shutdown.load(Ordering::Acquire) {
-            // As for a connection attempt: a send fails only once the loop is gone.
-            event_tx
-                .send(ClientLoopEvent::EndpointSupervisor(event))
-                .await
-                .ok();
-        }
-    });
+    generation: ConnectionGeneration,
+    target: ConnectTarget,
+    job: impl FnOnce(&mut ConnectTarget) -> io::Result<AttemptEnd> + Send + 'static,
+) -> EndpointSupervisorEvent {
+    let (target, result) = match on_blocking_thread(target, move |mut target| {
+        let result = job(&mut target);
+        (target, result)
+    })
+    .await
+    {
+        Ok((target, result)) => (Some(target), result),
+        Err((target, error)) => (target, Err(error)),
+    };
+    EndpointSupervisorEvent {
+        endpoint_id,
+        generation,
+        target,
+        result: result.map_err(|error| shepr_launch::EndpointFailure::from_error(&error)),
+    }
 }
 
 /// Runs one blocking job on its own thread. Tokio's pool panics when a thread cannot
@@ -823,10 +655,10 @@ fn establish(
     link: EndpointLink<'_>,
     options: EndpointConnectOptions,
     endpoint_id: ClientEndpointId,
-    generation: shepr_protocol::ConnectionGeneration,
+    generation: ConnectionGeneration,
     deadline: Instant,
     event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
-) -> Result<EndpointSupervisorEvent, std::io::Error> {
+) -> io::Result<EndpointConnectionIo> {
     // The link carries the remote connection's ownership and end classification, or Local's mismatch guidance.
     let (remote_connection, mismatch_guidance) = match link {
         EndpointLink::Local { mismatch_guidance } => (None, Some(mismatch_guidance)),
@@ -845,18 +677,7 @@ fn establish(
         mismatch_guidance,
         remote_connection,
     )?;
-    let connection = crate::endpoint::connection_io::EndpointConnectionIo::start(
-        attached,
-        event_tx,
-        endpoint_id.clone(),
-        generation,
-    )?;
-    Ok(EndpointSupervisorEvent::Connected {
-        endpoint_id,
-        generation,
-        connection,
-        connector: None,
-    })
+    EndpointConnectionIo::start(attached, event_tx, endpoint_id, generation)
 }
 
 /// Endpoint reconnect backoff: attempt one uses the initial delay, and each
@@ -877,19 +698,37 @@ impl EndpointSupervisors {
         self.endpoints.contains_key(endpoint_id)
     }
 
-    /// Puts an attempt of `generation` in flight, as `spawn_due` does when it starts
-    /// one, without running it.
-    pub(crate) fn mark_in_flight(
+    fn begin_for_test(
         &mut self,
-        endpoint_id: &ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
+        id: &ClientEndpointId,
+        generation: ConnectionGeneration,
         now: Instant,
-    ) {
-        if let Some(state) = self.endpoints.get_mut(endpoint_id) {
-            state.in_flight = true;
-            state.attempt_started = Some(now);
-            state.next_attempt = None;
-            state.generation = Some(generation);
+    ) -> ConnectTarget {
+        let state = self.endpoints.get_mut(id).expect("supervised endpoint");
+        let (operation, at) = state.pending().expect("pending attempt");
+        assert!(at <= now);
+        let (target, _) = state.begin(generation, now, operation, || EndpointConnectOptions {
+            geometry: shepr_protocol::TerminalGeometry::from_host(
+                shepr_core::geometry::GridSize::clamped(80, 24),
+                shepr_core::geometry::HostCell::from_host(8, 16, false),
+            ),
+            mouse_capture: false,
+        });
+        target
+    }
+
+    pub(super) fn failed_attempt(
+        &mut self,
+        id: &ClientEndpointId,
+        generation: ConnectionGeneration,
+        now: Instant,
+        failure: shepr_launch::EndpointFailure,
+    ) -> EndpointSupervisorEvent {
+        EndpointSupervisorEvent {
+            endpoint_id: id.clone(),
+            generation,
+            target: Some(self.begin_for_test(id, generation, now)),
+            result: Err(failure),
         }
     }
 
@@ -920,15 +759,16 @@ impl EndpointSupervisors {
     pub(crate) fn disconnected(
         &mut self,
         endpoint_id: &ClientEndpointId,
-        generation: shepr_protocol::ConnectionGeneration,
+        generation: ConnectionGeneration,
         now: Instant,
     ) -> bool {
-        self.record_status(
+        self.record_failure(
             endpoint_id,
             generation,
-            ClientEndpointStatus::Reconnecting,
+            &shepr_launch::EndpointFailure::retry("link lost"),
             now,
         )
+        .is_some()
     }
 }
 
@@ -937,6 +777,7 @@ mod tests {
     use super::*;
     use crate::limits::RETRY_PROMISE;
     use crate::tests::test_generation as generation;
+    use shepr_launch::EndpointFailure;
 
     fn machine() -> shepr_config::MachineConfig {
         shepr_config::MachineConfig {
@@ -974,96 +815,103 @@ mod tests {
         .expect("test saved SSH setup is retryable")
     }
 
+    fn connected(
+        supervisors: &mut EndpointSupervisors,
+        id: &ClientEndpointId,
+        position: u64,
+        now: Instant,
+    ) {
+        let target = supervisors.begin_for_test(id, generation(position), now);
+        supervisors.endpoints.get_mut(id).expect("supervised").connected(
+            target,
+            generation(position),
+            now,
+        );
+    }
+
     #[test]
-    fn saved_connector_moves_out_and_back_under_exclusive_ownership() {
+    fn only_the_current_attempt_can_return_its_target_once() {
         let env = shepr_test_support::IsolatedEnv::new();
         let now = Instant::now();
-        let machine = machine();
-        let id = ClientEndpointId::Ssh(machine.label.clone());
-        let mut supervisors = supervisors_for(&env, &[machine], now);
-        let state = supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition");
-        state.generation = Some(generation(2));
-        let ConnectTarget::Ssh { connector, .. } = &mut state.target else {
-            panic!("a configured machine must have an SSH target");
+        let id = ClientEndpointId::Ssh(machine().label);
+        let mut supervisors = supervisors_for(&env, &[machine()], now);
+        let event = supervisors.failed_attempt(&id, generation(3), now, EndpointFailure::retry("lost"));
+        let lost = |position| EndpointSupervisorEvent {
+            endpoint_id: id.clone(),
+            generation: generation(position),
+            target: None,
+            result: Err(EndpointFailure::retry("lost worker")),
         };
-        let connector = connector.take().expect("test connector is present");
-        let has_connector = |supervisors: &EndpointSupervisors| {
-            matches!(
-                &supervisors.endpoints[&id].target,
-                ConnectTarget::Ssh {
-                    connector: Some(_),
-                    ..
-                }
-            )
-        };
-        assert!(!has_connector(&supervisors));
+        assert!(supervisors.complete(lost(2), now).is_none());
+        assert_eq!(supervisors.next_retry_deadline(), None);
+        assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
+        assert!(supervisors.complete(lost(3), now).is_none());
+        let retry = now + INITIAL_RETRY_DELAY;
+        assert_eq!(supervisors.next_retry_deadline(), Some(retry));
+        assert!(matches!(supervisors.begin_for_test(&id, generation(4), retry), ConnectTarget::Ssh(_)));
+    }
 
-        // The current generation's connector goes back to its endpoint.
-        supervisors.return_connector(&id, generation(2), Some(connector));
-        assert!(has_connector(&supervisors));
-
-        // A stale generation's connector is dropped, not installed.
-        let ConnectTarget::Ssh { connector, .. } = &mut supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition")
-            .target
-        else {
-            panic!("a configured machine must have an SSH target");
-        };
-        let connector = connector.take().expect("connector was returned");
-        supervisors.return_connector(&id, generation(3), Some(connector));
-        assert!(!has_connector(&supervisors));
-
-        // Only a panicked attempt returns nothing, and a panic ends the
-        // client, so nothing is rebuilt.
-        supervisors.return_connector(&id, generation(2), None);
-        assert!(!has_connector(&supervisors));
+    #[tokio::test]
+    async fn lost_watch_and_connect_workers_stop_without_replaying_consent() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let id = ClientEndpointId::Ssh(machine().label);
+        for watch in [true, false] {
+            let now = Instant::now();
+            let mut supervisors = supervisors_for(&env, &[machine()], now);
+            if watch {
+                let event = supervisors.failed_attempt(
+                    &id,
+                    generation(2),
+                    now,
+                    EndpointFailure::no_server("absent"),
+                );
+                assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
+            } else {
+                let restart = ConnectMode::Restart(shepr_launch::RestartBoot::fixture());
+                assert!(supervisors.request(&id, restart, now));
+            }
+            let started = supervisors.next_retry_deadline().expect("due");
+            let target = supervisors.begin_for_test(&id, generation(3), started);
+            assert_eq!(supervisors.endpoints[&id].watch_cancel().is_some(), watch);
+            if watch {
+                assert!(supervisors.request(&id, ConnectMode::Start, started));
+            }
+            assert!(supervisors.request_pending(&id));
+            let event = run_attempt(id.clone(), generation(3), target, |_| {
+                panic!("worker unwound in a nonfatal host")
+            })
+            .await;
+            let Some(Err(failure)) = supervisors.complete(event, started) else {
+                panic!("expected worker loss")
+            };
+            assert!(failure.to_string().contains("Relaunch"));
+            assert_eq!(
+                crate::shell::MachineState::after_failure(&failure),
+                crate::shell::MachineState::Unavailable
+            );
+            assert!(!supervisors.request_pending(&id));
+            assert!(!supervisors.request(&id, ConnectMode::Start, started));
+            assert_eq!(supervisors.next_retry_deadline(), None);
+        }
     }
 
     #[test]
     fn brief_ssh_reconnections_do_not_reset_backoff() {
         let env = shepr_test_support::IsolatedEnv::new();
-        let now = Instant::now();
-        let machine = machine();
-        let id = ClientEndpointId::Ssh(machine.label.clone());
-        let mut supervisors = supervisors_for(&env, &[machine], now);
-        supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition")
-            .generation = Some(generation(2));
+        let mut now = Instant::now();
+        let id = ClientEndpointId::Ssh(machine().label);
+        let mut supervisors = supervisors_for(&env, &[machine()], now);
         for attempt in 1..=5 {
-            let connected = now + Duration::from_secs(attempt * 20);
-            assert!(supervisors.record_status(
-                &id,
-                generation(2),
-                ClientEndpointStatus::Online,
-                connected
-            ));
-            let failed = connected + Duration::from_secs(15);
-            assert!(supervisors.disconnected(&id, generation(2), failed));
-            assert_eq!(
-                supervisors.endpoints[&id].next_attempt,
-                Some(failed + INITIAL_RETRY_DELAY * (1 << (attempt - 1)))
-            );
+            connected(&mut supervisors, &id, attempt, now);
+            let failed = now + Duration::from_secs(15);
+            assert!(supervisors.disconnected(&id, generation(attempt), failed));
+            now = failed + INITIAL_RETRY_DELAY * (1 << (attempt - 1));
+            assert_eq!(supervisors.next_retry_deadline(), Some(now));
         }
-        let connected = now + Duration::from_secs(200);
-        assert!(supervisors.record_status(
-            &id,
-            generation(2),
-            ClientEndpointStatus::Online,
-            connected
-        ));
-        let failed = connected + Duration::from_secs(60);
-        assert!(supervisors.disconnected(&id, generation(2), failed));
-        assert_eq!(
-            supervisors.endpoints[&id].next_attempt,
-            Some(failed + INITIAL_RETRY_DELAY)
-        );
+        connected(&mut supervisors, &id, 6, now);
+        let failed = now + STABLE_CONNECTION_PERIOD;
+        assert!(supervisors.disconnected(&id, generation(6), failed));
+        assert_eq!(supervisors.next_retry_deadline(), Some(failed + INITIAL_RETRY_DELAY));
     }
 
     #[test]
@@ -1074,24 +922,21 @@ mod tests {
 
     #[test]
     fn a_reconnecting_machine_retries_within_the_retry_promise() {
-        // Open clients keep a reachable machine's next attempt within the promise.
         let env = shepr_test_support::IsolatedEnv::new();
-        let now = Instant::now();
-        let machine = machine();
-        let id = ClientEndpointId::Ssh(machine.label.clone());
-        let mut supervisors = supervisors_for(&env, &[machine], now);
-        supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition")
-            .generation = Some(generation(2));
-        for _ in 0..20 {
-            assert!(supervisors.disconnected(&id, generation(2), now));
-            assert!(
-                supervisors.endpoints[&id]
-                    .next_attempt
-                    .is_some_and(|next| next <= now + RETRY_PROMISE)
+        let mut now = Instant::now();
+        let id = ClientEndpointId::Ssh(machine().label);
+        let mut supervisors = supervisors_for(&env, &[machine()], now);
+        for position in 2..22 {
+            let event = supervisors.failed_attempt(
+                &id,
+                generation(position),
+                now,
+                EndpointFailure::retry("offline"),
             );
+            assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
+            let next = supervisors.next_retry_deadline().expect("retry");
+            assert!(next <= now + RETRY_PROMISE);
+            now = next;
         }
     }
 
@@ -1099,39 +944,16 @@ mod tests {
     fn unavailable_saved_machine_stays_supervised_and_retries() {
         let env = shepr_test_support::IsolatedEnv::new();
         let now = Instant::now();
-        let machine = machine();
-        let id = ClientEndpointId::Ssh(machine.label.clone());
-        let mut supervisors = supervisors_for(&env, &[machine], now);
-        supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition")
-            .generation = Some(generation(9));
-
-        assert!(supervisors.record_status(
-            &id,
-            generation(9),
-            ClientEndpointStatus::Attention,
-            now
-        ));
-        assert_eq!(
-            supervisors.endpoints[&id].next_attempt,
-            Some(now + ATTENTION_RETRY_DELAY)
-        );
-        assert!(supervisors.supervises(&id));
-
+        let id = ClientEndpointId::Ssh(machine().label);
+        let mut supervisors = supervisors_for(&env, &[machine()], now);
+        let event = supervisors.failed_attempt(&id, generation(9), now, EndpointFailure::incompatible("old"));
+        assert_eq!(supervisors.next_retry_deadline(), None);
+        assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
         let retry_at = now + ATTENTION_RETRY_DELAY;
-        assert!(supervisors.record_status(
-            &id,
-            generation(9),
-            ClientEndpointStatus::Reconnecting,
-            retry_at,
-        ));
-        assert_eq!(
-            supervisors.endpoints[&id].next_attempt,
-            Some(retry_at + INITIAL_RETRY_DELAY)
-        );
-        assert!(supervisors.supervises(&id));
+        assert_eq!(supervisors.next_retry_deadline(), Some(retry_at));
+        let event = supervisors.failed_attempt(&id, generation(10), retry_at, EndpointFailure::retry("link"));
+        assert!(matches!(supervisors.complete(event, retry_at), Some(Err(_))));
+        assert_eq!(supervisors.next_retry_deadline(), Some(retry_at + INITIAL_RETRY_DELAY));
     }
 
     #[test]
@@ -1139,143 +961,54 @@ mod tests {
         let env = shepr_test_support::IsolatedEnv::new();
         let now = Instant::now();
         for window in [false, true] {
-            let machine = machine();
-            let id = ClientEndpointId::Ssh(machine.label.clone());
-            let mut supervisors = supervisors_for(&env, &[machine], now);
+            let id = ClientEndpointId::Ssh(machine().label);
+            let mut supervisors = supervisors_for(&env, &[machine()], now);
             supervisors.window_login = window;
-            supervisors
-                .endpoints
-                .get_mut(&id)
-                .expect("machine")
-                .generation = Some(generation(9));
-            let failure = shepr_launch::EndpointFailure::ssh(
+            let failure = EndpointFailure::ssh(
                 shepr_launch::SshFailureClass::HostKey,
                 "Host key verification failed",
             );
-            assert_eq!(
-                supervisors.record_failure(&id, generation(9), &failure, now),
-                Some(EndpointFailureStatus::Attention)
-            );
+            let event = supervisors.failed_attempt(&id, generation(9), now, failure);
+            assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
             assert_eq!(supervisors.next_retry_deadline().is_none(), window);
         }
     }
 
-    /// A refused login is retried only when the operator asks: each automatic
-    /// attempt would be another refused login on the machine's books.
     #[test]
     fn a_refused_login_waits_for_the_operators_retry() {
         let env = shepr_test_support::IsolatedEnv::new();
         let now = Instant::now();
-        let machine = machine();
-        let id = ClientEndpointId::Ssh(machine.label.clone());
-        let mut supervisors = supervisors_for(&env, &[machine], now);
-        supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition")
-            .generation = Some(generation(9));
-
-        let refused = shepr_launch::EndpointFailure::ssh(
+        let id = ClientEndpointId::Ssh(machine().label);
+        let mut supervisors = supervisors_for(&env, &[machine()], now);
+        let refused = EndpointFailure::ssh(
             shepr_launch::SshFailureClass::Authentication,
             "Permission denied (publickey)",
         );
-        assert_eq!(
-            supervisors.record_failure(&id, generation(9), &refused, now),
-            Some(EndpointFailureStatus::Attention)
-        );
-        assert_eq!(supervisors.endpoints[&id].next_attempt, None);
+        let event = supervisors.failed_attempt(&id, generation(9), now, refused);
+        assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
         assert_eq!(supervisors.next_retry_deadline(), None);
-        assert!(supervisors.supervises(&id));
-
         let retry_at = now + ATTENTION_RETRY_DELAY;
-        assert!(supervisors.request(&id, shepr_remote::ConnectMode::Attach, retry_at));
+        assert!(supervisors.request(&id, ConnectMode::Attach, retry_at));
         assert_eq!(supervisors.next_retry_deadline(), Some(retry_at));
-        assert_eq!(
-            supervisors
-                .endpoints
-                .get_mut(&id)
-                .expect("test precondition")
-                .due_operation(retry_at),
-            Some(Operation::Connect(shepr_remote::ConnectMode::Attach))
-        );
-    }
-
-    #[test]
-    fn next_retry_deadline_exposes_due_and_backoff_attempts() {
-        let env = shepr_test_support::IsolatedEnv::new();
-        let now = Instant::now();
-        let machine = machine();
-        let id = ClientEndpointId::Ssh(machine.label.clone());
-        let mut supervisors = supervisors_for(&env, &[machine], now);
-
-        assert_eq!(supervisors.next_retry_deadline(), Some(now));
-
-        {
-            let state = supervisors
-                .endpoints
-                .get_mut(&id)
-                .expect("test precondition");
-            state.generation = Some(generation(9));
-            state.in_flight = true;
-        }
-        assert_eq!(supervisors.next_retry_deadline(), None);
-        supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition")
-            .in_flight = false;
-        assert!(supervisors.record_status(
-            &id,
-            generation(9),
-            ClientEndpointStatus::Attention,
-            now
-        ));
-        assert_eq!(
-            supervisors.next_retry_deadline(),
-            Some(now + ATTENTION_RETRY_DELAY)
-        );
+        assert_eq!(due(&supervisors, &id, retry_at), Some(Operation::Connect(ConnectMode::Attach)));
     }
 
     #[test]
     fn a_slow_failed_attempt_still_meets_the_retry_promise_from_any_moment() {
-        // An attempt that hangs until its budget runs out, at the longest backoff, and the
-        // machine becomes reachable just after it started.
         assert!(ATTEMPT_BUDGET < MAX_RETRY_DELAY);
         let env = shepr_test_support::IsolatedEnv::new();
-        for status in [
-            ClientEndpointStatus::Reconnecting,
-            ClientEndpointStatus::Attention,
-        ] {
+        for failure in [EndpointFailure::retry("lost"), EndpointFailure::incompatible("old")] {
             let started = Instant::now();
-            let machine = machine();
-            let id = ClientEndpointId::Ssh(machine.label.clone());
-            let mut supervisors = supervisors_for(&env, &[machine], started);
-            {
-                // What `spawn_due` does when it launches an attempt.
-                let state = supervisors
-                    .endpoints
-                    .get_mut(&id)
-                    .expect("test precondition");
-                state.attempts = 30;
-                state.in_flight = true;
-                state.attempt_started = Some(started);
-                state.next_attempt = None;
-                state.generation = Some(generation(7));
-            }
+            let id = ClientEndpointId::Ssh(machine().label);
+            let mut supervisors = supervisors_for(&env, &[machine()], started);
+            supervisors.endpoints.get_mut(&id).expect("machine").attempts = 30;
+            let event = supervisors.failed_attempt(&id, generation(7), started, failure);
             let promised_at = started + Duration::from_millis(10);
             let gave_up = started + ATTEMPT_BUDGET;
-            assert!(supervisors.record_status(&id, generation(7), status, gave_up));
-            let next = supervisors.endpoints[&id]
-                .next_attempt
-                .expect("a failed attempt is retried");
-            assert!(
-                next <= promised_at + RETRY_PROMISE,
-                "{status:?}: retry {:?} after the promise",
-                next.saturating_duration_since(promised_at)
-            );
-            // The retry delay counts from the attempt's start, not from when it gave up.
+            assert!(matches!(supervisors.complete(event, gave_up), Some(Err(_))));
+            let next = supervisors.next_retry_deadline().expect("retry");
+            assert!(next <= promised_at + RETRY_PROMISE);
             assert!(next < gave_up + RETRY_PROMISE);
-            assert!(supervisors.endpoints[&id].attempt_started.is_none());
         }
     }
 
@@ -1286,7 +1019,7 @@ mod tests {
         let supervisors = supervisors_for(&env, &[machine()], now);
         let id = ClientEndpointId::Ssh(machine().label);
         assert!(supervisors.supervises(&id));
-        assert_eq!(supervisors.endpoints[&id].next_attempt, Some(now));
+        assert_eq!(supervisors.next_retry_deadline(), Some(now));
         assert!(!supervisors_for(&env, &[], now).supervises(&id));
     }
 
@@ -1425,9 +1158,10 @@ mod tests {
         let guidance: Arc<str> =
             shepr_launch::guidance::build_mismatch_guidance(paths.server_address()).into();
         supervisors.add_local(paths.server_address().socket().into(), guidance, None, now);
-        let ConnectTarget::Local {
-            mismatch_guidance, ..
-        } = &supervisors.endpoints[&ClientEndpointId::Local].target
+        let Phase::Scheduled {
+            target: ConnectTarget::Local { mismatch_guidance, .. },
+            ..
+        } = &supervisors.endpoints[&ClientEndpointId::Local].phase
         else {
             panic!("Local must have a Local target");
         };
@@ -1469,19 +1203,10 @@ mod tests {
         supervisors.add_local(
             PathBuf::from("local.sock"),
             Arc::from(""),
-            Some(generation(1)),
+            Some(Err(&EndpointFailure::incompatible("old"))),
             now,
         );
-        assert!(supervisors.record_status(
-            &ClientEndpointId::Local,
-            generation(1),
-            ClientEndpointStatus::Attention,
-            now
-        ));
-        assert_eq!(
-            supervisors.endpoints[&ClientEndpointId::Local].next_attempt,
-            Some(now + ATTENTION_RETRY_DELAY)
-        );
+        assert_eq!(supervisors.next_retry_deadline(), Some(now + ATTENTION_RETRY_DELAY));
     }
 
     #[test]
@@ -1492,27 +1217,27 @@ mod tests {
         supervisors.add_local(
             PathBuf::from("local.sock"),
             Arc::from(""),
-            Some(generation(1)),
+            Some(Ok(generation(1))),
             now,
         );
         assert!(
             supervisors.endpoints[&ClientEndpointId::Local]
-                .next_attempt
+                .pending()
                 .is_none()
         );
         assert!(!supervisors.disconnected(&ClientEndpointId::Local, generation(0), now));
         assert!(
             supervisors.endpoints[&ClientEndpointId::Local]
-                .next_attempt
+                .pending()
                 .is_none()
         );
         assert!(supervisors.disconnected(&ClientEndpointId::Local, generation(1), now));
         assert_eq!(
-            supervisors.endpoints[&ClientEndpointId::Local].next_attempt,
+            supervisors.endpoints[&ClientEndpointId::Local].pending().map(|(_, at)| at),
             Some(now + INITIAL_RETRY_DELAY)
         );
         assert_eq!(
-            supervisors.endpoints[&ClientEndpointId::Ssh(machine().label)].next_attempt,
+            supervisors.endpoints[&ClientEndpointId::Ssh(machine().label)].pending().map(|(_, at)| at),
             Some(now)
         );
     }
@@ -1521,118 +1246,68 @@ mod tests {
     fn ssh_recovery_rejects_stale_generations_and_rechecks_attention() {
         let env = shepr_test_support::IsolatedEnv::new();
         let now = Instant::now();
+        let id = ClientEndpointId::Ssh(machine().label);
         let mut supervisors = supervisors_for(&env, &[machine()], now);
-        let endpoint_id = ClientEndpointId::Ssh(machine().label);
-        supervisors
-            .endpoints
-            .get_mut(&endpoint_id)
-            .expect("test precondition")
-            .generation = Some(generation(4));
-        assert!(supervisors.record_status(
-            &endpoint_id,
-            generation(4),
-            ClientEndpointStatus::Online,
-            now
-        ));
-        assert!(!supervisors.disconnected(&endpoint_id, generation(3), now));
-        assert!(supervisors.endpoints[&endpoint_id].next_attempt.is_none());
-        assert!(supervisors.disconnected(&endpoint_id, generation(4), now));
-        assert_eq!(
-            supervisors.endpoints[&endpoint_id].next_attempt,
-            Some(now + INITIAL_RETRY_DELAY)
+        connected(&mut supervisors, &id, 4, now);
+        assert!(!supervisors.disconnected(&id, generation(3), now));
+        assert_eq!(supervisors.next_retry_deadline(), None);
+        assert!(supervisors.disconnected(&id, generation(4), now));
+        assert!(!supervisors.disconnected(&id, generation(4), now));
+        let retry = now + INITIAL_RETRY_DELAY;
+        assert_eq!(supervisors.next_retry_deadline(), Some(retry));
+        let event = supervisors.failed_attempt(
+            &id,
+            generation(5),
+            retry,
+            EndpointFailure::incompatible("old"),
         );
-        assert!(supervisors.record_status(
-            &endpoint_id,
-            generation(4),
-            ClientEndpointStatus::Attention,
-            now
-        ));
-        assert_eq!(
-            supervisors.endpoints[&endpoint_id].next_attempt,
-            Some(now + ATTENTION_RETRY_DELAY)
-        );
-    }
-
-    /// A machine whose attempt is in flight at `generation`, as `spawn_due` leaves it.
-    fn in_flight(
-        supervisors: &mut EndpointSupervisors,
-        id: &ClientEndpointId,
-        position: u64,
-        now: Instant,
-    ) {
-        let state = supervisors
-            .endpoints
-            .get_mut(id)
-            .expect("test precondition");
-        state.in_flight = true;
-        state.attempt_started = Some(now);
-        state.next_attempt = None;
-        state.generation = Some(generation(position));
+        assert!(matches!(supervisors.complete(event, retry), Some(Err(_))));
+        assert_eq!(supervisors.next_retry_deadline(), Some(retry + ATTENTION_RETRY_DELAY));
     }
 
     fn due(
-        supervisors: &mut EndpointSupervisors,
+        supervisors: &EndpointSupervisors,
         id: &ClientEndpointId,
         now: Instant,
     ) -> Option<Operation> {
-        let state = supervisors.endpoints.get_mut(id);
-        assert!(state.is_some(), "test precondition: {id} is supervised");
-        state?.due_operation(now)
+        let (operation, at) = supervisors.endpoints[id].pending()?;
+        (at <= now).then_some(operation)
     }
 
-    /// The client never starts a server by itself: a connection lost to a server that
-    /// stopped is followed by an attaching attempt, which finds the server still
-    /// running or finds none, and then only waits for one.
     #[test]
     fn a_dropped_connection_reattaches_and_never_starts_a_server() {
         let env = shepr_test_support::IsolatedEnv::new();
         let now = Instant::now();
         let id = ClientEndpointId::Ssh(machine().label);
         let mut supervisors = supervisors_for(&env, &[machine()], now);
-        assert_eq!(
-            due(&mut supervisors, &id, now),
-            Some(Operation::Connect(ConnectMode::Attach))
-        );
-
-        in_flight(&mut supervisors, &id, 2, now);
-        assert!(supervisors.record_status(&id, generation(2), ClientEndpointStatus::Online, now));
-        // The server announces its shutdown, and the connection drops.
+        let attach = Some(Operation::Connect(ConnectMode::Attach));
+        assert_eq!(due(&supervisors, &id, now), attach);
+        connected(&mut supervisors, &id, 2, now);
         let lost = now + Duration::from_secs(5);
-        let shutdown = shepr_launch::EndpointFailure::server_shutdown(
-            shepr_protocol::ShutdownReason::Stopping,
-        );
+        let shutdown = EndpointFailure::server_shutdown(shepr_protocol::ShutdownReason::Stopping);
         assert_eq!(
             supervisors.record_failure(&id, generation(2), &shutdown, lost),
             Some(EndpointFailureStatus::Reconnecting)
         );
         let retry_at = lost + MAX_RETRY_DELAY;
-        assert_eq!(
-            due(&mut supervisors, &id, retry_at),
-            Some(Operation::Connect(ConnectMode::Attach)),
-            "the reconnect only attaches"
+        assert_eq!(due(&supervisors, &id, retry_at), attach);
+        let event = supervisors.failed_attempt(
+            &id,
+            generation(3),
+            retry_at,
+            EndpointFailure::no_server("no server"),
         );
-
-        // That attempt finds no server: the machine is watched, not retried.
-        in_flight(&mut supervisors, &id, 3, retry_at);
-        let none = shepr_launch::EndpointFailure::no_server("no shepr server is running");
-        assert!(
-            supervisors
-                .record_failure(&id, generation(3), &none, retry_at)
-                .is_some()
-        );
+        assert!(matches!(supervisors.complete(event, retry_at), Some(Err(_))));
         let watch_at = retry_at + MAX_RETRY_DELAY;
-        assert_eq!(
-            due(&mut supervisors, &id, watch_at),
-            Some(Operation::WatchForServer)
-        );
-
-        // The wait ends when a server appears, and an attaching attempt follows at once.
-        in_flight(&mut supervisors, &id, 4, watch_at);
-        assert!(supervisors.watch_ended(&id, generation(4), ServerWatchEnd::Ended, watch_at));
-        assert_eq!(
-            due(&mut supervisors, &id, watch_at),
-            Some(Operation::Connect(ConnectMode::Attach))
-        );
+        assert_eq!(due(&supervisors, &id, watch_at), Some(Operation::WatchForServer));
+        let event = EndpointSupervisorEvent {
+            endpoint_id: id.clone(),
+            generation: generation(4),
+            target: Some(supervisors.begin_for_test(&id, generation(4), watch_at)),
+            result: Ok(AttemptEnd::Watched(ServerWatchEnd::Ended)),
+        };
+        assert!(matches!(supervisors.complete(event, watch_at), Some(Ok(_))));
+        assert_eq!(due(&supervisors, &id, watch_at), attach);
     }
 
     #[test]
@@ -1641,35 +1316,38 @@ mod tests {
         let now = Instant::now();
         let id = ClientEndpointId::Ssh(machine().label);
         let mut supervisors = supervisors_for(&env, &[machine()], now);
-        // A wait for the server is in flight.
-        in_flight(&mut supervisors, &id, 2, now);
-        let cancel = Arc::new(AtomicBool::new(false));
-        supervisors
-            .endpoints
-            .get_mut(&id)
-            .expect("test precondition")
-            .watch_cancel = Some(Arc::clone(&cancel));
-
-        let asked = now + Duration::from_secs(1);
+        let event = supervisors.failed_attempt(
+            &id,
+            generation(2),
+            now,
+            EndpointFailure::no_server("no server"),
+        );
+        assert!(matches!(supervisors.complete(event, now), Some(Err(_))));
+        let watch_at = supervisors.next_retry_deadline().expect("scheduled watch");
+        let target = supervisors.begin_for_test(&id, generation(3), watch_at);
+        let cancel = supervisors.endpoints[&id].watch_cancel().expect("watch").clone();
+        let asked = watch_at + Duration::from_secs(1);
         assert!(supervisors.request(&id, ConnectMode::Start, asked));
-        assert!(cancel.load(Ordering::Acquire), "the wait is cancelled");
+        assert!(cancel.load(Ordering::Acquire));
         assert!(supervisors.request_pending(&id));
-        assert_eq!(
-            due(&mut supervisors, &id, asked),
-            None,
-            "the wait still runs"
-        );
-
-        assert!(supervisors.watch_ended(&id, generation(2), ServerWatchEnd::Cancelled, asked));
+        assert_eq!(supervisors.next_retry_deadline(), None);
+        let event = EndpointSupervisorEvent {
+            endpoint_id: id.clone(),
+            generation: generation(3),
+            target: Some(target),
+            result: Ok(AttemptEnd::Watched(ServerWatchEnd::Cancelled)),
+        };
+        assert!(matches!(supervisors.complete(event, asked), Some(Ok(_))));
         assert_eq!(supervisors.next_retry_deadline(), Some(asked));
+        assert_eq!(due(&supervisors, &id, asked), Some(Operation::Connect(ConnectMode::Start)));
+        let event = supervisors.failed_attempt(&id, generation(4), asked, EndpointFailure::retry("lost"));
+        assert_eq!(supervisors.pending_request(&id), None);
+        assert!(supervisors.request_pending(&id));
+        assert!(matches!(supervisors.complete(event, asked), Some(Err(_))));
+        assert!(!supervisors.request_pending(&id));
         assert_eq!(
-            due(&mut supervisors, &id, asked),
-            Some(Operation::Connect(ConnectMode::Start))
-        );
-        assert_eq!(
-            due(&mut supervisors, &id, asked),
-            None,
-            "the request runs once"
+            due(&supervisors, &id, asked + MAX_RETRY_DELAY),
+            Some(Operation::Connect(ConnectMode::Attach))
         );
     }
 
@@ -1685,7 +1363,7 @@ mod tests {
             now
         ));
         assert_eq!(
-            due(&mut supervisors, &id, now),
+            due(&supervisors, &id, now),
             Some(Operation::Connect(ConnectMode::Restart(
                 shepr_launch::RestartBoot::fixture()
             )))
@@ -1701,14 +1379,13 @@ mod tests {
         supervisors.add_local(
             PathBuf::from("local.sock"),
             Arc::from(""),
-            Some(generation(1)),
+            Some(Ok(generation(1))),
             now,
         );
         assert!(!supervisors.request(&ClientEndpointId::Local, ConnectMode::Start, now));
 
-        in_flight(&mut supervisors, &id, 2, now);
-        assert!(supervisors.record_status(&id, generation(2), ClientEndpointStatus::Online, now));
+        connected(&mut supervisors, &id, 2, now);
         assert!(!supervisors.request(&id, ConnectMode::Start, now));
-        assert_eq!(due(&mut supervisors, &id, now), None);
+        assert_eq!(due(&supervisors, &id, now), None);
     }
 }

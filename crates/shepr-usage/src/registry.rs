@@ -71,7 +71,6 @@ pub(crate) fn load(path: &Path) -> std::io::Result<Vec<SourceLocator>> {
             event = usage.registry_read,
             outcome = Partial,
             dropped = rows - sources.len(),
-            path = %path.display(),
             "dropped unusable remembered usage sources"
         );
     }
@@ -232,8 +231,7 @@ impl RegistryWriter {
                                     WARN,
                                     event = usage.registry_write,
                                     outcome = Error,
-                                    error = %error,
-                                    path = %lock_path.display(),
+                                    error = ?error.kind(),
                                     "could not lock remembered usage sources"
                                 );
                                 report(false);
@@ -254,8 +252,7 @@ impl RegistryWriter {
                             WARN,
                             event = usage.registry_write,
                             outcome = Error,
-                            error = %error,
-                            path = %path.display(),
+                            error = ?error.kind(),
                             "could not save remembered usage sources"
                         );
                     }

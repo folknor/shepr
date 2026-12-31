@@ -196,7 +196,22 @@ fn reserved_stop_codes_require_the_command_marker() {
         assert!(stop_result(&output(false)).is_err());
         assert_eq!(
             stop_result(&output(true)).expect("marked stop"),
-            exit.outcome()
+            (exit.outcome(), None)
         );
     }
+}
+
+#[test]
+fn successful_stop_keeps_terminal_safe_notices() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let output = crate::process::CommandOutput {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: Vec::new(),
+        stderr: b"deploy continues\x1b[0m\n".to_vec(),
+        reached_shell: true,
+    };
+    let (outcome, notice) = stop_result(&output).expect("successful stop");
+    assert_eq!(outcome, StopOutcome::Stopped);
+    assert_eq!(notice.expect("notice").to_string(), "deploy continues?[0m");
 }

@@ -15,7 +15,7 @@ use crate::source::Provider;
 /// A credential generation: a versioned, tagged digest of the fields that
 /// decide routing and authentication. Two reads with the same digest are the
 /// same credential as far as a request is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Generation([u8; 32]);
 
 impl Generation {
@@ -35,7 +35,7 @@ impl Generation {
 }
 
 /// The usable result of parsing a credential file.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Credential {
     pub(crate) provider: Provider,
     pub(crate) generation: Generation,
@@ -51,7 +51,7 @@ pub(crate) struct Credential {
 }
 
 /// What a request needs beyond the bearer token.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub(crate) struct Routing {
     /// Codex: the `ChatGPT-Account-Id` header value.
     pub(crate) account_id: Option<String>,
@@ -61,7 +61,7 @@ pub(crate) struct Routing {
 
 /// Identity evidence from the file itself. For Codex these are unverified
 /// claims; for Claude identity comes from `/profile` instead.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub(crate) struct IdentityHints {
     /// Codex: the principal the access token's claims name.
     pub(crate) principal: Option<String>,
@@ -555,3 +555,11 @@ mod tests {
         assert_ne!(base, generation(Provider::Codex, b"t", &fedramp, "chatgpt"));
     }
 }
+
+private_debug!(Generation);
+
+private_debug!(Routing);
+
+private_debug!(IdentityHints);
+
+private_debug!(Credential);

@@ -76,38 +76,51 @@ pub fn active_claude_login(directory: std::path::PathBuf) -> SavedLogin {
 /// opened object itself, and a FIFO or device there is refused without
 /// blocking on it.
 pub(crate) fn read_source(locator: &SourceLocator) -> ReadResult {
-    let path = locator.credentials_path();
-    let file = match shepr_platform::open_regular_file(&path) {
-        Ok(Ok(file)) => file,
-        Ok(Err(_)) => return ReadResult::Failed(ReadFailure::NotAcceptable),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ReadResult::Missing,
-        Err(error) => return ReadResult::Failed(ReadFailure::Io(error.kind())),
+    let bytes = match read_owned(&locator.credentials_path(), MAX_CREDENTIAL_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ReadFailure::Io(std::io::ErrorKind::NotFound)) => return ReadResult::Missing,
+        Err(reason) => return ReadResult::Failed(reason),
     };
-    match file.metadata() {
-        Ok(metadata) if metadata.uid() == shepr_platform::effective_uid() => {}
-        Ok(_) => return ReadResult::Failed(ReadFailure::NotAcceptable),
-        Err(error) => return ReadResult::Failed(ReadFailure::Io(error.kind())),
-    }
-    let mut bytes = SecretBuffer(Vec::new());
-    if let Err(error) = file
-        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
-        .read_to_end(&mut bytes.0)
-    {
-        return ReadResult::Failed(ReadFailure::Io(error.kind()));
-    }
-    if u64::try_from(bytes.0.len()).unwrap_or(u64::MAX) > MAX_CREDENTIAL_FILE_BYTES {
-        return ReadResult::Failed(ReadFailure::TooLarge);
-    }
     match crate::credentials::parse(locator.provider, &bytes.0) {
         Ok(parsed) => ReadResult::Parsed(parsed),
         Err(ParseFailure::NotJson) => ReadResult::Failed(ReadFailure::NotJson),
     }
 }
 
+fn check_owner(uid: u32) -> Result<(), ReadFailure> {
+    if uid != shepr_platform::effective_uid() {
+        return Err(ReadFailure::WrongOwner);
+    }
+    Ok(())
+}
+
+/// Only consume files owned by the running user, including agy inputs
+/// copied into a probe. Check the opened file so a rename cannot swap it.
+pub(crate) fn read_owned(path: &std::path::Path, limit: u64) -> Result<SecretBuffer, ReadFailure> {
+    let io = |error: std::io::Error| ReadFailure::Io(error.kind());
+    let file = shepr_platform::open_regular_file(path)
+        .map_err(io)?
+        .map_err(|_| ReadFailure::NotRegular)?;
+    check_owner(file.metadata().map_err(io)?.uid())?;
+    let mut bytes = SecretBuffer(Vec::new());
+    file.take(limit + 1).read_to_end(&mut bytes.0).map_err(io)?;
+    if bytes.0.len() as u64 > limit {
+        return Err(ReadFailure::TooLarge);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::source::Provider;
+
+    #[test]
+    fn readable_by_another_owner_is_refused() {
+        let uid = shepr_platform::effective_uid();
+        assert_eq!(check_owner(uid), Ok(()));
+        assert_eq!(check_owner(uid ^ 1), Err(ReadFailure::WrongOwner));
+    }
 
     #[test]
     fn inference_and_profile_access_are_separate() {
@@ -161,7 +174,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         assert!(matches!(
             read_source(&locator),
-            ReadResult::Failed(ReadFailure::NotAcceptable)
+            ReadResult::Failed(ReadFailure::NotRegular)
         ));
         assert_eq!(
             read_source(&locator).active_login(),

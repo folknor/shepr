@@ -30,6 +30,7 @@ macro_rules! eprintln {
 }
 
 fn main() -> ExitCode {
+    shepr_server::log_panics();
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     let master = mode.as_deref() == Some(std::ffi::OsStr::new(shepr_server::claude::MASTER));
@@ -60,7 +61,14 @@ fn main() -> ExitCode {
             println!("{}", server_version_line());
             ExitCode::SUCCESS
         }
-        None => usage_error(&format!("unexpected arguments: {}", args.join(" "))),
+        None => {
+            let index = if ServerInvocation::parse(&args[..1]).is_some() {
+                2
+            } else {
+                1
+            };
+            usage_error(&format!("unexpected argument at position {index}"))
+        }
     }
 }
 
@@ -77,7 +85,7 @@ fn usage_error(message: &str) -> ExitCode {
 /// A client-spawned server has the client's boot log as its stderr. Once the
 /// server log is running (the ready callback), stderr goes to `/dev/null` so
 /// the boot log holds only pre-logging failures; a panic from then on reaches
-/// the server log through the panic hook `run_server` installs. A
+/// the server log through the panic hook `main` installs. A
 /// client-spawned server whose log file could not be opened has no other
 /// record, so it keeps the boot log as stderr and bounds it instead: after
 /// readiness the only writes to stderr are panic reports and the exit error,
@@ -147,31 +155,30 @@ where
 /// A server already holding the runtime, by either socket or by the data lock,
 /// reads the same to the operator and ends with the same exit code.
 fn report_server_error(error: RunServerError) -> ExitCode {
-    let already_running = shepr_launch::guidance::server_already_running();
-    match error {
+    let class = match &error {
         RunServerError::AlreadyRunning { path } => {
-            eprintln!("error: {already_running}");
+            eprintln!("error: {}", shepr_launch::guidance::server_already_running());
             eprintln!("socket: {}", path.display());
-            exit_with(DaemonExit::AlreadyRunning)
+            DaemonExit::AlreadyRunning
         }
         RunServerError::DataDirHeld { directory } => {
-            eprintln!("error: {already_running}");
+            eprintln!("error: {}", shepr_launch::guidance::server_already_running());
             eprintln!("data directory: {}", directory.display());
-            exit_with(DaemonExit::AlreadyRunning)
+            DaemonExit::AlreadyRunning
         }
-        RunServerError::SessionTarget(error)
-        | RunServerError::PaneLaunch(error)
-        | RunServerError::Socket(error)
-        | RunServerError::Runtime(error)
-        | RunServerError::Lease(error)
-        | RunServerError::Logging(error)
-        | RunServerError::SignalInstall(error) => {
+        RunServerError::SessionTarget(_)
+        | RunServerError::PaneLaunch(_)
+        | RunServerError::Socket(_)
+        | RunServerError::Runtime(_)
+        | RunServerError::FinalSave(_)
+        | RunServerError::WriterRetirement(_)
+        | RunServerError::Lease(_)
+        | RunServerError::Logging(_)
+        | RunServerError::SignalInstall(_)
+        | RunServerError::Shutdown(_) => {
             eprintln!("error: {error}");
-            exit_with(DaemonExit::Failed)
+            DaemonExit::Failed
         }
-        RunServerError::Shutdown(error) => {
-            eprintln!("error: {error}");
-            exit_with(DaemonExit::Failed)
-        }
-    }
+    };
+    exit_with(class)
 }
