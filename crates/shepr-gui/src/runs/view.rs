@@ -48,16 +48,7 @@ impl Desktop {
         if runs.is_empty() {
             return Vec::new();
         }
-        let heading = muted(style)
-            .flex_none()
-            .mt(px(9.))
-            .mx(px(10.))
-            .pt(px(8.))
-            .pb(px(4.))
-            .border_t_1()
-            .border_color(rgb(0x34404e))
-            .font_weight(FontWeight::BOLD)
-            .child(format!("RUNS    {}", runs.len()));
+        let heading = crate::chrome::section(style, "Runs", Some(runs.len().to_string()));
         let mut rows = vec![heading.into_any_element()];
         for run in runs {
             let selected = self
@@ -75,7 +66,7 @@ impl Desktop {
                     .aria_label(format!("Run {label}"))
                     .aria_selected(selected)
                     .flex_none()
-                    .px(px(10.))
+                    .px(px(crate::chrome::PAD))
                     .py(px(style.padding.into()))
                     .rounded_md()
                     .cursor_pointer()

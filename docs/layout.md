@@ -116,7 +116,6 @@ column after the second to put the sidebar on the right.
 ```lua
 local main = {
   column = {
-    { widget = "tabs", px = 32 },
     "panes",
     { widget = "notices", px = 32 },
     { widget = "status", px = 24 },
@@ -148,21 +147,25 @@ widget. Rust owns widget contents and input.
 
 | Name | Contents |
 |---|---|
-| `sidebar` | Machines, workspaces, agent states and Settings |
+| `sidebar` | Machines, workspaces, agents and the buttons for Commands, Builds and Settings |
 | `machines` | Host selection, login and connection actions |
 | `workspaces` | Workspaces with their host names |
 | `agents` | Ordered agents across all machines |
 | `master` | Master entry and combined state (Ctrl+Shift+M also opens it) |
-| `tabs` | Workspace tabs, Commands and the new workspace button |
+| `tabs` | Workspace tabs, Commands and the new workspace button. The shipped layout uses it only in windows too narrow for the sidebar |
 | `panes` | Active content, either the pane grid or the Master conversation |
 | `status` | Window and connection status |
 | `usage` | Account limits |
 | `notices` | Startup notice with Dismiss, otherwise collapsed |
 
-In panes, drag a workspace tab onto another to reorder them. Double-click
-the empty space after the last tab or click + to create a workspace on
-the displayed machine. In Master the entire tabs row collapses to give
-the conversation more room. Use the sidebar to return to a workspace.
+Click + on the row of the displayed machine to create a workspace there.
+A machine with several workspaces lists them below its row. Drag one onto
+another to reorder them, and point at one for its close button. Right-click a
+workspace to rename or close it, or the machine when it has only one.
+A layout with `tabs` offers the same on the tabs. In Master that row collapses
+to give the conversation more room. Use the sidebar to return to a workspace.
+The buttons at the foot of the sidebar open Commands, Builds and Settings, and
+stay lit while their panel is open. Click a lit one to close it.
 Ctrl+Shift+P opens Commands. Ctrl+Shift+E opens Settings even without a sidebar.
 See `shepr man config` for font and dictation choices.
 
@@ -199,10 +202,11 @@ is not connected. Its workspaces are listed below only when it has more than
 one. With one, hover the machine for the workspace, branch and commits ahead
 or behind.
 
-An agent entry shows its state, the last folder of its working directory
-and the agent type, with the terminal title below. The machine's name follows
-when another machine has the same hue. Hover for the machine, workspace and
-full title.
+An agent entry shows its state and the last folder of its working directory,
+with the terminal title below. The agent type stands at the right when the
+entries differ in it, followed by the machine's name when another machine has
+the same hue. The focused agent has a mark at its left edge. Hover for the
+type, machine, workspace and full title.
 
 Machine, workspace and agent rows have the machine's hue as background,
 stronger on the focused one, in place of the `selected` and `hover` styles.
@@ -213,19 +217,19 @@ An unreachable machine's rows lose the colour.
 Within each machine, repeated workspace names get their public ID first
 (for example `w2 shepr`). A short directory clue follows when paths differ.
 Hover for the stored directory. Tabs, workspace rows and agent tooltips use
-the same names. Keyboard selection by number follows the order of the tabs.
+the same names. Keyboard selection by number follows the order of the rows.
 Reordering changes positions, not IDs.
 You can tell Master the machine and visible ID or describe the directory
 or agent. Master is instructed to ask when a name fits several targets.
 
 ## Build queue
 
-**Ctrl+Shift+J** shows or hides a column at the right edge with each host's
-brokkr lock. It is also in Commands as Toggle build queue, and the choice is
-remembered. Pick a host at the top. The number beside its name counts the
-running command and those waiting. Below are the command that holds the lock
-and the queue, with how long each has run or waited. Hover for the whole
-command and its checkout.
+**Ctrl+Shift+J** or the hammer in the sidebar shows or hides a column at the
+right edge with each host's brokkr lock. It is also in Commands as Toggle build
+queue, and the choice is remembered. Each host with work lists the command that
+holds the lock, marked with a dot, and the numbered queue, with how long each
+has run or waited. Hover for the whole command and its checkout. Hosts without
+work follow with the reason. Settings takes the place of the column while open.
 
 The column is not a widget. It stands outside the Lua layout, which gets the
 width that remains. Times compare the host's clock with this one. The list
@@ -234,9 +238,10 @@ column only shows builds. Use brokkr to cancel one.
 
 ## Account limits
 
-The `usage` widget shows a row per limit: the percentage left and at the
-right the time until it resets. With several limits a tag such as `5h` or
-`week` tells them apart. A question mark means unknown. Machines with
+The `usage` widget shows a row per account: the percentage left and at the
+right the time until it resets. With several limits the row shows the one with
+the least left. Hover for all of them. A question mark or a dash means unknown.
+Machines with
 nothing to report, such as those without a login file or agy or with a
 token that cannot report limits, stay out of the widget. Click an account
 for host reports and login advice. **Ctrl+Shift+Y** opens details even if
@@ -244,8 +249,8 @@ the layout hides usage, unless bound in client.toml. Up and Down switch
 between all accounts, those left out of the widget included. Page Up and
 Page Down scroll details and Escape closes them.
 
-An announced Codex reset appears once above the accounts and in Codex
-details. The expanded terminal sidebar shows it below the accounts when
+An announced Codex reset appears once above the accounts and, with a link to
+its source, in Codex details. The expanded terminal sidebar shows it below the accounts when
 two rows are free. A banked reset grants a credit. The countdown uses
 speilegg's clock and leaves each account's own limits and timers alone.
 "Time pending" means the announcement gave no time. "Still pending"
@@ -267,7 +272,7 @@ If names still coincide, short words such as pine distinguish the rows.
 These tags are display hints. Only verified identities merge across
 machines. Changing logins or disconnecting can change the names.
 
-A highlighted ! marks a login problem such as an expired login or a
+A red dot marks a login problem such as an expired login or a
 failed token command, even if another host has a reading. Shared headings count hosts. Limits marked
 inactive appear only in details. Claude token logins appear in the widget
 once a matching pane or Master reply supplies a figure. Each window shows
@@ -281,7 +286,8 @@ They cannot change terminal cells, fonts in panes, key bindings or prompts.
 
 - Set `chrome`, `text`, `muted`, `selected`, `hover`, `accent`, `idle`,
   `working` and `blocked` to RGB strings like `"#98ddbf"`. Accent defaults
-  to the machine colour. Usage bars share the idle and blocked colours.
+  to the machine colour. `idle` and `blocked` also colour the bars in account
+  details. The ring of an idle agent takes `muted`.
 - `font` and `small` set normal and secondary text sizes from 9 to 28
   logical pixels. Each explicit value overrides Settings for that part of
   the chrome, even when set to the original 14 or 12. Omit them to follow

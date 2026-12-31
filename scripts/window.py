@@ -13,7 +13,7 @@ Steps (quote a whole step containing spaces)
   keydown:Alt_L keyup:Alt_L type:TEXT size:W,H wait:SECONDS
   until:NAME text:SUBSTRING state:w1:p1,working still tree status shot:LABEL
 Key names such as enter, right and escape accept any case. Unknown keys fail the step.
-Scenarios: empty, everything, many, long, trouble, approval, audio or a TOML path.
+Scenarios: empty, everything, many, long, trouble, approval, audio, fleet or a TOML path.
 """
 
 import argparse
@@ -164,15 +164,45 @@ def binaries(folder, dest):
         raise ValueError(f"mismatched --bin executables: {ids}")
 
 
-def sandbox(home):
+def machines(scenario):
+    """Every machine's own scenario by name. The first one runs the window."""
+    rows = scenario.get("machines")
+    if rows is None:
+        return {"speilegg": scenario}
+    names = [row.get("name", "") for row in rows]
+    if not rows or len(set(names)) != len(names) or not all(
+        re.fullmatch("[a-z0-9][a-z0-9-]{0,30}", name) for name in names
+    ):
+        raise ValueError(f"expected unique lowercase machine names, got {names}")
+    for row in rows:
+        if row.get("state", "online") not in ("online", "offline", "login", "stopped"):
+            raise ValueError(f"unknown state of machine {row['name']}: {row['state']}")
+    if rows[0].get("state", "online") != "online":
+        raise ValueError("the first machine runs the window, so it must be online")
+    result = {name: row for name, row in zip(names, rows, strict=True)}
+    # Nothing is inherited by the others: what they show is written beside them.
+    result[names[0]] = {**scenario, **rows[0]}
+    return result
+
+
+def reachable(scenario):
+    """The machines beside the window's own that need a sandbox."""
+    rows = list(machines(scenario).items())[1:]
+    return [name for name, scene in rows if scene.get("state") not in ("offline", "login")]
+
+
+def sandbox(home, machine=None):
     # No host root, home, devices, bus, network or general bin directory.
+    # Each further machine gets the same sandbox with a home of its own.
+    scenario = json.loads((home / "scenario").read_text())["scenario"]
+    work = home / "machines" / machine if machine else home
     cmd = [
         "bwrap",
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
         "--hostname",
-        "speilegg",
+        machine or next(iter(machines(scenario))),
         "--proc",
         "/proc",
         "--dev",
@@ -187,11 +217,9 @@ def sandbox(home):
         "usr/lib64",
         "/lib64",
         "--bind",
-        home,
+        work,
         "/work",
-        "--bind",
-        BASE / home.name[2:],
-        "/work/report",
+        *([] if machine else ["--bind", BASE / home.name[2:], "/work/report"]),
         "--chdir",
         "/work",
         "--ro-bind",
@@ -224,7 +252,7 @@ def sandbox(home):
         "bash",
         "sh",
         "env",
-        *([] if WEB else ["Xvfb", "xkbcomp", "xauth", "xdotool"]),
+        *([] if WEB or machine else ["Xvfb", "xkbcomp", "xauth", "xdotool"]),
         "nano",
         "touch",
         "tail",
@@ -238,12 +266,15 @@ def sandbox(home):
     ]:
         path = "/usr/bin/" + name
         cmd += ["--ro-bind", Path(path).resolve(), path]
+    if machine:
+        return cmd + ["/usr/bin/python3", "-IB", "/tools/machine.py"]
     if WEB:
         return cmd + WEB.browser_mounts(home) + ["/usr/bin/python3", "-IB", "/tools/web_worker.py"]
     return cmd + ["/usr/bin/python3", "-IB", "/tools/worker.py"]
 
 
 def supervise(home, lease):
+    others = []
     try:
         env = {
             "PATH": "/work/mock:/app:/usr/bin",
@@ -261,8 +292,15 @@ def supervise(home, lease):
             # Nvidia's EGL library crashes Xvfb without its device nodes.
             "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
         }
+        scenario = json.loads((home / "scenario").read_text())["scenario"]
+        for name in [] if WEB else reachable(scenario):
+            others.append(subprocess.Popen(sandbox(home, name), env=env))
         subprocess.run(sandbox(home), env=env, check=True)
     finally:
+        for other in others:
+            other.kill()  # Its process namespace goes with it.
+        for other in others:
+            other.wait()
         if WEB:
             for path in [home / "calls", *home.glob("state/**/*.log")]:
                 if path.is_file():
@@ -294,6 +332,17 @@ def request(home, steps):
             raise RuntimeError(reply["error"])
 
 
+def settle(limit):
+    """Ages and countdowns change text on the wall-clock minute. A scenario
+    that sets steady starts early in one, so that every launch has the rest."""
+    if not isinstance(limit, int) or not 1 <= limit <= 59:
+        raise ValueError("steady takes 1 to 59 seconds")
+    second = time.time() % 60
+    if second > limit:
+        print(f"Waiting {60 - second:.0f}s for a new minute", file=sys.stderr)
+        time.sleep(60 - second)
+
+
 def start(args):
     source = TOOLS / (args.scenario + ".toml")
     if not source.exists():
@@ -301,6 +350,7 @@ def start(args):
     scenario = tomllib.loads(source.read_text())
     if WEB:
         WEB.configure(scenario, args, source.parent)
+    scenes = machines(scenario)
     home = Path(tempfile.mkdtemp(prefix="w-", dir=BASE))
     name = home.name[2:]
     report = BASE / name
@@ -329,9 +379,17 @@ def start(args):
                     ["cp", "-r", "--reflink=auto", source.parent / models / part, destination],
                     check=True,
                 )
+        if "steady" in scenario and not WEB and not args.loose:
+            settle(scenario["steady"])
+        common = {"idle": args.idle, "report": str(report), "started": time.time()}
         (home / "scenario").write_text(
-            json.dumps({"scenario": scenario, "idle": args.idle, "report": str(report)})
+            json.dumps({"scenario": scenes[next(iter(scenes))], **common})
         )
+        for machine in reachable(scenario):
+            work = home / "machines" / machine
+            for directory in ["scratch", "bin", "mock"]:
+                (work / directory).mkdir(parents=True)
+            (work / "scenario").write_text(json.dumps({"scenario": scenes[machine], **common}))
         (home / "report").mkdir()
         with (report / "log").open("wb") as log:
             proc = subprocess.Popen(
@@ -382,6 +440,8 @@ def main():
                 p.add_argument("--hold", action="store_true", help="keep a container exec session alive")
             if WEB:
                 WEB.add_options(p)
+            else:
+                p.add_argument("--loose", action="store_true", help="skip the wait that makes pictures repeatable")
             p.add_argument("--scenario", default="empty")
             p.add_argument("--bin", type=Path, help="four matching debug siblings")
             p.add_argument("--idle", type=int, default=600, help="unused seconds before shutdown")
@@ -408,12 +468,15 @@ def main():
             request(home, ["logs"])
         print((BASE / args.name / "log").read_text(errors="replace"))
         paths = [home / "calls", *home.glob("state/**/*.log")]
+        paths += [*home.glob("machines/*/calls"), *home.glob("machines/*/state/**/*.log")]
         if WEB and not home.exists():
             report = BASE / args.name
             paths = [report / "calls", *report.glob("*.log")]
         for path in paths:
             if path.is_file():
-                print(path.name, path.read_text(errors="replace")[-8000:])
+                other = path.is_relative_to(home / "machines")
+                label = path.relative_to(home / "machines").parts[0] + " " if other else ""
+                print(label + path.name, path.read_text(errors="replace")[-8000:])
         return
     request(home, [args.action, *getattr(args, "steps", [])])
     if args.action == "stop":

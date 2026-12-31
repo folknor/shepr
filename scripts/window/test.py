@@ -126,6 +126,121 @@ def isolation():
         )
 
 
+def names(output):
+    return [json.loads(row)["name"] for row in output.splitlines() if row.startswith("{")]
+
+
+def scenes():
+    import mocks
+    import window
+
+    assert window.machines({"panes": []}) == {"speilegg": {"panes": []}}
+    rows = [dict(name="one", agy={}), dict(name="two", state="offline"), dict(name="three", state="stopped")]
+    fleet = window.machines(dict(size=[1, 2], machines=rows))
+    assert fleet["one"]["size"] == [1, 2] and fleet["two"] == rows[1], fleet
+    assert window.reachable(dict(machines=rows)) == ["three"]
+    for bad in ([], [dict(name="a"), dict(name="a")], [dict(name="../a")], [dict(name="a", state="login")],
+                [dict(name="a"), dict(name="b", state="lost")]):
+        try:
+            window.machines(dict(machines=bad))
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+    layout = mocks.arrange(list("abcdef"), 2)["Split"]
+    assert (layout["direction"], layout["ratio"]) == ("Horizontal", 0.5)
+    left = layout["first"]["Split"]
+    assert (left["direction"], left["ratio"], left["first"]) == ("Vertical", 1 / 3, "a")
+    assert left["second"]["Split"]["ratio"] == 0.5 and layout["second"]["Split"]["first"] == "d"
+
+
+def builds():
+    """Every state of the Builds panel, and every way a machine can be away."""
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        scene = Path(directory) / "builds.toml"
+        scene.write_text("""
+size = [1500, 1000]
+[preferences]
+builds = true
+[[machines]]
+name = "speilegg"
+brokkr = {holder={project="fern", args="check --slow", age=7380, root="/x/fern-two"}, queue=[
+    {project="moss", args="test -p moss", age=3660}, {args="check", age=-60, root="/x/scratch", times=69}]}
+[[machines]]
+name = "broken"
+brokkr = "failed"
+[[machines]]
+name = "free"
+brokkr = {}
+workspaces = [{name="other", panes=[{run="codex working", folder="fern"}]}]
+[[machines]]
+name = "bare"
+[[machines]]
+name = "gone"
+state = "offline"
+[[machines]]
+name = "locked"
+state = "login"
+[[machines]]
+name = "asleep"
+state = "stopped"
+""")
+        name = call("start", "--scenario", scene, *sys.argv[1:])
+        try:
+            rows = names(call("do", name, "until:Builds on speilegg", "text:codex", "until:Offline",
+                              "until:Log in", "until:Connect", "still", "tree", "shot:queue"))
+            for shown in ("fern \u00b7 fern-two", "check --slow", "2h 3m", "70 waiting", "moss", "1h 1m",
+                          "scratch", "0s"):
+                assert shown in rows, (shown, rows)
+            # The machines without work follow the queues.
+            rows = names(call("do", name, "move:1300,700", "wheel:down,90", "until:6 more", "still", "tree",
+                              "shot:end"))
+            for shown in ("Idle", "No brokkr", "No answer from brokkr"):
+                assert shown in rows, (shown, rows)
+            # The stream stays open. A server restarts one that ends after five seconds.
+            home = base / ("w-" + name)
+            for calls, ends in [("calls", False), ("machines/free/calls", False), ("machines/broken/calls", True)]:
+                started = (home / calls).read_text().count('"lock", "--live"')
+                assert started > 1 if ends else started == 1, (calls, started)
+            # Choosing Connect starts the server of the machine that had none.
+            call("do", name, "click:Connect", "wait:3", "still", "shot:connected")
+            assert names(call("tree", name)).count("No brokkr") == 2
+        finally:
+            call("stop", name)
+
+
+def beside_settings():
+    """The sidebar works beside Settings, which takes all keys while open.
+    So whatever is opened there has to close it."""
+    name = call("start", "--loose", "--scenario", "fleet", *sys.argv[1:])
+    try:
+        for steps, shown in [
+            (["click:Commands", "type:limits"], "Account limits"),
+            (["click:Claude bygg"], "Close (Esc / ctrl+shift+y)"),
+            (["right:bygg"], "Go to machine"),
+            (["click:Builds"], "Hide builds"),
+            (["click:Speech and phrases", "until:Listen all the time", "click:Settings"], "Settings"),
+        ]:
+            rows = names(call("do", name, "click:Settings", "until:Body font", *steps, "still", "tree"))
+            assert shown in rows and "Done settings" not in rows, (steps, rows)
+            call("do", name, "key:Escape", "still")
+    finally:
+        call("stop", name)
+
+
+def repeatable():
+    """Fresh launches of the owner's window give the same pictures."""
+    steps = ["shot:sidebar", "click:Settings", "until:Body font", "still", "shot:settings", "key:escape",
+             "key:ctrl+shift+j", "until:Builds on bygg", "still", "shot:builds"]
+    runs = []
+    for _ in range(2):
+        output = call("run", "--scenario", "fleet", *sys.argv[1:], *steps)
+        assert "Not repeatable" not in output, output
+        runs.append([Path(line) for line in output.splitlines()])
+    for first, second in zip(*runs, strict=True):
+        assert first.name == second.name and first.read_bytes() == second.read_bytes(), (first, second)
+        print("Same picture twice", first, flush=True)
+
+
 barrier = threading.Barrier(4, timeout=120)
 
 
@@ -216,7 +331,7 @@ def master_jump():
             "text:may have closed", "until:Message")
         rows = run("Start two and show the second", "orders=[{" + start + "}," + show + "]",
                    "state:w3:p1,idle", terminal, setup="receipt_delay=0.2")
-        assert any(r["name"].startswith("3 w3 ") and r["selected"] for r in rows)
+        assert any(r["role"] == "ListBoxOption" and r["name"].startswith("w3 fern") and r["selected"] for r in rows)
 
 
 def master_shortcuts(name):
@@ -266,6 +381,10 @@ def exercise(scene):
 
 if __name__ == "__main__":
     races()
+    scenes()
+    builds()
+    beside_settings()
+    repeatable()
     key_names()
     isolation()
     startup_error()

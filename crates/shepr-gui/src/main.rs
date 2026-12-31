@@ -1,5 +1,6 @@
 //! Desktop entry point. Keep GPUI and its event loop on this side of the client boundary.
 mod builds;
+mod chrome;
 mod fonts;
 mod frame;
 mod input;
@@ -187,11 +188,15 @@ impl Desktop {
                             this.scroll = Default::default();
                             this.marked.clear();
                         }
+                        // The limits take their room from the list above them.
+                        let squeezed = usage::rows(&display.accounts, display.codex_reset)
+                            > usage::rows(&this.display.accounts, this.display.codex_reset);
                         for (&widget, handle) in &this.scrolls {
-                            if display.nav.reveal(widget) != this.display.nav.reveal(widget)
+                            if (squeezed
+                                || display.nav.reveal(widget) != this.display.nav.reveal(widget))
                                 && let Some(index) = display.nav.reveal(widget)
                             {
-                                handle.scroll_to_item(index);
+                                chrome::reveal(handle, index);
                             }
                         }
                         if this.display.dialog.as_ref().map(std::sync::Arc::as_ptr)
@@ -275,9 +280,16 @@ impl Render for Desktop {
             .display
             .collapsed
             .then(|| menus::compact_layout(&self.layout));
-        let builds = self.builds.width(frame.size.width, &self.settings);
+        // One panel at a time stands at the right. Settings is drawn over the
+        // room it takes here, together with the title bar.
+        let settings = self.settings.width(frame.size.width);
+        let builds = if self.settings.open {
+            px(0.)
+        } else {
+            self.builds.width(frame.size.width, &self.settings)
+        };
         let mut viewport = frame.size;
-        viewport.width -= builds;
+        viewport.width -= builds + settings;
         let plan = Plan::for_view(
             compact.as_ref().unwrap_or(&self.layout),
             viewport,
@@ -508,42 +520,30 @@ impl Desktop {
                             .when(self.live.is_default(), |d| d.pb(self.indicator_height()))
                             .flex()
                             .flex_col()
-                            .child(div().flex_1().min_h(px(68.)).child(list))
                             .child(
-                                sidebar::muted(style)
-                                    .id("settings")
-                                    .role(gpui::Role::Button)
-                                    .aria_label("Settings")
-                                    .flex_none()
-                                    .px_3()
-                                    .py_1()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(rgb(style.hover)).text_color(rgb(style.text)))
-                                    .child("Settings")
-                                    .on_click(cx.listener(|d, _, w, cx| {
-                                        w.focus(&d.focus, cx);
-                                        d.open_settings(cx);
-                                    })),
-                            );
-                        if stacked {
-                            rail.child(usage::usage(
-                                self.shortcut_label("limits"),
-                                &self.display.accounts,
-                                self.display.codex_reset,
-                                style,
-                                self.scrolls.entry(Widget::Usage).or_default(),
-                                cx,
-                            ))
-                        } else {
-                            rail
-                        }
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h(px(68.))
+                                    .child(list)
+                                    .child(chrome::more(scroll, style)),
+                            )
+                            .when(stacked, |rail| {
+                                rail.child(usage::usage(
+                                    &self.display.accounts,
+                                    self.display.codex_reset,
+                                    style,
+                                    self.scrolls.entry(Widget::Usage).or_default(),
+                                    cx,
+                                ))
+                            });
+                        rail.child(self.tools(cx))
                     } else {
                         d.child(list)
                     }
                 }
                 Widget::Tabs => d.child(self.tabs(bounds.size.width, cx)),
                 Widget::Usage => d.child(usage::usage(
-                    self.shortcut_label("limits"),
                     &self.display.accounts,
                     self.display.codex_reset,
                     style,

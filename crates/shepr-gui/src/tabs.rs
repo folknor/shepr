@@ -76,7 +76,7 @@ impl Desktop {
                     self.strip.shown = Some(shown);
                 }
             }
-            strip = strip.child(self.tab(target.clone(), w, cx));
+            strip = strip.child(self.tab(target, w, cx));
         }
         let target = target.clone();
         let add = target.clone();
@@ -131,23 +131,16 @@ impl Desktop {
             )
     }
 
-    fn add_workspace(&mut self, target: &WindowTarget, cx: &mut Context<'_, Self>) {
+    pub(crate) fn add_workspace(&mut self, target: &WindowTarget, cx: &mut Context<'_, Self>) {
         self.show_master(false, cx);
         let _result = self
             .actions
             .send(Action::Dispatch(WindowAction::NewWorkspace(target.clone())));
     }
 
-    fn tab(&self, target: WindowTarget, w: &Space, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn tab(&self, target: &WindowTarget, w: &Space, cx: &Context<'_, Self>) -> impl IntoElement {
         let id = w.id;
         let selected = w.focused;
-        let drag = Drag {
-            target: target.clone(),
-            id,
-            name: w.name.clone(),
-            family: self.settings.body(),
-            size: self.settings.ui(16.),
-        };
         let context_target = target.clone();
         let click = target.clone();
         let close = target.clone();
@@ -232,15 +225,38 @@ impl Desktop {
                 };
                 let _result = this.actions.send(Action::Dispatch(action));
             }))
+            .map(|tab| self.reorderable(tab, target, w, cx))
+    }
+
+    /// Lets a tab or a sidebar row of a workspace be dragged onto another of
+    /// the same machine, which gives it that place.
+    pub(crate) fn reorderable(
+        &self,
+        row: gpui::Stateful<Div>,
+        target: &WindowTarget,
+        w: &Space,
+        cx: &Context<'_, Self>,
+    ) -> gpui::Stateful<Div> {
+        let id = w.id;
+        let target = target.clone();
+        let drag = Drag {
+            target: target.clone(),
+            id,
+            name: w.name.clone(),
+            family: self.settings.body(),
+            size: self.settings.ui(16.),
+        };
+        row.group(crate::sidebar::WORKSPACE)
             .on_drag(drag, |info, _, _, cx| cx.new(|_| info.clone()))
             .drag_over::<Drag>(|s, _, _, _| s.bg(rgb(0x405369)))
             .on_drop(cx.listener(move |this, drag: &Drag, _, _| {
-                let Some(machine) = this.display.nav.machines.iter().find(|m| m.selected) else {
-                    return;
-                };
-                if machine.target.as_ref() != Some(&target) || target != drag.target {
+                if target != drag.target {
                     return;
                 }
+                let mut machines = this.display.nav.machines.iter();
+                let Some(machine) = machines.find(|m| m.target.as_ref() == Some(&target)) else {
+                    return;
+                };
                 let order = machine.spaces.iter().map(|space| space.id);
                 let Some(params) = tab_move(order, drag.id, id) else {
                     return;

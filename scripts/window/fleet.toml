@@ -1,0 +1,131 @@
+# Four machines at the owner's window size and scale, with invented text.
+# Ages in brokkr are whole minutes from an hour up, so they hold still for the
+# minute that steady waits for.
+size = [3840, 2126]
+steady = 12
+steps = ["state:w1:p1,working", "state:w1:p4,working", "state:w1:p5,idle", "state:w1:p6,idle",
+         "text:Pnpm and ncu dependency", "until:Claude bygg", "until:Claude speilegg", "text:Helper failed", "text:Signed out",
+         "text:76%", "text:51%", "text:agy bygg (2 hosts)", "text:in 18h 2m", "wait:2", "still"]
+
+[preferences]
+scale = 130
+
+[[machines]]
+name = "plantasjen"
+palette = "green"
+external = "enabled"
+replies = {seven_day={used=24, reset=495000}}
+agy = {account="demo@example.org", windows=[
+    {id="gemini-week", window="weekly", left=1.0, reset=520200},
+    {id="gemini-5h", window="5h", left=1.0, reset=18000},
+    {id="3p-week", window="weekly", left=1.0, reset="unknown"},
+    {id="3p-5h", window="5h", left=1.0, reset="unknown"}]}
+server = """
+[ui]
+pane_gaps = false
+pane_scrollbars = false
+"""
+
+# Shaped like a real stream: a scratch clone, a long line and a plain check.
+[machines.brokkr]
+holder = {project="natle", args="run portal-replay deps-baseline", age=4320}
+queue = [
+    {project="kvakk", args="build kvakk --release", root="/home/folk/Programs/kvakk/research/profile-60/clone", age=4020},
+    {project="straumr", args="clippy --env 'STRAUMR_TEST_CPU=portable' --sweep all", age=3840},
+    {project="hodd", args="check", age=3660},
+]
+
+[[machines.workspaces]]
+name = "folk"
+columns = 2
+focused = 6
+
+[[machines.workspaces.panes]]
+folder = "straumr"
+run = "claude working"
+title = "Notes directory file sizes"
+text = """
+> Which notes are the largest?
+
+  Read 14 files
+
+The three largest are the release plan, the survey and the
+change log. I will check which parts are still in use.
+"""
+
+[[machines.workspaces.panes]]
+folder = "brokkr"
+run = "claude working"
+title = "Brokkr new job"
+text = """
+> Add a job that prunes old results
+
+The job is in place. I am writing its tests now.
+"""
+
+[[machines.workspaces.panes]]
+folder = "kvakk"
+run = "claude working"
+title = "Hygiene notes"
+text = """
+> Tidy the hygiene notes
+
+Two of the nine items were already done. I removed them.
+"""
+
+[[machines.workspaces.panes]]
+folder = "hodd"
+run = "claude working"
+title = "Archive listing order"
+text = """
+> List archives by age
+
+The listing now sorts by creation time, oldest first.
+"""
+
+[[machines.workspaces.panes]]
+folder = "natle"
+run = "claude idle"
+title = "Pnpm and ncu dependency upgrades"
+text = """
+> Upgrade the dependencies
+
+All 12 packages are current, and the tests pass.
+"""
+
+[[machines.workspaces.panes]]
+folder = "shepr"
+run = "claude idle"
+title = "Sidebar review"
+text = """
+> Compare the two sidebar layouts
+
+Both fit. The narrow one cuts the longest titles.
+"""
+
+[[machines]]
+name = "bygg"
+palette = "blue"
+external = "failed"
+agy = {account="demo@example.org", windows=[
+    {id="gemini-week", window="weekly", left=1.0, reset=520200},
+    {id="gemini-5h", window="5h", left=1.0, reset=18000},
+    {id="3p-week", window="weekly", left=1.0, reset="unknown"},
+    {id="3p-5h", window="5h", left=1.0, reset="unknown"}]}
+brokkr = {holder={project="hodd", args="check", age=3900}}
+workspaces = [{name="folk", panes=[{}]}]
+
+[[machines]]
+name = "dm6"
+palette = "purple"
+accounts = [{provider="codex", used=49, window=604800, reset=495000}]
+brokkr = {}
+workspaces = [{name="folk", panes=[{}]}]
+
+# Its server hosts Master and follows announced Codex resets.
+[[machines]]
+name = "speilegg"
+palette = "orange"
+accounts = [{provider="claude", problem="logout"}]
+codex_reset = {kind="regular", seconds=64920}
+workspaces = [{name="folk", panes=[{}]}]

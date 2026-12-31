@@ -2,6 +2,7 @@ use super::jump::Link;
 use super::selection::Document;
 use super::{Chat, Desktop, Event, State, markdown};
 use crate::{
+    chrome,
     sidebar::{dot, line, muted, title},
     terminal,
 };
@@ -65,34 +66,42 @@ impl Desktop {
     pub(crate) fn master_entry(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let style = self.layout.style;
         let state = self.master.chat.state();
-        line()
+        let row = line()
             .id("master")
             .role(gpui::Role::Button)
             .aria_label("Master")
             .aria_selected(self.master.open)
+            .aria_value(status(state).label())
             .h_full()
-            .px_4()
+            .px(px(chrome::PAD))
+            .rounded_md()
             .cursor_pointer()
-            .when(self.master.open, |d| d.bg(rgb(style.selected)))
+            .bg(rgb(if self.master.open {
+                style.selected
+            } else {
+                chrome::NEUTRAL
+            }))
             .hover(|s| s.bg(rgb(style.hover)))
             .child(dot(style, status(state)))
-            .child(
-                title("Master".into())
-                    .font_family(self.settings.title())
-                    .text_size(self.settings.chrome_title(style, 14.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(self.accent())),
-            )
-            .child(muted(style).child(super::HOST))
+            .child(title("Master".into()).font_weight(FontWeight::MEDIUM))
+            // The dot says what Master does. Only a lost connection needs a word.
             .child(muted(style).child(if self.master.error.is_empty() {
-                status(state).label()
+                super::HOST
             } else {
                 "Offline"
             }))
             .on_click(cx.listener(|this, _, window, cx| {
+                this.close_settings(cx);
                 window.focus(&this.focus, cx);
                 this.show_master(true, cx);
-            }))
+            }));
+        div()
+            .size_full()
+            .px(px(chrome::INSET))
+            .pt(px(chrome::INSET))
+            // A scrolled list ends short of this row.
+            .pb(px(4.))
+            .child(row)
     }
 
     fn agent_link(&self, link: Link, i: usize, cx: &Context<'_, Self>) -> impl IntoElement {
@@ -296,13 +305,16 @@ impl Desktop {
                     ),
             );
             if expanded {
-                row = row.child(muted(style).child(doc.plain(
+                // A report is data, laid out for a fixed width.
+                let literal =
+                    |style| muted(style).font_family(self.settings.terminal().family.clone());
+                row = row.child(literal(style).child(doc.plain(
                     event,
                     format!("{output:#}"),
                     &t.selection,
                 )));
                 if let Some((_, r)) = pair {
-                    row = row.child(muted(style).child(doc.plain(
+                    row = row.child(literal(style).child(doc.plain(
                         event,
                         format!("{r:#}"),
                         &t.selection,

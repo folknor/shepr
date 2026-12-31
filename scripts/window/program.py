@@ -1,10 +1,15 @@
 #!/usr/bin/python3
 """Only installed in the isolated PATH."""
 
+import codecs
 import datetime
 import fcntl
 import json
 import os
+import re
+import select
+import socket
+import subprocess
 import sys
 import termios
 import time
@@ -12,9 +17,10 @@ import tty
 import uuid
 from pathlib import Path
 
-from mocks import HOME, api
+from mocks import HOME, TOKEN, api
 
-scene = json.loads((HOME / "scenario").read_text())["scenario"]
+settings = json.loads((HOME / "scenario").read_text())
+scene = settings["scenario"]
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 
@@ -91,12 +97,19 @@ def master():
         break
 
 
-def composer(codex):
+class Resized(Exception):
+    """Carries the draft to the next paint."""
+
+
+def composer(codex, draft="", painted=None):
+    """Reads one prompt. Given the size the screen was painted at, a change
+    raises Resized, since the lines above the prompt have to be drawn again.
+    It is looked for only between keys, so none is lost to a resize."""
     hint = "Ask Codex to do anything" if codex else 'Try "explain this code"'
     print("\0337", end="")  # Save the origin across wrapped draft redraws.
-    draft = ""
     saved = termios.tcgetattr(0)
     tty.setcbreak(0, termios.TCSANOW)
+    decoder = codecs.getincrementaldecoder("utf-8")()
     try:
         while True:
             print("\0338\033[J", end="")
@@ -115,8 +128,16 @@ def composer(codex):
                     else "\033[2;7m" + hint[0] + "\033[27m" + hint[1:] + "\033[0m\033[3G"
                 )
             print(marker + body, end="", flush=True)
-            ch = sys.stdin.read(1)
-            if not ch or ch == "\x04":
+            ch = ""
+            while not ch:
+                while not select.select([0], [], [], 0.1)[0]:
+                    if painted and os.get_terminal_size() != painted:
+                        raise Resized(draft)
+                byte = os.read(0, 1)
+                if not byte:
+                    return "/exit"
+                ch = decoder.decode(byte)
+            if ch == "\x04":
                 return "/exit"
             if ch in "\r\n":
                 return draft
@@ -131,9 +152,20 @@ def composer(codex):
         print("\033[?25h", end="", flush=True)
 
 
+def saved_pane():
+    """What the scenario says about this pane, if it seeded the workspaces."""
+    place = re.fullmatch(r"w(\d+):p(\d+)", os.getenv("SHEPR_PANE_ID", ""))
+    try:
+        space, index = (int(number) - 1 for number in place.groups())
+        return scene["workspaces"][space]["panes"][index]
+    except (AttributeError, KeyError, IndexError):
+        return {}
+
+
 def pane():
+    config = saved_pane()
     state = args[0] if args else "idle"
-    prompt = ""
+    prompt = draft = ""
     codex = name == "codex"
     launched = not codex and "--session-id" in args
     session = args[args.index("--session-id") + 1] if launched else str(uuid.uuid4())
@@ -148,6 +180,12 @@ def pane():
                 "pane.report_agent_session", **hook, seq=time.time_ns(), session_start_source="startup"
             )
         )
+    if not codex and "replies" in scene and hook["pane_id"]:
+        # Like Claude's status command, a child without the login token.
+        env = dict(os.environ, CLAUDE_PID=str(os.getpid()))
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        subprocess.Popen(["/usr/bin/python3", "-IB", "/tools/reply.py"], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if launched and "receipt_delay" in scene:
         time.sleep(scene["receipt_delay"])
         record(receipt=api(
@@ -155,13 +193,18 @@ def pane():
             seq=time.time_ns(), offer=uuid.uuid4().hex, receipt=args[-1],
         ))
     while True:
+        painted = os.get_terminal_size() if config else None
         title = {
             "working": "\u280b Working",
             "permission": "Action Required",
             "question": "Action Required",
         }.get(state, name)
+        if "title" in config and state not in ("permission", "question"):
+            # Claude marks its title. The sidebar shows it without the mark.
+            title = ("\u280b " if state == "working" else "\u2733 ") + config["title"]
         print("\033]0;" + title + "\007", end="")
         print("\033[2J\033[H\033[36m" + ("OpenAI Codex" if codex else "Claude Code") + "\033[0m\n")
+        print(config.get("text", "").strip("\n"))
         print(prompt)
         print(
             {
@@ -190,7 +233,12 @@ def pane():
             time.sleep(scene.get("work", 1))
             state = "finished"
             continue
-        line = input() if state in ("permission", "question") else composer(codex)
+        try:
+            line = input() if state in ("permission", "question") else composer(codex, draft, painted)
+        except Resized as change:
+            draft = change.args[0]
+            continue
+        draft = ""
         record(prompt=line)
         if line == "/exit":
             break
@@ -246,6 +294,67 @@ def runs():
         time.sleep(60)
 
 
+def write_all(value):
+    print(json.dumps(value, separators=(",", ":")), flush=True)
+
+
+def brokkr():
+    """`brokkr lock --live`: docs/commands/check.hygiene.md and src/lock/live.rs
+    in the brokkr checkout have the format."""
+    config = scene["brokkr"]
+    if args != ["lock", "--live"]:
+        sys.exit("only lock --live has a stand-in")
+    write_all({"event": "version", "version": 1})
+    if config == "failed":
+        sys.exit("[error] cannot inspect the lock")
+
+    def entrant(event, row, number):
+        project, arguments = row.get("project"), row.get("args", "check")
+        # Counted from the launch, not from this process, so a restarted
+        # stream tells the same times.
+        write_all({
+            "event": event, "at_unix_ms": int((settings["started"] - row.get("age", 0)) * 1000),
+            "id": f"{number:032x}", "project": project, "command": arguments.split()[0],
+            "args": arguments, "root": row.get("root", f"/home/folk/Programs/{project or 'scratch'}"),
+        })
+
+    if "holder" in config:
+        entrant("acquired", config["holder"], 0)
+    queue = [row for row in config.get("queue", []) for _ in range(row.get("times", 1))]
+    for number, row in enumerate(queue, start=1):
+        entrant("queued", row, number)
+    write_all({"event": "ready"})
+    # It has nothing more to say, and ends when its reader goes away.
+    reader = select.poll()
+    reader.register(sys.stdout, 0)
+    reader.poll()
+
+
+def ssh():
+    """Runs the command in the sandbox of another machine. machine.py is the
+    other end. It gets these very pipes, so nothing is copied here."""
+    at = args.index("-T")
+    target, command = args[at + 1], " ".join(args[at + 2 :])
+    state = {row["name"]: row.get("state", "online") for row in scene["machines"]}.get(target)
+    if state == "login":
+        print(f"{target}: Permission denied (publickey).", file=sys.stderr)
+        sys.exit(255)
+    try:
+        if state == "offline":
+            raise OSError
+        remote = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        remote.connect(str(HOME / "machines" / target / "sshd"))
+    except OSError:
+        print(f"ssh: connect to host {target} port 22: No route to host", file=sys.stderr)
+        sys.exit(255)
+    with remote:
+        socket.send_fds(remote, [command.encode()], [0, 1, 2])
+        for stream in (0, 1, 2):
+            os.close(stream)
+        status = remote.recv(1)
+    os._exit(status[0] if status else 255)
+
+
 record(args=args)
 if name == "claude" and "stream-json" in args:
     master()
@@ -253,10 +362,14 @@ elif name in ("claude", "codex"):
     pane()
 elif name == "hrafnar" and args[0] in ("ps", "transcript"):
     runs()
+elif name == "brokkr":
+    brokkr()
+elif name == "ssh" and "machines" in scene:
+    ssh()
 elif name == "login":
     if scene["external"] == "failed":
         sys.exit(1)
-    print("fixture-external-0000000000000000")
+    print(TOKEN)
 elif name == "terminal":
     for i in range(scene.get("lines", 80)):
         print(f"\033[38;5;{i % 256}m{i:04}   \u6771\u4eac  bl\u00e5b\u00e6r   \U0001f600\033[0m")
@@ -265,20 +378,28 @@ elif name == "agy" and args[-2:] == ["usage", "--json"]:
     config = scene["agy"]
     if "error" in config:
         sys.exit(config["error"])
-    reset = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=config.get("reset", 1800))
-    bucket = {
-        "id": "gemini-demo",
-        "window": "5h",
-        "remaining_fraction": config.get("left", 0.7),
-        "reset_time": reset.isoformat().replace("+00:00", "Z"),
-    }
+
+    def bucket(row):
+        result = {"id": row.get("id", "gemini-demo"), "window": row.get("window", "5h"),
+                  "remaining_fraction": row.get("left", 0.7)}
+        if row.get("reset") != "unknown":
+            reset = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=row.get("reset", 1800))
+            result["reset_time"] = reset.isoformat().replace("+00:00", "Z")
+        return result
+
+    if "account" in config:
+        # agy's own log is where shepr learns that two hosts share a login.
+        Path(args[args.index("--log-file") + 1]).write_text(
+            f"server_oauth.go:1] applyAuthResult: email={config['account']}, authMethod=fixture\n"
+        )
+    buckets = [bucket(row) for row in config.get("windows", [config])]
     print(
         json.dumps(
             config.get(
                 "body",
                 {
                     "status": "SUCCESS",
-                    "command": {"name": "usage", "data": {"groups": [{"buckets": [bucket]}]}},
+                    "command": {"name": "usage", "data": {"groups": [{"buckets": buckets}]}},
                 },
             )
         )

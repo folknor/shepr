@@ -242,11 +242,11 @@ impl Dictation {
                     );
                 }
                 if c.rows.is_empty() {
-                    add("Add stopp", "+ Add stopp".into(), Item::Stopp);
+                    add("Add stopp", "Add".into(), Item::Stopp);
                 }
                 add(
                     "Add phrase",
-                    "+ Add phrase".into(),
+                    "Add".into(),
                     Item::Go(Page::Edit(c.rows.len())),
                 );
                 for (i, (_, text, scope, action)) in c.rows.iter().enumerate() {
@@ -797,24 +797,41 @@ impl Desktop {
         let s = &self.settings;
         let p = &self.voice.panel;
         let selected = item.chosen(&self.voice.choices, p.page);
-        let list = matches!(
-            item,
-            Item::Go(Page::Words | Page::Models | Page::Devices | Page::Names)
-        );
+        let list = matches!(item, Item::Go(Page::Words | Page::Models | Page::Devices));
+        let state = matches!(item, Item::Listen | Item::Correct).then(|| label.clone());
         let value = if matches!(item, Item::Listen | Item::Correct) {
-            let on = label == "On";
-            div().flex().items_center().gap_2().child(label).child(
+            crate::chrome::toggle(s, label == "On")
+        } else if matches!(item, Item::Language) {
+            // Both are in view, and a click anywhere takes the other one.
+            div().flex().children(["English", "Norwegian"].map(|name| {
                 div()
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .w(s.ui(30.))
-                    .h(s.ui(17.))
-                    .px(gpui::px(2.))
-                    .when(on, Div::justify_end)
-                    .bg(rgb(if on { 0x378b79 } else { 0x51647b }))
-                    .child(div().size(s.ui(12.)).rounded_full().bg(rgb(0xe2ebf6))),
-            )
+                    .px(gpui::px(10.))
+                    .py(gpui::px(1.))
+                    .rounded_sm()
+                    .when(name == label, |d| d.bg(rgb(0x3a4a5c)))
+                    .when(name != label, |d| d.text_color(rgb(0x9baec2)))
+                    .child(name)
+            }))
+        } else if matches!(item, Item::Go(Page::Names)) {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_color(rgb(0x9baec2))
+                .child(label)
+                // Its ink ends short of its box.
+                .child(
+                    crate::chrome::Icon::Forward
+                        .draw(s.ui(14.), 0x9baec2)
+                        .mr(gpui::px(-4.)),
+                )
+        } else if matches!(item, Item::Stopp) || name == "Add phrase" {
+            div()
+                .flex()
+                .items_center()
+                .gap(gpui::px(6.))
+                .child(crate::chrome::Icon::Plus.draw(s.ui(12.), 0xdce5ef))
+                .child(label)
         } else if matches!(item, Item::Go(Page::Action(_) | Page::When(_))) {
             div()
                 .flex()
@@ -822,12 +839,7 @@ impl Desktop {
                 .justify_between()
                 .gap_1()
                 .child(div().min_w_0().child(label))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(0x93b6d9))
-                        .child("\u{2304}"),
-                )
+                .child(crate::chrome::Icon::Down.draw(s.ui(14.), 0x9baec2))
         } else if list {
             s.choice(label)
         } else {
@@ -837,8 +849,15 @@ impl Desktop {
                 label
             })
         };
-        let field = s
-            .field(i == p.index)
+        let bare = matches!(item, Item::Listen | Item::Correct | Item::Go(Page::Names));
+        let field = if bare {
+            // A switch, or a row that opens a page. The keys frame its whole row.
+            div()
+        } else {
+            s.field(i == p.index)
+                .when(matches!(item, Item::Language), |d| d.p(gpui::px(3.)))
+        };
+        let field = field
             .when(selected == Some(true), |r| r.text_color(rgb(0x92e4cd)))
             .when(matches!(item, Item::Remove(_)), |r| {
                 r.text_color(rgb(0xffbcab))
@@ -855,7 +874,16 @@ impl Desktop {
                 r.child(s.hint().child("Selected"))
             });
         let row = if let Some(title) = title {
-            s.setting(title).child(field.max_w(gpui::relative(0.62)))
+            s.setting(title)
+                .child(field.max_w(gpui::relative(0.62)))
+                .when(bare, |row| {
+                    let frame = if i == p.index { 0x73b4efff } else { 0 };
+                    row.mx(gpui::px(-crate::chrome::PAD))
+                        .px(gpui::px(crate::chrome::PAD - 1.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(gpui::rgba(frame))
+                })
         } else {
             field
         };
@@ -868,6 +896,12 @@ impl Desktop {
             })
             .when_some(selected, gpui::StatefulInteractiveElement::aria_selected)
             .aria_label(name)
+            // The switch has no word, so say it here.
+            .when_some(state, gpui::StatefulInteractiveElement::aria_value)
+            .when(matches!(item, Item::Go(Page::Models)), |row| {
+                let file = self.voice.choices.model.clone();
+                row.tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(file.clone())).into())
+            })
             .on_click(cx.listener(move |d, _, _, cx| d.speech_item(item.clone(), cx)))
     }
     fn phrase_row(
@@ -997,6 +1031,9 @@ impl Desktop {
         }
         let mut list = div()
             .id("voice-options")
+            // Room for the outline of a control at the edge.
+            .mx(gpui::px(-crate::chrome::PAD))
+            .px(gpui::px(crate::chrome::PAD))
             .pb_3()
             .flex_1()
             .min_h_0()
@@ -1018,16 +1055,13 @@ impl Desktop {
                     "Microphone".to_string()
                 }
                 Item::Language => "Language".into(),
-                Item::Go(Page::Models) => {
-                    hint = Some(v.choices.model.clone());
-                    "Speech model".into()
-                }
-                Item::Go(Page::Names) => "Names".into(),
+                Item::Go(Page::Models) => "Speech model".into(),
+                Item::Go(Page::Names) => "Name correction".into(),
                 Item::Correct => "Correct names".into(),
                 Item::Go(Page::Triggers(k)) => format!("{k:?} triggers"),
                 Item::Listen => {
                     block = block.child(s.group("Listening"));
-                    hint = Some("One window listens in the background.".into());
+                    hint = Some("At most one window can listen at a time.".into());
                     "Listen all the time".into()
                 }
                 Item::Go(Page::Words) => {
@@ -1060,18 +1094,19 @@ impl Desktop {
                 }
                 Item::Stopp => {
                     block = block.child(s.group("Phrases"));
-                    s.setting("Interrupt with stopp")
+                    s.setting("Interrupt with \"stopp\"")
                         .child(self.speech_button(i, button, None, cx))
                 }
                 Item::Go(Page::Edit(index)) if *index == v.choices.rows.len() => {
                     if !v.choices.rows.is_empty() {
                         block = block.child(s.group("Phrases"));
                     }
-                    div()
-                        .flex()
-                        .justify_end()
-                        .py_1()
-                        .child(self.speech_button(i, button, None, cx))
+                    s.setting(if v.choices.rows.is_empty() {
+                        "Your own phrase"
+                    } else {
+                        "Another phrase"
+                    })
+                    .child(self.speech_button(i, button, None, cx))
                 }
                 Item::Go(Page::Edit(index)) => {
                     let mut cells = vec![(i, button.clone())];
@@ -1098,7 +1133,8 @@ impl Desktop {
             if let Some(text) = hint {
                 block = block.child(
                     s.hint()
-                        .pb_1()
+                        .mt(gpui::px(-5.))
+                        .pb_2()
                         .when(problem, |r| r.text_color(rgb(0xffbc83)))
                         .child(text),
                 );

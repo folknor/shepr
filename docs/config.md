@@ -57,27 +57,30 @@ and row templates. A bad setting in either key table fails the whole file.
 
 ## Window settings
 
-Choose Settings in the sidebar, search Commands for
+Choose the Settings button at the foot of the sidebar, search Commands for
 Open settings or press Ctrl+Shift+E. Changes take effect immediately. Esc backs
-out of a picker or closes Settings. The Master draft stays in place.
+out of a picker or closes Settings. The Master draft stays in place. The panes
+move aside for Settings, or stay behind it in a narrow window.
 
 Scale resizes everything in the window, from 50 to 200 percent in steps of
 10. It multiplies the desktop's own scale, and the sizes below still apply on
 top. The open window keeps its size, and the next one opens at the scale. It
 is remembered on this host.
 
-Title (16 px) sets the scale for headings, Body (14 px) for interface
+Titles (16 px) sets the scale for headings, Interface (14 px) for interface
 text including chat and Terminal (15 px) for pane cells. The ranges in
 logical pixels are 11 to 26, 10 to 22 and 9 to 36 respectively. Choose a
 family to open the list at the current choice. Type to filter. Scroll with
 the mouse wheel, or use Up, Down, Page Up and Page Down. Press Enter or
-click a row to choose. Names use Body and each sample uses its own face.
-Terminal offers only fixed-width families. Reset beside a family restores
-the bundled JetBrains Mono. Reset beside a size restores that size alone.
+click a row to choose. Names use Interface and each sample uses its own face.
+Terminal offers only fixed-width families and starts with the bundled JetBrains
+Mono. Titles and Interface start with the first installed of Adwaita Sans, Inter,
+Cantarell and Noto Sans, or else the same bundled face. An arrow appears beside
+a row that differs from its defaults, and restores both family and size.
 Use Up and Down to select Scale or a role, Left and Right to resize and 0 to
 reset it. Lua may set chrome sizes explicitly. See `shepr man layout`.
 
-Under Fonts, Vector text switches the whole window from sprites to
+Below the fonts, Vector text switches the whole window from sprites to
 unhinted, grayscale vector outlines. It starts off. GPUI still uses sprites
 for emoji and glyphs without usable outlines, and for all text where the
 graphics adapter cannot draw outlines. It does not report which, so the
@@ -105,8 +108,8 @@ sample once. Add `--window PID` to select one of several windows.
   to the left beside Settings, and yields to voice feedback and short
   Master windows.
 
-Microphone and dictation language use the same choices as the dictation
-shortcuts. System default and Norwegian are the initial values.
+Microphone and dictation language are under Speech and phrases and use the
+same choices as the dictation shortcuts. System default and Norwegian are the initial values.
 
 These choices live in the GUI directory under the host's client state
 directory (`$XDG_STATE_HOME/shepr-client/gui`, normally

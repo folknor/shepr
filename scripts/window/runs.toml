@@ -1,6 +1,6 @@
 # The first run moves to a new session, the second keeps talking and the third
 # makes many calls in the forms codex records.
-steps = ["text:RUNS    3", "until:Run fern · codex working", "until:Run straumr · claude working"]
+steps = ["text:Runs", "until:Run fern · codex working", "until:Run straumr · claude working"]
 
 [[runs]]
 launch = "moves"

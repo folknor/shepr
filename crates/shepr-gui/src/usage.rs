@@ -1,8 +1,8 @@
 //! Account membership and sample selection belong to WindowSession. Use the
 //! reporting server's clock so a skewed desktop cannot revive a spent budget.
 use crate::{
-    Desktop,
-    sidebar::{line, muted, title},
+    Desktop, chrome,
+    sidebar::{dot, line, muted, title},
 };
 use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 pub(super) use shepr_client::usage::master_accounts;
@@ -10,7 +10,10 @@ use shepr_client::usage::{
     Account, CODEX_RESETS_URL, Standing, limit, login_problem, reply_age, reset_notice,
 };
 use shepr_layout::Style;
-use shepr_protocol::usage::{CodexReset, Health, Provider};
+use shepr_protocol::{
+    AgentStatus,
+    usage::{CodexReset, Health, Provider},
+};
 
 fn urgent(h: Health) -> bool {
     login_problem(h).is_some()
@@ -24,12 +27,13 @@ fn notice(a: &Account) -> Option<(&'static str, bool)> {
         .find(|h| urgent(*h))
         .unwrap_or(a.reading.health);
     let label = match health {
-        Health::Expired => "! Expired",
-        Health::Rejected => "! Rejected",
-        Health::Denied => "! Denied",
-        Health::ClaudeHelperFailed => "! Helper",
-        Health::InvalidFile | Health::Unreadable | Health::LoggedOut => "! Login",
-        Health::Missing => "Sign in",
+        Health::Expired => "Expired",
+        Health::Rejected => "Rejected",
+        Health::Denied => "Denied",
+        Health::ClaudeHelperFailed => "Helper failed",
+        Health::InvalidFile | Health::Unreadable | Health::LoggedOut | Health::Missing => {
+            "Signed out"
+        }
         Health::Pending => "Checking",
         Health::AwaitingReply => "Awaiting limits",
         Health::Current if a.reading.missing_percent_reason().is_some() => "No limits",
@@ -109,7 +113,7 @@ fn details(a: &Account, style: Style, reset: Option<CodexReset>) -> Div {
         body = body.child(muted(style).child(reason));
     }
     if !sample.windows.is_empty() {
-        body = body.child(muted(style).text_right().child("LEFT    RESET"));
+        body = body.child(muted(style).text_right().child("Left    Resets in"));
     }
     for (index, w) in sample.windows.iter().enumerate() {
         let shepr_client::usage::Limit { name, left, reset } = limit(sample, index);
@@ -156,62 +160,91 @@ fn details(a: &Account, style: Style, reset: Option<CodexReset>) -> Div {
     body
 }
 
-fn summary(a: &Account, style: Style) -> Div {
-    let mut body = div()
-        .py(px(3.))
-        .border_t_1()
-        .border_color(rgb(0x34404e))
-        .child(
-            line()
-                .flex_wrap()
-                .justify_between()
-                .gap_y_0()
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w_full()
-                        .text_size(px(style.small.into()))
-                        .font_weight(FontWeight::BOLD)
-                        .overflow_hidden()
-                        .child(a.compact_label()),
-                )
-                .when_some(notice(a), |d, (label, alert)| {
-                    d.child(
-                        muted(style)
-                            .flex_none()
-                            .when(alert, |d| {
-                                d.text_color(rgb(style.blocked))
-                                    .font_weight(FontWeight::BOLD)
-                            })
-                            .child(label),
-                    )
-                }),
-        );
+/// Days once hours stop meaning much.
+fn until(minutes: Option<u64>) -> String {
+    match minutes {
+        None => "-".into(),
+        Some(0) => "due".into(),
+        Some(m) if m >= 2880 => format!("{}d {}h", m / 1440, m / 60 % 24),
+        Some(m) if m >= 60 => format!("{}h", m / 60),
+        Some(m) => format!("{m}m"),
+    }
+}
+
+/// Every limit of an account, for the tooltip of its one line.
+fn every_limit(a: &Account) -> String {
+    let mut lines = vec![a.compact_label()];
     if let Standing::Figures(figures) = a.standing() {
-        for figure in figures {
-            let color = match figure.left {
-                Some(_) if figure.low() => style.blocked,
-                Some(_) => style.idle,
-                None => style.muted,
-            };
-            let left = figure.left.map_or_else(|| "?".into(), |v| format!("{v}%"));
-            let age = figure.age.unwrap_or_default();
-            let middle = format!("{} {age}", figure.tag).trim().to_owned();
-            body = body.child(
-                line()
-                    .child(muted(style).flex_none().text_color(rgb(color)).child(left))
-                    .child(muted(style).flex_1().min_w_0().truncate().child(middle))
-                    .child(muted(style).flex_none().child(figure.reset)),
-            );
+        for f in figures {
+            let left = f.left.map_or_else(|| "?".into(), |v| format!("{v}%"));
+            let mut text = format!("{} {left} left, resets in {}", f.tag, until(f.minutes));
+            if let Some(age) = f.age {
+                text.push_str(&format!(", seen {age}"));
+            }
+            lines.push(text.trim().to_owned());
         }
     }
-    body
+    lines.join("\n")
+}
+
+/// One line in the columns of the sidebar: name, percent left, time to reset.
+fn columns(style: Style, alert: bool, name: String, left: Div, right: Div) -> Div {
+    let small = f32::from(style.small);
+    line()
+        .px(px(chrome::PAD))
+        .py(px(1.))
+        .rounded_md()
+        .text_size(px(small))
+        .line_height(px(small + 6.))
+        .child(if alert {
+            dot(style, AgentStatus::Blocked)
+        } else {
+            div().flex_none().size(px(8.))
+        })
+        .child(title(name))
+        .child(chrome::figures(left).flex_none())
+        .child(
+            chrome::figures(right)
+                .flex_none()
+                .min_w(px(small * 3.7))
+                .text_right(),
+        )
+}
+
+/// The limit closest to running out stands for the account. The card has all.
+fn summary(a: &Account, style: Style) -> Div {
+    let notice = notice(a);
+    let alert = notice.is_some_and(|(_, alert)| alert);
+    let tightest = match a.standing() {
+        Standing::Figures(figures) => figures
+            .into_iter()
+            .min_by_key(|f| f.left.unwrap_or(u8::MAX)),
+        _ => None,
+    };
+    let (mut left, mut right) = (div(), div().text_color(rgb(style.muted)));
+    if let Some(f) = tightest {
+        left = left
+            .when(f.low(), |d| d.text_color(rgb(style.blocked)))
+            .child(f.left.map_or_else(|| "?".into(), |v| format!("{v}%")));
+        right = right.child(until(f.minutes));
+    }
+    if let Some((label, alert)) = notice {
+        right = div()
+            .text_color(rgb(if alert { style.blocked } else { style.muted }))
+            .child(label);
+    }
+    columns(style, alert, a.compact_label(), left, right)
+}
+
+/// How many lines the sidebar needs.
+pub(super) fn rows(accounts: &[Account], reset: Option<CodexReset>) -> usize {
+    usize::from(reset.is_some()) + accounts.iter().filter(|a| a.listed()).count()
 }
 
 /// Whether the sidebar has anything to say. The details card opens on the full list even
 /// when it has not.
 pub(super) fn shown(accounts: &[Account], reset: Option<CodexReset>) -> bool {
-    reset.is_some() || accounts.iter().any(Account::listed)
+    rows(accounts, reset) > 0
 }
 
 // Verified accounts survive label, host and sample changes. Without an
@@ -249,7 +282,6 @@ pub(super) fn relocate(index: usize, old: &[Account], new: &[Account]) -> Option
 }
 
 pub(super) fn usage(
-    shortcut: String,
     accounts: &std::sync::Arc<Vec<Account>>,
     reset: Option<CodexReset>,
     style: Style,
@@ -268,23 +300,16 @@ pub(super) fn usage(
                 .overflow_x_scroll()
                 .gap(px(f32::from(style.spacing) + 10.))
         })
-        .px(px(9.))
-        .py(px(3.))
-        .text_size(px(style.font.into()))
-        .line_height(px(f32::from(style.font.max(style.small)) + 4.))
+        .px(px(chrome::INSET))
+        .pb(px(chrome::INSET))
         .when(!style.strip, |d| {
-            d.child(
-                muted(style)
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_1()
-                    .justify_between()
-                    .child("LIMITS LEFT")
-                    .child(shortcut),
-            )
+            d.child(chrome::section(style, "Limits left", None))
         })
+        // It applies to everybody, so it is no account. The card credits the source.
         .when_some(reset, |d, reset| {
-            d.child(reset_banner(reset, style, "codex-reset"))
+            let (name, when) = reset_notice(reset);
+            let when = div().text_color(rgb(style.working)).child(when);
+            d.child(columns(style, false, name.into(), div(), when).flex_none())
         })
         // Number before filtering: the card and its keys go through every account.
         .children(
@@ -294,6 +319,7 @@ pub(super) fn usage(
                 .filter(|(_, a)| a.listed())
                 .map(|(i, a)| {
                     let shown = std::sync::Arc::clone(accounts);
+                    let hint = every_limit(a);
                     summary(a, style)
                         .when(style.strip, |d| {
                             d.flex_none().w(px(f32::from(style.font) * 17.))
@@ -303,6 +329,7 @@ pub(super) fn usage(
                         .aria_label(a.label.clone())
                         .cursor_pointer()
                         .hover(move |d| d.bg(rgb(style.hover)))
+                        .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.clone())).into())
                         .on_click(cx.listener(move |d, _, _, cx| {
                             if let Some(index) = relocate(i, &shown, &d.display.accounts) {
                                 d.open_usage(index, cx);
@@ -314,6 +341,7 @@ pub(super) fn usage(
 
 impl Desktop {
     pub(super) fn open_usage(&mut self, i: usize, cx: &mut gpui::Context<'_, Self>) {
+        self.close_settings(cx);
         self.marked.clear();
         self.pressed = None;
         self.usage_scroll = gpui::ScrollHandle::new();
@@ -396,6 +424,20 @@ mod tests {
     use shepr_protocol::usage::Window;
 
     #[test]
+    fn long_waits_are_told_in_days() {
+        for (minutes, shown) in [
+            (None, "-"),
+            (Some(0), "due"),
+            (Some(59), "59m"),
+            (Some(300), "5h"),
+            (Some(2879), "47h"),
+            (Some(8250), "5d 17h"),
+        ] {
+            assert_eq!(until(minutes), shown);
+        }
+    }
+
+    #[test]
     fn open_card_follows_provider_and_identity_or_closes() {
         use shepr_protocol::usage::{Provider, Reading};
         let mut a = Account {
@@ -471,6 +513,6 @@ mod tests {
         });
         assert_eq!(notice(&a), Some(("Check host", false)));
         a.hosts[0].1 = Health::Expired;
-        assert_eq!(notice(&a), Some(("! Expired", true)));
+        assert_eq!(notice(&a), Some(("Expired", true)));
     }
 }

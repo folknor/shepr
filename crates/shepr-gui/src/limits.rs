@@ -28,6 +28,12 @@ pub(crate) const OPEN_PANE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const FRAME_EDGE: f32 = 6.;
 pub(crate) const TITLE_HEIGHT: f32 = 28.;
+/// What a sidebar keeps free at its edges, and how much further in its text,
+/// dots and values stand.
+pub(crate) const SIDEBAR_INSET: f32 = 8.;
+pub(crate) const SIDEBAR_PAD: f32 = 10.;
+/// How much of a list fades where it goes on.
+pub(crate) const LIST_FADE: f32 = 10.;
 
 pub(crate) const SHOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const SHOT_NOTICE: Duration = Duration::from_secs(4);

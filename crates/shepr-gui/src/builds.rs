@@ -1,18 +1,21 @@
 //! The build queue: each host's global brokkr lock, in a column to the right of
-//! the whole Lua layout. The layout gets the width that is left.
+//! the whole Lua layout. The layout gets the width that is left. Machines with
+//! work come first and the others share a line, so nothing hides behind a tab.
 use crate::{
     Desktop,
+    chrome::{self, Icon},
     limits::BUILD_TICK,
-    sidebar::{Hint, Machine, line, muted, title},
+    sidebar::{Hint, Machine, dot, line, muted, title},
 };
 use gpui::{Context, Div, FontWeight, Pixels, div, prelude::*, px, rgb};
-use shepr_protocol::builds::{Build, Builds};
+use shepr_protocol::{
+    AgentStatus,
+    builds::{Build, Builds},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) struct Panel {
     pub open: bool,
-    /// The host picked last. The first host stands in until then.
-    host: Option<String>,
     scroll: gpui::ScrollHandle,
     tick: Option<gpui::Task<()>>,
 }
@@ -21,7 +24,6 @@ impl Panel {
     pub(super) fn new(open: bool) -> Self {
         Self {
             open,
-            host: None,
             scroll: Default::default(),
             tick: None,
         }
@@ -30,7 +32,7 @@ impl Panel {
     /// What it takes from a window `available` wide.
     pub(super) fn width(&self, available: Pixels, settings: &crate::settings::Settings) -> Pixels {
         if self.open {
-            settings.ui(300.).min(available * 0.45).floor()
+            settings.ui(320.).min(available * 0.45).floor()
         } else {
             px(0.)
         }
@@ -45,8 +47,8 @@ fn elapsed(since: Option<u64>, now: u64) -> String {
     let seconds = now.saturating_sub(since) / 1000;
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
         (0, 0, s) => format!("{s}s"),
-        (0, m, s) => format!("{m}m {s:02}s"),
-        (h, m, _) => format!("{h}h {m:02}m"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, _) => format!("{h}h {m}m"),
     }
 }
 
@@ -73,9 +75,25 @@ fn jobs(builds: &Builds) -> usize {
     }
 }
 
+fn busy(machine: &Machine) -> bool {
+    machine.online() && jobs(&machine.builds) > 0
+}
+
+/// Why a machine has nothing to show.
+fn quiet(machine: &Machine) -> &'static str {
+    match &machine.builds {
+        _ if !machine.online() => "Offline",
+        Builds::Queue { .. } => "Idle",
+        Builds::Unknown => "No answer from brokkr",
+        Builds::Missing => "No brokkr",
+    }
+}
+
 impl Desktop {
     pub(super) fn toggle_builds(&mut self, cx: &mut Context<'_, Self>) {
-        self.builds.open = !self.builds.open;
+        // Behind Settings the column is out of sight, so this brings it forward.
+        self.builds.open = self.settings.open || !self.builds.open;
+        self.close_settings(cx);
         self.settings.save_flag("builds", self.builds.open);
         cx.notify();
     }
@@ -91,13 +109,8 @@ impl Desktop {
             return content;
         }
         let nav = std::sync::Arc::clone(&self.display.nav);
-        let shown = nav
-            .machines
-            .iter()
-            .find(|m| Some(&m.label) == self.builds.host.as_ref())
-            .or(nav.machines.first());
         // Only running clocks need a frame of their own.
-        if self.builds.tick.is_none() && shown.is_some_and(|m| m.online() && jobs(&m.builds) > 0) {
+        if self.builds.tick.is_none() && nav.machines.iter().any(busy) {
             self.builds.tick = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(BUILD_TICK).await;
                 let _gone = this.update(cx, |d, cx| {
@@ -107,35 +120,37 @@ impl Desktop {
             }));
         }
         let style = self.layout.style;
-        let mut tabs = div().flex_none().flex().flex_wrap().gap_1().px_2().pb_2();
-        for m in &nav.machines {
-            let selected = shown.is_some_and(|s| s.label == m.label);
-            let label = m.label.clone();
-            let count = if m.online() { jobs(&m.builds) } else { 0 };
-            let text = if count > 0 {
-                format!("{label} {count}")
-            } else {
-                label.clone()
-            };
-            tabs = tabs.child(
-                div()
-                    .id(gpui::SharedString::from(format!("builds-{label}")))
-                    .role(gpui::Role::Tab)
-                    .aria_label(format!("Builds on {label}"))
-                    .aria_selected(selected)
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(style.hover)))
-                    .when(selected, |d| d.bg(rgb(style.selected)))
-                    .when(!selected, |d| d.text_color(rgb(style.muted)))
-                    .child(text)
-                    .on_click(cx.listener(move |d, _, _, cx| {
-                        d.builds.host = Some(label.clone());
-                        d.builds.scroll = Default::default();
-                        cx.notify();
-                    })),
+        let close = chrome::icon_button(
+            &self.settings,
+            style,
+            Icon::Close,
+            "Hide builds",
+            &self.shortcut_label("builds"),
+            false,
+        )
+        .on_click(cx.listener(|d, _, _, cx| d.toggle_builds(cx)));
+        let mut list = div()
+            .id("build-queue")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.builds.scroll)
+            .px(px(chrome::INSET))
+            .pb(px(chrome::INSET))
+            .line_height(px(f32::from(style.font.max(style.small)) + 4.));
+        for m in nav.machines.iter().filter(|m| busy(m)) {
+            list = list.child(self.queue(m));
+        }
+        for m in nav.machines.iter().filter(|m| !busy(m)) {
+            list = list.child(
+                chrome::figures(muted(style))
+                    .flex()
+                    .justify_between()
+                    .pl(px(chrome::PAD + 16.))
+                    .pr(px(chrome::PAD))
+                    .py(px(3.))
+                    .child(m.label.clone())
+                    .child(quiet(m)),
             );
         }
         let panel = div()
@@ -147,42 +162,12 @@ impl Desktop {
             .overflow_hidden()
             .bg(rgb(style.chrome))
             .border_l_1()
-            .border_color(rgb(0x34404e))
+            .border_color(rgb(chrome::EDGE))
             .font_family(self.settings.body())
             .text_color(rgb(style.text))
             .text_size(px(style.font.into()))
-            .child(
-                line()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .font_weight(FontWeight::BOLD)
-                    .font_family(self.settings.title())
-                    .child(title("Builds".into()))
-                    .child(
-                        muted(style)
-                            .id("hide-builds")
-                            .role(gpui::Role::Button)
-                            .aria_label("Hide builds")
-                            .flex_none()
-                            .cursor_pointer()
-                            .hover(|d| d.text_color(rgb(style.text)))
-                            .child("Hide")
-                            .on_click(cx.listener(|d, _, _, cx| d.toggle_builds(cx))),
-                    ),
-            )
-            .child(tabs)
-            .child(
-                div()
-                    .id("build-queue")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.builds.scroll)
-                    .px_3()
-                    .pb_3()
-                    .children(shown.map(|m| self.queue(m))),
-            );
+            .child(chrome::header(&self.settings, "Builds".into(), None, close))
+            .child(list);
         div()
             .size_full()
             .flex()
@@ -190,68 +175,104 @@ impl Desktop {
             .child(panel)
     }
 
-    fn queue(&self, machine: &Machine) -> Div {
+    /// A machine in its hue, then what runs there and what waits, in order.
+    fn queue(&self, machine: &Machine) -> gpui::Stateful<Div> {
         let style = self.layout.style;
-        let note = |text: &'static str| div().child(muted(style).child(text));
-        if !machine.online() {
-            return note("Offline");
-        }
-        let (holder, waiting, more) = match &machine.builds {
-            Builds::Unknown => return note("brokkr has not reported its lock."),
-            Builds::Missing => return note("brokkr is not installed on this host."),
-            Builds::Queue {
-                holder,
-                waiting,
-                more,
-            } => (holder, waiting, *more),
+        // Its rows are numbered from zero again, so they need a scope of their own.
+        let root = div().id(gpui::SharedString::from(format!("queue-{}", machine.label)));
+        let Builds::Queue {
+            holder,
+            waiting,
+            more,
+        } = &machine.builds
+        else {
+            return root;
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|t| u64::try_from(t.as_millis()).ok())
             .unwrap_or_default();
-        let heading = |text: String| {
-            muted(style)
-                .pt_2()
-                .pb_1()
-                .font_weight(FontWeight::BOLD)
-                .child(text)
-        };
         let row = |index: usize, build: &Build| {
             let hint = format!("brokkr {}\n{}", build.args, build.root);
+            // A waiting job has its place in the queue where a running one has
+            // its dot. A ring would say idle, as it does for an agent.
+            let place = if index == 0 {
+                dot(style, AgentStatus::Working)
+            } else {
+                chrome::figures(muted(style))
+                    .flex_none()
+                    .w(px(8.))
+                    // Two digits grow into the margin, not towards the name.
+                    .when(index > 9, |d| d.w(px(16.)).ml(px(-8.)).text_right())
+                    .child(index.to_string())
+            };
             div()
                 .id(index)
-                .py_1()
+                .px(px(chrome::PAD))
+                .py(px(style.padding.into()))
                 .child(
-                    line().child(title(name(build))).child(
-                        muted(style)
+                    line().child(place).child(title(name(build))).child(
+                        chrome::figures(muted(style))
                             .flex_none()
                             .child(elapsed(build.since_unix_ms, now)),
                     ),
                 )
-                .child(muted(style).truncate().child(build.args.clone()))
+                .child(
+                    line().pl(px(16.)).child(
+                        muted(style)
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(self.settings.terminal().family.clone())
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(build.args.clone()),
+                    ),
+                )
                 .when(!self.popup_open(), |d| {
                     d.tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
                 })
         };
-        let mut list = div().child(heading("RUNNING".into()));
-        list = match holder {
-            Some(build) => list.child(row(0, build)),
-            None => list.child(muted(style).child("Nothing")),
+        let (text, ground) = machine
+            .hue()
+            .unwrap_or((rgb(style.text), rgb(chrome::NEUTRAL)));
+        let count = match waiting.len() + *more as usize {
+            0 => String::new(),
+            n => format!("{n} waiting"),
         };
-        if waiting.is_empty() {
-            return list;
-        }
-        list = list.child(heading(format!(
-            "WAITING    {}",
-            waiting.len() + more as usize
-        )));
-        for (index, build) in waiting.iter().enumerate() {
-            list = list.child(row(index + 1, build));
-        }
-        list.when(more > 0, |d| {
-            d.child(muted(style).child(format!("{more} more")))
-        })
+        root.pb(px(8.))
+            .child(
+                line()
+                    .id("machine")
+                    .role(gpui::Role::Label)
+                    .aria_label(format!("Builds on {}", machine.label))
+                    .pl(px(chrome::PAD + 16.))
+                    .pr(px(chrome::PAD))
+                    .py(px(style.padding.into()))
+                    .rounded_md()
+                    .bg(ground)
+                    .child(
+                        title(machine.label.clone())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text),
+                    )
+                    .child(chrome::figures(muted(style)).flex_none().child(count)),
+            )
+            .children(holder.iter().map(|build| row(0, build)))
+            .children(
+                waiting
+                    .iter()
+                    .enumerate()
+                    .map(|(i, build)| row(i + 1, build)),
+            )
+            .when(*more > 0, |d| {
+                d.child(
+                    muted(style)
+                        .px(px(chrome::PAD))
+                        .pl(px(chrome::PAD + 16.))
+                        .child(format!("{more} more")),
+                )
+            })
     }
 }
 
@@ -264,8 +285,8 @@ mod tests {
         for (since, now, shown) in [
             (Some(5_000), 1_000, "0s"),
             (Some(0), 59_999, "59s"),
-            (Some(0), 185_000, "3m 05s"),
-            (Some(0), 7_380_000, "2h 03m"),
+            (Some(0), 185_000, "3m 5s"),
+            (Some(0), 7_380_000, "2h 3m"),
             (None, 1_000, ""),
         ] {
             assert_eq!(elapsed(since, now), shown);

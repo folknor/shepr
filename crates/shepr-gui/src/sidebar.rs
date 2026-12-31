@@ -1,6 +1,10 @@
 //! Navigation is an owned projection of the same ordered rows as the TUI.
 //! Only the worker reads the live session. Clicks carry the displayed generation.
-use crate::{Action, Desktop, terminal};
+use crate::{
+    Action, Desktop,
+    chrome::{EDGE, INSET, Icon, PAD, icon_button, section},
+    terminal,
+};
 use gpui::{Div, FontWeight, div, prelude::*, px, rgb};
 use shepr_client::{
     ClientEndpointId, LocationTarget, MachineState, WindowAction, WindowSession, WindowTarget,
@@ -37,6 +41,11 @@ pub(crate) struct Machine {
 impl Machine {
     pub(crate) fn online(&self) -> bool {
         self.target.is_some()
+    }
+
+    /// Its hue as text and as the ground of a row. None while it is unreachable.
+    pub(crate) fn hue(&self) -> Option<(gpui::Rgba, gpui::Rgba)> {
+        self.colors.map(|c| (packed(c.accent), packed(c.tint)))
     }
 
     /// Its row stands for its only workspace too. Workspace rows need several.
@@ -85,8 +94,10 @@ struct Agent {
     queues: bool,
     machine: usize,
     pane: PublicPaneId,
-    /// What the entry shows: folder and agent, then the terminal title.
+    /// What the entry shows: folder, then the agent at the right, then the
+    /// terminal title.
     heading: String,
+    kind: String,
     title: Option<String>,
     /// The fuller description in the tooltip and the accessible name.
     name: String,
@@ -275,14 +286,15 @@ impl Navigation {
             }
         }
         if matches!(widget, Widget::Sidebar | Widget::Agents) {
-            return self
-                .agents
-                .iter()
-                .position(|a| {
-                    self.machines[a.machine].preview == Some(LocationTarget::Pane(a.pane))
-                })
-                .map(|i| index + 1 + i)
-                .or(focused);
+            let position = |wanted: &dyn Fn(&Agent) -> bool| {
+                let at = self.agents.iter().position(wanted)?;
+                Some(index + 1 + at)
+            };
+            return position(&|a| {
+                self.machines[a.machine].preview == Some(LocationTarget::Pane(a.pane))
+            })
+            .or_else(|| position(&|a| a.focused && self.machines[a.machine].selected))
+            .or(focused);
         }
         focused
     }
@@ -403,9 +415,9 @@ impl Navigation {
                 detail.push_str(&format!(" / {title}"));
             }
             let folder = row.folder.unwrap_or(&space.name);
-            let mut heading = format!("{folder} · {}", a.agent.label());
+            let mut kind = a.agent.label().to_owned();
             if hue_shared {
-                heading.push_str(&format!(" · {}", nav.machines[machine].label));
+                kind.push_str(&format!(" · {}", nav.machines[machine].label));
             }
             let mut name = a.agent.label().to_owned();
             if let Some(label) = pane {
@@ -416,7 +428,8 @@ impl Navigation {
                 queues: matches!(a.agent.label(), "claude" | "codex"),
                 machine,
                 pane: row.pane,
-                heading,
+                heading: folder.to_owned(),
+                kind,
                 title,
                 name,
                 detail,
@@ -465,7 +478,8 @@ pub(crate) fn title(name: String) -> Div {
 }
 pub(crate) fn dot(style: Style, state: AgentStatus) -> Div {
     let color = match state {
-        AgentStatus::Idle => style.idle,
+        // No hue: each of those stands for a machine or a call for attention.
+        AgentStatus::Idle => style.muted,
         AgentStatus::Working => style.working,
         AgentStatus::Blocked => style.blocked,
     };
@@ -483,7 +497,7 @@ fn dot_column(style: Style, state: Option<AgentStatus>) -> Div {
     state.map_or_else(|| div().flex_none().size(px(8.)), |state| dot(style, state))
 }
 
-fn packed(color: shepr_term::RgbColor) -> gpui::Rgba {
+pub(crate) fn packed(color: shepr_term::RgbColor) -> gpui::Rgba {
     rgb(u32::from_be_bytes([0, color.r, color.g, color.b]))
 }
 
@@ -517,7 +531,7 @@ impl Desktop {
         focused: bool,
         (label, body): (String, Div),
         hint: String,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<Div> {
         let sender = self.actions.clone();
         let context = m.target.clone();
         let target = m.target.clone();
@@ -556,11 +570,27 @@ impl Desktop {
                 d.tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
             })
             .flex_none()
-            .px(px(10.))
+            .px(px(PAD))
             .py(px(self.layout.style.padding.into()))
             .rounded_md()
             .when_some(plain, Styled::bg)
             .when(focused && m.selected, |d| d.bg(selected))
+            .when(
+                focused && m.selected && matches!(id, LocationTarget::Pane(_)),
+                |d| {
+                    let mark = m.colors.map_or(rgb(self.accent()), |c| packed(c.accent));
+                    d.relative().child(
+                        div()
+                            .absolute()
+                            .left(px(3.))
+                            .top(px(9.))
+                            .bottom(px(9.))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(mark),
+                    )
+                },
+            )
             .when(m.previewed(id), |d| {
                 d.border_1().border_color(rgb(self.accent()))
             })
@@ -570,6 +600,7 @@ impl Desktop {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            this.close_settings(cx);
                             if this.master.open
                                 && let (Some(t), LocationTarget::Pane(pane)) = (&target, id)
                             {
@@ -606,7 +637,7 @@ impl Desktop {
             .track_scroll(scroll)
             .flex()
             .flex_col()
-            .p(px(8.))
+            .p(px(INSET))
             .gap(px(style.spacing.into()))
             .text_size(px(style.font.into()))
             .line_height(px(f32::from(style.font.max(style.small)) + 4.));
@@ -617,22 +648,13 @@ impl Desktop {
                     None => m.target.is_none().then_some("Offline"),
                 };
                 let header = line()
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .map(|d| match m.colors {
                         Some(colors) => d.text_color(packed(colors.accent)),
                         None => d.text_color(rgb(style.muted)),
                     })
                     .child(dot_column(style, m.agents))
-                    .child(
-                        title(m.label.clone())
-                            .font_family(self.settings.title())
-                            .text_size(self.settings.chrome_title(style, 16.))
-                            .line_height(
-                                self.settings
-                                    .chrome_title(style, 16.)
-                                    .max(px(f32::from(style.font.max(style.small)) + 4.)),
-                            ),
-                    )
+                    .child(title(m.label.clone()))
                     .when_some(word, |d, word| {
                         d.child(
                             muted(style)
@@ -642,7 +664,8 @@ impl Desktop {
                                 })
                                 .child(word),
                         )
-                    });
+                    })
+                    .children(self.add_button(m, cx));
                 let state = word.or(m.agents.map(|s| s.label())).unwrap_or_default();
                 let hint = match m.spaces.as_slice() {
                     [w] if m.hint.is_empty() => w.hint(),
@@ -672,47 +695,82 @@ impl Desktop {
                     .when(widget == Widget::Sidebar, |d| d.pl(px(16.)))
                     .when_some(m.colors, |d, c| d.text_color(packed(c.text)))
                     .child(dot_column(style, w.state))
-                    .child(title(label.clone()));
+                    .child(title(label.clone()))
+                    .when_some(m.target.as_ref(), |d, target| {
+                        d.child(self.close_button(target, w.id, cx))
+                    });
                 let state = w.state.map_or("", |s| s.label());
-                list = list.child(self.row(
+                let row = self.row(
                     cx,
                     m,
                     LocationTarget::Workspace(w.id),
                     w.focused,
                     (format!("{label} {state}").trim_end().to_owned(), body),
                     w.hint(),
-                ));
+                );
+                list = list.child(match &m.target {
+                    Some(target) => self.reorderable(row, target, w, cx),
+                    None => row,
+                });
             }
         }
         if !matches!(widget, Widget::Sidebar | Widget::Agents) {
             return list;
         }
-        list = list.child(
-            muted(style)
-                .flex_none()
-                .mt(px(9.))
-                .mx(px(10.))
-                .pt(px(8.))
-                .pb(px(4.))
-                .border_t_1()
-                .border_color(rgb(0x34404e))
-                .font_weight(FontWeight::BOLD)
-                .child(format!("AGENTS    {}", nav.agents.len())),
-        );
+        list = list.child(section(style, "Agents", Some(nav.agents.len().to_string())));
+        // Say what an agent is only where it tells some apart.
+        let mixed = nav
+            .agents
+            .windows(2)
+            .any(|pair| pair[0].kind != pair[1].kind);
         for a in &nav.agents {
             let machine = &nav.machines[a.machine];
+            let second = |d: Div| {
+                if a.state == AgentStatus::Blocked && !a.stale {
+                    return d.text_color(rgb(style.blocked));
+                }
+                let lit = a.focused && machine.selected;
+                d.when_some(machine.colors, |d, c| {
+                    d.text_color(if lit {
+                        packed(c.text).opacity(0.78)
+                    } else {
+                        packed(c.dim)
+                    })
+                })
+            };
             let state = if a.stale { "Offline" } else { a.state.label() };
             let heading = line()
                 .when_some(machine.colors, |d, c| d.text_color(packed(c.text)))
                 .child(dot(style, a.state))
                 .child(title(a.heading.clone()))
-                .when(a.stale, |d| d.child(muted(style).flex_none().child(state)));
-            let body = div().child(heading).when_some(a.title.clone(), |d, text| {
+                .when(a.stale || mixed, |d| {
+                    d.child(
+                        muted(style)
+                            .when_some(machine.colors, |d, c| d.text_color(packed(c.dim)))
+                            .flex_none()
+                            .child(if a.stale { state } else { &a.kind }.to_owned()),
+                    )
+                });
+            // A title that only repeats the dot or the kind says nothing.
+            let told = [state, a.snapshot.agent.label()];
+            let title = a.title.clone().filter(|t| {
+                !told
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(t.trim()))
+            });
+            // Every entry is two lines high, with or without a title.
+            let height = 2. * (f32::from(style.font.max(style.small)) + 4.);
+            let body = div()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .when(title.is_none(), |d| d.min_h(px(height)))
+                .child(heading);
+            let body = body.when_some(title, |d, text| {
                 // Under the heading's text, past the dot and its gap.
                 d.child(
                     line().pl(px(16.)).child(
-                        muted(style)
-                            .when_some(machine.colors, |d, c| d.text_color(packed(c.dim)))
+                        second(muted(style))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -732,6 +790,119 @@ impl Desktop {
         list.children(self.run_rows(style, cx))
     }
 }
+
+impl Desktop {
+    /// The foot of the sidebar: what opens over or beside the panes. A button
+    /// stays lit while its panel is open.
+    pub(super) fn tools(&self, cx: &gpui::Context<'_, Self>) -> Div {
+        let style = self.layout.style;
+        let button = |icon, name, action, lit| {
+            icon_button(
+                &self.settings,
+                style,
+                icon,
+                name,
+                &self.shortcut_label(action),
+                lit,
+            )
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .mx(px(INSET))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(rgb(EDGE))
+            .child(
+                muted(style)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .pl(px(PAD))
+                    .children(self.speech_hint()),
+            )
+            .child(
+                button(Icon::Commands, "Commands", "commands", self.menus.open())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_commands(cx))),
+            )
+            .child(
+                button(
+                    Icon::Builds,
+                    "Builds",
+                    "builds",
+                    self.builds.open && !self.settings.open,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_builds(cx))),
+            )
+            .child(
+                button(Icon::Settings, "Settings", "settings", self.settings.open).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus, cx);
+                        if this.settings.open {
+                            this.close_settings(cx);
+                        } else {
+                            this.open_settings(cx);
+                        }
+                    }),
+                ),
+            )
+    }
+
+    /// A workspace is added to the machine in view, on the row that names it.
+    fn add_button(&self, m: &Machine, cx: &gpui::Context<'_, Self>) -> Option<impl IntoElement> {
+        let target = m.target.clone().filter(|_| m.selected)?;
+        let style = self.layout.style;
+        Some(
+            div()
+                .id("add-workspace")
+                .role(gpui::Role::Button)
+                .aria_label("+")
+                .flex_none()
+                .rounded_sm()
+                .hover(|d| d.bg(rgb(style.hover)))
+                .tooltip(|_, cx| cx.new(|_| Hint("New workspace".into())).into())
+                // The row itself acts on the press.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.add_workspace(&target, cx);
+                }))
+                .child(Icon::Plus.draw(px(16.), style.muted)),
+        )
+    }
+
+    fn close_button(
+        &self,
+        target: &WindowTarget,
+        id: WorkspaceId,
+        cx: &gpui::Context<'_, Self>,
+    ) -> impl IntoElement {
+        let style = self.layout.style;
+        let target = target.clone();
+        div()
+            .id(("close-workspace", id.number()))
+            .role(gpui::Role::Button)
+            .aria_label("Close workspace")
+            .flex_none()
+            .rounded_sm()
+            .invisible()
+            .group_hover(WORKSPACE, Styled::visible)
+            .hover(|d| d.bg(rgb(style.hover)))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.show_master(false, cx);
+                let action = WindowAction::CloseWorkspace(target.clone(), id);
+                let _result = this.actions.send(Action::Dispatch(action));
+            }))
+            .child(Icon::Close.draw(px(16.), style.muted))
+    }
+}
+
+/// The hover group of a workspace row and its close button.
+pub(crate) const WORKSPACE: &str = "workspace-row";
 
 pub(super) struct Opening {
     navigation: u64,

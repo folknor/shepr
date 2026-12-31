@@ -10,6 +10,13 @@ from pathlib import Path
 
 from pulse import microphone
 
+# A scenario without machines keeps the one name Master needs.
+HOST = socket.gethostname()
+# What the mock login command prints. A pane has to run Claude with the same
+# token before shepr takes limits from its replies.
+TOKEN = "fixture-external-0000000000000000"
+HUES = ["green", "blue", "purple", "orange", "cyan", "magenta", "yellow", "red"]
+
 
 def api(method, **params):
     with socket.socket(socket.AF_UNIX) as conn:
@@ -100,7 +107,7 @@ def quotas(accounts, scheduled):
                     "rate_limit": {
                         "primary_window": {
                             "used_percent": used,
-                            "limit_window_seconds": 18000,
+                            "limit_window_seconds": account.get("window", 18000),
                             "reset_at": reset,
                         }
                     }
@@ -144,18 +151,77 @@ def restore_fixture(commands=()):
     ))
 
 
+def arrange(panes, columns):
+    """Columns of equal width, each with panes of equal height."""
+    def split(direction, parts):
+        if len(parts) == 1:
+            return parts[0]
+        return {"Split": dict(direction=direction, ratio=1 / len(parts), first=parts[0],
+                              second=split(direction, parts[1:]))}
+
+    rows = -(-len(panes) // columns)
+    groups = [panes[i : i + rows] for i in range(0, len(panes), rows)]
+    return split("Horizontal", [split("Vertical", group) for group in groups])
+
+
+def saved_workspaces(rows, sized=False):
+    """Seed the layout file, so a server opens with these panes. A shell reads
+    its command from .bashrc by pane ID, and the mock agent the rest. With
+    sized they start once the window has its size, as they draw only once."""
+    wait = "until [ -e /work/sized ]; do sleep 0.05; done; " if sized else ""
+    spaces, cases = [], []
+    for number, row in enumerate(rows, start=1):
+        panes = []
+        for index, pane in enumerate(row["panes"], start=1):
+            directory = HOME / "Programs" / pane["folder"] if "folder" in pane else HOME
+            directory.mkdir(parents=True, exist_ok=True)
+            panes.append({"Pane": dict(cwd=str(directory), public_number=index, label=None)})
+            if command := pane.get("run"):
+                cases.append(f"w{number}:p{index}) {wait}{command} ;;\n")
+        focused = row.get("focused", 1)
+        spaces.append(dict(
+            id=f"w{number}", name=row["name"], next_public_pane_number=len(panes) + 1,
+            layout=arrange(panes, row.get("columns", 1)), zoomed=False, focused=focused, root_pane=1,
+        ))
+    with (HOME / ".bashrc").open("a") as shell:
+        shell.write('case "$SHEPR_PANE_ID" in\n' + "".join(cases) + "esac\n")
+    write("state/shepr-dev/session.json", dict(
+        version=3, active=0,
+        host_theme=dict(foreground=None, background=None, palette=[None] * 256),
+        workspaces=spaces,
+    ))
+
+
+def client_config(scene):
+    """The scenario's own text first, since it can start with top-level keys."""
+    text = scene.get("client", "")
+    for index, row in enumerate(scene.get("machines", [])):
+        text += (f"\n[[machines]]\nlabel = \"{row['name']}\"\nssh = \"{row['name']}\"\n"
+                 f"palette = \"{row.get('palette', HUES[index % len(HUES)])}\"\n")
+    return text
+
+
 def setup(scene):
     for program in PROGRAMS:
         (HOME / "mock" / program).symlink_to("/tools/program.py")
-    write(".bashrc", "PS1='speilegg $ '\n: > /work/ready\n")
-    write("config/shepr/client.toml", scene.get("client", ""))
+    if "brokkr" in scene:
+        (HOME / "mock/brokkr").symlink_to("/tools/program.py")
+    write(".bashrc", f"PS1='{HOST} $ '\n: > /work/ready\n")
+    if "replies" in scene:
+        if scene.get("external") != "enabled":
+            raise ValueError("replies need external = \"enabled\"")
+        with (HOME / ".bashrc").open("a") as shell:
+            shell.write(f"export CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\n")
+    write("config/shepr/client.toml", client_config(scene))
+    for name, value in scene.get("preferences", {}).items():
+        write("state/shepr-dev-client/gui/" + name, str(value).lower() if isinstance(value, bool) else str(value))
     write("config/shepr/server.toml", scene.get("server", ""))
     write(
         "Programs/cowbell/cowbell.toml",
-        "root='/work/Programs'\nuser='demo'\nhosts=['speilegg']\nrepos=['fern']\n",
+        "root='/work/Programs'\nuser='demo'\nhosts=['" + HOST + "']\nrepos=['fern']\n",
     )
-    write("Programs/deploy/deploy.toml", "[projects.fern]\ntype='rust'\nhost='speilegg'\n")
-    write("config/hrafnar/config.toml", "[_hosts.speilegg]\n")
+    write("Programs/deploy/deploy.toml", f"[projects.fern]\ntype='rust'\nhost='{HOST}'\n")
+    write("config/hrafnar/config.toml", f"[_hosts.{HOST}]\n")
     for name in scene.get("projects", ["fern"]):
         (HOME / "Programs" / name).mkdir(parents=True, exist_ok=True)
     if scene.get("external"):
@@ -163,13 +229,26 @@ def setup(scene):
         (HOME / "mock/login").symlink_to("/tools/program.py")
     if "runs" in scene:
         (HOME / "mock/hrafnar").symlink_to("/tools/program.py")
-    if "agy" in scene:
+    if "agy" in scene or scene.get("name"):
+        # Without a login shepr reports a sign-in problem. Without the
+        # program it reports nothing, like a machine that never had agy.
         write(".gemini/antigravity-cli/antigravity-oauth-token", "fixture")
+    if scene.get("name") and "agy" not in scene:
+        (HOME / "mock/agy").unlink()
+    if "browser" not in scene and scene.get("window", True):
+        microphone(scene)
+    if "workspaces" in scene:
+        # Only the window's own machine sees the window reach its size.
+        saved_workspaces(scene["workspaces"], "size" in scene and scene.get("window", True))
     if scene.get("restore"):
         restore_fixture()
+    if scene.get("name") and scene.get("external") and not {"accounts", "codex_reset"} & scene.keys():
+        # A server with a usage fixture never runs the login command for its
+        # limits. Without one it asks nothing here, as no login is saved.
+        return
+    if "replies" in scene:
+        raise ValueError("replies need a machine without accounts and codex_reset")
     quotas(scene.get("accounts", []), scene.get("codex_reset"))
-    if "browser" not in scene:
-        microphone(scene)
 
 
 def isolation(scene):
@@ -183,8 +262,14 @@ def isolation(scene):
         sock.settimeout(1)
         if not sock.connect_ex(("127.0.0.1", scene["probe_port"])):
             raise RuntimeError("host loopback visible")
+    if "brokkr" not in scene and shutil.which("brokkr"):
+        raise RuntimeError("unexpected program brokkr")
     for name in PROGRAMS:
         path = HOME / "mock" / name
+        if not path.is_symlink():
+            if shutil.which(name):
+                raise RuntimeError("unexpected program " + name)
+            continue
         if shutil.which(name) != str(path):
             raise RuntimeError("unexpected program " + name)
         path.unlink()

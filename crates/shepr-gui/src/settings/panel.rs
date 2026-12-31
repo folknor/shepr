@@ -1,5 +1,6 @@
 //! Shape visible samples only. Probe terminal advances in bounded batches.
 use super::*;
+use crate::chrome::{self, Icon};
 use gpui::{Div, Keystroke, Window, div, prelude::*, rgb};
 
 use crate::limits::{FONT_PROBES, FONT_QUERY};
@@ -9,10 +10,10 @@ impl Settings {
         div()
             .mt_3()
             .pb_1()
-            .font_family(self.title())
-            .text_size(self.heading(16.))
-            .line_height(self.heading(23.))
-            .text_color(rgb(0xe2ebf6))
+            .text_size(self.ui(12.))
+            .line_height(self.ui(18.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(rgb(0x9baec2))
             .child(title)
     }
     pub(crate) fn hint(&self) -> Div {
@@ -27,14 +28,12 @@ impl Settings {
             .items_center()
             .justify_between()
             .gap_2()
-            .min_h(self.ui(39.))
-            .py_1()
-            .border_t_1()
-            .border_color(rgb(0x253446))
+            .min_h(self.ui(36.))
+            .py(px(3.))
             .child(
                 div()
                     .min_w_0()
-                    .text_color(rgb(0xb7c8db))
+                    .text_color(rgb(0xdce5ef))
                     .child(label.into()),
             )
     }
@@ -46,9 +45,9 @@ impl Settings {
             .rounded_md()
             .cursor_pointer()
             .border_1()
-            .border_color(rgb(if focused { 0x73b4ef } else { 0x33485f }))
-            .bg(rgb(if focused { 0x213a55 } else { 0x203044 }))
-            .hover(|d| d.bg(rgb(0x304864)))
+            .border_color(rgb(if focused { 0x73b4ef } else { 0x344252 }))
+            .bg(rgb(0x222d39))
+            .hover(|d| d.bg(rgb(0x334253)))
     }
     pub(crate) fn choice(&self, label: String) -> Div {
         div()
@@ -57,12 +56,7 @@ impl Settings {
             .justify_between()
             .gap_2()
             .child(div().min_w_0().truncate().child(label))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(0x93b6d9))
-                    .child("\u{2304}"),
-            )
+            .child(Icon::Down.draw(self.ui(14.), 0x9baec2))
     }
 
     fn search(&mut self, cx: &App) {
@@ -146,6 +140,22 @@ impl Desktop {
         } else if !self.speech_back() && self.settings.picker.take().is_none() {
             self.settings.open = false;
         }
+        cx.notify();
+    }
+
+    /// Leaves Settings from any of its pages. Settings takes every key while it
+    /// is open, so whatever the sidebar beside it opens has to call this first.
+    pub(crate) fn close_settings(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.settings.open {
+            return;
+        }
+        self.marked.clear();
+        if self.voice.picking() {
+            self.microphones(cx);
+        }
+        while self.speech_back() {}
+        self.settings.picker = None;
+        self.settings.open = false;
         cx.notify();
     }
 
@@ -297,27 +307,25 @@ impl Desktop {
         cx: &Context<'_, Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<'_, Self>) + 'static,
     ) -> impl IntoElement {
-        let list = matches!(
-            name.as_str(),
-            "Title font" | "Body font" | "Terminal font" | "Microphone"
-        );
-        let subtle = name.starts_with("Reset");
+        let list = matches!(name.as_str(), "Title font" | "Body font" | "Terminal font");
         self.settings
             .field(false)
-            .when(subtle, |d| {
-                d.bg(rgb(0x152130))
-                    .border_color(rgb(0x152130))
-                    .text_color(rgb(0x9cb5ce))
-                    .text_size(self.settings.ui(12.))
-            })
             .id(name.clone())
             .role(gpui::Role::Button)
             .aria_label(name)
+            .when(list, |d| d.aria_value(label.clone()))
             .cursor_pointer()
             .child(if list {
                 self.settings.choice(label)
             } else {
-                div().truncate().child(label)
+                let step = if label == "-" {
+                    Icon::Minus
+                } else {
+                    Icon::Plus
+                };
+                div()
+                    .py(px(3.))
+                    .child(step.draw(self.settings.ui(12.), self.layout.style.text))
             })
             .on_click(cx.listener(move |d, _, w, cx| action(d, w, cx)))
     }
@@ -331,16 +339,44 @@ impl Desktop {
     ) -> Div {
         let value = if on { "On" } else { "Off" };
         self.settings.setting(label).child(
-            self.settings
-                .field(on)
+            chrome::toggle(&self.settings, on)
                 .id(label)
+                .cursor_pointer()
                 .role(gpui::Role::Button)
                 .aria_label(format!("Toggle {label}"))
                 .aria_value(value)
                 .aria_selected(on)
-                .child(value)
                 .on_click(cx.listener(move |d, _, _, cx| action(d, cx))),
         )
+    }
+
+    /// Restores a default. It keeps its place in the row while there is
+    /// nothing to restore, so the columns hold still.
+    fn reset(&self, name: String, changed: bool) -> gpui::Stateful<Div> {
+        let s = &self.settings;
+        let hint = name.clone();
+        div()
+            .id(name.clone())
+            .role(gpui::Role::Button)
+            .aria_label(name)
+            .aria_disabled(!changed)
+            .flex_none()
+            .p_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(0x334253)))
+            .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(hint.clone())).into())
+            .when(!changed, Styled::invisible)
+            .child(Icon::Reset.draw(s.ui(14.), 0x9baec2))
+    }
+
+    /// A row the arrow keys change, marked while they do.
+    fn keyed(&self, active: bool) -> Div {
+        div()
+            .rounded_md()
+            .px(px(chrome::PAD - 1.))
+            .border_1()
+            .border_color(gpui::rgba(if active { 0x73b4efff } else { 0 }))
     }
 
     fn scale_row(&self, cx: &Context<'_, Self>) -> Div {
@@ -352,6 +388,10 @@ impl Desktop {
             .justify_end()
             .gap_1()
             .flex_none()
+            .child(
+                self.reset("Reset scale".into(), s.scale != SCALE_DEFAULT)
+                    .on_click(cx.listener(|d, _, w, cx| d.set_scale(SCALE_DEFAULT, w, cx))),
+            )
             .child(
                 self.window_control("Decrease scale".into(), "-".into(), cx, |d, w, cx| {
                     d.step_scale(-SCALE_STEP, w, cx);
@@ -371,16 +411,8 @@ impl Desktop {
                 self.window_control("Increase scale".into(), "+".into(), cx, |d, w, cx| {
                     d.step_scale(SCALE_STEP, w, cx);
                 }),
-            )
-            .child(
-                self.window_control("Reset scale".into(), "Reset".into(), cx, |d, w, cx| {
-                    d.set_scale(SCALE_DEFAULT, w, cx);
-                }),
             );
-        div()
-            .rounded_md()
-            .px_1()
-            .when(s.active.is_none(), |r| r.bg(rgb(0x1c3046)))
+        self.keyed(s.active.is_none())
             .child(s.setting("Scale").child(controls))
     }
 
@@ -390,7 +422,9 @@ impl Desktop {
         cx: &Context<'_, Self>,
     ) -> gpui::Stateful<Div> {
         let s = &self.settings;
-        rows = rows.child(self.scale_row(cx)).child(s.group("Fonts"));
+        rows = rows
+            .child(self.scale_row(cx))
+            .child(self.keyed(false).child(s.group("Fonts (px)")));
         for role in [Title, Body, Terminal] {
             let name = role.name();
             let face = &s.faces[role as usize];
@@ -398,7 +432,6 @@ impl Desktop {
             let size = div()
                 .flex()
                 .items_center()
-                .justify_end()
                 .gap_1()
                 .flex_none()
                 .child(self.control(
@@ -408,32 +441,28 @@ impl Desktop {
                     move |d, cx| d.step_size(role, -1, cx),
                 ))
                 .child(
-                    div()
+                    chrome::figures(div())
                         .id(format!("{name}-size"))
                         .role(gpui::Role::Label)
                         .aria_label(format!("{name} size"))
                         .aria_value(format!("{} px", face.size))
                         .text_center()
-                        .w(s.ui(50.))
-                        .child(format!("{} px", face.size)),
+                        .w(s.ui(24.))
+                        .child(face.size.to_string()),
                 )
                 .child(self.control(
                     format!("Increase {name} size"),
                     "+".into(),
                     cx,
                     move |d, cx| d.step_size(role, 1, cx),
-                ))
-                .child(self.control(
-                    format!("Reset {name} size"),
-                    "Reset".into(),
-                    cx,
-                    move |d, cx| d.set_font(role, Change::Size(role.default_size()), cx),
                 ));
-            let family = div()
+            let family = s.default_family(role);
+            let changed = face.requested != family || face.size != role.default_size();
+            let controls = div()
                 .flex()
                 .items_center()
-                .justify_end()
                 .gap_1()
+                .flex_1()
                 .min_w_0()
                 .child(div().flex_1().min_w_0().child(self.control(
                     format!("{name} font"),
@@ -441,24 +470,25 @@ impl Desktop {
                     cx,
                     move |d, cx| d.pick(role, cx),
                 )))
-                .child(self.control(
-                    format!("Reset {name} font"),
-                    "Reset".into(),
-                    cx,
-                    move |d, cx| d.set_font(role, Change::Family(FAMILY.into()), cx),
-                ));
-            let row = div()
-                .rounded_md()
-                .px_1()
-                .when(s.active == Some(role), |r| r.bg(rgb(0x1c3046)))
                 .child(
-                    s.setting(name).child(
-                        div()
-                            .min_w_0()
-                            .w(s.ui(290.))
-                            .max_w(gpui::relative(0.73))
-                            .child(family),
-                    ),
+                    self.reset(format!("Reset {name}"), changed)
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            let family = d.settings.default_family(role).to_owned();
+                            d.set_font(role, Change::Family(family), cx);
+                            d.set_font(role, Change::Size(role.default_size()), cx);
+                        })),
+                )
+                .child(size);
+            let row = self
+                .keyed(s.active == Some(role))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_h(s.ui(38.))
+                        .child(div().flex_none().w(s.ui(70.)).child(role.label()))
+                        .child(controls),
                 )
                 .when(face.family.as_ref() != face.requested, |r| {
                     r.child(
@@ -466,8 +496,7 @@ impl Desktop {
                             .text_color(rgb(0xffbf83))
                             .child(format!("Unavailable. Using {FAMILY}.")),
                     )
-                })
-                .child(s.setting("Size").border_color(rgb(0x1e2e40)).child(size));
+                });
             rows = rows.child(row);
         }
         let style = self.layout.style;
@@ -482,67 +511,57 @@ impl Desktop {
                 );
             }
         }
-        rows.child(
-            s.hint()
-                .mt_1()
-                .child("Arrows select and resize. Enter picks a font."),
+        rows.child(self.keyed(false).child(self.switch(
+            "Vector text",
+            s.vector,
+            cx,
+            Self::toggle_vector,
+        )))
+        .child(self.keyed(false).child(s.group("Dictation")))
+        .child(
+            self.keyed(false)
+                .id("speech")
+                .role(gpui::Role::Button)
+                .aria_label("Speech and phrases")
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(0x334253)))
+                .tooltip(|_, cx| {
+                    cx.new(|_| crate::sidebar::Hint("Speech and phrases  d".into()))
+                        .into()
+                })
+                .on_click(cx.listener(|d, _, _, cx| d.speech_panel(cx)))
+                .child(
+                    s.setting("Speech and phrases")
+                        // Its ink ends short of its box.
+                        .child(Icon::Forward.draw(s.ui(14.), 0x9baec2).mr(px(-4.))),
+                ),
         )
-        .child(self.switch("Vector text", s.vector, cx, Self::toggle_vector))
-        .child(s.group("Debug"))
-        .child(self.switch(
+        .child(self.keyed(false).child(s.group("Debug")))
+        .child(self.keyed(false).child(self.switch(
             "Performance meters",
             self.meters.is_some(),
             cx,
             Self::toggle_meters,
-        ))
-        .child(s.group("Dictation"))
-        .child(
-            s.setting("Input device")
-                .child(div().max_w(gpui::relative(0.6)).child(self.control(
-                    "Microphone".into(),
-                    self.voice.microphone().into(),
-                    cx,
-                    Self::microphones,
-                ))),
-        )
-        .child(s.setting("Language").child(self.control(
-            "Dictation language".into(),
-            self.voice.language().into(),
-            cx,
-            Self::switch_language,
-        )))
-        .child(s.setting("Voice settings").child(self.control(
-            "Speech and phrases".into(),
-            "Speech and phrases   D  >".into(),
-            cx,
-            Self::speech_panel,
         )))
     }
 
     fn samples(&self, role: Role, cx: &Context<'_, Self>) -> Div {
         let s = &self.settings;
 
-        let mut rows = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(format!("{} font", role.name()))
-            .child(
-                div()
-                    .id("font-filter")
-                    .role(gpui::Role::TextInput)
-                    .aria_label("Filter fonts")
-                    .aria_value(s.query.clone())
-                    .p_2()
-                    .bg(rgb(0x101822))
-                    .child(if s.query.is_empty() {
-                        "Type to filter".to_owned()
-                    } else {
-                        format!("{}|", s.query)
-                    }),
-            );
+        let mut rows = div().flex_1().min_h_0().flex().flex_col().gap_1().child(
+            div()
+                .id("font-filter")
+                .role(gpui::Role::TextInput)
+                .aria_label("Filter fonts")
+                .aria_value(s.query.clone())
+                .p_2()
+                .bg(rgb(0x101822))
+                .child(if s.query.is_empty() {
+                    "Type to filter".to_owned()
+                } else {
+                    format!("{}|", s.query)
+                }),
+        );
         if s.scanning() {
             rows = rows.child("Checking fonts...");
         } else if s.choices.is_empty() {
@@ -612,50 +631,56 @@ impl Desktop {
                 }
             });
         }
-        let back = if self.speech_page() || s.picker.is_some() {
-            "Back"
+        let style = self.layout.style;
+        let page = if self.speech_page() {
+            Some("Speech and phrases".to_owned())
         } else {
-            "Done"
+            s.picker.map(|role| format!("{} font", role.label()))
         };
+        let back = page.is_some().then(|| {
+            chrome::icon_button(s, style, Icon::Back, "Back settings", "Esc", false)
+                .on_click(cx.listener(|d, _, _, cx| d.back(cx)))
+        });
+        let close = chrome::icon_button(
+            s,
+            style,
+            Icon::Close,
+            "Done settings",
+            &self.shortcut_label("settings"),
+            false,
+        )
+        .on_click(cx.listener(|d, _, _, cx| d.close_settings(cx)));
         let mut card = div()
-            .w(px(508.).max(s.ui(440.)))
+            .w(s.panel_width())
+            .occlude()
             .max_w_full()
             .h_full()
             .flex()
             .flex_col()
-            .p_3()
             .pb(px(12.) + self.indicator_height())
-            .gap_2()
-            .bg(rgb(0x152130))
+            .bg(rgb(style.chrome))
             .border_l_1()
-            .border_color(rgb(0x3a526b))
-            .text_color(rgb(0xe2ebf6))
+            .border_color(rgb(chrome::EDGE))
+            .shadow_lg()
+            .text_color(rgb(style.text))
             .font_family(s.body())
             .text_size(s.ui(14.))
             .line_height(s.ui(20.))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_family(s.title())
-                            .text_size(s.heading(20.))
-                            .line_height(s.heading(26.))
-                            .child("Window settings"),
-                    )
-                    .child(self.control(format!("{back} settings"), back.into(), cx, Self::back)),
-            );
+            .child(chrome::header(
+                s,
+                page.unwrap_or_else(|| "Settings".into()),
+                back,
+                close,
+            ));
         if self.speech_page() {
-            card = card.child(self.speech_controls(cx));
+            card = card.child(self.speech_controls(cx).px(px(chrome::INSET + chrome::PAD)));
         } else if let Some(role) = s.picker {
-            card = card.child(self.samples(role, cx));
+            card = card.child(self.samples(role, cx).px(px(chrome::INSET + chrome::PAD)));
         } else {
             let mut content = div()
                 .id("settings-page")
                 .track_scroll(&s.page_scroll)
+                .px(px(chrome::INSET))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll();
@@ -664,10 +689,12 @@ impl Desktop {
             }
             card = card.child(self.font_rows(content, cx));
         }
+        // Beside the panel the sidebar keeps working. No key or click reaches
+        // a pane while Settings is open (`Desktop::pane_input`).
         let overlay = div()
             .absolute()
             .inset_0()
-            .occlude()
+            .when(self.voice.picking(), gpui::InteractiveElement::occlude)
             .flex()
             .justify_end()
             .child(card)

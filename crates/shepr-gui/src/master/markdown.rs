@@ -223,7 +223,8 @@ pub(crate) fn answer(
                 .bg(rgb(0x17212c))
                 .px_3()
                 .py_2()
-                .child(content)
+                // Code is read in columns, whatever the interface font is.
+                .child(content.font_family(settings.terminal().family.clone()))
                 .child(
                     div()
                         .id(format!("copy-{event}-{i}"))

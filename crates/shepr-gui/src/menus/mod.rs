@@ -206,8 +206,10 @@ impl Desktop {
 
     pub(crate) fn open_commands(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(keys) = &self.display.nav.bindings {
+            let keys = std::sync::Arc::clone(keys);
+            self.close_settings(cx);
             let destination = self.command_destination().cloned();
-            let mut commands = Command::list(keys, self.master.session_target());
+            let mut commands = Command::list(&keys, self.master.session_target());
             if destination.is_none() {
                 commands.retain(|c| matches!(&c.action, Run::Local("reset_layout")));
             }

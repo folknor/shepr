@@ -20,6 +20,9 @@ scripts/window.py run 'type:echo blåbær' key:Return 'text:blåbær'
 python3 scripts/window/test.py
 ```
 
+A scenario with `steady` waits for a new clock minute so that its pictures
+repeat. `--loose` skips that wait for a quick look.
+
 Start prints the instance name when ready. On hosts that destroy the
 entire process namespace after each shell command, use
 `scripts/window.py start --hold` in a live exec session and copy the
@@ -50,7 +53,8 @@ shepr-layout and shepr-gui executables. This skips brokkr and copies with
 reflinks where available. All four programs need --version and the GUI needs tree support even at startup.
 
 Each window lives inside its own Bubblewrap PID, network, mount and host
-name namespaces. Its private hostname is speilegg for Master tests.
+name namespaces. Its private hostname is speilegg for Master tests, or the
+first name in `machines`. Each further machine has a sandbox of its own.
 It sees a private home, runtime, mock PATH, explicit
 system tools and system libraries and assets. Only loopback exists.
 Xvfb allocates its display with displayfd. Its conventional lock directory
@@ -96,7 +100,7 @@ Report selection and disabled state where applicable.
 
 ## Scenarios
 
-Use empty, everything, many, long, trouble, approval, audio or preview, or pass a
+Use empty, everything, many, long, trouble, approval, audio, preview or fleet, or pass a
 TOML file. Preview shows Bash then Nano, as in scripts/preview_gui.py. Copy one of the adjacent files to start. All fields are optional.
 
 The expired scenario leaves a second Master message waiting for Continue or
@@ -114,6 +118,46 @@ The restore scenario seeds a private saved layout with a Codex session, a
 Claude pane without a session ID and a plain shell. Try Enter on Saved
 and Ctrl+Delete on Unknown. Only the stand-ins are available here.
 
+The fleet scenario is modelled on the owner's window: four machines, six agents
+in one workspace, limits, a build queue, 3840x2126 pixels and 130 percent.
+This saves the three sidebars:
+
+```sh
+scripts/window.py run --scenario fleet shot:sidebar \
+  click:Settings 'until:Body font' still shot:settings key:escape \
+  key:ctrl+shift+j 'until:Builds on bygg' still shot:builds
+```
+
+- `size = [W, H]` sizes the window, and the private screen when it has to be
+  larger. `preferences` writes the window's remembered choices by file name,
+  such as `scale = 130`, `builds = true`, `body-size = 16` or
+  `title-font = "..."`.
+- `brokkr` puts a stand-in for `brokkr lock --live` in PATH. Without it the
+  machine has no brokkr. Give `holder` and `queue` entries with project, args,
+  root and age in seconds. `times` repeats a waiting entry, and past 64 the
+  panel says how many more there are. `brokkr = {}` is an idle lock and
+  `brokkr = "failed"` a stream that ends at once. An age under an hour counts
+  seconds in the window. Whole minutes from an hour up change once a minute,
+  and a negative age stays at 0s.
+- `machines` lists several, each with a name, a `palette` and any key that
+  describes a machine here: workspaces, accounts, external, agy, brokkr,
+  codex_reset, projects, server, turns. The first runs the window and also
+  takes the keys at the top of the file, where `client`, `size`, `steps` and
+  `preferences` belong. The others inherit nothing. Name one speilegg to have
+  Master. `state` is `offline`, `login` (SSH refuses the key) or `stopped`
+  (Connect starts its server). `logs` includes every machine. The `ssh`
+  stand-in runs a command in the other machine's sandbox through a Unix
+  socket, so there is still no network between them.
+- `workspaces` opens a server with panes in place, also on other machines.
+  Each has a name, `panes`, `columns` and the number of the `focused` pane. A
+  pane takes `folder` under Programs, `run`, and for a mock agent a `title`
+  and the `text` above its prompt.
+- `replies = {seven_day={used=24, reset=495000}}` has mock Claude panes report
+  limits as a status line does. It needs `external = "enabled"`.
+- `agy` also takes `account`, which two machines can share, and `windows` with
+  id, window, left and reset. `reset = "unknown"` leaves the time out.
+- `steady = 12` starts only in the first 12 seconds of a clock minute, waiting
+  if necessary. See Repeatable pictures.
 - `panes` lists shell commands, one per workspace. The first pane starts
   in Bash. Try terminal (set lines and content), nano, claude or codex
   followed by idle, working, permission, question or finished. Type /working,
@@ -158,9 +202,33 @@ and Ctrl+Delete on Unknown. Only the stand-ins are available here.
   for Master. For example, run
   `scripts/window.py run --scenario audio keydown:Alt_L wait:2 shot:wave wait:3 keyup:Alt_L wait:3`.
 
+## Repeatable pictures
+
+Two launches of one build and scenario give identical pixels at the same step
+if nothing on screen follows a clock. Wait for each agent's `state:`, for the
+limits with `text:`, and use `still` before a picture. Then these remain:
+
+- Ages and countdowns in minutes change on the clock. With `steady`, launches
+  begin early in a minute. A picture taken after that minute is reported as
+  "Not repeatable".
+- Build ages under an hour change every second.
+- The age of a reply is the server's own reading of the clock, so it starts at
+  "now". The harness cannot show an older one.
+
+The test compares two launches of fleet byte for byte.
+
+## Limits
+
+- The usage fixture accepts only its numbered tokens, which name no Codex
+  user. shepr therefore never recognises one Codex account on two machines.
+- A server with that fixture does not run the Claude login command for its
+  limits. A machine shows a failed or enabled `external` there only if it has
+  neither `accounts` nor `codex_reset`.
+- There is no window manager, so the title bar that the window draws on some
+  desktops is missing.
+
 The instance backend currently drives X11. Keep using the existing
 `scripts/preview_gui.py --input` for its separate fixed Gnome trial.
 Interactive Wayland needs a private compositor, a command channel to its
 extension for virtual devices, window coordinates and resizing, and the
-same isolation checks. Multiple machines need an SSH stand-in routing the
-bridge to a second private server with its own home and machine name.
+same isolation checks.

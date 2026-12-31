@@ -15,6 +15,8 @@ pub struct Figure {
     pub age: Option<String>,
     /// Time to the reset: `145h`, `29m`, `due` or `?`.
     pub reset: String,
+    /// The same time in minutes, `None` when unknown.
+    pub minutes: Option<u64>,
 }
 
 impl Figure {
@@ -106,6 +108,7 @@ impl Account {
                                 String::new()
                             },
                             age: reply_age(window, reading.minute),
+                            minutes: window.remaining_minutes(reading.minute),
                             reset: match window.remaining_minutes(reading.minute) {
                                 None => "?".to_owned(),
                                 Some(0) => "due".to_owned(),

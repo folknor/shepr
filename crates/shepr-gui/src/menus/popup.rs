@@ -55,6 +55,7 @@ impl Desktop {
         selected: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        self.close_settings(cx);
         self.show_master(false, cx);
         let mut local = Vec::new();
         let mut add = |label, keys, action| {
@@ -105,8 +106,26 @@ impl Desktop {
                                 String::new,
                                 shepr_client::WindowCommand::new_workspace_keys,
                             ),
-                            Some(Action::Dispatch(WindowAction::NewWorkspace(target))),
+                            Some(Action::Dispatch(WindowAction::NewWorkspace(target.clone()))),
                         );
+                        // Its only workspace has no row of its own to ask.
+                        let mut machines = self.display.nav.machines.iter();
+                        if let Some(m) = machines.find(|m| m.target.as_ref() == Some(&target))
+                            && let [only] = m.spaces.as_slice()
+                        {
+                            for (label, action) in [
+                                (
+                                    "Rename workspace",
+                                    WindowAction::RenameWorkspace(target.clone(), only.id),
+                                ),
+                                (
+                                    "Close workspace",
+                                    WindowAction::CloseWorkspace(target.clone(), only.id),
+                                ),
+                            ] {
+                                add(label, String::new(), Some(Action::Dispatch(action)));
+                            }
+                        }
                     }
                 }
             }

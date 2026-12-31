@@ -70,7 +70,7 @@ fn layout_manual_runs_at_both_sizes() {
         panic!("main")
     };
     assert_eq!(
-        children[1],
+        children[0],
         Node {
             size: Size::Weight(1),
             content: Content::Widget(Widget::Panes)

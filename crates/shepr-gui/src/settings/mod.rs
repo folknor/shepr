@@ -27,6 +27,14 @@ impl Role {
             Terminal => "Terminal",
         }
     }
+    /// What the page calls it. [`Self::name`] also names its files.
+    fn label(self) -> &'static str {
+        match self {
+            Title => "Titles",
+            Body => "Interface",
+            Terminal => "Terminal",
+        }
+    }
     fn default_size(self) -> u16 {
         match self {
             Title => 16,
@@ -93,6 +101,19 @@ fn parse_size(role: Role, bytes: &[u8]) -> Option<u16> {
         .filter(|n| role.range().contains(n))
 }
 
+/// Labels and buttons are easier to read in a proportional face. None is
+/// bundled, so take the first the desktop has. Names that are missing here
+/// leave the terminal face.
+const INTERFACE: [&str; 4] = ["Adwaita Sans", "Inter", "Cantarell", "Noto Sans"];
+
+fn interface(names: &[String]) -> String {
+    INTERFACE
+        .into_iter()
+        .find(|family| names.iter().any(|name| name == family))
+        .unwrap_or(FAMILY)
+        .to_owned()
+}
+
 impl Face {
     fn load(role: Role, names: &[String], cx: &App, problems: &mut Vec<String>) -> Self {
         let requested = preferences::read(
@@ -104,7 +125,13 @@ impl Face {
             },
             problems,
         )
-        .unwrap_or_else(|| FAMILY.into());
+        .unwrap_or_else(|| {
+            if role == Terminal {
+                FAMILY.into()
+            } else {
+                interface(names)
+            }
+        });
         let size = preferences::read(&role.file(true), |b| parse_size(role, b), problems)
             .unwrap_or_else(|| role.default_size());
         let family = if names.contains(&requested)
@@ -128,6 +155,8 @@ pub(crate) struct Settings {
     pub problems: Vec<String>,
     scale: u16,
     faces: [Face; 3],
+    /// The default of everything but the terminal.
+    interface: String,
     names: Vec<String>,
     picker: Option<Role>,
     query: String,
@@ -160,6 +189,7 @@ impl Settings {
             problems,
             scale: SCALE_DEFAULT,
             faces,
+            interface: interface(&names),
             names,
             picker: None,
             query: String::new(),
@@ -205,6 +235,26 @@ impl Settings {
         } else {
             "Sprites"
         }
+    }
+    fn default_family(&self, role: Role) -> &str {
+        if role == Terminal {
+            FAMILY
+        } else {
+            &self.interface
+        }
+    }
+    /// What the panel takes from a window `available` wide. Where the panes
+    /// would get too little it takes nothing and covers them instead.
+    pub(crate) fn width(&self, available: Pixels) -> Pixels {
+        let panel = self.panel_width();
+        if self.open && available >= panel + px(460.) {
+            panel
+        } else {
+            px(0.)
+        }
+    }
+    fn panel_width(&self) -> Pixels {
+        self.ui(384.).floor()
     }
     pub(crate) fn terminal(&self) -> &Face {
         &self.faces[Terminal as usize]
@@ -298,7 +348,7 @@ impl Desktop {
             self.master.reflow();
             for (&widget, handle) in &self.scrolls {
                 if let Some(index) = self.display.nav.reveal(widget) {
-                    handle.scroll_to_item(index);
+                    crate::chrome::reveal(handle, index);
                 }
             }
         }

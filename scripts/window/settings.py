@@ -51,12 +51,16 @@ def exercise():
             )
             return {n["name"]: n for n in map(json.loads, rows.splitlines())}
 
+        # Whatever interface font this host has is the default. Ask the window.
+        FACE = tree("key:ctrl+shift+e", "until:Body font", "still")["Body font"]["value"]
+        tree("key:Escape")
+
         def keyboard(*opening):
             # X11 keysyms are case sensitive. xdotool silently ignores key:right.
             rows = tree(*opening, "until:Body font", "key:Right")
             assert rows["Body size"]["value"] == "15 px"
             rows = tree("key:Return")
-            assert "Filter fonts" in rows and rows["JetBrains Mono"]["selected"]
+            assert "Filter fonts" in rows and selected_font(rows) == FACE
             rows = tree("key:Escape")
             assert "Filter fonts" not in rows and "Body font" in rows
             rows = tree("key:Left", "key:Escape")
@@ -96,14 +100,14 @@ def exercise():
             keyboard("click:Settings")
             tree("type:three", "text:draftonetwothree", "key:ctrl+shift+m")
             rows = tree("key:ctrl+shift+e", "until:Body font", "key:Up", "key:Return")
-            assert selected_font(rows) == "JetBrains Mono"
-            assert selected_font(tree("key:Down")) != "JetBrains Mono"
-            assert selected_font(tree("key:Up")) == "JetBrains Mono"
+            assert selected_font(rows) == FACE
+            assert selected_font(tree("key:Down")) != FACE
+            assert selected_font(tree("key:Up")) == FACE
             chosen = selected_font(tree("key:Page_Down"))
-            assert chosen != "JetBrains Mono"
+            assert chosen != FACE
             tree("key:Return", "until:Title font")
             assert selected_font(tree("key:Return")) == chosen
-            assert selected_font(tree("key:Page_Up")) == "JetBrains Mono"
+            assert selected_font(tree("key:Page_Up")) == FACE
             tree("key:Return", "key:Escape")
             # No model or microphone is required to edit and validate rules.
             rows = tree("key:ctrl+shift+e", "until:Body font", "key:d")
@@ -141,8 +145,8 @@ def exercise():
                     "click:Settings", "until:Body font", "click:Body font",
                     "type:jetbrains", "key:Return", "click:Increase Body size", "key:Right",
                     "move:Body font", "wheel:down,8", "still",
-                    "click:Dictation language", "text:English", "still", "shot:saved",
-                    "key:ctrl+shift+k", "key:Escape", "text:FPS",
+                    "click:Speech and phrases", "click:Change language", "still", "shot:saved",
+                    "key:Escape", "key:ctrl+shift+k", "key:Escape", "text:FPS",
                 ],
                 check=True,
             )
@@ -157,8 +161,7 @@ def exercise():
             subprocess.run([command, "stop", name], check=True)
         run(
             "text:Vector", "text:FPS", "key:ctrl+shift+k", "key:ctrl+shift+e",
-            "until:Toggle Vector text", "text:16 px", "move:Body font", "wheel:down,8",
-            "text:English", "still", "shot:restart",
+            "until:Toggle Vector text", "text:16 px", "still", "shot:restart",
         )
         (saved / "meters").write_text("false")
         (saved / "listening").write_text("true")

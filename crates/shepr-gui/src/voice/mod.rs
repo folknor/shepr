@@ -390,9 +390,6 @@ impl Dictation {
         }
         self.notice.as_ref().map(|n| n.0.as_str())
     }
-    pub(crate) fn microphone(&self) -> &str {
-        &self.device.label
-    }
     pub(crate) fn picking(&self) -> bool {
         self.picker.is_some()
     }

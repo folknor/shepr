@@ -111,13 +111,21 @@ def point(value):
     return [int((a + c) / 2), int((b + d) / 2)]
 
 
+def steady():
+    """Whether the minute the launch waited for is still running."""
+    return "steady" not in scenario or time.time() // 60 == settings["started"] // 60
+
+
 def shot(label):
     if not re.fullmatch(r"[\w.-]+", label):
         raise ValueError("invalid picture name")
     path = Path("report", label + ".png")
     if path.exists():
         path = path.with_stem(label + str(time.time_ns()))
+    began = steady()
     run("shepr-gui", "shot", "--output", path.absolute())
+    if not (began and steady()):
+        output.append(f"Not repeatable: {path.name} was taken after the minute its launch waited for")
     output.append(settings["report"] + "/" + path.name)
 
 
@@ -170,7 +178,8 @@ def step(spec):
     elif op == "type":
         x("type", "--delay", 24, "--", arg)
     elif op == "size":
-        x("windowsize", window, *map(int, arg.split(",")))
+        # The pointer cannot leave the screen, so the window must not either.
+        x("windowmove", window, 0, 0, "windowsize", window, *map(int, arg.split(",")))
     elif op == "wait":
         time.sleep(float(arg))
     elif op == "until":
@@ -209,9 +218,21 @@ def refusal():
     return None
 
 
+def fleet():
+    """Wait for the machines whose sandboxes were started beside this one."""
+    for row in scenario.get("machines", [])[1:]:
+        home = Path("machines", row["name"])
+        state = row.get("state", "online")
+        if state in ("online", "stopped"):
+            until((home / "sshd").exists, f"machine {row['name']} did not start")
+        if state == "online":
+            until((home / "shepr-dev/shepr.sock").exists, f"no server on {row['name']}")
+
+
 def initialize():
     global window, gui
     mocks.setup(scenario)
+    fleet()
     if scenario.get("preview"):
         preview_gui.sample(Path("/work"))
     gui = subprocess.Popen(["shepr-gui"])
@@ -226,6 +247,10 @@ def initialize():
 
     window = until(visible, "no shepr window", 30)
     x("windowfocus", window)
+    if "size" in scenario:
+        step("size:" + ",".join(map(str, scenario["size"])))
+        still()
+        Path("sized").touch()
     deadline = time.monotonic() + 15
     while True:
         if gui.poll() is not None:
@@ -247,7 +272,7 @@ def initialize():
     still()
     for i, pane in enumerate(scenario.get("panes", [])):
         if i:
-            step("click:+")
+            step("key:ctrl+shift+t")
             step("type:" + str(i + 1))
             step("key:Return")
             still()
@@ -260,6 +285,14 @@ def initialize():
         step(spec)
 
 
+def screen(command, **options):
+    """preview_gui starts Xvfb with a fixed screen. A larger window needs a
+    larger one, or the pointer cannot reach all of it."""
+    width, height = map(max, scenario.get("size", (0, 0)), (1440, 900))
+    return running([f"{width}x{height}x24" if arg == "1440x900x24" else arg for arg in command], **options)
+
+
+running, preview_gui.running = preview_gui.running, screen
 with preview_gui.display("/work") as env:
     os.environ.update(env)
     serve(initialize, step, shot, lambda: gui.poll() is None)
