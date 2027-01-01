@@ -118,12 +118,11 @@ fn launch_with_args(raw_args: &[String]) -> CliResult<ProcessExit> {
 
     match launch {
         cli::Launch::Help => {
-            cli::print_help();
+            cli::print_help()?;
             Ok(ProcessExit::Success)
         }
         cli::Launch::Version => {
-            shepr_platform::begin_cli_output();
-            println!("shepr {}", shepr_protocol::build_version());
+            cli::write_cli_output(format_args!("shepr {}\n", shepr_protocol::build_version()))?;
             Ok(ProcessExit::Success)
         }
         cli::Launch::ClientBridge => launch_bridge(shepr_remote::BridgeMode::Attach),

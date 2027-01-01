@@ -116,26 +116,18 @@ fn changed_rows<'a>(
         .zip(next.chunks(usize::from(width)))
         .enumerate()
     {
-        let mut x = 0;
-        while x < new_row.len() {
-            if old_row[x] == new_row[x] {
-                x += 1;
-                continue;
-            }
-            let start = x;
-            while x < new_row.len() && old_row[x] != new_row[x] {
-                x += 1;
-            }
+        for run in crate::patch::changed_runs(old_row, new_row) {
             let span = CellSpan {
-                // `start`/`y` are bounded by `width` (a u16) via chunks(usize::from(width)).
-                x: u16::try_from(start).unwrap_or(u16::MAX),
-                y: u16::try_from(y).unwrap_or(u16::MAX),
-                cells: &new_row[start..x],
+                x: u16::try_from(run.start).ok()?,
+                y: u16::try_from(y).ok()?,
+                cells: &new_row[run],
             };
             changed_cells += span.cells.len();
             // Dense updates are cheaper to send whole. This is a planning
             // heuristic, not an exact encoded-size comparison.
-            if rows.push(span).is_err() || changed_cells > next.len() / 2 {
+            if rows.push(span).is_err()
+                || changed_cells > next.len() / crate::limits::FULL_RENDER_DENSITY_DIVISOR
+            {
                 return None;
             }
         }
@@ -229,6 +221,14 @@ pub fn message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smallest_wire_cell_covers_the_full_size_estimate() {
+        let mut cell = CellData::blank();
+        cell.symbol.clear();
+        let bytes = shepr_protocol::codec::encoded_len(&cell).expect("cell encodes");
+        assert!(bytes >= crate::limits::MIN_ENCODED_CELL_BYTES);
+    }
 
     fn assert_update_is_admitted(last: &PaneSurfaceFrame, update: &shepr_protocol::SurfaceUpdate) {
         match &update.meta {

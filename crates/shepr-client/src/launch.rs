@@ -186,7 +186,7 @@ pub(crate) fn run_launched_client(
 }
 
 impl Launched {
-    /// Builds the loop once the terminal is taken. Its failures (a host query write, a
+    /// Builds the loop once the terminal is taken. Its failures (a helper launch, a
     /// latched panic) are loop exits, reported after the terminal is restored.
     ///
     /// Uses a threaded architecture:
@@ -249,18 +249,17 @@ impl Launched {
 
         let mut output_writer = Box::new(shared_output_writer);
         // Arm reply tracking only after the corresponding query was written successfully.
-        let color_scheme_query =
-            query_host_terminal_theme(&mut output_writer).map_err(LoopExit::HostTerminal)?;
-        query_host_terminal_appearance(&mut output_writer).map_err(LoopExit::HostTerminal)?;
-        // Terminals that report no pixel size through the ioctl are asked directly
-        // instead of falling back to an assumed cell size.
+        let palette_query = query_host_terminal_theme(&mut output_writer);
+        query_host_terminal_appearance(&mut output_writer);
+        // Only startup can arm the reader before it starts consuming replies.
+        // If pixels disappear later, keep the previous pitch as an estimate.
         let cell_size_query = if initial_geometry.cell().is_exact() {
             input::ProbeAvailability::NotArmed
         } else {
-            query_host_cell_size(&mut output_writer).map_err(LoopExit::HostTerminal)?
+            query_host_cell_size(&mut output_writer)
         };
         let probe = input::HostInputProbe {
-            color_scheme_query,
+            palette_query,
             cell_size_query,
             mouse: host_modes.mouse_input_probe(),
             escape_disambiguation: terminal_guard.escape_disambiguation(),
@@ -303,8 +302,8 @@ impl Launched {
                 host_modes,
                 settings,
                 frame_write_failure: HostWriteFailure::default(),
-                mode_write_failure: HostWriteFailure::default(),
-                retry_host_modes: false,
+                mouse_write: Default::default(),
+                keyboard_write: Default::default(),
                 refused_output_retry: RefusedOutputRetry::default(),
             },
         );

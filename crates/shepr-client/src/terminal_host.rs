@@ -11,11 +11,34 @@ use crate::terminal_geometry::{
 use std::time::Instant;
 
 fn sync_client_shell_keyboard_report_all(state: &mut ClientState) -> Result<(), LoopExit> {
-    let result = state.host.host_modes.sync_shell_keyboard_report_all(
-        &mut state.host.output_writer,
-        state.shell.host_keyboard_report_all_requested(),
-    );
-    state.record_host_mode_write("keyboard report-all", result)
+    let requested = state.shell.host_keyboard_report_all_requested();
+    let host = &mut state.host;
+    host.keyboard_write.sync(
+        state.shell.now,
+        "keyboard report-all",
+        host.output_writer.as_mut(),
+        |writer, _| {
+            host.host_modes
+                .sync_shell_keyboard_report_all(writer, requested)
+        },
+    )
+}
+
+fn sync_mouse(state: &mut ClientState) -> Result<(), LoopExit> {
+    let cell = state.reported_geometry.cell();
+    let host = &mut state.host;
+    host.mouse_write.sync(
+        state.shell.now,
+        "mouse capture",
+        host.output_writer.as_mut(),
+        |writer, refresh| {
+            if refresh {
+                host.host_modes.reassert_mouse(writer, cell)
+            } else {
+                host.host_modes.apply_mouse(writer, cell)
+            }
+        },
+    )
 }
 
 /// Drops host terminal effects requested by a lost or retired endpoint. Every step runs even
@@ -25,18 +48,9 @@ fn sync_client_shell_keyboard_report_all(state: &mut ClientState) -> Result<(), 
 /// title is the client's own, not an endpoint's, so it stays.
 fn clear_endpoint_host_effects(state: &mut ClientState) -> Result<(), LoopExit> {
     state.host.host_modes.clear_mouse_endpoint_request();
-    let mouse = state.host.host_modes.apply_mouse(
-        &mut state.host.output_writer,
-        state.reported_geometry.cell(),
-    );
-    let shell_requests_report_all = state.shell.host_keyboard_report_all_requested();
     state.host.host_modes.set_pane_keyboard_report_all(false);
-    let report_all = state
-        .host
-        .host_modes
-        .sync_shell_keyboard_report_all(&mut state.host.output_writer, shell_requests_report_all);
-    let mouse = state.record_host_mode_write("mouse capture reset", mouse);
-    let report_all = state.record_host_mode_write("keyboard report-all reset", report_all);
+    let mouse = sync_mouse(state);
+    let report_all = sync_client_shell_keyboard_report_all(state);
     mouse.and(report_all)
 }
 
@@ -60,25 +74,20 @@ impl Host for ClientState {
         self.retry_refused_output(now);
     }
     fn after_event(&mut self) -> Result<(), LoopExit> {
-        if self.host.retry_host_modes {
-            self.host.retry_host_modes = false;
-            let mouse = self
-                .host
-                .host_modes
-                .reassert_mouse(&mut self.host.output_writer, self.reported_geometry.cell());
-            self.record_host_mode_write("mouse mode retry", mouse)?;
+        if self.host.mouse_write.due(self.shell.now) {
+            sync_mouse(self)?;
+        }
+        if self.host.keyboard_write.due(self.shell.now) {
             sync_client_shell_keyboard_report_all(self)?;
         }
         Ok(())
     }
     fn before_dispatch(&mut self, outcome: &shell::ClientShellInput) -> Result<(), LoopExit> {
         if outcome.query_host_appearance {
-            query_host_terminal_appearance(&mut self.host.output_writer)
-                .map_err(LoopExit::HostTerminal)?;
+            query_host_terminal_appearance(&mut self.host.output_writer);
         }
         if outcome.query_host_theme {
-            query_host_terminal_theme(&mut self.host.output_writer)
-                .map_err(LoopExit::HostTerminal)?;
+            query_host_terminal_theme(&mut self.host.output_writer);
         }
         sync_client_shell_keyboard_report_all(self)?;
         Ok(())
@@ -113,13 +122,7 @@ impl Host for ClientState {
                     ),
                 }
             }
-            HostEffect::Resize => {
-                let mouse = self
-                    .host
-                    .host_modes
-                    .apply_mouse(&mut self.host.output_writer, self.reported_geometry.cell());
-                self.record_host_mode_write("mouse mode resize", mouse)?;
-            }
+            HostEffect::Resize => sync_mouse(self)?,
             HostEffect::Clipboard(data) => {
                 // Pane programs can issue OSC 52 repeatedly. Keep helper waits
                 // and terminal output off this shared event loop; a newer
@@ -130,20 +133,11 @@ impl Host for ClientState {
             }
             HostEffect::Mouse(mode) => {
                 self.host.host_modes.set_mouse_endpoint_request(mode);
-                let result = self
-                    .host
-                    .host_modes
-                    .apply_mouse(&mut self.host.output_writer, self.reported_geometry.cell());
-                self.record_host_mode_write("endpoint mouse capture", result)?;
+                sync_mouse(self)?;
             }
             HostEffect::Keyboard(enabled) => {
-                let shell_requests_report_all = self.shell.host_keyboard_report_all_requested();
                 self.host.host_modes.set_pane_keyboard_report_all(enabled);
-                let result = self.host.host_modes.sync_shell_keyboard_report_all(
-                    &mut self.host.output_writer,
-                    shell_requests_report_all,
-                );
-                self.record_host_mode_write("keyboard report-all request", result)?;
+                sync_client_shell_keyboard_report_all(self)?;
             }
         }
         Ok(())
@@ -157,14 +151,10 @@ impl Host for ClientState {
         }
         if shepr_termio::input::raw_input::events_require_host_mode_refresh(
             inputs.iter().map(|input| &input.event),
-        ) && let Err(error) = self
-            .host
-            .host_modes
-            .reassert_mouse(&mut self.host.output_writer, self.reported_geometry.cell())
-        {
-            // Reassertion repeats a mode the host already accepted after a host event that
-            // may have reset it; a failure here is logged and never ends the session.
-            shepr_platform::structured_log!(WARN, event = host_terminal.mouse_capture, outcome = Error, %error, "failed to re-assert host mouse capture");
+        ) {
+            // Run through after_event so a permanent mode failure can propagate.
+            // Another focus event cannot move an outstanding retry forward.
+            self.host.mouse_write.request_refresh(now);
         }
         let shell = &mut self.shell;
         shell.handle_host_input(inputs, now)

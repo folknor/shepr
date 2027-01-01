@@ -306,18 +306,15 @@ exclude = [
 ]
 message = "a new clippy seal escape; use the sanctioned alternative the seal's reason names (shepr_core::env, try_exists, a stated current_dir, a returned status), or add this file to the exclude list as the reviewed exception"
 
-# Library crates do not print: a print macro panics on a closed pipe and
-# reaches no log file (a client-launched server daemon's stderr is only its
-# boot log, which a print after startup would fill). The CLI in
-# `src/` resets SIGPIPE before printing and is not held by this rule, nor is the
-# `shepr-daemon` executable's `main`, which reports its own boot failures.
+# Use the fallible CLI writer for operator output. A print macro can panic
+# after dispatch, even with SIGPIPE restored. The daemon owns boot diagnostics.
 # The test-code excludes and `skip_after` spare tests;
 # `check_skip_after_scopes.py` re-checks the production items under a file's
 # first `#[cfg(test)]`.
 [[textlint]]
 name = "library-crates-do-not-print"
 pattern = '\b(?:print|println|eprint|eprintln)!\s*[\(\[\{]'
-paths = ["crates/*/src/**/*.rs"]
+paths = ["crates/*/src/**/*.rs", "src/**/*.rs"]
 exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "crates/shepr-test-support/**", "crates/shepr-daemon/**", "crates/shepr-integration/src/bundle.rs"]
 skip_after = '^[ \t]*#\[cfg\(test\)\]'
 region = "code"

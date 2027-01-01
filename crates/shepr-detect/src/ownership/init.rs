@@ -4,15 +4,12 @@ impl AgentOwnership {
     pub fn new() -> Self {
         Self {
             detected_agent: None,
-            fallback_state: AgentState::Unknown,
-            fallback_visible_blocker: false,
-            fallback_observed_at: None,
+            fallback: None,
             detector_observed_at: None,
             hook_authority: None,
             restore_seed: None,
             persisted_agent_session: None,
             history: HookHistory::default(),
-            state: AgentState::Unknown,
             last_agent_state_change_seq: None,
             process_evidence: AgentProcessEvidence::default(),
             checkpoint_candidate: None,

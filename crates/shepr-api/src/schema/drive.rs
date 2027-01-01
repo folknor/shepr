@@ -112,12 +112,33 @@ pub struct DriveStatus {
     pub submission: Option<String>,
     /// The latest submission can outlive the agent's tenure in the pane.
     pub submission_agent: Option<shepr_agent::Agent>,
+    /// Local transport of this submission only. Only a receipt proves acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<DriveTransport>,
     pub acceptance: Acceptance,
     /// Last completed assistant text on read, possibly stale. Sends omit it.
     pub last_reply: Option<String>,
     /// The last turn had a reply that was too large to keep.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reply_omitted: bool,
+}
+
+/// Follow-up diagnostics contain no command output, prompt or hook address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveTransport {
+    Pending,
+    HookClosed,
+    HookReadFailed,
+    WriteFailed,
+    WriteTimeout,
+    Written,
+    SpawnMissing,
+    SpawnFailed,
+    WaitFailed,
+    QueueTimeout,
+    QueueExit { code: Option<i32> },
+    QueueSucceeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

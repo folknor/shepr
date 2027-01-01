@@ -25,7 +25,7 @@ use crate::preferences::{Key, Saved, Store, Writer};
 use crate::{Action, Desktop, session::SpeechReply};
 use gpui::{Context, Div, Keystroke, prelude::*};
 use shepr_client::WindowDestination;
-use shepr_protocol::{ClientKeyKind as Kind, names::single_line};
+use shepr_protocol::{ClientKeyKind as Kind, DictationIntent, names::single_line};
 use shepr_voice::{Control, Language, Outcome, Progress};
 use std::sync::Arc;
 use worker::{Issue, Update, Worker};
@@ -37,6 +37,13 @@ enum Target {
 }
 
 impl Target {
+    fn pane_intent(&self, nav: &crate::sidebar::Navigation) -> DictationIntent {
+        match self {
+            Self::Pane(Some(dest), _) => nav.dictation_intent(dest),
+            Self::Pane(None, _) | Self::Master(_) => DictationIntent::PasteOnly,
+        }
+    }
+
     fn label(&self, send: bool) -> String {
         match self {
             Self::Master((_, Some(_))) => "Send to Master".into(),
@@ -48,7 +55,7 @@ impl Target {
 }
 
 fn pane_label(label: &str, send: bool) -> String {
-    let verb = if send { "Send" } else { "Paste" };
+    let verb = if send { "Try to send" } else { "Paste" };
     format!("{verb} in {label}")
 }
 
@@ -56,7 +63,7 @@ struct Recording {
     route: Option<names::Route>,
     wake: bool,
     interrupted_jump: bool,
-    can_submit: bool,
+    release: DictationIntent,
     hidden: bool,
     hold_key: Option<String>,
     target: Target,
@@ -91,12 +98,12 @@ fn shortcut(d: &Desktop, k: &Keystroke) -> Option<Shortcut> {
         return Some(Shortcut::Dismiss);
     }
     [
-        ("speech", Shortcut::Hold(false)),
-        ("speech_master", Shortcut::Hold(true)),
-        ("toggle_speech", Shortcut::Toggle(false)),
-        ("toggle_speech_master", Shortcut::Toggle(true)),
-        ("language", Shortcut::Language),
-        ("microphone", Shortcut::Microphone),
+        (shepr_config::WindowKey::Speech, Shortcut::Hold(false)),
+        (shepr_config::WindowKey::SpeechMaster, Shortcut::Hold(true)),
+        (shepr_config::WindowKey::ToggleSpeech, Shortcut::Toggle(false)),
+        (shepr_config::WindowKey::ToggleSpeechMaster, Shortcut::Toggle(true)),
+        (shepr_config::WindowKey::Language, Shortcut::Language),
+        (shepr_config::WindowKey::Microphone, Shortcut::Microphone),
     ]
     .into_iter()
     .find_map(|(name, action)| d.window_binding(name, k).then_some(action))
@@ -562,8 +569,8 @@ impl Desktop {
     }
 
     fn intent(&self, r: &Recording) -> String {
-        let send = (!r.ending || r.can_submit)
-            && matches!(&r.target, Target::Pane(Some(dest), _) if self.display.nav.prompt_agent(dest));
+        let send = (!r.ending || r.release == DictationIntent::CheckForEnter)
+            && r.target.pane_intent(&self.display.nav) == DictationIntent::CheckForEnter;
         let label = r.target.label(send);
         if r.wake {
             format!("Wake word / {label}")
@@ -708,7 +715,7 @@ impl Desktop {
             route,
             wake: woke,
             interrupted_jump: false,
-            can_submit: false,
+            release: DictationIntent::PasteOnly,
             hidden: false,
             hold_key: None,
             target,
@@ -926,7 +933,7 @@ impl Desktop {
                             .send(Action::Speech(
                                 destination,
                                 v.text.clone(),
-                                r.can_submit,
+                                r.release == DictationIntent::CheckForEnter,
                                 tx,
                             ))
                             .is_ok()
@@ -1041,7 +1048,7 @@ mod tests {
 
     #[test]
     fn decision_and_unavailable_pane_labels_follow_the_destination() {
-        assert_eq!(pane_label("work", true), "Send in work");
+        assert_eq!(pane_label("work", true), "Try to send in work");
         assert_eq!(pane_label("work", false), "Paste in work");
         let master = Target::Master(("chat".into(), Some(1)));
         assert_eq!(master.label(false), "Send to Master");
@@ -1060,7 +1067,7 @@ mod tests {
                 route: None,
                 wake: true,
                 interrupted_jump: false,
-                can_submit: false,
+                release: DictationIntent::PasteOnly,
                 hidden: false,
                 hold_key: None,
                 target: Target::Master(("chat".into(), Some(1))),

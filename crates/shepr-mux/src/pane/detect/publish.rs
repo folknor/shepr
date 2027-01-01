@@ -2,6 +2,7 @@
 //! an unchanged screen a second match, and what reaches the server.
 
 use super::state::{DetectorState, TickContext};
+use crate::pane::DetectionSeq;
 use crate::pane::agent_detection::{
     DetectionPublishDecision, DetectionScreenReadDecision, DetectionScreenReadInput,
     ScreenDetectionPublishInput, decide_detection_screen_read, decide_screen_detection_publish,
@@ -66,7 +67,7 @@ pub(in crate::pane) async fn publish_owner_event(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ScreenDetectionCacheEntry {
     agent: Option<Agent>,
-    detection_content_seq: u64,
+    detection_content_seq: DetectionSeq,
     result: Option<Detection>,
 }
 
@@ -118,9 +119,9 @@ impl DetectorState {
             screen.osc_title.as_deref(),
             screen.osc_progress.as_deref(),
         );
-        self.last_screen_detection = Some(ScreenDetectionCacheEntry {
+        self.last_screen_detection = tick.content_seq.map(|sequence| ScreenDetectionCacheEntry {
             agent,
-            detection_content_seq: tick.content_seq,
+            detection_content_seq: sequence,
             result: detection,
         });
         self.publish_screen(tick, agent, detection, changed)
@@ -227,20 +228,21 @@ impl DetectorState {
         )
     }
 
-    pub(super) fn observe_screen_sequence(&mut self, sequence: u64) -> bool {
-        let changed = self.last_screen_scan_detection_content_seq != Some(sequence);
-        self.last_screen_scan_detection_content_seq = Some(sequence);
+    pub(super) fn observe_screen_sequence(&mut self, sequence: Option<DetectionSeq>) -> bool {
+        // Missing metadata cannot certify reuse or prove content activity.
+        let changed = sequence.is_some() && self.last_screen_scan_detection_content_seq != sequence;
+        self.last_screen_scan_detection_content_seq = sequence;
         changed
     }
 
     fn cached_screen_detection(
         &self,
         agent: Option<Agent>,
-        detection_content_seq: u64,
+        detection_content_seq: Option<DetectionSeq>,
     ) -> ScreenDetectionCacheLookup {
-        match self.last_screen_detection {
-            Some(entry)
-                if entry.agent == agent && entry.detection_content_seq == detection_content_seq =>
+        match (self.last_screen_detection, detection_content_seq) {
+            (Some(entry), Some(sequence))
+                if entry.agent == agent && entry.detection_content_seq == sequence =>
             {
                 ScreenDetectionCacheLookup::Hit(entry.result)
             }
@@ -263,7 +265,34 @@ mod tests {
     use tokio::sync::mpsc;
 
     fn tick(now: Instant, content_seq: u64) -> TickContext {
-        TickContext::new(now, None, content_seq, false, false)
+        TickContext::new(
+            now,
+            None,
+            Some(DetectionSeq::for_test(content_seq)),
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn missing_sequence_neither_hits_nor_populates_the_initial_screen_cache() {
+        let now = Instant::now();
+        let mut detector = DetectorState::new(now, LaunchKind::Fresh);
+        let initial = tick(now, 0);
+        let mut missing = tick(now, 0);
+        missing.content_seq = None;
+        detector.complete_screen(&initial, &AgentDetectionInputs::default());
+        detector.last_published = Some(Detection::Idle { visible: true });
+        assert!(!detector.should_read_screen(&initial, None));
+        assert!(detector.should_read_screen(&missing, None));
+        assert!(matches!(
+            detector.cached_screen_detection(None, missing.content_seq),
+            ScreenDetectionCacheLookup::Miss
+        ));
+        detector.complete_screen(&missing, &AgentDetectionInputs::default());
+        assert!(detector.last_screen_detection.is_none());
+        assert!(detector.should_read_screen(&initial, None));
+        assert!(detector.should_read_screen(&missing, None));
     }
 
     #[test]
@@ -278,7 +307,7 @@ mod tests {
             now
         ));
         assert!(detector.should_read_screen(&tick(now, 1), None));
-        assert!(detector.observe_screen_sequence(1));
+        assert!(detector.observe_screen_sequence(Some(DetectionSeq::for_test(1))));
         assert!(detector.should_read_screen(&tick(now, 1), None));
         detector.reset();
         assert!(detector.should_read_screen(&tick(now, 2), None));

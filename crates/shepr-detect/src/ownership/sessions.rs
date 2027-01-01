@@ -86,10 +86,7 @@ impl AgentOwnership {
     /// and accepted reports cannot model malformed persisted authority. Keep
     /// this seam public, with the caller restriction enforced by textlint.
     pub fn with_initial_hook_authority(mut self, authority: Option<HookAuthority>) -> Self {
-        let previous_agent = self.effective_agent();
-        let previous_state = self.state;
         self.hook_authority = authority;
-        self.recompute_effective_state(previous_agent, previous_state);
         self
     }
 }
@@ -97,9 +94,6 @@ impl AgentOwnership {
 #[cfg(test)]
 impl AgentOwnership {
     pub(super) fn seed_hook_authority_for_test(&mut self, authority: Option<HookAuthority>) {
-        let previous_agent = self.effective_agent();
-        let previous_state = self.state;
         self.hook_authority = authority;
-        self.recompute_effective_state(previous_agent, previous_state);
     }
 }

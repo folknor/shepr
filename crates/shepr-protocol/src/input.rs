@@ -292,7 +292,44 @@ pub enum ClientPaneInputEvent {
         lines: u16,
     },
     Paste(String),
+    /// Only in an acknowledged observer request, never in a shell batch.
     Dictation(String),
+}
+
+/// A client may veto Enter. Only the owning server can authorize it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictationIntent {
+    PasteOnly,
+    CheckForEnter,
+}
+
+/// Composer support is independent of the interrupt key and display name.
+/// Both the window hint and server admission use this ceiling. Detection
+/// must still locate the live composer for this particular screen.
+pub fn supports_dictation_enter(agent: shepr_agent::Agent) -> bool {
+    use shepr_agent::Agent;
+    matches!(agent, Agent::Claude | Agent::Codex)
+}
+
+/// Charge the original payload before collapsing separators, using the
+/// same word boundaries as the preview. Clipboard paste stays separate.
+pub struct DictationLine(String);
+
+impl DictationLine {
+    pub fn checked(text: &str) -> Result<Self, &'static str> {
+        if text.len() > MAX_INPUT_PAYLOAD {
+            return Err("Oversized dictation");
+        }
+        let line = crate::names::single_line(text);
+        if line.is_empty() {
+            return Err("Empty dictation");
+        }
+        Ok(Self(line))
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
 }
 
 /// Messages sent from the client to the server over the client protocol socket.

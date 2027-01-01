@@ -29,56 +29,24 @@ impl PaneTerminal {
         }
     }
 
-    pub(crate) fn encode_terminal_key(
-        &self,
-        key: shepr_term::key::TerminalKey,
-        protocol: shepr_term::key::KeyboardProtocol,
-    ) -> Vec<u8> {
-        self.encode_terminal_key_with_input_modes(key, protocol, None)
-    }
-
-    pub(crate) fn encode_terminal_key_with_modes(
-        &self,
-        key: shepr_term::key::TerminalKey,
-        modes: shepr_vt::InputModes,
-    ) -> Vec<u8> {
-        let protocol = shepr_term::key::KeyboardProtocol::from_flags(modes.kitty_keyboard_flags());
-        self.encode_terminal_key_with_input_modes(key, protocol, Some(modes))
-    }
-
-    fn encode_terminal_key_with_input_modes(
-        &self,
-        key: shepr_term::key::TerminalKey,
-        protocol: shepr_term::key::KeyboardProtocol,
-        input_modes: Option<shepr_vt::InputModes>,
-    ) -> Vec<u8> {
-        // Character keys follow the caller's protocol; every other key follows
-        // the modes the child negotiated with this pane.
-        if matches!(key.code, crossterm::event::KeyCode::Char(_)) {
-            return shepr_term::key::encode_terminal_key(key, protocol);
+    pub(crate) fn key_encode_modes(modes: shepr_vt::InputModes) -> shepr_term::key::KeyEncodeModes {
+        shepr_term::key::KeyEncodeModes {
+            kitty_flags: modes.kitty_keyboard_flags(),
+            modify_other_keys: modes.modify_other_keys_level(),
+            application_cursor: modes.application_cursor_keys_enabled(),
         }
-        let modes = input_modes
-            .map(|modes| shepr_term::key::KeyEncodeModes {
-                kitty_flags: modes.kitty_keyboard_flags(),
-                modify_other_keys: modes.modify_other_keys_level(),
-                application_cursor: modes.application_cursor_keys_enabled(),
-            })
-            .or_else(|| {
-                self.core
-                    .lock()
-                    .ok()
-                    .map(|core| shepr_term::key::KeyEncodeModes {
-                        kitty_flags: core.terminal.kitty_keyboard_flags(),
-                        modify_other_keys: core.terminal.modify_other_keys_level(),
-                        application_cursor: core
-                            .terminal
-                            .mode_get(shepr_vt::DecMode::ApplicationCursorKeys),
-                    })
-            });
-        let Some(modes) = modes else {
-            return shepr_term::key::encode_terminal_key(key, protocol);
-        };
-        shepr_term::key::encode_terminal_key_with_modes(key, modes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_terminal_key(&self, key: shepr_term::key::TerminalKey) -> Vec<u8> {
+        use shepr_term::key::{KeyEncoding, encode_terminal_key};
+
+        let modes = Self::key_encode_modes(self.input_modes().expect("readable test pane"));
+        match encode_terminal_key(key, modes) {
+            KeyEncoding::Bytes(bytes) => bytes,
+            KeyEncoding::SuppressedRelease => Vec::new(),
+            KeyEncoding::Unsupported => panic!("expected a supported key"),
+        }
     }
 
     pub(crate) fn encode_mouse_button_with_modes(

@@ -67,8 +67,8 @@ pub fn server_version_line() -> String {
     format!("{SERVER_BINARY_NAME} {}", shepr_protocol::build_version())
 }
 
-/// Splits a [`server_version_line`] into the version and the build id. `None`
-/// for any other text.
+/// Keep the parsed build identity intact from [`server_version_line`] to the
+/// installation report. Other text returns `None`.
 pub fn parse_server_version_line(line: &str) -> Option<shepr_protocol::BuildVersion> {
     let line = line.strip_suffix('\n').unwrap_or(line);
     let identity = line.strip_prefix(SERVER_BINARY_NAME)?.strip_prefix(' ')?;

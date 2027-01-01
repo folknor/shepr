@@ -52,29 +52,17 @@ impl CliError {
                 if response.error.code
                     == shepr_api::error::ApiErrorCode::PaneTerminalUnavailable =>
             {
-                eprintln!("{}", response.error.message);
+                print_notice(self);
             }
-            Self::Response(response) => eprintln!("error: {}", response.error.message),
-            Self::ServerStop(error) => eprintln!("error: {error}"),
-            Self::Message(message) => eprintln!("error: {message}"),
+            Self::Response(_) | Self::ServerStop(_) | Self::Message(_) | Self::Io(_) => {
+                print_notice(&format_args!("error: {self}"));
+            }
             Self::Usage(message) => {
-                eprintln!("error: {message}");
-                eprintln!("{}", shepr_launch::guidance::usage_hint());
+                print_notice(&format_args!("error: {message}"));
+                print_notice(&shepr_launch::guidance::usage_hint());
             }
-            Self::Io(error) => eprintln!("error: {error}"),
-            Self::Launch(error) => eprintln!("shepr: {error}"),
-            Self::Terminal(error) => eprintln!("shepr: {error}"),
-            Self::Config(diagnostics) => {
-                eprintln!("shepr: configuration error:");
-                for diagnostic in diagnostics {
-                    eprintln!("  {diagnostic}");
-                }
-            }
-            Self::Paths(error) => {
-                eprintln!("shepr: application paths could not be resolved:");
-                for diagnostic in error.messages() {
-                    eprintln!("  {diagnostic}");
-                }
+            Self::Launch(_) | Self::Terminal(_) | Self::Config(_) | Self::Paths(_) => {
+                print_notice(&format_args!("shepr: {self}"));
             }
             Self::Nested { quip } => {
                 let (bold, dim, reset) =
@@ -83,15 +71,13 @@ impl CliError {
                     } else {
                         ("", "", "")
                     };
-                eprintln!(
-                    "{bold}error:{reset} {}",
+                print_notice(&format_args!(
+                    "{bold}error:{reset} {}\n\n{dim}\"{quip}\"{reset}",
                     shepr_launch::guidance::NESTED_REFUSAL
-                );
-                eprintln!();
-                eprintln!("{dim}\"{quip}\"{reset}");
+                ));
             }
             Self::Client(shepr_client::ClientRunError::Launch(error)) => {
-                eprintln!("shepr: {error}");
+                print_notice(&format_args!("shepr: {error}"));
             }
             Self::Client(shepr_client::ClientRunError::Session(exit)) => {
                 print_client_lines(exit);
@@ -115,7 +101,7 @@ pub(crate) fn finish_client(
         Ok(exit) => {
             print_client_lines(&exit);
             if let Some(guidance) = detach_notice(&exit, address, machines_configured) {
-                print_stderr_line(&guidance);
+                print_notice(&guidance);
             }
             Ok(0)
         }
@@ -149,16 +135,10 @@ fn print_client_lines(exit: &shepr_client::ClientExit) {
     }
 }
 
-/// One fallible stderr line, for the same reason as [`print_client_lines`].
-fn print_stderr_line(line: &str) {
-    use std::io::Write as _;
-    writeln!(std::io::stderr().lock(), "{line}").ok();
-}
-
 /// An operator notice on stderr: progress or status, never a failure, so it
 /// does not change the exit status.
 pub(crate) fn print_notice(notice: &dyn std::fmt::Display) {
-    eprintln!("{notice}");
+    super::write_output(std::io::stderr().lock(), format_args!("{notice}\n")).ok();
 }
 
 impl std::fmt::Display for CliError {

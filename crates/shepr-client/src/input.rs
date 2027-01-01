@@ -36,7 +36,7 @@ pub(crate) enum EscapeDisambiguation {
 /// the producer that decided it (the query writers and the terminal guard),
 /// never from a bare bool.
 pub(crate) struct HostInputProbe {
-    pub(crate) color_scheme_query: ProbeAvailability,
+    pub(crate) palette_query: ProbeAvailability,
     pub(crate) cell_size_query: ProbeAvailability,
     pub(crate) mouse: HostMouseInputProbe,
     pub(crate) escape_disambiguation: EscapeDisambiguation,
@@ -45,6 +45,24 @@ pub(crate) struct HostInputProbe {
 // ---------------------------------------------------------------------------
 // Stdin reader thread
 // ---------------------------------------------------------------------------
+
+fn arm_host_replies(
+    framer: &mut RawInputFramer,
+    palette: ProbeAvailability,
+    cell: ProbeAvailability,
+) {
+    if palette == ProbeAvailability::Armed {
+        framer.host_color_query_sent();
+    }
+    if cell == ProbeAvailability::Armed {
+        framer.host_cell_size_query_sent();
+    }
+    // Setup enabled focus and scheme reports independently of either query.
+    // The shell always asks for appearance on focus and palette on a scheme
+    // report. The reader has to anticipate both before the loop can write.
+    framer.enable_host_color_scheme_change_tracking();
+    framer.enable_host_appearance_query_on_focus();
+}
 
 /// Reads host input, frames and parses it once, then sends it to the main loop.
 ///
@@ -71,14 +89,7 @@ pub(crate) fn stdin_reader_loop(
     framer.set_host_escape_disambiguation_active(
         probe.escape_disambiguation == EscapeDisambiguation::Active,
     );
-    if probe.color_scheme_query == ProbeAvailability::Armed {
-        framer.host_color_query_sent();
-        framer.enable_host_color_scheme_change_tracking();
-        framer.enable_host_appearance_query_on_focus();
-    }
-    if probe.cell_size_query == ProbeAvailability::Armed {
-        framer.host_cell_size_query_sent();
-    }
+    arm_host_replies(&mut framer, probe.palette_query, probe.cell_size_query);
     let mut pending_palette = Vec::new();
     let mut pending_mode = None;
     let mut pending_keyboard_mode = None;
@@ -760,6 +771,41 @@ mod tests {
         let mut framer = HostFramer::for_host_input();
         framer.set_host_escape_disambiguation_active(true);
         framer
+    }
+
+    #[test]
+    fn startup_reply_waits_are_independent_of_focus_and_scheme_tracking() {
+        use ProbeAvailability::{Armed, NotArmed};
+
+        for palette in [NotArmed, Armed] {
+            for cell in [NotArmed, Armed] {
+                let mut framer = HostFramer::for_host_input();
+                arm_host_replies(&mut framer, palette, cell);
+                if cell == Armed {
+                    assert!(framer.push_framed(b"\x1b[").is_empty());
+                    assert!(framer.flush_timeout_framed().is_empty());
+                    assert_eq!(
+                        raw_bytes(framer.push_framed(b"6;21;10t")),
+                        vec![b"\x1b[6;21;10t".to_vec()]
+                    );
+                }
+                assert!(framer.push_framed(b"\x1b").is_empty());
+                assert_eq!(framer.flush_timeout_framed().is_empty(), palette == Armed);
+                if palette == Armed {
+                    assert_eq!(framer.push_framed(b"]10;#abcdef\x07").len(), 1);
+                }
+                assert_eq!(framer.push_framed(b"\x1b[I").len(), 1);
+                assert!(framer.push_framed(b"\x1b[?997;").is_empty());
+                assert!(framer.flush_timeout_framed().is_empty());
+                assert_eq!(
+                    raw_bytes(framer.push_framed(b"2n")),
+                    vec![b"\x1b[?997;2n".to_vec()]
+                );
+                assert!(framer.push_framed(b"\x1b").is_empty());
+                assert!(framer.flush_timeout_framed().is_empty());
+                assert_eq!(framer.push_framed(b"]11;#abcdef\x07").len(), 1);
+            }
+        }
     }
 
     #[test]

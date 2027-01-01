@@ -106,31 +106,16 @@ fn append_changed_rows(
             recut = row;
             &recut[..]
         };
-        let mut offset = 0;
-        while offset < width {
-            if existing[offset] == desired[offset] {
-                offset += 1;
-                continue;
-            }
-            let start = offset;
-            offset += 1;
-            while offset < width && existing[offset] != desired[offset] {
-                offset += 1;
-            }
-            // Include the following cell so a wide-to-narrow (or
-            // narrow-to-wide) transition repaints content covered by the old
-            // grapheme width even when that logical neighbor is unchanged.
-            let end = offset.saturating_add(1).min(width);
+        for run in shepr_surface::patch::changed_runs(existing, desired) {
             rows.push(shepr_protocol::PaneSurfacePatchRow {
                 x: area
                     .x
-                    .checked_add(u16::try_from(start).map_err(|_| PatchRowsError::Invalid)?)
+                    .checked_add(u16::try_from(run.start).map_err(|_| PatchRowsError::Invalid)?)
                     .ok_or(PatchRowsError::Invalid)?,
                 y,
-                cells: desired[start..end].to_vec(),
+                cells: desired[run].to_vec(),
             })
             .map_err(PatchRowsError::from)?;
-            offset = end;
         }
     }
     Ok(())
@@ -232,10 +217,16 @@ struct RetainedRecipientUpdate {
     patch: shepr_protocol::PaneSurfacePatch,
 }
 
-fn has_synchronized_pane(app: &app::App, panes: &[CommittedPane<'_>]) -> bool {
-    panes.iter().any(|pane| {
-        app.pane_runtime(pane.identity.pane_id)
-            .is_some_and(|runtime| runtime.read().synchronized_output_active())
+fn synchronized_pane(
+    app: &app::App,
+    panes: &[CommittedPane<'_>],
+) -> Option<shepr_core::layout::PaneId> {
+    panes.iter().find_map(|pane| {
+        let id = pane.identity.pane_id;
+        app.pane_runtime(id)?
+            .read()
+            .synchronized_output_active()
+            .then_some(id)
     })
 }
 
@@ -252,17 +243,13 @@ pub(super) struct PatchOutcome {
 }
 
 impl HeadlessServer {
-    /// Reports each retained-render fallback after the full renderer has
-    /// recovered the surface, including recurring reasons.
+    /// The post-pass summary tracks the leading reason only. Record every
+    /// promotion where the client and any source pane are still known.
     pub(super) fn report_retained_surface_fallback(&mut self) {
         let Some(reason) = self.retained_surface_fallback_reason.take() else {
             return;
         };
-        let repeated = !self.retained_surface_fallbacks_reported.insert(reason);
-        debug!(
-            ?reason,
-            repeated, "retained pane surface fell back to a full render"
-        );
+        trace!(?reason, "full render pass after retained fallback");
     }
 
     /// Sends pending PTY damage to `ids` as retained patches, each judged on
@@ -277,10 +264,26 @@ impl HeadlessServer {
         ids: &[ClientId],
         pty_sources: &HashSet<shepr_core::layout::PaneId>,
     ) -> PatchOutcome {
+        use RetainedSurfaceFallback as Fallback;
+
         let mut outcome = PatchOutcome::default();
+        // Keep only the bounded reason in the recurrence set. Client and
+        // pane IDs belong to the individual event and can grow forever.
+        macro_rules! record {
+            ($reason:expr, $id:expr $(, $pane:expr)?) => {{
+                let reason = $reason;
+                let repeated = !self.retained_surface_fallbacks_reported.insert(reason);
+                self.retained_surface_fallback_reason.get_or_insert(reason);
+                debug!(
+                    client_id = ?$id, ?reason, repeated,
+                    $(pane = %$pane,)?
+                    "promoting retained surface"
+                );
+            }};
+        }
         macro_rules! fallback {
-            ($reason:expr, $id:expr, $label:lifetime) => {{
-                self.retained_surface_fallback_reason.get_or_insert($reason);
+            ($reason:expr, $id:expr, $label:lifetime $(, $pane:expr)?) => {{
+                record!($reason, $id $(, $pane)?);
                 outcome.promote.push($id);
                 continue $label;
             }};
@@ -309,13 +312,13 @@ impl HeadlessServer {
         let mut layouts = crate::ui::PaneLayoutCache::default();
         'targets: for target in &targets {
             let Some(client) = self.clients.get(&target.client_id) else {
-                fallback!(RetainedSurfaceFallback::ClientMissing, target.client_id, 'targets);
+                fallback!(Fallback::ClientMissing, target.client_id, 'targets);
             };
             if client.render_state.requires_recompute() {
-                fallback!(RetainedSurfaceFallback::RecomputePending, target.client_id, 'targets);
+                fallback!(Fallback::RecomputePending, target.client_id, 'targets);
             }
             let Some(baseline) = client.render_state.committed_baseline() else {
-                fallback!(RetainedSurfaceFallback::NoBaseline, target.client_id, 'targets);
+                fallback!(Fallback::NoBaseline, target.client_id, 'targets);
             };
             let surface = baseline.surface();
             if surface.boot_id != self.client_shell_boot_id
@@ -323,10 +326,10 @@ impl HeadlessServer {
                 || surface.frame.width() != target.terminal_size.cols.get()
                 || surface.frame.height() != target.terminal_size.rows.get()
             {
-                fallback!(RetainedSurfaceFallback::BaselineMismatch, target.client_id, 'targets);
+                fallback!(Fallback::BaselineMismatch, target.client_id, 'targets);
             }
             let Some(panes) = baseline.panes(self.app.state(), &mut layouts) else {
-                fallback!(RetainedSurfaceFallback::BaselineMismatch, target.client_id, 'targets);
+                fallback!(Fallback::BaselineMismatch, target.client_id, 'targets);
             };
             recipients.push(RetainedRecipient {
                 client_id: target.client_id,
@@ -339,11 +342,10 @@ impl HeadlessServer {
         }
 
         let mut collected = Vec::with_capacity(pty_sources.len());
-        let mut failed_sources = HashSet::new();
+        let mut failed_sources = HashMap::new();
         macro_rules! source_fallback {
             ($reason:expr, $source:expr) => {{
-                self.retained_surface_fallback_reason.get_or_insert($reason);
-                failed_sources.insert(*$source);
+                failed_sources.insert(*$source, $reason);
                 continue;
             }};
         }
@@ -367,12 +369,12 @@ impl HeadlessServer {
                 continue;
             };
             let Some(runtime) = self.app.pane_runtime(pane_id) else {
-                source_fallback!(RetainedSurfaceFallback::RuntimeMissing, source);
+                source_fallback!(Fallback::RuntimeMissing, source);
             };
             let snapshot = match runtime.read().collect_dirty_patch_snapshot(width, height) {
                 Ok(snapshot) => snapshot,
                 Err(reason) => {
-                    source_fallback!(RetainedSurfaceFallback::TerminalSnapshot(reason), source)
+                    source_fallback!(Fallback::TerminalSnapshot(reason), source)
                 }
             };
             let metadata = PaneSurfaceMetadata::from_dirty_snapshot(&snapshot);
@@ -389,13 +391,19 @@ impl HeadlessServer {
         let mut updates = Vec::with_capacity(recipients.len());
         'recipients: for recipient in &recipients {
             let client_id = recipient.client_id;
-            if recipient
-                .panes
-                .iter()
-                .any(|pane| failed_sources.contains(&pane.identity.pane_id))
-            {
-                outcome.promote.push(client_id);
-                continue;
+            if !failed_sources.is_empty() {
+                let mut failed = false;
+                for pane in &recipient.panes {
+                    let id = pane.identity.pane_id;
+                    if let Some(&reason) = failed_sources.get(&id) {
+                        record!(reason, client_id, id);
+                        failed = true;
+                    }
+                }
+                if failed {
+                    outcome.promote.push(client_id);
+                    continue;
+                }
             }
             let surface = recipient.surface;
             let mut panes = surface.panes.clone();
@@ -413,21 +421,22 @@ impl HeadlessServer {
                 else {
                     continue;
                 };
+                let source = collected_pane.identity.pane_id;
                 let Some(pane) = panes.get_mut(pane_index) else {
-                    fallback!(RetainedSurfaceFallback::BaselineMismatch, client_id, 'recipients);
+                    fallback!(Fallback::BaselineMismatch, client_id, 'recipients, source);
                 };
                 // Alternate-screen transitions change whether the pane reserves
                 // a scrollbar gutter. Recompute layout and resize the runtime
                 // through the complete renderer before retaining further rows.
                 if pane.alternate_screen_active != collected_pane.metadata.alternate_screen_active {
-                    fallback!(RetainedSurfaceFallback::AlternateScreenGeometry, client_id, 'recipients);
+                    fallback!(Fallback::AlternateScreenGeometry, client_id, 'recipients, source);
                 }
                 if patch_intersects_hyperlinks(
                     &surface.frame,
                     pane.content_rect,
                     &collected_pane.patch,
                 ) {
-                    fallback!(RetainedSurfaceFallback::Hyperlink, client_id, 'recipients);
+                    fallback!(Fallback::Hyperlink, client_id, 'recipients, source);
                 }
                 let previous_pane = pane.clone();
                 if let Err(reason) = append_changed_rows(
@@ -438,10 +447,10 @@ impl HeadlessServer {
                 ) {
                     match reason {
                         PatchRowsError::Invalid => {
-                            fallback!(RetainedSurfaceFallback::InvalidPatch, client_id, 'recipients)
+                            fallback!(Fallback::InvalidPatch, client_id, 'recipients, source)
                         }
                         PatchRowsError::SpanLimit => {
-                            fallback!(RetainedSurfaceFallback::PatchSpanLimit, client_id, 'recipients)
+                            fallback!(Fallback::PatchSpanLimit, client_id, 'recipients, source)
                         }
                     }
                 }
@@ -454,10 +463,10 @@ impl HeadlessServer {
                 ) {
                     match reason {
                         PatchRowsError::Invalid => {
-                            fallback!(RetainedSurfaceFallback::ScrollbarPatch, client_id, 'recipients)
+                            fallback!(Fallback::ScrollbarPatch, client_id, 'recipients, source)
                         }
                         PatchRowsError::SpanLimit => {
-                            fallback!(RetainedSurfaceFallback::PatchSpanLimit, client_id, 'recipients)
+                            fallback!(Fallback::PatchSpanLimit, client_id, 'recipients, source)
                         }
                     }
                 }
@@ -492,28 +501,24 @@ impl HeadlessServer {
 
         let synchronized = recipients
             .iter()
-            .filter(|recipient| has_synchronized_pane(&self.app, &recipient.panes))
-            .map(|recipient| recipient.client_id)
-            .collect::<HashSet<_>>();
+            .filter_map(|recipient| {
+                synchronized_pane(&self.app, &recipient.panes)
+                    .map(|pane| (recipient.client_id, pane))
+            })
+            .collect::<HashMap<_, _>>();
         drop(recipients);
-        for update in updates {
+        'updates: for update in updates {
             let RetainedRecipientUpdate { client_id, patch } = update;
             let Some(client) = self.clients.get_mut(&client_id) else {
                 continue;
             };
-            if synchronized.contains(&client_id) {
-                self.retained_surface_fallback_reason
-                    .get_or_insert(RetainedSurfaceFallback::SynchronizedDuringPatch);
-                outcome.promote.push(client_id);
-                continue;
+            if let Some(pane) = synchronized.get(&client_id) {
+                fallback!(Fallback::SynchronizedDuringPatch, client_id, 'updates, pane);
             }
             let prepared = match client.render_state.prepare_pane_surface_patch(patch) {
                 Ok(prepared) => prepared,
                 Err(reason) => {
-                    self.retained_surface_fallback_reason
-                        .get_or_insert(RetainedSurfaceFallback::PatchAdmission(reason));
-                    outcome.promote.push(client_id);
-                    continue;
+                    fallback!(Fallback::PatchAdmission(reason), client_id, 'updates);
                 }
             };
             let serialized = match shepr_protocol::encode_message(prepared.message()) {
@@ -848,7 +853,7 @@ mod tests {
             vec![shepr_protocol::PaneSurfacePatchRow {
                 x: 2,
                 y: 1,
-                cells: vec![cell("x"), cell("y"), cell(" ")],
+                cells: vec![cell("x"), cell("y")],
             }]
         );
         assert_eq!(
@@ -859,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_rows_include_the_cell_after_a_width_transition() {
+    fn retained_rows_leave_width_repair_to_the_painter() {
         let frame = test_frame(3, 1, vec![cell("界"), cell("z"), cell("q")]);
         let patch = shepr_mux::pane::TerminalDirtyPatch {
             rows: vec![PatchRow {
@@ -885,7 +890,7 @@ mod tests {
             vec![shepr_protocol::PaneSurfacePatchRow {
                 x: 0,
                 y: 0,
-                cells: vec![cell("x"), cell("z")],
+                cells: vec![cell("x")],
             }]
         );
     }
@@ -969,6 +974,50 @@ mod tests {
         .expect("valid patch");
 
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn full_and_retained_runs_agree_through_the_span_cap() {
+        use shepr_surface::delta::{SurfaceDeltaPlan, message};
+        use shepr_surface::patch::MAX_PATCH_SPANS;
+
+        let area = shepr_protocol::SurfaceRect::new(0, 0, 200, 100);
+        let last = shepr_protocol::PaneSurfaceFrame {
+            boot_id: shepr_test_fixtures::fixed_boot_id(1),
+            projection_revision: shepr_protocol::ProjectionRevision::FIRST,
+            surface_revision: shepr_protocol::SurfaceRevision::FIRST,
+            frame: FrameData::blank(area.width, area.height).expect("grid"),
+            panes: Vec::new(),
+            splits: Vec::new(),
+        };
+        for count in [0, MAX_PATCH_SPANS - 1, MAX_PATCH_SPANS, MAX_PATCH_SPANS + 1] {
+            let mut next = last.clone();
+            next.surface_revision = last.surface_revision.checked_next().expect("next");
+            next.frame.set_cursor(Some(shepr_protocol::CursorState {
+                x: 0,
+                y: 0,
+                visible: true,
+                shape: shepr_protocol::CursorShapeParam::Default,
+            }));
+            for cell in next.frame.cells_mut().iter_mut().step_by(2).take(count) {
+                cell.symbol = "x".into();
+            }
+            let patch = shepr_mux::pane::TerminalDirtyPatch {
+                rows: (0..area.height)
+                    .zip(next.frame.cells().chunks(usize::from(area.width)))
+                    .map(|(y, cells)| PatchRow { y, cells: cells.to_vec() })
+                    .collect(),
+            };
+            let retained = changed_rows(&last.frame, area, &patch);
+            match message(&last, &next).expect("plan") {
+                SurfaceDeltaPlan::Compact(ServerMessage::SurfaceUpdate(update)) => {
+                    assert_eq!(update.spans.len(), count);
+                    assert_eq!(retained, Some(update.spans));
+                }
+                SurfaceDeltaPlan::Full if count > MAX_PATCH_SPANS => assert!(retained.is_none()),
+                _ => panic!("unexpected plan for {count} changes"),
+            }
+        }
     }
 
     #[test]

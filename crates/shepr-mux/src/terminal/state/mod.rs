@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::Label;
-use shepr_agent::AgentState;
 
 use shepr_detect::ownership::AgentOwnership;
 pub use shepr_detect::ownership::{EffectiveStateChange, HookAuthority};

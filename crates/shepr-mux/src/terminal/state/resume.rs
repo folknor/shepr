@@ -27,13 +27,7 @@ impl TerminalState {
         self.agent_resume = AgentResumeState::None;
         self.start_failure = Some(error);
         if self.ownership.detected_agent().is_some() {
-            return self.ownership.set_detected_state_with_screen_signals_at(
-                None,
-                AgentState::Unknown,
-                false,
-                false,
-                now,
-            );
+            return self.ownership.withdraw_detection_at(now);
         }
         shepr_detect::ownership::AgentOwnershipMutation::default()
     }

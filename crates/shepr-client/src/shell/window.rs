@@ -12,6 +12,7 @@ use shepr_protocol::{
 use shepr_termio::input::raw_input::RawInputEvent as Raw;
 
 use super::state::ClientShellMode;
+use shepr_config::{WindowBindings, WindowKey};
 use shepr_termio::input::KeybindAction;
 /// A command is a binding, even when the owner has left its shortcut unset.
 #[derive(Clone)]
@@ -21,34 +22,26 @@ pub struct WindowCommand {
     binding: KeybindAction,
 }
 
-fn shortcut(config: &shepr_config::LiveKeybindConfig, label: Option<String>) -> String {
-    label.unwrap_or_default().replace(
-        "prefix+",
-        &format!("{} ", shepr_config::format_key_chord(config.prefix)),
-    )
-}
-
 const NEEDS_SPLIT: &str = "Split the workspace into two or more panes first";
 
 impl WindowCommand {
-    pub fn new_workspace_keys(config: &shepr_config::LiveKeybindConfig) -> String {
-        shortcut(config, config.keybinds.new_workspace.label())
+    pub fn new_workspace_keys(config: &WindowBindings) -> String {
+        config.window_label(WindowKey::NewWorkspace)
     }
 
     pub fn binding(&self) -> KeybindAction {
         self.binding
     }
 
-    pub fn list(config: &shepr_config::LiveKeybindConfig) -> Vec<WindowCommand> {
-        let keys = &config.keybinds;
+    pub fn list(config: &WindowBindings) -> Vec<WindowCommand> {
         let mut commands;
         shepr_config::keybinding_rows! {
             $ window_commands;
-            actions(field = $field, variant = $variant, label = $label)
+            actions(variant = $variant, label = $label)
             => {
                 commands = vec![$(WindowCommand {
                     label: $label,
-                    keys: shortcut(config, keys.$field.label()),
+                    keys: config.window_label(WindowKey::$variant),
                     binding: KeybindAction::$variant,
                 },)*];
             }
@@ -217,8 +210,8 @@ impl ClientShellState {
                     .into_iter()
                     .map(|item| WindowButton {
                         label: item.label.into(),
-                        detail: shortcut(
-                            config,
+                        detail: WindowBindings::expand(
+                            Some(config.prefix),
                             match item.action {
                                 ContextMenuAction::Rename => keys.rename_workspace.label(),
                                 ContextMenuAction::Close => keys.close_workspace.label(),
@@ -228,7 +221,8 @@ impl ClientShellState {
                                 ContextMenuAction::Zoom => keys.zoom.label(),
                                 ContextMenuAction::ClosePane => keys.close_pane.label(),
                                 _ => None,
-                            },
+                            }
+                            .unwrap_or_default(),
                         ),
                         disabled_reason: (!item.enabled).then_some(match item.action {
                             ContextMenuAction::Zoom => NEEDS_SPLIT,
@@ -310,37 +304,18 @@ impl ClientShellState {
                 let mut panel = WindowPanel::new("Keybindings", &Subject::Help);
                 let mut groups =
                     shepr_termio::input::keybind_help_groups(&keys.keybinds, keys.prefix);
-                groups.push((
-                    shepr_config::HelpGroup::Global,
-                    [
-                        (
-                            "Ctrl+Shift+Space",
-                            "voice hold: paste in pane, send in Master on release",
-                        ),
-                        ("Ctrl+Shift+D", "voice toggle: finish on second press"),
-                        ("Ctrl+Alt+Space", "voice to Master: release to send"),
-                        ("Ctrl+Alt+M", "voice to Master: press again to send"),
-                        (
-                            "yes / ja / no / nei",
-                            "voice answer for the displayed approval",
-                        ),
-                        ("Esc", "cancel voice before sending"),
-                        ("Ctrl+Shift+G", "voice language"),
-                        ("Ctrl+Shift+I", "voice microphone"),
-                    ]
-                    .into_iter()
-                    .map(|(keys, label)| shepr_termio::input::HelpRow {
-                        keys: keys.into(),
-                        label,
-                    })
-                    .collect(),
-                ));
+                // The GUI lists local shortcuts (including speech) in Commands.
+                // The shared help table always adds a prefix row, even when
+                // this window has no prefix.
+                if keys.prefix.code == KeyCode::Null {
+                    for (_, rows) in &mut groups {
+                        rows.retain(|row| !row.keys.is_empty());
+                    }
+                }
                 let groups =
                     shepr_termio::input::filter_keybind_help_groups(groups, help.query().as_str());
-                panel.body = format!(
-                    "Prefix   {}      / Search by command or shortcut",
-                    shepr_config::format_key_chord(keys.prefix)
-                );
+                panel.body =
+                    "/ Search by command or shortcut. See Commands for window shortcuts.".into();
                 if help.search_focused() {
                     let (text, cursor) = help.query().viewport(48);
                     panel.editor = Some((text.into(), cursor));
@@ -1111,9 +1086,9 @@ mod tests {
     #[test]
     fn native_menu_keeps_confirmation_and_rejects_late_and_disabled_clicks() {
         let config = shepr_config::ValidatedClientConfig::test_default();
-        let mut shell = ClientShellState::new(
-            crate::shell::ClientShellConfig::from_validated_config(&config),
-        );
+        let mut shell_config = crate::shell::ClientShellConfig::from_validated_config(&config);
+        shell_config.set_window_bindings(config.window_keys.shell());
+        let mut shell = ClientShellState::new(shell_config);
         let id = ClientEndpointId::Local;
         shell.endpoint_connected(&id, test_generation(1));
         shell.set_endpoint_snapshot_for_generation(&id, test_generation(1), snapshot(&id, 1));
@@ -1195,7 +1170,7 @@ mod tests {
         assert!(dialog.is_dialog());
         assert!(!zoom.detail.is_empty());
         assert!(menu.rows.last().is_some_and(WindowButton::separator_before));
-        let zoom_command = WindowCommand::list(config.live_keybinds())
+        let zoom_command = WindowCommand::list(&config.window_keys)
             .into_iter()
             .find(|c| c.binding == KeybindAction::Zoom)
             .expect("zoom");
@@ -1205,7 +1180,7 @@ mod tests {
         side.bindings.has_sibling = true;
         assert!(side.disabled_reason(zoom_command.binding()).is_none());
         side.bindings.split = Some((shepr_core::geometry::Rect::new(0, 0, 40, 24), 80, 24));
-        for command in WindowCommand::list(config.live_keybinds()) {
+        for command in WindowCommand::list(&config.window_keys) {
             match command.binding {
                 KeybindAction::FocusPaneLeft | KeybindAction::SwapPaneUp => {
                     assert!(side.disabled_reason(command.binding()).is_some());
@@ -1232,7 +1207,7 @@ mod tests {
     #[test]
     fn palette_includes_actions_without_shortcuts() {
         let config = shepr_config::ValidatedClientConfig::test_default();
-        let commands = WindowCommand::list(config.live_keybinds());
+        let commands = WindowCommand::list(&config.window_keys);
         assert!(
             commands
                 .iter()
@@ -1241,7 +1216,7 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|c| c.binding == KeybindAction::Help && !c.keys.is_empty())
+                .any(|c| c.binding == KeybindAction::Zoom && !c.keys.is_empty())
         );
     }
 

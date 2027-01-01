@@ -10,20 +10,28 @@ impl AgentOwnership {
     /// discards it, since that process is not the one that exited.
     pub(super) fn transition_detector_observation(
         &mut self,
-        agent: Option<Agent>,
-        fallback_state: AgentState,
-        visible_blocker: bool,
-        process_exited: bool,
+        observation: Observation,
         now: Instant,
     ) -> AgentOwnershipMutation {
-        self.observe_detection(
-            agent,
-            fallback_state,
-            visible_blocker,
-            process_exited,
-            now,
-            false,
-        )
+        let exit = matches!(observation, Observation::Exit(_));
+        if self.pane_ended
+            || self.detector_observed_at.is_some_and(|at| now < at)
+            || self.process_evidence.exit().is_some_and(|last| {
+                now < last.observed_at || (exit && now == last.observed_at)
+            })
+        {
+            return AgentOwnershipMutation::default();
+        }
+        // Hooks invalidate screen evidence, not process evidence.
+        if !exit && self.fallback.is_some_and(|f| now < f.observed_at) {
+            self.detector_observed_at = Some(now);
+            return AgentOwnershipMutation::default();
+        }
+        let before = self.effective_row();
+        let session = self.current_session_identity_for_persistence();
+        self.observe_detection(observation, now, session.as_ref());
+        let released = exit && before.agent.is_some();
+        self.mutation_since(before, session, released)
     }
 
     /// The caller has ordered this change by runtime and revision. Process
@@ -40,11 +48,12 @@ impl AgentOwnership {
         if self.pane_ended {
             return AgentOwnershipMutation::default();
         }
-        let before = self.current_session_identity_for_persistence();
-        let agent = self.effective_agent();
-        let state = self.state;
+        let before = self.effective_row();
+        let session = self.current_session_identity_for_persistence();
         if let Some(old) = previous {
-            self.observe_detection(Some(old), AgentState::Idle, false, true, now, true);
+            // Release against the old identity at the observation time before
+            // clearing it or installing even a same-agent successor.
+            self.observe_detection(Observation::Exit(old), now, session.as_ref());
             self.detected_agent = None;
         } else {
             self.reset_history();
@@ -62,57 +71,27 @@ impl AgentOwnership {
         if let Some(new) = next {
             self.hook_authority = None;
             self.persisted_agent_session = None;
-            self.observe_detection(Some(new), AgentState::Unknown, false, false, now, true);
+            self.observe_detection(Observation::Presence(new), now, None);
         }
         self.check_hook_invariants();
-        AgentOwnershipMutation {
-            effective_state_change: self.recompute_effective_state(agent, state),
-            session_ref_changed: before != self.current_session_identity_for_persistence(),
-            agent_released: previous.is_some(),
-        }
+        self.mutation_since(before, session, previous.is_some())
     }
 
     fn observe_detection(
         &mut self,
-        agent: Option<Agent>,
-        fallback_state: AgentState,
-        visible_blocker: bool,
-        process_exited: bool,
+        observation: Observation,
         now: Instant,
-        ordered: bool,
-    ) -> AgentOwnershipMutation {
-        if self.pane_ended
-            || (!ordered
-                && (self
-                    .detector_observed_at
-                    .is_some_and(|observed_at| now < observed_at)
-                    || self.process_evidence.exit().is_some_and(|exit| {
-                        now < exit.observed_at || (process_exited && now == exit.observed_at)
-                    })))
-        {
-            return AgentOwnershipMutation::default();
-        }
-        // Hooks invalidate screen evidence, not process evidence. An exit
-        // sampled before activation still releases that process; only a newer
-        // detector observation can supersede it. The mux publishes it once.
+        previous_session: Option<&shepr_agent::resume::PersistedAgentSession>,
+    ) {
         self.detector_observed_at = Some(now);
-        if !ordered
-            && !process_exited
-            && self
-                .fallback_observed_at
-                .is_some_and(|observed_at| now < observed_at)
-        {
-            return AgentOwnershipMutation::default();
-        }
-        let previous_session = self.current_session_identity_for_persistence();
-        let mutation =
-            self.transition_detection(agent, fallback_state, visible_blocker, process_exited, now);
-        if process_exited {
+        let agent = observation.agent();
+        self.transition_detection(observation, now);
+        if matches!(observation, Observation::Exit(_)) {
             if let Some(identity) = previous_session
                 && self.current_session_identity_for_persistence().is_none()
             {
                 self.checkpoint_candidate = Some(CheckpointCandidate {
-                    identity,
+                    identity: identity.clone(),
                     observed_at: now,
                 });
             }
@@ -125,49 +104,24 @@ impl AgentOwnership {
         {
             self.checkpoint_candidate = None;
         }
-        mutation
     }
 
-    pub(super) fn transition_detection(
-        &mut self,
-        agent: Option<Agent>,
-        fallback_state: AgentState,
-        visible_blocker: bool,
-        process_exited: bool,
-        now: Instant,
-    ) -> AgentOwnershipMutation {
-        let previous_agent = self.effective_agent();
-        let previous_state = self.state;
+    fn transition_detection(&mut self, observation: Observation, now: Instant) {
+        let agent = observation.agent();
         let previous_detected_agent = self.detected_agent;
-        let previous_session = self.current_session_identity_for_persistence();
-        let agent_released = process_exited && previous_agent.is_some();
-        if self.should_ignore_detected_state_under_full_lifecycle_hook(agent, process_exited) {
-            return AgentOwnershipMutation {
-                effective_state_change: self
-                    .recompute_effective_state(previous_agent, previous_state),
-                session_ref_changed: previous_session
-                    != self.current_session_identity_for_persistence(),
-                agent_released: false,
-            };
+        if !matches!(observation, Observation::Exit(_))
+            && self.full_lifecycle_hook_authority_active()
+            && !self.hook_authority_conflicts_with_detected_agent(agent)
+        {
+            return;
         }
         self.detected_agent = agent;
-        self.fallback_state = fallback_state;
-        self.fallback_visible_blocker = visible_blocker && fallback_state == AgentState::Blocked;
-        // An exit may be older than the activation watermark (see
-        // `transition_detector_observation`); it must not move that watermark
-        // back and readmit screen verdicts from before the activation.
-        self.fallback_observed_at = self.fallback_observed_at.max(Some(now));
-        if process_exited {
-            if let Some(agent) = agent {
-                self.process_evidence = AgentProcessEvidence::Exited(RecentAgentProcessExit {
-                    agent,
-                    observed_at: now,
-                });
-            }
-        } else if agent.is_some() {
-            self.process_evidence = AgentProcessEvidence::Available;
-        }
-        if process_exited {
+        self.set_fallback(observation.verdict(), now);
+        if let Observation::Exit(exited) = observation {
+            self.process_evidence = AgentProcessEvidence::Exited(RecentAgentProcessExit {
+                agent: exited,
+                observed_at: now,
+            });
             self.reset_history();
             if self
                 .restore_seed
@@ -195,6 +149,8 @@ impl AgentOwnership {
                 // death retains the pre-release identity when interrupted.
                 self.apply_source_effect(AuthorityEffect::Keep, None);
             }
+        } else if agent.is_some() {
+            self.process_evidence = AgentProcessEvidence::Available;
         }
         if self.hook_authority_not_newer_than(now)
             && (self.hook_authority_conflicts_with_detected_agent(agent)
@@ -219,13 +175,6 @@ impl AgentOwnership {
             };
             self.apply_source_effect(AuthorityEffect::Clear, durable_session);
         }
-        let effective_state_change = self.recompute_effective_state(previous_agent, previous_state);
-        AgentOwnershipMutation {
-            effective_state_change,
-            session_ref_changed: previous_session
-                != self.current_session_identity_for_persistence(),
-            agent_released,
-        }
     }
 
     pub(super) fn transition_pane_exit(
@@ -237,11 +186,17 @@ impl AgentOwnership {
             return AgentOwnershipMutation::default();
         }
         let previous_session = self.current_session_identity_for_persistence();
-        let agent = self.effective_agent().or(self.detected_agent);
+        let before = self.effective_row();
         // A pane's own death is never a candidate: it is resolved here.
         let candidate = self.checkpoint_candidate.take();
         self.pane_ended = true;
-        let mut mutation = self.transition_detection(agent, AgentState::Idle, false, true, now);
+        if let Some(agent) = before.agent.or(self.detected_agent) {
+            self.transition_detection(Observation::Exit(agent), now);
+        } else {
+            // A shell can die without ever having an agent to release.
+            self.set_fallback(Detection::Idle { visible: false }, now);
+            self.reset_history();
+        }
         if needs_checkpoint {
             // What the pane held when it died; failing that, an identity a
             // detector release removed just before, as a group kill that took
@@ -258,9 +213,8 @@ impl AgentOwnership {
             });
             self.apply_source_effect(AuthorityEffect::Keep, identity);
         }
-        mutation.session_ref_changed =
-            previous_session != self.current_session_identity_for_persistence();
-        mutation
+        let released = before.agent.is_some();
+        self.mutation_since(before, previous_session, released)
     }
 
     /// The final save after a termination signal: pane deaths are no longer

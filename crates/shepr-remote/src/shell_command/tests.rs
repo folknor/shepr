@@ -219,6 +219,17 @@ fn remote_output_wrapper_accepts_newline_scripts_and_remaps_exit_255() {
     let mut stdout = candidates.stdout;
     normalize_remote_stdout(&mut stdout, true).expect("marker line is present");
     assert_eq!(stdout, format!("{}\n", candidate.display()).as_bytes());
+    let local_bin = home.join(".local/bin");
+    std::fs::create_dir_all(&local_bin).expect("create local bin");
+    let local = shepr_test_support::fixture::stand_in(&local_bin, "shepr", &[]);
+    let mut stdout = run(&known_remote_binary_candidate_script()).stdout;
+    normalize_remote_stdout(&mut stdout, true).expect("marker");
+    assert_eq!(
+        stdout,
+        format!("{}\n{}\n", candidate.display(), local.display()).as_bytes()
+    );
+    std::fs::remove_file(local).expect("remove local stand-in");
+
     assert_eq!(run("exit 3\n").status.code(), Some(3));
     for code in [
         125,

@@ -85,8 +85,7 @@ impl AgentOwnership {
         if !self.history.order_allows(seq, sample) {
             return HookOutcome::Rejected(HookRejection::OutOfOrder);
         }
-        let previous_agent = self.effective_agent();
-        let previous_state = self.state;
+        let before = self.effective_row();
         self.history.pending = None;
         self.history.sequence = seq.map(|value| HookSequence::new(value, sample));
         self.apply_source_effect(AuthorityEffect::Set(authority), None);
@@ -99,12 +98,6 @@ impl AgentOwnership {
         {
             self.checkpoint_candidate = None;
         }
-        let current_session = self.current_session_identity_for_persistence();
-        let effective_state_change = self.recompute_effective_state(previous_agent, previous_state);
-        HookOutcome::Applied(AgentOwnershipMutation {
-            effective_state_change,
-            session_ref_changed: previous_session != current_session,
-            agent_released: false,
-        })
+        HookOutcome::Applied(self.mutation_since(before, previous_session, false))
     }
 }

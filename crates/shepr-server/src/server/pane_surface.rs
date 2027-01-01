@@ -18,17 +18,17 @@ pub(super) struct RenderedPaneSurface {
     pub(super) pane_identities: Vec<ClientPaneIdentity>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SurfaceRenderDeferred {
-    Synchronized,
+    Synchronized(shepr_core::layout::PaneId),
     Changed,
     /// A pane's terminal core is poisoned. The PTY actor closes that pane
     /// shortly; until then the frame is deferred like a synchronized update.
-    Poisoned,
+    Poisoned(shepr_core::layout::PaneId),
     /// The client's area is outside the surface budget, so no frame can hold
     /// it. Client sizes are clamped into the budget before they reach a render,
     /// so this is a guard.
-    Unrepresentable,
+    Unrepresentable(shepr_core::geometry::Rect),
 }
 
 /// Runtime-dependent wire fields. Complete renders retain the before/after
@@ -93,6 +93,7 @@ pub(super) fn render_pane_surface(
     target: Option<crate::ui::SurfaceTarget>,
     area: shepr_core::geometry::Rect,
 ) -> Result<RenderedPaneSurface, SurfaceRenderDeferred> {
+    let target_area = area;
     let area = crate::ui::ratatui_rect(area);
     let view = app.render_view();
     let layout = crate::ui::compute_surface_for(view.state, view.runtimes, target, area);
@@ -107,12 +108,7 @@ pub(super) fn render_pane_surface(
         layout,
         area,
     ) else {
-        // Accepted edge: this defers as owed, so a client whose area could
-        // never be represented would be planned a full render again on every
-        // pass. It cannot happen today, since surface sizes are clamped at
-        // the handshake and on every resize, and a guard that gave up would
-        // only hide a broken clamp from the logs.
-        return Err(SurfaceRenderDeferred::Unrepresentable);
+        return Err(SurfaceRenderDeferred::Unrepresentable(target_area));
     };
     // Each pane's draw says in its own core hold whether the screen was drawn,
     // and from which synchronized-output epoch and content revision. A pane
@@ -121,8 +117,12 @@ pub(super) fn render_pane_surface(
     let mut drawn = std::collections::HashMap::new();
     for (pane_id, draw) in draws {
         match draw {
-            shepr_mux::pane::PaneDraw::Unreadable => return Err(SurfaceRenderDeferred::Poisoned),
-            shepr_mux::pane::PaneDraw::Deferred => return Err(SurfaceRenderDeferred::Synchronized),
+            shepr_mux::pane::PaneDraw::Unreadable => {
+                return Err(SurfaceRenderDeferred::Poisoned(pane_id));
+            }
+            shepr_mux::pane::PaneDraw::Deferred => {
+                return Err(SurfaceRenderDeferred::Synchronized(pane_id));
+            }
             shepr_mux::pane::PaneDraw::Drawn {
                 sync_epoch,
                 content_revision,
@@ -204,8 +204,12 @@ pub(super) fn render_pane_surface(
         for (&pane_id, &(epoch, _)) in &drawn {
             if let Some(runtime) = app.pane_runtime(pane_id) {
                 match runtime.read().synchronized_output_state() {
-                    SyncState::Poisoned => return Err(SurfaceRenderDeferred::Poisoned),
-                    SyncState::Active => return Err(SurfaceRenderDeferred::Synchronized),
+                    SyncState::Poisoned => {
+                        return Err(SurfaceRenderDeferred::Poisoned(pane_id));
+                    }
+                    SyncState::Active => {
+                        return Err(SurfaceRenderDeferred::Synchronized(pane_id));
+                    }
                     SyncState::Idle(after_epoch) if after_epoch != epoch => {
                         return Err(SurfaceRenderDeferred::Changed);
                     }

@@ -1,12 +1,12 @@
 //! Prompt transport never borrows the pane input stream. Fresh agents get argv.
 //! Follow-ups use Claude Stop feedback or the bound Codex thread queue.
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use shepr_agent::Agent;
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
-use shepr_api::schema::drive::{LaunchProfile, valid_prompt};
+use shepr_api::schema::drive::{DriveTransport, LaunchProfile, valid_prompt};
 use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveObservation, DrivePrompt, DriveStart, DriveStatus,
     ResponseResult,
@@ -16,16 +16,13 @@ use shepr_core::{absolute_path::AbsolutePath, layout::PaneId};
 use shepr_mux::terminal::PaneStartFailure;
 use shepr_paths::BuildProfile;
 use shepr_platform::unpredictable_token;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::sync::oneshot;
-use tokio::time::timeout;
 
 use super::api::EndpointEffects;
 use super::{App, Outcome};
-use crate::limits::DRIVE_IO;
 
 mod record;
+mod transport;
 use record::{Record, View};
 use shepr_detect::pane_owner::{AgentProcess, Peer};
 use shepr_mux::{
@@ -39,6 +36,9 @@ pub(super) struct Sessions(HashMap<PaneId, Record>);
 struct Prompt {
     id: String,
     expected: Option<String>,
+    // The consumed offer and its task share one slot. A late result has
+    // no way to reach a replacement submission, even in the same pane.
+    transport: Option<Arc<OnceLock<DriveTransport>>>,
 }
 
 impl Prompt {
@@ -51,9 +51,16 @@ impl Prompt {
         }
         let id = identifier()?;
         Ok(Self {
+            transport: None,
             expected: Some(format!("[shepr {id}] {text}")),
             id,
         })
+    }
+
+    fn transport(&self) -> Option<DriveTransport> {
+        self.transport
+            .as_ref()
+            .map(|slot| slot.get().copied().unwrap_or(DriveTransport::Pending))
     }
 
     fn message(&self) -> String {
@@ -290,6 +297,7 @@ impl App {
                 })
                 .and_then(|s| s.available(&view))
                 .cloned(),
+            transport: submission.and_then(Prompt::transport),
             submission_agent: record.and_then(Record::submission_agent),
             submission: submission.map(|s| s.id.clone()),
             acceptance: if submission.is_some_and(|s| s.expected.is_none()) {
@@ -369,52 +377,6 @@ fn active_owner(runtime: &shepr_mux::pane::PaneRuntime) -> Option<OwnerObservati
         return None;
     }
     runtime.owner_watch().current()
-}
-
-// Queue insertion can succeed before the TUI picks it up, even if it
-// exits. Never resume a thread, infer acceptance from exit or retry.
-async fn queue_codex(thread: String, rx: oneshot::Receiver<String>) {
-    use std::process::Stdio;
-    let Ok(message) = rx.await else { return };
-    let command = shepr_platform::child_command("codex", std::path::Path::new("/"));
-    let mut command = tokio::process::Command::from(command);
-    command
-        .args(["queue", "--thread", &thread, "--message", &message])
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    drop(timeout(DRIVE_IO, command.status()).await);
-}
-
-// The hook binds before reporting. Connect once, check both peer uids and
-// hold the connection until one submission, replacement, expiry or pane exit.
-// A failed write can never turn into acceptance or trigger a retry.
-async fn deliver(address: String, rx: oneshot::Receiver<String>, ready: Arc<AtomicBool>) {
-    let Ok(Ok(mut stream)) = timeout(DRIVE_IO, UnixStream::connect(address)).await else {
-        return;
-    };
-    if !stream
-        .peer_cred()
-        .is_ok_and(|cred| cred.uid() == shepr_platform::effective_uid())
-    {
-        return;
-    }
-    // The hook accepts only after drive.observe has been acknowledged.
-    if !matches!(timeout(DRIVE_IO, stream.read_u8()).await, Ok(Ok(b'R'))) {
-        return;
-    }
-    ready.store(true, Ordering::Release);
-    tokio::select! {
-        _ = stream.read_u8() => {}
-        result = rx => {
-            let Ok(text) = result else { return };
-            let mut line = serde_json::Value::String(text).to_string();
-            line.push('\n');
-            drop(timeout(DRIVE_IO,stream.write_all(line.as_bytes())).await);
-        }
-
-    }
 }
 
 fn profile_args(

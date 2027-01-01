@@ -1915,7 +1915,6 @@ mod tests {
                 pane_id: staying,
                 agent,
                 detection: shepr_detect::Detection::new(state, false),
-                process_exited: false,
                 observed_at: std::time::Instant::now(),
             };
             app.state

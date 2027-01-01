@@ -10,7 +10,7 @@ use super::{ClientShellState, WindowTarget};
 use crate::limits::{MASTER_GLANCE, MASTER_IDLE, MASTER_REPLY, MASTER_STREAM};
 use shepr_api::{
     client::{ApiClientError, parse_response_value},
-    error::ApiErrorCode,
+    error::FailureStage,
     schema::{
         ResponseResult,
         master::{Command, Conversation, Event, HOST, Page, Runtime, State},
@@ -301,7 +301,7 @@ impl Chat {
             Err(error) => {
                 let reason = match error {
                     ApiClientError::ErrorResponse(r)
-                        if r.error.code == ApiErrorCode::InvalidRequest =>
+                        if r.error.stage == FailureStage::Refused =>
                     {
                         Some(r.error.message)
                     }

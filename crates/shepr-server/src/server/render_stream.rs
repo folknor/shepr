@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use crate::app::state::AppState;
 use crate::server::clients::ClientPaneIdentity;
 use crate::server::committed_baseline::CommittedBaseline;
+use crate::server::pane_surface::SurfaceRenderDeferred;
 use shepr_mux::pane::PaneRuntimeRegistry;
 use shepr_protocol::{
     FrameData, PaneSurfaceFrame, PaneSurfacePatch, ServerMessage, SurfaceRevision,
@@ -60,6 +61,9 @@ enum SurfaceDebt {
     Clear,
     /// A surface this client should have was not delivered.
     Owed,
+    /// A draw failed after the deliverability check. Keep its reason until
+    /// recovery so a repeated failure does not repeat the warning.
+    Deferred(SurfaceRenderDeferred),
     /// The last attempt produced a surface the client can never receive
     /// (oversized). Hides the baseline-implied debt until a retry is due.
     Refused,
@@ -119,6 +123,20 @@ impl ClientRenderState {
     pub(crate) fn owe(&mut self) {
         self.debt = SurfaceDebt::Owed;
     }
+    /// Returns whether this is a new failure for this client.
+    pub(super) fn defer(&mut self, reason: SurfaceRenderDeferred) -> bool {
+        self.request_recompute();
+        let changed = self.debt != SurfaceDebt::Deferred(reason);
+        self.debt = SurfaceDebt::Deferred(reason);
+        changed
+    }
+
+    /// PTY damage can shrink a message, but cannot shrink the grid. Only
+    /// try a refused grid again at a different size or after a repaint.
+    pub(super) fn refuses_area(&self, area: shepr_core::geometry::Rect) -> bool {
+        self.debt == SurfaceDebt::Deferred(SurfaceRenderDeferred::Unrepresentable(area))
+    }
+
     /// Records a surface too large to send. Nothing was committed, so any
     /// baseline is behind what the client should see (a surface equal to it
     /// is not sent at all): a retry must send a full surface, never patch
@@ -140,8 +158,9 @@ impl ClientRenderState {
     }
     pub(crate) fn surface_debt(&self) -> bool {
         match self.debt {
-            SurfaceDebt::Owed => true,
-            SurfaceDebt::Refused => false,
+            SurfaceDebt::Refused
+            | SurfaceDebt::Deferred(SurfaceRenderDeferred::Unrepresentable(_)) => false,
+            SurfaceDebt::Owed | SurfaceDebt::Deferred(_) => true,
             SurfaceDebt::Clear => self.committed.is_none() || self.recompute_pending,
         }
     }

@@ -127,7 +127,7 @@ pub(crate) fn ensure_direct_command_hook(
     Ok(())
 }
 
-pub(super) const HOOK_COMMAND_FIELDS: &[&str] = &["command", "bash"];
+pub(super) const HOOK_COMMAND_FIELDS: &[&str] = &["command", "bash", "powershell"];
 
 // Cursor hooks.json uses the minimal shape `{ "command": "..." }` documented at
 // https://cursor.com/docs/hooks.
@@ -200,18 +200,30 @@ pub(crate) fn build_codex_config_with_hooks(content: &str) -> InstallResult<Stri
 
 pub(super) fn build_kimi_config_with_timeout(
     content: &str,
-    hook_path: &Path,
     timeout: Duration,
 ) -> InstallResult<String> {
     let (unmarked_content, range) = remove_kimi_config_block(content)?;
-    // Only the marked block is safe to rewrite without reformatting user TOML.
-    if kimi_config_uses_hook_path(&unmarked_content, hook_path)? {
+    let separator = kimi_line_ending(content);
+    let block = kimi_integration_block(timeout).replace('\n', separator);
+    let expected = parse_kimi(&block)?;
+    let commands = kimi_commands(&expected).collect::<Vec<_>>();
+    if kimi_commands(&parse_kimi(&unmarked_content)?).any(|command| commands.contains(&command)) {
         return Err(InstallError::managed_block_conflict(
             "kimi config.toml registers the shepr hook outside its managed block; remove that hook and retry",
         ));
     }
-    let separator = kimi_line_ending(content);
-    let block = kimi_integration_block(timeout).replace('\n', separator);
+    if let Some(range) = &range {
+        let previous = parse_kimi(&content[range.clone()])?;
+        // A marker in the middle of a user hook can leave its command
+        // at the root when the marked text is parsed on its own.
+        if previous.get("command").is_some()
+            || kimi_commands(&previous).any(|command| !commands.contains(&command))
+        {
+            return Err(InstallError::managed_block_conflict(
+                "unrecognised command inside the shepr Kimi block",
+            ));
+        }
+    }
     let result = if let Some(std::ops::Range { start, end }) = range {
         let block = if content[start..end].ends_with('\n') {
             block
@@ -233,7 +245,6 @@ pub(super) fn build_kimi_config_with_timeout(
         result
     };
     let config = parse_kimi(&result)?;
-    let expected = parse_kimi(&kimi_integration_block(timeout))?;
     let hooks = config.get("hooks").and_then(toml::Value::as_array);
     let managed = expected.get("hooks").and_then(toml::Value::as_array);
     if !hooks
@@ -249,10 +260,9 @@ pub(super) fn build_kimi_config_with_timeout(
 
 pub(super) fn kimi_config_block_with_timeout_is_current(
     content: &str,
-    hook_path: &Path,
     timeout: Duration,
 ) -> InstallResult<bool> {
-    let updated = build_kimi_config_with_timeout(content, hook_path, timeout)?;
+    let updated = build_kimi_config_with_timeout(content, timeout)?;
     Ok(updated == content)
 }
 
@@ -261,37 +271,17 @@ fn parse_kimi(content: &str) -> InstallResult<toml::Value> {
         .map_err(|error| toml_failure(Path::new("Kimi config.toml"), content, error.span()))
 }
 
-fn kimi_config_uses_hook_path(content: &str, hook_path: &Path) -> InstallResult<bool> {
-    let config = parse_kimi(content)?;
-    let expected_commands = Target::Kimi
-        .hook_events()
-        .iter()
-        .map(|event| {
-            hook_command(
-                Target::Kimi,
-                event.action.map(shepr_agent::IntegrationHookAction::as_str),
-            )
-        })
-        .collect::<Vec<_>>();
-    let Some(hooks) = config.get("hooks").and_then(toml::Value::as_array) else {
-        return Ok(false);
-    };
-    Ok(hooks.iter().any(|hook| {
-        hook.get("command")
-            .and_then(toml::Value::as_str)
-            .is_some_and(|command| {
-                super::json_edit::is_managed_hook_command(
-                    command,
-                    Target::Kimi,
-                    hook_path,
-                    &expected_commands,
-                )
-            })
-    }))
+fn kimi_commands(config: &toml::Value) -> impl Iterator<Item = &str> {
+    config
+        .get("hooks")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|hook| hook.get("command")?.as_str())
 }
 
 fn kimi_integration_block(timeout: Duration) -> String {
-    let events = Target::Kimi.hook_events();
+    let events = crate::events::hook_events(Target::Kimi);
     let mut block = String::from(KIMI_CONFIG_BLOCK_BEGIN);
     block.push('\n');
     for hook in events {
@@ -340,13 +330,13 @@ pub(crate) fn remove_kimi_config_block(
 
 // A multiline string (including one inside an array or inline table) can
 // contain entire marker lines. Its enclosing value spans all those lines.
-// A document that does not parse has no value spans, so every marker line
-// counts and damage inside the managed block can be repaired. The caller
-// parses what is left outside the block, which refuses damage in user TOML.
+// Without spans we cannot prove where a block starts or which commands
+// it contains, so an invalid document must stay untouched.
 fn kimi_block_range(content: &str) -> InstallResult<Option<std::ops::Range<usize>>> {
-    let document = toml_edit::Document::parse(content).ok();
+    let document = toml_edit::Document::parse(content)
+        .map_err(|error| toml_failure(Path::new("Kimi config.toml"), content, error.span()))?;
     let mut spans = Vec::new();
-    let mut tables: Vec<_> = document.iter().map(toml_edit::Document::as_table).collect();
+    let mut tables: Vec<_> = vec![document.as_table()];
     while let Some(table) = tables.pop() {
         for (_, item) in table {
             match item {
@@ -442,11 +432,8 @@ pub(crate) fn toml_basic_string(value: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) fn build_kimi_config_with_hooks(
-    content: &str,
-    hook_path: &Path,
-) -> InstallResult<String> {
-    build_kimi_config_with_timeout(content, hook_path, super::HOOK_TIMEOUT)
+pub(crate) fn build_kimi_config_with_hooks(content: &str) -> InstallResult<String> {
+    build_kimi_config_with_timeout(content, super::HOOK_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -455,15 +442,14 @@ mod tests {
 
     #[test]
     fn kimi_preserves_literal_markers_and_accepts_eof_without_newline() {
-        let path = Path::new("/hooks/shepr-agent-state.sh");
         let timeout = super::super::HOOK_TIMEOUT;
         let prose =
             format!("text = '''\n{KIMI_CONFIG_BLOCK_BEGIN}\nstory\n{KIMI_CONFIG_BLOCK_END}\n'''\n");
-        let install = |text: &str| build_kimi_config_with_timeout(text, path, timeout);
+        let install = |text: &str| build_kimi_config_with_timeout(text, timeout);
         let config = install(&prose).expect("install");
         assert!(config.starts_with(&prose));
         let eof = config.trim_end_matches('\n');
-        assert!(kimi_config_block_with_timeout_is_current(eof, path, timeout).expect("status"));
+        assert!(kimi_config_block_with_timeout_is_current(eof, timeout).expect("status"));
         assert_eq!(install(eof).expect("repeat"), eof);
     }
 
@@ -483,10 +469,8 @@ mod tests {
 
     #[test]
     fn kimi_status_accepts_crlf_managed_block() {
-        let hook_path = Path::new("/home/test/.kimi-code/hooks/shepr-agent-state.sh");
         let config = build_kimi_config_with_timeout(
             "user = true\n\n",
-            hook_path,
             super::super::HOOK_TIMEOUT,
         )
         .expect("build config");
@@ -494,31 +478,39 @@ mod tests {
         let crlf = config.replace('\n', "\r\n");
 
         assert!(
-            kimi_config_block_with_timeout_is_current(&crlf, hook_path, super::super::HOOK_TIMEOUT)
+            kimi_config_block_with_timeout_is_current(&crlf, super::super::HOOK_TIMEOUT)
                 .expect("read status")
         );
     }
 
     #[test]
     fn kimi_update_preserves_crlf_user_text_and_blank_suffix() {
-        let hook_path = Path::new("/home/test/.kimi-code/hooks/shepr-agent-state.sh");
         let original = format!(
             "user = true\r\n\r\n{KIMI_CONFIG_BLOCK_BEGIN}\r\nmanaged = true\r\n\
              {KIMI_CONFIG_BLOCK_END}\r\n\r\n\r\n"
         );
 
         let updated =
-            build_kimi_config_with_timeout(&original, hook_path, super::super::HOOK_TIMEOUT)
+            build_kimi_config_with_timeout(&original, super::super::HOOK_TIMEOUT)
                 .expect("update Kimi config");
 
         assert!(updated.starts_with(&format!("user = true\r\n\r\n{KIMI_CONFIG_BLOCK_BEGIN}\r\n")));
         assert!(updated.ends_with(&format!("{KIMI_CONFIG_BLOCK_END}\r\n\r\n\r\n")));
         assert!(!updated.replace("\r\n", "").contains('\n'));
         assert_eq!(
-            build_kimi_config_with_timeout(&updated, hook_path, super::super::HOOK_TIMEOUT)
+            build_kimi_config_with_timeout(&updated, super::super::HOOK_TIMEOUT)
                 .expect("repeat update"),
             updated
         );
+    }
+
+    #[test]
+    fn kimi_markers_do_not_authorise_removing_user_commands() {
+        let config = format!(
+            "{KIMI_CONFIG_BLOCK_BEGIN}\n[[hooks]]\ncommand = 'keep'\n{KIMI_CONFIG_BLOCK_END}\n"
+        );
+        let error = build_kimi_config_with_hooks(&config).expect_err("unknown command");
+        assert_eq!(error.kind(), crate::types::InstallErrorKind::ManagedBlockConflict);
     }
 
     #[test]
@@ -526,7 +518,6 @@ mod tests {
         let input = format!("{KIMI_CONFIG_BLOCK_BEGIN}\nuser = true\n");
         let error = kimi_config_block_with_timeout_is_current(
             &input,
-            Path::new("/hooks/shepr-agent-state.sh"),
             super::super::HOOK_TIMEOUT,
         )
         .expect_err("valid TOML with a damaged marker");

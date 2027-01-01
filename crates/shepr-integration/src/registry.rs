@@ -11,10 +11,90 @@ use super::types::{ArtifactRole, InstallError, IntegrationOutdatedReason};
 
 #[derive(Clone, Copy)]
 pub(super) struct ManagedAsset {
+    reporter: Option<Reporter>,
     pub(super) contents: &'static str,
     pub(super) path: &'static [&'static str],
-    pub(super) executable: bool,
     pub(super) role: Option<ArtifactRole>,
+}
+
+impl ManagedAsset {
+    pub(super) fn is_python3_shell(&self) -> bool {
+        matches!(self.reporter.map(|r| r.kind), Some(Kind::Python3Shell { .. }))
+    }
+}
+
+/// The shell around a Python decoder: its gates and bookkeeping.
+#[derive(Clone, Copy)]
+#[cfg(test)]
+pub(super) struct ShellHook {
+    /// A file of agent-specific shell gates, run after the shared ones.
+    pub(super) gate: Option<&'static str>,
+    /// Whether the shell stamps the report's seq when the hook starts.
+    pub(super) early_seq: bool,
+    /// Whether exits print an empty JSON object, as the agent expects.
+    pub(super) empty_object: bool,
+}
+
+/// Each kind keeps its own delivery policy, written by hand in its kit: the
+/// plugins try once, the extensions retry once in the same queue slot, and the
+/// TUI plugin retries while its selection is current. They differ because the
+/// agents' lifecycles do; one shared policy is not wanted.
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Python3Shell {
+        #[cfg(test)]
+        hook: ShellHook,
+    },
+    /// The OpenCode and Kilo server plugins: one attempt per report.
+    Plugin(&'static str),
+    /// The OpenCode TUI plugin, which keeps its own selection transport.
+    Tui(&'static str),
+    /// The OpenCode v2 loader entrypoint that re-exports the generated TUI plugin.
+    TuiEntrypoint(&'static str),
+    /// The Pi and OMP extensions: a retry and a coalescing state queue.
+    Extension(&'static str),
+}
+
+macro_rules! python3_shell {
+    ($gate:expr, $early:expr, $empty:expr) => {
+        Kind::Python3Shell {
+            #[cfg(test)]
+            hook: ShellHook {
+                gate: $gate,
+                early_seq: $early,
+                empty_object: $empty,
+            },
+        }
+    };
+}
+
+/// The server contract replays shell reporters directly and loads a pinned
+/// trace for each Bun reporter. Decoder templates are needed only to generate
+/// the committed bytes in this crate's tests.
+#[derive(Clone, Copy)]
+pub struct Reporter {
+    pub asset: &'static str,
+    pub(super) kind: Kind,
+    #[cfg(test)]
+    pub(super) decoder: &'static str,
+}
+
+impl Reporter {
+    pub fn bun_trace(self) -> Option<&'static str> {
+        match self.kind {
+            Kind::Python3Shell { .. } => None,
+            Kind::Plugin(name)
+            | Kind::Tui(name)
+            | Kind::TuiEntrypoint(name)
+            | Kind::Extension(name) => Some(name),
+        }
+    }
+}
+
+pub fn bundled_reporters() -> impl Iterator<Item = (Target, Reporter)> {
+    Target::all().flat_map(|target| {
+        managed_assets(target).filter_map(move |asset| asset.reporter.map(|r| (target, r)))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -62,12 +142,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             target: Target::Pi,
             directory: super::env::pi_extension_dir,
             registration: Registration::DirectoryLoaded,
-            primary_asset: ManagedAsset {
-                contents: super::PI_EXTENSION_ASSET,
-                path: &[super::PI_EXTENSION_INSTALL_NAME],
-                executable: false,
-                role: Some(ArtifactRole::Extension),
-            },
+            primary_asset: reporter!(
+                "pi/shepr-agent-state.ts",
+                "pi.ts",
+                Kind::Extension("pi"),
+                &[super::PI_EXTENSION_INSTALL_NAME],
+                Some(ArtifactRole::Extension),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::ParentDirectory,
         },
@@ -75,12 +156,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             target: Target::Omp,
             directory: super::env::omp_extension_dir,
             registration: Registration::DirectoryLoaded,
-            primary_asset: ManagedAsset {
-                contents: super::OMP_EXTENSION_ASSET,
-                path: &[super::OMP_EXTENSION_INSTALL_NAME],
-                executable: false,
-                role: Some(ArtifactRole::Extension),
-            },
+            primary_asset: reporter!(
+                "omp/shepr-agent-state.ts",
+                "omp.ts",
+                Kind::Extension("omp"),
+                &[super::OMP_EXTENSION_INSTALL_NAME],
+                Some(ArtifactRole::Extension),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::ParentDirectory,
         },
@@ -96,16 +178,17 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 required_fields: CLAUDE_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::CLAUDE,
             },
-            primary_asset: ManagedAsset {
-                contents: super::CLAUDE_HOOK_ASSET,
-                path: &["hooks", super::CLAUDE_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "claude/shepr-agent-state.sh",
+                "claude.py",
+                python3_shell!(Some("claude.gate.sh"), false, false),
+                &["hooks", super::CLAUDE_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[ManagedAsset {
+                reporter: None,
                 contents: super::CLAUDE_LIMITS_ASSET,
                 path: &["hooks", "shepr-limits.py"],
-                executable: false,
                 role: None,
             }],
             presence_directory: PresenceDirectory::TargetDirectory,
@@ -123,12 +206,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 required_fields: NO_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::DESCRIPTOR,
             },
-            primary_asset: ManagedAsset {
-                contents: super::CODEX_HOOK_ASSET,
-                path: &[super::CODEX_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "codex/shepr-agent-state.sh",
+                "codex.py",
+                python3_shell!(None, true, false),
+                &[super::CODEX_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -144,12 +228,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 required_fields: NO_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::COPILOT,
             },
-            primary_asset: ManagedAsset {
-                contents: super::COPILOT_HOOK_ASSET,
-                path: &["hooks", super::COPILOT_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "copilot/shepr-agent-state.sh",
+                "copilot.py",
+                python3_shell!(None, false, false),
+                &["hooks", super::COPILOT_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -165,12 +250,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 required_fields: NO_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::DESCRIPTOR,
             },
-            primary_asset: ManagedAsset {
-                contents: super::DEVIN_HOOK_ASSET,
-                path: &[super::DEVIN_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "devin/shepr-agent-state.sh",
+                "devin.py",
+                python3_shell!(None, false, false),
+                &[super::DEVIN_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -186,12 +272,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 required_fields: NO_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::DESCRIPTOR,
             },
-            primary_asset: ManagedAsset {
-                contents: super::DROID_HOOK_ASSET,
-                path: &["hooks", super::DROID_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "droid/shepr-agent-state.sh",
+                "droid.py",
+                python3_shell!(None, false, false),
+                &["hooks", super::DROID_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -202,12 +289,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 file: super::KIMI_CONFIG_NAME,
                 timeout: super::HOOK_TIMEOUT,
             },
-            primary_asset: ManagedAsset {
-                contents: super::KIMI_HOOK_ASSET,
-                path: &["hooks", super::KIMI_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "kimi/shepr-agent-state.sh",
+                "kimi.py",
+                python3_shell!(None, true, false),
+                &["hooks", super::KIMI_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -215,25 +303,28 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             target: Target::Opencode,
             directory: super::env::opencode_dir,
             registration: Registration::Opencode,
-            primary_asset: ManagedAsset {
-                contents: super::OPENCODE_PLUGIN_ASSET,
-                path: &["plugins", super::OPENCODE_PLUGIN_INSTALL_NAME],
-                executable: false,
-                role: Some(ArtifactRole::Plugin),
-            },
+            primary_asset: reporter!(
+                "opencode/shepr-agent-state.js",
+                "opencode.js",
+                Kind::Plugin("opencode"),
+                &["plugins", super::OPENCODE_PLUGIN_INSTALL_NAME],
+                Some(ArtifactRole::Plugin),
+            ),
             additional_assets: &[
-                ManagedAsset {
-                    contents: super::OPENCODE_TUI_PLUGIN_ASSET,
-                    path: &[super::OPENCODE_TUI_PLUGIN_INSTALL_NAME],
-                    executable: false,
-                    role: Some(ArtifactRole::TuiPlugin),
-                },
-                ManagedAsset {
-                    contents: super::OPENCODE_V2_TUI_PLUGIN_ASSET,
-                    path: &[super::OPENCODE_V2_TUI_PLUGIN_DIR, "tui.js"],
-                    executable: false,
-                    role: None,
-                },
+                reporter!(
+                    "opencode/shepr-tui-session.js",
+                    "opencode_tui.js",
+                    Kind::Tui("opencode_tui_v1"),
+                    &[super::OPENCODE_TUI_PLUGIN_INSTALL_NAME],
+                    Some(ArtifactRole::TuiPlugin),
+                ),
+                reporter!(
+                    "opencode/tui.js",
+                    "opencode_tui_entry.js",
+                    Kind::TuiEntrypoint("opencode_tui_v2"),
+                    &[super::OPENCODE_V2_TUI_PLUGIN_DIR, "tui.js"],
+                    None,
+                ),
             ],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -241,12 +332,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             target: Target::Kilo,
             directory: super::env::kilo_dir,
             registration: Registration::DirectoryLoaded,
-            primary_asset: ManagedAsset {
-                contents: super::KILO_PLUGIN_ASSET,
-                path: &["plugin", super::KILO_PLUGIN_INSTALL_NAME],
-                executable: false,
-                role: Some(ArtifactRole::Plugin),
-            },
+            primary_asset: reporter!(
+                "kilo/shepr-agent-state.js",
+                "kilo.js",
+                Kind::Plugin("kilo"),
+                &["plugin", super::KILO_PLUGIN_INSTALL_NAME],
+                Some(ArtifactRole::Plugin),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -262,12 +354,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 required_fields: CURSOR_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::DESCRIPTOR,
             },
-            primary_asset: ManagedAsset {
-                contents: super::CURSOR_HOOK_ASSET,
-                path: &[super::CURSOR_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "cursor/shepr-agent-state.sh",
+                "cursor.py",
+                python3_shell!(None, false, false),
+                &[super::CURSOR_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -283,12 +376,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 required_fields: NO_REQUIRED_JSON_FIELDS,
                 event_policy: HookEventPolicy::DESCRIPTOR,
             },
-            primary_asset: ManagedAsset {
-                contents: super::MASTRACODE_HOOK_ASSET,
-                path: &["hooks", super::MASTRACODE_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "mastracode/shepr-agent-state.sh",
+                "mastracode.py",
+                python3_shell!(None, true, false),
+                &["hooks", super::MASTRACODE_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -299,12 +393,13 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 file: super::ANTIGRAVITY_CLI_HOOKS_NAME,
                 timeout: super::HOOK_TIMEOUT,
             },
-            primary_asset: ManagedAsset {
-                contents: super::ANTIGRAVITY_CLI_HOOK_ASSET,
-                path: &["hooks", super::ANTIGRAVITY_CLI_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "antigravity_cli/shepr-agent-state.sh",
+                "antigravity_cli.py",
+                python3_shell!(None, false, true),
+                &["hooks", super::ANTIGRAVITY_CLI_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
@@ -315,17 +410,25 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
                 file: super::GROK_HOOK_CONFIG_NAME,
                 timeout: super::HOOK_TIMEOUT,
             },
-            primary_asset: ManagedAsset {
-                contents: super::GROK_HOOK_ASSET,
-                path: &["hooks", super::GROK_HOOK_INSTALL_NAME],
-                executable: true,
-                role: Some(ArtifactRole::Hook),
-            },
+            primary_asset: reporter!(
+                "grok/shepr-agent-state.sh",
+                "grok.py",
+                python3_shell!(None, false, false),
+                &["hooks", super::GROK_HOOK_INSTALL_NAME],
+                Some(ArtifactRole::Hook),
+            ),
             additional_assets: &[],
             presence_directory: PresenceDirectory::TargetDirectory,
         },
     }
 }
+
+#[cfg(test)]
+pub(super) const OPENCODE_TUI_PLUGIN_ASSET: &str =
+    spec_for(Target::Opencode).additional_assets[0].contents;
+#[cfg(test)]
+pub(super) const OPENCODE_V2_TUI_PLUGIN_ASSET: &str =
+    spec_for(Target::Opencode).additional_assets[1].contents;
 
 pub(super) fn resolve_target_directory(
     environment: &IntegrationEnvironment,
@@ -345,6 +448,7 @@ pub(super) fn target_directory(
     paths.directory(target)
 }
 
+#[cfg(test)]
 pub(super) fn target_path(paths: &AgentIntegrationPaths, target: Target) -> InstallResult<PathBuf> {
     installed_path(paths, spec_for(target))
 }
@@ -419,12 +523,10 @@ fn grok_hook_config_is_valid(config_path: &Path, timeout: Duration) -> InstallRe
     let Some(content) = read_config_content(config_path)? else {
         return Ok(false);
     };
-    // Parse failures compare false; the file is wholly Shepr-owned, so install
-    // can replace malformed contents rather than treating them as user data.
-    Ok(super::targets::grok_hook_config_matches(
-        &content,
-        &expected_config,
-    ))
+    // Status counts an ambiguous document as outdated. Installation
+    // reports the specific conflict before publishing the reporter.
+    Ok(super::json_edit::grok_hook_config_matches(&content, config_path, &expected_config)
+        .unwrap_or(false))
 }
 
 fn opencode_tui_integration_is_valid(plugin_path: &Path, state_dir: &Path) -> InstallResult<bool> {
@@ -502,7 +604,6 @@ fn codex_hooks_feature_enabled(config_path: &Path) -> InstallResult<bool> {
 
 fn kimi_hooks_registered(
     config_path: &Path,
-    hook_path: &Path,
     timeout: Duration,
 ) -> InstallResult<bool> {
     let Some(content) = read_config_content(config_path)? else {
@@ -512,7 +613,7 @@ fn kimi_hooks_registered(
     // file here so syntax errors inside the managed block are surfaced too.
     toml::from_str::<toml::Value>(&content)
         .map_err(|error| super::config_edit::toml_failure(config_path, &content, error.span()))?;
-    super::config_edit::kimi_config_block_with_timeout_is_current(&content, hook_path, timeout)
+    super::config_edit::kimi_config_block_with_timeout_is_current(&content, timeout)
 }
 
 fn hook_registration_is_current(
@@ -535,7 +636,7 @@ fn hook_registration_is_current(
             );
         }
         Registration::Kimi { file, timeout } => {
-            kimi_hooks_registered(&dir.join(file), hook_path, timeout)?
+            kimi_hooks_registered(&dir.join(file), timeout)?
         }
         Registration::AntigravityCli { file, timeout } => {
             let expected_block = super::targets::antigravity_cli_hook_block_with_timeout(timeout)?;
@@ -561,10 +662,8 @@ fn hook_registration_is_current(
             let path = dir.join(hooks);
             json_registration_current(&path, |content| {
                 super::json_edit::install_json(
-                    spec.target,
                     content,
                     &path,
-                    hook_path,
                     HooksRoot::HooksKey,
                     JsonShape::Nested(timeout).expected_events(spec.target, event_policy)?,
                     required_fields,
@@ -584,10 +683,8 @@ fn hook_registration_is_current(
             let path = dir.join(file);
             json_registration_current(&path, |content| {
                 super::json_edit::install_json(
-                    spec.target,
                     content,
                     &path,
-                    hook_path,
                     root,
                     shape.expected_events(spec.target, event_policy)?,
                     required_fields,
@@ -665,8 +762,8 @@ pub(crate) fn integration_hook_timeout(target: Target) -> InstallResult<Duration
 }
 
 #[cfg(test)]
-pub(crate) fn integration_asset(target: Target) -> Option<&'static str> {
-    Some(spec_for(target).primary_asset.contents)
+pub(crate) fn integration_asset(target: Target) -> &'static str {
+    spec_for(target).primary_asset.contents
 }
 
 /// `integration_status_at_with_paths` with the paths resolved from the
@@ -813,7 +910,7 @@ mod registration_tests {
     }
 
     #[test]
-    fn grok_status_marks_malformed_owned_hook_config_outdated_and_repairs_it() {
+    fn grok_refuses_to_overwrite_unreadable_or_unknown_commands() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let paths = AgentIntegrationPaths::resolve();
         let dir = target_directory(&paths, Target::Grok).expect("Grok directory");
@@ -826,19 +923,27 @@ mod registration_tests {
         let status = integration_status(&paths, Target::Grok).expect("status malformed config");
         assert_eq!(status.state, IntegrationStatusKind::Outdated);
 
-        super::super::targets::install(&paths, Target::Grok)
-            .expect("repair malformed owned config");
-        assert_eq!(
-            integration_status(&paths, Target::Grok)
-                .expect("status repaired config")
-                .state,
-            IntegrationStatusKind::Current
-        );
+        for input in [
+            "{ truncated",
+            r#"{"hooks":{"Start":[{"command":"keep"}]}}"#,
+            r#"{"hooks":{"Start":[{"command":"keep"}]},"hooks":{}}"#,
+        ] {
+            fs::write(&config, input).expect("config");
+            super::super::targets::install(&paths, Target::Grok).expect_err("ambiguous config");
+            assert_eq!(fs::read_to_string(&config).expect("read config"), input);
+        }
     }
 
     #[test]
     fn bundled_integration_specs_register_their_assets() {
         for spec in Target::all().map(spec_for) {
+            assert!(spec.primary_asset.reporter.is_some());
+            assert_eq!(
+                spec.primary_asset.is_python3_shell(),
+                !crate::events::hook_events(spec.target).is_empty(),
+                "{:?} command registration and interpreter must agree",
+                spec.target
+            );
             assert!(
                 !spec.primary_asset.contents.is_empty(),
                 "{} must register its bundled assets",
@@ -859,9 +964,7 @@ mod registration_tests {
                 .enumerate()
             {
                 // OpenCode V2 re-exports the TUI reporter, so its identity lives in that asset.
-                if spec.target == Target::Opencode
-                    && asset.contents == super::super::OPENCODE_V2_TUI_PLUGIN_ASSET
-                {
+                if matches!(asset.reporter.map(|r| r.kind), Some(Kind::TuiEntrypoint(_))) {
                     continue;
                 }
                 assert!(
@@ -952,7 +1055,7 @@ mod registration_tests {
 
     fn write_current_hook(target: IntegrationTarget, path: &Path) {
         fs::create_dir_all(path.parent().expect("test precondition")).expect("test precondition");
-        let asset = integration_asset(target).expect("integration asset");
+        let asset = integration_asset(target);
         fs::write(path, asset).expect("test precondition");
         if target == Target::Claude {
             fs::write(
@@ -990,7 +1093,6 @@ mod registration_tests {
         let installed = super::super::json_edit::install_claude_settings(
             "{}",
             &settings_path,
-            &hook,
             integration_hook_timeout(target).expect("test precondition"),
         )
         .expect("test precondition");
@@ -1007,7 +1109,7 @@ mod registration_tests {
                 .outdated_reason,
             Some(IntegrationOutdatedReason::Asset)
         );
-        fs::write(&hook, super::super::CLAUDE_HOOK_ASSET).expect("restore managed asset");
+        fs::write(&hook, integration_asset(Target::Claude)).expect("restore managed asset");
 
         // The user deleting the entry leaves the hook file current but inert.
         fs::write(&settings_path, "{\"hooks\":{}}").expect("test precondition");
@@ -1022,7 +1124,7 @@ mod registration_tests {
                 .outdated_reason,
             Some(IntegrationOutdatedReason::AssetAndRegistration)
         );
-        fs::write(&hook, super::super::CLAUDE_HOOK_ASSET).expect("restore managed asset");
+        fs::write(&hook, integration_asset(Target::Claude)).expect("restore managed asset");
         fs::write(&settings_path, "{ not json").expect("test precondition");
         let error = integration_status_at(IntegrationTarget::Claude, hook.clone())
             .expect_err("invalid config must be reported");
@@ -1130,7 +1232,7 @@ mod registration_tests {
         let hook = dir.join("hooks").join(super::super::KIMI_HOOK_INSTALL_NAME);
         write_current_hook(IntegrationTarget::Kimi, &hook);
         let config_path = dir.join("config.toml");
-        let config = super::super::config_edit::build_kimi_config_with_hooks("", &hook)
+        let config = super::super::config_edit::build_kimi_config_with_hooks("")
             .expect("test precondition");
         fs::write(&config_path, &config).expect("test precondition");
         assert_eq!(
@@ -1165,7 +1267,7 @@ mod registration_tests {
             "[[hooks]]\nevent = \"OldEvent\"\ncommand = {}\ntimeout = {}\n\n{}",
             super::super::config_edit::toml_basic_string(&hook_command(
                 IntegrationTarget::Kimi,
-                Some("old-action"),
+                Some("session"),
             )),
             super::super::HOOK_TIMEOUT.as_secs(),
             super::super::KIMI_CONFIG_BLOCK_END,
@@ -1242,7 +1344,7 @@ mod registration_tests {
         let mut document = serde_json::Map::new();
         let timeout_millis = super::super::registration::timeout_millis(super::super::HOOK_TIMEOUT)
             .expect("test precondition");
-        for event_spec in IntegrationTarget::Mastracode.hook_events() {
+        for event_spec in crate::events::hook_events(IntegrationTarget::Mastracode) {
             let Some(action) = event_spec.action else {
                 continue;
             };
@@ -1458,11 +1560,10 @@ mod registration_tests {
             let document = fs::read_to_string(&config_path).expect("test precondition");
             assert!(!document.contains("hand-edited"), "{target:?}: {document}");
 
-            let descriptor_action = target
-                .hook_events()
+            let descriptor_action = crate::events::hook_events(target)
                 .first()
                 .and_then(|event| event.action)
-                .map(shepr_agent::IntegrationHookAction::as_str);
+                .map(crate::events::IntegrationHookAction::as_str);
             let stale_command = super::super::command::hook_command(target, descriptor_action);
             let stale_entry = match target {
                 IntegrationTarget::Claude

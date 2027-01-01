@@ -16,7 +16,7 @@ impl Desktop {
         if let Some(r) = self.voice.recording.as_mut()
             && !r.ending
         {
-            r.can_submit = matches!(&r.target, Target::Pane(Some(dest), _) if self.display.nav.prompt_agent(dest));
+            r.release = r.target.pane_intent(&self.display.nav);
             r.stop(false);
         }
     }
@@ -99,7 +99,8 @@ impl Desktop {
             .nav
             .bindings
             .as_ref()
-            .and_then(|keys| keys.modifier_speech(m.shift));
+            .and_then(|keys| keys.modifier_speech(m.shift))
+            .map(|target| target == shepr_config::SpeechDestination::Master);
         let master = hold_binding(self.input_owner(), self.voice.picking(), binding);
         let hands_free = self
             .voice

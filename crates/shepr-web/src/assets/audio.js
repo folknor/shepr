@@ -183,6 +183,7 @@ export function microphone(send, notify, changed) {
     if (msg.type !== 'final' || !r.waiting) return;
     r.waiting = false;
     r.correcting = true;
+    r.decision = msg.decision;
     $('preview').textContent = r.heard = msg.text;
     $('phase').textContent = 'Checking names...';
     clearTimeout(r.timer);
@@ -197,7 +198,7 @@ export function microphone(send, notify, changed) {
   function deliver(r, words) {
     if (!valid(r)) return;
     clear(r);
-    if (r.heard) r.finish(words || r.heard, r.heard);
+    if (r.heard) r.finish(words || r.heard, r.heard, r.decision);
   }
   return {record, receive, correct, cancel, review, busy:() => !!current, check:() => current && valid(current)};
 }

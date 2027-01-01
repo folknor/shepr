@@ -1507,6 +1507,13 @@ impl HeadlessServer {
                 {
                     return;
                 }
+                let batch = match super::pane_input::OrdinaryBatch::checked(&events) {
+                    Ok(batch) => batch,
+                    Err(failures) => {
+                        self.report_client_shell_input_failures(client_id, &pane_id, &failures);
+                        return;
+                    }
+                };
                 let Some(host_cell) = self.clients.get(&client_id).map(|client| client.host_cell)
                 else {
                     return;
@@ -1568,7 +1575,7 @@ impl HeadlessServer {
                     return;
                 };
                 let result = super::pane_input::apply_shell_batch(
-                    runtime, &events, host_cell, client, pane_id, visible,
+                    runtime, batch, host_cell, client, pane_id, visible,
                 );
                 let scrolled = input_changed(&result);
                 if let Err(failures) = result {

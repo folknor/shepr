@@ -40,28 +40,28 @@ export function fleet(root, send, record, cancel, review, check) {
 
   function renderList() {
     const panes = machines.flatMap(m => m.panes);
-    const count = panes.filter(p => p.state === 'blocked').length;
+    const count = panes.filter(p => p.state?.blocked).length;
     totals.textContent = machines.length ? panes.length + (panes.length === 1 ? ' pane' : ' panes') : unavailable || 'Connecting...';
     filter.textContent = 'Blocked (' + count + ')';
     filter.setAttribute('aria-pressed', String(blocked));
     list.replaceChildren();
     if (blocked && !count) list.append(el('p', 'No blocked agents.'));
     for (const m of machines) {
-      const rows = m.panes.filter(p => !blocked || p.state === 'blocked');
+      const rows = m.panes.filter(p => !blocked || p.state?.blocked);
       if (!rows.length && blocked) continue;
       const group = el('section', '', 'fleet-host');
       const title = el('h2', m.label);
-      title.append(el('span', m.boot ? String(rows.length) : m.status));
+      title.append(el('span', m.boot ? String(rows.length) : m.status || 'Unavailable'));
       group.append(title);
       if (m.boot && !rows.length) group.append(el('p', 'No panes'));
       for (const p of rows) {
         const row = button('', () => inspect(m, p.id), 'fleet-row');
         const info = el('span');
-        const name = p.workspace || p.id.split(':')[0];
+        const name = p.workspace;
         info.append(el('b', p.label && p.label !== name ? name + ' / ' + p.label : name),
           el('small', (p.agent || 'Terminal') + '   ' + p.id));
         row.append(info);
-        if (p.state) row.append(el('span', p.state, 'fleet-badge ' + p.state));
+        if (p.state) row.append(el('span', p.state.label, 'fleet-badge ' + p.state.kind));
         row.append(el('span', '', 'fleet-chevron'));
         group.append(row);
       }

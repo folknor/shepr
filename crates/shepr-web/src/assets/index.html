@@ -21,10 +21,11 @@
     <button aria-controls="usage" aria-pressed="false">Usage</button>
   </nav>
 </header>
+<aside id="connection" role="status" hidden></aside>
 <aside id="warning" role="alert" hidden></aside>
-<aside id="uncertain" role="alert" hidden>Delivery unknown. Check the transcript before sending again.<button id="checked">Checked</button></aside>
+<aside id="uncertain" role="alert" hidden>Delivery unknown. Check the transcript. Do not repeat the request.<button id="checked">Checked</button></aside>
 <main id="master">
-  <div class="toolbar"><span id="status" role="status">Connecting to speilegg... Reload if this persists.</span>
+  <div class="toolbar"><span id="status" role="status" data-host="__MASTER_HOST__">Connecting to __MASTER_HOST__... Reload if this persists.</span>
     <button id="session" disabled>New session</button>
     <button id="interrupt" hidden>Interrupt</button>
   </div>

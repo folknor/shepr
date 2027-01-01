@@ -2,6 +2,7 @@
 //! starts, probes, restarts and stops one, the words it says about doing so,
 //! and the vocabulary every endpoint failure is classified in.
 //!
+//! - [`installation`] resolves and inspects the sibling server binary.
 //! - [`local_server`] finds the local server or starts the `shepr-server`
 //!   beside the running client and waits until it proves its build.
 //! - [`status`] probes a server socket for presence and readiness, the
@@ -23,6 +24,7 @@
 pub mod daemon_exit;
 pub mod failure;
 pub mod guidance;
+pub mod installation;
 pub mod invocation;
 pub mod limits;
 pub mod local_server;

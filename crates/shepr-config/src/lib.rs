@@ -29,8 +29,9 @@ pub use self::{
     io::{FleetRoute, FleetRoutes, load_client_validated, load_server_validated},
     keybinding_table::HelpGroup,
     keybinds::{
-        ActionKeybinds, BindingConfig, IndexedKeybind, IndexedRange, Keybinds, LiveKeybindConfig,
-        format_key_chord, parse_key_chord,
+        ActionKeybinds, BindingConfig, IndexedAction, IndexedKeybind, IndexedRange, Keybinds,
+        LiveKeybindConfig, SpeechDestination, WindowBindings, WindowKey, format_key_chord,
+        parse_key_chord,
     },
     model::{NewTerminalCwdConfig, SidebarBounds, SidebarWidth},
     sidebar::{
@@ -163,14 +164,7 @@ mod tests {
         );
         let explicit = ValidatedClientConfig::validate(&documented, None, test_paths())
             .expect("documented window shortcuts validate");
-        assert_eq!(explicit.window_keys.prefix, validated.window_keys.prefix);
-        assert_eq!(explicit.window_keys.window, validated.window_keys.window);
-        for action in ["switch_workspace", "focus_agent"] {
-            assert_eq!(
-                explicit.window_keys.window_label(action),
-                validated.window_keys.window_label(action)
-            );
-        }
+        assert_eq!(explicit.window_keys, validated.window_keys);
         documented.window_keys.clear();
         documented.ui.sidebar_width = None;
         documented.ui.sidebar_start_collapsed = None;
@@ -576,38 +570,22 @@ mod tests {
         }
     }
 
-    /// The commented `[keys]` settings in the template, uncommented, are
-    /// exactly the built-in keymap: every field is listed and every listed
-    /// value is the real default.
     #[test]
-    fn default_template_lists_every_keybinding_with_its_default() {
-        let mut in_keys = false;
-        let mut uncommented = String::from("[keys]\n");
-        let mut listed = 0;
-        for line in DEFAULT_CLIENT_CONFIG.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_keys = trimmed == "[keys]";
-                continue;
-            }
-            let Some(setting) = trimmed.strip_prefix("# ") else {
-                continue;
-            };
-            let is_setting = setting
-                .split_once(" = \"")
-                .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
-            if in_keys && is_setting {
-                uncommented.push_str(setting);
-                uncommented.push('\n');
-                listed += 1;
+    fn template_paths_follow_the_config_owner() {
+        use shepr_core::env::{EnvVar, SHARED_APP_DIR_NAME};
+        let paths = test_paths();
+        let home = EnvVar::XdgConfigHome.name();
+        for (template, file) in [
+            (DEFAULT_CLIENT_CONFIG, paths.client_config_file()),
+            (DEFAULT_SERVER_CONFIG, paths.server_config_file()),
+        ] {
+            let file = file.expect("config path");
+            let name = file.file_name().expect("config file").to_string_lossy();
+            let header = template.split_once("\n\n").expect("header").0;
+            for base in [format!("${home}"), "~/.config".to_owned()] {
+                assert!(header.contains(&format!("{base}/{SHARED_APP_DIR_NAME}/{name}")));
             }
         }
-        let config: ClientConfig = toml::from_str(&uncommented).expect("template keys parse");
-        assert_eq!(config.keys, KeysConfig::default());
-        // The prefix plus every binding in the keybinding table.
-        let mut fields = BTreeSet::new();
-        record_key_config_fields(&mut fields, KeysConfig::default());
-        assert_eq!(listed, fields.len(), "{uncommented}");
     }
 
     #[test]

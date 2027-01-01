@@ -1,115 +1,144 @@
+//! The TOML boundary and persisted voice phrases use the same action names.
+//! Shared actions resolve straight into the shell fields. Local alternatives
+//! keep their order, including modifier holds interleaved with ordinary keys.
 use super::*;
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
-const DEFAULTS: &[(&str, &str)] = &[
-    ("prefix", ""),
-    ("help", ""),
-    ("detach", ""),
-    ("workspace_picker", ""),
-    ("goto", ""),
-    ("new_workspace", "ctrl+shift+t"),
-    ("rename_workspace", ""),
-    ("close_workspace", "ctrl+shift+w"),
-    ("previous_workspace", "ctrl+shift+tab"),
-    ("next_workspace", "ctrl+tab"),
-    ("previous_agent", ""),
-    ("next_agent", ""),
-    ("split_vertical", "ctrl+shift+d"),
-    ("split_horizontal", "ctrl+shift+o"),
-    ("close_pane", "ctrl+shift+x"),
-    ("rename_pane", ""),
-    ("clear_pane", ""),
-    ("copy_mode", "ctrl+shift+f"),
-    ("zoom", "ctrl+shift+z"),
-    ("resize_mode", "ctrl+shift+r"),
-    ("resize_pane_left", ""),
-    ("resize_pane_down", ""),
-    ("resize_pane_up", ""),
-    ("resize_pane_right", ""),
-    ("equalize_panes", ""),
-    ("toggle_sidebar", "ctrl+shift+b"),
-    ("focus_pane_left", "ctrl+alt+h"),
-    ("focus_pane_down", "ctrl+alt+j"),
-    ("focus_pane_up", "ctrl+alt+k"),
-    ("focus_pane_right", "ctrl+alt+l"),
-    ("swap_pane_left", "ctrl+alt+shift+h"),
-    ("swap_pane_down", "ctrl+alt+shift+j"),
-    ("swap_pane_up", "ctrl+alt+shift+k"),
-    ("swap_pane_right", "ctrl+alt+shift+l"),
-    ("cycle_pane_next", ""),
-    ("cycle_pane_previous", ""),
-    ("last_pane", ""),
-    ("switch_workspace", "ctrl+alt+1..9"),
-    ("focus_agent", ""),
-    ("navigate_back", "esc"),
-    ("navigate_up", "up"),
-    ("navigate_down", "down"),
-    ("navigate_open", "enter"),
-    ("commands", "ctrl+shift+p"),
-    ("master", "ctrl+shift+m"),
-    ("interrupt", ""),
-    ("interrupt_master", ""),
-    ("interrupt_agent", ""),
-    ("master_previous", "ctrl+up"),
-    ("master_next", "ctrl+down"),
-    ("master_start", "ctrl+home"),
-    ("master_end", "ctrl+end"),
-    ("picture", "ctrl+shift+s"),
-    ("builds", "ctrl+shift+j"),
-    ("meters", "ctrl+shift+k"),
-    ("copy_meters", ""),
-    ("vector_text", ""),
-    ("limits", "ctrl+shift+y"),
-    ("settings", "ctrl+shift+e"),
-    ("reset_layout", "ctrl+shift+l"),
-    ("copy", "ctrl+shift+c"),
-    ("paste", "ctrl+shift+v"),
-    ("speech", "alt"),
-    ("speech_master", "alt+shift"),
-    ("toggle_speech", ""),
-    ("toggle_speech_master", ""),
-    ("language", "ctrl+shift+g"),
-    ("microphone", "ctrl+shift+i"),
-    ("next_machine", "ctrl+shift+n"),
-    ("attention", "ctrl+shift+a"),
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechDestination {
+    Here,
+    Master,
+}
 
-// Null cannot be produced by the window's keystroke converter. It denotes
-// no prefix, or (with modifiers) a modifier-only speech gesture.
-impl LiveKeybindConfig {
-    pub fn window_label(&self, name: &str) -> String {
-        let label = match name {
-            "prefix" if self.prefix.code != KeyCode::Null => format_key_chord(self.prefix),
-            "switch_workspace" => self
-                .keybinds
-                .switch_workspace
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" / "),
-            "focus_agent" => self
-                .keybinds
-                .focus_agent
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" / "),
-            _ => self
-                .window
-                .get(name)
-                .and_then(ActionKeybinds::label)
-                .unwrap_or_default(),
-        };
-        label.replace("prefix+", &format!("{} ", format_key_chord(self.prefix)))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Gesture {
+    Alt,
+    AltShift,
+}
+
+impl Gesture {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::AltShift => "alt+shift",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hold {
+    gesture: Gesture,
+    destination: SpeechDestination,
+    position: usize,
+}
+
+crate::keybinding_rows! {
+    $ window_fields;
+    actions(field = $a, variant = $av, window = $aw)
+    indexed(field = $i, variant = $iv, window = $iw)
+    navigate(config_field = $n, field = $f, variant = $nv, window = $nw)
+    local(field = $l, variant = $lv, window = $lw)
+    => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum WindowKey {
+            $($av,)*
+            $($nv,)*
+            $($lv,)*
+        }
+
+        impl WindowKey {
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$av => stringify!($a),)*
+                    $(Self::$nv => stringify!($n),)*
+                    $(Self::$lv => stringify!($l),)*
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum IndexedAction {
+            $($iv,)*
+        }
+
+        const WINDOW_DEFAULTS: &[(&str, &str)] = &[
+            ("prefix", ""),
+            $((stringify!($a), $aw),)*
+            $((stringify!($i), $iw),)*
+            $((stringify!($n), $nw),)*
+            $((stringify!($l), $lw),)*
+        ];
+
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
+        struct Local {
+            $($l: ActionKeybinds,)*
+        }
+
+        impl WindowBindings {
+            pub fn binding(&self, action: WindowKey) -> &ActionKeybinds {
+                match action {
+                    $(WindowKey::$av => &self.keybinds.$a,)*
+                    $(WindowKey::$nv => &self.keybinds.navigate.$f,)*
+                    $(WindowKey::$lv => &self.local.$l,)*
+                }
+            }
+
+            fn indexed(&self, action: IndexedAction) -> &[IndexedKeybind] {
+                match action {
+                    $(IndexedAction::$iv => &self.keybinds.$i,)*
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowBindings {
+    pub prefix: Option<KeyChord>,
+    pub keybinds: Arc<Keybinds>,
+    local: Local,
+    holds: Vec<Hold>,
+}
+
+impl WindowKey {
+    fn speech(self) -> Option<SpeechDestination> {
+        match self {
+            Self::Speech => Some(SpeechDestination::Here),
+            Self::SpeechMaster => Some(SpeechDestination::Master),
+            _ => None,
+        }
+    }
+}
+
+impl WindowBindings {
+    /// The shared terminal shell still takes a mandatory chord. Only that
+    /// adapter uses Null, which GPUI cannot produce, for a missing prefix.
+    pub fn shell(&self) -> LiveKeybindConfig {
+        LiveKeybindConfig {
+            prefix: self.prefix.unwrap_or(KeyChord::new(KeyCode::Null, KeyModifiers::NONE)),
+            keybinds: Arc::clone(&self.keybinds),
+        }
     }
 
-    pub fn indexed_labels(&self, workspace: bool) -> Vec<(usize, String)> {
-        let choices = if workspace {
-            &self.keybinds.switch_workspace
-        } else {
-            &self.keybinds.focus_agent
-        };
-        let prefix = format!("{} ", format_key_chord(self.prefix));
+    pub fn expand(prefix: Option<KeyChord>, label: String) -> String {
+        match prefix {
+            Some(prefix) => label.replace("prefix+", &format!("{} ", format_key_chord(prefix))),
+            None => label,
+        }
+    }
+
+    pub fn window_label(&self, action: WindowKey) -> String {
+        let mut labels = self.binding(action).labels();
+        if let Some(destination) = action.speech() {
+            for hold in self.holds.iter().filter(|h| h.destination == destination) {
+                labels.insert(hold.position, hold.gesture.label().into());
+            }
+        }
+        Self::expand(self.prefix, labels.join(" / "))
+    }
+
+    pub fn indexed_labels(&self, action: IndexedAction) -> Vec<(usize, String)> {
+        let choices = self.indexed(action);
         (FIRST_INDEXED_BINDING_KEY..=LAST_INDEXED_BINDING_KEY)
             .enumerate()
             .filter_map(|(index, key)| {
@@ -125,29 +154,80 @@ impl LiveKeybindConfig {
                             }
                             _ => return None,
                         };
-                        Some(trigger.to_string().replace("prefix+", &prefix))
+                        Some(Self::expand(self.prefix, trigger.to_string()))
                     })
                     .collect::<Vec<_>>();
                 (!labels.is_empty()).then(|| (index, labels.join(" / ")))
             })
             .collect()
     }
-    pub fn modifier_speech(&self, shift: bool) -> Option<bool> {
-        let modifiers = if shift {
-            KeyModifiers::ALT | KeyModifiers::SHIFT
-        } else {
-            KeyModifiers::ALT
-        };
-        ["speech", "speech_master"]
+
+    pub fn modifier_speech(&self, shift: bool) -> Option<SpeechDestination> {
+        let gesture = if shift { Gesture::AltShift } else { Gesture::Alt };
+        self.holds
             .iter()
-            .position(|name| {
-                self.window.get(name).is_some_and(|keys| {
-                    keys.bindings
-                        .iter()
-                        .any(|b| b.trigger.chord() == KeyChord::new(KeyCode::Null, modifiers))
-                })
-            })
-            .map(|i| i == 1)
+            .find(|h| h.gesture == gesture)
+            .map(|h| h.destination)
+    }
+}
+
+#[derive(Default)]
+struct Speech {
+    holds: Vec<Hold>,
+    gestures: std::collections::HashMap<Gesture, RegisteredBinding>,
+}
+
+impl Speech {
+    // Count accepted alternatives only. On insertion every preceding chord
+    // and hold for this destination already has a label.
+    fn parse(
+        &mut self,
+        action: WindowKey,
+        field: &str,
+        value: &BindingConfig,
+        registry: &mut BindingRegistry,
+        errors: &mut Vec<ConfigDiagnostic>,
+        source: BindingSource,
+    ) -> ActionKeybinds {
+        let Some(destination) = action.speech() else {
+            return parse_action_bindings(field, value, registry, errors, source);
+        };
+        let mut bindings = Vec::new();
+        let mut position = 0;
+        for raw in value.values() {
+            let gesture = match raw.trim().to_ascii_lowercase().as_str() {
+                "" => continue,
+                "alt" => Gesture::Alt,
+                "alt+shift" | "shift+alt" => Gesture::AltShift,
+                _ => {
+                    if let Some(binding) = parse_action_binding(field, raw, registry, errors, source) {
+                        bindings.push(binding);
+                        position += 1;
+                    }
+                    continue;
+                }
+            };
+            let label = gesture.label();
+            if let Some(first) = self.gestures.get(&gesture) {
+                errors.push(keybinding_conflict_diagnostic(label, field, first, source));
+                continue;
+            }
+            self.gestures.insert(
+                gesture,
+                RegisteredBinding {
+                    field: field.to_owned(),
+                    key: Some(ConfigKeyPath::from_dotted(field)),
+                    source,
+                },
+            );
+            self.holds.push(Hold {
+                gesture,
+                destination,
+                position,
+            });
+            position += 1;
+        }
+        ActionKeybinds { bindings }
     }
 }
 
@@ -155,7 +235,7 @@ impl ClientConfig {
     pub(crate) fn validate_window_keys(
         &self,
         errors: &mut Vec<ConfigDiagnostic>,
-    ) -> LiveKeybindConfig {
+    ) -> WindowBindings {
         let raw = &self.window_keys;
         for (key, value) in raw {
             // The window receives only Control, Shift, Alt and Super from GPUI.
@@ -170,7 +250,7 @@ impl ClientConfig {
                 ));
             }
 
-            if !DEFAULTS.iter().any(|(name, _)| name == key) {
+            if !WINDOW_DEFAULTS.iter().any(|(name, _)| name == key) {
                 errors.push(ConfigDiagnostic::validation(
                     ConfigKeyPath::root().key("window_keys").key(key.clone()),
                     "unknown window shortcut",
@@ -199,70 +279,50 @@ impl ClientConfig {
             registry.reserve_direct(p, "window_keys.prefix", BindingSource::User);
             nav.reserve_direct(p, "window_keys.prefix", BindingSource::User);
         }
-        let mut window = BTreeMap::new();
         let mut keys = Keybinds::default();
+        let mut local = Local::default();
+        let mut speech = Speech::default();
         for source in [BindingSource::User, BindingSource::Default] {
-            for &(name, default) in DEFAULTS {
-                if name == "prefix" || raw.contains_key(name) != (source == BindingSource::User) {
-                    continue;
-                }
-                let fallback = BindingConfig::one(default);
-                let value = raw.get(name).unwrap_or(&fallback);
-                let field = format!("window_keys.{name}");
-                if prefix.is_none()
-                    && value
-                        .values()
-                        .iter()
-                        .any(|s| s.trim().to_ascii_lowercase().starts_with("prefix+"))
-                {
-                    errors.push(ConfigDiagnostic::validation(
-                        ConfigKeyPath::from_dotted(&field),
-                        "set window_keys.prefix before using prefix+",
-                    ));
-                }
-                match name {
-                    "switch_workspace" => {
-                        keys.switch_workspace = parse_indexed_bindings(
-                            "window_keys.switch_workspace",
-                            value,
-                            &mut registry,
-                            errors,
-                            source,
-                        );
+            macro_rules! apply {
+                ($target:expr, $field:ident, $default:literal, $parser:path, $registry:expr $(, $arg:expr)*) => {
+                    if raw.contains_key(stringify!($field)) == (source == BindingSource::User) {
+                        let fallback = BindingConfig::one($default);
+                        let value = raw.get(stringify!($field)).unwrap_or(&fallback);
+                        let field = concat!("window_keys.", stringify!($field));
+                        if prefix.is_none() && value.values().iter().any(|s| {
+                            s.trim().to_ascii_lowercase().starts_with(PREFIX_MARKER)
+                        }) {
+                            errors.push(ConfigDiagnostic::validation(
+                                ConfigKeyPath::from_dotted(field),
+                                "set window_keys.prefix before using prefix+",
+                            ));
+                        }
+                        $target = $parser($($arg,)* field, value, $registry, errors, source);
                     }
-                    "focus_agent" => {
-                        keys.focus_agent = parse_indexed_bindings(
-                            "window_keys.focus_agent",
-                            value,
-                            &mut registry,
-                            errors,
-                            source,
-                        );
-                    }
-                    _ => {
-                        let bindings = if name.starts_with("navigate_") {
-                            parse_navigate_bindings(&field, value, &mut nav, errors, source)
-                        } else {
-                            parse_action_bindings(&field, value, &mut registry, errors, source)
-                        };
-                        window.insert(name, bindings);
-                    }
+                };
+            }
+            crate::keybinding_rows! {
+                $ resolve_window;
+                actions(field = $a, window = $aw)
+                indexed(field = $i, window = $iw)
+                navigate(config_field = $n, field = $f, window = $nw)
+                local(field = $l, variant = $lv, window = $lw)
+                => {
+                    $(apply!(keys.$a, $a, $aw, parse_action_bindings, &mut registry);)*
+                    $(apply!(keys.$i, $i, $iw, parse_indexed_bindings, &mut registry);)*
+                    $(apply!(keys.navigate.$f, $n, $nw, parse_navigate_bindings, &mut nav);)*
+                    $(
+                        apply!(local.$l, $l, $lw, Speech::parse, &mut registry,
+                            &mut speech, WindowKey::$lv);
+                    )*
                 }
             }
         }
-        crate::keybinding_rows! {
-            $ window_fields;
-            actions(field=$a)
-            navigate(config_field=$n,field=$f)
-            =>{
-                $(keys.$a=window[stringify!($a)].clone();)*
-                $(keys.navigate.$f=window[stringify!($n)].clone();)*
-            }
-        }
-        LiveKeybindConfig {
-            prefix: prefix.unwrap_or(KeyChord::new(KeyCode::Null, KeyModifiers::NONE)),
-            keybinds: keys,
-            window,
+        WindowBindings {
+            prefix,
+            keybinds: keys.into(),
+            local,
+            holds: speech.holds,
         }
     }
 }
@@ -270,23 +330,122 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    // Compare raw tables before serde or validation can supply a missing key.
+    #[test]
+    fn documented_key_tables_are_complete() {
+        let guide = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/config.md"),
+        )
+        .expect("read client manual");
+        let tui: &[(&str, &str)];
+        crate::keybinding_rows! {
+            $ tui_defaults;
+            actions(field = $a, default = $ad)
+            indexed(field = $i, default = $id)
+            navigate(config_field = $n, default = $nd)
+            => {
+                tui = &[
+                    ("prefix", "ctrl+a"),
+                    $((stringify!($a), $ad),)*
+                    $((stringify!($i), $id),)*
+                    $((stringify!($n), $nd),)*
+                ];
+            }
+        }
+        for (section, defaults) in [("[keys]", tui), ("[window_keys]", WINDOW_DEFAULTS)] {
+            let expected: BTreeMap<_, _> = defaults.iter().copied().collect();
+            let template = crate::DEFAULT_CLIENT_CONFIG.lines()
+                .skip_while(|line| *line != section)
+                .skip(1)
+                .take_while(|line| !line.starts_with('['))
+                .filter_map(|line| line.strip_prefix("# "))
+                .filter(|line| line.split_once(" = ").is_some_and(|(name, _)| !name.contains(' ')))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let written: BTreeMap<String, String> = toml::from_str(&template).expect("template");
+            let compare = |values: &BTreeMap<String, String>| {
+                let actual: BTreeMap<_, _> = values.iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                assert_eq!(actual, expected, "{section}");
+            };
+            compare(&written);
+
+            let heading = format!("## {section}");
+            let mut manual = BTreeMap::new();
+            for row in guide.lines()
+                .skip_while(|line| *line != heading.as_str())
+                .skip(1)
+                .take_while(|line| !line.starts_with("## "))
+                .filter(|line| line.starts_with("| `"))
+            {
+                let mut cells = row.split('|').skip(1);
+                let names = cells.next().expect("names").split(',');
+                let values = cells.next().expect("defaults").trim();
+                let mut bindings = values.split(',');
+                for name in names {
+                    let name = name.trim().trim_matches('`');
+                    let value = if values.eq_ignore_ascii_case("unbound") {
+                        String::new()
+                    } else {
+                        let shown = bindings.next().expect("one default per key").trim();
+                        // The window table prints keycaps. TUI code spans are
+                        // literal config where an uppercase letter adds Shift.
+                        if section == "[window_keys]" {
+                            shown.to_ascii_lowercase()
+                        } else {
+                            shown.trim_matches('`').to_owned()
+                        }
+                    };
+                    assert!(manual.insert(name.to_owned(), value).is_none(), "{row}");
+                }
+                assert!(values.eq_ignore_ascii_case("unbound") || bindings.next().is_none(), "{row}");
+            }
+            compare(&manual);
+        }
+    }
+
+    #[test]
+    fn holds_keep_their_place_and_destination_among_chords() {
+        let config: ClientConfig = toml::from_str(r#"
+            [window_keys]
+            prefix = "ctrl+a"
+            speech = ["f5", "shift+alt", "prefix+s"]
+            speech_master = "Alt"
+            focus_agent = ["prefix+2", "alt+2"]
+            navigate_open = "f5"
+        "#).expect("shortcuts");
+        let mut errors = Vec::new();
+        let keys = config.validate_window_keys(&mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(keys.modifier_speech(false), Some(SpeechDestination::Master));
+        assert_eq!(keys.modifier_speech(true), Some(SpeechDestination::Here));
+        assert_eq!(keys.window_label(WindowKey::Speech), "f5 / alt+shift / ctrl+a s");
+        assert_eq!(keys.window_label(WindowKey::Open), "f5");
+        assert_eq!(
+            keys.indexed_labels(IndexedAction::FocusAgent),
+            [(1, "ctrl+a 2 / alt+2".to_owned())]
+        );
+        assert!(Arc::ptr_eq(&keys.keybinds, &keys.shell().keybinds));
+    }
+
     #[test]
     fn window_defaults_and_overrides() {
         let mut config = ClientConfig::default();
         let mut errors = vec![];
         let keys = config.validate_window_keys(&mut errors);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(keys.indexed_labels(true).len(), 9);
-        assert_eq!(keys.indexed_labels(true)[1].0, 1);
-        assert_eq!(keys.modifier_speech(false), Some(false));
-        assert_eq!(keys.modifier_speech(true), Some(true));
-        assert_eq!(keys.window_label("master_previous"), "ctrl+up");
-        assert_eq!(keys.window_label("master_next"), "ctrl+down");
-        assert_eq!(keys.window_label("master_start"), "ctrl+home");
-        assert_eq!(keys.window_label("master_end"), "ctrl+end");
-        for (name, default) in DEFAULTS {
-            assert!(crate::DEFAULT_CLIENT_CONFIG.contains(&format!("# {name} = \"{default}\"\n")));
-        }
+        assert_eq!(keys.prefix, None);
+        assert_eq!(keys.indexed_labels(IndexedAction::SwitchWorkspace).len(), 9);
+        assert_eq!(keys.indexed_labels(IndexedAction::SwitchWorkspace)[1].0, 1);
+        assert_eq!(keys.modifier_speech(false), Some(SpeechDestination::Here));
+        assert_eq!(keys.modifier_speech(true), Some(SpeechDestination::Master));
+        assert_eq!(keys.window_label(WindowKey::MasterPrevious), "ctrl+up");
+        assert_eq!(keys.window_label(WindowKey::MasterNext), "ctrl+down");
+        assert_eq!(keys.window_label(WindowKey::MasterStart), "ctrl+home");
+        assert_eq!(keys.window_label(WindowKey::MasterEnd), "ctrl+end");
         config
             .window_keys
             .insert("prefix".into(), BindingConfig::one("ctrl+a"));
@@ -305,9 +464,9 @@ mod tests {
             .insert("speech".into(), BindingConfig::empty());
         let keys = config.validate_window_keys(&mut errors);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(keys.window_label("master"), "ctrl+a m / f5");
-        assert_eq!(keys.window_label("master_previous"), "ctrl+a p");
-        assert_eq!(keys.window_label("master_end"), "");
+        assert_eq!(keys.window_label(WindowKey::Master), "ctrl+a m / f5");
+        assert_eq!(keys.window_label(WindowKey::MasterPrevious), "ctrl+a p");
+        assert_eq!(keys.window_label(WindowKey::MasterEnd), "");
         assert_eq!(keys.modifier_speech(false), None);
     }
     #[test]
@@ -315,7 +474,7 @@ mod tests {
         let mut config = ClientConfig::default();
         let mut errors = vec![];
         let defaults = config.validate_window_keys(&mut errors);
-        assert_eq!(defaults.window_label("reset_layout"), "ctrl+shift+l");
+        assert_eq!(defaults.window_label(WindowKey::ResetLayout), "ctrl+shift+l");
         for (name, chord) in [
             ("prefix", "ctrl+a"),
             ("reset_layout", "prefix+tab"),
@@ -327,8 +486,8 @@ mod tests {
         }
         let keys = config.validate_window_keys(&mut errors);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(keys.window_label("reset_layout"), "ctrl+a tab");
-        assert_eq!(keys.window_label("master"), "shift+insert");
+        assert_eq!(keys.window_label(WindowKey::ResetLayout), "ctrl+a tab");
+        assert_eq!(keys.window_label(WindowKey::Master), "shift+insert");
     }
 
     #[test]

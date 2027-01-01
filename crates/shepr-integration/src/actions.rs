@@ -1,11 +1,10 @@
 use std::ffi::OsStr;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 use shepr_agent::IntegrationTarget;
+use shepr_platform::{ExecutableStatus, classify_executable};
 
 use super::env::AgentIntegrationPaths;
-use super::registry::{agent_present, integration_status, managed_assets};
+use super::registry::{ManagedAsset, agent_present, integration_status, managed_assets};
 use super::targets::install;
 use super::types::{InstallError, InstallOutcome, IntegrationStatusKind};
 
@@ -68,7 +67,7 @@ fn install_if_present(
         );
         return Ok(None);
     }
-    if managed_assets(target).any(|asset| asset.contents.contains("command -v python3")) {
+    if managed_assets(target).any(ManagedAsset::is_python3_shell) {
         let python3_available =
             *python3_available.get_or_insert_with(python3_available_on_server_path);
         if !python3_available {
@@ -112,8 +111,7 @@ fn python3_available_on_path(path: Option<&OsStr>) -> bool {
         return false;
     };
     std::env::split_paths(path).any(|directory| {
-        fs::metadata(directory.join("python3"))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        classify_executable(&directory.join("python3")) == ExecutableStatus::Executable
     })
 }
 
@@ -137,11 +135,11 @@ mod tests {
     use super::python3_available_on_path;
 
     #[test]
-    fn a_status_parse_error_does_not_prevent_repairing_a_managed_kimi_block() {
+    fn invalid_kimi_block_cannot_be_safely_replaced() {
         use super::{install_if_present, install_target};
         use crate::env::AgentIntegrationPaths;
         use crate::registry::{integration_status, target_directory};
-        use crate::types::{InstallErrorKind, IntegrationStatusKind};
+        use crate::types::InstallErrorKind;
         use shepr_agent::IntegrationTarget;
 
         let _env = shepr_test_support::IsolatedEnv::new();
@@ -165,21 +163,9 @@ mod tests {
         assert!(!error.to_string().contains("private_sentinel"));
         assert!(error.to_string().contains(&config.display().to_string()));
 
-        let output = install_if_present(&paths, target, &mut Some(true))
-            .expect("install can remove and rebuild its own block")
-            .expect("repair performed");
-        assert!(!output.artifacts.is_empty());
-        assert!(
-            fs::read_to_string(config)
-                .expect("read config")
-                .starts_with("user = true\n")
-        );
-        assert_eq!(
-            integration_status(&paths, target)
-                .expect("repaired status")
-                .state,
-            IntegrationStatusKind::Current
-        );
+        let before = fs::read_to_string(&config).expect("read config");
+        install_if_present(&paths, target, &mut Some(true)).expect_err("unreadable block");
+        assert_eq!(fs::read_to_string(config).expect("unchanged"), before);
     }
 
     #[test]
@@ -190,7 +176,11 @@ mod tests {
         fs::create_dir_all(&bin).expect("test precondition");
         fs::create_dir_all(&empty).expect("test precondition");
         let python3 = bin.join("python3");
+        fs::create_dir(&python3).expect("directory candidate");
+        assert!(!python3_available_on_path(Some(bin.as_os_str())));
+        fs::remove_dir(&python3).expect("remove directory candidate");
         fs::write(&python3, "").expect("test precondition");
+        assert!(!python3_available_on_path(Some(bin.as_os_str())));
         fs::set_permissions(&python3, fs::Permissions::from_mode(0o755))
             .expect("test precondition");
 

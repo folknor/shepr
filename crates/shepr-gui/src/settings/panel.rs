@@ -203,19 +203,19 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.window_binding("meters", k) {
+        if self.window_binding(shepr_config::WindowKey::Meters, k) {
             if !held {
                 self.toggle_meters(cx);
             }
             return;
         }
-        if self.window_binding("reset_layout", k) {
+        if self.window_binding(shepr_config::WindowKey::ResetLayout, k) {
             if !held {
-                self.local_command("reset_layout", w, cx);
+                self.local_command(shepr_config::WindowKey::ResetLayout, w, cx);
             }
             return;
         }
-        if k.key == "escape" || self.window_binding("settings", k) {
+        if k.key == "escape" || self.window_binding(shepr_config::WindowKey::Settings, k) {
             if !held {
                 self.back(cx);
             }
@@ -646,7 +646,7 @@ impl Desktop {
             style,
             Icon::Close,
             "Done settings",
-            &self.shortcut_label("settings"),
+            &self.shortcut_label(shepr_config::WindowKey::Settings),
             false,
         )
         .on_click(cx.listener(|d, _, _, cx| d.close_settings(cx)));

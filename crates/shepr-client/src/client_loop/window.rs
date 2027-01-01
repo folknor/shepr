@@ -27,7 +27,7 @@ pub struct WindowUpdate {
 }
 
 struct Window {
-    bindings: std::sync::Arc<shepr_config::LiveKeybindConfig>,
+    bindings: std::sync::Arc<shepr_config::WindowBindings>,
     detached: bool,
     mouse_capture: bool,
     capture_active: bool,
@@ -136,12 +136,12 @@ impl WindowSession {
             })?;
         let mut shell_config = ClientShellConfig::from_validated_config(config);
         shell_config.native_window = true;
-        shell_config.set_window_bindings(config.window_keys.clone());
+        shell_config.set_window_bindings(config.window_keys.shell());
         prepared.supervisors.window_login = true;
         let mut state = prepared.state(
             shell_config,
             Window {
-                bindings: std::sync::Arc::new(config.window_keys.clone()),
+                bindings: std::sync::Arc::clone(&config.window_keys),
                 detached: false,
                 mouse_capture,
                 capture_active: mouse_capture,
@@ -163,7 +163,7 @@ impl WindowSession {
     }
 
     /// Share the validated launch bindings with the window shortcut handler.
-    pub fn bindings(&self) -> std::sync::Arc<shepr_config::LiveKeybindConfig> {
+    pub fn bindings(&self) -> std::sync::Arc<shepr_config::WindowBindings> {
         std::sync::Arc::clone(&self.0.state.host.bindings)
     }
 

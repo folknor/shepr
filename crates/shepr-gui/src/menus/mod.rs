@@ -7,16 +7,17 @@ use gpui::{
     Context, Div, FontWeight, Keystroke, MouseButton, ScrollHandle, div, prelude::*, px, rgb, rgba,
 };
 use shepr_client::WindowDestination;
+use shepr_config::{IndexedAction, WindowKey as W};
 use shepr_protocol::ClientKeyKind as Kind;
 
 use shepr_termio::input::KeybindAction;
 
 #[derive(Clone)]
 enum Run {
-    Local(&'static str),
+    Local(W),
     Shell(shepr_client::WindowCommand),
     Index(KeybindAction),
-    Transcript(&'static str),
+    Transcript(W),
     NewSession(Option<(String, usize)>),
     Navigation,
 }
@@ -25,7 +26,7 @@ impl Run {
     fn allowed_in_master(&self) -> bool {
         use crate::input::commands::{master_command, master_navigation};
         match self {
-            Self::Local(name) | Self::Transcript(name) => master_command(name),
+            Self::Local(name) | Self::Transcript(name) => master_command(*name),
             Self::Shell(command) => master_navigation(command.binding()),
             Self::Index(action) => master_navigation(*action),
             Self::Navigation => false,
@@ -40,7 +41,7 @@ struct Command {
     action: Run,
 }
 impl Command {
-    fn list(keys: &shepr_config::LiveKeybindConfig, session: Option<(String, usize)>) -> Vec<Self> {
+    fn list(keys: &shepr_config::WindowBindings, session: Option<(String, usize)>) -> Vec<Self> {
         let mut rows = crate::input::commands::LOCAL
             .iter()
             .map(|&(name, label, _)| Self {
@@ -67,12 +68,13 @@ impl Command {
                     action: Run::Shell(command),
                 }),
         );
-        for workspace in [true, false] {
-            for (i, keys) in keys.indexed_labels(workspace) {
-                let (verb, action) = if workspace {
-                    ("Switch to workspace", KeybindAction::SwitchWorkspace(i))
-                } else {
-                    ("Focus agent", KeybindAction::FocusAgent(i))
+        for indexed in [IndexedAction::SwitchWorkspace, IndexedAction::FocusAgent] {
+            for (i, keys) in keys.indexed_labels(indexed) {
+                let (verb, action) = match indexed {
+                    IndexedAction::SwitchWorkspace => {
+                        ("Switch to workspace", KeybindAction::SwitchWorkspace(i))
+                    }
+                    IndexedAction::FocusAgent => ("Focus agent", KeybindAction::FocusAgent(i)),
                 };
                 rows.push(Self {
                     label: format!("{verb} {}", i + 1),
@@ -82,10 +84,10 @@ impl Command {
             }
         }
         for (name, label) in [
-            ("navigate_back", "Navigation: back"),
-            ("navigate_up", "Navigation: up"),
-            ("navigate_down", "Navigation: down"),
-            ("navigate_open", "Navigation: open"),
+            (W::Back, "Navigation: back"),
+            (W::Up, "Navigation: up"),
+            (W::Down, "Navigation: down"),
+            (W::Open, "Navigation: open"),
         ] {
             let keys = keys.window_label(name);
             if !keys.is_empty() {
@@ -157,27 +159,73 @@ fn matches_query(label: &str, keys: &str, query: &str) -> bool {
         .all(|word| haystack.contains(word))
 }
 
+impl crate::Display {
+    fn command_destination(&self) -> Option<&WindowDestination> {
+        self.destination().filter(|d| self.nav.focused(d))
+    }
+}
+
+// Opening without focus retains only layout recovery. A later focus change
+// covers the whole list, including recovery. A queued click must pass the same
+// check. Compare identity once per pass, then use the live binding targets.
+#[derive(Clone, Copy)]
+enum CommandFocus<'a> {
+    Changed,
+    Recovery,
+    Focused(&'a WindowDestination),
+}
+
+impl Menus {
+    fn focus<'a>(&self, display: &'a crate::Display) -> CommandFocus<'a> {
+        if !self.open() {
+            return CommandFocus::Changed;
+        }
+        let current = display.command_destination();
+        if self.destination.as_ref() != current {
+            CommandFocus::Changed
+        } else if let Some(d) = current {
+            CommandFocus::Focused(d)
+        } else {
+            CommandFocus::Recovery
+        }
+    }
+}
+
+const COMMANDS_UNAVAILABLE: &str = "Commands unavailable. Press Esc to close.";
+
+impl CommandFocus<'_> {
+    fn disabled(self, action: &Run) -> Option<&'static str> {
+        match (self, action) {
+            (Self::Changed, _) => Some(COMMANDS_UNAVAILABLE),
+            (Self::Recovery, Run::Local(W::ResetLayout)) => None,
+            (Self::Recovery, _) => Some("Pane unavailable"),
+            (Self::Focused(d), Run::Shell(shell)) => d.disabled_reason(shell.binding()),
+            (Self::Focused(d), Run::Index(binding)) => d.disabled_reason(*binding),
+            (Self::Focused(_), _) => None,
+        }
+    }
+}
+
 impl Desktop {
-    fn disabled(&self, index: usize) -> Option<&'static str> {
-        let command = self.menus.commands.get(index)?;
+    fn disabled(&self, index: usize, focus: CommandFocus<'_>) -> Option<&'static str> {
+        let Some(command) = self.menus.commands.get(index) else {
+            return Some("Command unavailable");
+        };
+        if let Some(reason) = focus.disabled(&command.action) {
+            return Some(reason);
+        }
         if self.panes_covered() && !command.action.allowed_in_master() {
             return Some("Return to the workspace first");
         }
         match &command.action {
-            Run::Shell(shell) => self.display.destination()?.disabled_reason(shell.binding()),
-            // `None` enables a row, so a missing destination needs its own reason.
-            Run::Index(action) => self
-                .display
-                .destination()
-                .map_or(Some("Pane unavailable"), |d| d.disabled_reason(*action)),
-            Run::Local("copy_meters") if self.figures().is_none() => {
+            Run::Local(W::CopyMeters) if self.figures().is_none() => {
                 Some("Enable meters and wait for a sample")
             }
-            Run::Local("limits") if self.display.accounts.is_empty() => Some("No limits available"),
-            Run::Local("attention") if self.display.nav.next_blocked().is_none() => {
+            Run::Local(W::Limits) if self.display.accounts.is_empty() => Some("No limits available"),
+            Run::Local(W::Attention) if self.display.nav.next_blocked().is_none() => {
                 Some("No blocked agent")
             }
-            Run::Local("next_machine")
+            Run::Local(W::NextMachine)
                 if !self
                     .display
                     .nav
@@ -187,27 +235,21 @@ impl Desktop {
             {
                 Some("No other connected machine")
             }
-            Run::Local("commands") => Some("Commands is open"),
+            Run::Local(W::Commands) => Some("Commands is open"),
             Run::Transcript(_) if !self.master.open => Some("Open Master first"),
             Run::Navigation => Some("Available while navigating"),
             _ => None,
         }
     }
 
-    fn command_destination(&self) -> Option<&WindowDestination> {
-        self.display
-            .destination()
-            .filter(|d| self.display.nav.focused(d))
-    }
-
     pub(crate) fn open_commands(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(keys) = &self.display.nav.bindings {
             let keys = std::sync::Arc::clone(keys);
             self.close_settings(cx);
-            let destination = self.command_destination().cloned();
+            let destination = self.display.command_destination().cloned();
             let mut commands = Command::list(&keys, self.master.session_target());
             if destination.is_none() {
-                commands.retain(|c| matches!(&c.action, Run::Local("reset_layout")));
+                commands.retain(|c| CommandFocus::Recovery.disabled(&c.action).is_none());
             }
             self.menus = Menus {
                 commands,
@@ -222,10 +264,7 @@ impl Desktop {
     }
 
     fn run_command(&mut self, index: usize, window: &mut gpui::Window, cx: &mut Context<'_, Self>) {
-        if self.menus.destination.as_ref() != self.command_destination() {
-            return;
-        }
-        if self.disabled(index).is_some() {
+        if self.disabled(index, self.menus.focus(&self.display)).is_some() {
             return;
         }
         let menu = std::mem::take(&mut self.menus);
@@ -243,7 +282,7 @@ impl Desktop {
                     self.master.new_session(target);
                 }
                 Run::Navigation => {}
-                Run::Transcript(name) => self.master.navigate_transcript(name, cx),
+                Run::Transcript(name) => self.master.navigate_transcript(name.name(), cx),
                 Run::Local(name) => self.local_command(name, window, cx),
                 Run::Shell(command) => {
                     if command.binding() != KeybindAction::ToggleSidebar {
@@ -290,11 +329,12 @@ impl Desktop {
         if kind == Kind::Release {
             return true;
         }
+        let focus = self.menus.focus(&self.display);
         let matching: Vec<_> = self
             .menus
             .matching()
             .map(|(i, _, _)| i)
-            .filter(|i| self.disabled(*i).is_none())
+            .filter(|i| self.disabled(*i, focus).is_none())
             .collect();
         match k.key.as_str() {
             "escape" => self.menus = Menus::default(),
@@ -363,7 +403,8 @@ impl Desktop {
         }
         // A reconnect cannot redirect a query or turn the next key into
         // terminal input. Leave dismissal to the user.
-        if self.menus.open() && self.menus.destination.as_ref() != self.command_destination() {
+        let focus = self.menus.focus(&self.display);
+        if self.menus.open() && matches!(focus, CommandFocus::Changed) {
             return root.child(
                 div()
                     .absolute()
@@ -379,7 +420,7 @@ impl Desktop {
                             .bg(rgb(self.layout.style.chrome))
                             .font_family(self.settings.body())
                             .text_size(self.settings.ui(16.))
-                            .child("Commands unavailable. Press Esc to close."),
+                            .child(COMMANDS_UNAVAILABLE),
                     ),
             );
         }
@@ -569,7 +610,7 @@ impl Desktop {
                 .menus
                 .matching()
                 .enumerate()
-                .filter_map(|(row, (i, _, _))| self.disabled(i).is_none().then_some(row))
+                .filter_map(|(row, (i, _, _))| self.disabled(i, focus).is_none().then_some(row))
                 .collect();
             self.menus.selected = self.menus.selected.min(enabled.len().saturating_sub(1));
             let selected = enabled.get(self.menus.selected).copied();
@@ -588,7 +629,7 @@ impl Desktop {
             for (index, label, keys) in self.menus.matching() {
                 let item = row(index, label.into(), keys.into(), selected == Some(count))
                     .aria_label(label.to_owned());
-                list = list.child(if let Some(reason) = self.disabled(index) {
+                list = list.child(if let Some(reason) = self.disabled(index, focus) {
                     item.aria_disabled(true)
                         .opacity(0.38)
                         .tooltip(move |_, cx| {
@@ -770,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn master_only_allows_reviewed_commands() {
+    fn master_and_recovery_only_allow_reviewed_commands() {
         let root = std::path::Path::new("/nonexistent/shepr-test-config");
         let paths = shepr_paths::AppPaths::rooted_at(root, Some(root), None).expect("paths");
         let config = shepr_config::ValidatedClientConfig::validate(
@@ -814,6 +855,11 @@ mod tests {
                     | "previous workspace"
                     | "next workspace"
             ) || command.label.starts_with("Switch to workspace ");
+            assert!(CommandFocus::Changed.disabled(&command.action).is_some());
+            assert_eq!(
+                CommandFocus::Recovery.disabled(&command.action).is_none(),
+                command.label == "Restore default layout"
+            );
             assert_eq!(
                 command.action.allowed_in_master(),
                 expected,
@@ -822,8 +868,8 @@ mod tests {
             );
         }
         assert!(!Run::Index(KeybindAction::FocusAgent(0)).allowed_in_master());
-        assert!(!Run::Local("future").allowed_in_master());
-        assert!(!Run::Transcript("future").allowed_in_master());
+        assert!(!Run::Local(W::Detach).allowed_in_master());
+        assert!(!Run::Transcript(W::Detach).allowed_in_master());
     }
 
     #[test]

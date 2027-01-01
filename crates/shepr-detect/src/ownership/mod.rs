@@ -1,3 +1,4 @@
+use crate::Detection;
 use crate::limits::MAX_STALE_FULL_LIFECYCLE_HOOK_SESSIONS_PER_SOURCE;
 use std::time::{Instant, SystemTime};
 
@@ -181,9 +182,7 @@ pub enum CheckpointContext {
 /// Independent of terminal runtime, geometry and presentation metadata.
 pub struct AgentOwnership {
     detected_agent: Option<Agent>,
-    fallback_state: AgentState,
-    fallback_visible_blocker: bool,
-    fallback_observed_at: Option<Instant>,
+    fallback: Option<DatedDetection>,
     /// Orders detector events independently of hook activation, which only
     /// invalidates screen verdicts. A newer hook cannot supersede an exit.
     detector_observed_at: Option<Instant>,
@@ -192,7 +191,6 @@ pub struct AgentOwnership {
     restore_seed: Option<shepr_agent::resume::PersistedAgentSession>,
     persisted_agent_session: Option<shepr_agent::resume::PersistedAgentSession>,
     history: HookHistory,
-    state: AgentState,
     last_agent_state_change_seq: Option<shepr_agent::StateChangeSeq>,
     process_evidence: AgentProcessEvidence,
     checkpoint_candidate: Option<CheckpointCandidate>,
@@ -214,6 +212,7 @@ mod lifecycle;
 mod sessions;
 mod source;
 
+use detection::{DatedDetection, Observation};
 use source::*;
 
 #[cfg(test)]

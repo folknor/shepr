@@ -5,8 +5,9 @@
 //! worker hrafnar runs inside it), one JSON
 //! request line whose `id` is `<source>:<seq>`, the method and parameter
 //! names, the action vocabulary, the descriptor's source, and a
-//! bounded wait on the socket. Those facts live here and in the agent
-//! descriptor table, and nowhere else. An asset is its agent's decoder
+//! bounded wait on the socket. The registry selects the decoder and kit.
+//! The event table and agent descriptor supply the shared vocabulary.
+//! An asset is its agent's decoder
 //! (what the agent's own payload means) appended to a preamble generated for
 //! its language: `templates/hook_kit.py` under `templates/shell_hook.sh` for
 //! the shell hooks, `templates/plugin_kit.js` for the OpenCode and Kilo server
@@ -27,7 +28,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use shepr_agent::{IntegrationHookAction, IntegrationTarget};
+use crate::events::IntegrationHookAction;
+use crate::registry::{Kind, ShellHook};
+use shepr_agent::IntegrationTarget;
 use shepr_core::env::{ChildEnv, EnvVar, SHEPR_ENV_IN_PANE};
 
 use shepr_agent::resume::AgentSessionStartSource;
@@ -44,153 +47,22 @@ fn method_session() -> &'static str {
 
 const SOCKET_WAIT: Duration = crate::limits::HOOK_SOCKET_WAIT;
 
-/// The shell around a Python decoder: its gates and bookkeeping.
 #[derive(Clone, Copy)]
-struct ShellHook {
-    /// A file of agent-specific shell gates, run after the shared ones.
-    gate: Option<&'static str>,
-    /// Whether the shell stamps the report's seq when the hook starts.
-    early_seq: bool,
-    /// Whether exits print an empty JSON object, as the agent expects.
-    empty_object: bool,
-}
-
-/// Each kind keeps its own delivery policy, written by hand in its kit: the
-/// plugins try once, the extensions retry once in the same queue slot, and the
-/// TUI plugin retries while its selection is current. They differ because the
-/// agents' lifecycles do; one shared policy is not wanted.
-#[derive(Clone, Copy)]
-enum Kind {
-    Shell(ShellHook),
-    /// The OpenCode and Kilo server plugins: one attempt per report.
-    Plugin,
-    /// The OpenCode TUI plugin, which keeps its own selection transport.
-    Tui,
-    /// The OpenCode v2 loader entrypoint that re-exports the generated TUI plugin.
-    TuiEntrypoint,
-    /// The Pi and OMP extensions: a retry and a coalescing state queue.
-    Extension,
-}
-
 struct AssetSpec {
     target: IntegrationTarget,
-    /// The generated file, relative to `assets/`.
     asset: &'static str,
-    /// The agent's decoder, relative to `templates/decoders/`.
     decoder: &'static str,
     kind: Kind,
 }
 
-const fn shell(gate: Option<&'static str>, early_seq: bool, empty_object: bool) -> Kind {
-    Kind::Shell(ShellHook {
-        gate,
-        early_seq,
-        empty_object,
+fn specs() -> impl Iterator<Item = AssetSpec> {
+    crate::bundled_reporters().map(|(target, reporter)| AssetSpec {
+        target,
+        asset: reporter.asset,
+        decoder: reporter.decoder,
+        kind: reporter.kind,
     })
 }
-
-/// The asset list. It is also spelled in `lib.rs` (`include_str!` needs a
-/// literal path) and in the server's contract test lists; the tests here and
-/// the server's asset coverage check hold the copies in step, which is kept
-/// over a macro that would generate them.
-const SPECS: [AssetSpec; 16] = [
-    AssetSpec {
-        target: IntegrationTarget::AntigravityCli,
-        asset: "antigravity_cli/shepr-agent-state.sh",
-        decoder: "antigravity_cli.py",
-        kind: shell(None, false, true),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Claude,
-        asset: "claude/shepr-agent-state.sh",
-        decoder: "claude.py",
-        kind: shell(Some("claude.gate.sh"), false, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Codex,
-        asset: "codex/shepr-agent-state.sh",
-        decoder: "codex.py",
-        kind: shell(None, true, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Copilot,
-        asset: "copilot/shepr-agent-state.sh",
-        decoder: "copilot.py",
-        kind: shell(None, false, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Cursor,
-        asset: "cursor/shepr-agent-state.sh",
-        decoder: "cursor.py",
-        kind: shell(None, false, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Devin,
-        asset: "devin/shepr-agent-state.sh",
-        decoder: "devin.py",
-        kind: shell(None, false, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Droid,
-        asset: "droid/shepr-agent-state.sh",
-        decoder: "droid.py",
-        kind: shell(None, false, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Grok,
-        asset: "grok/shepr-agent-state.sh",
-        decoder: "grok.py",
-        kind: shell(None, false, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Kimi,
-        asset: "kimi/shepr-agent-state.sh",
-        decoder: "kimi.py",
-        kind: shell(None, true, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Mastracode,
-        asset: "mastracode/shepr-agent-state.sh",
-        decoder: "mastracode.py",
-        kind: shell(None, true, false),
-    },
-    AssetSpec {
-        target: IntegrationTarget::Kilo,
-        asset: "kilo/shepr-agent-state.js",
-        decoder: "kilo.js",
-        kind: Kind::Plugin,
-    },
-    AssetSpec {
-        target: IntegrationTarget::Opencode,
-        asset: "opencode/shepr-agent-state.js",
-        decoder: "opencode.js",
-        kind: Kind::Plugin,
-    },
-    AssetSpec {
-        target: IntegrationTarget::Opencode,
-        asset: "opencode/shepr-tui-session.js",
-        decoder: "opencode_tui.js",
-        kind: Kind::Tui,
-    },
-    AssetSpec {
-        target: IntegrationTarget::Pi,
-        asset: "pi/shepr-agent-state.ts",
-        decoder: "pi.ts",
-        kind: Kind::Extension,
-    },
-    AssetSpec {
-        target: IntegrationTarget::Omp,
-        asset: "omp/shepr-agent-state.ts",
-        decoder: "omp.ts",
-        kind: Kind::Extension,
-    },
-    AssetSpec {
-        target: IntegrationTarget::Opencode,
-        asset: "opencode/tui.js",
-        decoder: "opencode_tui_entry.js",
-        kind: Kind::TuiEntrypoint,
-    },
-];
 
 /// The hook-reportable states, in the order the assets list them.
 const STATES: [IntegrationHookAction; 3] = [
@@ -258,12 +130,12 @@ fn py_tuple(items: &[&str]) -> String {
 /// The events of each action, and every event once.
 type EventTables = (Vec<(&'static str, Vec<&'static str>)>, Vec<&'static str>);
 
-/// The hook events the descriptor registers for `target`, per action in the
+/// The hook events the installer registers for `target`, per action in the
 /// order each action first appears, and every event once.
 fn event_tables(target: IntegrationTarget) -> EventTables {
     let mut by_action: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
     let mut all: Vec<&'static str> = Vec::new();
-    for hook in target.hook_events() {
+    for hook in crate::events::hook_events(target) {
         if !all.contains(&hook.event) {
             all.push(hook.event);
         }
@@ -441,24 +313,24 @@ fn render_shell(spec: &AssetSpec, hook: ShellHook) -> String {
 
 fn render(spec: &AssetSpec) -> String {
     let text = match spec.kind {
-        Kind::Shell(hook) => render_shell(spec, hook),
-        Kind::Plugin => format!(
+        Kind::Python3Shell { hook } => render_shell(spec, hook),
+        Kind::Plugin(_) => format!(
             "{}\n{}{}{}",
             js_header(),
             fill(&template("plugin_kit.js"), &common_facts(spec)),
             template("opencode_family.js"),
             fill(&decoder(spec.decoder), &common_facts(spec))
         ),
-        Kind::Tui => format!(
+        Kind::Tui(_) => format!(
             "{}\n{}{}",
             js_header(),
             fill(&template("tui_kit.js"), &common_facts(spec)),
             fill(&decoder(spec.decoder), &common_facts(spec))
         ),
-        Kind::TuiEntrypoint => {
+        Kind::TuiEntrypoint(_) => {
             format!("{}\n{}", js_header(), decoder(spec.decoder))
         }
-        Kind::Extension => format!(
+        Kind::Extension(_) => format!(
             "{}{}{}",
             js_header(),
             fill(&template("extension_kit.ts"), &common_facts(spec)),
@@ -476,10 +348,10 @@ fn render(spec: &AssetSpec) -> String {
 
 #[test]
 fn bundled_assets_are_current() {
-    for spec in &SPECS {
+    for spec in specs() {
         let path = assets_dir().join(spec.asset);
         assert!(
-            read(&path) == render(spec),
+            read(&path) == render(&spec),
             "{} is stale: regenerate it with `python3 scripts/regenerate_bundled_assets.py`",
             spec.asset
         );
@@ -488,11 +360,10 @@ fn bundled_assets_are_current() {
 
 #[test]
 fn opencode_v2_tui_entrypoint_is_managed_generated_asset() {
-    let spec = SPECS
-        .iter()
-        .find(|spec| spec.asset == "opencode/tui.js")
+    let spec = specs()
+        .find(|spec| matches!(spec.kind, Kind::TuiEntrypoint(_)))
         .expect("the v2 TUI entrypoint has a spec");
-    let asset = render(spec);
+    let asset = render(&spec);
     assert!(asset.contains(
         "// managed by shepr; release servers repair missing or outdated integrations at startup."
     ));
@@ -504,9 +375,8 @@ fn opencode_v2_tui_entrypoint_is_managed_generated_asset() {
 #[test]
 #[ignore = "emits asset JSON for scripts/regenerate_bundled_assets.py"]
 fn emit_bundled_assets() {
-    let assets: std::collections::BTreeMap<&str, String> = SPECS
-        .iter()
-        .map(|spec| (spec.asset, render(spec)))
+    let assets: std::collections::BTreeMap<&str, String> = specs()
+        .map(|spec| (spec.asset, render(&spec)))
         .collect();
     println!(
         "SHEPR_BUNDLED_ASSETS={}",
@@ -517,7 +387,7 @@ fn emit_bundled_assets() {
 #[test]
 fn every_asset_with_a_decoder_is_generated() {
     // Every shipped asset is generated; test files are the only non-assets.
-    let generated: Vec<&str> = SPECS.iter().map(|spec| spec.asset).collect();
+    let generated: Vec<&str> = specs().map(|spec| spec.asset).collect();
     let mut files = Vec::new();
     super::tests::collect_asset_files(&assets_dir(), &mut files);
     for file in files {
@@ -603,7 +473,7 @@ fn hook_assets_share_one_envelope() {
     let numeric_delay = regex::Regex::new(
         r"Date\.now\(\)\s*\+\s*[0-9]|AbortSignal\.timeout\(\s*[0-9]|(?:setTimeout|setInterval)\([^;]*,\s*[0-9][0-9_]*\s*\)",
     ).expect("test precondition");
-    for spec in &SPECS {
+    for spec in specs() {
         let name = format!("decoders/{}", spec.decoder);
         let text = decoder(spec.decoder);
         assert!(
@@ -651,11 +521,11 @@ fn hook_assets_share_one_envelope() {
 
     let id = regex::Regex::new(r#""id": f"\{SOURCE\}:\{report_seq\}"|id: `\$\{(?:SOURCE|source)\}:\$\{seq\}`|id: `\$\{SOURCE\}:\$\{state === undefined \? seedSeq\(\) : seq\}`"#)
         .expect("test precondition");
-    for spec in &SPECS {
-        if matches!(spec.kind, Kind::TuiEntrypoint) {
+    for spec in specs() {
+        if matches!(spec.kind, Kind::TuiEntrypoint(_)) {
             continue;
         }
-        let text = render(spec);
+        let text = render(&spec);
         let name = spec.asset;
         assert!(
             id.is_match(&text),
@@ -666,11 +536,11 @@ fn hook_assets_share_one_envelope() {
             "{name} does not report its descriptor source"
         );
         let wait = match spec.kind {
-            Kind::Shell(_) => format!("SOCKET_WAIT_SECONDS = {}\n", SOCKET_WAIT.as_secs_f64()),
-            Kind::Plugin | Kind::Tui | Kind::Extension => {
+            Kind::Python3Shell { .. } => format!("SOCKET_WAIT_SECONDS = {}\n", SOCKET_WAIT.as_secs_f64()),
+            Kind::Plugin(_) | Kind::Tui(_) | Kind::Extension(_) => {
                 format!("SOCKET_WAIT_MS = {};\n", SOCKET_WAIT.as_millis())
             }
-            Kind::TuiEntrypoint => unreachable!("TUI entrypoints do not report"),
+            Kind::TuiEntrypoint(_) => unreachable!("TUI entrypoints do not report"),
         };
         assert!(
             text.contains(&wait),
@@ -686,25 +556,24 @@ fn hook_assets_share_one_envelope() {
     }
 }
 
-/// A shell hook only acts on the actions and events the descriptor registers.
+/// A shell hook only acts on the actions and events the installer registers.
 #[test]
 fn shell_hook_gates_follow_the_descriptor_events() {
     let spec = |target| {
-        SPECS
-            .iter()
+        specs()
             .find(|spec| spec.target == target)
             .expect("target has a bundled hook")
     };
-    let codex = render(spec(IntegrationTarget::Codex));
+    let codex = render(&spec(IntegrationTarget::Codex));
     assert!(codex.contains("case \"$action\" in\n  session|working|idle) ;;"));
     assert!(codex.contains(
         "EVENTS_BY_ACTION = {\"session\": (\"SessionStart\",), \"working\": (\"UserPromptSubmit\",), \"idle\": (\"Stop\", \"Interrupt\")}"
     ));
-    let devin = render(spec(IntegrationTarget::Devin));
+    let devin = render(&spec(IntegrationTarget::Devin));
     assert!(devin.contains("EVENTS = (\"SessionStart\", \"UserPromptSubmit\")"));
-    // Copilot's descriptor registers an event with no action, so its hook has
+    // Copilot registers an event with no action, so its hook has
     // no action argument to gate on.
-    let copilot = render(spec(IntegrationTarget::Copilot));
+    let copilot = render(&spec(IntegrationTarget::Copilot));
     assert!(!copilot.contains("case \"$action\""));
     assert!(copilot.contains("EVENTS_BY_ACTION = {}"));
 }

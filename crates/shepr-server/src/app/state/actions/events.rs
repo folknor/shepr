@@ -147,19 +147,12 @@ impl AppState {
                 pane_id,
                 agent,
                 detection,
-                process_exited,
                 observed_at,
             } => self.update_terminal_state(pane_id, |terminal| {
                 Some(
                     terminal
                         .ownership_mut()
-                        .set_detected_state_with_screen_signals_at(
-                            agent,
-                            detection.state(),
-                            detection.visible_blocker(),
-                            process_exited,
-                            observed_at,
-                        ),
+                        .observe_screen_at(agent, detection, observed_at),
                 )
             }),
             StateEvent::HookStateReported {

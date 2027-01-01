@@ -217,7 +217,7 @@ async function step(spec) {
                     if (bytes.join() !== "4,3,2,1,1,0,0,0,0,128,255,127") throw Error("Bad PCM tail");
                 }, Array.from(messages[1]));
             }
-            return page.evaluate(async () => {
+            return page.evaluate(async cases => {
                 const build = new URL(document.querySelector("script[type=module]").src).search;
                 const {microphone} = await import("/audio.js" + build);
                 const cancel = document.getElementById("cancel");
@@ -279,6 +279,24 @@ async function step(spec) {
                         voice.correct({op:"pane-names", id, text:"late"});
                         if (deliveries || voice.busy()) throw Error("Cancelled recording delivered");
                     }
+                    for (const [text, decision] of cases) {
+                        for (const corrected of [false, true]) {
+                            let result;
+                            const finish = (...args) => { result = args; };
+                            const record = () => voice.record(document.getElementById("record"),
+                                () => "master", finish, () => corrected);
+                            await record();
+                            const id = request.id;
+                            await port.onmessage({data:new Int16Array(800)});
+                            await record();
+                            await port.onmessage({data:null});
+                            voice.receive({type:"final", id, text, decision});
+                            if (corrected) voice.correct({op:"names", id, text:"yes"});
+                            if (!result || result[0] !== (corrected ? "yes" : text) ||
+                                result[1] !== text || result[2] !== decision)
+                                throw Error("Correction changed a decision");
+                        }
+                    }
                 } finally {
                     button.remove();
                     cancel.onclick = previous;
@@ -331,7 +349,7 @@ async function step(spec) {
                     !cards[1].textContent.includes("Delivery unknown") ||
                     ![...cards].every(card => card.textContent.includes("spoken words")))
                     throw Error("Lost pane transcript or delivery status");
-            });
+            }, arg ? JSON.parse(arg) : []);
         }
         case "build-binding":
             return page.evaluate(async () => {
@@ -415,6 +433,25 @@ async function step(spec) {
                         request = msg;
                         return true;
                     }, noop, noop, noop, noop);
+                    client.show();
+                    client.receive({op:"list", machines:[
+                        {label:"old", status:"Different build", panes:[]},
+                        {label:"unknown", panes:[]},
+                        {label:"desk", boot:"boot", panes:[
+                            {id:"opaque", workspace:"work", state:{label:"Waiting", kind:"blocked", blocked:true}},
+                            {id:"other", workspace:"other", state:{label:"blocked", kind:"future", blocked:false}}
+                        ]}
+                    ]});
+                    if (!root.textContent.includes("Different build") || !root.textContent.includes("Unavailable"))
+                        throw Error("Missing machine status");
+                    const filter = root.querySelector(".fleet-filter");
+                    filter.click();
+                    if (root.querySelectorAll(".fleet-row").length !== 1 ||
+                        root.querySelector(".fleet-badge.blocked")?.textContent !== "Waiting" ||
+                        root.querySelector(".fleet-row b")?.textContent !== "work")
+                        throw Error("Fleet filter depends on display text");
+                    filter.click();
+                    client.hide();
                     client.receive({op:"list", machines:[host]});
                     const open = () => client.open("HOST", "w2:p1", 1, () => true, () => true, client.connections()("HOST"));
                     const first = open();
@@ -571,6 +608,53 @@ async function step(spec) {
             });
         case "reject-now":
             return page.evaluate(() => window.rejectPaste());
+        case "master-errors":
+            await page.waitForFunction(() => !document.getElementById("send").disabled);
+            return page.evaluate(async () => {
+                const status = document.getElementById("status");
+                const html = await (await fetch("/")).text();
+                const startup = new DOMParser().parseFromString(html, "text/html").getElementById("status");
+                const host = status.dataset.host;
+                if (!host || host.includes("__") || !startup.textContent.includes(host) ||
+                    !status.textContent.includes(host)) throw Error("Wrong Master host");
+                const original = WebSocket.prototype.send;
+                const send = document.getElementById("send");
+                const warning = document.getElementById("warning");
+                try {
+                    for (const [type, expected] of [
+                        ["offline", "Nothing sent"], ["busy", "Master busy"],
+                        ["invalid", "Invalid request"], ["error", "Proposal expired"],
+                        ["unknown", "Delivery unknown"]
+                    ]) {
+                        WebSocket.prototype.send = function(data) {
+                            const msg = JSON.parse(data);
+                            if (msg.op !== "say") return original.call(this, data);
+                            queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", {
+                                data:JSON.stringify({type, op:msg.op, serial:msg.serial,
+                                    error:type === "error" ? "Proposal expired" : undefined})
+                            })));
+                        };
+                        send.click();
+                        await Promise.resolve();
+                        const banner = type === "unknown" ? document.getElementById("uncertain") : warning;
+                        if (banner.hidden || !banner.textContent.includes(expected))
+                            throw Error("Missing warning for " + type);
+                        if (type === "unknown") {
+                            if (!send.disabled) throw Error("Unknown delivery released the draft");
+                            break;
+                        }
+                        if (type === "offline" && !status.textContent.includes(host))
+                            throw Error("Missing offline host");
+                        const end = performance.now() + 5000;
+                        while (send.disabled && performance.now() < end)
+                            await new Promise(resolve => setTimeout(resolve, 25));
+                        if (send.disabled || banner.hidden || !banner.textContent.includes(expected))
+                            throw Error("Poll lost warning for " + type);
+                    }
+                } finally {
+                    WebSocket.prototype.send = original;
+                }
+            });
         case "read-race":
             await page.waitForFunction(() => !document.getElementById("send").disabled);
             await page.evaluate(mode => {

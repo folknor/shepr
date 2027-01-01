@@ -145,27 +145,72 @@ fn request(
     )
     .map(|r| r.result)
 }
-// Both presentations share Markdown semantics, copy text and action wording.
-// Only the publish approval needs a distinct speech policy.
+
+// The phone requires a tap for Publish. Every new action needs an explicit
+// choice here, independent of which actions currently request approval.
+fn voice_allowed(action: &Action) -> bool {
+    match action {
+        Action::Publish { .. } => false,
+        Action::Bz { .. }
+        | Action::Deployment { .. }
+        | Action::Layout { .. }
+        | Action::List { .. }
+        | Action::Show { .. }
+        | Action::Project { .. }
+        | Action::Read { .. }
+        | Action::Wait { .. }
+        | Action::Start { .. }
+        | Action::Prompt { .. } => true,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Report<'a> {
+    summary: String,
+    submission: Option<&'a str>,
+    detail: String,
+}
+
+impl<'a> Report<'a> {
+    // Drive tools have different shapes. Only text fields make a heading.
+    // The open ticket still comes exclusively from MasterPane::pair.
+    fn new(output: &'a Value) -> Self {
+        let field = |key: &str| output[key].as_str().filter(|s| !s.trim().is_empty());
+        let mut summary = ["machine", "pane_id", "outcome", "error"]
+            .into_iter()
+            .filter_map(field)
+            .collect::<Vec<_>>()
+            .join(" / ");
+        if summary.is_empty() {
+            summary.push_str("View report");
+        }
+        Self {
+            summary,
+            submission: field("submission"),
+            detail: format!("{:#}", Event::without_offer(output)),
+        }
+    }
+}
+
 fn render(events: &[Event]) -> Vec<Value> {
-    events
-        .iter()
-        .map(|event| match event {
+    events.iter().map(|event| {
+        let mut card = match event {
             Event::Answer { text } => json!({"kind":"answer","document":shepr_chat::render(text)}),
             Event::Running { action } | Event::Approval { action } => {
                 let (description, task) = action.description();
+                let approval = matches!(event, Event::Approval { .. });
                 json!({
-                    "kind":if matches!(event, Event::Running { .. }) { "running" } else { "approval" },
-                    "publish":matches!(action, Action::Publish { .. }),
+                    "kind":if approval { "approval" } else { "running" },
+                    "voice":approval && voice_allowed(action),
                     "description":description, "task":task
                 })
             }
-            Event::Report { output, .. } => {
-                json!({"kind":"report","output":Event::without_offer(output)})
-            }
+            Event::Report { output, .. } => json!({"kind":"report","report":Report::new(output)}),
             _ => json!(event),
-        })
-        .collect()
+        };
+        card["title"] = json!(event.title());
+        card
+    }).collect()
 }
 
 fn poll(
@@ -252,9 +297,9 @@ pub(crate) fn handle(
 }
 
 fn dispatch(follow: &mut Follow, api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
-    let offline = || json!({"type":"offline","error":"Master unavailable on speilegg. Check the server and build."});
+    let offline = || json!({"type":"offline"});
     let Ok(input) = serde_json::from_value::<Input>(msg) else {
-        return json!({"type":"error","error":"Invalid request"});
+        return json!({"type":"invalid"});
     };
     let boot = match api.ping() {
         Ok(s) if s.build_id.is_this_build() && !s.starting && !s.stopping => s.boot_id,
@@ -320,15 +365,87 @@ fn dispatch(follow: &mut Follow, api: &ApiClient, msg: Value, accounts: Vec<Acco
         {
             json!({"type":"error","error":r.error.message})
         }
-        _ => {
-            json!({"type":"error","unknown":true,"error":"Delivery unknown. Check the transcript before sending anything else."})
-        }
+        _ => json!({"type":"unknown"}),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_headings_and_report_evidence() {
+        let action = Action::List { show: false, machine: None };
+        let text = String::new();
+        let events = [
+            (Event::Owner { text: text.clone() }, "You"),
+            (Event::Held { text: text.clone() }, "Waiting for a session choice"),
+            (Event::Answer { text: text.clone() }, "Master"),
+            (Event::Approval { action: action.clone() }, "Approval requested"),
+            (Event::Running { action }, "Running"),
+            (Event::Advisory { text: text.clone() }, "Notice"),
+            (Event::Notice { text: text.clone() }, "Notice"),
+            (Event::DeployResult { text: text.clone() }, "Deploy"),
+            (Event::Fault { message: text }, "Error"),
+            (Event::Continued, "Session continued"),
+            (Event::NewSession, "New session"),
+            (Event::Compacted, "Context compacted"),
+            (Event::Recovered, "Session recovered"),
+            (Event::Denied, "Denied"),
+            (Event::Report { output: Value::Null, started: None }, "Result"),
+        ];
+        for (event, title) in events {
+            assert_eq!(render(&[event])[0]["title"], title);
+        }
+        let output = json!({
+            "machine":"desk", "pane_id":7, "outcome":"unknown", "error":"late",
+            "submission":"s", "offer":"private", "extra":[1]
+        });
+        let report = Report::new(&output);
+        assert_eq!(report.summary, "desk / unknown / late");
+        assert_eq!(report.submission, Some("s"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&report.detail).expect("details"),
+            Event::without_offer(&output)
+        );
+        assert_eq!(Report::new(&json!({"error":true})).summary, "View report");
+    }
+
+    #[test]
+    fn only_explicitly_voice_enabled_proposals_can_be_spoken() {
+        use shepr_api::schema::master::{BzTool, DeployOperation, LayoutTool};
+        let pane_id = "w2:p1".parse().expect("pane");
+        for action in [
+            Action::Bz { tool: BzTool::Projects {} },
+            Action::Deployment {
+                operation: DeployOperation::Preview, project: "p".into(), target: "t".into(),
+            },
+            Action::Layout { tool: LayoutTool::Status },
+            Action::List { show: false, machine: None },
+            Action::Show { machine: "desk".into(), pane_id },
+            Action::Project { machine: "desk".into(), project: "p".into() },
+            Action::Read { machine: "desk".into(), pane_id },
+            Action::Wait { machine: "desk".into(), pane_id, submission: "s".into() },
+            Action::Start {
+                profile: None, resolved: None, show: false, agent: Default::default(),
+                machine: "desk".into(), project: "p".into(), text: "task".into(),
+            },
+            Action::Prompt {
+                agent: None, directory: "dir".into(), machine: "desk".into(),
+                pane_id, offer: String::new(), text: "task".into(),
+            },
+            Action::Publish {
+                project: "p".into(), target: "t".into(), sha: "sha".into(),
+                tree: "tree".into(), steps: "steps".into(), binding: 1,
+            },
+        ] {
+            let allowed = !matches!(action, Action::Publish { .. });
+            let cards = render(&[Event::Approval { action: action.clone() }, Event::Running { action }]);
+            assert_eq!(cards[0]["voice"], allowed);
+            assert_eq!(cards[1]["voice"], false);
+        }
+    }
+
     #[test]
     fn a_split_report_needs_the_senders_unbroken_turn() {
         let first = [

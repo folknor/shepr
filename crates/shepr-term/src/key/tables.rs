@@ -215,7 +215,7 @@ pub fn control_char(byte: u32) -> Option<char> {
 mod tests {
     use super::*;
     use crate::KittyKeyboardFlags;
-    use crate::key::{KeyboardProtocol, TerminalKey, encode_terminal_key};
+    use crate::key::{KeyEncodeModes, KeyEncoding, TerminalKey, encode_terminal_key};
 
     #[test]
     fn modifier_bits_roundtrip_and_xterm_filters_extended_bits() {
@@ -247,13 +247,18 @@ mod tests {
     fn unsupported_encoder_keys_stay_unsupported() {
         for code in [KeyCode::F(13), KeyCode::CapsLock] {
             assert!(functional_key(code).is_none());
-            assert!(
-                encode_terminal_key(
-                    TerminalKey::new(code, KeyModifiers::empty()),
-                    KeyboardProtocol::from_flags(KittyKeyboardFlags::REPORT_ALL_KEYS)
-                )
-                .is_empty()
-            );
+            for kitty_flags in [KittyKeyboardFlags::NONE, KittyKeyboardFlags::REPORT_ALL_KEYS] {
+                let modes = KeyEncodeModes {
+                    kitty_flags,
+                    ..KeyEncodeModes::default()
+                };
+                for modifiers in [KeyModifiers::empty(), KeyModifiers::ALT] {
+                    assert_eq!(
+                        encode_terminal_key(TerminalKey::new(code, modifiers), modes),
+                        KeyEncoding::Unsupported,
+                    );
+                }
+            }
         }
         assert!(modified_key("1", '~').is_none());
         assert!(modified_key("7", '~').is_none());

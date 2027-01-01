@@ -1,0 +1,13 @@
+[
+  ["Yes", true],
+  [" JA! ", true],
+  ["\u0085ja.,!", true],
+  ["No", false],
+  ["Nei.", false],
+  ["\ufeffyes", null],
+  ["yes?", null],
+  ["yes, then publish", null],
+  ["project yes", null],
+  ["ja og nei", null],
+  ["maybe", null]
+]

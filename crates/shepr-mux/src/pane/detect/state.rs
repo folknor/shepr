@@ -17,6 +17,7 @@ use crate::limits::{
     PROCESS_RECHECK_ACTIVE_AGENT, PROCESS_RECHECK_NO_AGENT, PROCESS_RECHECK_TRANSIENT,
     TRANSIENT_COLOR_RECHECK_WINDOW,
 };
+use crate::pane::DetectionSeq;
 use crate::pane::agent_detection::PendingIdleConfirmation;
 use crate::pane::launch::LaunchKind;
 use crate::pane::owner::ProbeResult;
@@ -55,7 +56,7 @@ impl ResumeDetectionIdentity {
 pub(in crate::pane) struct TickContext {
     pub(super) now: Instant,
     pub(super) foreground_group: Option<Pgid>,
-    pub(super) content_seq: u64,
+    pub(super) content_seq: Option<DetectionSeq>,
     pub(super) lifecycle_authority_active: bool,
     pub(super) theme_restore_candidate: bool,
     /// Set by the schedule decision.
@@ -68,7 +69,7 @@ impl TickContext {
     pub(in crate::pane) fn new(
         now: Instant,
         foreground_group: Option<Pgid>,
-        content_seq: u64,
+        content_seq: Option<DetectionSeq>,
         lifecycle_authority_active: bool,
         theme_restore_candidate: bool,
     ) -> Self {
@@ -219,7 +220,7 @@ pub(in crate::pane) struct DetectorState {
     pub(super) scheduler: ProcessProbeScheduler,
     pub(super) transient_color_recheck_until: Option<Instant>,
 
-    pub(super) last_screen_scan_detection_content_seq: Option<u64>,
+    pub(super) last_screen_scan_detection_content_seq: Option<DetectionSeq>,
     pub(super) last_screen_detection: Option<ScreenDetectionCacheEntry>,
     pub(super) agent_startup_grace_until: Option<Instant>,
     pub(super) pending_idle: PendingIdleConfirmation,
@@ -360,7 +361,13 @@ mod tests {
     }
 
     fn tick(now: Instant) -> TickContext {
-        TickContext::new(now, Some(pgid(25)), 1, false, false)
+        TickContext::new(
+            now,
+            Some(pgid(25)),
+            Some(DetectionSeq::for_test(1)),
+            false,
+            false,
+        )
     }
 
     fn probe(now: Instant, agent: Option<Agent>) -> ProbeResult {
@@ -490,7 +497,7 @@ mod tests {
         assert!(cached.state_changed.is_none());
         let mut authority = tick(ready + Duration::from_millis(2));
         authority.lifecycle_authority_active = true;
-        authority.content_seq = 2;
+        authority.content_seq = Some(DetectionSeq::for_test(2));
         let authoritative = done(detector.begin(authority));
         assert!(authoritative.state_changed.is_none());
     }
@@ -501,7 +508,7 @@ mod tests {
         let mut detector = DetectorState::new(now, LaunchKind::Fresh);
         detector.agent = Some(Agent::Claude);
         detector.last_published = Some(Detection::Working);
-        detector.last_screen_scan_detection_content_seq = Some(1);
+        detector.last_screen_scan_detection_content_seq = Some(DetectionSeq::for_test(1));
         detector.scheduler.probe_started(now);
         detector.scheduler.last_foreground_group = Some(pgid(25));
 

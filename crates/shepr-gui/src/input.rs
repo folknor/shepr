@@ -11,6 +11,7 @@ use gpui::{
 pub(crate) use owner::Owner;
 use owner::TextTarget;
 use shepr_client::{WindowAction, WindowInput};
+use shepr_config::WindowKey as W;
 use shepr_protocol::{
     ClientKeyCode as Code, ClientKeyKind as Kind, ClientMouseButton as Button,
     ClientMouseKind as Mouse, WireModifiers as Mods,
@@ -98,7 +99,7 @@ fn button(b: MouseButton) -> Option<Button> {
 }
 
 impl Desktop {
-    pub(crate) fn shortcut_label(&self, action: &str) -> String {
+    pub(crate) fn shortcut_label(&self, action: W) -> String {
         self.display
             .nav
             .bindings
@@ -107,7 +108,7 @@ impl Desktop {
     }
 
     pub(crate) fn speech_hint(&self) -> Option<String> {
-        for (action, verb) in [("speech", "Hold"), ("toggle_speech", "Tap")] {
+        for (action, verb) in [(W::Speech, "Hold"), (W::ToggleSpeech, "Tap")] {
             let label = self.shortcut_label(action);
             if let Some(key) = label.split(" / ").find(|key| !key.is_empty()) {
                 let mut initial = true;
@@ -145,12 +146,12 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn window_binding(&self, action: &str, k: &Keystroke) -> bool {
+    pub(crate) fn window_binding(&self, action: W, k: &Keystroke) -> bool {
         self.display
             .nav
             .bindings
             .as_ref()
-            .and_then(|keys| keys.window.get(action))
+            .map(|keys| keys.binding(action))
             .is_some_and(|binding| {
                 key(k, Kind::Press).is_some_and(|key| {
                     if self.prefix {
@@ -170,11 +171,11 @@ impl Desktop {
         cx: &mut Context<'_, Self>,
     ) {
         let m = modifiers(k.modifiers);
-        let usage = self.window_binding("limits", k);
-        if self.window_binding("reset_layout", k) {
+        let usage = self.window_binding(W::Limits, k);
+        if self.window_binding(W::ResetLayout, k) {
             if kind == Kind::Press {
                 self.prefix = false;
-                self.local_command("reset_layout", window, cx);
+                self.local_command(W::ResetLayout, window, cx);
             }
             cx.stop_propagation();
             return;
@@ -217,7 +218,8 @@ impl Desktop {
             .nav
             .bindings
             .as_ref()
-            .is_some_and(|keys| key(k, kind).is_some_and(|k| keys.prefix.matches(&k)));
+            .and_then(|keys| keys.prefix)
+            .is_some_and(|prefix| key(k, kind).is_some_and(|k| prefix.matches(&k)));
         if prefix && (master || terminal || self.display.destination().is_none()) {
             if kind == Kind::Press {
                 if self.prefix
@@ -236,22 +238,22 @@ impl Desktop {
             return;
         }
         if master
-            && let Some((name, _, _)) = commands::TRANSCRIPT
+            && let Some(&(name, _, _)) = commands::TRANSCRIPT
                 .iter()
-                .find(|(name, _, _)| self.window_binding(name, k))
+                .find(|(name, _, _)| self.window_binding(*name, k))
         {
             if kind != Kind::Release {
                 self.prefix = false;
                 if commands::master_command(name) {
-                    self.master.navigate_transcript(name, cx);
+                    self.master.navigate_transcript(name.name(), cx);
                 }
             }
             cx.stop_propagation();
             return;
         }
-        if let Some((name, _, _)) = commands::LOCAL
+        if let Some(&(name, _, _)) = commands::LOCAL
             .iter()
-            .find(|(name, _, _)| self.window_binding(name, k))
+            .find(|(name, _, _)| self.window_binding(*name, k))
         {
             if kind == Kind::Press {
                 self.prefix = false;
@@ -324,7 +326,7 @@ impl Desktop {
                 window.focus(&self.focus, cx);
             } else if paste_shortcut(k, false) {
                 if kind == Kind::Press {
-                    self.local_command("paste", window, cx);
+                    self.local_command(W::Paste, window, cx);
                 }
             } else if !self.marked.is_empty() && kind != Kind::Release {
                 if let Some(text) = &k.key_char {

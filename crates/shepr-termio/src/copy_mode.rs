@@ -205,7 +205,7 @@ pub(crate) fn copy_mode_key_char(key: &TerminalKey) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shepr_term::key::{KeyboardProtocol, encode_terminal_key};
+    use shepr_term::key::{KeyEncodeModes, KeyEncoding, encode_terminal_key};
 
     #[test]
     fn legacy_shift_ascii_punctuation_matches_copy_mode_mapping() {
@@ -239,8 +239,8 @@ mod tests {
                 "copy mode base={base}"
             );
             assert_eq!(
-                encode_terminal_key(key, KeyboardProtocol::legacy()),
-                shifted.to_string().as_bytes(),
+                encode_terminal_key(key, KeyEncodeModes::default()),
+                KeyEncoding::Bytes(shifted.to_string().into_bytes()),
                 "base={base}"
             );
         }

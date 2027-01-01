@@ -22,6 +22,7 @@ use shepr_agent::resume::{AgentSessionRef, PersistedAgentSession};
 use shepr_agent::{Agent, AgentSource, ReportOrigin};
 use shepr_api::schema::Request;
 use shepr_detect::ownership::HookClockSample;
+use shepr_integration::bundled_reporters;
 use shepr_test_support::{IsolatedEnv, ScratchDir, capture_hook, command_in_scratch};
 
 const PANE_ID: &str = "w1:p1";
@@ -33,6 +34,7 @@ struct ShellStep {
 
 struct AssetContract {
     asset: &'static str,
+    trace: Option<&'static str>,
     agent: Agent,
     session: ContractSessionRef,
     state: Option<AgentState>,
@@ -44,107 +46,72 @@ enum ContractSessionRef {
     Path(&'static str),
 }
 
-const SHELL_ASSETS: &[AssetContract] = &[
-    AssetContract {
-        asset: "antigravity_cli/shepr-agent-state.sh",
-        agent: Agent::Antigravity,
-        session: ContractSessionRef::Id("agy-contract-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "claude/shepr-agent-state.sh",
-        agent: Agent::Claude,
-        session: ContractSessionRef::Id("claude-contract-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "codex/shepr-agent-state.sh",
-        agent: Agent::Codex,
-        session: ContractSessionRef::Id("codex-contract-session"),
-        state: Some(AgentState::Working),
-    },
-    AssetContract {
-        asset: "copilot/shepr-agent-state.sh",
-        agent: Agent::GithubCopilot,
-        session: ContractSessionRef::Id("copilot-contract-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "cursor/shepr-agent-state.sh",
-        agent: Agent::Cursor,
-        session: ContractSessionRef::Id("cursor-contract-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "devin/shepr-agent-state.sh",
-        agent: Agent::Devin,
-        session: ContractSessionRef::Id("devin-contract-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "droid/shepr-agent-state.sh",
-        agent: Agent::Droid,
-        session: ContractSessionRef::Id("droid-contract-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "grok/shepr-agent-state.sh",
-        agent: Agent::Grok,
-        session: ContractSessionRef::Id("grok-contract-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "kimi/shepr-agent-state.sh",
-        agent: Agent::Kimi,
-        session: ContractSessionRef::Id("kimi-contract-session"),
-        state: Some(AgentState::Working),
-    },
-    AssetContract {
-        asset: "mastracode/shepr-agent-state.sh",
-        agent: Agent::Mastracode,
-        session: ContractSessionRef::Id("mastracode-contract-session"),
-        state: Some(AgentState::Working),
-    },
-];
-
-const BUN_ASSETS: &[AssetContract] = &[
-    AssetContract {
-        asset: "pi/shepr-agent-state.ts",
-        agent: Agent::Pi,
-        session: ContractSessionRef::Path("/nonexistent/pi-new.jsonl"),
-        state: Some(AgentState::Working),
-    },
-    AssetContract {
-        asset: "omp/shepr-agent-state.ts",
-        agent: Agent::Omp,
-        session: ContractSessionRef::Id("omp-contract-session"),
-        state: Some(AgentState::Working),
-    },
-    AssetContract {
-        asset: "opencode/shepr-agent-state.js",
-        agent: Agent::OpenCode,
-        session: ContractSessionRef::Id("local-session"),
-        state: Some(AgentState::Working),
-    },
-    AssetContract {
-        asset: "opencode/shepr-tui-session.js",
-        agent: Agent::OpenCode,
-        session: ContractSessionRef::Id("session-a"),
-        state: None,
-    },
-    AssetContract {
-        asset: "opencode/tui.js",
-        agent: Agent::OpenCode,
-        session: ContractSessionRef::Id("v2-session"),
-        state: None,
-    },
-    AssetContract {
-        asset: "kilo/shepr-agent-state.js",
-        agent: Agent::Kilo,
-        session: ContractSessionRef::Id("kilo-contract-session"),
-        state: Some(AgentState::Blocked),
-    },
-];
+// The registry selects the file and runner. These observations come from
+// the scripted inputs and pinned traces, independently of installer policy.
+fn contracts() -> impl Iterator<Item = AssetContract> {
+    bundled_reporters().map(|(target, reporter)| {
+        let agent = target.agent();
+        let trace = reporter.bun_trace();
+        let (session, state) = match (agent, trace) {
+            (Agent::Antigravity, None) => {
+                (ContractSessionRef::Id("agy-contract-session"), None)
+            }
+            (Agent::Claude, None) => {
+                (ContractSessionRef::Id("claude-contract-session"), None)
+            }
+            (Agent::Codex, None) => {
+                (ContractSessionRef::Id("codex-contract-session"), Some(AgentState::Working))
+            }
+            (Agent::GithubCopilot, None) => {
+                (ContractSessionRef::Id("copilot-contract-session"), None)
+            }
+            (Agent::Cursor, None) => {
+                (ContractSessionRef::Id("cursor-contract-session"), None)
+            }
+            (Agent::Devin, None) => {
+                (ContractSessionRef::Id("devin-contract-session"), None)
+            }
+            (Agent::Droid, None) => {
+                (ContractSessionRef::Id("droid-contract-session"), None)
+            }
+            (Agent::Grok, None) => {
+                (ContractSessionRef::Id("grok-contract-session"), None)
+            }
+            (Agent::Kimi, None) => {
+                (ContractSessionRef::Id("kimi-contract-session"), Some(AgentState::Working))
+            }
+            (Agent::Mastracode, None) => {
+                (ContractSessionRef::Id("mastracode-contract-session"), Some(AgentState::Working))
+            }
+            (Agent::Pi, Some("pi")) => {
+                (ContractSessionRef::Path("/nonexistent/pi-new.jsonl"), Some(AgentState::Working))
+            }
+            (Agent::Omp, Some("omp")) => {
+                (ContractSessionRef::Id("omp-contract-session"), Some(AgentState::Working))
+            }
+            (Agent::OpenCode, Some("opencode")) => {
+                (ContractSessionRef::Id("local-session"), Some(AgentState::Working))
+            }
+            (Agent::OpenCode, Some("opencode_tui_v1")) => {
+                (ContractSessionRef::Id("session-a"), None)
+            }
+            (Agent::OpenCode, Some("opencode_tui_v2")) => {
+                (ContractSessionRef::Id("v2-session"), None)
+            }
+            (Agent::Kilo, Some("kilo")) => {
+                (ContractSessionRef::Id("kilo-contract-session"), Some(AgentState::Blocked))
+            }
+            _ => panic!("missing observations for {}", reporter.asset),
+        };
+        AssetContract {
+            asset: reporter.asset,
+            trace,
+            agent,
+            session,
+            state,
+        }
+    })
+}
 
 #[test]
 fn every_bundled_agent_asset_replays_through_server_report_validation() {
@@ -153,8 +120,9 @@ fn every_bundled_agent_asset_replays_through_server_report_validation() {
     let integration = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shepr-integration/src");
     let assets = integration.join("assets");
 
-    assert_asset_coverage(&assets);
-    for contract in SHELL_ASSETS {
+    let contracts = contracts().collect::<Vec<_>>();
+    assert_asset_coverage(&assets, &contracts);
+    for contract in contracts.iter().filter(|contract| contract.trace.is_none()) {
         let mut app = AgentReportHarness::new(scratch.path(), contract.agent, clock_sample(0))
             .unwrap_or_else(|error| panic!("build App for {}: {error}", contract.asset));
         let script = assets.join(contract.asset);
@@ -168,20 +136,16 @@ fn every_bundled_agent_asset_replays_through_server_report_validation() {
         replay_and_assert_contract(contract, &mut app, &requests);
     }
 
-    for (relative, agent, action) in [
-        ("codex/shepr-agent-state.sh", Agent::Codex, "working"),
-        ("kimi/shepr-agent-state.sh", Agent::Kimi, "working"),
-        (
-            "mastracode/shepr-agent-state.sh",
-            Agent::Mastracode,
-            "working",
-        ),
-    ] {
-        let script = assets.join(relative);
+    for agent in [Agent::Codex, Agent::Kimi, Agent::Mastracode] {
+        let contract = contracts
+            .iter()
+            .find(|contract| contract.agent == agent && contract.trace.is_none())
+            .expect("sessionless input needs a shell reporter");
+        let script = assets.join(contract.asset);
         let requests = capture_shell_asset(
             &script,
             &[ShellStep {
-                action: Some(action),
+                action: Some("working"),
                 input: serde_json::json!({}),
             }],
             &scratch,
@@ -199,8 +163,12 @@ fn every_bundled_agent_asset_replays_through_server_report_validation() {
     // pin what each plugin sends to a trace in this file, and the trace is
     // what replays here.
     let traces = load_plugin_traces(&integration.join("contract_traces.toml"));
-    for contract in BUN_ASSETS {
-        let name = bun_trace_name(contract.asset);
+    let mut replayed = BTreeSet::new();
+    for contract in &contracts {
+        let Some(name) = contract.trace else {
+            continue;
+        };
+        assert!(replayed.insert(name), "duplicate trace {name}");
         let mut requests = traces
             .get(name)
             .unwrap_or_else(|| panic!("no trace {name} for {}", contract.asset))
@@ -220,10 +188,7 @@ fn every_bundled_agent_asset_replays_through_server_report_validation() {
     }
     assert_eq!(
         traces.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BUN_ASSETS
-            .iter()
-            .map(|contract| bun_trace_name(contract.asset))
-            .collect::<BTreeSet<_>>(),
+        replayed,
         "every plugin trace belongs to one plugin asset"
     );
 }
@@ -502,25 +467,13 @@ fn clock_sample(step: usize) -> HookClockSample {
     }
 }
 
-fn bun_trace_name(asset: &str) -> &'static str {
-    match asset {
-        "pi/shepr-agent-state.ts" => "pi",
-        "omp/shepr-agent-state.ts" => "omp",
-        "opencode/shepr-agent-state.js" => "opencode",
-        "opencode/shepr-tui-session.js" => "opencode_tui_v1",
-        "opencode/tui.js" => "opencode_tui_v2",
-        "kilo/shepr-agent-state.js" => "kilo",
-        _ => panic!("no bun trace for {asset}"),
-    }
-}
-
-fn assert_asset_coverage(assets: &Path) {
+fn assert_asset_coverage(assets: &Path, contracts: &[AssetContract]) {
     let found = discover_report_assets(assets);
-    let expected = SHELL_ASSETS
+    let expected = contracts
         .iter()
-        .chain(BUN_ASSETS)
         .map(|contract| contract.asset.to_owned())
         .collect::<BTreeSet<_>>();
+    assert_eq!(expected.len(), contracts.len(), "duplicate reporter path");
     let discovered = found.into_iter().collect::<BTreeSet<_>>();
     assert_eq!(
         discovered, expected,

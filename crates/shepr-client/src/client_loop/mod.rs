@@ -242,6 +242,7 @@ where
     /// iteration before the loop waits, applies the host effects it asks for and presents
     /// what they dirtied.
     pub(crate) fn reconcile(&mut self, now: std::time::Instant) -> Result<(), LoopExit> {
+        self.state.shell.now = now;
         let host_geometry = self.state.reported_geometry;
         let theme = &self.state.host_theme_updates;
         let baseline = |shell: &ClientShellState| HostBaseline {

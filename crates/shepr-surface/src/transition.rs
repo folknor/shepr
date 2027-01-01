@@ -1,10 +1,11 @@
-//! Revision checks shared by planning and admission. Only the full-render
+//! Revision and geometry checks shared by planning and admission. Only the full-render
 //! planner infers a patch from two surfaces. Retained rendering already has
 //! a pane list, which may include unchanged panes. Admission checks coverage
 //! against the recipient's baseline without requiring a minimal list.
 
 use shepr_protocol::{
-    BootId, PaneSurfaceFrame, ProjectionRevision, SurfaceRevision, SurfaceUpdate,
+    BootId, PaneSurfaceFrame, PaneSurfacePane, PaneSurfaceSplit, PaneSurfaceSplitDirection,
+    ProjectionRevision, SurfaceRect, SurfaceRevision, SurfaceUpdate,
 };
 
 /// Named revision transition prevents swapping base and next revisions at admission.
@@ -113,9 +114,9 @@ impl<'a> Baseline<'a> {
 /// pane changes only its cells and per-pane metadata (scroll, scrollbar track, mouse modes,
 /// screen); anything here changing needs a full surface. The client checks every patch
 /// with this rule, so every path that turns a change into a patch checks it first.
-pub(crate) fn pane_geometry_matches(
-    existing: &shepr_protocol::PaneSurfacePane,
-    updated: &shepr_protocol::PaneSurfacePane,
+fn pane_geometry_matches(
+    existing: &PaneSurfacePane,
+    updated: &PaneSurfacePane,
 ) -> bool {
     existing.pane_id == updated.pane_id
         && existing.rect == updated.rect
@@ -127,12 +128,109 @@ pub(crate) fn pane_geometry_matches(
 /// (`pane_geometry_matches`): with an unchanged topology, the condition for describing the
 /// change as a patch rather than a full surface.
 fn panes_keep_geometry(
-    next: &[shepr_protocol::PaneSurfacePane],
-    last: &[shepr_protocol::PaneSurfacePane],
+    next: &[PaneSurfacePane],
+    last: &[PaneSurfacePane],
 ) -> bool {
     next.len() == last.len()
         && next
             .iter()
             .zip(last)
             .all(|(next, last)| pane_geometry_matches(last, next))
+}
+
+/// Pane order is layout order on a full surface and source order on a
+/// retained patch. Neither implies sorted IDs.
+fn unique_panes(panes: &[PaneSurfacePane]) -> bool {
+    if panes.len() <= crate::limits::LINEAR_PANE_ID_LIMIT {
+        return panes.iter().enumerate().all(|(i, pane)| {
+            panes[..i].iter().all(|old| old.pane_id != pane.pane_id)
+        });
+    }
+    let mut seen = std::collections::HashSet::with_capacity(panes.len());
+    panes.iter().all(|pane| seen.insert(pane.pane_id))
+}
+
+fn contains(outer: SurfaceRect, inner: SurfaceRect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && u32::from(inner.x) + u32::from(inner.width) <= u32::from(outer.x) + u32::from(outer.width)
+        && u32::from(inner.y) + u32::from(inner.height) <= u32::from(outer.y) + u32::from(outer.height)
+}
+
+/// These hits can change on a patch. A tiny restore card can leave an
+/// empty button beyond the last column. It has no hit cells.
+fn valid_hits(pane: &PaneSurfacePane) -> bool {
+    let content = pane.content_rect;
+    let local = SurfaceRect::new(0, 0, content.width, content.height);
+    // The scrollbar is the reserved column immediately after content.
+    pane.scrollbar_rect.is_none_or(|track| {
+        contains(pane.rect, track)
+            && track.width == 1
+            && track.y == content.y
+            && track.height == content.height
+            && content.x.checked_add(content.width) == Some(track.x)
+    }) && pane.restore_buttons.is_none_or(|buttons| {
+        buttons.into_iter().all(|button| {
+            button.width == 0 || button.height == 0 || contains(local, button)
+        })
+    })
+}
+
+/// A split may give one child zero cells. Its divider can then lie at
+/// either endpoint, even one past the last frame cell. The hit strip is
+/// the divider alone or also the preceding border when gaps are enabled.
+fn valid_split(frame: SurfaceRect, split: &PaneSurfaceSplit) -> bool {
+    let area = split.area;
+    let hit = split.hit_rect;
+    if !contains(frame, area) {
+        return false;
+    }
+    let (start, extent, edge, thickness) = match split.direction {
+        PaneSurfaceSplitDirection::Horizontal => {
+            if hit.y != area.y || hit.height != area.height {
+                return false;
+            }
+            (area.x, area.width, hit.x, hit.width)
+        }
+        PaneSurfaceSplitDirection::Vertical => {
+            if hit.x != area.x || hit.width != area.width {
+                return false;
+            }
+            (area.y, area.height, hit.y, hit.height)
+        }
+    };
+    (start..=start + extent).contains(&split.pos)
+        && (edge == split.pos && thickness == 1
+            || edge.checked_add(1) == Some(split.pos) && thickness == 2)
+}
+
+/// Check a replacement topology once, before the decoder commits it.
+/// Clipping to a resized client happens later. The wire coordinates still
+/// refer to this frame, including empty leaves of a very small layout.
+pub(crate) fn valid_topology(
+    width: u16,
+    height: u16,
+    panes: &[PaneSurfacePane],
+    splits: &[PaneSurfaceSplit],
+) -> bool {
+    let frame = SurfaceRect::new(0, 0, width, height);
+    unique_panes(panes)
+        && panes.iter().filter(|pane| pane.focused).count() == usize::from(!panes.is_empty())
+        && panes.iter().all(|pane| {
+            contains(frame, pane.rect)
+                && contains(pane.rect, pane.content_rect)
+                && valid_hits(pane)
+        })
+        && splits.iter().all(|split| valid_split(frame, split))
+}
+
+/// The baseline has already admitted the layout. Only examine new hits
+/// and membership here, without rebuilding the full topology per patch.
+pub(crate) fn valid_patch_panes(baseline: &[PaneSurfacePane], panes: &[PaneSurfacePane]) -> bool {
+    panes.len() <= baseline.len()
+        && unique_panes(panes)
+        && panes.iter().all(|updated| {
+            valid_hits(updated)
+                && baseline.iter().any(|old| pane_geometry_matches(old, updated))
+        })
 }

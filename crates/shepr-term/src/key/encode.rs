@@ -51,74 +51,6 @@ impl KeyboardProtocol {
     }
 }
 
-pub fn encode_terminal_key(mut key: TerminalKey, protocol: KeyboardProtocol) -> Vec<u8> {
-    normalize_backtab_key(&mut key, protocol.is_kitty());
-    let flags = protocol.kitty_flags();
-    // Legacy encoding has no Super modifier bit. Preserve the chord with CSI-u
-    // instead of leaking the unmodified key into the pane.
-    if !protocol.is_kitty()
-        && key.kind != crossterm::event::KeyEventKind::Release
-        && key.modifiers.contains(KeyModifiers::SUPER)
-        && let Some(bytes) = try_encode_csi_u(&key, KittyKeyboardFlags::NONE)
-    {
-        return bytes;
-    }
-
-    // Text the client committed is sent as that text, except under kitty
-    // REPORT_ALL_KEYS: that mode reports every key, text-producing ones
-    // included, as an escape code and sends no plain text at all. The child
-    // gets the text back only through REPORT_ASSOCIATED_TEXT, which the CSI u
-    // encoder below fills from the committed text.
-    if key.kind != crossterm::event::KeyEventKind::Release
-        && !protocol.reports_all_keys()
-        && let Some(text) = &key.generated_text
-    {
-        return text.as_bytes().to_vec();
-    }
-
-    // A release event only produces bytes when the pane protocol reports event
-    // types (Kitty REPORT_EVENT_TYPES). Otherwise the child expects a single
-    // legacy byte per keystroke, so re-emitting it on release would double keys
-    // like Enter/Backspace. Release events can reach this fallback encoder,
-    // so it must enforce the same event-type gate.
-    if key.kind == crossterm::event::KeyEventKind::Release && !protocol.reports_event_types() {
-        return Vec::new();
-    }
-
-    let kitty_first = protocol.reports_all_keys()
-        || (key.kind == crossterm::event::KeyEventKind::Release && protocol.reports_event_types());
-
-    if kitty_first
-        && protocol.is_kitty()
-        && let Some(bytes) = try_encode_csi_u(&key, flags)
-    {
-        return bytes;
-    }
-
-    // A committed key the CSI u encoder has no form for keeps its text rather
-    // than being dropped.
-    if key.kind != crossterm::event::KeyEventKind::Release
-        && let Some(text) = &key.generated_text
-    {
-        return text.as_bytes().to_vec();
-    }
-
-    if let Some(bytes) = encode_text_input(&key) {
-        return bytes;
-    }
-
-    if !kitty_first
-        && protocol.is_kitty()
-        && let Some(bytes) = try_encode_csi_u(&key, flags)
-    {
-        return bytes;
-    }
-    if key.kind == crossterm::event::KeyEventKind::Release && protocol.reports_event_types() {
-        return Vec::new();
-    }
-    encode_legacy(key)
-}
-
 /// CSI u encoding: \e[{codepoint};{modifiers}u
 /// Used when the child has pushed Kitty keyboard enhancement.
 /// Returns None if the key doesn't need CSI u (unmodified basic keys).
@@ -139,10 +71,7 @@ fn try_encode_csi_u(key: &TerminalKey, flags: KittyKeyboardFlags) -> Option<Vec<
         return None;
     }
 
-    if !report_all_keys
-        && key.modifiers.is_empty()
-        && matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace)
-    {
+    if keeps_legacy_press(key, flags) {
         return None;
     }
 
@@ -227,7 +156,7 @@ fn encode_kitty_functional_key(
     Some(sequence.into_bytes())
 }
 
-/// Pane state that selects how a non-text key is encoded.
+/// Pane state that selects how a key is encoded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyEncodeModes {
     /// Active kitty keyboard flags; an empty value selects legacy key encoding.
@@ -257,51 +186,95 @@ impl KeyEncodeModes {
     }
 }
 
-/// Encode a non-text key (Enter, Tab, arrows, function keys, ...) the way the
-/// child negotiated: kitty flags first, then modifyOtherKeys, then legacy
-/// xterm sequences honouring application cursor mode.
-pub fn encode_terminal_key_with_modes(mut key: TerminalKey, modes: KeyEncodeModes) -> Vec<u8> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyEncoding {
+    Bytes(Vec<u8>),
+    SuppressedRelease,
+    Unsupported,
+}
+
+/// One mode snapshot governs text, special keys and releases alike. A release
+/// without a negotiated report must never fall back to the press bytes.
+pub fn encode_terminal_key(mut key: TerminalKey, modes: KeyEncodeModes) -> KeyEncoding {
+    let protocol = KeyboardProtocol::from_flags(modes.kitty_flags);
     normalize_backtab_key(
         &mut key,
-        !modes.kitty_flags.is_empty() || modes.modify_other_keys == ModifyOtherKeysLevel::All,
+        protocol.is_kitty() || modes.modify_other_keys == ModifyOtherKeysLevel::All,
     );
-    if !modes.kitty_flags.is_empty() {
-        // Disambiguation makes a bare Escape press unambiguous as CSI 27 u.
-        if key.code == KeyCode::Esc
-            && key.modifiers.is_empty()
-            && key.kind != crossterm::event::KeyEventKind::Release
-            && modes.kitty_flags.contains(KittyKeyboardFlags::DISAMBIGUATE)
-            && !modes
-                .kitty_flags
-                .contains(KittyKeyboardFlags::REPORT_EVENT_TYPES)
-            && !modes
-                .kitty_flags
-                .contains(KittyKeyboardFlags::REPORT_ALL_KEYS)
-        {
-            return b"\x1b[27u".to_vec();
+    if key.kind == crossterm::event::KeyEventKind::Release {
+        if !protocol.reports_event_types() || keeps_legacy_press(&key, modes.kitty_flags) {
+            return KeyEncoding::SuppressedRelease;
         }
-        let bytes =
-            encode_terminal_key(key.clone(), KeyboardProtocol::from_flags(modes.kitty_flags));
-        return apply_application_cursor(bytes, &key, modes.application_cursor);
+        return try_encode_csi_u(&key, modes.kitty_flags)
+            .map_or(KeyEncoding::Unsupported, KeyEncoding::Bytes);
     }
 
-    if key.kind != crossterm::event::KeyEventKind::Release {
-        if let Some(bytes) = encode_modify_other_keys(&key, modes) {
-            return bytes;
+    match encode_press(&key, modes, protocol) {
+        Some(bytes) if !bytes.is_empty() => {
+            KeyEncoding::Bytes(apply_application_cursor(bytes, &key, modes.application_cursor))
+        }
+        _ => KeyEncoding::Unsupported,
+    }
+}
+
+fn keeps_legacy_press(key: &TerminalKey, flags: KittyKeyboardFlags) -> bool {
+    !flags.contains(KittyKeyboardFlags::REPORT_ALL_KEYS)
+        && key.modifiers.is_empty()
+        && matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace)
+}
+
+/// Presses and repeats share the same precedence. Report-all carries the
+/// commit as associated text when requested. A commit without a CSI u form
+/// still keeps its text.
+fn encode_press(
+    key: &TerminalKey,
+    modes: KeyEncodeModes,
+    protocol: KeyboardProtocol,
+) -> Option<Vec<u8>> {
+    if !protocol.is_kitty() {
+        if let Some(bytes) = encode_modify_other_keys(key, modes) {
+            return Some(bytes);
         }
         // xterm sends ^H for Ctrl+Backspace (DEL stays plain Backspace).
-        let non_alt = key.modifiers.difference(KeyModifiers::ALT);
-        if key.code == KeyCode::Backspace && non_alt == KeyModifiers::CONTROL {
-            return if key.modifiers.contains(KeyModifiers::ALT) {
+        if key.code == KeyCode::Backspace
+            && key.modifiers.difference(KeyModifiers::ALT) == KeyModifiers::CONTROL
+        {
+            return Some(if key.modifiers.contains(KeyModifiers::ALT) {
                 vec![0x1b, 0x08]
             } else {
                 vec![0x08]
-            };
+            });
         }
+    } else if key.code == KeyCode::Esc
+        && key.modifiers.is_empty()
+        && modes.kitty_flags.contains(KittyKeyboardFlags::DISAMBIGUATE)
+        && !protocol.reports_event_types()
+        && !protocol.reports_all_keys()
+    {
+        return Some(b"\x1b[27u".to_vec());
     }
 
-    let bytes = encode_terminal_key(key.clone(), KeyboardProtocol::legacy());
-    apply_application_cursor(bytes, &key, modes.application_cursor)
+    // Legacy encoding has no Super modifier bit. Preserve the chord with CSI u.
+    let kitty_first = protocol.reports_all_keys()
+        || (!protocol.is_kitty() && key.modifiers.contains(KeyModifiers::SUPER));
+    if kitty_first
+        && let Some(bytes) = try_encode_csi_u(key, modes.kitty_flags)
+    {
+        return Some(bytes);
+    }
+    if let Some(text) = &key.generated_text {
+        return Some(text.as_bytes().to_vec());
+    }
+    if let Some(bytes) = encode_text_input(key) {
+        return Some(bytes);
+    }
+    if !kitty_first
+        && protocol.is_kitty()
+        && let Some(bytes) = try_encode_csi_u(key, modes.kitty_flags)
+    {
+        return Some(bytes);
+    }
+    encode_legacy(key)
 }
 
 fn normalize_backtab_key(key: &mut TerminalKey, kitty_enabled: bool) {
@@ -343,10 +316,7 @@ fn apply_application_cursor(
     key: &TerminalKey,
     application_cursor: bool,
 ) -> Vec<u8> {
-    if !application_cursor
-        || !key.modifiers.is_empty()
-        || key.kind == crossterm::event::KeyEventKind::Release
-    {
+    if !application_cursor || !key.modifiers.is_empty() {
         return bytes;
     }
     let Some(functional) = functional_key(key.code) else {
@@ -392,7 +362,7 @@ fn write_associated_text(sequence: &mut String, key: &TerminalKey) -> std::fmt::
 }
 
 /// Legacy terminal encoding (standard escape sequences).
-fn encode_legacy(key: TerminalKey) -> Vec<u8> {
+fn encode_legacy(key: &TerminalKey) -> Option<Vec<u8>> {
     let mods = key.modifiers;
 
     // Modified special keys (arrows, home, end, etc.) use xterm format:
@@ -402,17 +372,18 @@ fn encode_legacy(key: TerminalKey) -> Vec<u8> {
     if !mods.is_empty()
         && let Some(bytes) = encode_modified_special(key.code, mods)
     {
-        return bytes;
+        return Some(bytes);
     }
 
-    // Alt modifier on character keys: prefix with ESC
+    // Alt prefixes a representable key. A decode-only key such as F13
+    // must never turn into a standalone Escape.
     if mods.contains(KeyModifiers::ALT) {
-        let inner = key.with_modifiers(mods.difference(KeyModifiers::ALT));
-        let mut bytes = vec![0x1b];
-        bytes.extend(encode_legacy_inner(&inner));
-        return bytes;
+        let inner = key.clone().with_modifiers(mods.difference(KeyModifiers::ALT));
+        let mut bytes = encode_legacy_inner(&inner)?;
+        bytes.insert(0, 0x1b);
+        return Some(bytes);
     }
-    encode_legacy_inner(&key)
+    encode_legacy_inner(key)
 }
 
 /// xterm-style encoding for modified special keys.
@@ -529,8 +500,8 @@ fn kitty_event_suffix(key: &TerminalKey, flags: KittyKeyboardFlags) -> Option<u8
     })
 }
 
-fn encode_legacy_inner(key: &TerminalKey) -> Vec<u8> {
-    match key.code {
+fn encode_legacy_inner(key: &TerminalKey) -> Option<Vec<u8>> {
+    Some(match key.code {
         KeyCode::Char(ch) => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 control_byte(ch).map_or_else(|| ch.to_string().into_bytes(), |byte| vec![byte])
@@ -549,33 +520,8 @@ fn encode_legacy_inner(key: &TerminalKey) -> Vec<u8> {
         KeyCode::Tab => vec![9],
         KeyCode::BackTab => vec![27, 91, 90],
         KeyCode::Esc => vec![27],
-        code => functional_key(code).map_or_else(Vec::new, |key| key.legacy.as_bytes().to_vec()),
-    }
-}
-
-#[cfg(test)]
-use crossterm::event::KeyEvent;
-
-/// Encode a key event for a PTY child using the supported subset of the pane's
-/// negotiated keyboard protocol.
-/// Full Kitty report-all fidelity is deliberately omitted because agent and shell
-/// panes do not need a shepr-owned key model.
-/// Test-only: production keys go through `encode_terminal_key_with_modes`.
-#[cfg(test)]
-fn encode_key(key: KeyEvent, protocol: KeyboardProtocol) -> Vec<u8> {
-    encode_terminal_key(key.into(), protocol)
-}
-
-/// Test-only: production applies DECCKM in `encode_terminal_key_with_modes`.
-#[cfg(test)]
-fn encode_cursor_key(code: KeyCode, application_cursor: bool) -> Vec<u8> {
-    encode_terminal_key_with_modes(
-        TerminalKey::new(code, KeyModifiers::empty()),
-        KeyEncodeModes {
-            application_cursor,
-            ..KeyEncodeModes::default()
-        },
-    )
+        code => functional_key(code)?.legacy.as_bytes().to_vec(),
+    })
 }
 
 #[cfg(test)]
@@ -583,6 +529,34 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
+
+    fn encode_with_modes(key: TerminalKey, modes: KeyEncodeModes) -> Vec<u8> {
+        match encode_terminal_key(key, modes) {
+            KeyEncoding::Bytes(bytes) => bytes,
+            KeyEncoding::SuppressedRelease => Vec::new(),
+            KeyEncoding::Unsupported => panic!("expected a supported key"),
+        }
+    }
+
+    fn encode_key(key: impl Into<TerminalKey>, protocol: KeyboardProtocol) -> Vec<u8> {
+        encode_with_modes(
+            key.into(),
+            KeyEncodeModes {
+                kitty_flags: protocol.kitty_flags(),
+                ..KeyEncodeModes::default()
+            },
+        )
+    }
+
+    fn encode_cursor_key(code: KeyCode, application_cursor: bool) -> Vec<u8> {
+        encode_with_modes(
+            TerminalKey::new(code, KeyModifiers::empty()),
+            KeyEncodeModes {
+                application_cursor,
+                ..KeyEncodeModes::default()
+            },
+        )
+    }
 
     fn kitty_protocol(flags: u16) -> KeyboardProtocol {
         KeyboardProtocol::from_flags(KittyKeyboardFlags::from_bits_retain(flags))
@@ -604,7 +578,7 @@ mod tests {
             (KeyCode::Up, KeyModifiers::META, b"\x1b[1;33A".as_slice()),
         ] {
             let key = TerminalKey::new(code, modifiers);
-            assert_eq!(encode_terminal_key_with_modes(key, modes), expected);
+            assert_eq!(encode_with_modes(key, modes), expected);
         }
     }
 
@@ -614,7 +588,7 @@ mod tests {
             .with_generated_text(Some("/".to_owned()));
         for protocol in [KeyboardProtocol::legacy(), kitty_protocol(1)] {
             assert_eq!(
-                encode_terminal_key(key.clone(), protocol),
+                encode_key(key.clone(), protocol),
                 b"/",
                 "{protocol:?}"
             );
@@ -628,7 +602,7 @@ mod tests {
             .with_kind(crossterm::event::KeyEventKind::Repeat);
         assert_eq!(key.generated_text.as_deref(), Some("j"));
         assert_eq!(
-            encode_terminal_key(key, kitty_protocol(27)),
+            encode_key(key, kitty_protocol(27)),
             b"\x1b[106;1:2;106u"
         );
     }
@@ -638,7 +612,7 @@ mod tests {
         let key = TerminalKey::new(KeyCode::Char('e'), KeyModifiers::empty())
             .with_generated_text(Some("e\u{301}".to_owned()));
         assert_eq!(
-            encode_terminal_key(key, kitty_protocol(24)),
+            encode_key(key, kitty_protocol(24)),
             b"\x1b[101;1;101:769u"
         );
 
@@ -647,7 +621,7 @@ mod tests {
         let control_only = TerminalKey::new(KeyCode::Char('x'), KeyModifiers::empty())
             .with_generated_text(Some("\u{7}".to_owned()));
         assert_eq!(
-            encode_terminal_key(control_only, kitty_protocol(24)),
+            encode_key(control_only, kitty_protocol(24)),
             b"\x1b[120;1u"
         );
     }
@@ -656,7 +630,7 @@ mod tests {
     fn report_all_keys_keeps_text_of_a_committed_key_with_no_csi_u_form() {
         let key = TerminalKey::new(KeyCode::Null, KeyModifiers::empty())
             .with_generated_text(Some("x".to_owned()));
-        assert_eq!(encode_terminal_key(key, kitty_protocol(24)), b"x");
+        assert_eq!(encode_key(key, kitty_protocol(24)), b"x");
     }
 
     #[test]
@@ -979,7 +953,7 @@ mod tests {
         ];
 
         for (key, expected) in cases {
-            assert_eq!(encode_terminal_key(key, kitty_protocol(25)), expected);
+            assert_eq!(encode_key(key, kitty_protocol(25)), expected);
         }
     }
 
@@ -1000,7 +974,7 @@ mod tests {
             ),
         ] {
             let key = TerminalKey::new(KeyCode::Char('A'), KeyModifiers::SHIFT).with_kind(kind);
-            assert_eq!(encode_terminal_key(key, kitty_protocol(31)), expected);
+            assert_eq!(encode_key(key, kitty_protocol(31)), expected);
         }
     }
 
@@ -1016,7 +990,7 @@ mod tests {
         let mut malformed_release = TerminalKey::from(release);
         malformed_release.generated_text = Some("j".to_owned());
         assert_eq!(
-            encode_terminal_key(malformed_release, kitty_protocol(3)),
+            encode_key(malformed_release, kitty_protocol(3)),
             b"\x1b[106;1:3u"
         );
     }
@@ -1057,7 +1031,7 @@ mod tests {
     fn kitty_shifted_punctuation_literals_send_text() {
         for ch in "!@#$%^&*()_+{}|:\"<>?~".chars() {
             let key = TerminalKey::new(KeyCode::Char(ch), KeyModifiers::SHIFT);
-            let encoded = encode_terminal_key(key, kitty_protocol(7));
+            let encoded = encode_key(key, kitty_protocol(7));
             assert_eq!(encoded, ch.to_string().into_bytes(), "ch={ch}");
         }
     }
@@ -1066,13 +1040,13 @@ mod tests {
     fn kitty_shifted_punctuation_release_does_not_emit_text() {
         let key = TerminalKey::new(KeyCode::Char('?'), KeyModifiers::SHIFT)
             .with_kind(crossterm::event::KeyEventKind::Release);
-        assert_eq!(encode_terminal_key(key, kitty_protocol(7)), b"\x1b[63;2:3u");
+        assert_eq!(encode_key(key, kitty_protocol(7)), b"\x1b[63;2:3u");
     }
 
     #[test]
     fn kitty_shifted_punctuation_does_not_infer_layout() {
         let key = TerminalKey::new(KeyCode::Char('1'), KeyModifiers::SHIFT);
-        assert_eq!(encode_terminal_key(key, kitty_protocol(7)), b"\x1b[49;2:1u");
+        assert_eq!(encode_key(key, kitty_protocol(7)), b"\x1b[49;2:1u");
     }
 
     #[test]
@@ -1092,7 +1066,7 @@ mod tests {
             ),
         ] {
             let key = TerminalKey::new(KeyCode::Char('!'), modifiers);
-            let encoded = encode_terminal_key(key, kitty_protocol(7));
+            let encoded = encode_key(key, kitty_protocol(7));
             assert_eq!(encoded, expected, "modifiers={modifiers:?}");
         }
     }
@@ -1127,14 +1101,14 @@ mod tests {
     fn kitty_shifted_symbol_sends_text() {
         let key =
             TerminalKey::new(KeyCode::Char('1'), KeyModifiers::SHIFT).with_shifted_codepoint('!');
-        assert_eq!(encode_terminal_key(key, kitty_protocol(7)), b"!");
+        assert_eq!(encode_key(key, kitty_protocol(7)), b"!");
     }
 
     #[test]
     fn kitty_shifted_symbol_prefers_text_over_roundtrip_key_identity() {
         let key =
             TerminalKey::new(KeyCode::Char('1'), KeyModifiers::SHIFT).with_shifted_codepoint('!');
-        let encoded = encode_terminal_key(key, kitty_protocol(7));
+        let encoded = encode_key(key, kitty_protocol(7));
         assert_eq!(encoded, b"!");
     }
 
@@ -1145,7 +1119,7 @@ mod tests {
         for (base, shifted) in cases {
             let key = TerminalKey::new(KeyCode::Char(base), KeyModifiers::SHIFT)
                 .with_shifted_codepoint(shifted);
-            let encoded = encode_terminal_key(key, kitty_protocol(7));
+            let encoded = encode_key(key, kitty_protocol(7));
             assert_eq!(encoded, shifted.to_string().into_bytes(), "base={base}");
         }
     }
@@ -1153,14 +1127,14 @@ mod tests {
     #[test]
     fn chinese_char_encodes_as_utf8() {
         let key = TerminalKey::new(KeyCode::Char('中'), KeyModifiers::empty());
-        let encoded = encode_terminal_key(key, KeyboardProtocol::legacy());
+        let encoded = encode_key(key, KeyboardProtocol::legacy());
         assert_eq!(encoded, "中".as_bytes());
     }
 
     #[test]
     fn chinese_char_with_kitty_protocol_encodes_as_utf8() {
         let key = TerminalKey::new(KeyCode::Char('文'), KeyModifiers::empty());
-        let encoded = encode_terminal_key(key, kitty_protocol(7));
+        let encoded = encode_key(key, kitty_protocol(7));
         assert_eq!(encoded, "文".as_bytes());
     }
 
@@ -1179,14 +1153,14 @@ mod tests {
         ] {
             let key = TerminalKey::new(code, KeyModifiers::empty());
             assert_eq!(
-                encode_terminal_key_with_modes(key, modes),
+                encode_with_modes(key, modes),
                 expected,
                 "{code:?}"
             );
         }
         // Modified cursor keys keep the CSI 1;m form.
         let key = TerminalKey::new(KeyCode::Up, KeyModifiers::CONTROL);
-        assert_eq!(encode_terminal_key_with_modes(key, modes), b"\x1b[1;5A");
+        assert_eq!(encode_with_modes(key, modes), b"\x1b[1;5A");
     }
 
     #[test]
@@ -1198,56 +1172,56 @@ mod tests {
         let enter = |modifiers| TerminalKey::new(KeyCode::Enter, modifiers);
 
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 enter(KeyModifiers::SHIFT),
                 level(ModifyOtherKeysLevel::ExceptWellDefined)
             ),
             b"\x1b[27;2;13~"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 enter(KeyModifiers::SUPER),
                 level(ModifyOtherKeysLevel::ExceptWellDefined)
             ),
             b"\x1b[27;9;13~"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 enter(KeyModifiers::ALT),
                 level(ModifyOtherKeysLevel::ExceptWellDefined)
             ),
             b"\x1b\r"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 enter(KeyModifiers::ALT),
                 level(ModifyOtherKeysLevel::All)
             ),
             b"\x1b[27;3;13~"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 enter(KeyModifiers::SHIFT),
                 level(ModifyOtherKeysLevel::Off)
             ),
             b"\r"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 TerminalKey::new(KeyCode::Tab, KeyModifiers::SHIFT),
                 level(ModifyOtherKeysLevel::ExceptWellDefined)
             ),
             b"\x1b[Z"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 TerminalKey::new(KeyCode::Tab, KeyModifiers::SHIFT),
                 level(ModifyOtherKeysLevel::All)
             ),
             b"\x1b[27;2;9~"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 TerminalKey::new(KeyCode::Backspace, KeyModifiers::CONTROL),
                 level(ModifyOtherKeysLevel::Off)
             ),
@@ -1258,7 +1232,7 @@ mod tests {
     #[test]
     fn mode_aware_encoder_maps_backtab_and_escape_under_kitty() {
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 TerminalKey::new(KeyCode::Tab, KeyModifiers::SHIFT),
                 KeyEncodeModes::default(),
             ),
@@ -1270,21 +1244,21 @@ mod tests {
             ..KeyEncodeModes::default()
         };
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 TerminalKey::new(KeyCode::BackTab, KeyModifiers::SHIFT),
                 kitty
             ),
             b"\x1b[9;2u"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 TerminalKey::new(KeyCode::Esc, KeyModifiers::empty()),
                 kitty
             ),
             b"\x1b[27u"
         );
         assert_eq!(
-            encode_terminal_key_with_modes(
+            encode_with_modes(
                 TerminalKey::new(KeyCode::BackTab, KeyModifiers::SHIFT),
                 KeyEncodeModes::default()
             ),
@@ -1295,7 +1269,7 @@ mod tests {
     #[test]
     fn chinese_char_with_modifiers_falls_back_to_kitty_encoding() {
         let key = TerminalKey::new(KeyCode::Char('测'), KeyModifiers::ALT);
-        let encoded = encode_terminal_key(key, kitty_protocol(7));
+        let encoded = encode_key(key, kitty_protocol(7));
         assert!(!encoded.is_empty());
         assert_ne!(encoded, "测".as_bytes());
     }

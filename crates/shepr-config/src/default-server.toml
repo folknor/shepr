@@ -1,5 +1,7 @@
 # shepr server configuration
-# Place this file at ~/.config/shepr/server.toml
+# Place this file at $XDG_CONFIG_HOME/shepr/server.toml.
+# If XDG_CONFIG_HOME is unset or empty, use ~/.config/shepr/server.toml.
+# A nonempty XDG_CONFIG_HOME must be absolute.
 # Only shepr-server reads this file, on the host it runs on. It decides the
 # panes' shell and working directory, the session, scrollbars, and whether
 # neighbouring panes share a divider or draw adjacent borders. Pane borders are

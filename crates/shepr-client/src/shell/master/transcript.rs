@@ -145,23 +145,17 @@ impl Rows {
     fn event(&mut self, event: &Event, p: &Palette, details: bool) {
         let body = Style::default().fg(p.text);
         self.proposal = None;
-        let (title, color) = match event {
-            Event::Owner { .. } => ("You", p.accent),
-            Event::Held { .. } => ("Waiting for a session choice", p.yellow),
-            Event::Answer { .. } => ("Master", p.mauve),
-            Event::Approval { .. } => ("Approval requested", p.yellow),
-            Event::Running { .. } => ("Running", p.accent),
-            Event::Report { .. } => ("Result", p.subtext0),
-            Event::Advisory { .. } | Event::Notice { .. } => ("Notice", p.yellow),
-            Event::DeployResult { .. } => ("Deploy", p.subtext0),
-            Event::Fault { .. } => ("Error", p.red),
-            Event::Continued => ("Session continued", p.subtext0),
-            Event::NewSession => ("New session", p.subtext0),
-            Event::Compacted => ("Context compacted", p.subtext0),
-            Event::Recovered => ("Session recovered", p.subtext0),
-            Event::Denied => ("Denied", p.subtext0),
+        let color = match event {
+            Event::Owner { .. } | Event::Running { .. } => p.accent,
+            Event::Held { .. }
+            | Event::Approval { .. }
+            | Event::Advisory { .. }
+            | Event::Notice { .. } => p.yellow,
+            Event::Answer { .. } => p.mauve,
+            Event::Fault { .. } => p.red,
+            _ => p.subtext0,
         };
-        self.title(title, body.fg(color));
+        self.title(event.title(), body.fg(color));
         match event {
             Event::Answer { text } => self.markdown(text, p),
             Event::Approval { action } | Event::Running { action } => {
@@ -197,7 +191,8 @@ impl Rows {
                 }
                 if details {
                     self.line();
-                    self.push(&format!("{output:#}"), body.fg(p.subtext0));
+                    let detail = Event::without_offer(output);
+                    self.push(&format!("{detail:#}"), body.fg(p.subtext0));
                 }
             }
             Event::Owner { text }

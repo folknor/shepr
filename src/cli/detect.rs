@@ -86,10 +86,10 @@ fn capture(
         ResponseResult::DetectCapture { capture, .. } => capture,
         other => return Err(super::unexpected_result(&other)),
     };
-    println!(
+    outputln!(
         "{}",
         serde_json::to_string_pretty(&capture).map_err(std::io::Error::other)?
-    );
+    )?;
     Ok(0)
 }
 
@@ -127,12 +127,12 @@ fn print_explain_output(
     verbose: bool,
 ) -> super::CliResult<()> {
     if json {
-        println!(
+        outputln!(
             "{}",
             serde_json::to_string(explain).map_err(std::io::Error::other)?
-        );
+        )?;
     } else {
-        print_explain_text(explain, verbose);
+        print_explain_text(explain, verbose)?;
     }
     Ok(())
 }
@@ -214,86 +214,86 @@ fn unapplied_hook_report_text(report: &UnappliedHookReport) -> String {
     )
 }
 
-pub(super) fn print_explain_text(explain: &DetectionExplanation, verbose: bool) {
-    println!("agent: {}", explain.agent);
-    println!("state: {}", explain.state);
+fn print_explain_text(explain: &DetectionExplanation, verbose: bool) -> super::CliResult<()> {
+    outputln!("agent: {}", explain.agent)?;
+    outputln!("state: {}", explain.state)?;
     match &explain.state_source {
-        DetectionStateSource::Screen => println!("state_source: screen"),
-        DetectionStateSource::ProcessExit => println!("state_source: process_exit"),
+        DetectionStateSource::Screen => outputln!("state_source: screen")?,
+        DetectionStateSource::ProcessExit => outputln!("state_source: process_exit")?,
         DetectionStateSource::HookAuthority { hook_source, .. } => {
-            println!("state_source: hook_authority ({hook_source})");
+            outputln!("state_source: hook_authority ({hook_source})")?;
         }
     }
     if let Some(screen_state) = explain.screen_state {
-        println!("screen_state: {screen_state}");
+        outputln!("screen_state: {screen_state}")?;
         if screen_state != explain.state
             && matches!(&explain.state_source, DetectionStateSource::Screen)
             && explain.detector_gate.is_none()
         {
-            println!(
+            outputln!(
                 "screen_state_note: differs from the effective state; no active mux gate was reported"
-            );
+            )?;
         }
     }
     if let Some(gate) = explain.detector_gate {
-        println!("detector_gate: {gate}");
+        outputln!("detector_gate: {gate}")?;
     }
     if let Some(rule) = &explain.matched_rule {
-        println!(
+        outputln!(
             "rule: {} (region={} priority={})",
             rule.id, rule.region, rule.priority
-        );
+        )?;
         if let Some(rule) = explain
             .evaluated_rules
             .iter()
             .find(|evaluated| evaluated.id == rule.id)
             && !rule.evidence.region_preview.is_empty()
         {
-            println!("evidence: {:?}", rule.evidence.region_preview);
+            outputln!("evidence: {:?}", rule.evidence.region_preview)?;
         }
     } else {
-        println!("rule: none");
+        outputln!("rule: none")?;
     }
     if let Some(reason) = explain.fallback_reason {
-        println!("fallback_reason: {reason}");
+        outputln!("fallback_reason: {reason}")?;
     }
     if let DetectionStateSource::HookAuthority { skip_reason, .. } = &explain.state_source {
-        println!("screen_detection_skip_reason: {skip_reason}");
+        outputln!("screen_detection_skip_reason: {skip_reason}")?;
     }
     if let Some(shepr_detect::manifest::SkippedUpdateReason::MatchedRule { rule_id }) =
         &explain.skipped_update_reason
     {
-        println!("skipped_update_reason: matched_rule:{rule_id}");
+        outputln!("skipped_update_reason: matched_rule:{rule_id}")?;
     }
     if explain.skip_state_update {
-        println!("screen_gate: skip_state_update");
+        outputln!("screen_gate: skip_state_update")?;
     }
     if let Some(report) = &explain.last_unapplied_hook_report {
-        println!(
+        outputln!(
             "last_unapplied_hook_report: {}",
             unapplied_hook_report_text(report)
-        );
+        )?;
     }
     if !verbose {
-        return;
+        return Ok(());
     }
-    println!(
+    outputln!(
         "visible: idle={} blocker={}",
         explain.visible_idle, explain.visible_blocker
-    );
+    )?;
     if !explain.evaluated_rules.is_empty() {
-        println!("evaluated_rules:");
+        outputln!("evaluated_rules:")?;
         for rule in &explain.evaluated_rules {
-            println!(
+            outputln!(
                 "  {} {} priority={} region={} state={}",
                 if rule.matched { "\u{2713}" } else { "\u{2717}" },
                 rule.id,
                 rule.priority,
                 rule.region,
                 rule.state
-            );
+            )?;
             let evidence = &rule.evidence;
-            println!(
+            outputln!(
                 "    matchers: contains={:?} regex={:?} line_regex={:?} all={} any={} not={}",
                 evidence.contains,
                 evidence.regex,
@@ -301,13 +301,14 @@ pub(super) fn print_explain_text(explain: &DetectionExplanation, verbose: bool) 
                 evidence.all_count,
                 evidence.any_count,
                 evidence.not_count
-            );
-            println!(
+            )?;
+            outputln!(
                 "    region: bytes={} preview={:?}",
                 evidence.region_bytes, evidence.region_preview
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

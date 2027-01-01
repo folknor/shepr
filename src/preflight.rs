@@ -15,7 +15,7 @@
 //! terminal and the local server, and `words` the operator text, the hints for
 //! a failed machine check included.
 
-use std::io::{self, IsTerminal, Write as _};
+use std::io::{self, IsTerminal};
 use std::os::fd::AsRawFd as _;
 
 use shepr_config::MachineConfig;
@@ -95,8 +95,7 @@ fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_pa
 /// client's raw-fd input loop. Only an explicit yes counts: an empty answer,
 /// anything else and a closed stdin all keep the server.
 fn confirm(question: &str) -> bool {
-    eprint!("{question}");
-    if std::io::stderr().flush().is_err() {
+    if crate::cli::write_output(io::stderr().lock(), format_args!("{question}")).is_err() {
         return false;
     }
     let stdin = std::io::stdin();

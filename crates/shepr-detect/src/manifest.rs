@@ -1605,11 +1605,108 @@ fn current_codex_prompt_start(content: &str) -> Option<usize> {
     prompt_start
 }
 
+/// An OSC spinner can outlast a turn. For input, never let it mask a
+/// permission question or turn a history viewer into a live prompt.
+/// A screen-only Unknown is common for idle Codex with a title, so keep
+/// the combined verdict in that case.
+pub fn input_detection(agent: Agent, input: DetectionInput<'_>) -> AgentDetection {
+    let combined = detect_with_osc(agent, input);
+    if input.osc_title.is_some() || input.osc_progress.is_some() {
+        let screen = detect_with_osc(
+            agent,
+            DetectionInput {
+                screen: input.screen,
+                osc_title: None,
+                osc_progress: None,
+            },
+        );
+        if matches!(
+            screen,
+            AgentDetection::Skip | AgentDetection::State(Detection::Blocked { .. })
+        ) {
+            return screen;
+        }
+    }
+    combined
+}
+
+/// An Escape hint must belong to the live status control. A queued
+/// message can advertise a different shortcut. Never search past a
+/// remapped or hidden timer hint for an older Escape.
+pub fn escape_hint_row(agent: Agent, screen: &str, limit: usize) -> Option<usize> {
+    let working = |screen| {
+        detect_with_osc(
+            agent,
+            DetectionInput {
+                screen,
+                osc_title: None,
+                osc_progress: None,
+            },
+        ) == AgentDetection::State(Detection::Working)
+    };
+    for line in bottom_non_empty_lines(screen, limit).lines().rev() {
+        let lower = line.trim_end().to_ascii_lowercase();
+        if !lower.contains(" to interrupt") {
+            if agent == Agent::Codex && lower.contains("s)") && working(line) {
+                return None;
+            }
+            continue;
+        }
+        let start = line_start_offset(screen, line);
+        let escape = match agent {
+            Agent::Codex => {
+                // Let the bundled rule own the timer grammar. Require the
+                // same row to work alone and in its live region, so neither
+                // a draft nor a later response can lend it an old timer.
+                let before = codex_before_current_prompt_marker(screen);
+                start < before.len()
+                    && lower
+                        .split_once(" to interrupt)")
+                        .is_some_and(|(before, _)| {
+                            before.ends_with(" \u{2022} esc") && !before.contains(") \u{b7} ")
+                        })
+                    && lower.matches(" to interrupt").count() == 1
+                    && working(line)
+                    && working(&screen[start..])
+            }
+            Agent::Claude => {
+                let (prefix, suffix) = lower.split_once(" to interrupt")?;
+                lower.trim_start().starts_with(['\u{23f8}', '\u{23f5}'])
+                    && prefix.rsplit([' ', '(']).next() == Some("esc")
+                    && (suffix.is_empty() || suffix.starts_with([' ', '\u{b7}']))
+                    && working(line)
+            }
+            _ => false,
+        };
+        return escape.then(|| screen[..start].bytes().filter(|&b| b == b'\n').count());
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptPosition {
+    pub row: usize,
+    pub column: usize,
+}
+
+/// Both markers occupy one cell and leave one space. Home on a draft
+/// also lands there, so ask the terminal to check the ink and return
+/// the background boundary at that column before matching the row.
+pub fn empty_prompt(
+    agent: Agent,
+    screen: &str,
+    blank_or_faint: impl FnOnce(usize) -> Option<(usize, Option<usize>)>,
+) -> Option<PromptPosition> {
+    let column = 2;
+    let (row, fill_end) = blank_or_faint(column)?;
+    (agent_prompt_row(agent, screen, fill_end)? == row).then_some(PromptPosition { row, column })
+}
+
 /// Match the live cursor row to the current composer, never a transcript
 /// marker. The caller checks that the cells from the input column to the
 /// margin are blank or faint. `fill_end` is the first row below the cursor
 /// outside the background fill its row has, if it has one.
-pub fn agent_prompt_row(agent: Agent, screen: &str, fill_end: Option<usize>) -> Option<usize> {
+fn agent_prompt_row(agent: Agent, screen: &str, fill_end: Option<usize>) -> Option<usize> {
     let row_at = |start: usize| screen[..start].bytes().filter(|&b| b == b'\n').count();
     let start = match agent {
         Agent::Claude => {

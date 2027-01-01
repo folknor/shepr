@@ -2,8 +2,8 @@ use bytes::Bytes;
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 
 use shepr_mux::workspace::SurfaceChange;
-use shepr_protocol::ClientPaneInputEvent;
-use shepr_term::key::TerminalKey;
+use shepr_protocol::{ClientPaneInputEvent, DictationIntent, DictationLine};
+use shepr_term::key::{KeyEncoding, TerminalKey};
 
 /// Why one piece of pane input did not reach the PTY.
 ///
@@ -73,7 +73,7 @@ impl std::fmt::Display for PaneInputError {
 }
 
 /// Failure counts by cause and operation from one batch of pane input events.
-/// A batch is always applied to the end, so one failed event never swallows
+/// A well-formed batch is always applied to the end, so one failed event never swallows
 /// the events after it (a key or button release in particular).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct PaneInputFailures {
@@ -221,6 +221,23 @@ fn apply_scroll(
     Ok(Admission::Sent)
 }
 
+/// Refuse the whole batch before claiming geometry, tracking presses or
+/// touching the PTY. Only observer requests can acknowledge dictation.
+pub(super) struct OrdinaryBatch<'a>(&'a [ClientPaneInputEvent]);
+
+impl<'a> OrdinaryBatch<'a> {
+    pub(super) fn checked(events: &'a [ClientPaneInputEvent]) -> Result<Self, PaneInputFailures> {
+        if events.iter().any(|e| matches!(e, ClientPaneInputEvent::Dictation(_))) {
+            return Err(PaneInputFailures {
+                errors: vec![(PaneInputError::UnacknowledgedDictation, events.len())],
+                refused: events.iter().filter(|e| must_be_repeated(e)).count(),
+                ..Default::default()
+            });
+        }
+        Ok(Self(events))
+    }
+}
+
 /// Applies a batch of client pane input events in order.
 ///
 /// Every event is attempted even after one fails, so a dropped press never
@@ -238,12 +255,12 @@ pub(super) fn apply_host_pane_input_events(
     events: &[ClientPaneInputEvent],
     host: shepr_core::geometry::HostCell,
 ) -> Result<SurfaceChange, PaneInputFailures> {
-    route_batch(runtime, events, host, None)
+    route_batch(runtime, OrdinaryBatch::checked(events)?, host, None)
 }
 
 pub(super) fn apply_shell_batch(
     runtime: &shepr_mux::pane::PaneRuntime,
-    events: &[ClientPaneInputEvent],
+    events: OrdinaryBatch<'_>,
     host: shepr_core::geometry::HostCell,
     client: &mut super::clients::ClientConnection,
     target: shepr_protocol::PublicPaneId,
@@ -254,7 +271,7 @@ pub(super) fn apply_shell_batch(
 
 fn route_batch(
     runtime: &shepr_mux::pane::PaneRuntime,
-    events: &[ClientPaneInputEvent],
+    OrdinaryBatch(events): OrdinaryBatch<'_>,
     host: shepr_core::geometry::HostCell,
     mut shell: Option<(
         &mut super::clients::ClientConnection,
@@ -310,34 +327,24 @@ fn empty_agent_prompt(
     agent: shepr_agent::Agent,
     screen: &str,
 ) -> bool {
-    // Both composers start after one marker and one space. Home on a
-    // draft puts the cursor there too, so require faint ink throughout.
-    revision
-        .and_then(|r| read.blank_or_faint_cursor_row(r, 2))
-        .is_some_and(|(row, fill_end)| {
-            shepr_detect::manifest::agent_prompt_row(agent, screen, fill_end) == Some(row)
-        })
+    shepr_detect::manifest::empty_prompt(agent, screen, |column| {
+        read.blank_or_faint_cursor_row(revision?, column)
+    })
+    .is_some()
 }
 
-fn screen_state(
+fn input_detection(
     agent: shepr_agent::Agent,
     input: &shepr_mux::pane::AgentDetectionInputs,
-) -> shepr_agent::AgentState {
-    let detected = shepr_detect::detect_agent_with_osc(
-        Some(agent),
-        &input.screen_text,
-        input.osc_title.as_deref(),
-        input.osc_progress.as_deref(),
-    );
-    // A stale working title can outrank an on-screen permission question.
-    if (input.osc_title.is_some() || input.osc_progress.is_some())
-        && shepr_detect::detect_agent_with_osc(Some(agent), &input.screen_text, None, None)
-            .visible_blocker()
-    {
-        shepr_agent::AgentState::Blocked
-    } else {
-        detected.state()
-    }
+) -> shepr_detect::AgentDetection {
+    shepr_detect::manifest::input_detection(
+        agent,
+        shepr_detect::manifest::DetectionInput {
+            screen: &input.screen_text,
+            osc_title: input.osc_title.as_deref(),
+            osc_progress: input.osc_progress.as_deref(),
+        },
+    )
 }
 
 pub(super) fn foreground_agent(
@@ -432,23 +439,18 @@ pub(super) fn interrupt(
         .read()
         .agent_detection_inputs()
         .map_err(|_| InterruptRefusal::ScreenUnavailable)?;
-    if screen_state(agent, &input) != shepr_agent::AgentState::Working {
+    if input_detection(agent, &input).state() != shepr_agent::AgentState::Working {
         return Err(InterruptRefusal::NotWorking);
     }
     // A working title alone can also mean background work. Codex can
     // remap this key. Require the agent's current interrupt hint.
-    let hint = input
-        .screen_text
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty())
-        .take(crate::limits::INTERRUPT_HINT_LINES)
-        .map(str::to_ascii_lowercase)
-        .find(|line| line.contains(" to interrupt"));
-    if !hint.is_some_and(|line| {
-        line.split_once(" to interrupt")
-            .is_some_and(|(before, _)| before.rsplit([' ', '(']).next() == Some("esc"))
-    }) {
+    if shepr_detect::manifest::escape_hint_row(
+        agent,
+        &input.screen_text,
+        crate::limits::INTERRUPT_HINT_LINES,
+    )
+    .is_none()
+    {
         return Err(InterruptRefusal::MissingHint);
     }
     if foreground(runtime) != Some(agent) {
@@ -466,37 +468,50 @@ pub(super) fn interrupt(
     }
 }
 
-/// Pastes a finished dictation. Only here may one get an Enter, and only for a
-/// recognised foreground agent that is idle or queues input, with an empty
-/// prompt and nothing blocking it. Any doubt means paste alone.
+/// Only positive live states can accompany an empty prompt. Skip keeps
+/// the previous owner state for presentation, never for submitting input.
+fn live_prompt_state(detection: shepr_detect::AgentDetection) -> bool {
+    use shepr_detect::{AgentDetection, Detection};
+    match detection {
+        AgentDetection::State(Detection::Idle { .. } | Detection::Working) => true,
+        AgentDetection::Skip
+        | AgentDetection::State(Detection::Unknown | Detection::Blocked { .. }) => false,
+    }
+}
+
+/// Keep the revision local to the runtime that produced it. The mux
+/// checks it again under the screen lock while queuing a single payload.
 pub(super) fn dictate(
     foreground: impl FnOnce(&shepr_mux::pane::PaneRuntime) -> Option<shepr_agent::Agent>,
     runtime: &shepr_mux::pane::PaneRuntime,
-    text: &str,
+    line: DictationLine,
+    intent: DictationIntent,
     agent: Option<shepr_agent::Agent>,
     state: shepr_agent::AgentState,
 ) -> Result<SurfaceChange, PaneInputFailures> {
     use shepr_agent::AgentState;
-    let mut failures = PaneInputFailures::default();
-    let text: String = text.chars().filter(|c| !c.is_control()).collect();
-    if text.trim().is_empty() {
-        return Ok(failures.surface_change());
-    }
-    failures.changed = runtime.scroll_reset().is_changed();
-    let revision = runtime.read().content_revision();
-    let submit = agent.is_some_and(|agent| {
-        if !matches!(state, AgentState::Idle | AgentState::Working) {
-            return false;
+    let mut failures = PaneInputFailures {
+        changed: runtime.scroll_reset().is_changed(),
+        ..Default::default()
+    };
+    let candidate = match (intent, agent, state) {
+        (DictationIntent::PasteOnly, _, _)
+        | (_, None, _)
+        | (_, _, AgentState::Unknown | AgentState::Blocked) => None,
+        (DictationIntent::CheckForEnter, Some(agent), AgentState::Idle | AgentState::Working) => {
+            Some(agent).filter(|a| shepr_protocol::supports_dictation_enter(*a))
         }
-        let Ok(input) = runtime.read().agent_detection_inputs() else {
-            return false;
-        };
-        screen_state(agent, &input) != AgentState::Blocked
-            && empty_agent_prompt(runtime.read(), revision, agent, &input.screen_text)
+    };
+    let submit = candidate.and_then(|agent| {
+        let revision = runtime.read().content_revision()?;
+        let input = runtime.read().agent_detection_inputs().ok()?;
+        (live_prompt_state(input_detection(agent, &input))
+            && empty_agent_prompt(runtime.read(), Some(revision), agent, &input.screen_text)
             // A shell can already be back before the next detection tick.
-            && foreground(runtime) == Some(agent)
+            && foreground(runtime) == Some(agent))
+            .then_some(revision)
     });
-    if let Err(e) = runtime.try_send_dictation(text, revision.filter(|_| submit)) {
+    if let Err(e) = runtime.try_send_dictation(line.into_string(), submit) {
         failures.record(send_error(&e, InputKind::Paste));
         return Err(failures);
     }
@@ -593,20 +608,17 @@ fn apply_key(
         return Ok(Admission::Local);
     }
 
+    let bytes = match shepr_mux::pane::PaneRuntime::encode_terminal_key(key, input_modes) {
+        KeyEncoding::Bytes(bytes) => bytes,
+        KeyEncoding::SuppressedRelease => return Ok(Admission::Local),
+        KeyEncoding::Unsupported => return Err(PaneInputError::Encoding(InputKind::Key)),
+    };
     // No release leaves history, here or for a button below. It ends a press
     // that already did, so the owner scrolled since, or another viewer of the
     // pane did, and lifting a finger must not lose their place. The sender
     // may even have left the pane or disconnected.
     if key_event.kind != KeyEventKind::Release {
         *changed |= runtime.scroll_reset().is_changed();
-    }
-    let bytes = if let Some(modes) = input_modes {
-        runtime.encode_terminal_key_with_modes(key, modes)
-    } else {
-        runtime.encode_terminal_key(key)
-    };
-    if bytes.is_empty() {
-        return Ok(Admission::Local);
     }
     send_input(runtime, Bytes::from(bytes), InputKind::Key)?;
     // Legacy presses have no matching report. A later mode switch must
@@ -733,6 +745,75 @@ mod tests {
         shepr_core::geometry::HostCell::Exact(
             shepr_core::geometry::CellPx::new(10, 20).expect("test cell"),
         )
+    }
+
+    #[test]
+    fn unacknowledged_speech_refuses_the_entire_batch() {
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(40, 5, 0, b"", 3);
+        let events = [
+            ClientPaneInputEvent::TextCommit("first".into()),
+            ClientPaneInputEvent::Dictation("words".into()),
+            ClientPaneInputEvent::Paste("last".into()),
+        ];
+        for batch in [&events[..], &events[1..2]] {
+            let failures = apply_client_pane_input_events(&runtime, batch).expect_err("speech");
+            assert_eq!(failures.refused(), batch.len());
+            assert_eq!(failures.surface_change(), SurfaceChange::Unchanged);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn typed_window_capability_agrees_with_the_composers() {
+        let rule = "\u{2500}".repeat(30);
+        let claude = format!("{rule}\n\u{276f} hint\n{rule}");
+        for agent in shepr_agent::Agent::all() {
+            let recognized = [claude.as_str(), "above\n\u{203a} hint"]
+                .into_iter()
+                .any(|screen| {
+                    shepr_detect::manifest::empty_prompt(agent, screen, |_| Some((1, None)))
+                        .is_some()
+                });
+            assert_eq!(shepr_protocol::supports_dictation_enter(agent), recognized);
+        }
+    }
+
+    #[test]
+    fn dictation_needs_live_evidence_even_with_an_empty_composer() {
+        use shepr_agent::Agent::Codex;
+        use shepr_agent::AgentState::{Blocked, Idle, Unknown, Working};
+        use shepr_detect::{AgentDetection, Detection};
+        use shepr_protocol::DictationIntent::{CheckForEnter, PasteOnly};
+        assert!(!live_prompt_state(AgentDetection::Skip));
+        assert!(!live_prompt_state(AgentDetection::State(Detection::Unknown)));
+        let title = "\x1b]0;Codex\x07";
+        for (intent, agent, state, osc, expected) in [
+            (PasteOnly, Some(Codex), Idle, title, "words"),
+            (CheckForEnter, None, Idle, title, "words"),
+            (CheckForEnter, Some(Codex), Unknown, title, "words"),
+            (CheckForEnter, Some(Codex), Blocked, title, "words"),
+            (CheckForEnter, Some(Codex), Idle, "", "words"),
+            (CheckForEnter, Some(Codex), Idle, title, "words\r"),
+            (CheckForEnter, Some(Codex), Working, title, "words\r"),
+        ] {
+            let screen = format!("{osc}\u{203a} \x1b[2mAsk Codex\x1b[0m\x1b[1;3H");
+            let (runtime, mut rx) =
+                shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
+                    40, 5, 0, screen.as_bytes(), 1,
+                );
+            dictate(
+                |_| Some(Codex),
+                &runtime,
+                DictationLine::checked("words").expect("line"),
+                intent,
+                agent,
+                state,
+            )
+            .expect("queue");
+            assert_eq!(rx.try_recv().expect("one write"), Bytes::from_static(expected.as_bytes()));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
@@ -974,7 +1055,8 @@ mod tests {
                     leader
                 },
                 &runtime,
-                "hello",
+                DictationLine::checked("hello").expect("line"),
+                DictationIntent::CheckForEnter,
                 Some(Agent::Claude),
                 AgentState::Idle,
             )
@@ -994,12 +1076,13 @@ mod tests {
             60, 5, 0, b"\x1b]0;\xe2\xa0\x8b Working\x07Allow command?\r\npress enter to confirm or esc to cancel", 2,
         );
         let input = runtime.read().agent_detection_inputs().expect("screen");
-        assert_eq!(screen_state(Agent::Codex, &input), AgentState::Blocked);
+        assert_eq!(input_detection(Agent::Codex, &input).state(), AgentState::Blocked);
         for state in [AgentState::Blocked, AgentState::Idle, AgentState::Working] {
             dictate(
                 |_| Some(Agent::Codex),
                 &runtime,
-                "hello",
+                DictationLine::checked("hello").expect("line"),
+                DictationIntent::CheckForEnter,
                 Some(Agent::Codex),
                 state,
             )
@@ -1078,7 +1161,8 @@ mod tests {
             dictate(
                 foreground_agent,
                 &runtime,
-                "hello\r\n",
+                DictationLine::checked("hello\r\n").expect("line"),
+                DictationIntent::CheckForEnter,
                 Some(shepr_agent::Agent::Claude),
                 state,
             )

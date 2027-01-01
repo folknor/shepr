@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyModifiers, MediaKeyCode, ModifierKeyCode};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode};
 use shepr_term::key::TerminalKey;
 use shepr_term::key::tables::{FUNCTIONAL_KEYS, control_char, modified_key, modifiers_from_bits};
 
@@ -23,29 +23,30 @@ fn parse_kitty_key_sequence(data: &str) -> Option<TerminalKey> {
 
     let mut fields = body.split(';');
     let key_part = fields.next()?;
-    let modifier_part = fields
-        .next()
-        .filter(|field| !field.is_empty())
-        .unwrap_or("1");
+    let (mut modifiers, kind) = parse_kitty_modifiers(fields.next().unwrap_or(""))?;
     let associated_text = fields.next();
     if fields.next().is_some() {
         return None;
     }
 
-    let (modifier_text, event_type) = split_modifier_and_event(modifier_part);
-    // Parsed wide so a terminal that reports bits above num lock still
-    // yields a key; bits beyond the eight defined modifiers are dropped
-    // rather than invented as held modifiers.
-    let modifier_bits = modifier_text.parse::<u32>().ok()?.checked_sub(1)?;
-    let modifier = u8::try_from(modifier_bits & u32::from(u8::MAX)).ok()?;
-
     let mut key_fields = key_part.split(':');
-    let codepoint = key_fields.next()?.parse::<u32>().ok()?;
-    let shifted_codepoint = key_fields
-        .next()
-        .filter(|field| !field.is_empty())
-        .and_then(|field| field.parse::<u32>().ok())
-        .and_then(char::from_u32);
+    let codepoint = kitty_number(key_fields.next()?)?;
+    let shifted = key_fields.next();
+    let base = key_fields.next();
+    let shifted_codepoint = match shifted {
+        None => None,
+        // The shifted slot can be omitted before a base-layout key.
+        Some("") if base.is_some() => None,
+        Some(value) => Some(char::from_u32(kitty_number(value)?)?),
+    };
+    // Binding identity ignores the base layout, but a malformed alternate
+    // must never turn into an ordinary unshifted command.
+    if let Some(base) = base {
+        char::from_u32(kitty_number(base)?)?;
+    }
+    if key_fields.next().is_some() {
+        return None;
+    }
 
     let code = kitty_codepoint_to_keycode(codepoint)?;
     let associated_text = match associated_text {
@@ -56,8 +57,6 @@ fn parse_kitty_key_sequence(data: &str) -> Option<TerminalKey> {
         },
         None => None,
     };
-    let kind = parse_kitty_event_type(event_type)?;
-    let mut modifiers = key_modifiers_from_u8(modifier);
     // Kitty permits the shifted alternate only while Shift is active. Normalize
     // contradictory reports here so they cannot dispatch an unshifted command.
     if matches!(code, KeyCode::Char(_))
@@ -76,7 +75,7 @@ fn parse_kitty_key_sequence(data: &str) -> Option<TerminalKey> {
 fn parse_kitty_associated_text(value: &str) -> Option<String> {
     let mut text = String::new();
     for codepoint in value.split(':') {
-        let ch = char::from_u32(codepoint.parse::<u32>().ok()?)?;
+        let ch = char::from_u32(kitty_number(codepoint)?)?;
         if ch.is_control() {
             return None;
         }
@@ -197,58 +196,46 @@ fn parse_legacy_special_sequence(data: &str) -> Option<TerminalKey> {
 fn parse_xterm_modified_special_sequence(data: &str) -> Option<TerminalKey> {
     let body = data.strip_prefix("\x1b[")?;
 
-    if let Some(body) = body.strip_prefix("1;") {
-        let suffix_char = body.chars().last()?;
-        if suffix_char.is_ascii_alphabetic() {
-            let modifier_and_event = body.strip_suffix(suffix_char)?;
-            let (modifier_text, event_type) = split_xterm_modifier_and_event(modifier_and_event)?;
-            let mod_value = modifier_text.parse::<u8>().ok()?.checked_sub(1)?;
-            let code = modified_key("1", suffix_char)?;
-            return Some(
-                TerminalKey::new(code, key_modifiers_from_u8(mod_value))
-                    .with_kind(parse_kitty_event_type(event_type)?),
-            );
-        }
-    }
-
-    let tilde_body = body.strip_suffix('~')?;
-    let (code_part, modifier_part) = tilde_body.split_once(';')?;
-    let (modifier_text, event_type) = split_xterm_modifier_and_event(modifier_part)?;
-    let mod_value = modifier_text.parse::<u8>().ok()?.checked_sub(1)?;
-    let code = modified_key(code_part, '~')?;
-    Some(
-        TerminalKey::new(code, key_modifiers_from_u8(mod_value))
-            .with_kind(parse_kitty_event_type(event_type)?),
-    )
+    let suffix = body.chars().next_back()?;
+    let (number, fields) = body.strip_suffix(suffix)?.split_once(';')?;
+    let code = modified_key(number, suffix)?;
+    let modifier = if let Some((modifier, text)) = fields.split_once(';') {
+        // Some terminals report function-key markers as associated text.
+        // The sequence final already identifies the key, so ignore them.
+        parse_kitty_associated_text(text)?;
+        modifier
+    } else {
+        fields
+    };
+    let (modifiers, kind) = parse_kitty_modifiers(modifier)?;
+    Some(TerminalKey::new(code, modifiers).with_kind(kind))
 }
 
-fn split_xterm_modifier_and_event(input: &str) -> Option<(&str, Option<&str>)> {
-    let modifier_and_event =
-        if let Some((modifier_and_event, associated_text)) = input.split_once(';') {
-            // Some terminals report function-key markers as associated text.
-            // The sequence final already identifies the key, so ignore them.
-            parse_kitty_associated_text(associated_text)?;
-            modifier_and_event
-        } else {
-            input
-        };
-    Some(split_modifier_and_event(modifier_and_event))
+fn kitty_number(value: &str) -> Option<u32> {
+    // Rust's unsigned parser also accepts a leading plus.
+    if value.starts_with('+') {
+        return None;
+    }
+    value.parse().ok()
 }
 
-fn split_modifier_and_event(input: &str) -> (&str, Option<&str>) {
-    match input.split_once(':') {
-        Some((modifier, event)) if !modifier.is_empty() => (modifier, Some(event)),
-        _ => (input, None),
-    }
-}
-
-fn parse_kitty_event_type(value: Option<&str>) -> Option<crossterm::event::KeyEventKind> {
-    match value.unwrap_or("1") {
-        "1" => Some(crossterm::event::KeyEventKind::Press),
-        "2" => Some(crossterm::event::KeyEventKind::Repeat),
-        "3" => Some(crossterm::event::KeyEventKind::Release),
-        _ => None,
-    }
+// CSI u, letter and tilde finals share the same one-based field. Keep known
+// bits even when a host sets bits above Num Lock.
+fn parse_kitty_modifiers(field: &str) -> Option<(KeyModifiers, KeyEventKind)> {
+    let (modifier, event) = field.split_once(':').unwrap_or((field, "1"));
+    let bits = if field.is_empty() {
+        0
+    } else {
+        kitty_number(modifier)?.checked_sub(1)?
+    };
+    let modifier = u8::try_from(bits & u32::from(u8::MAX)).ok()?;
+    let kind = match event {
+        "1" => KeyEventKind::Press,
+        "2" => KeyEventKind::Repeat,
+        "3" => KeyEventKind::Release,
+        _ => return None,
+    };
+    Some((key_modifiers_from_u8(modifier), kind))
 }
 
 // Keypad digits, operators and navigation map to ordinary keys, losing their
@@ -339,14 +326,23 @@ mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
     use shepr_term::KittyKeyboardFlags;
-    use shepr_term::key::{KeyChord, KeyboardProtocol, encode_terminal_key};
+    use shepr_term::key::{
+        KeyChord, KeyEncodeModes, KeyEncoding, KeyboardProtocol, encode_terminal_key,
+    };
 
     fn kitty_protocol(flags: u16) -> KeyboardProtocol {
         KeyboardProtocol::from_flags(KittyKeyboardFlags::from_bits_retain(flags))
     }
 
-    fn encode_key(key: KeyEvent, protocol: KeyboardProtocol) -> Vec<u8> {
-        encode_terminal_key(key.into(), protocol)
+    fn encode_key(key: impl Into<TerminalKey>, protocol: KeyboardProtocol) -> Vec<u8> {
+        let modes = KeyEncodeModes {
+            kitty_flags: protocol.kitty_flags(),
+            ..KeyEncodeModes::default()
+        };
+        let KeyEncoding::Bytes(bytes) = encode_terminal_key(key.into(), modes) else {
+            panic!("expected an encoded key");
+        };
+        bytes
     }
 
     fn assert_terminal_key_eq(
@@ -533,7 +529,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            encode_terminal_key(key, KeyboardProtocol::legacy()),
+            encode_key(key, KeyboardProtocol::legacy()),
             b"\x1bA"
         );
     }
@@ -550,7 +546,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            encode_terminal_key(key, KeyboardProtocol::legacy()),
+            encode_key(key, KeyboardProtocol::legacy()),
             b"\x1b\x06"
         );
     }
@@ -821,6 +817,34 @@ mod tests {
     }
 
     #[test]
+    fn kitty_modifiers_match_across_finals() {
+        for (alias, number, suffix) in [("57419", "1", "A"), ("57426", "3", "~")] {
+            for field in ["", "256", "258:2", "4294967295:3", "0", "4294967296", "1:4", "+1"] {
+                let kitty = parse_terminal_key_sequence(&format!("\x1b[{alias};{field}u"));
+                let special = parse_terminal_key_sequence(&format!("\x1b[{number};{field}{suffix}"));
+                assert_eq!(special, kitty, "{field:?} {suffix}");
+                assert_eq!(
+                    kitty.is_some(),
+                    matches!(field, "" | "256" | "258:2" | "4294967295:3")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_alternates_require_scalars_and_at_most_three_slots() {
+        for fields in [
+            "97:", "97::", "97:55296", "97:1114112", "97:+65", "97::bad", "97::55296",
+            "97:65:1114112", "97:65:98:99",
+        ] {
+            assert_eq!(parse_terminal_key_sequence(&format!("\x1b[{fields}u")), None);
+        }
+        let key = parse_terminal_key_sequence("\x1b[97:65:98u").expect("valid alternates");
+        assert_eq!(key.shifted_codepoint, Some('A'));
+        assert_eq!(key.modifiers, KeyModifiers::SHIFT);
+    }
+
+    #[test]
     fn parse_kitty_modifier_field_keeps_only_defined_bits() {
         // 1 + (256 | 1): an undefined high bit plus shift.
         let key = parse_terminal_key_sequence("\x1b[97;258u").expect("test precondition");
@@ -942,7 +966,7 @@ mod tests {
     #[test]
     fn legacy_lf_roundtrips_as_lf() {
         let key = parse_terminal_key_sequence("\n").expect("test precondition");
-        assert_eq!(encode_terminal_key(key, KeyboardProtocol::legacy()), b"\n");
+        assert_eq!(encode_key(key, KeyboardProtocol::legacy()), b"\n");
     }
 
     #[test]
@@ -1151,7 +1175,7 @@ mod tests {
             (&upper, 31, b"\x1b[97:65;2:1;65u".as_slice()),
         ] {
             assert_eq!(
-                encode_terminal_key(key.clone(), kitty_protocol(flags)),
+                encode_key(key.clone(), kitty_protocol(flags)),
                 expected,
                 "flags={flags} key={key:?}"
             );
@@ -1160,7 +1184,7 @@ mod tests {
         // Without REPORT_ALL_KEYS committed text stays plain text.
         for flags in [1, 3, 7, 17, 23] {
             assert_eq!(
-                encode_terminal_key(upper.clone(), kitty_protocol(flags)),
+                encode_key(upper.clone(), kitty_protocol(flags)),
                 b"A",
                 "flags={flags}"
             );
@@ -1171,7 +1195,7 @@ mod tests {
     fn legacy_alt_shift_punctuation_uses_shifted_text() {
         let key = parse_terminal_key_sequence("\x1b[44:60;4u").expect("test precondition");
         assert_eq!(
-            encode_terminal_key(key, KeyboardProtocol::legacy()),
+            encode_key(key, KeyboardProtocol::legacy()),
             b"\x1b<"
         );
     }
@@ -1238,7 +1262,7 @@ mod tests {
         assert_eq!(key.code, KeyCode::Char('c'));
         assert_eq!(key.modifiers, KeyModifiers::SUPER);
         assert_eq!(
-            encode_terminal_key(key, KeyboardProtocol::legacy()),
+            encode_key(key, KeyboardProtocol::legacy()),
             sequence.as_bytes()
         );
     }
@@ -1264,7 +1288,7 @@ mod tests {
         ];
         for (code, expected) in cases {
             let key = TerminalKey::new(code, KeyModifiers::empty());
-            let encoded = encode_terminal_key(key, kitty_protocol(11));
+            let encoded = encode_key(key, kitty_protocol(11));
             assert_eq!(encoded, expected.as_bytes(), "{code:?}");
             let parsed = parse_terminal_key_sequence(expected).expect("test precondition");
             assert_terminal_key_eq(
@@ -1278,7 +1302,7 @@ mod tests {
 
         let release = TerminalKey::new(KeyCode::Left, KeyModifiers::ALT | KeyModifiers::SHIFT)
             .with_kind(KeyEventKind::Release);
-        let encoded = encode_terminal_key(release, kitty_protocol(3));
+        let encoded = encode_key(release, kitty_protocol(3));
         assert_eq!(encoded, b"\x1b[1;4:3D");
         for keypad_code in 57417..=57426 {
             assert!(!String::from_utf8_lossy(&encoded).contains(&keypad_code.to_string()));
@@ -1307,7 +1331,7 @@ mod tests {
                     KeyboardProtocol::from_flags(KittyKeyboardFlags::REPORT_ALL_KEYS),
                 ] {
                     let encoded =
-                        encode_terminal_key(TerminalKey::new(key.code, modifiers), protocol);
+                        encode_key(TerminalKey::new(key.code, modifiers), protocol);
                     let parsed = parse_terminal_key_sequence(
                         std::str::from_utf8(&encoded).expect("ASCII form"),
                     )

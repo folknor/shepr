@@ -9,32 +9,28 @@ use shepr_launch::invocation::{
     COMMAND_STATUS, COMMAND_STOP, FLAG_START, option_name_from_flag,
 };
 
-/// Writes CLI output to stdout, as `std::print!` does (a failed write
-/// panics), unless a test has captured this thread's output.
-fn write_cli_output(arguments: std::fmt::Arguments<'_>) {
+pub(crate) fn write_output(
+    mut writer: impl std::io::Write,
+    arguments: std::fmt::Arguments<'_>,
+) -> std::io::Result<()> {
+    writer.write_fmt(arguments)?;
+    writer.flush()
+}
+
+/// Stop writes its own rows without restoring SIGPIPE. It must finish the
+/// local stop even if the pipe closes during the remote rows.
+pub(crate) fn write_cli_output(arguments: std::fmt::Arguments<'_>) -> std::io::Result<()> {
     if output_capture::write(arguments) {
-        return;
+        return Ok(());
     }
-    use std::io::Write as _;
     shepr_platform::begin_cli_output();
-    if let Err(error) = std::io::stdout().lock().write_fmt(arguments) {
-        panic!("write CLI output: {error}");
-    }
+    write_output(std::io::stdout().lock(), arguments)
 }
 
-macro_rules! print {
-    ($($arg:tt)*) => {{
-        $crate::cli::write_cli_output(format_args!($($arg)*));
-    }};
-}
-
-macro_rules! println {
-    () => {{
-        $crate::cli::write_cli_output(format_args!("\n"));
-    }};
-    ($($arg:tt)*) => {{
-        $crate::cli::write_cli_output(format_args!("{}\n", format_args!($($arg)*)));
-    }};
+macro_rules! outputln {
+    ($($arg:tt)*) => {
+        $crate::cli::write_cli_output(format_args!("{}\n", format_args!($($arg)*)))
+    };
 }
 
 mod detect;
@@ -106,7 +102,7 @@ fn typed_parser_mismatch_message(name: &str, matches: &ArgMatches) -> String {
 }
 
 /// Parses argv. On a usage error, or when `--help` for a subcommand was asked
-/// for, clap's message has already been printed and the exit code is returned.
+/// for, clap handles the output here. A lost help message exits with an error.
 pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
     if let Some(launch) = root_exit_flags_before_subcommand(args) {
         return Ok(launch);
@@ -120,9 +116,9 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
                     let start = matches::try_value(bridge, option_name_from_flag(FLAG_START))
                         .map_err(|error| {
                             shepr_platform::begin_cli_output();
-                            eprintln!(
+                            print_notice(&format_args!(
                                 "error: remote bridge start option does not match its parser: {error}"
-                            );
+                            ));
                             shepr_launch::process_status::ProcessStatus::Usage as i32
                         })?;
                     start.map_or(Launch::ClientBridge, Launch::StartingClientBridge)
@@ -136,7 +132,7 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
                     // cannot refuse itself (`status --all` with a subcommand).
                     None => {
                         shepr_platform::begin_cli_output();
-                        eprintln!("{}", typed_parser_mismatch_message(name, matches));
+                        print_notice(&typed_parser_mismatch_message(name, matches));
                         return Err(shepr_launch::process_status::ProcessStatus::Usage as i32);
                     }
                 },
@@ -152,7 +148,10 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
         Err(error) => {
             shepr_platform::begin_cli_output();
             if let Err(print_error) = error.print() {
-                std::eprintln!("error: {print_error}");
+                print_notice(&format_args!("error: {print_error}"));
+                if error.exit_code() == 0 {
+                    return Err(shepr_launch::process_status::ProcessStatus::Failed as i32);
+                }
             }
             Err(error.exit_code())
         }
@@ -194,12 +193,11 @@ fn root_exit_flags_before_subcommand(args: &[String]) -> Option<Launch> {
     }
 }
 
-pub(crate) fn print_help() {
-    shepr_platform::begin_cli_output();
+pub(crate) fn print_help() -> CliResult<()> {
     let help = spec::command().render_help().to_string();
-    print!("{help}");
+    write_cli_output(format_args!("{help}"))?;
     if !help.ends_with("\n\n") {
-        println!();
+        outputln!("")?;
     }
     // Help names both config files for diagnosis without reading them. An
     // unusable config location costs only those lines, not the log paths.
@@ -208,31 +206,32 @@ pub(crate) fn print_help() {
             if let (Some(client), Some(server)) =
                 (paths.client_config_file(), paths.server_config_file())
             {
-                println!("Client config: {}", client.display());
-                println!("Server config: {}", server.display());
+                outputln!("Client config: {}", client.display())?;
+                outputln!("Server config: {}", server.display())?;
             }
             Ok(paths)
         }
         Err(error) => {
-            println!("Config:        unavailable ({error})");
+            outputln!("Config:        unavailable ({error})")?;
             shepr_paths::AppPaths::resolve()
         }
     };
     match paths {
         Ok(paths) => {
-            println!(
+            outputln!(
                 "Logs:          {}",
                 shepr_platform::logging::help_log_paths_summary(
                     &paths.server_log(),
                     &paths.client_log(),
                     &paths.boot_log_path(),
                 )
-            );
+            )?;
         }
         Err(error) => {
-            println!("Logs:          unavailable ({error})");
+            outputln!("Logs:          unavailable ({error})")?;
         }
     }
+    Ok(())
 }
 
 /// Runs one parsed CLI command. Launch modes are handled by `main` directly.
@@ -268,7 +267,9 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
             let matches = spec::drive_command()
                 .try_get_matches_from(args)
                 .map_err(|_| invalid())?;
-            let Some(command @ drive::Command::Call { .. }) = drive::parse(&matches) else {
+            let Some(command @ (drive::Command::Call { .. } | drive::Command::ListAll)) =
+                drive::parse(&matches)
+            else {
                 return Err(invalid().into());
             };
             drive::run(&command, Some((fleet, show)))
@@ -435,6 +436,34 @@ mod tests {
     use super::{CliCommand, CliError, Launch};
     use shepr_core::env::EnvVar;
     use shepr_test_fixtures::*;
+
+    #[test]
+    fn output_propagates_write_and_flush_failures() {
+        use std::io::{self, ErrorKind, Write};
+
+        struct FailingWriter {
+            fail_write: bool,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.fail_write {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(ErrorKind::Other.into())
+            }
+        }
+
+        for (fail_write, expected) in [(true, ErrorKind::BrokenPipe), (false, ErrorKind::Other)] {
+            let error = super::write_output(FailingWriter { fail_write }, format_args!("report"))
+                .expect_err("lost output");
+            assert_eq!(error.kind(), expected);
+        }
+    }
 
     pub(super) fn parse(args: &[&str]) -> Launch {
         let mut argv = vec!["shepr".to_string()];

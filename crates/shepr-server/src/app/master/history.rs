@@ -15,11 +15,31 @@ pub(super) fn now() -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
+/// Keep the saved string representation, including old unusable ids.
+/// Restore decides whether to resume or recap after reading the checkpoint.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(super) struct ClaudeSessionId(String);
+
+impl From<&str> for ClaudeSessionId {
+    fn from(id: &str) -> Self {
+        Self(id.to_owned())
+    }
+}
+
+impl std::ops::Deref for ClaudeSessionId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 // Separate log rows never move the public revision or split action/report pairs.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Session {
-    pub id: Option<String>,
+    pub id: Option<ClaudeSessionId>,
     pub reply: Option<u64>,
     pub report: super::ProcessReport,
     pub cursor: usize,
@@ -260,7 +280,7 @@ impl Thread {
 
 pub(super) struct History {
     file: File,
-    id: String,
+    id: super::binding::ConversationId,
     thread: Thread,
     pending: Transition,
 }
@@ -355,13 +375,13 @@ impl History {
         let mut history = Self {
             file,
             thread,
-            id,
+            id: super::binding::ConversationId(id),
             pending: Transition::default(),
         };
-        if history.id.is_empty() {
+        if history.id.0.is_empty() {
             let id = format!("master-{:016x}", shepr_platform::unpredictable_token()?);
             history.append(serde_json::to_vec(&id)?)?;
-            history.id = id;
+            history.id.0 = id;
         }
         let conversation = history.summary();
         if conversation.state == State::Blocked {
@@ -410,7 +430,7 @@ impl History {
     }
     pub(super) fn summary(&self) -> Conversation {
         Conversation {
-            id: self.id.clone(),
+            id: self.id.0.clone(),
             state: self.last().map_or(State::Idle, Event::state),
             revision: self.thread.offsets.len(),
         }

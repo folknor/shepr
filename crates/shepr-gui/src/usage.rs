@@ -347,7 +347,7 @@ impl Desktop {
             self.usage_detail = None;
             return root;
         };
-        let keys = self.shortcut_label("limits");
+        let keys = self.shortcut_label(shepr_config::WindowKey::Limits);
         let close = if keys.is_empty() {
             "Close (Esc)".to_owned()
         } else {

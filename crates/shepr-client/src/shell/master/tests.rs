@@ -6,7 +6,7 @@ use crate::shell::{
 };
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use shepr_api::{
-    error::{ApiError, encode_result},
+    error::{ApiError, ApiErrorCode, encode_result},
     schema::master::Action,
 };
 use shepr_termio::input::raw_input::RawInputEvent;
@@ -558,10 +558,7 @@ fn a_known_rejection_restores_the_draft_and_leaving_master_only_glances() {
         id,
         body: encode_result(
             "master".into(),
-            Err(ApiError::new(
-                ApiErrorCode::InvalidRequest,
-                "stale conversation",
-            )),
+            Err(ApiError::new(ApiErrorCode::InvalidRequest, "stale conversation").refused()),
         ),
     });
     assert!(step(&mut state).is_none());

@@ -2,11 +2,6 @@
 
 use std::time::Duration;
 
-/// Full discovery produces at most one PATH candidate and the two known
-/// install locations (`discovery::ordered_candidates` holds it to this). The
-/// Connect and Restart deadlines include a status probe for each.
-pub(crate) const MAX_REMOTE_EXECUTABLE_CANDIDATES: u32 = 3;
-
 /// Maximum UTF-8 bytes in an absolute remote executable path. The bound
 /// admits normal paths while rejecting unexpectedly large host output before
 /// it is reused in a shell command.
@@ -57,8 +52,7 @@ pub(crate) const SERVER_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(10
 /// completion latency without spinning on `try_wait`.
 pub(crate) const SSH_CHILD_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Bytes retained from SSH stdout. Discovery and status output are small; the
-/// cap allows banners and structured results while bounding remote output. The
+/// Complete SSH stdout after the marker. Larger replies fail capture. The
 /// largest result is a drive read, whose reply came in as one API request, so
 /// this leaves room for the rest of the report around a reply of that size.
 pub(crate) const SSH_STDOUT_CAPTURE_LIMIT: usize =
@@ -137,8 +131,9 @@ pub(crate) const COMMAND_CLEANUP_RESERVE: Duration =
     PIPE_DRAIN_GRACE.saturating_add(SSH_CHILD_PROCESS_POLL_INTERVAL.saturating_mul(2));
 
 // Both operator modes re-verify a cached executable. If it no longer matches,
-// resolution can run the two discovery commands and probe each candidate.
-const SSH_OPERATOR_MAX_RESOLUTION_COMMANDS: u32 = 1 + 2 + MAX_REMOTE_EXECUTABLE_CANDIDATES;
+// resolution can run every search and probe each candidate.
+pub(crate) const SSH_OPERATOR_MAX_RESOLUTION_COMMANDS: u32 =
+    1 + crate::discovery::discovery_commands();
 
 /// The bridge phase of an operator's Connect or Restart: one connection
 /// attempt with the remote launch inside it, since a starting bridge launches
@@ -285,8 +280,6 @@ mod tests {
 
     #[test]
     fn operator_budgets_cover_verification_discovery_status_stop_and_start() {
-        assert_eq!(MAX_REMOTE_EXECUTABLE_CANDIDATES, 3);
-        assert_eq!(SSH_OPERATOR_MAX_RESOLUTION_COMMANDS, 6);
         assert_eq!(
             SSH_START_ATTEMPT_BUDGET,
             SSH_COMMAND_TIMEOUT

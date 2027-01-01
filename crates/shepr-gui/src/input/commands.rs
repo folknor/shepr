@@ -1,78 +1,78 @@
 use super::*;
 use shepr_client::LocationTarget;
 
-// Name, label and whether a spoken phrase may invoke the command.
-pub(crate) const TRANSCRIPT: &[(&str, &str, bool)] = &[
-    ("master_previous", "Previous Master question", true),
-    ("master_next", "Next Master question", true),
-    ("master_start", "Start of Master transcript", true),
-    ("master_end", "Latest Master message", true),
+// Action, label and whether a spoken phrase may invoke the command.
+pub(crate) const TRANSCRIPT: &[(W, &str, bool)] = &[
+    (W::MasterPrevious, "Previous Master question", true),
+    (W::MasterNext, "Next Master question", true),
+    (W::MasterStart, "Start of Master transcript", true),
+    (W::MasterEnd, "Latest Master message", true),
 ];
 
-pub(crate) const LOCAL: &[(&str, &str, bool)] = &[
-    ("commands", "Commands and shortcuts", true),
-    ("interrupt", "Interrupt what is working", true),
-    ("interrupt_master", "Interrupt Master", true),
-    ("interrupt_agent", "Interrupt the focused agent", true),
-    ("master", "Toggle Master", true),
-    ("next_machine", "Next connected machine", true),
-    ("attention", "Next blocked agent", true),
-    ("copy", "Copy selection", true),
-    ("paste", "Paste clipboard", false),
-    ("picture", "Save window picture", false),
-    ("builds", "Toggle build queue", true),
-    ("meters", "Toggle performance meters", false),
-    ("copy_meters", "Copy performance figures", false),
-    ("vector_text", "Toggle vector text", false),
-    ("limits", "Account limits", true),
-    ("settings", "Open settings", true),
-    ("reset_layout", "Restore default layout", false),
-    ("speech", "Speak here (hold or double tap)", false),
+pub(crate) const LOCAL: &[(W, &str, bool)] = &[
+    (W::Commands, "Commands and shortcuts", true),
+    (W::Interrupt, "Interrupt what is working", true),
+    (W::InterruptMaster, "Interrupt Master", true),
+    (W::InterruptAgent, "Interrupt the focused agent", true),
+    (W::Master, "Toggle Master", true),
+    (W::NextMachine, "Next connected machine", true),
+    (W::Attention, "Next blocked agent", true),
+    (W::Copy, "Copy selection", true),
+    (W::Paste, "Paste clipboard", false),
+    (W::Picture, "Save window picture", false),
+    (W::Builds, "Toggle build queue", true),
+    (W::Meters, "Toggle performance meters", false),
+    (W::CopyMeters, "Copy performance figures", false),
+    (W::VectorText, "Toggle vector text", false),
+    (W::Limits, "Account limits", true),
+    (W::Settings, "Open settings", true),
+    (W::ResetLayout, "Restore default layout", false),
+    (W::Speech, "Speak here (hold or double tap)", false),
     (
-        "speech_master",
+        W::SpeechMaster,
         "Speak to Master (hold or double tap)",
         false,
     ),
-    ("toggle_speech", "Toggle hands-free speech", false),
+    (W::ToggleSpeech, "Toggle hands-free speech", false),
     (
-        "toggle_speech_master",
+        W::ToggleSpeechMaster,
         "Toggle hands-free Master speech",
         false,
     ),
-    ("language", "Switch dictation language", true),
-    ("microphone", "Choose microphone", true),
+    (W::Language, "Switch dictation language", true),
+    (W::Microphone, "Choose microphone", true),
 ];
 
-pub(crate) fn master_command(name: &str) -> bool {
+pub(crate) fn master_command(name: W) -> bool {
     matches!(
         name,
-        "commands"
-            | "interrupt"
-            | "interrupt_master"
-            | "interrupt_agent"
-            | "master"
-            | "next_machine"
-            | "attention"
-            | "copy"
-            | "paste"
-            | "picture"
-            | "builds"
-            | "meters"
-            | "copy_meters"
-            | "vector_text"
-            | "limits"
-            | "settings"
-            | "reset_layout"
-            | "speech"
-            | "speech_master"
-            | "toggle_speech"
-            | "toggle_speech_master"
-            | "language"
-            | "microphone"
-            | "master_previous"
-            | "master_next"
-            | "master_start"
-            | "master_end"
+        W::Commands
+            | W::Interrupt
+            | W::InterruptMaster
+            | W::InterruptAgent
+            | W::Master
+            | W::NextMachine
+            | W::Attention
+            | W::Copy
+            | W::Paste
+            | W::Picture
+            | W::Builds
+            | W::Meters
+            | W::CopyMeters
+            | W::VectorText
+            | W::Limits
+            | W::Settings
+            | W::ResetLayout
+            | W::Speech
+            | W::SpeechMaster
+            | W::ToggleSpeech
+            | W::ToggleSpeechMaster
+            | W::Language
+            | W::Microphone
+            | W::MasterPrevious
+            | W::MasterNext
+            | W::MasterStart
+            | W::MasterEnd
     )
 }
 
@@ -87,21 +87,21 @@ pub(crate) fn master_navigation(action: shepr_termio::input::KeybindAction) -> b
 impl Desktop {
     pub(crate) fn local_command(
         &mut self,
-        name: &str,
+        name: W,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         match name {
-            "commands" if self.display.destination().is_none_or(|d| d.terminal) => {
+            W::Commands if self.display.destination().is_none_or(|d| d.terminal) => {
                 self.open_commands(cx);
             }
-            "interrupt" | "interrupt_master" | "interrupt_agent" => self.interrupt_work(name, cx),
-            "master" => self.show_master(!self.master.open, cx),
-            "picture" => self.save_picture(window, cx),
-            "builds" => self.toggle_builds(cx),
-            "meters" => self.toggle_meters(cx),
-            "vector_text" => self.toggle_vector(cx),
-            "copy_meters" => {
+            W::Interrupt | W::InterruptMaster | W::InterruptAgent => self.interrupt_work(name.name(), cx),
+            W::Master => self.show_master(!self.master.open, cx),
+            W::Picture => self.save_picture(window, cx),
+            W::Builds => self.toggle_builds(cx),
+            W::Meters => self.toggle_meters(cx),
+            W::VectorText => self.toggle_vector(cx),
+            W::CopyMeters => {
                 if let Some(text) = self.figures() {
                     cx.write_clipboard(
                         gpui::ClipboardKind::Standard,
@@ -109,15 +109,15 @@ impl Desktop {
                     );
                 }
             }
-            "limits" if !self.display.accounts.is_empty() => self.open_usage(0, cx),
-            "settings" => self.open_settings(cx),
-            "reset_layout" => {
+            W::Limits if !self.display.accounts.is_empty() => self.open_usage(0, cx),
+            W::Settings => self.open_settings(cx),
+            W::ResetLayout => {
                 self.usage_detail = None;
                 self.reset_layout();
             }
-            "copy" | "paste" if self.master.open => {
+            W::Copy | W::Paste if self.master.open => {
                 let editor_key = Keystroke {
-                    key: if name == "copy" { "c" } else { "v" }.into(),
+                    key: if name == W::Copy { "c" } else { "v" }.into(),
                     key_char: None,
                     modifiers: Modifiers {
                         control: true,
@@ -126,8 +126,8 @@ impl Desktop {
                 };
                 self.master.key(&editor_key, false, cx);
             }
-            "copy" => self.send_input(WindowInput::Copy, cx),
-            "paste" => {
+            W::Copy => self.send_input(WindowInput::Copy, cx),
+            W::Paste => {
                 if let Some(text) = cx
                     .read_clipboard(gpui::ClipboardKind::Standard)
                     .and_then(|i| i.text())
@@ -135,13 +135,13 @@ impl Desktop {
                     self.send_input(WindowInput::Paste(text), cx);
                 }
             }
-            "language" => self.switch_language(cx),
-            "microphone" => self.microphones(cx),
-            "speech" | "toggle_speech" => self.toggle_speech(false, cx),
-            "speech_master" | "toggle_speech_master" => self.toggle_speech(true, cx),
-            "next_machine" | "attention" => {
+            W::Language => self.switch_language(cx),
+            W::Microphone => self.microphones(cx),
+            W::Speech | W::ToggleSpeech => self.toggle_speech(false, cx),
+            W::SpeechMaster | W::ToggleSpeechMaster => self.toggle_speech(true, cx),
+            W::NextMachine | W::Attention => {
                 let nav = &self.display.nav;
-                let action = if name == "attention" {
+                let action = if name == W::Attention {
                     nav.next_blocked()
                 } else {
                     let start = nav
@@ -166,5 +166,28 @@ impl Desktop {
             _ => {}
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_local_key_has_one_command_and_speech_policy() {
+        let mut listed: Vec<_> = LOCAL.iter().chain(TRANSCRIPT).map(|row| row.0).collect();
+        shepr_config::keybinding_rows! {
+            $ local_commands;
+            local(variant = $variant)
+            => {
+                // Master has a shell binding too, but the GUI handles it locally.
+                for action in [W::Master, $(W::$variant,)*] {
+                    let index = listed.iter().position(|key| *key == action)
+                        .unwrap_or_else(|| panic!("missing command {action:?}"));
+                    listed.swap_remove(index);
+                }
+            }
+        }
+        assert!(listed.is_empty(), "duplicate or unexpected commands {listed:?}");
     }
 }

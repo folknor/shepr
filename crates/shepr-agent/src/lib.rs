@@ -15,53 +15,6 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize, de::Visitor};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(usize)]
-pub enum Agent {
-    Pi,
-    Claude,
-    Codex,
-    Gemini,
-    Cursor,
-    Devin,
-    Antigravity,
-    Cline,
-    Omp,
-    Mastracode,
-    OpenCode,
-    GithubCopilot,
-    Kimi,
-    Kiro,
-    Droid,
-    Amp,
-    Grok,
-    Kilo,
-    Qodercli,
-    Qwen,
-    Letta,
-    Maki,
-    Muse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IntegrationTarget {
-    Pi,
-    Omp,
-    Claude,
-    Codex,
-    Copilot,
-    Devin,
-    Droid,
-    Kimi,
-    Opencode,
-    Kilo,
-    Cursor,
-    Mastracode,
-    AntigravityCli,
-    Grok,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRefPolicy {
     Id,
@@ -91,163 +44,6 @@ impl ResumeSupport {
 }
 
 const CONVERSATION_FLAG: &str = "--conversation";
-
-/// The action word an integration associates with an event before its bundled
-/// decoder writes a report directly to the server socket. It is
-/// not an `AgentState`: `Session` reports only a session id and carries no
-/// state, and `Working`, `Blocked` and `Idle` are names of the hook-report
-/// vocabulary that the server interprets (and may park or reject by arbitration),
-/// not a presented or detected state. The overlap in spelling is deliberate and
-/// there is no conversion to `AgentState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntegrationHookAction {
-    Session,
-    Working,
-    Blocked,
-    Idle,
-}
-
-impl IntegrationHookAction {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Session => "session",
-            Self::Working => "working",
-            Self::Blocked => "blocked",
-            Self::Idle => "idle",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IntegrationHookEvent {
-    pub event: &'static str,
-    pub matcher: Option<&'static str>,
-    pub action: Option<IntegrationHookAction>,
-}
-
-const fn hook_event(
-    event: &'static str,
-    matcher: Option<&'static str>,
-    action: Option<IntegrationHookAction>,
-) -> IntegrationHookEvent {
-    IntegrationHookEvent {
-        event,
-        matcher,
-        action,
-    }
-}
-
-pub const KIMI_OTHER_TOOL_MATCHER: &str = "^(?!AskUserQuestion$).*$";
-pub const KIMI_ASK_USER_QUESTION_MATCHER: &str = "^AskUserQuestion$";
-const KIMI_HOOK_EVENTS: &[IntegrationHookEvent] = &[
-    hook_event("SessionStart", None, Some(IntegrationHookAction::Session)),
-    hook_event(
-        "UserPromptSubmit",
-        None,
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event(
-        "PreToolUse",
-        Some(KIMI_OTHER_TOOL_MATCHER),
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event(
-        "PreToolUse",
-        Some(KIMI_ASK_USER_QUESTION_MATCHER),
-        Some(IntegrationHookAction::Blocked),
-    ),
-    hook_event(
-        "PostToolUse",
-        Some(KIMI_ASK_USER_QUESTION_MATCHER),
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event(
-        "PostToolUseFailure",
-        Some(KIMI_ASK_USER_QUESTION_MATCHER),
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event("SubagentStart", None, Some(IntegrationHookAction::Working)),
-    hook_event("PreCompact", None, Some(IntegrationHookAction::Working)),
-    hook_event(
-        "PermissionRequest",
-        None,
-        Some(IntegrationHookAction::Blocked),
-    ),
-    hook_event(
-        "PermissionResult",
-        None,
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event("Stop", None, Some(IntegrationHookAction::Idle)),
-    hook_event("Interrupt", None, Some(IntegrationHookAction::Idle)),
-];
-const COPILOT_HOOK_EVENTS: &[IntegrationHookEvent] = &[hook_event("SessionStart", None, None)];
-pub const CLAUDE_SESSION_START_EVENT: IntegrationHookEvent =
-    hook_event("SessionStart", None, Some(IntegrationHookAction::Session));
-const CLAUDE_HOOK_EVENTS: &[IntegrationHookEvent] = &[CLAUDE_SESSION_START_EVENT];
-const CODEX_HOOK_EVENTS: &[IntegrationHookEvent] = &[
-    hook_event("SessionStart", None, Some(IntegrationHookAction::Session)),
-    hook_event(
-        "UserPromptSubmit",
-        None,
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event("Stop", None, Some(IntegrationHookAction::Idle)),
-    hook_event("Interrupt", None, Some(IntegrationHookAction::Idle)),
-];
-const DEVIN_HOOK_EVENTS: &[IntegrationHookEvent] = &[
-    hook_event("SessionStart", None, Some(IntegrationHookAction::Session)),
-    hook_event(
-        "UserPromptSubmit",
-        None,
-        Some(IntegrationHookAction::Session),
-    ),
-];
-const DROID_HOOK_EVENTS: &[IntegrationHookEvent] = &[hook_event(
-    "SessionStart",
-    None,
-    Some(IntegrationHookAction::Session),
-)];
-const GROK_HOOK_EVENTS: &[IntegrationHookEvent] = &[hook_event(
-    "SessionStart",
-    None,
-    Some(IntegrationHookAction::Session),
-)];
-const CURSOR_HOOK_EVENTS: &[IntegrationHookEvent] = &[hook_event(
-    "sessionStart",
-    None,
-    Some(IntegrationHookAction::Session),
-)];
-const ANTIGRAVITY_HOOK_EVENTS: &[IntegrationHookEvent] = &[
-    // PreInvocation supplies conversationId. Other events cannot report a safe
-    // lifecycle state, and Stop denotes end of turn rather than process exit.
-    hook_event("PreInvocation", None, Some(IntegrationHookAction::Session)),
-];
-const MASTRACODE_HOOK_EVENTS: &[IntegrationHookEvent] = &[
-    hook_event("SessionStart", None, Some(IntegrationHookAction::Session)),
-    hook_event(
-        "UserPromptSubmit",
-        None,
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event("AgentStart", None, Some(IntegrationHookAction::Working)),
-    hook_event("PreToolUse", None, Some(IntegrationHookAction::Working)),
-    hook_event(
-        "PermissionRequest",
-        None,
-        Some(IntegrationHookAction::Blocked),
-    ),
-    hook_event(
-        "PermissionResult",
-        None,
-        Some(IntegrationHookAction::Working),
-    ),
-    hook_event("SubagentStart", None, Some(IntegrationHookAction::Working)),
-    hook_event("SubagentEnd", None, Some(IntegrationHookAction::Working)),
-    hook_event("Interrupt", None, Some(IntegrationHookAction::Idle)),
-    hook_event("AgentEnd", None, Some(IntegrationHookAction::Idle)),
-    hook_event("Stop", None, Some(IntegrationHookAction::Idle)),
-];
 
 /// Session transitions and report requirements of an integration's event vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,27 +186,66 @@ pub struct AgentDescriptor {
     pub resume_support: Option<ResumeSupport>,
 }
 
-pub const AGENTS: [AgentDescriptor; 23] = [
-    AgentDescriptor {
-        agent: Agent::Pi,
+// The row order defines both discriminants and descriptor indices. Each
+// optional target declares its inverse and exact wire spelling here too.
+// Executable aliases and config labels never participate in source parsing.
+macro_rules! agents {
+    ($($agent:ident $(=> $target:ident($source:literal, $cap:ident, $policy:ident))?
+        { $($field:ident: $value:expr,)* }
+    )*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(usize)]
+        pub enum Agent { $($agent,)* }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum IntegrationTarget { $($($target,)?)* }
+
+        impl IntegrationTarget {
+            pub const fn agent(self) -> Agent {
+                match self { $($(Self::$target => Agent::$agent,)?)* }
+            }
+
+            pub const fn source(self) -> &'static str {
+                match self { $($(Self::$target => $source,)?)* }
+            }
+
+            pub const fn integration(self) -> IntegrationDescriptor {
+                match self {
+                    $($(Self::$target => IntegrationDescriptor {
+                        target: self,
+                        capability: IntegrationCapability::$cap,
+                        session_policy: HookSessionPolicy::$policy,
+                    },)?)*
+                }
+            }
+        }
+
+        pub const AGENTS: [AgentDescriptor; [$(Agent::$agent,)*].len()] = [
+            $(AgentDescriptor {
+                agent: Agent::$agent,
+                integration: agents!(@integration $($target)?),
+                $($field: $value,)*
+            },)*
+        ];
+    };
+    (@integration) => { None };
+    (@integration $target:ident) => { Some(IntegrationTarget::$target.integration()) };
+}
+
+agents! {
+    Pi => Pi("shepr:pi", FullLifecycle, PI) {
         config_dir_override: Some(shepr_core::env::EnvVar::PiCodingAgentDir),
         session_markers: &[],
         label: "pi",
         aliases: &[],
         executable: "pi",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Pi,
-            IntegrationCapability::FullLifecycle,
-            HookSessionPolicy::PI,
-            &[],
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::IdOrPath,
             ResumeArgs::FlagValue("--session"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Claude,
+    }
+    Claude => Claude("shepr:claude", ScreenOwnedSession, CLAUDE) {
         config_dir_override: Some(shepr_core::env::ConfigRoot::Claude.variable()),
         session_markers: &[
             shepr_core::env::ChildEnv::ClaudeCode,
@@ -423,363 +258,216 @@ pub const AGENTS: [AgentDescriptor; 23] = [
         label: "claude",
         aliases: &["claude-code"],
         executable: "claude",
-        integration: Some(IntegrationDescriptor::claude()),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--resume"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Codex,
+    }
+    Codex => Codex("shepr:codex", PartialState, CODEX) {
         config_dir_override: Some(shepr_core::env::ConfigRoot::Codex.variable()),
         session_markers: &[shepr_core::env::ChildEnv::CodexThreadId],
         label: "codex",
         aliases: &[],
         executable: "codex",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Codex,
-            IntegrationCapability::PartialState,
-            HookSessionPolicy::CODEX,
-            CODEX_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::Subcommand("resume"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Gemini,
+    }
+    Gemini {
         config_dir_override: None,
         session_markers: &[],
         label: "gemini",
         aliases: &[],
         executable: "gemini",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Cursor,
+    }
+    Cursor => Cursor("shepr:cursor", ScreenOwnedSession, DEFAULT) {
         config_dir_override: Some(shepr_core::env::EnvVar::CursorConfigDir),
         session_markers: &[],
         label: "cursor",
         aliases: &["cursor-agent"],
         executable: "cursor-agent",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Cursor,
-            IntegrationCapability::ScreenOwnedSession,
-            HookSessionPolicy::DEFAULT,
-            CURSOR_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--resume"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Devin,
+    }
+    Devin => Devin("shepr:devin", ScreenOwnedSession, DEFAULT) {
         config_dir_override: None,
         session_markers: &[],
         label: "devin",
         aliases: &["devin-cli", "devin cli"],
         executable: "devin",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Devin,
-            IntegrationCapability::ScreenOwnedSession,
-            HookSessionPolicy::DEFAULT,
-            DEVIN_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--resume"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Antigravity,
+    }
+    Antigravity => AntigravityCli("shepr:agy", IdentityOnly, ANTIGRAVITY) {
         config_dir_override: Some(shepr_core::env::EnvVar::AntigravityCliConfigDir),
         session_markers: &[],
         label: "agy",
         aliases: &["antigravity", "antigravity-cli"],
         executable: "agy",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::AntigravityCli,
-            IntegrationCapability::IdentityOnly,
-            HookSessionPolicy::ANTIGRAVITY,
-            ANTIGRAVITY_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue(CONVERSATION_FLAG),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Cline,
+    }
+    Cline {
         config_dir_override: None,
         session_markers: &[],
         label: "cline",
         aliases: &[".cline"],
         executable: "cline",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Omp,
+    }
+    Omp => Omp("shepr:omp", FullLifecycle, OMP) {
         config_dir_override: Some(shepr_core::env::EnvVar::PiConfigDir),
         session_markers: &[shepr_core::env::ChildEnv::Ompcode],
         label: "omp",
         aliases: &[],
         executable: "omp",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Omp,
-            IntegrationCapability::FullLifecycle,
-            HookSessionPolicy::OMP,
-            &[],
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::IdOrPath,
             ResumeArgs::InlineFlag("--resume="),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Mastracode,
+    }
+    Mastracode => Mastracode("shepr:mastracode", FullLifecycle, MASTRACODE) {
         config_dir_override: None,
         session_markers: &[],
         label: "mastracode",
         aliases: &["mastra-code", "mastra code"],
         executable: "mastracode",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Mastracode,
-            IntegrationCapability::FullLifecycle,
-            HookSessionPolicy::MASTRACODE,
-            MASTRACODE_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--thread"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::OpenCode,
+    }
+    OpenCode => Opencode("shepr:opencode", FullLifecycle, OPENCODE) {
         config_dir_override: Some(shepr_core::env::EnvVar::OpencodeConfigDir),
         session_markers: &[],
         label: "opencode",
         aliases: &["opencode2", "open-code"],
         executable: "opencode",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Opencode,
-            IntegrationCapability::FullLifecycle,
-            HookSessionPolicy::OPENCODE,
-            &[],
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--session"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::GithubCopilot,
+    }
+    GithubCopilot => Copilot("shepr:copilot", ScreenOwnedSession, DEFAULT) {
         config_dir_override: Some(shepr_core::env::EnvVar::CopilotHome),
         session_markers: &[],
         label: "copilot",
         aliases: &["github-copilot", "ghcs"],
         executable: "copilot",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Copilot,
-            IntegrationCapability::ScreenOwnedSession,
-            HookSessionPolicy::DEFAULT,
-            COPILOT_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::InlineFlag("--resume="),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Kimi,
+    }
+    Kimi => Kimi("shepr:kimi", FullLifecycle, KIMI) {
         config_dir_override: Some(shepr_core::env::EnvVar::KimiCodeHome),
         session_markers: &[],
         label: "kimi",
         aliases: &["kimi-code", "kimi code"],
         executable: "kimi",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Kimi,
-            IntegrationCapability::FullLifecycle,
-            HookSessionPolicy::KIMI,
-            KIMI_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--session"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Kiro,
+    }
+    Kiro {
         config_dir_override: None,
         session_markers: &[],
         label: "kiro",
         aliases: &["kiro-cli"],
         executable: "kiro-cli",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Droid,
+    }
+    Droid => Droid("shepr:droid", ScreenOwnedSession, DEFAULT) {
         config_dir_override: None,
         session_markers: &[],
         label: "droid",
         aliases: &[],
         executable: "droid",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Droid,
-            IntegrationCapability::ScreenOwnedSession,
-            HookSessionPolicy::DEFAULT,
-            DROID_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--resume"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Amp,
+    }
+    Amp {
         config_dir_override: None,
         session_markers: &[],
         label: "amp",
         aliases: &["amp-local"],
         executable: "amp",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Grok,
+    }
+    Grok => Grok("shepr:grok", ScreenOwnedSession, GROK) {
         config_dir_override: Some(shepr_core::env::EnvVar::GrokHome),
         session_markers: &[],
         label: "grok",
         aliases: &["grok-build"],
         executable: "grok",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Grok,
-            IntegrationCapability::ScreenOwnedSession,
-            HookSessionPolicy::GROK,
-            GROK_HOOK_EVENTS,
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--resume"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Kilo,
+    }
+    Kilo => Kilo("shepr:kilo", FullLifecycle, KILO) {
         config_dir_override: None,
         session_markers: &[],
         label: "kilo",
         aliases: &["kilo-code", "kilo code"],
         executable: "kilo",
-        integration: Some(IntegrationDescriptor::new(
-            IntegrationTarget::Kilo,
-            IntegrationCapability::FullLifecycle,
-            HookSessionPolicy::KILO,
-            &[],
-        )),
         resume_support: Some(ResumeSupport::new(
             SessionRefPolicy::Id,
             ResumeArgs::FlagValue("--session"),
         )),
-    },
-    AgentDescriptor {
-        agent: Agent::Qodercli,
+    }
+    Qodercli {
         config_dir_override: Some(shepr_core::env::EnvVar::QoderConfigDir),
         session_markers: &[],
         label: "qodercli",
         aliases: &["qoderclicn", "qoder", "qodercn"],
         executable: "qodercli",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Qwen,
+    }
+    Qwen {
         config_dir_override: Some(shepr_core::env::EnvVar::QwenHome),
         session_markers: &[],
         label: "qwen",
         aliases: &["qwen-code", "qwen code"],
         executable: "qwen",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Letta,
+    }
+    Letta {
         config_dir_override: None,
         session_markers: &[],
         label: "letta",
         aliases: &["letta-code", "letta code"],
         executable: "letta",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Maki,
+    }
+    Maki {
         config_dir_override: None,
         session_markers: &[],
         label: "maki",
         aliases: &[],
         executable: "maki",
-        integration: None,
         resume_support: None,
-    },
-    AgentDescriptor {
-        agent: Agent::Muse,
+    }
+    Muse {
         config_dir_override: None,
         session_markers: &[],
         label: "muse",
         aliases: &["muse-code", "muse-cli"],
         executable: "muse",
-        integration: None,
         resume_support: None,
-    },
-];
-
-// `Agent::descriptor` indexes this table by the enum discriminant. Keep a
-// table reorder or a new variant from silently changing that lookup.
-const _: () = {
-    // Exhaustive on purpose: a new variant fails to compile here until it is
-    // classified. The one arm returning true must be the enum's last declared
-    // variant, and it must also end the table, so a variant with no
-    // descriptor cannot index past it.
-    const fn is_last_variant(agent: Agent) -> bool {
-        match agent {
-            Agent::Muse => true,
-            Agent::Pi
-            | Agent::Claude
-            | Agent::Codex
-            | Agent::Gemini
-            | Agent::Cursor
-            | Agent::Devin
-            | Agent::Antigravity
-            | Agent::Cline
-            | Agent::Omp
-            | Agent::Mastracode
-            | Agent::OpenCode
-            | Agent::GithubCopilot
-            | Agent::Kimi
-            | Agent::Kiro
-            | Agent::Droid
-            | Agent::Amp
-            | Agent::Grok
-            | Agent::Kilo
-            | Agent::Qodercli
-            | Agent::Qwen
-            | Agent::Letta
-            | Agent::Maki => false,
-        }
     }
-    // With the loop below, the last variant sits at the table's last index,
-    // so the table covers every discriminant.
-    assert!(is_last_variant(AGENTS[AGENTS.len() - 1].agent));
-    let mut index = 0;
-    while index < AGENTS.len() {
-        assert!(AGENTS[index].agent as usize == index);
-        index += 1;
-    }
-};
+}
 
 /// The four installed integration classes; absence is the fifth capability class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,34 +483,6 @@ pub struct IntegrationDescriptor {
     target: IntegrationTarget,
     pub capability: IntegrationCapability,
     session_policy: HookSessionPolicy,
-    events: &'static [IntegrationHookEvent],
-}
-
-impl IntegrationDescriptor {
-    const fn new(
-        target: IntegrationTarget,
-        capability: IntegrationCapability,
-        session_policy: HookSessionPolicy,
-        events: &'static [IntegrationHookEvent],
-    ) -> Self {
-        // Claude has a dedicated session policy. Its Stop hook carries drive offers separately.
-        assert!(!matches!(target, IntegrationTarget::Claude));
-        Self {
-            target,
-            capability,
-            session_policy,
-            events,
-        }
-    }
-
-    const fn claude() -> Self {
-        Self {
-            target: IntegrationTarget::Claude,
-            capability: IntegrationCapability::ScreenOwnedSession,
-            session_policy: HookSessionPolicy::CLAUDE,
-            events: CLAUDE_HOOK_EVENTS,
-        }
-    }
 }
 
 impl AgentDescriptor {
@@ -862,13 +522,6 @@ impl Agent {
         match self.integration_target() {
             Some(target) => Some(target.source()),
             None => None,
-        }
-    }
-
-    pub const fn integration_hook_events(self) -> &'static [IntegrationHookEvent] {
-        match self.descriptor().integration {
-            Some(integration) => integration.events,
-            None => &[],
         }
     }
 
@@ -947,87 +600,10 @@ impl IntegrationTarget {
         Agent::all().filter_map(Agent::integration_target)
     }
 
-    // This exhaustive inverse supplies const identity and policy access without
-    // searching the descriptor table or introducing a missing-target fallback.
-    // The descriptor audit checks the forward link against this inverse; file
-    // formats, paths and installation strategies live in the integration spec.
-    pub const fn agent(self) -> Agent {
-        match self {
-            Self::Pi => Agent::Pi,
-            Self::Omp => Agent::Omp,
-            Self::Claude => Agent::Claude,
-            Self::Codex => Agent::Codex,
-            Self::Copilot => Agent::GithubCopilot,
-            Self::Devin => Agent::Devin,
-            Self::Droid => Agent::Droid,
-            Self::Kimi => Agent::Kimi,
-            Self::Opencode => Agent::OpenCode,
-            Self::Kilo => Agent::Kilo,
-            Self::Cursor => Agent::Cursor,
-            Self::Mastracode => Agent::Mastracode,
-            Self::AntigravityCli => Agent::Antigravity,
-            Self::Grok => Agent::Grok,
-        }
-    }
-
     pub const fn label(self) -> &'static str {
         self.agent().label()
     }
-
-    pub const fn hook_events(self) -> &'static [IntegrationHookEvent] {
-        self.agent().integration_hook_events()
-    }
-
-    /// The integration this target names. Total: `TARGETS_HAVE_INTEGRATIONS`
-    /// proves at compile time that every target's agent carries a descriptor
-    /// for that same target, so the panic arm cannot be reached.
-    pub const fn integration(self) -> IntegrationDescriptor {
-        // Naming the check here forces its evaluation into every build.
-        let () = TARGETS_HAVE_INTEGRATIONS;
-        match self.agent().descriptor().integration {
-            Some(integration) => integration,
-            None => panic!("integration target without an integration descriptor"),
-        }
-    }
 }
-
-/// Every descriptor's integration names a target whose inverse is that
-/// descriptor's agent, and as many descriptors carry one as there are targets.
-/// Together these make `IntegrationTarget::agent` and the descriptor table
-/// inverses, which `IntegrationTarget::integration` relies on.
-const TARGETS_HAVE_INTEGRATIONS: () = {
-    let mut index = 0;
-    let mut integrations = 0;
-    while index < AGENTS.len() {
-        if let Some(integration) = AGENTS[index].integration {
-            assert!(integration.target.agent() as usize == index);
-            integrations += 1;
-        }
-        index += 1;
-    }
-    // Exhaustive on purpose, just like the agent table guard above: its true arm
-    // must be the last declared target, so a new target needs classification.
-    const fn is_last_target(target: IntegrationTarget) -> bool {
-        match target {
-            IntegrationTarget::Grok => true,
-            IntegrationTarget::Pi
-            | IntegrationTarget::Omp
-            | IntegrationTarget::Claude
-            | IntegrationTarget::Codex
-            | IntegrationTarget::Copilot
-            | IntegrationTarget::Devin
-            | IntegrationTarget::Droid
-            | IntegrationTarget::Kimi
-            | IntegrationTarget::Opencode
-            | IntegrationTarget::Kilo
-            | IntegrationTarget::Cursor
-            | IntegrationTarget::Mastracode
-            | IntegrationTarget::AntigravityCli => false,
-        }
-    }
-    assert!(is_last_target(IntegrationTarget::Grok));
-    assert!(integrations == IntegrationTarget::Grok as usize + 1);
-};
 
 /// The reporting identity of a bundled integration: its `shepr:`-prefixed
 /// source string, which names exactly one agent. shepr accepts reports and
@@ -1057,27 +633,6 @@ impl AgentSource {
 
     pub const fn agent(self) -> Agent {
         self.0.agent()
-    }
-}
-
-impl IntegrationTarget {
-    pub const fn source(self) -> &'static str {
-        match self {
-            Self::Pi => "shepr:pi",
-            Self::Omp => "shepr:omp",
-            Self::Claude => "shepr:claude",
-            Self::Codex => "shepr:codex",
-            Self::Copilot => "shepr:copilot",
-            Self::Devin => "shepr:devin",
-            Self::Droid => "shepr:droid",
-            Self::Kimi => "shepr:kimi",
-            Self::Opencode => "shepr:opencode",
-            Self::Kilo => "shepr:kilo",
-            Self::Cursor => "shepr:cursor",
-            Self::Mastracode => "shepr:mastracode",
-            Self::AntigravityCli => "shepr:agy",
-            Self::Grok => "shepr:grok",
-        }
     }
 }
 
@@ -1190,10 +745,8 @@ mod tests {
             if let Some(target) = agent.integration_target() {
                 assert_eq!(target.agent(), agent);
                 assert_eq!(target.label(), descriptor.label);
-                assert_eq!(target.hook_events(), agent.integration_hook_events());
                 assert!(agent.integration_source().is_some());
-            } else {
-                assert!(agent.integration_hook_events().is_empty());
+
             }
             // Official sources identify installable integration targets.
             if let Some(source) = agent.integration_source() {
@@ -1268,18 +821,6 @@ mod tests {
                 descriptor.label
             );
         }
-    }
-
-    #[test]
-    fn devin_registers_only_session_identity_events() {
-        assert_eq!(
-            IntegrationTarget::Devin
-                .hook_events()
-                .iter()
-                .map(|event| event.event)
-                .collect::<Vec<_>>(),
-            ["SessionStart", "UserPromptSubmit"]
-        );
     }
 
     #[test]

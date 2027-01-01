@@ -27,7 +27,7 @@ pub(super) fn actions() -> impl Iterator<Item = (&'static str, &'static str)> {
             .iter()
             .chain(TRANSCRIPT)
             .filter(|c| c.2)
-            .map(|c| (c.0, c.1)),
+            .map(|c| (c.0.name(), c.1)),
     )
 }
 pub(super) type Row = (u64, String, usize, String);
@@ -986,13 +986,15 @@ impl Desktop {
                 }
                 match action.as_str() {
                     "send" => self.finish_voice(),
-                    name if TRANSCRIPT.iter().any(|c| c.0 == name && c.2) && self.master.open => {
+                    name if TRANSCRIPT.iter().any(|c| c.0.name() == name && c.2) && self.master.open => {
                         self.master.navigate_transcript(name, cx);
                     }
-                    name if LOCAL.iter().any(|c| c.0 == name && c.2) => {
-                        self.local_command(name, w, cx);
+                    name => {
+                        let Some(command) = LOCAL.iter().find(|c| c.0.name() == name && c.2) else {
+                            return;
+                        };
+                        self.local_command(command.0, w, cx);
                     }
-                    _ => return,
                 }
             }
             Event::WakeRefused => v.notify_briefly("Listener busy. Say the wake word again.", cx),

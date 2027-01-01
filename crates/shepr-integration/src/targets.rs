@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use shepr_agent::{IntegrationHookAction, IntegrationTarget as Target};
+use crate::events::IntegrationHookAction;
+use shepr_agent::IntegrationTarget as Target;
 
 use super::ANTIGRAVITY_CLI_HOOK_BLOCK_NAME;
 use super::command::hook_command;
@@ -22,7 +23,7 @@ use super::opencode_config::{
 };
 use super::registration::{HookEventPolicy, HooksRoot, JsonShape, Registration, RequiredJsonField};
 use super::registry::{
-    agent_directory, agent_present, managed_assets, registration, target_directory, target_path,
+    agent_directory, agent_present, managed_assets, registration, target_directory,
 };
 use super::types::{ArtifactRole, InstallOutcome};
 
@@ -156,7 +157,6 @@ pub(super) fn install(
         ));
     }
     check_destinations(paths, target)?;
-    let hook_path = target_path(paths, target)?;
     let mut outcome = InstallOutcome::default();
     let mut edits = Vec::new();
     let mut plugin_edits = Vec::new();
@@ -181,7 +181,6 @@ pub(super) fn install(
                 document_description,
                 required_fields,
                 event_policy,
-                &hook_path,
             )?);
             outcome = outcome.with_artifact(artifact_role, path);
         }
@@ -205,7 +204,6 @@ pub(super) fn install(
                 document_description,
                 required_fields,
                 event_policy,
-                &hook_path,
             )?);
             let config_path = dir.join(config);
             edits.push(ConfigEdit::prepare(
@@ -224,7 +222,7 @@ pub(super) fn install(
                 path.clone(),
                 paths,
                 "",
-                |content, _| build_kimi_config_with_timeout(content, &hook_path, timeout),
+                |content, _| build_kimi_config_with_timeout(content, timeout),
             )?);
             outcome = outcome.with_artifact(ArtifactRole::Config, path);
         }
@@ -247,16 +245,15 @@ pub(super) fn install(
         }
         Registration::Grok { file, timeout } => {
             let path = dir.join("hooks").join(file);
-            // Grok merges every `hooks/*.json`, so this dedicated config is
-            // wholly Shepr-owned: its old contents need not be valid JSON
-            // (only UTF-8), but its target and lock are checked before assets.
+            // Grok merges hooks/*.json. Check even this dedicated file
+            // before replacing it, including duplicate keys hiding commands.
             edits.push(ConfigEdit::prepare(
                 path.clone(),
                 paths,
                 "",
-                |content, _| {
+                |content, path| {
                     let expected = grok_hook_config_with_timeout(timeout)?;
-                    if grok_hook_config_matches(content, &expected) {
+                    if super::json_edit::grok_hook_config_matches(content, path, &expected)? {
                         return Ok(content.to_owned());
                     }
                     serde_json::to_string_pretty(&expected)
@@ -295,7 +292,7 @@ pub(super) fn install(
             fs::create_dir_all(parent).map_err(InstallError::at("create", parent))?;
         }
         asset_locks.push(super::config_file::lock_target(&path, paths)?);
-        write_managed_asset(&path, asset.contents.as_bytes(), asset.executable)?;
+        write_managed_asset(&path, asset.contents.as_bytes(), asset.is_python3_shell())?;
         // The V2 module re-exports the TUI plugin; it is not a second
         // operator-facing plugin artifact.
         if let Some(role) = asset.role {
@@ -325,14 +322,11 @@ fn prepare_json(
     document_description: &'static str,
     required_fields: &'static [RequiredJsonField],
     event_policy: HookEventPolicy,
-    hook_path: &Path,
 ) -> InstallResult<ConfigEdit> {
     ConfigEdit::prepare(path, paths, "{}", |content, path| {
         super::json_edit::install_json(
-            target,
             content,
             path,
-            hook_path,
             root,
             shape.expected_events(target, event_policy)?,
             required_fields,
@@ -358,8 +352,8 @@ pub(super) fn antigravity_cli_hook_block_with_timeout(
 ) -> InstallResult<Value> {
     let mut block = Map::new();
     let timeout_seconds = timeout.as_secs();
-    for hook in Target::AntigravityCli.hook_events() {
-        let Some(action) = hook.action.map(shepr_agent::IntegrationHookAction::as_str) else {
+    for hook in crate::events::hook_events(Target::AntigravityCli) {
+        let Some(action) = hook.action.map(IntegrationHookAction::as_str) else {
             continue;
         };
         let handler = json!({
@@ -377,7 +371,7 @@ pub(super) fn antigravity_cli_hook_block_with_timeout(
 pub(super) fn grok_hook_config_with_timeout(timeout: std::time::Duration) -> InstallResult<Value> {
     let mut event_groups = BTreeMap::<&'static str, Vec<Value>>::new();
     let timeout_seconds = timeout.as_secs();
-    for event in Target::Grok.hook_events() {
+    for event in crate::events::hook_events(Target::Grok) {
         let command = hook_command(
             Target::Grok,
             event.action.map(IntegrationHookAction::as_str),
@@ -402,11 +396,6 @@ pub(super) fn grok_hook_config_with_timeout(timeout: std::time::Duration) -> Ins
     }))
 }
 
-/// Use the same semantic equality for status and install's no-op decision.
-pub(super) fn grok_hook_config_matches(content: &str, expected: &Value) -> bool {
-    serde_json::from_str::<Value>(content).is_ok_and(|config| config == *expected)
-}
-
 #[cfg(test)]
 pub(crate) fn grok_hook_config() -> InstallResult<Value> {
     grok_hook_config_with_timeout(super::HOOK_TIMEOUT)
@@ -418,11 +407,11 @@ mod grok_tests {
 
     use super::{Target, grok_hook_config};
     use crate::command::hook_command;
-    use shepr_agent::IntegrationHookAction;
+    use crate::events::IntegrationHookAction;
 
     #[test]
     fn grok_config_uses_its_declared_hook_events() {
-        let events = Target::Grok.hook_events();
+        let events = crate::events::hook_events(Target::Grok);
         let config = grok_hook_config().expect("test precondition");
         let configured_events = config["hooks"].as_object().expect("Grok hooks object");
 

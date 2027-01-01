@@ -12,9 +12,7 @@ pub mod tables;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-pub use encode::{
-    KeyEncodeModes, KeyboardProtocol, encode_terminal_key, encode_terminal_key_with_modes,
-};
+pub use encode::{KeyEncodeModes, KeyEncoding, KeyboardProtocol, encode_terminal_key};
 
 /// A key as shepr understands it. A Linux host terminal reports keys as VT
 /// bytes and never a physical key identity, so a key is identified by these

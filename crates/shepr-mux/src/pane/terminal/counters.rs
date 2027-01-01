@@ -22,7 +22,12 @@ impl DetectionSeq {
         self.0 = self.0.wrapping_add(1);
     }
 
-    /// The raw sequence, for the detector's equality tokens.
+    #[cfg(test)]
+    pub(crate) fn for_test(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The raw sequence for assertions about the number of mutations.
     pub fn get(self) -> u64 {
         self.0
     }

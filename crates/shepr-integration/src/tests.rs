@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use shepr_agent::{
-    IntegrationTarget as Target, KIMI_ASK_USER_QUESTION_MATCHER, KIMI_OTHER_TOOL_MATCHER,
+use crate::events::{
+    IntegrationHookAction, KIMI_ASK_USER_QUESTION_MATCHER, KIMI_OTHER_TOOL_MATCHER, hook_events,
 };
+use shepr_agent::IntegrationTarget as Target;
 use shepr_core::env::EnvVar;
 use shepr_test_support::IsolatedEnv;
 
@@ -93,7 +94,7 @@ fn install_pi_writes_embedded_asset_to_pi_extensions_dir() {
     let content = fs::read_to_string(&path).expect("test precondition");
 
     assert_eq!(path, ext_dir.join(PI_EXTENSION_INSTALL_NAME));
-    assert_eq!(content, PI_EXTENSION_ASSET);
+    assert_eq!(content, integration_asset(Target::Pi));
 }
 
 #[test]
@@ -172,7 +173,7 @@ fn install_omp_writes_embedded_asset_to_omp_extensions_dir() {
         install_path(&installed, ArtifactRole::Extension),
         ext_dir.join(OMP_EXTENSION_INSTALL_NAME)
     );
-    assert_eq!(content, OMP_EXTENSION_ASSET);
+    assert_eq!(content, integration_asset(Target::Omp));
 }
 
 #[test]
@@ -202,7 +203,7 @@ fn install_omp_uses_its_own_config_when_pi_agent_dir_is_set() {
     let ext_dir = agent_dir.join("extensions");
     let pi_extension = ext_dir.join(PI_EXTENSION_INSTALL_NAME);
     fs::create_dir_all(&ext_dir).expect("test precondition");
-    fs::write(&pi_extension, PI_EXTENSION_ASSET).expect("test precondition");
+    fs::write(&pi_extension, integration_asset(Target::Pi)).expect("test precondition");
     let omp_dir = home.join("ignored-omp-config/agent");
     fs::create_dir_all(&omp_dir).expect("test precondition");
     env.set("HOME", &home);
@@ -282,11 +283,11 @@ fn aliased_hook_directories_keep_distinct_reporters() {
     let hooks = claude.join("hooks");
     assert_eq!(
         fs::read(hooks.join(CLAUDE_HOOK_INSTALL_NAME)).expect("Claude"),
-        CLAUDE_HOOK_ASSET.as_bytes()
+        integration_asset(Target::Claude).as_bytes()
     );
     assert_eq!(
         fs::read(hooks.join(COPILOT_HOOK_INSTALL_NAME)).expect("Copilot"),
-        COPILOT_HOOK_ASSET.as_bytes()
+        integration_asset(Target::Copilot).as_bytes()
     );
 }
 
@@ -309,18 +310,21 @@ fn busy_reporter_preserves_settings_and_retry_repairs_partial_install() {
     drop(guard);
 
     // Simulate an exit after the script rename and before settings publication.
-    fs::write(&path, COPILOT_HOOK_ASSET).expect("published reporter");
+    fs::write(&path, integration_asset(Target::Copilot)).expect("published reporter");
     install_target_for_test(Target::Copilot).expect("repair registration");
     let current = fs::read_to_string(&settings).expect("updated settings");
     assert!(current.contains("echo keep"));
     assert!(current.contains(COPILOT_HOOK_INSTALL_NAME));
 
-    let previous = current.replace(COPILOT_HOOK_INSTALL_NAME, SHELL_HOOK_INSTALL_NAME);
+    let previous = current.replace(COPILOT_HOOK_INSTALL_NAME, CLAUDE_HOOK_INSTALL_NAME);
+    let shared = hooks.join(CLAUDE_HOOK_INSTALL_NAME);
+    fs::write(&shared, "user script").expect("unowned file");
     fs::write(&settings, previous).expect("earlier registration");
-    install_target_for_test(Target::Copilot).expect("upgrade registration");
+    install_target_for_test(Target::Copilot).expect("add current registration");
     let updated = fs::read_to_string(&settings).expect("upgraded settings");
     assert!(updated.contains("echo keep"));
-    assert!(!updated.contains(SHELL_HOOK_INSTALL_NAME));
+    assert!(updated.contains(CLAUDE_HOOK_INSTALL_NAME));
+    assert_eq!(fs::read_to_string(shared).expect("unowned file"), "user script");
     assert!(updated.contains(COPILOT_HOOK_INSTALL_NAME));
 }
 
@@ -429,7 +433,7 @@ fn the_exact_bundled_asset_reads_current() {
     let home = base.join("home");
     let ext_dir = home.join(".pi/agent/extensions");
     fs::create_dir_all(&ext_dir).expect("test precondition");
-    fs::write(ext_dir.join(PI_EXTENSION_INSTALL_NAME), PI_EXTENSION_ASSET)
+    fs::write(ext_dir.join(PI_EXTENSION_INSTALL_NAME), integration_asset(Target::Pi))
         .expect("test precondition");
     env.set("HOME", &home);
 
@@ -519,7 +523,7 @@ fn launch_install_leaves_a_current_hook_alone_when_its_config_cannot_be_read() {
     );
     assert_eq!(
         fs::read_to_string(hook_path).expect("hook remains readable"),
-        CLAUDE_HOOK_ASSET
+        integration_asset(Target::Claude)
     );
 }
 
@@ -591,7 +595,7 @@ fn install_claude_writes_hook_and_updates_settings() {
         install_path(&installed, ArtifactRole::Hook),
         claude_dir.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME)
     );
-    assert_eq!(hook_content, CLAUDE_HOOK_ASSET);
+    assert_eq!(hook_content, integration_asset(Target::Claude));
     assert!(settings["permissions"]["allow"].is_array());
     assert_eq!(
         settings["hooks"]["SessionStart"][0]["matcher"],
@@ -780,7 +784,7 @@ fn install_codex_writes_hook_and_updates_hooks_and_config() {
         install_path(&installed, ArtifactRole::Config),
         codex_dir.join("config.toml")
     );
-    assert_eq!(hook_content, CODEX_HOOK_ASSET);
+    assert_eq!(hook_content, integration_asset(Target::Codex));
     assert!(
         hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
             .as_str()
@@ -921,19 +925,16 @@ fn install_kimi_writes_hook_and_updates_config() {
         install_path(&installed, ArtifactRole::Config),
         kimi_dir.join("config.toml")
     );
-    assert_eq!(hook_content, KIMI_HOOK_ASSET);
-    assert_eq!(
-        hooks.len(),
-        shepr_agent::Agent::Kimi.integration_hook_events().len() + 1
-    );
+    assert_eq!(hook_content, integration_asset(Target::Kimi));
+    assert_eq!(hooks.len(), hook_events(Target::Kimi).len() + 1);
     assert!(config.contains("default_model = \"moonshot\""));
     assert!(config.contains("command = \"echo keep\""));
     assert!(config.contains(KIMI_CONFIG_BLOCK_BEGIN));
     assert!(config.contains(KIMI_CONFIG_BLOCK_END));
-    for hook in shepr_agent::Agent::Kimi.integration_hook_events() {
+    for hook in hook_events(Target::Kimi) {
         let action = hook
             .action
-            .map(shepr_agent::IntegrationHookAction::as_str)
+            .map(IntegrationHookAction::as_str)
             .expect("Kimi hook action should be present");
         assert_kimi_hook(&config, hook.event, hook.matcher, action);
     }
@@ -942,8 +943,7 @@ fn install_kimi_writes_hook_and_updates_config() {
 #[test]
 fn kimi_question_hooks_report_blocked_until_the_question_finishes() {
     let has_event = |event, matcher, action| {
-        shepr_agent::Agent::Kimi
-            .integration_hook_events()
+        hook_events(Target::Kimi)
             .iter()
             .any(|hook| {
                 hook.event == event && hook.matcher == matcher && hook.action == Some(action)
@@ -952,22 +952,22 @@ fn kimi_question_hooks_report_blocked_until_the_question_finishes() {
     assert!(has_event(
         "PreToolUse",
         Some(KIMI_ASK_USER_QUESTION_MATCHER),
-        shepr_agent::IntegrationHookAction::Blocked,
+        IntegrationHookAction::Blocked,
     ));
     assert!(has_event(
         "PostToolUse",
         Some(KIMI_ASK_USER_QUESTION_MATCHER),
-        shepr_agent::IntegrationHookAction::Working,
+        IntegrationHookAction::Working,
     ));
     assert!(has_event(
         "PostToolUseFailure",
         Some(KIMI_ASK_USER_QUESTION_MATCHER),
-        shepr_agent::IntegrationHookAction::Working,
+        IntegrationHookAction::Working,
     ));
     assert!(has_event(
         "PreToolUse",
         Some(KIMI_OTHER_TOOL_MATCHER),
-        shepr_agent::IntegrationHookAction::Working,
+        IntegrationHookAction::Working,
     ));
 }
 
@@ -1008,10 +1008,7 @@ fn install_kimi_is_idempotent_for_config_block() {
 
     assert_eq!(config.matches(KIMI_CONFIG_BLOCK_BEGIN).count(), 1);
     assert_eq!(config.matches(KIMI_CONFIG_BLOCK_END).count(), 1);
-    assert_eq!(
-        hooks.len(),
-        shepr_agent::Agent::Kimi.integration_hook_events().len()
-    );
+    assert_eq!(hooks.len(), hook_events(Target::Kimi).len());
 }
 
 #[test]
@@ -1062,7 +1059,7 @@ fn install_copilot_writes_hook_and_updates_settings() {
         install_path(&installed, ArtifactRole::Settings),
         copilot_dir.join("settings.json")
     );
-    assert_eq!(hook_content, COPILOT_HOOK_ASSET);
+    assert_eq!(hook_content, integration_asset(Target::Copilot));
     assert_eq!(settings["theme"], "dark");
     assert_eq!(
         settings["hooks"]["PreToolUse"]
@@ -1164,12 +1161,12 @@ fn install_devin_writes_hook_and_updates_settings() {
         install_path(&installed, ArtifactRole::Settings),
         devin_dir.join("config.json")
     );
-    assert_eq!(hook_content, DEVIN_HOOK_ASSET);
+    assert_eq!(hook_content, integration_asset(Target::Devin));
     assert_eq!(settings["theme_mode"], "dark");
-    for hook in shepr_agent::IntegrationTarget::Devin.hook_events() {
+    for hook in hook_events(Target::Devin) {
         let action = hook
             .action
-            .map(shepr_agent::IntegrationHookAction::as_str)
+            .map(IntegrationHookAction::as_str)
             .expect("Devin hook action should be present");
         let command = settings["hooks"][hook.event][0]["hooks"][0]["command"]
             .as_str()
@@ -1199,7 +1196,7 @@ fn install_devin_is_idempotent_for_hook_entries() {
         &fs::read_to_string(devin_dir.join("config.json")).expect("test precondition"),
     )
     .expect("test precondition");
-    for hook in shepr_agent::IntegrationTarget::Devin.hook_events() {
+    for hook in hook_events(Target::Devin) {
         assert_eq!(
             settings["hooks"][hook.event]
                 .as_array()
@@ -1260,7 +1257,7 @@ fn install_droid_writes_hook_to_settings() {
         install_path(&installed, ArtifactRole::Hooks),
         droid_dir.join("settings.json")
     );
-    assert_eq!(hook_content, DROID_HOOK_ASSET);
+    assert_eq!(hook_content, integration_asset(Target::Droid));
     assert_eq!(settings["theme"], "factory-dark");
     assert!(
         settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
@@ -1273,10 +1270,10 @@ fn install_droid_writes_hook_to_settings() {
             .get("matcher")
             .is_none()
     );
-    for hook in shepr_agent::IntegrationTarget::Droid.hook_events() {
+    for hook in hook_events(Target::Droid) {
         let action = hook
             .action
-            .map(shepr_agent::IntegrationHookAction::as_str)
+            .map(IntegrationHookAction::as_str)
             .expect("Droid hook action should be present");
         let command = settings["hooks"][hook.event][0]["hooks"][0]["command"]
             .as_str()
@@ -1305,7 +1302,7 @@ fn install_droid_is_idempotent_for_hook_entries() {
         &fs::read_to_string(droid_dir.join("settings.json")).expect("test precondition"),
     )
     .expect("test precondition");
-    for hook in shepr_agent::IntegrationTarget::Droid.hook_events() {
+    for hook in hook_events(Target::Droid) {
         assert_eq!(
             settings["hooks"][hook.event]
                 .as_array()
@@ -1355,7 +1352,7 @@ fn install_opencode_writes_server_and_tui_plugins() {
     assert_eq!(
         fs::read_to_string(install_path(&installed, ArtifactRole::Plugin))
             .expect("test precondition"),
-        OPENCODE_PLUGIN_ASSET
+        integration_asset(Target::Opencode)
     );
     assert_eq!(
         install_path(&installed, ArtifactRole::TuiPlugin),
@@ -1753,7 +1750,7 @@ fn install_kilo_writes_plugin_to_plugin_dir() {
         install_path(&installed, ArtifactRole::Plugin),
         kilo_dir.join("plugin").join(KILO_PLUGIN_INSTALL_NAME)
     );
-    assert_eq!(plugin_content, KILO_PLUGIN_ASSET);
+    assert_eq!(plugin_content, integration_asset(Target::Kilo));
 }
 
 #[test]
@@ -1779,8 +1776,8 @@ fn opencode_family_plugins_keep_child_sessions_off_the_pane() {
     // replace the pane's resumable session nor mark the pane idle, and a
     // `{ type: ... }` status object must be understood.
     for (name, asset) in [
-        ("opencode", OPENCODE_PLUGIN_ASSET),
-        ("kilo", KILO_PLUGIN_ASSET),
+        ("opencode", integration_asset(Target::Opencode)),
+        ("kilo", integration_asset(Target::Kilo)),
     ] {
         for needle in [
             "childSessions.set(info.id, info.parentID || null)",
@@ -1798,10 +1795,10 @@ fn opencode_family_plugins_keep_child_sessions_off_the_pane() {
 
 #[test]
 fn pi_agent_start_does_not_refresh_the_session() {
-    let agent_start = PI_EXTENSION_ASSET
+    let agent_start = integration_asset(Target::Pi)
         .find("pi.on(\"agent_start\", (_event, ctx)")
         .expect("pi extension should register agent_start");
-    let rest = &PI_EXTENSION_ASSET[agent_start..];
+    let rest = &integration_asset(Target::Pi)[agent_start..];
     let end = rest.find("\n\n  pi.").unwrap_or(rest.len());
     let handler = &rest[..end];
 
@@ -1820,10 +1817,10 @@ fn omp_agent_start_does_not_refresh_the_session_for_an_active_root() {
 }
 
 fn omp_handler(event: &str) -> &'static str {
-    let start = OMP_EXTENSION_ASSET
+    let start = integration_asset(Target::Omp)
         .find(&format!("pi.on(\"{event}\""))
         .unwrap_or_else(|| panic!("omp extension registers {event} handler"));
-    let rest = &OMP_EXTENSION_ASSET[start..];
+    let rest = &integration_asset(Target::Omp)[start..];
     let end = rest[1..]
         .find("\n\n  pi.")
         .map_or(rest.len(), |offset| offset + 1);
@@ -1832,10 +1829,10 @@ fn omp_handler(event: &str) -> &'static str {
 
 #[test]
 fn omp_root_activation_requires_ui_context() {
-    let activator = OMP_EXTENSION_ASSET
+    let activator = integration_asset(Target::Omp)
         .find("function activateRootSession(ctx: any, startSource?: string): boolean")
         .expect("omp extension should centralize root session activation");
-    let helper = &OMP_EXTENSION_ASSET[activator..];
+    let helper = &integration_asset(Target::Omp)[activator..];
     let non_ui_guard = helper
         .find("ctx?.hasUI !== true")
         .expect("omp extension checks UI context before activating");
@@ -1852,10 +1849,10 @@ fn omp_root_activation_requires_ui_context() {
 
 #[test]
 fn omp_session_start_and_switch_use_root_activation() {
-    let session_start = OMP_EXTENSION_ASSET
+    let session_start = integration_asset(Target::Omp)
         .find("pi.on(\"session_start\", (event, ctx)")
         .expect("omp extension registers session_start handler");
-    let session_start_handler = &OMP_EXTENSION_ASSET[session_start..];
+    let session_start_handler = &integration_asset(Target::Omp)[session_start..];
     session_start_handler
         .find("if (!activateRootSession(ctx, sessionStartSource(event?.reason, START.startup)))")
         .expect("omp session_start handler should activate root session with its reason");
@@ -1867,10 +1864,10 @@ fn omp_session_start_and_switch_use_root_activation() {
         "{agent_start}"
     );
 
-    let session_switch = OMP_EXTENSION_ASSET
+    let session_switch = integration_asset(Target::Omp)
         .find("pi.on(\"session_switch\", (event, ctx)")
         .expect("omp extension registers session_switch handler");
-    let session_switch_handler = &OMP_EXTENSION_ASSET[session_switch..];
+    let session_switch_handler = &integration_asset(Target::Omp)[session_switch..];
     session_switch_handler
         .find("if (!activateRootSession(ctx, sessionStartSource(event?.reason, START.resume)))")
         .expect("omp session_switch handler should activate root session with switch reason");
@@ -1878,10 +1875,10 @@ fn omp_session_start_and_switch_use_root_activation() {
 
 #[test]
 fn omp_session_reports_include_start_source() {
-    let report_session = OMP_EXTENSION_ASSET
+    let report_session = integration_asset(Target::Omp)
         .find("function reportSession(sessionStartSource?: string): Promise<void>")
         .expect("omp extension should label session reports with a lifecycle source");
-    let helper = &OMP_EXTENSION_ASSET[report_session..];
+    let helper = &integration_asset(Target::Omp)[report_session..];
     let session_source = helper
         .find("session_start_source: sessionStartSource")
         .expect("omp session reports should include the lifecycle source");
@@ -1894,16 +1891,16 @@ fn omp_session_reports_include_start_source() {
 
 #[test]
 fn omp_socket_requests_are_serialized() {
-    let queue = OMP_EXTENSION_ASSET
+    let queue = integration_asset(Target::Omp)
         .find("let requestQueue = Promise.resolve();")
         .expect("omp extension should keep socket reports ordered");
-    let send_request = OMP_EXTENSION_ASSET[queue..]
+    let send_request = integration_asset(Target::Omp)[queue..]
         .find("function sendRequest(request: unknown): Promise<void>")
         .expect("omp extension should wrap socket sends in an ordered queue");
-    let queued_send = OMP_EXTENSION_ASSET[queue + send_request..]
+    let queued_send = integration_asset(Target::Omp)[queue + send_request..]
         .find("requestQueue.then(")
         .expect("omp extension should serialize socket requests through the queue");
-    let raw_send = OMP_EXTENSION_ASSET[queue + send_request..]
+    let raw_send = integration_asset(Target::Omp)[queue + send_request..]
         .find("sendRequestNow(request)")
         .expect("omp extension should enqueue the raw socket send");
 
@@ -1961,7 +1958,7 @@ fn omp_ask_and_approval_events_report_blocked_state() {
 fn run_kimi_hook(base: &Path, action: &str, payload: &[u8]) -> Option<String> {
     fs::create_dir_all(base).expect("test precondition");
     let hook = base.join(KIMI_HOOK_INSTALL_NAME);
-    fs::write(&hook, KIMI_HOOK_ASSET).expect("test precondition");
+    fs::write(&hook, integration_asset(Target::Kimi)).expect("test precondition");
     let socket_path = base.join("s.sock");
 
     // host-program-ok: the shipped hook asset is the subject, run as its agent runs it
@@ -2081,8 +2078,7 @@ fn session_required_state_hooks_match_the_descriptor_policy() {
             agent
                 .integration_target()
                 .expect("session-required state reports have an integration"),
-        )
-        .expect("integration has a bundled asset");
+        );
         let Some(start) = asset.find("function queueState(") else {
             panic!("{} has no state sender", agent.label());
         };
@@ -2112,7 +2108,7 @@ fn session_required_state_hooks_match_the_descriptor_policy() {
         let target = agent
             .integration_target()
             .expect("session-required state reports have an integration");
-        let asset = integration_asset(target).expect("integration has a bundled asset");
+        let asset = integration_asset(target);
         let (success, stderr, request) = run_state_hook(
             &base.join(format!("{name}-missing")),
             name,
@@ -2171,40 +2167,40 @@ fn session_hooks_ignore_non_object_payloads_quietly() {
     let hooks: [(&str, &str, &[u8]); 8] = [
         (
             "claude",
-            CLAUDE_HOOK_ASSET,
+            integration_asset(Target::Claude),
             br#"{"hook_event_name":"SessionStart","session_id":"abc"}"#,
         ),
         (
             "codex",
-            CODEX_HOOK_ASSET,
+            integration_asset(Target::Codex),
             br#"{"hook_event_name":"SessionStart","session_id":"abc","transcript_path":"/t"}"#,
         ),
         (
             "grok",
-            GROK_HOOK_ASSET,
+            integration_asset(Target::Grok),
             br#"{"hook_event_name":"session_start","session_id":"abc"}"#,
         ),
-        ("droid", DROID_HOOK_ASSET, br#"{"session_id":"abc"}"#),
+        ("droid", integration_asset(Target::Droid), br#"{"session_id":"abc"}"#),
         (
             "cursor",
-            CURSOR_HOOK_ASSET,
+            integration_asset(Target::Cursor),
             br#"{"hook_event_name":"sessionStart","session_id":"abc"}"#,
         ),
         (
             "copilot",
-            COPILOT_HOOK_ASSET,
+            integration_asset(Target::Copilot),
             br#"{"hook_event_name":"sessionStart","sessionId":"abc"}"#,
         ),
         (
             "devin",
-            DEVIN_HOOK_ASSET,
+            integration_asset(Target::Devin),
             br#"{"hook_event_name":"SessionStart","session_id":"abc"}"#,
         ),
         // Mastracode also reports state; its `session` action is the one that
         // must send nothing without a session id.
         (
             "mastracode",
-            MASTRACODE_HOOK_ASSET,
+            integration_asset(Target::Mastracode),
             br#"{"session_id":"abc"}"#,
         ),
     ];
@@ -2263,7 +2259,7 @@ fn claude_hook_stays_silent_outside_the_panes_own_agent() {
         let dir = base.join(name);
         fs::create_dir_all(&dir).expect("test precondition");
         let hook = dir.join("hook.sh");
-        fs::write(&hook, CLAUDE_HOOK_ASSET).expect("test precondition");
+        fs::write(&hook, integration_asset(Target::Claude)).expect("test precondition");
         // `capture_hook` removes the Claude session variables a test run may
         // inherit, so the one under test is set by `env` inside the command.
         // host-program-ok: the shipped hook asset is the subject, run as its agent runs it
@@ -2296,32 +2292,32 @@ fn no_shell_hook_reports_for_a_hrafnar_worker() {
     // Copilot registers its hook without an action. A state action takes a
     // payload that names no event.
     for (name, asset, action, event) in [
-        ("claude", CLAUDE_HOOK_ASSET, "session", "SessionStart"),
-        ("codex", CODEX_HOOK_ASSET, "session", "SessionStart"),
-        ("codex", CODEX_HOOK_ASSET, "working", ""),
-        ("codex", CODEX_HOOK_ASSET, "idle", ""),
-        ("kimi", KIMI_HOOK_ASSET, "session", "SessionStart"),
-        ("kimi", KIMI_HOOK_ASSET, "working", ""),
-        ("kimi", KIMI_HOOK_ASSET, "idle", ""),
-        ("copilot", COPILOT_HOOK_ASSET, "", "sessionStart"),
-        ("devin", DEVIN_HOOK_ASSET, "session", "SessionStart"),
-        ("droid", DROID_HOOK_ASSET, "session", "SessionStart"),
-        ("cursor", CURSOR_HOOK_ASSET, "session", "sessionStart"),
+        ("claude", integration_asset(Target::Claude), "session", "SessionStart"),
+        ("codex", integration_asset(Target::Codex), "session", "SessionStart"),
+        ("codex", integration_asset(Target::Codex), "working", ""),
+        ("codex", integration_asset(Target::Codex), "idle", ""),
+        ("kimi", integration_asset(Target::Kimi), "session", "SessionStart"),
+        ("kimi", integration_asset(Target::Kimi), "working", ""),
+        ("kimi", integration_asset(Target::Kimi), "idle", ""),
+        ("copilot", integration_asset(Target::Copilot), "", "sessionStart"),
+        ("devin", integration_asset(Target::Devin), "session", "SessionStart"),
+        ("droid", integration_asset(Target::Droid), "session", "SessionStart"),
+        ("cursor", integration_asset(Target::Cursor), "session", "sessionStart"),
         (
             "antigravity_cli",
-            ANTIGRAVITY_CLI_HOOK_ASSET,
+            integration_asset(Target::AntigravityCli),
             "session",
             "SessionStart",
         ),
         (
             "mastracode",
-            MASTRACODE_HOOK_ASSET,
+            integration_asset(Target::Mastracode),
             "session",
             "SessionStart",
         ),
-        ("mastracode", MASTRACODE_HOOK_ASSET, "working", ""),
-        ("mastracode", MASTRACODE_HOOK_ASSET, "idle", ""),
-        ("grok", GROK_HOOK_ASSET, "session", "SessionStart"),
+        ("mastracode", integration_asset(Target::Mastracode), "working", ""),
+        ("mastracode", integration_asset(Target::Mastracode), "idle", ""),
+        ("grok", integration_asset(Target::Grok), "session", "SessionStart"),
     ] {
         let mut payload = serde_json::json!({
             "source": "resume", "transcript_path": "/t",
@@ -2361,23 +2357,21 @@ fn no_shell_hook_reports_for_a_hrafnar_worker() {
     }
 }
 
+fn shell_assets() -> impl Iterator<Item = (Target, &'static str)> {
+    Target::all().flat_map(|target| {
+        managed_assets(target)
+            .filter(|asset| asset.is_python3_shell())
+            .map(move |asset| (target, asset.contents))
+    })
+}
+
 /// A python exception the payload tests cannot provoke must still not fail the
 /// agent's hook or print a traceback: every shell hook runs its python with
 /// stderr discarded and its exit status ignored.
 #[test]
 fn shell_hooks_never_let_python_fail_the_hook() {
-    for (name, asset) in [
-        ("claude", CLAUDE_HOOK_ASSET),
-        ("codex", CODEX_HOOK_ASSET),
-        ("kimi", KIMI_HOOK_ASSET),
-        ("copilot", COPILOT_HOOK_ASSET),
-        ("devin", DEVIN_HOOK_ASSET),
-        ("droid", DROID_HOOK_ASSET),
-        ("cursor", CURSOR_HOOK_ASSET),
-        ("antigravity_cli", ANTIGRAVITY_CLI_HOOK_ASSET),
-        ("mastracode", MASTRACODE_HOOK_ASSET),
-        ("grok", GROK_HOOK_ASSET),
-    ] {
+    for (target, asset) in shell_assets() {
+        let name = target.label();
         let inline = asset.contains("python3 -c '")
             && asset
                 .lines()
@@ -2415,7 +2409,7 @@ fn install_cursor_writes_hook_and_updates_hooks_json() {
     assert_eq!(
         fs::read_to_string(install_path(&installed, ArtifactRole::Hook))
             .expect("test precondition"),
-        CURSOR_HOOK_ASSET
+        integration_asset(Target::Cursor)
     );
 
     let hooks_file: Value = serde_json::from_str(
@@ -2612,7 +2606,7 @@ fn install_mastracode_writes_hook_and_updates_hooks_json() {
     assert_eq!(
         fs::read_to_string(install_path(&installed, ArtifactRole::Hook))
             .expect("test precondition"),
-        MASTRACODE_HOOK_ASSET
+        integration_asset(Target::Mastracode)
     );
 
     let hooks_file: Value = serde_json::from_str(
@@ -2620,10 +2614,10 @@ fn install_mastracode_writes_hook_and_updates_hooks_json() {
     )
     .expect("test precondition");
     let hooks = hooks_file.as_object().expect("test precondition");
-    for hook in shepr_agent::IntegrationTarget::Mastracode.hook_events() {
+    for hook in hook_events(Target::Mastracode) {
         let action = hook
             .action
-            .map(shepr_agent::IntegrationHookAction::as_str)
+            .map(IntegrationHookAction::as_str)
             .expect("Mastracode hook action should be present");
         let entries = hooks
             .get(hook.event)
@@ -2686,7 +2680,7 @@ fn install_grok_writes_hook_and_config() {
     assert_eq!(
         fs::read_to_string(install_path(&installed, ArtifactRole::Hook))
             .expect("test precondition"),
-        GROK_HOOK_ASSET
+        integration_asset(Target::Grok)
     );
 
     let config: Value = serde_json::from_str(
@@ -2721,7 +2715,7 @@ fn install_mastracode_is_idempotent_for_hook_entries() {
     )
     .expect("test precondition");
     let hooks = hooks_file.as_object().expect("test precondition");
-    for hook in shepr_agent::IntegrationTarget::Mastracode.hook_events() {
+    for hook in hook_events(Target::Mastracode) {
         assert_eq!(
             hooks
                 .get(hook.event)
@@ -2823,12 +2817,10 @@ fn install_grok_uses_grok_home_env() {
 }
 
 #[test]
-fn hook_path_strip_rejects_non_array_event_values() {
+fn hook_editor_rejects_non_array_event_values() {
     let error = super::json_edit::install_json(
-        Target::Claude,
         r#"{"hooks":{"UnrelatedEvent":{}}}"#,
         Path::new("/settings.json"),
-        Path::new("/hooks/shepr-agent-state.sh"),
         super::registration::HooksRoot::HooksKey,
         serde_json::Map::new(),
         &[],
@@ -2920,7 +2912,7 @@ fn install_antigravity_cli_writes_hook_and_updates_hooks_json() {
     assert_eq!(
         fs::read_to_string(install_path(&installed, ArtifactRole::Hook))
             .expect("test precondition"),
-        ANTIGRAVITY_CLI_HOOK_ASSET
+        integration_asset(Target::AntigravityCli)
     );
 
     let hooks_file: Value = serde_json::from_str(
@@ -2936,10 +2928,10 @@ fn install_antigravity_cli_writes_hook_and_updates_hooks_json() {
         .and_then(Value::as_object)
         .expect("test precondition");
 
-    for hook in shepr_agent::Agent::Antigravity.integration_hook_events() {
+    for hook in hook_events(Target::AntigravityCli) {
         let action = hook
             .action
-            .map(shepr_agent::IntegrationHookAction::as_str)
+            .map(IntegrationHookAction::as_str)
             .expect("Antigravity hook action should be present");
         let entries = block
             .get(hook.event)
@@ -3000,7 +2992,7 @@ fn install_antigravity_cli_writes_hook_and_updates_hooks_json() {
 }
 
 #[test]
-fn install_antigravity_cli_rewrites_stale_shepr_block() {
+fn antigravity_block_name_does_not_authorise_removing_user_commands() {
     let env = IsolatedEnv::new();
     let base = unique_base(&env);
     let agy_dir = base.join(".gemini").join("config");
@@ -3012,35 +3004,10 @@ fn install_antigravity_cli_rewrites_stale_shepr_block() {
     .expect("test precondition");
     env.set(EnvVar::AntigravityCliConfigDir, &agy_dir);
 
-    install_target_for_test(Target::AntigravityCli).expect("test precondition");
-
-    let hooks_file: Value = serde_json::from_str(
-        &fs::read_to_string(agy_dir.join("hooks.json")).expect("test precondition"),
-    )
-    .expect("test precondition");
-    let block = hooks_file
-        .get(ANTIGRAVITY_CLI_HOOK_BLOCK_NAME)
-        .and_then(Value::as_object)
-        .expect("test precondition");
-
-    // The block is Shepr-owned and rewritten wholesale rather than merged with.
-    assert_eq!(
-        block.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["PreInvocation"],
-        "stale lifecycle events should be gone"
-    );
-    let entries = block
-        .get("PreInvocation")
-        .and_then(Value::as_array)
-        .expect("test precondition");
-    assert_eq!(entries.len(), 1);
-    assert!(entries[0].get("hooks").is_none());
-    assert!(
-        entries[0]
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|command| command != "stale" && command != "stale idle")
-    );
+    let path = agy_dir.join("hooks.json");
+    let before = fs::read_to_string(&path).expect("read hooks");
+    install_target_for_test(Target::AntigravityCli).expect_err("unrecognised commands");
+    assert_eq!(fs::read_to_string(path).expect("unchanged"), before);
 
     env.remove(EnvVar::AntigravityCliConfigDir);
 }
@@ -3107,8 +3074,7 @@ fn grok_status_distinguishes_missing_malformed_and_drifted_hook_config() {
     fs::remove_file(&config_path).expect("test precondition");
     assert_eq!(grok_state(), IntegrationStatusKind::Outdated);
 
-    // Corrupt config: the file is wholly shepr's, so it is drift the next
-    // install replaces, not a user config error.
+    // Corrupt config is outdated. Installation refuses to overwrite it.
     fs::write(&config_path, "{not json").expect("test precondition");
     assert_eq!(grok_state(), IntegrationStatusKind::Outdated);
 
@@ -3218,7 +3184,7 @@ fn kimi_block_without_end_marker_is_refused_instead_of_truncating_the_file() {
         "model = \"k2\"\n\n{KIMI_CONFIG_BLOCK_BEGIN}\n[[hooks]]\nevent = \"Stop\"\n\n[user]\nkeep = true\n"
     );
     assert!(remove_kimi_config_block(&damaged).is_err());
-    assert!(build_kimi_config_with_hooks(&damaged, Path::new("/hooks/x.sh")).is_err());
+    assert!(build_kimi_config_with_hooks(&damaged).is_err());
 
     let doubled = format!(
         "{KIMI_CONFIG_BLOCK_BEGIN}\na = 1\n{KIMI_CONFIG_BLOCK_BEGIN}\nb = 2\n{KIMI_CONFIG_BLOCK_END}\n"
@@ -3518,21 +3484,15 @@ fn installer_ignores_the_inherited_build_profile_marker() {
 fn shell_hooks_report_release_sessions_and_reject_dev_panes() {
     let env = IsolatedEnv::new();
     let base = unique_base(&env);
-    for target in shepr_agent::IntegrationTarget::all() {
-        let asset = integration_asset(target).expect("target has an asset");
-        // host-program-ok: tells the shipped shell hooks from the script-language ones
-        if !asset.starts_with("#!/bin/sh") {
-            continue;
-        }
+    for (target, asset) in shell_assets() {
         let dir = base.join(target.label());
         fs::create_dir_all(&dir).expect("test precondition");
         let hook = dir.join("hook.sh");
         fs::write(&hook, asset).expect("test precondition");
-        let event = target
-            .hook_events()
+        let event = hook_events(target)
             .iter()
-            .find(|event| event.action == Some(shepr_agent::IntegrationHookAction::Session))
-            .or_else(|| target.hook_events().first())
+            .find(|event| event.action == Some(IntegrationHookAction::Session))
+            .or_else(|| hook_events(target).first())
             .expect("shell hook has an event");
         let payload = serde_json::json!({
             "session_id": "test-session", "conversationId": "test-session",
@@ -3575,12 +3535,7 @@ fn rejected_dev_shell_hooks_drain_large_input() {
     let base = unique_base(&env);
     fs::create_dir_all(&base).expect("create hook directory");
     let payload = vec![b'x'; 1024 * 1024];
-    for target in shepr_agent::IntegrationTarget::all() {
-        let asset = integration_asset(target).expect("asset");
-        // host-program-ok: tells the shipped shell hooks from the script-language ones
-        if !asset.starts_with("#!/bin/sh") {
-            continue;
-        }
+    for (target, asset) in shell_assets() {
         let hook = base.join(format!("{}.sh", target.label()));
         fs::write(&hook, asset).expect("write hook");
         // host-program-ok: verify the shipped hook drains rejected input under its shell

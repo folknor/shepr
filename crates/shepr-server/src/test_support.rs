@@ -272,11 +272,9 @@ impl TerminalStateFixture for TerminalState {
         fallback_state: AgentState,
     ) -> Option<EffectiveStateChange> {
         self.ownership_mut()
-            .set_detected_state_with_screen_signals_at(
+            .observe_screen_at(
                 agent,
-                fallback_state,
-                false,
-                false,
+                shepr_detect::Detection::new(fallback_state, false),
                 Instant::now(),
             )
             .effective_state_change

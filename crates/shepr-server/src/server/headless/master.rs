@@ -28,16 +28,16 @@ impl HeadlessServer {
             Err(_) => drop(reply.send(Err(ApiError::new(
                 ApiErrorCode::InvalidRequest,
                 "Invalid Master request",
-            )))),
+            )
+            .refused()))),
         }
         let tx = self.completions.0.clone();
         tokio::spawn(async move {
             let result = answer.await.unwrap_or_else(|_| {
                 // The worker may have recorded the order before it went away.
-                // Clients read InvalidRequest as proof that nothing was sent.
                 Err(ApiError::new(
-                    ApiErrorCode::ServerUnavailable,
-                    "Master unavailable",
+                    ApiErrorCode::TransportError,
+                    "Master reply lost. Outcome unknown. Check history. Do not repeat the request.",
                 ))
             });
             let body = encode_result("master".into(), result);

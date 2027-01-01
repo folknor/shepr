@@ -12,11 +12,12 @@ pub(crate) enum StateEvent {
         pane_id: PaneId,
         observation: shepr_mux::pane::OwnerObservation,
     },
+    /// Only screen evidence passes the tenure gate here. The ordered
+    /// OwnerObserved path releases the old agent before clearing its identity.
     StateChanged {
         pane_id: PaneId,
         agent: Option<Agent>,
         detection: shepr_detect::Detection,
-        process_exited: bool,
         observed_at: Instant,
     },
     HookStateReported {
@@ -313,7 +314,6 @@ impl App {
                     pane_id,
                     agent,
                     detection,
-                    process_exited: false,
                     observed_at,
                 })
             }
@@ -796,11 +796,9 @@ mod runtime_generation_tests {
         // only the touched-terminal sync can carry the change to the runtime.
         app.state.update_terminal_state(pane_id, |terminal| {
             let ownership = terminal.ownership_mut();
-            let _ = ownership.set_detected_state_with_screen_signals_at(
+            let _ = ownership.observe_screen_at(
                 Some(shepr_agent::Agent::Omp),
-                shepr_agent::AgentState::Idle,
-                false,
-                false,
+                shepr_detect::Detection::Idle { visible: false },
                 now,
             );
             // Only a full-lifecycle source (Omp, not Codex) pauses detection,

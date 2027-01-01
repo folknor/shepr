@@ -48,6 +48,7 @@ pub(super) struct Offer {
     pub id: String,
     pub ready: Arc<AtomicBool>,
     pub tx: oneshot::Sender<String>,
+    pub transport: Arc<OnceLock<DriveTransport>>,
 }
 
 pub(super) struct View {
@@ -250,10 +251,18 @@ impl Record {
                 .as_ref()
                 .is_some_and(|s| s.prompt.expected.is_some())
         {
-            // An owner turn can finish before queue pickup.
+            // An owner turn can finish before queue pickup. Withhold even
+            // after a transport result until the exact receipt arrives.
             None
         } else {
-            Some(Offer::open(peer.agent, &report.session, report.offer))
+            // Each Claude Stop has its own listener. A new Stop can offer
+            // again without proving anything about the previous send.
+            Some(transport::open(
+                peer.agent,
+                &report.session,
+                report.offer,
+                report.pane_id,
+            ))
         };
         self.live = Some(Completion {
             observation,
@@ -274,7 +283,7 @@ impl Record {
 
     pub(super) fn send(
         &mut self,
-        prompt: Prompt,
+        mut prompt: Prompt,
         published: impl FnOnce() -> Option<OwnerObservation>,
     ) -> Result<(), ApiError> {
         let live = self.live.as_mut().ok_or_else(|| invalid("no completion"))?;
@@ -289,6 +298,7 @@ impl Record {
             .tx
             .send(message)
             .map_err(|_| invalid("offer expired"))?;
+        prompt.transport = Some(offer.transport);
         self.latest = Some(Submission {
             prompt,
             target: Target::Followup(live.peer, live.conversation.clone()),
@@ -304,22 +314,5 @@ impl Completion {
         }
         let offer = self.offer.as_ref()?;
         (offer.ready.load(Ordering::Acquire) && !offer.tx.is_closed()).then_some(&offer.id)
-    }
-}
-
-impl Offer {
-    fn open(agent: Agent, session: &str, id: String) -> Self {
-        let (tx, rx) = oneshot::channel();
-        let ready = Arc::new(AtomicBool::new(agent == Agent::Codex));
-        if agent == Agent::Codex {
-            tokio::spawn(queue_codex(session.to_owned(), rx));
-        } else {
-            tokio::spawn(deliver(
-                format!("\0shepr-drive-{id}"),
-                rx,
-                Arc::clone(&ready),
-            ));
-        }
-        Self { id, ready, tx }
     }
 }

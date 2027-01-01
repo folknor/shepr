@@ -214,11 +214,7 @@ impl DetectionTask {
         }
         // Read before collecting text: an older cache sequence can cause one
         // extra scan, but cannot mark old text as the latest screen.
-        let content_seq = self
-            .handles
-            .terminal
-            .detection_seq()
-            .map_or(0, super::DetectionSeq::get);
+        let content_seq = self.handles.terminal.detection_seq();
         if !self.live(pid) {
             return None;
         }

@@ -7,7 +7,7 @@ use shepr_protocol::{
     ServerMessage, SurfaceRevision, SurfaceUpdate,
 };
 
-use crate::transition::{Baseline, SurfaceTransition, pane_geometry_matches};
+use crate::transition::{Baseline, SurfaceTransition, valid_patch_panes, valid_topology};
 
 #[derive(Debug)]
 pub enum SurfaceDecodeError {
@@ -67,7 +67,7 @@ impl std::fmt::Display for SurfaceDecodeError {
             Self::MissingBaseline => f.write_str("surface update without a baseline"),
             Self::BaselineMismatch => f.write_str("surface update does not match its baseline"),
             Self::PatchBaselineMismatch => f.write_str("surface patch does not match its baseline"),
-            Self::MetadataMismatch => f.write_str("surface metadata does not match its baseline"),
+            Self::MetadataMismatch => f.write_str("invalid or mismatched surface metadata"),
             Self::UnlistedPane => f.write_str("patch row touches a pane the patch does not list"),
             Self::TooManySpans => f.write_str("surface patch exceeds the span limit"),
             Self::InvalidHyperlink => f.write_str("surface has an invalid hyperlink index"),
@@ -174,13 +174,7 @@ impl<'a> SurfaceBaseline<'a> {
             return Err(SurfaceDecodeError::PatchBaselineMismatch);
         }
         shepr_protocol::FrameGrid::new(self.cells, self.width, self.height)?;
-        // A listed pane must keep the geometry the baseline presents it with.
-        if panes.iter().any(|updated| {
-            !self
-                .panes
-                .iter()
-                .any(|existing| pane_geometry_matches(existing, updated))
-        }) {
+        if !valid_patch_panes(self.panes, panes) {
             return Err(SurfaceDecodeError::MetadataMismatch);
         }
         crate::patch::validate_spans(self.width, self.height, rows).map_err(patch_span_error)?;
@@ -496,7 +490,10 @@ impl Decoder {
                         return Ok(DecodedServerMessage::PaneSurfacePatch(patch));
                     }
                 };
-                if meta.frame.width() != base.width || meta.frame.height() != base.height {
+                if meta.frame.width() != base.width
+                    || meta.frame.height() != base.height
+                    || !valid_topology(base.width, base.height, &meta.panes, meta.splits())
+                {
                     return Err(SurfaceDecodeError::MetadataMismatch.with_subject(
                         SurfaceDecodeSubject::from_update_header(
                             &update.boot_id,
@@ -593,6 +590,15 @@ impl Decoder {
                 SurfaceDecodeError::from(error)
                     .with_subject(SurfaceDecodeSubject::from_surface(surface))
             })?;
+            if !valid_topology(
+                surface.frame.width(),
+                surface.frame.height(),
+                &surface.panes,
+                &surface.splits,
+            ) {
+                return Err(SurfaceDecodeError::MetadataMismatch
+                    .with_subject(SurfaceDecodeSubject::from_surface(surface)));
+            }
             // An existing baseline is overwritten in place to keep its cell
             // buffer; only the first surface allocates one.
             let mut cells = self
@@ -683,6 +689,92 @@ mod tests {
             pixel_mouse: shepr_term::mouse::PanePixelMouse::OFF,
             alternate_screen_active: false,
         }
+    }
+
+    #[test]
+    fn invalid_topology_and_duplicate_patches_leave_the_baseline_intact() {
+        use shepr_protocol::{SurfaceMeta, SurfacePatchMeta, SurfaceRect};
+
+        let mut first = surface();
+        let mut left = pane(SurfaceRect::new(0, 0, 1, 1));
+        left.focused = false;
+        let mut right = pane(SurfaceRect::new(1, 0, 1, 1));
+        right.pane_id = "w1:p2".parse().expect("pane ID");
+        right.restore_buttons = Some([left.rect, SurfaceRect::new(6, 0, 0, 1)]);
+        first.panes = vec![left, right.clone()];
+        first.splits.push(shepr_protocol::PaneSurfaceSplit {
+            direction: shepr_protocol::PaneSurfaceSplitDirection::Horizontal,
+            pos: 1,
+            area: SurfaceRect::new(0, 0, 2, 1),
+            hit_rect: right.rect,
+            path: Vec::new(),
+            epoch: Default::default(),
+        });
+        let mut decoder = Decoder::default();
+        decoder.decode(ServerMessage::PaneSurface(first.clone())).expect("baseline");
+        let update = |meta| ServerMessage::SurfaceUpdate(SurfaceUpdate {
+            boot_id: first.boot_id.clone(),
+            base_projection_revision: first.projection_revision,
+            projection_revision: first.projection_revision,
+            base_surface_revision: first.surface_revision,
+            surface_revision: crate::test_counters::surface(2),
+            meta,
+            spans: vec![PaneSurfacePatchRow { x: 1, y: 0, cells: vec![cell("z")] }],
+        });
+        let mut bad = first.clone();
+        bad.panes[0].pane_id = right.pane_id;
+        let mut double_focus = first.clone();
+        double_focus.panes[0].focused = true;
+        let mut outside = first.clone();
+        outside.panes[1].content_rect.width = u16::MAX;
+        let mut split = first.clone();
+        split.splits[0].hit_rect.x = 0;
+        let mut button = first.clone();
+        button.panes[1].restore_buttons = Some([right.rect, right.rect]);
+        let mut track = first.clone();
+        track.panes[1].scrollbar_rect = Some(first.panes[0].rect);
+        for invalid in [bad, double_focus, outside, split, button, track] {
+            let projection = update(SurfaceMeta::from(&invalid));
+            assert!(decoder.decode(ServerMessage::PaneSurface(invalid)).is_err());
+            assert_eq!(decoder.current_surface().as_ref(), Some(&first));
+            assert!(decoder.decode(projection).is_err());
+            assert_eq!(decoder.current_surface().as_ref(), Some(&first));
+        }
+        let mut invalid = right.clone();
+        invalid.scrollbar_rect = Some(first.panes[0].rect);
+        for panes in [vec![right.clone(), right], vec![invalid]] {
+            let patch = update(SurfaceMeta::Patch(SurfacePatchMeta { cursor: None, panes }));
+            assert!(decoder.decode(patch).is_err());
+            assert_eq!(decoder.current_surface().as_ref(), Some(&first));
+        }
+    }
+
+    #[test]
+    fn an_empty_split_child_keeps_its_focus_at_the_frame_edge() {
+        use shepr_protocol::SurfaceRect;
+        let mut first = surface();
+        let mut visible = pane(SurfaceRect::new(0, 0, 2, 1));
+        visible.focused = false;
+        let mut empty = pane(SurfaceRect::new(2, 0, 0, 1));
+        empty.pane_id = "w1:p2".parse().expect("pane ID");
+        first.splits.push(shepr_protocol::PaneSurfaceSplit {
+            direction: shepr_protocol::PaneSurfaceSplitDirection::Horizontal,
+            pos: 2,
+            area: visible.rect,
+            hit_rect: SurfaceRect::new(1, 0, 2, 1),
+            path: Vec::new(),
+            epoch: Default::default(),
+        });
+        let row = PaneSurfacePatchRow {
+            x: 0,
+            y: 0,
+            cells: vec![cell("x"), cell("y")],
+        };
+        assert!(!shepr_protocol::row_touches_rect(&row, SurfaceRect::new(1, 0, 0, 1)));
+        first.panes = vec![visible, empty];
+        Decoder::default()
+            .decode(ServerMessage::PaneSurface(first))
+            .expect("edge split");
     }
 
     #[test]

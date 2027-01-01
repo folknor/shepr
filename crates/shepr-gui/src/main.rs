@@ -625,7 +625,7 @@ impl Desktop {
     fn with_layout_error(&self, mut root: gpui::Div, viewport: layout::Viewport) -> gpui::Div {
         let error = self.live.error.as_ref().map(|error| {
             let heading = self.live.rejected.then(|| {
-                let key = self.shortcut_label("reset_layout");
+                let key = self.shortcut_label(shepr_config::WindowKey::ResetLayout);
                 if key.is_empty() {
                     "Layout rejected. Use Restore default layout in Commands.".to_owned()
                 } else {

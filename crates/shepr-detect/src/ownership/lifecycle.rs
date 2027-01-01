@@ -7,13 +7,6 @@ pub(super) struct EffectiveRow {
 }
 
 impl AgentOwnership {
-    fn fallback_not_older_than_hook(&self) -> bool {
-        self.hook_authority.as_ref().is_none_or(|authority| {
-            self.fallback_observed_at
-                .is_some_and(|observed_at| authority.reported_at <= observed_at)
-        })
-    }
-
     /// The arbitration table has three rows:
     /// - a live full-lifecycle source supplies identity and state;
     /// - other effective hooks supply identity and state, except that a newer
@@ -32,8 +25,10 @@ impl AgentOwnership {
         match hook {
             Some((authority, agent, full_lifecycle_hook)) => {
                 let visible_blocker = !full_lifecycle_hook
-                    && self.fallback_visible_blocker
-                    && self.fallback_not_older_than_hook()
+                    && self.fallback.is_some_and(|fallback| {
+                        fallback.verdict.visible_blocker()
+                            && authority.reported_at <= fallback.observed_at
+                    })
                     && Some(agent) == self.detected_agent
                     && authority.state != AgentState::Blocked;
                 EffectiveRow {
@@ -59,7 +54,7 @@ impl AgentOwnership {
                     .is_none()
                     .then_some(self.detected_agent)
                     .flatten(),
-                state: self.fallback_state,
+                state: self.fallback_state(),
                 source: if self.pane_ended || self.process_evidence.exit().is_some() {
                     EffectiveStateSource::ProcessExit
                 } else {
@@ -76,9 +71,10 @@ impl AgentOwnership {
     }
 
     pub fn unchanged_effective_state_change(&self) -> EffectiveStateChange {
+        let state = self.state();
         EffectiveStateChange {
-            previous_state: self.state,
-            state: self.state,
+            previous_state: state,
+            state,
         }
     }
 

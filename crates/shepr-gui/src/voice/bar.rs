@@ -310,14 +310,14 @@ impl Desktop {
     fn listening(&self, r: &super::Recording, bounds: Rect, cx: &Context<'_, Self>) -> Div {
         let target = self.intent(r);
         let hold = self.shortcut_label(if r.master_key {
-            "speech_master"
+            shepr_config::WindowKey::SpeechMaster
         } else {
-            "speech"
+            shepr_config::WindowKey::Speech
         });
         let toggle = self.shortcut_label(if r.master_key {
-            "toggle_speech_master"
+            shepr_config::WindowKey::ToggleSpeechMaster
         } else {
-            "toggle_speech"
+            shepr_config::WindowKey::ToggleSpeech
         });
         let finish = if r.ending {
             "Transcribing...".to_owned()

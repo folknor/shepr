@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use shepr_api::schema::SiblingServerJson;
 use shepr_core::env::EnvVar;
 use shepr_platform::SpawnedDaemon;
 use shepr_platform::ipc::FlockLock;
@@ -32,10 +31,11 @@ use shepr_platform::ipc::FlockLock;
 use crate::daemon_exit::DaemonExit;
 use crate::failure::RemoteFailureClass;
 use crate::guidance;
-use crate::invocation::{SERVER_BINARY_NAME, ServerInvocation, parse_server_version_line};
+use crate::installation::server_executable;
+use crate::invocation::ServerInvocation;
 use crate::limits::{
     BOOT_LOG_MAX_BYTES, DAEMON_RESTART_INTERVAL, LAUNCH_LOCK_WAIT_GRACE, LIFECYCLE_POLL_INTERVAL,
-    SIBLING_VERSION_OUTPUT_BYTES, SIBLING_VERSION_TIMEOUT, STATUS_REQUEST_TIMEOUT,
+    STATUS_REQUEST_TIMEOUT,
 };
 use crate::status::{RuntimeStatus, ServerPresence};
 
@@ -71,11 +71,7 @@ pub enum LaunchError {
     },
     Executable(io::Error),
     LaunchLock(io::Error),
-    /// Deliberately one variant: it carries the `io::Error` of the version-line
-    /// read and of the daemon spawn, and nothing branches on it beyond
-    /// `kind()`, so splitting it would add variants no caller distinguishes.
-    /// The failures a caller does tell apart, `Executable` and `LaunchLock`,
-    /// are already separate variants.
+    /// Launch IO failures that callers distinguish only by error kind.
     Io(io::Error),
 }
 
@@ -511,224 +507,6 @@ fn no_server_at_override(paths: &shepr_paths::AppPaths) -> LaunchError {
     LaunchError::OverrideMissing {
         message: guidance::no_server_at_override(paths.server_address(), paths.runtime_dir()),
     }
-}
-
-// ---------------------------------------------------------------------------
-// The server executable
-// ---------------------------------------------------------------------------
-
-/// The `shepr-server` installed beside the running client.
-///
-/// The client is found through `launch_executable`, which follows an
-/// executable an install replaced on disk, and only its file name is swapped:
-/// no `PATH` lookup and no environment override chooses the server. A missing
-/// or non-executable sibling is an install error naming the path.
-pub fn server_executable() -> io::Result<PathBuf> {
-    let client = shepr_platform::launch_executable().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("failed to determine the shepr executable path: {error}"),
-        )
-    })?;
-    sibling_server_executable(&client)
-}
-
-fn sibling_server_executable(client: &Path) -> io::Result<PathBuf> {
-    // Filesystem details stay at this boundary; actionable installation wording
-    // belongs to guidance, which also names both executables.
-    let server = client.with_file_name(SERVER_BINARY_NAME);
-    let install_hint = guidance::local_install_hint();
-    match std::fs::metadata(&server) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is not a regular file; {install_hint}", server.display()),
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "{SERVER_BINARY_NAME} was not found at {}; {install_hint}",
-                    server.display()
-                ),
-            ));
-        }
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("cannot inspect {}: {error}", server.display()),
-            ));
-        }
-    }
-    if let Err(error) = shepr_platform::check_execute_access(&server) {
-        return Err(io::Error::new(
-            error.kind(),
-            format!(
-                "{} is not executable: {error}; {install_hint}",
-                server.display()
-            ),
-        ));
-    }
-    Ok(server)
-}
-
-/// The identity of the `shepr-server` installed beside the running client, for
-/// `status client`: its resolved path and the build its `--version` reports, or
-/// why neither could be had. It never fails, since a broken installation is what
-/// the report exists to show; a remote client's discovery reads it to check
-/// that the installed pair is one build.
-pub fn sibling_server_status() -> SiblingServerJson {
-    let client = match shepr_platform::launch_executable() {
-        Ok(client) => client,
-        Err(error) => {
-            return SiblingServerJson {
-                binary: None,
-                identity: Err(format!(
-                    "failed to determine the shepr executable path: {error}"
-                )),
-            };
-        }
-    };
-    let binary = client.with_file_name(SERVER_BINARY_NAME);
-    let identity = sibling_server_executable(&client)
-        .and_then(|server| read_server_version_line(&server, SIBLING_VERSION_TIMEOUT))
-        .and_then(|line| {
-            parse_server_version_line(&line).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unrecognized --version output {line:?}"),
-                )
-            })
-        });
-    SiblingServerJson {
-        binary: Some(binary.display().to_string()),
-        identity: identity.map_err(|error| error.to_string()),
-    }
-}
-
-/// Drain both pipes on each poll, including one last pass after exit. A
-/// descendant may keep either writer open indefinitely.
-fn version_output(
-    child: &mut Child,
-    deadline: Instant,
-    server: &Path,
-    mut now: impl FnMut() -> Instant,
-    mut sleep: impl FnMut(Duration),
-) -> io::Result<String> {
-    use std::os::fd::AsRawFd as _;
-
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing stdout"))?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("missing stderr"))?;
-    shepr_platform::set_nonblocking(stdout.as_raw_fd())?;
-    shepr_platform::set_nonblocking(stderr.as_raw_fd())?;
-    let mut output = Vec::new();
-    let mut diagnostic = Vec::new();
-    while now() < deadline {
-        let status = child.try_wait()?;
-        if drain_version_pipe(&mut stdout, &mut output)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} --version printed more than {SIBLING_VERSION_OUTPUT_BYTES} bytes",
-                    server.display()
-                ),
-            ));
-        }
-        // Keep the start of a long diagnostic. It must neither fail a good
-        // answer nor hide the exit status it explains.
-        if drain_version_pipe(&mut stderr, &mut diagnostic)? {
-            diagnostic.truncate(SIBLING_VERSION_OUTPUT_BYTES);
-        }
-        let remaining = deadline.saturating_duration_since(now());
-        if remaining.is_zero() {
-            break;
-        }
-        if let Some(status) = status {
-            if !status.success() {
-                let detail = String::from_utf8_lossy(&diagnostic);
-                return Err(io::Error::other(format!(
-                    "{} --version failed ({status}): {}",
-                    server.display(),
-                    detail.trim()
-                )));
-            }
-            let text = String::from_utf8_lossy(&output);
-            return Ok(text.lines().next().unwrap_or_default().to_owned());
-        }
-        sleep(LIFECYCLE_POLL_INTERVAL.min(remaining));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!("{} --version timed out", server.display()),
-    ))
-}
-
-/// Appends what the pipe holds now. Stops and returns true once `output`
-/// exceeds [`SIBLING_VERSION_OUTPUT_BYTES`], so an endless writer cannot hold
-/// the caller past its deadline.
-fn drain_version_pipe(pipe: &mut impl io::Read, output: &mut Vec<u8>) -> io::Result<bool> {
-    let mut buffer = [0; SIBLING_VERSION_OUTPUT_BYTES + 1];
-    loop {
-        match pipe.read(&mut buffer) {
-            Ok(0) => return Ok(false),
-            Ok(count) => {
-                output.extend_from_slice(&buffer[..count]);
-                if output.len() > SIBLING_VERSION_OUTPUT_BYTES {
-                    return Ok(true);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Runs `server --version` under a deadline and returns its first output line.
-/// A child that outlives the deadline is killed and reaped.
-fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<String> {
-    let deadline = launch_deadline(real_now(), timeout)?;
-    // Reserve the waiter before creating a child. Thread exhaustion then
-    // fails the probe without leaving an unowned zombie or blocking cleanup.
-    let (send, receive) = std::sync::mpsc::channel::<Child>();
-    std::thread::Builder::new()
-        .name("version-reaper".into())
-        .spawn(move || {
-            if let Ok(mut child) = receive.recv()
-                && let Err(error) = child.wait()
-            {
-                shepr_platform::structured_log!(WARN, event = launch.probe_reap, outcome = Error, %error, "could not reap server version probe");
-            }
-        })?;
-    let mut command = shepr_platform::child_command(server, Path::new("/"));
-    command
-        .args(ServerInvocation::Version.args())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("failed to run {} --version: {error}", server.display()),
-        )
-    })?;
-    let result = version_output(&mut child, deadline, server, real_now, std::thread::sleep);
-    if result.is_err() {
-        // Child::kill leaves a child already reaped by try_wait alone.
-        if let Err(error) = child.kill() {
-            shepr_platform::structured_log!(WARN, event = launch.probe_kill, outcome = Error, %error, server = %server.display(), "could not kill server version probe");
-        }
-        send.send(child).ok();
-    }
-    result
 }
 
 // ---------------------------------------------------------------------------

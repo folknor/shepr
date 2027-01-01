@@ -2,6 +2,7 @@ use super::client_views::ViewedWorkspace;
 use super::*;
 use crate::limits::SHELL_CWD_REFRESH_INTERVAL;
 use crate::server::ClientId;
+use crate::server::pane_surface::SurfaceRenderDeferred;
 use crate::server::render_stream::{PreparedSurface, ViewEpoch};
 use shepr_term::mouse::HostMouseCapture;
 
@@ -122,6 +123,8 @@ enum ClientPassOutcome {
     Unchanged,
     /// It could not take a surface this pass.
     Owed,
+    /// A shared draw failed after the per-client projection was delivered.
+    Deferred(SurfaceRenderDeferred),
     /// Its surface is too large to send.
     Refused,
     /// An inactive shell: projected only.
@@ -502,7 +505,10 @@ impl HeadlessServer {
             let Some(client) = self.clients.get(&pass_client.target.client_id) else {
                 continue;
             };
-            if !client.presents_surface() || !pass_client.deliverable {
+            if !client.presents_surface()
+                || !pass_client.deliverable
+                || client.render_state.refuses_area(pass_client.target.area())
+            {
                 continue;
             }
             let key = pane_surface_render_key(pass_client.view, pass_client.target.area());
@@ -528,6 +534,34 @@ impl HeadlessServer {
                     ClientPassOutcome::Owed => {
                         client.render_state.owe();
                         report.owed.push(client_id);
+                    }
+                    ClientPassOutcome::Deferred(reason) => {
+                        let first = client.render_state.defer(reason);
+                        match reason {
+                            SurfaceRenderDeferred::Unrepresentable(area) => {
+                                if first {
+                                    shepr_platform::structured_log!(
+                                        WARN, event = surface.render, outcome = Refused,
+                                        ?client_id, width = area.width, height = area.height,
+                                        "cannot represent client surface grid"
+                                    );
+                                }
+                            }
+                            SurfaceRenderDeferred::Poisoned(pane) => {
+                                if first {
+                                    shepr_platform::structured_log!(
+                                        WARN, event = surface.render, outcome = Poisoned,
+                                        ?client_id, pane = %pane,
+                                        "deferring surface until the unreadable pane closes"
+                                    );
+                                }
+                                report.owed.push(client_id);
+                            }
+                            SurfaceRenderDeferred::Synchronized(_)
+                            | SurfaceRenderDeferred::Changed => {
+                                report.owed.push(client_id);
+                            }
+                        }
                     }
                     ClientPassOutcome::Refused => client.render_state.refuse(),
                     ClientPassOutcome::Delivered
@@ -655,6 +689,9 @@ impl HeadlessServer {
         if !client.presents_surface() {
             return ClientPassOutcome::Skipped;
         }
+        if client.render_state.refuses_area(area) {
+            return ClientPassOutcome::Deferred(SurfaceRenderDeferred::Unrepresentable(area));
+        }
         // A client that cannot take a surface now was projected above and
         // costs no surface render; its plan brings it back once it can.
         if !deliverable {
@@ -671,7 +708,7 @@ impl HeadlessServer {
             // same frame for clients with the same workspace and geometry.
             // Keep an Arc-backed result until the last matching client so
             // only the per-client wire surface has to own a frame copy.
-            let result = if remaining == 1 {
+            if remaining == 1 {
                 shared.rendered.remove(&key).unwrap_or_else(|| {
                     shared.surface_renders += 1;
                     shared.boundary.render(&self.app, shell_target, area)
@@ -683,31 +720,20 @@ impl HeadlessServer {
                 let result = shared.boundary.render(&self.app, shell_target, area);
                 shared.rendered.insert(key, result.clone());
                 result
-            };
-            result.ok()
+            }
         };
-        let Some(client) = self.clients.get_mut(&client_id) else {
-            return ClientPassOutcome::Closed;
-        };
-        if shell_render.is_none() {
-            client.render_state.request_recompute();
-        }
-        // Rendering is deferred while a pane is synchronized or its core is
-        // poisoned (both appearing after the deliverability check), or when
-        // the viewed workspace or a pane's content moved during the draw.
-        // Only the surface waits: the projection already went out, so a held
-        // endpoint reply released after this pass never reaches the client
-        // ahead of the snapshot its command changed. The client is owed; a
-        // moved pane raised its own render signal, and a vanished workspace
-        // moved the view epoch, so nothing more is requested here.
-        let Some(crate::server::pane_surface::RenderedPaneSurface {
+        // The projection already went out. The lock-free hold in
+        // surface_deliverable parks a racing synchronization or poison
+        // until the PTY wakes us. If it already ended, retry immediately:
+        // waiting for another edge could lose the last frame.
+        let crate::server::pane_surface::RenderedPaneSurface {
             frame,
             panes,
             splits,
             pane_identities,
-        }) = shell_render
-        else {
-            return ClientPassOutcome::Owed;
+        } = match shell_render {
+            Ok(rendered) => rendered,
+            Err(reason) => return ClientPassOutcome::Deferred(reason),
         };
         // This connection's baseline advances only after its own send.
         // FrameData owns a Vec, so the shared render result needs an owned
@@ -922,5 +948,70 @@ impl HeadlessServer {
             panes,
             agents,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::headless::tests::{test_client_writer, test_headless_server};
+
+    struct FailedDraw(SurfaceRenderDeferred);
+
+    impl SurfaceBoundary for FailedDraw {
+        fn render(
+            &self,
+            _app: &app::App,
+            _workspace: Option<crate::ui::SurfaceTarget>,
+            _area: shepr_core::geometry::Rect,
+        ) -> Result<crate::server::pane_surface::RenderedPaneSurface, SurfaceRenderDeferred> {
+            Err(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_failure_keeps_each_clients_reason_and_refuses_only_the_impossible_size() {
+        let mut server = test_headless_server();
+        let ids = [ClientId::test_new(7), ClientId::test_new(8)];
+        let _receivers = ids.map(|id| {
+            let (writer, control, render) = test_client_writer();
+            server.insert_test_client(
+                id,
+                ClientConnection::new((80, 24), shepr_core::geometry::HostCell::Unknown, 1, writer),
+            );
+            (control, render)
+        });
+        let failure = SurfaceRenderDeferred::Poisoned(shepr_test_fixtures::fixed_pane_id(1));
+        let plan = server.render_plan(false);
+        let report = server.render_pass_with_boundary(&plan, &HashSet::new(), FailedDraw(failure));
+        assert_eq!(report.surface_renders, 1);
+        assert_eq!(report.owed, ids);
+        for id in ids {
+            let client = server.clients.get_mut(&id).expect("client");
+            assert!(!client.render_state.defer(failure), "already reported for this pane");
+        }
+
+        let area = shepr_core::geometry::Rect::new(0, 0, 80, 24);
+        let refused = SurfaceRenderDeferred::Unrepresentable(area);
+        let plan = server.render_plan(false);
+        let report = server.render_pass_with_boundary(&plan, &HashSet::new(), FailedDraw(refused));
+        assert_eq!(report.surface_renders, 1);
+        assert!(report.owed.is_empty());
+        assert!(!server.render_plan(true).has_full());
+        server.mark_view_changed();
+        let plan = server.render_plan(false);
+        assert_eq!(server.render_pass(&plan, &HashSet::new()).surface_renders, 0);
+        let client = server.clients.get_mut(&ids[0]).expect("client");
+        assert!(!client.render_state.retry_refused());
+        server.handle_server_event(ServerEvent::ShellResize {
+            client_id: ids[0],
+            geometry: shepr_core::geometry::HostGeometry::new(
+                shepr_core::geometry::GridSize::clamped(79, 24),
+                shepr_core::geometry::HostCell::Unknown,
+            ),
+        });
+        let plan = server.render_plan(false);
+        assert_eq!(plan.full, [ids[0]]);
+        assert_eq!(server.render_pass(&plan, &HashSet::new()).surface_renders, 1);
     }
 }

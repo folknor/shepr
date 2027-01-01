@@ -8,15 +8,50 @@ use crate::failure::{
     RemoteExit, SshExit, failure_evidence, remote_candidate_mismatch_error,
     remote_compatibility_error,
 };
-use crate::limits::MAX_REMOTE_EXECUTABLE_CANDIDATES;
+use crate::limits::MAX_REMOTE_EXECUTABLE_BYTES;
 use crate::machine::{RemoteExecutable, RemoteExecutableError, SshTarget};
 use crate::shell_command::PosixScript;
 use crate::ssh::{RemoteSsh, command_failed};
 
-/// The SSH commands full discovery is made of, one method per remote round trip.
-/// [`DiscoveryProgress`] and `installed_remote_shepr_candidates` both order the
-/// candidates through `ordered_candidates`; the seam lets sequencing and resuming
-/// be tested without a remote host.
+/// One entry per SSH round trip, in probe order. The account shell supplies
+/// PATH. A second script checks each directory even on a minimal PATH.
+enum Search {
+    AccountPath,
+    KnownLocations,
+}
+
+const SEARCHES: &[Search] = &[Search::AccountPath, Search::KnownLocations];
+
+/// Shell variable and relative directory, in emission order.
+const KNOWN_LOCATIONS: &[(&str, &str)] = &[("cargo_home", "bin"), ("home", ".local/bin")];
+
+impl Search {
+    const fn capacity(&self) -> usize {
+        match self {
+            Self::AccountPath => 1,
+            Self::KnownLocations => KNOWN_LOCATIONS.len(),
+        }
+    }
+}
+
+/// Each search plus a status command for every distinct possible emission.
+pub(crate) const fn discovery_commands() -> u32 {
+    let mut commands = 0;
+    let mut searches = SEARCHES;
+    while let [search, rest @ ..] = searches {
+        commands += 1;
+        let mut probes = search.capacity();
+        while probes > 0 {
+            commands += 1;
+            probes -= 1;
+        }
+        searches = rest;
+    }
+    commands
+}
+
+/// One method per remote round trip, so sequencing and resuming can be
+/// tested without a remote host.
 pub(crate) trait DiscoverySteps {
     /// `command -v` under `/bin/sh`, started by sshd's non-login account shell so
     /// its environment supplies the PATH. The known-path probe below covers the
@@ -131,9 +166,9 @@ fn path_lookup_result_with_rejected_candidate(
 /// compatibility result, since the installation may have changed.
 #[derive(Default)]
 pub(crate) struct DiscoveryProgress {
-    account_shell_path: Option<Option<RemoteExecutable>>,
-    /// Every candidate in probe order, once the known-locations script has run.
-    candidates: Option<Vec<RemoteExecutable>>,
+    searched: usize,
+    /// Unique candidates from completed searches, in probe order.
+    candidates: Vec<RemoteExecutable>,
     /// How many of `candidates` were probed and did not match.
     probed: usize,
     /// Why the first rejected candidate was rejected: its status probe ran and
@@ -165,19 +200,8 @@ impl DiscoveryProgress {
     }
 
     fn run_remaining(&mut self, steps: &mut impl DiscoverySteps) -> io::Result<RemoteExecutable> {
-        if self.account_shell_path.is_none() {
-            self.account_shell_path = Some(steps.path_via_account_shell()?);
-            self.remember_rejected_candidate(steps);
-        }
-        let path_candidate = self.account_shell_path.clone().flatten();
-        if self.candidates.is_none() {
-            let known_locations = steps.known_locations()?;
-            self.remember_rejected_candidate(steps);
-            let candidates = ordered_candidates(path_candidate, known_locations);
-            self.candidates = Some(candidates);
-        }
-        let candidates = self.candidates.clone().unwrap_or_default();
-        while let Some(candidate) = candidates.get(self.probed) {
+        self.enumerate(steps)?;
+        while let Some(candidate) = self.candidates.get(self.probed) {
             match steps.matches(candidate) {
                 Ok(true) => return Ok(candidate.clone()),
                 Ok(false) => {}
@@ -211,17 +235,30 @@ impl DiscoveryProgress {
         ))
     }
 
-    fn remember_rejected_candidate(&mut self, steps: &mut impl DiscoverySteps) {
-        if let Some(candidate) = steps.take_rejected_candidate()
-            && self.rejected_candidate.is_none()
-        {
-            self.rejected_candidate = Some(candidate);
+    fn enumerate(&mut self, steps: &mut impl DiscoverySteps) -> io::Result<()> {
+        while let Some(search) = SEARCHES.get(self.searched) {
+            let found = match search {
+                Search::AccountPath => steps.path_via_account_shell()?.into_iter().collect(),
+                Search::KnownLocations => steps.known_locations()?,
+            };
+            for candidate in found.into_iter().take(search.capacity()) {
+                if !self.candidates.contains(&candidate) {
+                    self.candidates.push(candidate);
+                }
+            }
+            if let Some(candidate) = steps.take_rejected_candidate()
+                && self.rejected_candidate.is_none()
+            {
+                self.rejected_candidate = Some(candidate);
+            }
+            self.searched += 1;
         }
+        Ok(())
     }
 
     /// Whether any round trip has completed, so the next `advance` resumes mid-way.
     pub(crate) fn has_progress(&self) -> bool {
-        self.account_shell_path.is_some()
+        self.searched != 0
     }
 }
 
@@ -261,50 +298,23 @@ pub(crate) fn installed_remote_shepr_candidates(
         ssh,
         rejected_candidate: None,
     };
-    let path = steps.path_via_account_shell()?;
-    let known = steps.known_locations()?;
-    Ok(ordered_candidates(path, known))
-}
-
-fn ordered_candidates(
-    path: Option<RemoteExecutable>,
-    known: Vec<RemoteExecutable>,
-) -> Vec<RemoteExecutable> {
-    let mut candidates = Vec::new();
-    for candidate in path.into_iter().chain(known) {
-        push_if_new_remote_binary_candidate(&mut candidates, candidate);
-    }
-    // The known-locations script emits at most two paths, but its stdout is
-    // the host's: output a shell startup file adds could list more. Probing
-    // stops at the bound the operator budgets were sized for.
-    candidates.truncate(MAX_REMOTE_EXECUTABLE_CANDIDATES as usize);
-    candidates
-}
-
-fn push_if_new_remote_binary_candidate(
-    candidates: &mut Vec<RemoteExecutable>,
-    candidate: RemoteExecutable,
-) {
-    if !candidates.iter().any(|existing| existing == &candidate) {
-        candidates.push(candidate);
-    }
+    let mut progress = DiscoveryProgress::default();
+    progress.enumerate(&mut steps)?;
+    Ok(progress.candidates)
 }
 
 /// Cargo's bin directory follows the default destination used by `brokkr install`;
 /// the local bin path also covers manual installs. These are checked after
 /// `command -v`, which misses them when a non-interactive SSH shell has a
 /// minimal PATH. Installs elsewhere on a login-profile-only PATH are not discovered.
-/// It emits at most two locations; with the PATH candidate that is
-/// `MAX_REMOTE_EXECUTABLE_CANDIDATES`, the bound the Connect and Restart
-/// deadlines are sized for.
 pub(crate) fn known_remote_binary_candidate_script() -> String {
-    format!(
-        r#"home=${{HOME:-}}
-cargo_home=${{CARGO_HOME:-}}
+    let mut script = String::from(
+        r#"home=${HOME:-}
+cargo_home=${CARGO_HOME:-}
 if [ -z "$cargo_home" ] && [ -n "$home" ]; then
     cargo_home="$home/.cargo"
 fi
-emit() {{
+emit() {
     path=$1
     # A line record cannot carry a newline in a directory name.
     case "$path" in
@@ -314,27 +324,39 @@ emit() {{
     if [ -f "$path" ] && [ -x "$path" ]; then
         printf '%s\n' "$path"
     fi
-}}
-if [ -n "$cargo_home" ]; then
-    emit "$cargo_home/bin/{REMOTE_INSTALL_NAME}"
-fi
-if [ -n "$home" ]; then
-    emit "$home/.local/bin/{REMOTE_INSTALL_NAME}"
+}
+"#,
+    );
+    for &(root, directory) in KNOWN_LOCATIONS {
+        script.push_str(&format!(
+            r#"if [ -n "${root}" ]; then
+    emit "${root}/{directory}/{REMOTE_INSTALL_NAME}"
 fi
 "#
-    )
+        ));
+    }
+    script
 }
 
 fn remote_executables_from_path_discovery_with_rejected_candidate(
     stdout: &str,
     rejected_candidate: &mut Option<RejectedCandidate>,
 ) -> Vec<RemoteExecutable> {
-    stdout
-        .split_terminator('\n')
-        .filter_map(|path| {
+    // Bound storage and comparisons during parsing. Ignore duplicates and
+    // rejected records without letting them displace a later valid path.
+    let mut candidates = Vec::new();
+    for path in stdout.split_terminator('\n') {
+        if candidates.len() == KNOWN_LOCATIONS.len() {
+            break;
+        }
+        if let Some(candidate) =
             remote_executable_from_path_recording_rejection(path, rejected_candidate)
-        })
-        .collect()
+            && !candidates.contains(&candidate)
+        {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 fn remote_executable_from_path_discovery_with_rejected_candidate(
@@ -360,7 +382,8 @@ fn remote_executable_from_path_recording_rejection(
         Err(reason) => {
             if rejected_candidate.is_none() {
                 *rejected_candidate = Some(RejectedCandidate {
-                    path: if reason == RemoteExecutableError::TooLong {
+                    // A relative record can also exceed the path limit.
+                    path: if path.len() > MAX_REMOTE_EXECUTABLE_BYTES {
                         format!("<{} bytes>", path.len())
                     } else {
                         path.to_owned()

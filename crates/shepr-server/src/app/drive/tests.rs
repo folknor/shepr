@@ -159,6 +159,7 @@ fn channel(record: &mut Record) -> oneshot::Receiver<String> {
         .as_mut()
         .expect("offer");
     offer.tx = tx;
+    offer.transport = Arc::new(OnceLock::new());
     offer.ready = Arc::new(AtomicBool::new(true));
     rx
 }
@@ -224,6 +225,16 @@ async fn codex_binds_only_on_exact_launch_from_original_process_and_thread() {
     r.send(Prompt::new("next").expect("prompt"), || view.owner)
         .expect("followup");
     assert_eq!(rx.try_recv().ok(), pending(&r));
+    r.latest
+        .as_ref()
+        .expect("submission")
+        .prompt
+        .transport
+        .as_ref()
+        .expect("queue")
+        .set(DriveTransport::QueueSucceeded)
+        .expect("first result");
+    assert!(pending(&r).is_some());
     r.observe(turn(Agent::Codex, 4, None), &e, &view)
         .expect("owner turn");
     assert!(r.current(&view).expect("reply").offer.is_none());
@@ -531,4 +542,35 @@ async fn a_confirmed_return_restores_the_origin_but_not_the_other_reply() {
     view.session = Some((Agent::Claude, FIRST.into()));
     assert!(launch.visible(&view));
     assert!(record.current(&view).is_none());
+}
+
+#[tokio::test]
+async fn late_write_cannot_settle_a_new_stop_submission() {
+    let (mut record, evidence, view) = launch(Agent::Claude);
+    let send = |record: &mut Record, seq| {
+        record
+            .observe(turn(Agent::Claude, seq, None), &evidence, &view)
+            .expect("new Stop without receipt");
+        let mut rx = channel(record);
+        record
+            .send(Prompt::new("next").expect("prompt"), || view.owner)
+            .expect("handoff");
+        assert_eq!(rx.try_recv().ok(), pending(record));
+        record
+            .latest
+            .as_ref()
+            .expect("latest")
+            .prompt
+            .transport
+            .clone()
+            .expect("slot")
+    };
+    let first = send(&mut record, 1);
+    let second = send(&mut record, 2);
+    let latest = &record.latest.as_ref().expect("latest").prompt;
+    first.set(DriveTransport::Written).expect("late result");
+    assert_eq!(latest.transport(), Some(DriveTransport::Pending));
+    second.set(DriveTransport::WriteTimeout).expect("result");
+    assert_eq!(latest.transport(), Some(DriveTransport::WriteTimeout));
+    assert!(pending(&record).is_some());
 }

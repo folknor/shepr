@@ -21,10 +21,7 @@ pub(super) enum HookEvent {
         sample: HookClockSample,
     },
     Detection {
-        agent: Option<Agent>,
-        fallback_state: AgentState,
-        visible_blocker: bool,
-        process_exited: bool,
+        observation: Observation,
         now: Instant,
     },
     PaneExited {
@@ -54,18 +51,15 @@ impl AgentOwnership {
             self.restore_seed = None;
         }
         self.persisted_agent_session = persisted;
-        if !was_active && self.full_lifecycle_hook_authority_active() {
+        if !was_active
+            && self.full_lifecycle_hook_authority_active()
+            && let Some(hook) = &self.hook_authority
+        {
             // Screen detection pauses for this authority interval. Withdraw
             // its old verdict once, so releasing authority cannot resurrect
             // evidence from before activation. Repeated reports keep this
             // watermark, rather than pretending the detector observed again.
-            self.fallback_state = AgentState::Unknown;
-            self.fallback_visible_blocker = false;
-            self.fallback_observed_at = self
-                .fallback_observed_at
-                .into_iter()
-                .chain(self.hook_authority.as_ref().map(|hook| hook.reported_at))
-                .max();
+            self.set_fallback(Detection::Unknown, hook.reported_at);
         }
     }
 
@@ -100,19 +94,9 @@ impl AgentOwnership {
             } => self
                 .admit_session_start(&origin, session_ref, seq, session_start_source, sample)
                 .into_mutation(),
-            HookEvent::Detection {
-                agent,
-                fallback_state,
-                visible_blocker,
-                process_exited,
-                now,
-            } => Some(self.transition_detector_observation(
-                agent,
-                fallback_state,
-                visible_blocker,
-                process_exited,
-                now,
-            )),
+            HookEvent::Detection { observation, now } => {
+                Some(self.transition_detector_observation(observation, now))
+            }
             HookEvent::PaneExited {
                 needs_checkpoint,
                 now,
@@ -242,16 +226,6 @@ impl AgentOwnership {
         self.hook_authority
             .as_ref()
             .is_some_and(|authority| authority.origin.agent() != detected_agent)
-    }
-
-    fn should_ignore_detected_state_under_full_lifecycle_hook(
-        &self,
-        detected_agent: Option<Agent>,
-        process_exited: bool,
-    ) -> bool {
-        self.full_lifecycle_hook_authority_active()
-            && !process_exited
-            && !self.hook_authority_conflicts_with_detected_agent(detected_agent)
     }
 
     fn is_unsequenced_selection(
@@ -430,7 +404,7 @@ impl AgentOwnership {
         fallback_state: AgentState,
         now: Instant,
     ) -> Option<EffectiveStateChange> {
-        self.confirmed_detection_for_test(agent, fallback_state, false, false, now)
+        self.set_detected_state_with_mutation(agent, fallback_state, now)
             .effective_state_change
     }
 
@@ -440,46 +414,7 @@ impl AgentOwnership {
         fallback_state: AgentState,
         now: Instant,
     ) -> AgentOwnershipMutation {
-        self.set_detected_state_with_screen_signals_at(agent, fallback_state, false, false, now)
-    }
-
-    /// Idle visibility is not a separate ownership signal; this seam supplies
-    /// only the screen state, visible blocker, and process-exit inputs used by
-    /// the production transition.
-    pub fn set_detected_state_with_visible_blocker(
-        &mut self,
-        agent: Option<Agent>,
-        fallback_state: AgentState,
-        visible_blocker: bool,
-        process_exited: bool,
-        now: Instant,
-    ) -> Option<EffectiveStateChange> {
-        self.confirmed_detection_for_test(
-            agent,
-            fallback_state,
-            visible_blocker,
-            process_exited,
-            now,
-        )
-        .effective_state_change
-    }
-
-    /// One detector observation, as the detector reports it: an exit once.
-    fn confirmed_detection_for_test(
-        &mut self,
-        agent: Option<Agent>,
-        state: AgentState,
-        visible_blocker: bool,
-        process_exited: bool,
-        now: Instant,
-    ) -> AgentOwnershipMutation {
-        self.set_detected_state_with_screen_signals_at(
-            agent,
-            state,
-            visible_blocker,
-            process_exited,
-            now,
-        )
+        self.observe_screen_at(agent, Detection::new(fallback_state, false), now)
     }
 }
 
@@ -528,20 +463,8 @@ mod pane_exit_tests {
 
     /// The detector's exit report for Pi at `at`, then its withdrawal.
     fn pi_exits(terminal: &mut AgentOwnership, at: Instant) -> AgentOwnershipMutation {
-        let release = terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::Pi),
-            AgentState::Idle,
-            false,
-            true,
-            at,
-        );
-        terminal.set_detected_state_with_screen_signals_at(
-            None,
-            AgentState::Unknown,
-            false,
-            false,
-            at + std::time::Duration::from_millis(1),
-        );
+        let release = terminal.observe_at(Observation::Exit(Agent::Pi), at);
+        terminal.withdraw_detection_at(at + std::time::Duration::from_millis(1));
         release
     }
 
@@ -684,7 +607,7 @@ mod pane_exit_tests {
         );
         assert!(terminal.hook_authority.is_none());
         assert!(terminal.effective_agent().is_none());
-        assert_eq!(terminal.state, AgentState::Unknown);
+        assert_eq!(terminal.state(), AgentState::Unknown);
     }
 
     #[test]
@@ -744,11 +667,9 @@ mod pane_exit_tests {
             reported_at: now,
             session_ref: None,
         }));
-        terminal.set_detected_state_with_screen_signals_at(
+        terminal.observe_screen_at(
             Some(Agent::Codex),
-            AgentState::Idle,
-            false,
-            false,
+            Detection::Idle { visible: false },
             now + std::time::Duration::from_millis(1),
         );
         assert!(terminal.hook_authority.is_none());
@@ -769,11 +690,9 @@ mod pane_exit_tests {
             reported_at: now,
             session_ref: Some(AgentSessionRef::id("claude-session").expect("session id")),
         }));
-        terminal.set_detected_state_with_screen_signals_at(
+        terminal.observe_screen_at(
             Some(Agent::Pi),
-            AgentState::Idle,
-            false,
-            false,
+            Detection::Idle { visible: false },
             now + std::time::Duration::from_millis(1),
         );
         assert!(terminal.hook_authority.is_none());
@@ -793,11 +712,9 @@ mod pane_exit_tests {
             reported_at: now,
             session_ref: Some(AgentSessionRef::id("current").expect("session id")),
         }));
-        terminal.set_detected_state_with_screen_signals_at(
+        terminal.observe_screen_at(
             Some(Agent::Codex),
-            AgentState::Idle,
-            false,
-            false,
+            Detection::Idle { visible: false },
             now + std::time::Duration::from_millis(1),
         );
         assert!(terminal.hook_authority.is_none());

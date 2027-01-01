@@ -2,7 +2,7 @@
 //! requests text only while looking at a pane. Even during takeover it never
 //! presents a desktop surface, changes focus or sends a resize.
 use serde_json::{Value, json};
-use shepr_client::{MasterPane, WindowSession, WindowTarget};
+use shepr_client::{ClientEndpointStatus, MachineState, MasterPane, WindowSession, WindowTarget};
 use shepr_protocol::{
     ClientKeyCode as Key, ClientKeyKind, ClientPaneInputEvent as Input, ContentRevision,
     MAX_INPUT_PAYLOAD, PublicPaneId, WireModifiers,
@@ -36,6 +36,29 @@ struct View {
     pending: Vec<(u64, u64)>,
 }
 
+// MachineState::label describes a sidebar action. The phone only observes
+// these endpoints and cannot start, restart or authenticate a server.
+fn status_label(status: ClientEndpointStatus, machine: Option<MachineState>) -> &'static str {
+    match machine {
+        Some(MachineState::Connecting) => "Connecting",
+        Some(MachineState::NotRunning) => "Server not running",
+        Some(MachineState::Starting) => "Starting",
+        Some(MachineState::Stopping) => "Stopping",
+        Some(MachineState::Foreign(_)) => "Different build",
+        Some(MachineState::Restarting) => "Restarting",
+        Some(MachineState::Offline) => "Offline",
+        Some(MachineState::NeedsLogin) => "SSH login required",
+        Some(MachineState::HostKey) => "Host key unverified",
+        Some(MachineState::Unavailable) => "Unavailable",
+        None => match status {
+            ClientEndpointStatus::Connecting => "Connecting",
+            ClientEndpointStatus::Online => "Online",
+            ClientEndpointStatus::Reconnecting => "Reconnecting",
+            ClientEndpointStatus::Attention => "Needs attention",
+        },
+    }
+}
+
 fn list(session: &WindowSession) -> Value {
     let machines = session.endpoints().map(|e| {
         let mut panes = Vec::new();
@@ -44,15 +67,21 @@ fn list(session: &WindowSession) -> Value {
             let labels = s.workspaces.iter().map(|w|(w.workspace_id,&w.label)).collect::<std::collections::HashMap<_,_>>();
             for p in &s.panes {
                 let a = agents.get(&p.pane_id);
+                let id = p.pane_id.workspace_id();
+                let workspace = labels.get(id).filter(|s| !s.is_empty())
+                    .map_or_else(|| id.to_string(), |s| s.to_string());
                 panes.push(json!({
                     "id": p.pane_id.to_string(), "label": p.display_label(),
-                    "workspace": labels.get(p.pane_id.workspace_id()),
+                    "workspace": workspace,
                     "agent": a.map(|a| a.agent.label()),
-                    "state": a.map(|a| a.agent_status.label())
+                    "state": a.map(|a| json!({
+                        "kind":a.agent_status, "label":a.agent_status.label(),
+                        "blocked":a.agent_status == shepr_protocol::AgentStatus::Blocked
+                    }))
                 }));
             }
         }
-        let status = e.machine.map_or_else(||format!("{:?}", e.status), |m|m.label().to_owned());
+        let status = status_label(e.status, e.machine);
         json!({"label":e.label, "boot":e.target.as_ref().map(WindowTarget::boot_id),"connection":e.target.as_ref().map(|t|t.connection_generation().to_string()), "status":status,"panes":panes})
     }).collect::<Vec<_>>();
     json!({"type":"fleet","op":"list","machines":machines})
@@ -535,6 +564,21 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnected_machines_describe_the_obstacle() {
+        use ClientEndpointStatus::{Attention, Reconnecting};
+        assert_eq!(status_label(Reconnecting, None), "Reconnecting");
+        for (state, label) in [
+            (MachineState::Offline, "Offline"),
+            (MachineState::NotRunning, "Server not running"),
+            (MachineState::NeedsLogin, "SSH login required"),
+            (MachineState::HostKey, "Host key unverified"),
+            (MachineState::Unavailable, "Unavailable"),
+        ] {
+            assert_eq!(status_label(Attention, Some(state)), label);
+        }
+    }
 
     #[test]
     fn independent_name_answers_settle_once() {

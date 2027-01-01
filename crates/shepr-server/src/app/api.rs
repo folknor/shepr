@@ -433,11 +433,9 @@ mod tests {
         app.state
             .terminal_mut(blocked)
             .ownership_mut()
-            .set_detected_state_with_screen_signals_at(
+            .observe_screen_at(
                 Some(Agent::Claude),
-                AgentState::Blocked,
-                true,
-                false,
+                shepr_detect::Detection::Blocked { visible: true },
                 std::time::Instant::now(),
             );
 

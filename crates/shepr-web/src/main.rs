@@ -128,6 +128,7 @@ async fn asset(State(app): State<Arc<App>>, headers: HeaderMap, uri: axum::http:
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         body.replace("__BUILD__", shepr_protocol::BUILD_ID)
+            .replace("__MASTER_HOST__", shepr_api::schema::master::HOST)
             .replace(
                 "__PCM_SETTINGS__",
                 &json!({
@@ -319,8 +320,7 @@ impl Browser {
                         bail!("Master stopped");
                     };
                     self.tx.try_send(json!({
-                        "type":"error","serial":request["serial"],"op":request["op"],
-                        "error":"Master busy. Request not sent."
+                        "type":"busy","serial":request["serial"],"op":request["op"]
                     }))?;
                 }
             }

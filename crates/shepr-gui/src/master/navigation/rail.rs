@@ -347,11 +347,7 @@ impl Navigation {
         {
             let date = chat
                 .time(row)
-                .and_then(super::super::view::local_time)
-                .map_or_else(
-                    || format!("Message {}", i + 1),
-                    |when| when.strftime("%Y-%m-%d %H:%M:%S").to_string(),
-                );
+                .map_or_else(|| format!("Message {}", i + 1), |when| chat.zone.full(when));
             let preview = |text: &str| {
                 text.chars()
                     .take(crate::limits::MASTER_PREVIEW_CHARS)

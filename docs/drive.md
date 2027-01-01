@@ -224,6 +224,7 @@ proposal, use PgDn to review the target and the complete task. F2 and F3
 become available at the end. Ctrl+End restarts the review. If delivery
 is unknown, the TUI restores the message ahead of any new typing. Check
 the transcript before pressing F8 to unlock the controls. F8 sends nothing.
+Do not resend an uncertain order.
 
 Ask Master to open an agent pane or to start an agent and take you there.
 Only the client that sent the order can follow it. The TUI checks the
@@ -250,6 +251,11 @@ after a spoken order. Moving the pointer or scrolling is fine. If you are
 reading earlier messages when the result arrives, Master stays put.
 Reconnecting cancels the jump. Answering the approval still works
 by button, keyboard or voice. Use Open pane later if you stayed in chat.
+
+Transcript times and message previews use the window machine's local
+zone when the window opened. The UTC offset distinguishes repeated hours.
+Hover over a time for the date and seconds. Missing times stay blank and
+dates outside the display range appear as Unix seconds.
 
 Details expands the drive reports. Scroll up to read earlier messages.
 Use Latest to return to the end. You can send an order while reading
@@ -386,7 +392,7 @@ Master pins the effective machine labels and SSH targets from the server
 host's `client.toml` for each order, including the effect of `fleet_clients`.
 Before each drive call, including receipt waits, unreadable or malformed
 TOML stops that call. A change to the pinned machine routes requires a fresh
-order. Check the pane before repeating a send whose receipt is unknown.
+order. If a receipt is unknown, check the pane and do not repeat the send.
 Edits to keys or colours that leave valid TOML do not affect the pin.
 
 Master lists the first label for each identical SSH target on a fleet
@@ -526,12 +532,15 @@ default. If the microphone stops, check the draft and start a new press.
 The window remembers the microphone and language. Escape cancels
 even while finishing. Losing focus during capture ends it without sending.
 
-- The voice line shows Send for a ready Claude or Codex pane and Paste
-  otherwise. On delivery the owning server checks again. It submits one
-  line only with a matching foreground agent, an idle or queueing state
-  and a visibly empty prompt. For Codex that means its grey hint, in a
-  message box whose end is visible, so its footer is not taken for a
-  draft. The foreground job leader's process name must identify the
+- The voice line shows Try to send for a current Claude or Codex pane
+  that appears idle or working. Paste at release rules out automatic
+  Enter. The owning server joins words across whitespace and controls
+  with one space and refuses an empty result. It submits the line only
+  with a matching foreground agent and a visibly empty prompt. Both
+  the pane state and a fresh check must indicate idle or working.
+  If text follows the Codex prompt, the server needs the grey hint
+  and a visible end to the message box to tell a footer from a draft.
+  The foreground job leader's process name must identify the
   agent. A wrapper identifiable only by its arguments gets paste alone.
   Codex installed with npm qualifies when Node.js has `process.execve`.
   On an older Node.js its launcher stays the leader.
@@ -581,6 +590,14 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   That process can still confirm it after another agent takes over. The
   pane's `agent`, reply and offer describe the current agent. A late receipt
   from a previous owner leaves them alone. A new send replaces the receipt.
+- For a follow-up, `transport` describes only the latest submission.
+  Read again if it is `pending`. Claude can report `written`, `hook_closed`,
+  `hook_read_failed`, `write_failed` or `write_timeout`. Codex can report
+  `queue_succeeded`, `spawn_missing`, `spawn_failed`, `wait_failed`,
+  `queue_timeout` or `{"queue_exit":{"code":7}}` (example exit code,
+  null for a signal). None of these establishes acceptance or triggers
+  a retry. Codex withholds offers while a receipt is outstanding. A new
+  Claude Stop can offer again without confirming the previous submission.
 - Unknown means evidence is missing. Never repeat a send on that basis.
   An interrupted command, a lost response, an expired wait, a replaced
   submission or a server restart can all leave the result unknown.
@@ -598,7 +615,9 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   While restoring panes, the server refuses drive requests and hook
   reports. It does not queue them for when restore finishes.
 - Exit 0 means a report was obtained, including a pending or expired wait.
-  Exit 1 indicates an error, including a failed launch or partial list.
+  Exit 1 includes a failed launch, a partial list or an output error.
+  A missing or incomplete report leaves delivery unknown. Never resend
+  because the report could not be written.
   Check outcome even on errors. Usage errors exit 2. Configuration and
   usage errors can produce diagnostics on stderr alone.
 

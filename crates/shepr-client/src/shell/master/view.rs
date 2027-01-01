@@ -227,7 +227,7 @@ impl Chat {
         }
 
         let warning = if self.unknown {
-            "Delivery unknown. Check the transcript before sending again."
+            "Delivery unknown. Do not resend. Check the transcript."
         } else if self.target.is_none() {
             "Master unavailable. Connect to speilegg from the machine list."
         } else if self.unreachable {

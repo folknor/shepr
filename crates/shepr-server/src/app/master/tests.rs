@@ -4,6 +4,11 @@ use shepr_api::schema::master::Action;
 use shepr_test_support::ScratchDir;
 
 impl Service {
+    fn request(&mut self, command: Command) -> io::Result<ApiResult> {
+        futures_util::FutureExt::now_or_never(self.dispatch(command))
+            .expect("only interrupt can wait for a job")
+    }
+
     fn finish(&mut self, event: Event) -> std::io::Result<()> {
         self.complete(event, vec![])
     }
@@ -64,6 +69,33 @@ palette='blue'
 }
 
 #[test]
+fn rejected_mutations_name_the_failed_check_and_leave_history_alone() {
+    use shepr_api::error::FailureStage;
+
+    let dir = ScratchDir::new("master-refusals");
+    let mut app = service(&dir);
+    let current = app.history.summary();
+    let say = |id: &str, revision, text: &str| Command::Say {
+        id: id.into(),
+        revision,
+        text: text.into(),
+        accounts: vec![],
+    };
+    for (command, reason) in [
+        (say("elsewhere", 0, "order"), Refusal::Generation),
+        (say(&current.id, 1, "order"), Refusal::Revision),
+        (say(&current.id, 0, " "), Refusal::Text),
+        (current.decide(true), Refusal::NoProposal),
+    ] {
+        let error = app.request(command).expect("dispatch").expect_err("refused");
+        assert_eq!(error.stage, FailureStage::Refused);
+        assert_eq!(error.into_message(), reason.message());
+        assert_eq!(app.history.summary(), current);
+        assert!(app.job.is_none());
+    }
+}
+
+#[test]
 fn approval_is_revision_bound_and_an_interrupted_send_never_replays() {
     let dir = ScratchDir::new("master");
 
@@ -80,6 +112,17 @@ fn approval_is_revision_bound_and_an_interrupted_send_never_replays() {
         approve: true,
     };
     assert!(next.request(decision(0)).expect("response").is_err());
+    let stale = next
+        .request(Command::Say {
+            accounts: vec![],
+            id: id.clone(),
+            revision: 0,
+            text: "yes".into(),
+        })
+        .expect("response")
+        .expect_err("stale approval");
+    assert_eq!(stale.into_message(), Refusal::Revision.message());
+    assert_eq!(next.history.summary().state, State::Blocked);
     assert!(
         next.request(Command::Say {
             accounts: vec![],
@@ -2672,20 +2715,14 @@ fn queue_pressure_and_worker_loss_have_distinct_replies() {
     };
     submit();
     submit();
-    assert_eq!(
-        answer.try_recv().expect("full").expect_err("busy").code,
-        ApiErrorCode::EndpointBusy
-    );
+    let full = answer.try_recv().expect("full").expect_err("busy");
+    assert_eq!(full.code, ApiErrorCode::EndpointBusy);
+    assert_eq!(full.stage, shepr_api::error::FailureStage::Refused);
     drop(rx);
     submit();
-    assert_eq!(
-        answer
-            .try_recv()
-            .expect("closed")
-            .expect_err("stopped")
-            .code,
-        ApiErrorCode::ServerUnavailable
-    );
+    let closed = answer.try_recv().expect("closed").expect_err("stopped");
+    assert_eq!(closed.code, ApiErrorCode::ServerUnavailable);
+    assert_eq!(closed.stage, shepr_api::error::FailureStage::Refused);
 }
 
 #[tokio::test]

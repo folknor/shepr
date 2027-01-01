@@ -559,7 +559,7 @@ pub(crate) fn validate_client(
             Ok(ValidatedClientConfig {
                 paths,
                 live_keybinds,
-                window_keys,
+                window_keys: window_keys.into(),
                 ui: ValidatedClientUiConfig::from_config(&config.ui, sidebar_bounds, sidebar_width),
                 local_hue,
                 local_label,
@@ -578,7 +578,7 @@ pub(crate) fn validate_client(
 pub struct ValidatedClientConfig {
     paths: AppPaths,
     live_keybinds: super::LiveKeybindConfig,
-    pub window_keys: super::LiveKeybindConfig,
+    pub window_keys: std::sync::Arc<super::WindowBindings>,
     ui: ValidatedClientUiConfig,
     /// The local server's hue: this host's own machine entry's palette, or
     /// the default.

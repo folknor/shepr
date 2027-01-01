@@ -46,8 +46,10 @@ an order continues even if you close the page.
 
 From an empty draft, Stop can send immediately. With an existing draft
 it adds the words for editing. A spoken yes, ja, no or nei can decide
-a visible approval. Use the displayed buttons for deployment. Review
-any retained transcript before reusing it. Interim text is tentative.
+a visible approval. Only the final words as heard can decide. Name
+corrections cannot turn a project name into an approval. Use the displayed
+buttons for deployment. Review any retained transcript before reusing it.
+Interim text is tentative.
 
 The phone streams microphone audio to shepr-web. Speech recognition
 runs there using the small Norwegian Whisper model and Silero under
@@ -57,9 +59,10 @@ The limit is two minutes. Without the models, type instead.
 ## Fleet
 
 Choose Fleet to browse panes by machine and workspace or filter to
-blocked agents. Tap a pane to watch its recent text. Scroll and select
-text in the browser. Viewing and rotating the phone leave desktop pane
-sizes alone. The view shows up to 256 recent rows within a 65536-cell
+blocked agents. A disconnected machine shows its status. Starting or
+restarting a server and SSH login are unavailable here. Tap a pane to
+watch its recent text. Scroll and select text in the browser. Viewing
+and rotating the phone leave desktop pane sizes alone. The view shows up to 256 recent rows within a 65536-cell
 budget. Colours and the terminal cursor are omitted.
 
 Tap Take over to enable input. Other clients remain connected. Paste
@@ -68,7 +71,9 @@ or a control key. Enter waits for Paste to reach the input queue. After
 a rejected Paste, edit the draft, retry Paste or release takeover before
 using Enter again. With an empty editor, pane dictation goes to the
 original pane. Only its server can append Enter, subject to the same
-agent and prompt checks as desktop dictation. Release ends input.
+agent and prompt checks as desktop dictation. The server joins words
+across whitespace and controls with one space and refuses an empty
+result. Release ends input.
 Reopen the pane after a disconnect. Check the pane before repeating
 any input. If a recording was interrupted, you can select and copy
 the retained pane transcript. Rejected or unconfirmed pane dictations

@@ -21,7 +21,8 @@
 //!   project or pane and complete proposed text. Decide or send a standalone
 //!   yes, ja, no or nei at that revision. Denial ends
 //!   the turn. A second decision or stale order fails. On any lost response,
-//!   read again and never blindly repeat a mutation.
+//!   read again and never repeat an uncertain mutation. Only a failure
+//!   stage of `refused` confirms rejection. The code alone cannot prove it.
 //! - Running records an attempt before execution. Report carries the drive
 //!   JSON, plus a typed machine, pane and submission link for returned starts.
 //!   Keep these visible independently of the model's prose. Apply the receipt
@@ -71,6 +72,8 @@ pub fn order_warning() -> String {
 /// Machine selection never changes this route.
 pub const HOST: &str = "speilegg";
 
+/// Flat JSON shared with the phone. The worker binds coordinates and
+/// interprets the boolean choices against one snapshot before mutation.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -186,6 +189,26 @@ pub enum Event {
 }
 
 impl Event {
+    /// Committed transcript headings shared by the terminal and phone.
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Owner { .. } => "You",
+            Self::Held { .. } => "Waiting for a session choice",
+            Self::Answer { .. } => "Master",
+            Self::Approval { .. } => "Approval requested",
+            Self::Running { .. } => "Running",
+            Self::Report { .. } => "Result",
+            Self::Advisory { .. } | Self::Notice { .. } => "Notice",
+            Self::DeployResult { .. } => "Deploy",
+            Self::Fault { .. } => "Error",
+            Self::Continued => "Session continued",
+            Self::NewSession => "New session",
+            Self::Compacted => "Context compacted",
+            Self::Recovered => "Session recovered",
+            Self::Denied => "Denied",
+        }
+    }
+
     /// A drive report and a prompt action are both flat records that can hold
     /// a single-use offer. Keep it in private history for preflight. The
     /// transcript and the model only need the evidence.

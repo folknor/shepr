@@ -148,7 +148,7 @@ fn print_full_status(
         build_id: BuildIdentity::for_this_build(),
         profile: BuildProfile::current(),
         binary: current_exe_label(),
-        sibling: shepr_launch::local_server::sibling_server_status(),
+        sibling: shepr_launch::installation::sibling_server_status(),
     };
     let report_now = SystemTime::now();
     let overview = Overview {
@@ -159,9 +159,12 @@ fn print_full_status(
         mismatch_hint: &shepr_launch::guidance::status_build_mismatch_hint(address),
         now: report_now,
     };
-    print!("{}", render_overview(&overview));
+    super::write_cli_output(format_args!("{}", render_overview(&overview)))?;
     if let Some(machines) = machines {
-        print!("{}", render_machines(&machines, paths, report_now));
+        super::write_cli_output(format_args!(
+            "{}",
+            render_machines(&machines, paths, report_now)
+        ))?;
     }
     Ok(0)
 }
@@ -307,7 +310,7 @@ fn print_server_status(paths: &shepr_paths::AppPaths, json: bool) -> super::CliR
         print_json(&server_status_json(paths, &server))?;
         return Ok(0);
     }
-    print_server_status_body(paths, &server, build_compatible(&server));
+    print_server_status_body(paths, &server, build_compatible(&server))?;
     Ok(0)
 }
 
@@ -318,41 +321,41 @@ pub(super) fn print_client_status(json: bool) -> super::CliResult<()> {
         return Ok(());
     }
 
-    print_client_status_body(&status);
-    Ok(())
+    print_client_status_body(&status)
 }
 
 /// The client's identity and the identity of the `shepr-server` installed
 /// beside it, which a remote client's discovery checks against its own build.
-fn print_client_status_body(status: &ClientStatusJson) {
+fn print_client_status_body(status: &ClientStatusJson) -> super::CliResult<()> {
     let identity = status.identity.as_ref();
-    println!(
+    outputln!(
         "version: {}",
         option_label(identity.map(|identity| identity.version.as_str()))
-    );
-    println!(
+    )?;
+    outputln!(
         "build_id: {}",
         identity.map_or_else(
             || "unknown".into(),
             |identity| identity.build_id.to_string()
         )
-    );
+    )?;
     if let Some(binary) = status.binary.as_deref() {
-        println!("binary: {binary}");
+        outputln!("binary: {binary}")?;
     }
     let Some(server) = status.server.as_ref() else {
-        return;
+        return Ok(());
     };
     if let Some(binary) = server.binary.as_deref() {
-        println!("server_binary: {binary}");
+        outputln!("server_binary: {binary}")?;
     }
     match &server.identity {
-        Err(error) => println!("server_error: {error}"),
+        Err(error) => outputln!("server_error: {error}")?,
         Ok(identity) => {
-            println!("server_version: {}", identity.version);
-            println!("server_build_id: {}", identity.build_id);
+            outputln!("server_version: {}", identity.version)?;
+            outputln!("server_build_id: {}", identity.build_id)?;
         }
     }
+    Ok(())
 }
 
 /// The `key: value` form of `shepr status server`.
@@ -360,7 +363,7 @@ fn print_server_status_body(
     paths: &shepr_paths::AppPaths,
     server: &ServerPresence,
     compatible: Option<bool>,
-) {
+) -> super::CliResult<()> {
     let label = match server {
         ServerPresence::Gone => "not running",
         ServerPresence::Starting(_) => "starting",
@@ -368,16 +371,17 @@ fn print_server_status_body(
         ServerPresence::Stopping(_) => "stopping",
         ServerPresence::Unresponsive => "unresponsive",
     };
-    println!("status: {label}");
+    outputln!("status: {label}")?;
     if let Some(status) = answered_status(server) {
-        println!("version: {}", status.version);
-        println!("build_id: {}", status.build_id);
-        println!("boot_id: {}", status.boot_id);
+        outputln!("version: {}", status.version)?;
+        outputln!("build_id: {}", status.build_id)?;
+        outputln!("boot_id: {}", status.boot_id)?;
     }
     if !matches!(server, ServerPresence::Gone) {
-        println!("build_compatible: {}", build_compatible_label(compatible));
+        outputln!("build_compatible: {}", build_compatible_label(compatible))?;
     }
-    println!("socket: {}", paths.server_address().socket().display());
+    outputln!("socket: {}", paths.server_address().socket().display())?;
+    Ok(())
 }
 
 /// The identity a server answered with: present for starting, running and
@@ -648,7 +652,7 @@ fn client_status_json() -> ClientStatusJson {
             build_id: BuildIdentity::for_this_build(),
         }),
         binary: Some(current_exe_label()),
-        server: Some(shepr_launch::local_server::sibling_server_status()),
+        server: Some(shepr_launch::installation::sibling_server_status()),
     }
 }
 
@@ -686,10 +690,10 @@ fn build_compatible(server: &ServerPresence) -> Option<bool> {
 }
 
 fn print_json(value: &impl Serialize) -> super::CliResult<()> {
-    println!(
+    outputln!(
         "{}",
         serde_json::to_string(value).map_err(std::io::Error::other)?
-    );
+    )?;
     Ok(())
 }
 

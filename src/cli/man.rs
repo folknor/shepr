@@ -118,7 +118,7 @@ pub(super) fn parse(matches: &ArgMatches) -> Option<Command> {
 }
 
 /// Renders a topic, or lists the topics when none is given. Output goes
-/// through the CLI's `print!`, which restores the default SIGPIPE disposition
+/// through the CLI writer, which restores the default SIGPIPE disposition
 /// first, so a pager or `head` that closes the pipe early ends the process
 /// quietly instead of failing a write.
 ///
@@ -129,7 +129,7 @@ pub(super) fn run(command: &Command) -> super::CliResult<i32> {
         Some(topic) => render::render(topic.content(), !super::color_enabled(&std::io::stdout())?),
         None => list_topics(),
     };
-    print!("{out}");
+    super::write_cli_output(format_args!("{out}"))?;
     Ok(0)
 }
 

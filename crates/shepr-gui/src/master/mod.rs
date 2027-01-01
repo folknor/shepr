@@ -35,6 +35,7 @@ fn shows_all(mask: gpui::Bounds<gpui::Pixels>, bounds: gpui::Bounds<gpui::Pixels
 
 #[derive(Default)]
 struct Chat {
+    zone: view::DisplayZone,
     navigation: u64,
     follow: Option<Follow>,
     probe: Option<gpui::Task<()>>,
@@ -259,7 +260,7 @@ impl SendError {
         match self {
             Self::NotSent => false,
             Self::Failed(ApiClientError::ErrorResponse(response)) => {
-                response.error.code != shepr_api::error::ApiErrorCode::InvalidRequest
+                response.error.stage != shepr_api::error::FailureStage::Refused
             }
             Self::Failed(_) => true,
         }
@@ -426,7 +427,8 @@ impl Master {
                 t.warning.clear();
                 t.submitted = None;
             } else if out.uncertain {
-                t.warning = "Delivery unknown. Check history before restoring this message.".into();
+                t.warning =
+                    "Delivery unknown. Do not resend. Check history before restoring a copy.".into();
             } else {
                 t.recover();
                 t.warning = out.error.clone();
@@ -454,9 +456,7 @@ impl Master {
                 t.id = c.id.clone();
                 t.pending = false;
                 if t.submitted.is_some() {
-                    t.warning =
-                        "Conversation changed. Check delivery before restoring your message."
-                            .into();
+                    t.warning = "Conversation changed. Delivery unknown. Do not resend.".into();
                 } else {
                     t.warning.clear();
                 }
@@ -549,7 +549,7 @@ impl Master {
                             let message = if result.sent {
                                 "Master interrupted".to_owned()
                             } else if result.uncertain {
-                                "Master interrupt delivery unknown".to_owned()
+                                "Master interrupt delivery unknown. Do not repeat it.".to_owned()
                             } else {
                                 format!("Master interrupt refused. {}", result.error)
                             };
@@ -1006,7 +1006,22 @@ mod tests {
 
     #[test]
     fn only_a_request_that_left_the_window_is_uncertain() {
+        use shepr_api::error::{ApiError, ApiErrorCode};
+        use shepr_api::schema::ErrorResponse;
+
         assert!(!SendError::NotSent.uncertain());
+        let uncertain = |error: ApiError| {
+            SendError::from(ApiClientError::ErrorResponse(ErrorResponse {
+                id: None,
+                error: error.into_body(),
+            }))
+            .uncertain()
+        };
+        let stopped = ApiError::new(ApiErrorCode::ServerUnavailable, "stopped");
+        assert!(uncertain(stopped.clone()));
+        assert!(!uncertain(stopped.refused()));
+        assert!(uncertain(ApiError::new(ApiErrorCode::InvalidRequest, "no stage")));
+        assert!(!uncertain(ApiError::new(ApiErrorCode::EndpointBusy, "full")));
         // A lost reply closes the channel, and the server may have acted.
         assert!(SendError::from(ApiClientError::EmptyResponse).uncertain());
         let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);

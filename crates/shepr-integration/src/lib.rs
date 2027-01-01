@@ -3,12 +3,31 @@
 
 use crate::limits::HOOK_TIMEOUT;
 
+// The target comes from the enclosing installation row. Use the same literal
+// for the embedded bytes and the file the generator and contract tests open.
+macro_rules! reporter {
+    ($asset:literal, $decoder:literal, $kind:expr, $path:expr, $role:expr,) => {
+        ManagedAsset {
+            contents: include_str!(concat!("assets/", $asset)),
+            path: $path,
+            role: $role,
+            reporter: Some(Reporter {
+                asset: $asset,
+                kind: $kind,
+                #[cfg(test)]
+                decoder: $decoder,
+            }),
+        }
+    };
+}
+
 mod actions;
 mod atomic_replace;
 mod command;
 mod config_edit;
 mod config_file;
 mod env;
+mod events;
 mod file_ops;
 mod json_edit;
 mod limits;
@@ -21,16 +40,12 @@ mod types;
 
 pub use actions::install_present_integrations;
 pub use env::AgentIntegrationPaths;
+pub use registry::{Reporter, bundled_reporters};
 pub(crate) use types::{IntegrationStatus, IntegrationStatusKind};
 
 const PI_EXTENSION_INSTALL_NAME: &str = "shepr-agent-state.ts";
-const PI_EXTENSION_ASSET: &str = include_str!("assets/pi/shepr-agent-state.ts");
 const OMP_EXTENSION_INSTALL_NAME: &str = "shepr-omp-agent-state.ts";
-const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/shepr-agent-state.ts");
-// Claude retains the original basename for existing registrations. Other shell
-// reporters need distinct names even when hosts alias their hook directories.
-// Bundle source filenames are independent of these runtime destinations.
-const SHELL_HOOK_INSTALL_NAME: &str = "shepr-agent-state.sh";
+
 /// Only this interactive invocation gets the completion reporter.
 pub fn codex_drive_notify() -> String {
     let code = concat!(
@@ -41,55 +56,45 @@ pub fn codex_drive_notify() -> String {
     format!("notify={command}")
 }
 
+const CLAUDE_DRIVE_MARKER: &str = "# shepr:claude-drive\n";
+
 /// Claude executes this hook without terminal input. Dev launches carry it
 /// in process-local settings, leaving the user's config untouched.
 pub fn claude_drive_hook(profile: &str) -> serde_json::Value {
     let code = concat!(include_str!("drive_common.py"), include_str!("drive.py"));
     serde_json::json!([{"hooks":[{
         "type":"command",
-        "command": format!("# shepr:claude-drive\nexec /usr/bin/python3 -I -c {} {}", shepr_core::shell_quote::quote(code), shepr_core::shell_quote::quote(profile)),
+        "command": format!("{CLAUDE_DRIVE_MARKER}exec /usr/bin/python3 -I -c {} {}", shepr_core::shell_quote::quote(code), shepr_core::shell_quote::quote(profile)),
         "asyncRewake":true,
         "timeout":86400
     }]}])
 }
 
-const CLAUDE_HOOK_INSTALL_NAME: &str = SHELL_HOOK_INSTALL_NAME;
+// Never sweep this basename from another target's directory. Aliased
+// directories can put Claude's live reporter there. Neither the name nor
+// matching shipped bytes prove who wrote a file or who still runs it.
+const CLAUDE_HOOK_INSTALL_NAME: &str = "shepr-agent-state.sh";
 const CLAUDE_LIMITS_ASSET: &str = include_str!("claude_limits.py");
-const CLAUDE_HOOK_ASSET: &str = include_str!("assets/claude/shepr-agent-state.sh");
 const CODEX_HOOK_INSTALL_NAME: &str = "shepr-codex-state.sh";
-const CODEX_HOOK_ASSET: &str = include_str!("assets/codex/shepr-agent-state.sh");
 const KIMI_HOOK_INSTALL_NAME: &str = "shepr-kimi-state.sh";
-const KIMI_HOOK_ASSET: &str = include_str!("assets/kimi/shepr-agent-state.sh");
 const KIMI_CONFIG_BLOCK_BEGIN: &str = "# >>> shepr kimi integration";
 const KIMI_CONFIG_BLOCK_END: &str = "# <<< shepr kimi integration";
 const COPILOT_HOOK_INSTALL_NAME: &str = "shepr-copilot-state.sh";
-const COPILOT_HOOK_ASSET: &str = include_str!("assets/copilot/shepr-agent-state.sh");
 const DEVIN_HOOK_INSTALL_NAME: &str = "shepr-devin-state.sh";
-const DEVIN_HOOK_ASSET: &str = include_str!("assets/devin/shepr-agent-state.sh");
 const DROID_HOOK_INSTALL_NAME: &str = "shepr-droid-state.sh";
-const DROID_HOOK_ASSET: &str = include_str!("assets/droid/shepr-agent-state.sh");
 const OPENCODE_PLUGIN_INSTALL_NAME: &str = "shepr-agent-state.js";
-const OPENCODE_PLUGIN_ASSET: &str = include_str!("assets/opencode/shepr-agent-state.js");
 const OPENCODE_TUI_PLUGIN_INSTALL_NAME: &str = "shepr-tui-session.js";
 const OPENCODE_TUI_PLUGIN_SPEC: &str = "./shepr-tui-session.js";
-const OPENCODE_TUI_PLUGIN_ASSET: &str = include_str!("assets/opencode/shepr-tui-session.js");
 const OPENCODE_V2_TUI_PLUGIN_DIR: &str = "shepr-opencode";
 const OPENCODE_V2_TUI_PLUGIN_SPEC: &str = "./shepr-opencode";
-const OPENCODE_V2_TUI_PLUGIN_ASSET: &str = include_str!("assets/opencode/tui.js");
 const KILO_PLUGIN_INSTALL_NAME: &str = "shepr-agent-state.js";
-const KILO_PLUGIN_ASSET: &str = include_str!("assets/kilo/shepr-agent-state.js");
 const CURSOR_HOOK_INSTALL_NAME: &str = "shepr-cursor-state.sh";
-const CURSOR_HOOK_ASSET: &str = include_str!("assets/cursor/shepr-agent-state.sh");
 const ANTIGRAVITY_CLI_HOOK_INSTALL_NAME: &str = "shepr-antigravity-cli-state.sh";
-const ANTIGRAVITY_CLI_HOOK_ASSET: &str =
-    include_str!("assets/antigravity_cli/shepr-agent-state.sh");
 /// Antigravity CLI keys `hooks.json` by hook name, so every Shepr entry lives
 /// under one Shepr-owned block that install rewrites.
 const ANTIGRAVITY_CLI_HOOK_BLOCK_NAME: &str = "shepr";
 const MASTRACODE_HOOK_INSTALL_NAME: &str = "shepr-mastracode-state.sh";
-const MASTRACODE_HOOK_ASSET: &str = include_str!("assets/mastracode/shepr-agent-state.sh");
 const GROK_HOOK_INSTALL_NAME: &str = "shepr-grok-state.sh";
-const GROK_HOOK_ASSET: &str = include_str!("assets/grok/shepr-agent-state.sh");
 
 // Hook assets deliver reports best-effort and discard failures, because the
 // host agent may show a failing hook to the operator. The server refuses a
@@ -105,8 +110,8 @@ const GROK_HOOK_ASSET: &str = include_str!("assets/grok/shepr-agent-state.sh");
 // for every JavaScript reporter, nanoseconds for the shell and Python hooks),
 // so the id keeps the `<source>:<seq>` shape.
 //
-// Those shared facts are written once, in `bundle.rs` and the agent descriptor
-// table, and generated into each asset as a preamble for its language: shell
+// Those shared facts are written once, in `bundle.rs`, the registry and
+// the agent and event tables, and generated into each asset as a preamble for its language: shell
 // and Python for the hooks, JavaScript for the OpenCode and Kilo plugins and
 // the OpenCode TUI plugin, TypeScript for the Pi and OMP extensions. What
 // differs by agent is only its decoder, which turns that agent's own

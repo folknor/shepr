@@ -88,6 +88,19 @@ async fn client_shell_input_targets_runtime_without_server_shell_classification(
     );
     let _writer_lanes = attach_test_writer(&mut server, 11);
 
+    let foreground = server.clients.foreground_client_id();
+    server.test_handle_server_event(ServerEvent::ShellPaneInput {
+        client_id: ClientId::test_new(11),
+        pane_id,
+        events: vec![
+            shepr_protocol::ClientPaneInputEvent::TextCommit("before".into()),
+            shepr_protocol::ClientPaneInputEvent::Dictation("words".into()),
+            shepr_protocol::ClientPaneInputEvent::Paste("after".into()),
+        ],
+    });
+    assert!(input_rx.try_recv().is_err());
+    assert_eq!(server.clients.foreground_client_id(), foreground);
+
     // The first interaction claims geometry, which queues a recompute rather
     // than advancing the shared epoch, so the fixture's return is not asserted.
     server.test_handle_server_event(ServerEvent::ShellPaneInput {
@@ -1229,14 +1242,14 @@ async fn observer_preserves_desktop_geometry_and_pins_the_runtime() {
         input.try_recv().expect("ordinary paste"),
         Bytes::from_static(b"typed")
     );
-    let speech = ObserverAction::Input(Input::Dictation("spoken".into()));
+    let speech = ObserverAction::Input(Input::Dictation("spoken\nwords".into()));
     assert!(matches!(
         request(&mut server, Some(runtime), speech),
         Ok(Observation::Queued)
     ));
     assert_eq!(
         input.try_recv().expect("no Enter for a shell"),
-        Bytes::from_static(b"spoken")
+        Bytes::from_static(b"spoken words")
     );
     settle_pane_resizes(&mut server);
     assert_eq!(
@@ -1267,14 +1280,19 @@ async fn observer_preserves_desktop_geometry_and_pins_the_runtime() {
             .speak(desktop, &pane_id, &Input::TextCommit("typed".into()))
             .is_err()
     );
+    for text in ["", "\r\n\t\u{3}", "  "] {
+        assert!(request(&mut server, Some(runtime), ObserverAction::Input(words(text))).is_err());
+        assert!(server.speak(desktop, &pane_id, &words(text)).is_err());
+        assert!(server.speak(desktop, &pane_id, &Input::Paste(text.into())).is_err());
+    }
     assert!(input.try_recv().is_err());
     assert!(matches!(
-        server.speak(desktop, &pane_id, &words("shown")),
+        server.speak(desktop, &pane_id, &words("shown\twords")),
         Ok(Observation::Queued)
     ));
     assert_eq!(
         input.try_recv().expect("speech from the shown pane"),
-        Bytes::from_static(b"shown")
+        Bytes::from_static(b"shown words")
     );
     shutdown_test_runtimes(&mut server);
 }

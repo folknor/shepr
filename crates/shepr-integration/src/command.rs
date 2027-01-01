@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use super::env::CommandDirectory;
 use shepr_agent::IntegrationTarget as Target;
 use shepr_core::env::ConfigRoot;
@@ -60,7 +58,17 @@ pub(super) fn directory_command(directory: &CommandDirectory, action: Option<&st
         let setup = config_setup(root);
         return execute_hook(directory, action, &setup);
     }
-    registered_command(directory, action, true)
+    // XDG paths are absolute already. Only agent overrides expand tilde.
+    let expand = r#"case "$hook_dir" in "~") hook_dir="$HOME" ;; "~/"*) hook_dir="$HOME/${hook_dir#\~/}" ;; esac"#;
+    let check = r#"case "$hook_dir" in /*) ;; *) exit 1 ;; esac"#;
+    let setup = if directory.target == Target::Devin {
+        check.to_owned()
+    } else {
+        format!("{expand}; {check}")
+    };
+    // An unset HOME must not turn the fallback into a path under /.
+    let prefix = format!("{}; {setup}", directory.directory_setup()).replace("$HOME", "${HOME:?}");
+    execute_hook(directory, action, &prefix)
 }
 
 /// Concrete registrations name a known command target. Dynamic registrations
@@ -68,32 +76,6 @@ pub(super) fn directory_command(directory: &CommandDirectory, action: Option<&st
 pub(crate) fn hook_command(target: Target, action: Option<&str>) -> String {
     let directory = CommandDirectory::new(target).expect("command registration");
     directory_command(&directory, action)
-}
-
-fn registered_command(
-    directory: &CommandDirectory,
-    action: Option<&str>,
-    validate: bool,
-) -> String {
-    let target = directory.target;
-    // XDG paths are absolute already. Only agent overrides expand tilde.
-    let expand = r#"case "$hook_dir" in "~") hook_dir="$HOME" ;; "~/"*) hook_dir="$HOME/${hook_dir#\~/}" ;; esac"#;
-    let setup = if validate {
-        let check = r#"case "$hook_dir" in /*) ;; *) exit 1 ;; esac"#;
-        if target == Target::Devin {
-            check.to_owned()
-        } else {
-            format!("{expand}; {check}")
-        }
-    } else {
-        expand.to_owned()
-    };
-    let mut prefix = format!("{}; {setup}", directory.directory_setup());
-    if validate {
-        // An unset HOME must not turn the fallback into a path under /.
-        prefix = prefix.replace("$HOME", "${HOME:?}");
-    }
-    execute_hook(directory, action, &prefix)
 }
 
 fn execute_hook(directory: &CommandDirectory, action: Option<&str>, setup: &str) -> String {
@@ -104,42 +86,6 @@ fn execute_hook(directory: &CommandDirectory, action: Option<&str>, setup: &str)
         command.push_str(&shepr_core::shell_quote::quote(action));
     }
     command
-}
-
-pub(super) fn previous_registration(target: Target, command: &str) -> bool {
-    let Ok(directory) = CommandDirectory::new(target) else {
-        return false;
-    };
-    let filename = super::registry::primary_asset_path(target).last().copied();
-    target.hook_events().iter().any(|event| {
-        let action = event.action.map(shepr_agent::IntegrationHookAction::as_str);
-        [false, true].into_iter().any(|validate| {
-            let generated = registered_command(&directory, action, validate);
-            ((!validate || directory.config_root().is_some()) && generated == command)
-                || filename.is_some_and(|name| {
-                    name != super::SHELL_HOOK_INSTALL_NAME
-                        && generated.replace(name, super::SHELL_HOOK_INSTALL_NAME) == command
-                })
-        })
-    })
-}
-
-/// The absolute command format used by earlier installers, for recognizing
-/// and repairing registrations written by a host before runtime resolution.
-pub(crate) fn legacy_hook_command(hook_path: &Path, action: Option<&str>) -> String {
-    let mut command = hook_command_prefix(hook_path);
-    if let Some(action) = action {
-        command.push(' ');
-        command.push_str(&shepr_core::shell_quote::quote(action));
-    }
-    command
-}
-
-pub(crate) fn hook_command_prefix(hook_path: &Path) -> String {
-    format!(
-        "sh {}",
-        shepr_core::shell_quote::quote_always(&hook_path.display().to_string())
-    )
 }
 
 #[cfg(test)]
@@ -153,7 +99,7 @@ mod tests {
     /// Targets whose registration holds a command; the others are loaded from
     /// a directory or by their own config and never build one.
     fn command_targets() -> impl Iterator<Item = IntegrationTarget> {
-        IntegrationTarget::all().filter(|target| !target.hook_events().is_empty())
+        IntegrationTarget::all().filter(|target| !crate::events::hook_events(*target).is_empty())
     }
 
     #[test]
@@ -165,7 +111,7 @@ mod tests {
             IntegrationTarget::Kilo,
         ] {
             assert!(super::CommandDirectory::new(target).is_err());
-            assert!(target.hook_events().is_empty(), "{target:?}");
+            assert!(crate::events::hook_events(target).is_empty(), "{target:?}");
         }
     }
 
@@ -208,11 +154,10 @@ mod tests {
                         .expect("create hook directory");
                     std::fs::write(&hook, "printf '%s|%s' \"$0\" \"$1\"\n")
                         .expect("write stand-in hook");
-                    let action = target
-                        .hook_events()
+                    let action = crate::events::hook_events(target)
                         .iter()
                         .find_map(|event| event.action)
-                        .map(shepr_agent::IntegrationHookAction::as_str);
+                        .map(crate::events::IntegrationHookAction::as_str);
                     let command = hook_command(target, action);
 
                     // host-program-ok: the registered command is the subject, run as its agent runs it
@@ -298,24 +243,5 @@ mod tests {
                 .expect("run sh");
             assert_eq!(status.code(), Some(1));
         }
-    }
-
-    #[test]
-    fn recognizes_the_previous_host_relative_registration() {
-        let directory = super::CommandDirectory::new(IntegrationTarget::Claude).expect("command");
-        let validated = super::registered_command(&directory, Some("session"), true);
-        assert!(super::previous_registration(
-            IntegrationTarget::Claude,
-            &validated
-        ));
-        assert_ne!(
-            validated,
-            hook_command(IntegrationTarget::Claude, Some("session"))
-        );
-        let previous = "hook_dir=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"; case \"$hook_dir\" in \"~\") hook_dir=\"$HOME\" ;; \"~/\"*) hook_dir=\"$HOME/${hook_dir#\\~/}\" ;; esac; exec sh \"$hook_dir/hooks/shepr-agent-state.sh\" session";
-        assert!(super::previous_registration(
-            IntegrationTarget::Claude,
-            previous
-        ));
     }
 }

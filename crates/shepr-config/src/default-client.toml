@@ -1,17 +1,18 @@
 # shepr client configuration
-# Place this file at ~/.config/shepr/client.toml
+# Place this file at $XDG_CONFIG_HOME/shepr/client.toml.
+# If XDG_CONFIG_HOME is unset or empty, use ~/.config/shepr/client.toml.
+# A nonempty XDG_CONFIG_HOME must be absolute.
 # Only the shepr client reads this file, on the host it runs on. It decides
 # keys, the sidebar, prompts, mouse and copy behaviour and the machines shown.
 # Pane shells, sessions, and whether split panes share a divider or draw
 # adjacent borders belong in server.toml, which only shepr-server reads. An
 # unknown or misplaced setting fails the launch.
 #
-# There is no colour theme. Every colour shepr draws, the pane borders and
-# scrollbars each server draws included, is derived from the background,
-# foreground and ANSI colours your terminal reports, so shepr matches whatever
-# theme the terminal has. Until the terminal reports a background, and on one
-# that never does, shepr uses the terminal's own ANSI colours. The accent is
-# the local server's palette hue (see [[machines]] below).
+# The window has its own palette. The TUI derives its colours, including
+# pane borders and scrollbars, from the background, foreground and ANSI
+# colours your terminal reports. Until it reports a background the TUI
+# uses the terminal's own ANSI colours. The accent is the local server's
+# palette hue (see [[machines]] below).
 
 # Optional list of local labels allowed to contact other machines. Compared
 # ignoring ASCII case. Omit for every host, use [] for local only everywhere.

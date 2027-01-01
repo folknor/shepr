@@ -250,7 +250,7 @@ pub(super) struct Call {
     pub report: ProcessReport,
     /// Only the init row has named the model.
     pub initial_model: bool,
-    pub id: Option<String>,
+    pub id: Option<super::history::ClaudeSessionId>,
     pub compacted: bool,
     pub refused: bool,
     pub missing_result: bool,
@@ -561,7 +561,7 @@ async fn response(
             {
                 return Err(io::Error::other("Claude session changed unexpectedly"));
             }
-            report.send_modify(|r| r.id = Some(id.to_owned()));
+            report.send_modify(|r| r.id = Some(id.into()));
         }
         match row["type"].as_str() {
             Some("system") if row["subtype"] == "compact_boundary" => report.send_modify(|r| {

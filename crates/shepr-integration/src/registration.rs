@@ -174,11 +174,11 @@ impl JsonShape {
             MatcherSource::Descriptor => None,
             MatcherSource::ClaudeSessionStartPolicy => Some(claude_session_start_matcher()),
         };
-        for hook in target.hook_events() {
+        for hook in crate::events::hook_events(target) {
             if hook.action.is_none() && !policy.decodes_events_without_action {
                 continue;
             }
-            let action = hook.action.map(shepr_agent::IntegrationHookAction::as_str);
+            let action = hook.action.map(crate::events::IntegrationHookAction::as_str);
             let directory = super::env::CommandDirectory::new(target)?;
             let command = directory_command(&directory, action);
             let matcher = match (policy.matcher_source, hook.event) {

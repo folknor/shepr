@@ -33,11 +33,9 @@ mod tests {
             .expect("test precondition")
             .terminal_mut()
             .ownership_mut()
-            .set_detected_state_with_screen_signals_at(
+            .observe_screen_at(
                 None,
-                state,
-                false,
-                false,
+                shepr_detect::Detection::new(state, false),
                 std::time::Instant::now(),
             );
     }

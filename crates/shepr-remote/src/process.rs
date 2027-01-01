@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,13 +43,13 @@ impl<R> PipeReader<R> {
 pub(crate) struct PipeCapture {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
-    captured: Arc<Mutex<VecDeque<u8>>>,
-    done: mpsc::Receiver<io::Result<()>>,
+    require_eof: bool,
+    done: mpsc::Receiver<io::Result<Vec<u8>>>,
     context: Option<(u32, &'static str)>,
 }
 
 impl PipeCapture {
-    /// Keep the end of both streams. OpenSSH reports a refusal after any
+    /// Keep the end of a diagnostic stream. OpenSSH reports a refusal after any
     /// banner or setup warnings, even when those exceed the capture limit.
     pub(crate) fn spawn_tail(
         reader: impl Read + AsRawFd + Send + 'static,
@@ -63,10 +63,7 @@ impl PipeCapture {
         limit: usize,
         marker: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        // Grows with the output: the stdout limit is 1 MiB and most commands
-        // print a few lines, so reserving the limit up front would waste it.
-        let captured = Arc::new(Mutex::new(VecDeque::new()));
-        let worker_captured = Arc::clone(&captured);
+        let require_eof = marker.is_some();
         // limits-exempt: one-shot completion protocol; the reader sends exactly
         // one result and must never wait for its consumer to send it.
         let (done_tx, done) = mpsc::sync_channel(1);
@@ -77,17 +74,17 @@ impl PipeCapture {
                 let mut reader = io::BufReader::with_capacity(SSH_PIPE_READ_BUFFER_BYTES, reader);
                 crate::bridge::discard_remote_output_preamble(&mut reader).and_then(|()| {
                     marker.store(true, Ordering::Release);
-                    read_into(reader, &worker_captured, limit)
+                    read_complete(reader, limit)
                 })
             } else {
-                read_into(reader, &worker_captured, limit)
+                read_tail(reader, limit)
             };
             drop(done_tx.send(result));
         })?;
         Ok(Self {
             stop,
             worker: Some(worker),
-            captured,
+            require_eof,
             done,
             context: None,
         })
@@ -98,23 +95,34 @@ impl PipeCapture {
         self
     }
 
-    /// Allow a partial capture when descendants retain the write end.
+    /// A diagnostic can be partial when a descendant inherits the pipe.
+    /// A command reply needs EOF even if the bytes so far parse as valid JSON.
     pub(crate) fn finish(self, grace: Duration) -> io::Result<Vec<u8>> {
         match self.done.recv_timeout(grace) {
-            Ok(result) => result?,
+            Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 tracing::debug!(
                     bridge_pid = std::process::id(),
                     child_pipe = ?self.context,
                     "ssh pipe is still open after the child exited; another process holds it"
                 );
+                if self.require_eof {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "SSH command stdout incomplete after drain deadline",
+                    ));
+                }
+                // The sole reader checks stop between polls and writes its
+                // tail to the one-shot channel before exiting.
+                self.stop.store(true, Ordering::Release);
+                self.done
+                    .recv()
+                    .map_err(|_| io::Error::other("ssh pipe reader panicked"))?
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other("ssh pipe reader panicked"));
+                Err(io::Error::other("ssh pipe reader panicked"))
             }
         }
-        let captured = self.captured.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(captured.iter().copied().collect())
     }
 }
 
@@ -127,33 +135,45 @@ impl Drop for PipeCapture {
     }
 }
 
-fn read_into(
-    mut reader: impl Read,
-    captured: &Mutex<VecDeque<u8>>,
-    limit: usize,
-) -> io::Result<()> {
+/// The marker was already consumed and recorded. Keep draining on overflow so
+/// ssh can finish normally. Losing a reply tells us nothing about delivery.
+fn read_complete(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        io::copy(&mut reader, &mut io::sink())?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SSH command stdout exceeded {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_tail(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut captured = VecDeque::new();
     let mut buffer = [0_u8; SSH_PIPE_READ_BUFFER_BYTES];
     loop {
         let read = match reader.read(&mut buffer) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(captured.into()),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        {
-            let mut captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
-            let bytes = &buffer[..read];
-            if bytes.len() >= limit {
-                captured.clear();
-                captured.extend(bytes[bytes.len() - limit..].iter().copied());
-            } else {
-                let overflow = captured
-                    .len()
-                    .saturating_add(bytes.len())
-                    .saturating_sub(limit);
-                captured.drain(..overflow);
-                captured.extend(bytes.iter().copied());
-            }
+        let bytes = &buffer[..read];
+        if bytes.len() >= limit {
+            captured.clear();
+            captured.extend(bytes[bytes.len() - limit..].iter().copied());
+        } else {
+            let overflow = captured
+                .len()
+                .saturating_add(bytes.len())
+                .saturating_sub(limit);
+            captured.drain(..overflow);
+            captured.extend(bytes.iter().copied());
         }
     }
 }
@@ -381,23 +401,30 @@ mod tests {
     }
 
     #[test]
-    fn marker_survives_payload_tail_eviction() {
+    fn command_overflow_preserves_the_marker_and_rejects_the_entire_reply() {
         let (reader, mut writer) = io::pipe().expect("pipe");
         let marker = Arc::new(AtomicBool::new(false));
         let capture = PipeCapture::spawn(reader, 3, Some(Arc::clone(&marker))).expect("reader");
-        writeln!(
-            writer,
-            "{}",
-            crate::shell_command::REMOTE_OUTPUT_READY_MARKER
-        )
-        .expect("marker");
-        writer.write_all(b"payload").expect("payload");
+        writeln!(writer, "{}", crate::shell_command::REMOTE_OUTPUT_READY_MARKER).expect("marker");
+        writer.write_all(&vec![b'x'; 128 * 1024]).expect("drained");
+        writer.write_all(b"\n{}").expect("valid JSON tail");
         drop(writer);
-        assert_eq!(
-            capture.finish(Duration::from_secs(3)).expect("capture"),
-            b"oad"
-        );
+        let error = capture.finish(Duration::from_secs(3)).expect_err("overflow");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exceeded 3 bytes"));
         assert!(marker.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn complete_capture_accepts_exactly_the_limit_and_requires_eof() {
+        assert_eq!(read_complete(&b"abc"[..], 3).expect("fits"), b"abc");
+        let (reader, mut writer) = io::pipe().expect("pipe");
+        let marker = Arc::new(AtomicBool::new(false));
+        let capture = PipeCapture::spawn(reader, 3, Some(marker)).expect("reader");
+        writeln!(writer, "{}", crate::shell_command::REMOTE_OUTPUT_READY_MARKER).expect("marker");
+        writer.write_all(b"{}").expect("partial reply");
+        let error = capture.finish(Duration::ZERO).expect_err("still open");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

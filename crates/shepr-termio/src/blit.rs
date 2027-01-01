@@ -1608,35 +1608,34 @@ mod tests {
     }
 
     #[test]
-    fn retained_patch_width_transition_matches_full_diff_with_following_cell() {
-        let previous = make_frame(
-            3,
-            1,
-            vec![default_cell("界"), default_cell("z"), default_cell("q")],
-        );
-        let mut encoder = BlitEncoder::new();
-        encoder
-            .present_frame(&mut io::sink(), previous.clone(), false)
-            .expect("baseline");
-
-        let rows = vec![PaneSurfacePatchRow {
-            x: 0,
-            y: 0,
-            cells: vec![default_cell("x"), default_cell("z")],
-        }];
-        let mut expected = previous.clone();
-        expected.cells_mut()[0..2].clone_from_slice(&rows[0].cells);
-
-        let mut full_diff = Vec::new();
-        blit_frame_to(&mut full_diff, &expected, Some(&previous));
-        let mut patch = Vec::new();
-        assert!(
+    fn logical_width_changes_match_a_full_diff_without_padding() {
+        for (old, new, width) in [
+            ("\u{754c}", "x", 3),
+            ("x", "\u{754c}", 3),
+            ("\u{754c}", "x", 1),
+            ("x", "\u{754c}", 1),
+        ] {
+            let mut cells = vec![default_cell(old), linked_cell("z", 0), default_cell("q")];
+            cells.truncate(usize::from(width));
+            let previous = make_linked_frame(width, 1, cells, &["https://example.test"]);
+            let mut encoder = BlitEncoder::new();
             encoder
-                .present_patch(&mut patch, &rows, None)
-                .expect("patch")
-        );
-        assert_eq!(patch, full_diff);
-        assert!(encoder.is_current(&expected));
+                .present_frame(&mut io::sink(), previous.clone(), false)
+                .expect("baseline");
+            let rows = [PaneSurfacePatchRow {
+                x: 0,
+                y: 0,
+                cells: vec![default_cell(new)],
+            }];
+            let mut expected = previous.clone();
+            expected.cells_mut()[0] = default_cell(new);
+            let mut full_diff = Vec::new();
+            blit_frame_to(&mut full_diff, &expected, Some(&previous));
+            let mut patch = Vec::new();
+            assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+            assert_eq!(patch, full_diff);
+            assert!(encoder.is_current(&expected));
+        }
     }
 
     #[test]

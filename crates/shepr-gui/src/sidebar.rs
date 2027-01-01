@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct Navigation {
-    pub bindings: Option<std::sync::Arc<shepr_config::LiveKeybindConfig>>,
+    pub bindings: Option<std::sync::Arc<shepr_config::WindowBindings>>,
     pub machines: Vec<Machine>,
     agents: Vec<Agent>,
 }
@@ -90,7 +90,6 @@ impl Space {
 
 struct Agent {
     snapshot: shepr_protocol::ClientShellAgent,
-    queues: bool,
     machine: usize,
     pane: PublicPaneId,
     /// What the entry shows: folder, then the agent at the right, then the
@@ -209,16 +208,27 @@ impl Navigation {
         })?;
         Some((self.machines[a.machine].target.clone()?, a.snapshot.clone()))
     }
-    pub(crate) fn prompt_agent(&self, d: &shepr_client::WindowDestination) -> bool {
-        self.agents.iter().any(|a| {
-            a.queues
+
+    /// Presented Idle includes Unknown. This hint cannot establish a live
+    /// prompt, a foreground match or even an idle owner.
+    pub(crate) fn dictation_intent(
+        &self,
+        d: &shepr_client::WindowDestination,
+    ) -> shepr_protocol::DictationIntent {
+        use shepr_protocol::DictationIntent;
+        if self.agents.iter().any(|a| {
+            shepr_protocol::supports_dictation_enter(a.snapshot.agent)
                 && !a.stale
                 && a.state != AgentStatus::Blocked
                 && self.machines[a.machine]
                     .target
                     .as_ref()
                     .is_some_and(|t| d.reached(t, Some(a.pane)))
-        })
+        }) {
+            DictationIntent::CheckForEnter
+        } else {
+            DictationIntent::PasteOnly
+        }
     }
 
     pub(super) fn focused(&self, destination: &shepr_client::WindowDestination) -> bool {
@@ -288,7 +298,7 @@ impl Navigation {
     }
 
     pub(super) fn disconnected(
-        bindings: Option<std::sync::Arc<shepr_config::LiveKeybindConfig>>,
+        bindings: Option<std::sync::Arc<shepr_config::WindowBindings>>,
     ) -> Self {
         Self {
             bindings,
@@ -408,7 +418,6 @@ impl Navigation {
             }
             nav.agents.push(Agent {
                 snapshot: a.clone(),
-                queues: matches!(a.agent.label(), "claude" | "codex"),
                 machine,
                 pane: row.pane,
                 heading: folder.to_owned(),
@@ -809,20 +818,20 @@ impl Desktop {
                     .children(self.speech_hint()),
             )
             .child(
-                button(Icon::Commands, "Commands", "commands", self.menus.open())
+                button(Icon::Commands, "Commands", shepr_config::WindowKey::Commands, self.menus.open())
                     .on_click(cx.listener(|this, _, _, cx| this.open_commands(cx))),
             )
             .child(
                 button(
                     Icon::Builds,
                     "Builds",
-                    "builds",
+                    shepr_config::WindowKey::Builds,
                     self.builds.open && !self.settings.open,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_builds(cx))),
             )
             .child(
-                button(Icon::Settings, "Settings", "settings", self.settings.open).on_click(
+                button(Icon::Settings, "Settings", shepr_config::WindowKey::Settings, self.settings.open).on_click(
                     cx.listener(|this, _, window, cx| {
                         window.focus(&this.focus, cx);
                         if this.settings.open {

@@ -437,7 +437,6 @@ fn state_changed_updates_pane() {
         pane_id,
         agent: Some(Agent::Pi),
         detection: shepr_detect::Detection::new(AgentState::Working, false),
-        process_exited: false,
         observed_at: std::time::Instant::now(),
     });
 
@@ -458,7 +457,6 @@ fn state_changed_events_advance_the_agent_state_change_sequence() {
             pane_id,
             agent: Some(Agent::Pi),
             detection: shepr_detect::Detection::new(state, false),
-            process_exited: false,
             observed_at: Instant::now(),
         });
         assert_eq!(
@@ -479,7 +477,6 @@ fn agent_state_change_sequence_ignores_idle_unknown_presentation_changes() {
         pane_id,
         agent: Some(Agent::Pi),
         detection: shepr_detect::Detection::new(state, false),
-        process_exited: false,
         observed_at: Instant::now(),
     };
 
@@ -530,7 +527,6 @@ fn visible_blocker_overrides_hook_working() {
         pane_id,
         agent: Some(Agent::Codex),
         detection: shepr_detect::Detection::new(AgentState::Idle, false),
-        process_exited: false,
         observed_at: std::time::Instant::now(),
     });
     report_hook_state(
@@ -546,7 +542,6 @@ fn visible_blocker_overrides_hook_working() {
         agent: Some(Agent::Codex),
         detection: shepr_detect::Detection::new(AgentState::Blocked, true),
 
-        process_exited: false,
         observed_at: std::time::Instant::now(),
     });
 
@@ -563,7 +558,6 @@ fn reserved_native_state_report_does_not_override_screen_state() {
         pane_id,
         agent: Some(Agent::Claude),
         detection: shepr_detect::Detection::new(AgentState::Working, false),
-        process_exited: false,
         observed_at: std::time::Instant::now(),
     });
     report_hook_state(
@@ -583,7 +577,6 @@ fn reserved_native_state_report_does_not_override_screen_state() {
         pane_id,
         agent: Some(Agent::Claude),
         detection: shepr_detect::Detection::new(AgentState::Idle, false),
-        process_exited: false,
         observed_at: std::time::Instant::now(),
     });
 
@@ -600,7 +593,6 @@ fn devin_state_report_refreshes_session_without_overriding_screen_state() {
         pane_id,
         agent: Some(Agent::Devin),
         detection: shepr_detect::Detection::new(AgentState::Idle, false),
-        process_exited: false,
         observed_at: std::time::Instant::now(),
     });
     report_hook_state(
@@ -634,7 +626,6 @@ fn detector_kind_changes_dirty_the_session_even_without_a_session_ref() {
             pane_id,
             agent,
             detection: shepr_detect::Detection::new(status, false),
-            process_exited: false,
             observed_at: Instant::now(),
         });
         assert_eq!(state.session_dirty(), dirty, "{agent:?} {status:?}");
@@ -650,7 +641,6 @@ fn session_ref_only_update_marks_session_dirty_without_visible_update() {
         pane_id,
         agent: Some(Agent::Claude),
         detection: shepr_detect::Detection::new(AgentState::Working, false),
-        process_exited: false,
         observed_at: std::time::Instant::now(),
     });
     state.session_dirty = false;
@@ -723,7 +713,6 @@ fn an_arriving_agent_is_labelled_after_its_directory_beside_the_given_name() {
             pane_id,
             agent,
             detection: shepr_detect::Detection::new(AgentState::Working, false),
-            process_exited: false,
             observed_at: Instant::now(),
         });
     };

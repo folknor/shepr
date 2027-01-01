@@ -662,6 +662,7 @@ fn dictation_locates_the_composer_even_with_a_background_agent_list() {
         CLAUDE_BACKGROUND_AGENT_RUNNING,
         CLAUDE_BACKGROUND_AGENT_DONE,
     ] {
+        assert_eq!(escape_hint_row(Agent::Claude, screen, 12), None);
         let row = agent_prompt_row(Agent::Claude, screen, None).expect("composer");
         assert!(
             screen
@@ -1703,4 +1704,47 @@ fn dictation_requires_the_current_prompt_geometry() {
     ] {
         assert_eq!(agent_prompt_row(Agent::Codex, body, None), None);
     }
+}
+
+#[test]
+fn input_requires_a_live_control_even_with_a_working_title() {
+    let status = "Working (1s \u{2022} esc to interrupt)";
+    let prompt = "\u{203a} ";
+    let screen = format!("above\n{status}\n{prompt}");
+    assert_eq!(escape_hint_row(Agent::Codex, &screen, 12), Some(1));
+    assert_eq!(escape_hint_row(Agent::Codex, &screen, 1), None);
+    for tail in [
+        "Working (2s \u{2022} ctrl+c to interrupt)",
+        "Working (2s)",
+        "press esc to interrupt",
+        "Messages (press esc to interrupt and send immediately)",
+        "\u{2022} Response finished",
+    ] {
+        let screen = format!("{status}\n{tail}\n{prompt}");
+        assert_eq!(escape_hint_row(Agent::Codex, &screen, 12), None, "{tail}");
+    }
+    assert_eq!(escape_hint_row(Agent::Claude, "say esc to interrupt", 12), None);
+    assert_eq!(
+        escape_hint_row(Agent::Claude, "\u{23f5}\u{23f5} mode \u{b7} esc to interrupt", 12),
+        Some(0)
+    );
+    let viewer = "\u{203a} \n\u{2191}/\u{2193} to scroll pgup/pgdn to home/end to jump q to quit esc to edit prev";
+    let input = DetectionInput {
+        osc_title: Some("\u{280b} Working"),
+        ..screen_input(viewer)
+    };
+    assert_eq!(detect_with_osc(Agent::Codex, input).state(), AgentState::Working);
+    assert_eq!(input_detection(Agent::Codex, input), AgentDetection::Skip);
+}
+
+#[test]
+fn prompt_position_checks_the_ink_at_the_composer_column() {
+    let screen = "above\n\u{203a} hint";
+    let position = empty_prompt(Agent::Codex, screen, |column| {
+        assert_eq!(column, 2);
+        Some((1, None))
+    });
+    assert_eq!(position, Some(PromptPosition { row: 1, column: 2 }));
+    assert_eq!(empty_prompt(Agent::Codex, screen, |_| None), None);
+    assert_eq!(empty_prompt(Agent::Codex, screen, |_| Some((0, None))), None);
 }

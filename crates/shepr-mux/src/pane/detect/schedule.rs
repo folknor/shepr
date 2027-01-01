@@ -258,7 +258,7 @@ mod tests {
         foreground_group: Option<Pgid>,
         lifecycle_authority_active: bool,
     ) -> ProbeScheduleDecision {
-        let tick = TickContext::new(now, foreground_group, 0, lifecycle_authority_active, false);
+        let tick = TickContext::new(now, foreground_group, None, lifecycle_authority_active, false);
         scheduler.schedule(&tick, agent)
     }
 
@@ -405,7 +405,7 @@ mod tests {
         let mut scheduler = ProcessProbeScheduler::new(start);
         for index in 0..=8 {
             let now = start + Duration::from_secs(index);
-            let tick = TickContext::new(now, Some(pgid(42)), 0, false, false);
+            let tick = TickContext::new(now, Some(pgid(42)), None, false, false);
             let decision = scheduler.schedule(&tick, None);
             scheduler.probe_started(now);
             scheduler.probe_completed(

@@ -6,6 +6,7 @@
 //! opens a conversation of its own instead. The transcript outlives a session,
 //! but a new session gets no orders or evidence from before it. Decisions and
 //! session choices hold only for the revision that was on screen.
+mod binding;
 mod bz;
 mod deploy;
 mod history;
@@ -25,6 +26,7 @@ use shepr_api::schema::master::{Action, Command, Event, State};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::limits::{MASTER_CALL, MASTER_STEPS};
+use binding::{Bound, Choice, Decision, EventIndex, Refusal};
 use history::History;
 use shepr_api::schema::master::{ProcessReport, Runtime};
 
@@ -119,7 +121,8 @@ impl super::App {
             reply(Err(ApiError::new(
                 ApiErrorCode::ServerUnavailable,
                 format!("Master runs only on {}", shepr_api::schema::master::HOST),
-            )));
+            )
+            .refused()));
             return;
         };
         if self.master.is_none() {
@@ -164,7 +167,8 @@ impl super::App {
                     reply(Err(ApiError::new(
                         ApiErrorCode::ServerUnavailable,
                         "Could not start Master worker",
-                    )));
+                    )
+                    .refused()));
                     return;
                 }
             };
@@ -204,8 +208,9 @@ fn enqueue(requests: &mpsc::Sender<Request>, request: Request) {
 fn unavailable() -> ApiError {
     ApiError::new(
         ApiErrorCode::ServerUnavailable,
-        "Master worker stopped. Check server logs and history before sending more orders. Restart the server to reconnect.",
+        "Master worker stopped before admission. Check server logs and restart to reconnect.",
     )
+    .refused()
 }
 
 #[derive(Default)]
@@ -247,8 +252,7 @@ async fn opened(
             );
             last_error = Some(message);
         }
-        // Clients show the text of an invalid request, and rightly read it as
-        // proof that nothing was sent.
+        // No command reaches dispatch until the conversation opens.
         let reason = format!(
             "Can't open the saved conversation: {error}. Nothing was sent and {} is kept. Repair or move conversation.jsonl there. Master tries again by itself.",
             directory.display()
@@ -289,7 +293,11 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
                     Ok(result) => { reply(result); }
                     Err(error) => {
                         worker_error("dispatch", &service.location.directory, service.history.summary().revision, &error);
-                        reply(Err(unavailable()));
+                        // A record may already have reached disk before the error.
+                        reply(Err(ApiError::new(
+                            ApiErrorCode::ServerUnavailable,
+                            "Master worker stopped. Outcome unknown. Check history and logs. Do not repeat the request.",
+                        )));
                         break;
                     }
                 }
@@ -298,8 +306,12 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
     }
 }
 
+fn refused(reason: Refusal) -> ApiResult {
+    invalid(reason.message())
+}
+
 fn invalid(reason: &str) -> ApiResult {
-    Err(ApiError::new(ApiErrorCode::InvalidRequest, reason))
+    Err(ApiError::new(ApiErrorCode::InvalidRequest, reason).refused())
 }
 
 fn skipped(order: &Event, reason: &str) -> Event {
@@ -353,21 +365,23 @@ impl Service {
     }
 
     async fn dispatch(&mut self, command: Command) -> io::Result<ApiResult> {
-        let Command::Interrupt { id, revision } = command else {
-            return self.request(command);
-        };
         let current = self.history.summary();
-        if current.id != id || current.revision != revision {
-            return Ok(invalid("stale conversation"));
-        }
+        let command = match Bound::bind(command, &current) {
+            Ok(command) => command,
+            Err(reason) => return Ok(refused(reason)),
+        };
+        let Bound::Interrupt = command else {
+            return self.apply(command, current);
+        };
+        let revision = current.revision;
         if self.history.held().is_some() {
-            return Ok(invalid("Master is waiting for a session choice"));
+            return Ok(refused(Refusal::Held));
         }
         if current.state == State::Blocked {
-            return Ok(invalid("Master is waiting for approval"));
+            return Ok(refused(Refusal::Approval));
         }
         if current.state != State::Working || self.job.is_none() {
-            return Ok(invalid("Master is idle"));
+            return Ok(refused(Refusal::Idle));
         }
 
         // Only a model call has a stop channel. Never pass its result to
@@ -413,11 +427,15 @@ impl Service {
         )))
     }
 
-    fn request(&mut self, command: Command) -> io::Result<ApiResult> {
-        let conversation = self.history.summary();
+    fn apply(
+        &mut self,
+        command: Bound,
+        conversation: shepr_api::schema::master::Conversation,
+    ) -> io::Result<ApiResult> {
+        let revision = conversation.revision;
         let expired = self.history.expired(self.location.ttl, history::now());
-        let id = match &command {
-            Command::Status => {
+        let event = match command {
+            Bound::Status => {
                 return Ok(Ok(ResponseResult::MasterStatus {
                     conversation,
                     runtime: Runtime {
@@ -436,63 +454,45 @@ impl Service {
                     },
                 }));
             }
-            Command::Interrupt { .. } => unreachable!("handled by dispatch"),
-            Command::Session { id, .. }
-            | Command::Turns { id, .. }
-            | Command::Recent { id, .. }
-            | Command::Read { id, .. }
-            | Command::Say { id, .. }
-            | Command::Decide { id, .. } => id,
-        };
-        if *id != conversation.id {
-            return Ok(invalid("conversation changed"));
-        }
-        let (revision, event) = match command {
-            Command::Status | Command::Interrupt { .. } => unreachable!(),
-            Command::Session {
-                revision,
-                new,
-                accounts,
-                ..
-            } => {
-                if conversation.state != State::Idle
-                    || revision != conversation.revision
-                    || (!new && !expired)
-                {
-                    return Ok(invalid("Session changed or busy"));
+            Bound::Interrupt => unreachable!("handled by dispatch"),
+            Bound::Session(choice, accounts) => {
+                match conversation.state {
+                    State::Working => return Ok(refused(Refusal::Busy)),
+                    State::Blocked => return Ok(refused(Refusal::Approval)),
+                    State::Idle => {}
                 }
-                if new {
-                    self.readings.delivered = None;
-                }
-                let choice = if new {
-                    Event::NewSession
-                } else {
-                    Event::Continued
+                let choice = match choice {
+                    Choice::Continue if !expired => return Ok(refused(Refusal::ActiveSession)),
+                    Choice::Continue => Event::Continued,
+                    Choice::New => {
+                        self.readings.delivered = None;
+                        Event::NewSession
+                    }
                 };
                 if let Some(text) = self.history.held().map(str::to_owned) {
                     self.readings
                         .receive(self.history.held_accounts(history::now()));
                     self.history.stage(choice);
-                    (revision, Event::Owner { text })
+                    Event::Owner { text }
                 } else {
                     self.readings.receive(accounts);
-                    (revision, choice)
+                    choice
                 }
             }
-            Command::Turns { after, before, .. } => {
+            Bound::Turns(EventIndex(after), EventIndex(before)) => {
                 if after > before
                     || before > conversation.revision
                     || shepr_api::schema::master::turn_end(after, before) != before
                 {
-                    return Ok(invalid("invalid turn range"));
+                    return Ok(refused(Refusal::Range));
                 }
                 return Ok(Ok(ResponseResult::MasterTurns {
                     rows: self.history.owners(after, before)?,
                 }));
             }
-            Command::Recent { before, .. } => {
+            Bound::Recent(EventIndex(before)) => {
                 if before == 0 || before > conversation.revision {
-                    return Ok(invalid("invalid page"));
+                    return Ok(refused(Refusal::Page));
                 }
                 let mut events = self
                     .history
@@ -534,43 +534,22 @@ impl Service {
                     },
                 )));
             }
-            Command::Read { after, .. } => {
+            Bound::Read(EventIndex(after)) => {
                 let summary = conversation;
                 if after > summary.revision {
-                    return Ok(invalid("unknown conversation or cursor"));
+                    return Ok(refused(Refusal::Cursor));
                 }
                 let draft = self.draft();
                 return Ok(Ok(ResponseResult::MasterPage(
                     self.history.page(after, draft)?,
                 )));
             }
-            Command::Say {
-                id,
-                revision,
-                text,
-                accounts,
-            } => {
-                if text.trim().is_empty() || text.len() > shepr_api::MAX_MASTER_ORDER_BYTES {
-                    return Ok(invalid("invalid order"));
-                }
-                if conversation.state == State::Blocked {
-                    let Some(approve) = shepr_api::schema::master::decision(&text) else {
-                        return Ok(invalid("Answer yes, ja, no or nei."));
-                    };
-                    return self.request(Command::Decide {
-                        id,
-                        revision,
-                        approve,
-                    });
-                }
+            Bound::Say(text, accounts) => {
                 if conversation.state != State::Idle {
-                    return Ok(invalid("conversation busy"));
+                    return Ok(refused(Refusal::Busy));
                 }
                 if self.history.held().is_some() {
-                    return Ok(invalid("Choose Continue or New session first"));
-                }
-                if revision != conversation.revision {
-                    return Ok(invalid("stale conversation"));
+                    return Ok(refused(Refusal::Held));
                 }
                 if expired {
                     self.history.hold(text, readings::usable(accounts))?;
@@ -579,27 +558,20 @@ impl Service {
                     )));
                 }
                 self.readings.receive(accounts);
-                (revision, Event::Owner { text })
+                Event::Owner { text }
             }
-            Command::Decide {
-                revision, approve, ..
-            } => {
+            Bound::Decide(decision) => {
                 let Some(Event::Approval { action }) = self.history.last() else {
-                    return Ok(invalid("no pending approval"));
+                    return Ok(refused(Refusal::NoProposal));
                 };
-                let event = if approve {
-                    Event::Running {
+                match decision {
+                    Decision::Approve => Event::Running {
                         action: action.clone(),
-                    }
-                } else {
-                    Event::Denied
-                };
-                (revision, event)
+                    },
+                    Decision::Deny => Event::Denied,
+                }
             }
         };
-        if conversation.revision != revision {
-            return Ok(invalid("stale conversation"));
-        }
         self.advance(event)?;
         Ok(Ok(ResponseResult::MasterPage(
             self.history.page(revision, String::new())?,

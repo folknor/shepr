@@ -29,8 +29,9 @@ use super::{CliResult, fleet, matches};
 
 pub(crate) enum Command {
     Receive,
+    ListAll,
     Call {
-        machine: Option<String>,
+        machine: String,
         action: Box<Action>,
     },
 }
@@ -93,8 +94,11 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
         },
         _ => return None,
     };
+    let Some(machine) = matches::try_string(args, "machine").ok()? else {
+        return matches!(action, Action::List).then_some(Command::ListAll);
+    };
     Some(Command::Call {
-        machine: matches::try_string(args, "machine").ok()?,
+        machine,
         action: Box::new(action),
     })
 }
@@ -129,15 +133,11 @@ impl Receipt {
     // Polling and rendering use the same evidence, including after SSH.
     // Check identity before either positive or negative launch evidence.
     fn observe(status: &DriveStatus, action: &Action) -> Self {
-        let pane = match action {
-            Action::Prompt(p) => Some(&p.pane_id),
-            Action::Wait { target, .. } | Action::Read(target) => Some(&target.pane_id),
-            Action::Start(_) => None,
-            _ => return Self::Unavailable(ApiErrorCode::InvalidResponse),
-        };
-        if pane.is_some_and(|id| {
-            id.parse::<shepr_protocol::PublicPaneId>().ok().as_ref() != Some(&status.pane_id)
-        }) {
+        if matches!(action, Action::List | Action::Project(_))
+            || action.pane().is_some_and(|id| {
+                id.parse::<shepr_protocol::PublicPaneId>().ok().as_ref() != Some(&status.pane_id)
+            })
+        {
             return Self::Unavailable(ApiErrorCode::InvalidResponse);
         }
         let submission = status.submission.as_deref().filter(|id| !id.is_empty());
@@ -293,6 +293,12 @@ impl Report {
                 failure,
                 login_refused,
             } => {
+                // A refusal for another pane cannot rule out this send.
+                if let (Some(expected), Some(actual)) = (action.pane(), failure.pane_id.as_deref())
+                    && expected != actual
+                {
+                    return Self::invalid_response().render(action, label, local);
+                }
                 // Refusing an observation says nothing about the earlier send.
                 let outcome = match action {
                     Action::Wait { .. } => "unknown",
@@ -389,26 +395,14 @@ fn check_prompt(action: &Action) -> Result<(), &'static str> {
 }
 
 pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> CliResult<i32> {
-    let Command::Call { machine, action } = command else {
-        let delivery: Delivery = read_envelope()?;
-        // SSH discards the response on nonzero exit. A pre-dispatch
-        // refusal is a complete report, even for a send.
-        let result = match delivery.checked() {
-            Ok(action) => match AppPaths::resolve() {
-                Ok(paths) => local(&paths, &action),
-                Err(_) => Report::failure(
-                    ApiErrorCode::ServerUnavailable,
-                    FailureStage::Refused,
-                    "cannot resolve receiver paths",
-                ),
-            },
-            Err(reason) => Report::failed(reason),
-        };
-        println!("{}", json!(result));
-        return Ok(0);
+    let call = match command {
+        Command::Receive => return receive(),
+        Command::ListAll => None,
+        Command::Call { machine, action } => {
+            check_prompt(action).map_err(std::io::Error::other)?;
+            Some((machine.as_str(), action.as_ref()))
+        }
     };
-    let action = action.as_ref();
-    check_prompt(action).map_err(std::io::Error::other)?;
     let paths = AppPaths::resolve_with_config()?;
     let master = pinned.is_some();
     let show = pinned.as_ref().is_some_and(|(_, show)| *show);
@@ -416,8 +410,17 @@ pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> Cl
         Some((fleet, _)) => fleet,
         None => fleet::load(&paths)?,
     };
+    let Some((label, action)) = call else {
+        return list_all(&paths, &fleet);
+    };
     let here = fleet.local_label.as_str();
-    let remote_row = |m: &shepr_config::MachineConfig| {
+    let (output, error) = if label == here {
+        if matches!(action, Action::Project(_)) {
+            Report::failed("project preview requires a remote machine").render(action, here, true)
+        } else {
+            local(&paths, action).render(action, here, true)
+        }
+    } else if let Some(m) = fleet.machines.iter().find(|m| m.label.as_str() == label) {
         let report = remote(&paths, m, action);
         if let (
             Action::Project(name),
@@ -428,39 +431,14 @@ pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> Cl
             },
         ) = (action, &report)
         {
-            let (mut row, error) = project::preview(m.label.as_str(), name, host, *present);
+            let (mut row, error) = project::preview(label, name, host, *present);
             row["catalog"] = inventory.clone();
-            return (row, error);
+            (row, error)
+        } else {
+            report.render(action, label, false)
         }
-        report.render(action, m.label.as_str(), false)
-    };
-    let (output, error) = match machine {
-        Some(label) if label == here && matches!(action, Action::Project(_)) => {
-            Report::failed("project preview requires a remote machine").render(action, here, true)
-        }
-        Some(label) if label == here => local(&paths, action).render(action, here, true),
-        Some(label) => match fleet.machines.iter().find(|m| m.label.as_str() == label) {
-            Some(m) => remote_row(m),
-            None => {
-                Report::failed("unknown machine, use shepr drive list").render(action, label, false)
-            }
-        },
-        None => {
-            let fleet_rows = || on_every_machine(&fleet.machines, remote_row);
-            let rows = std::thread::scope(|scope| {
-                let remote = std::thread::Builder::new().spawn_scoped(scope, fleet_rows);
-                let mut rows = vec![local(&paths, action).render(action, here, true)];
-                rows.extend(match remote {
-                    Ok(remote) => remote.join().expect("drive fleet worker"),
-                    // Without a thread the machines answer after this host.
-                    Err(_) => fleet_rows(),
-                });
-                rows
-            });
-            let error = rows.iter().any(|(_, error)| *error);
-            let machines: Vec<_> = rows.into_iter().map(|(row, _)| row).collect();
-            (json!({"machines": machines}), error)
-        }
+    } else {
+        Report::failed("unknown machine, use shepr drive list").render(action, label, false)
     };
     let output = if show {
         without_content(output)
@@ -469,8 +447,60 @@ pub(super) fn run(command: &Command, pinned: Option<(fleet::Fleet, bool)>) -> Cl
     } else {
         output
     };
-    println!("{output}");
+    write_report(&output)?;
     Ok(i32::from(error))
+}
+
+fn receive() -> CliResult<i32> {
+    let delivery: Delivery = read_envelope()?;
+    // SSH discards the response on nonzero exit. A pre-dispatch
+    // refusal is a complete report, even for a send.
+    let result = match delivery.checked() {
+        Ok(action) => match AppPaths::resolve() {
+            Ok(paths) => local(&paths, &action),
+            Err(_) => Report::failure(
+                ApiErrorCode::ServerUnavailable,
+                FailureStage::Refused,
+                "cannot resolve receiver paths",
+            ),
+        },
+        Err(reason) => Report::failed(reason),
+    };
+    write_report(&json!(result))?;
+    Ok(0)
+}
+
+// Fleet dispatch takes no action from the caller. Only list can fan out.
+fn list_all(paths: &AppPaths, fleet: &fleet::Fleet) -> CliResult<i32> {
+    let action = &Action::List;
+    let fleet_rows = || {
+        on_every_machine(&fleet.machines, |machine| {
+            remote(paths, machine, action).render(action, machine.label.as_str(), false)
+        })
+    };
+    let rows = std::thread::scope(|scope| {
+        let remote = std::thread::Builder::new().spawn_scoped(scope, fleet_rows);
+        let mut rows = vec![local(paths, action).render(action, fleet.local_label.as_str(), true)];
+        rows.extend(match remote {
+            Ok(remote) => remote.join().expect("drive fleet worker"),
+            // Without a thread the machines answer after this host.
+            Err(_) => fleet_rows(),
+        });
+        rows
+    });
+    let error = rows.iter().any(|(_, error)| *error);
+    let machines: Vec<_> = rows.into_iter().map(|(row, _)| row).collect();
+    write_report(&json!({"machines": machines}))?;
+    Ok(i32::from(error))
+}
+
+// Never replace a lost report with a refusal, including on the SSH receiver.
+fn write_report(output: &Value) -> CliResult<()> {
+    super::write_cli_output(format_args!("{output}\n")).map_err(|error| {
+        super::CliError::Message(format!(
+            "cannot write drive report: {error}. Delivery may be unknown. Do not resend."
+        ))
+    })
 }
 
 /// Showing a pane grants no reason to share a reply or a follow-up offer.
@@ -543,6 +573,14 @@ fn remote(paths: &AppPaths, machine: &shepr_config::MachineConfig, action: &Acti
 }
 
 impl Action {
+    fn pane(&self) -> Option<&str> {
+        match self {
+            Self::Prompt(p) => Some(&p.pane_id),
+            Self::Wait { target, .. } | Self::Read(target) => Some(&target.pane_id),
+            Self::Start(_) | Self::List | Self::Project(_) => None,
+        }
+    }
+
     fn budget(&self) -> Duration {
         match self {
             Self::Wait { seconds, .. } => Duration::from_secs((*seconds).min(DRIVE_WAIT_SECONDS)),
@@ -684,33 +722,39 @@ fn poll(
             return poll_error(deadline, error, FailureStage::Unconfirmed);
         }
     };
-    match result {
-        ResponseResult::DriveList { workspaces } => Report::List(
+    server_report(action, result, paths, |status| match client.ping() {
+        Ok(pong) if pong.boot_id == boot && pong.build_id.is_this_build() && !pong.stopping => {
+            Report::Read(status, boot)
+        }
+        Err(error) => poll_error(None, error, FailureStage::Unconfirmed),
+        _ => Report::failure(
+            ApiErrorCode::ServerUnavailable,
+            FailureStage::Unconfirmed,
+            "server changed during read",
+        ),
+    })
+}
+
+// Check the socket result before loading a catalog or forwarding over SSH.
+// Rendering checks the report again against the caller's original action.
+fn server_report(
+    action: &Action,
+    result: ResponseResult,
+    paths: &AppPaths,
+    confirm_read: impl FnOnce(DriveStatus) -> Report,
+) -> Report {
+    match (action, result) {
+        (Action::List, ResponseResult::DriveList { workspaces }) => Report::List(
             workspaces,
             paths.home_dir().map_or_else(Catalog::missing_home, |home| {
                 Catalog::inventory(home.as_path())
             }),
         ),
-        ResponseResult::Drive(status) => {
-            if matches!(action, Action::Read(_)) {
-                return match client.ping() {
-                    Ok(pong)
-                        if pong.boot_id == boot
-                            && pong.build_id.is_this_build()
-                            && !pong.stopping =>
-                    {
-                        Report::Read(status, boot)
-                    }
-                    Err(error) => poll_error(None, error, FailureStage::Unconfirmed),
-                    _ => Report::failure(
-                        ApiErrorCode::ServerUnavailable,
-                        FailureStage::Unconfirmed,
-                        "server changed during read",
-                    ),
-                };
-            }
-            Report::Status(status)
-        }
+        (Action::Read(_), ResponseResult::Drive(status)) => confirm_read(status),
+        (
+            Action::Start(_) | Action::Prompt(_) | Action::Wait { .. },
+            ResponseResult::Drive(status),
+        ) => Report::Status(status),
         _ => Report::invalid_response(),
     }
 }
@@ -752,6 +796,77 @@ fn poll_error(deadline: Option<Instant>, error: ApiClientError, stage: FailureSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_untargeted_list_selects_the_fleet() {
+        let parse_args = |args: &[&str]| {
+            let matches = super::super::spec::drive_command()
+                .try_get_matches_from(args.iter().copied())
+                .ok()?;
+            parse(&matches)
+        };
+        assert!(matches!(
+            parse_args(&["drive", "list"]),
+            Some(Command::ListAll)
+        ));
+        assert!(matches!(
+            parse_args(&["drive", "list", "desk"]),
+            Some(Command::Call { machine, action })
+                if machine == "desk" && matches!(*action, Action::List)
+        ));
+        assert!(parse_args(&["drive", "start", "oak", "task"]).is_none());
+        assert!(parse_args(&["drive", "prompt", "w1:p1", "offer", "task"]).is_none());
+    }
+
+    #[test]
+    fn swapped_socket_results_and_remote_reports_cannot_confirm_a_send() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let paths = AppPaths::resolve().expect("paths");
+        let prompt = Action::Prompt(DrivePrompt {
+            pane_id: target().pane_id,
+            offer: "offer".into(),
+            text: "task".into(),
+        });
+        let list = ResponseResult::DriveList {
+            workspaces: vec![],
+        };
+        let status = ResponseResult::Drive(observation());
+        for (action, result) in [(&prompt, list), (&Action::List, status)] {
+            let report = server_report(action, result, &paths, |_| panic!("unexpected read"));
+            assert!(matches!(report, Report::Error { .. }));
+            let (row, error) = report.render(action, "desk", true);
+            assert!(error);
+            assert_eq!(row["code"], "invalid_response");
+        }
+
+        let mut malformed = observation();
+        malformed.acceptance = Acceptance::Accepted;
+        malformed.submission = None;
+        let wrong_pane = shepr_api::error::ApiError::pane_not_found("w1:p2").refused();
+        let refusal = Report::Error {
+            failure: wrong_pane.into_body(),
+            login_refused: false,
+        };
+        let list = Report::List(vec![], Catalog::missing_home());
+        let read = Action::Read(target());
+        for (action, report, outcome) in [
+            (&prompt, list, "unknown"),
+            (&prompt, Report::Expired, "unknown"),
+            (&prompt, Report::Status(malformed), "unknown"),
+            (&prompt, refusal, "unknown"),
+            (&Action::List, Report::Status(observation()), "failed"),
+            (&read, Report::Status(observation()), "failed"),
+        ] {
+            let wire = serde_json::to_vec(&report).expect("encode report");
+            let report: Report = serde_json::from_slice(&wire).expect("decode report");
+            let (row, error) = report.render(action, "desk", false);
+            assert!(error);
+            assert_eq!(row["code"], "invalid_response");
+            assert_eq!(row["outcome"], outcome);
+            assert_eq!(row["stage"], "unconfirmed");
+            assert!(row.get("acceptance").is_none());
+        }
+    }
 
     #[test]
     fn private_input_requires_eof_within_both_bounds() {
@@ -863,7 +978,7 @@ mod tests {
         let Some(Command::Call { machine, action }) = parse(&matches) else {
             panic!("start")
         };
-        assert_eq!(machine.as_deref(), Some("dm6"));
+        assert_eq!(machine, "dm6");
         let Action::Start(p) = serde_json::from_value(json!(action)).expect("target") else {
             panic!("start")
         };
@@ -1072,6 +1187,7 @@ type='rust'",
             offer: Some("offer".into()),
             submission: Some("current".into()),
             submission_agent: None,
+            transport: None,
             acceptance: Acceptance::Unknown,
             last_reply: Some("old".into()),
             reply_omitted: false,

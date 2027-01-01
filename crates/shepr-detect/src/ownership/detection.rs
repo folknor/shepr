@@ -1,39 +1,77 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct DatedDetection {
+    pub(super) verdict: Detection,
+    pub(super) observed_at: Instant,
+}
+
+/// Only owner changes can report an agent exit in production. Screens
+/// (including an unidentified screen) never release a process.
+#[derive(Clone, Copy)]
+pub(super) enum Observation {
+    Presence(Agent),
+    Screen(Option<Agent>, Detection),
+    Withdrawal,
+    Exit(Agent),
+}
+
+impl Observation {
+    pub(super) fn agent(self) -> Option<Agent> {
+        match self {
+            Self::Presence(agent) | Self::Exit(agent) => Some(agent),
+            Self::Screen(agent, _) => agent,
+            Self::Withdrawal => None,
+        }
+    }
+
+    pub(super) fn verdict(self) -> Detection {
+        match self {
+            Self::Presence(_) | Self::Withdrawal => Detection::Unknown,
+            Self::Screen(_, verdict) => verdict,
+            Self::Exit(_) => Detection::Idle { visible: false },
+        }
+    }
+}
+
 impl AgentOwnership {
     pub fn set_detected_agent_process_at(
         &mut self,
         agent: Agent,
         now: Instant,
     ) -> AgentOwnershipMutation {
-        self.set_detected_state_with_screen_signals_at(
-            Some(agent),
-            AgentState::Unknown,
-            false,
-            false,
-            now,
-        )
+        self.observe_at(Observation::Presence(agent), now)
     }
 
-    /// A detector observation. A process exit releases the agent at once; the
-    /// identity it removes stays available to a checkpoint for a pane death
-    /// right after it (see `CheckpointCandidate`).
-    pub fn set_detected_state_with_screen_signals_at(
+    pub fn observe_screen_at(
         &mut self,
         agent: Option<Agent>,
-        fallback_state: AgentState,
-        visible_blocker: bool,
-        process_exited: bool,
+        verdict: Detection,
         now: Instant,
     ) -> AgentOwnershipMutation {
-        self.transition_hook_event(HookEvent::Detection {
-            agent,
-            fallback_state,
-            visible_blocker,
-            process_exited,
-            now,
-        })
-        .unwrap_or_default()
+        self.observe_at(Observation::Screen(agent, verdict), now)
+    }
+
+    pub fn withdraw_detection_at(&mut self, now: Instant) -> AgentOwnershipMutation {
+        self.observe_at(Observation::Withdrawal, now)
+    }
+
+    pub(super) fn observe_at(
+        &mut self,
+        observation: Observation,
+        now: Instant,
+    ) -> AgentOwnershipMutation {
+        self.transition_hook_event(HookEvent::Detection { observation, now })
+            .unwrap_or_default()
+    }
+
+    /// Hook activation invalidates older screens. An earlier exit still
+    /// releases its process without moving the screen watermark backwards.
+    pub(super) fn set_fallback(&mut self, verdict: Detection, now: Instant) {
+        self.fallback = Some(DatedDetection {
+            verdict,
+            observed_at: self.fallback.map_or(now, |old| old.observed_at.max(now)),
+        });
     }
 
     /// A pane exit ends hook authority, but a pane whose exit `needs_checkpoint`

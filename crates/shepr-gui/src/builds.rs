@@ -128,7 +128,7 @@ impl Desktop {
             style,
             Icon::Close,
             "Hide builds",
-            &self.shortcut_label("builds"),
+            &self.shortcut_label(shepr_config::WindowKey::Builds),
             false,
         )
         .on_click(cx.listener(|d, _, _, cx| d.toggle_builds(cx)));

@@ -608,6 +608,15 @@ fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
         rejected.expect("relative path").reason,
         RemoteExecutableError::NotAbsolute
     );
+    let oversized = "x".repeat(MAX_REMOTE_EXECUTABLE_BYTES + 1);
+    let mut rejected = None;
+    assert!(
+        remote_executable_from_path_recording_rejection(&oversized, &mut rejected).is_none()
+    );
+    assert_eq!(
+        rejected.expect("oversized relative path").path,
+        format!("<{} bytes>", oversized.len())
+    );
     for path in [
         "/bin/shepr ",
         " /bin/shepr",
@@ -841,28 +850,49 @@ fn candidate_mismatch_class_excludes_other_remote_compatibility_errors() {
 
 #[test]
 fn candidate_order_prefers_path_and_deduplicates_known_locations() {
-    let path = RemoteExecutable::parse("/path/shepr").expect("path");
-    let cargo = RemoteExecutable::parse("/cargo/shepr").expect("cargo");
-    let local = RemoteExecutable::parse("/local/shepr").expect("local");
+    let mut host = FakeHost::new(
+        Some("/path/shepr"),
+        vec!["/cargo/shepr", "/path/shepr"],
+        "",
+    );
+    let mut progress = DiscoveryProgress::default();
+    progress.enumerate(&mut host).expect("searches");
     assert_eq!(
-        ordered_candidates(
-            Some(path.clone()),
-            vec![cargo.clone(), path.clone(), local.clone(), cargo.clone()]
-        ),
-        vec![path, cargo, local],
+        progress.candidates,
+        [executable("/path/shepr"), executable("/cargo/shepr")]
     );
 }
 
 #[test]
-fn candidates_stop_at_the_bound_the_operator_budgets_cover() {
-    let known = ["/a/shepr", "/b/shepr", "/c/shepr", "/d/shepr"]
-        .map(|path| RemoteExecutable::parse(path).expect("candidate"));
-    let candidates = ordered_candidates(None, known.to_vec());
-    assert_eq!(
-        candidates.len(),
-        usize::try_from(MAX_REMOTE_EXECUTABLE_CANDIDATES).expect("small bound")
+fn parsing_stops_after_the_known_locations_are_full() {
+    let mut stdout = "/first\n/first\n".to_owned();
+    for index in 0..10_000 {
+        stdout.push_str(&format!("/{index}\n"));
+    }
+    stdout.push_str("invalid\n");
+    let mut rejected = None;
+    let candidates =
+        remote_executables_from_path_discovery_with_rejected_candidate(&stdout, &mut rejected);
+    assert_eq!(candidates.len(), KNOWN_LOCATIONS.len());
+    assert_eq!(candidates[0], executable("/first"));
+    assert_eq!(candidates[1], executable("/0"));
+    assert!(rejected.is_none(), "no records examined after capacity");
+}
+
+#[test]
+fn operator_budget_covers_cached_probe_and_every_distinct_emission() {
+    let mut host = FakeHost::new(
+        Some("/path/shepr"),
+        vec!["/cargo/bin/shepr", "/home/.local/bin/shepr"],
+        "/home/.local/bin/shepr",
     );
-    assert_eq!(candidates, known[..candidates.len()].to_vec());
+    assert!(!host.matches(&executable("/cached/shepr")).expect("cached"));
+    let found = DiscoveryProgress::default().advance(&mut host).expect("last");
+    assert_eq!(found, executable("/home/.local/bin/shepr"));
+    assert_eq!(
+        host.calls.len(),
+        usize::try_from(crate::limits::SSH_OPERATOR_MAX_RESOLUTION_COMMANDS).expect("budget")
+    );
 }
 
 #[test]

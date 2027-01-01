@@ -3,6 +3,7 @@ use serde::Deserialize;
 
 use super::ClientConfig;
 mod window;
+pub use window::{IndexedAction, SpeechDestination, WindowBindings, WindowKey};
 use crate::limits::{
     FIRST_INDEXED_BINDING_KEY, LAST_INDEXED_BINDING_KEY, MAX_FUNCTION_KEY_NUMBER,
     MIN_FUNCTION_KEY_NUMBER,
@@ -13,8 +14,7 @@ use shepr_term::key::{CanonicalKey, KeyChord, TerminalKey, single_case_char};
 #[derive(Debug, Clone)]
 pub struct LiveKeybindConfig {
     pub prefix: KeyChord,
-    pub keybinds: Keybinds,
-    pub window: std::collections::BTreeMap<&'static str, ActionKeybinds>,
+    pub keybinds: std::sync::Arc<Keybinds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -285,13 +285,13 @@ crate::keybinding_rows! {
     indexed(field = $indexed_field)
     navigate(field = $navigate_field)
     => {
-        #[derive(Debug, Clone, Default)]
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
         pub struct NavigateKeybinds {
             $(pub $navigate_field: ActionKeybinds,)*
         }
 
         /// Parsed keybinds for Shepr actions.
-        #[derive(Debug, Clone, Default)]
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
         pub struct Keybinds {
             pub navigate: NavigateKeybinds,
             $(pub $action_field: ActionKeybinds,)*
@@ -482,8 +482,7 @@ impl ClientConfig {
         let live = match (diagnostics.is_empty(), prefix) {
             (true, Some(prefix)) => Some(LiveKeybindConfig {
                 prefix,
-                keybinds,
-                window: Default::default(),
+                keybinds: keybinds.into(),
             }),
             _ => None,
         };
@@ -522,46 +521,43 @@ fn parse_action_bindings(
     diagnostics: &mut Vec<ConfigDiagnostic>,
     source: BindingSource,
 ) -> ActionKeybinds {
-    let mut bindings = Vec::new();
-    for raw in config.values() {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            continue;
+    let bindings = config.values().into_iter()
+        .filter_map(|raw| parse_action_binding(field, raw, registry, diagnostics, source))
+        .collect();
+    ActionKeybinds { bindings }
+}
+
+fn parse_action_binding(
+    field: &str,
+    raw: &str,
+    registry: &mut BindingRegistry,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+    source: BindingSource,
+) -> Option<ResolvedBinding> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match parse_binding_string(raw) {
+        Some(ParsedBinding::Single(binding)) => {
+            if reject_binding(field, &binding, registry, diagnostics, source) {
+                return None;
+            }
+            registry.register(&binding, field, source);
+            Some(binding)
         }
-        let gesture = matches!(field, "window_keys.speech" | "window_keys.speech_master")
-            .then(|| match raw.to_ascii_lowercase().as_str() {
-                "alt" => Some(KeyModifiers::ALT),
-                "alt+shift" | "shift+alt" => Some(KeyModifiers::ALT | KeyModifiers::SHIFT),
-                _ => None,
-            })
-            .flatten()
-            .map(|m| {
-                ParsedBinding::Single(ResolvedBinding {
-                    trigger: BindingTrigger::Direct(KeyChord::new(KeyCode::Null, m)),
-                })
-            });
-        match gesture.or_else(|| parse_binding_string(raw)) {
-            Some(ParsedBinding::Single(binding)) => {
-                if reject_binding(field, &binding, registry, diagnostics, source) {
-                    continue;
-                }
-                registry.register(&binding, field, source);
-                bindings.push(binding);
-            }
-            Some(ParsedBinding::Range(_)) => {
-                let diag = ConfigDiagnostic::validation(
-                    ConfigKeyPath::from_dotted(field),
-                    format!("range keybinding is only valid for indexed actions: {raw:?}"),
-                );
-                diagnostics.push(diag);
-            }
-            None => {
-                let diag = invalid_keybinding_diagnostic(field, raw);
-                diagnostics.push(diag);
-            }
+        Some(ParsedBinding::Range(_)) => {
+            diagnostics.push(ConfigDiagnostic::validation(
+                ConfigKeyPath::from_dotted(field),
+                format!("range keybinding is only valid for indexed actions: {raw:?}"),
+            ));
+            None
+        }
+        None => {
+            diagnostics.push(invalid_keybinding_diagnostic(field, raw));
+            None
         }
     }
-    ActionKeybinds { bindings }
 }
 
 fn parse_navigate_bindings(
@@ -689,7 +685,12 @@ fn reject_navigate_binding(
     }
 
     if let Some(first_binding) = registry.conflict(binding) {
-        let diag = keybinding_conflict_diagnostic(binding, field, first_binding, source);
+        let diag = keybinding_conflict_diagnostic(
+            &binding.trigger.to_string(),
+            field,
+            first_binding,
+            source,
+        );
         diagnostics.push(diag);
         return true;
     }
@@ -740,7 +741,12 @@ fn reject_binding(
     }
 
     if let Some(first_binding) = registry.conflict(binding) {
-        let diag = keybinding_conflict_diagnostic(binding, field, first_binding, source);
+        let diag = keybinding_conflict_diagnostic(
+            &binding.trigger.to_string(),
+            field,
+            first_binding,
+            source,
+        );
         diagnostics.push(diag);
         return true;
     }
@@ -768,7 +774,7 @@ fn reject_binding(
 }
 
 fn keybinding_conflict_diagnostic(
-    binding: &ResolvedBinding,
+    label: &str,
     field: &str,
     first_binding: &RegisteredBinding,
     source: BindingSource,
@@ -779,22 +785,17 @@ fn keybinding_conflict_diagnostic(
             ConfigKeyPath::from_dotted(field),
             related_keys,
             format!(
-                "keybinding conflict: default value {:?} conflicts with a configured binding; set this key explicitly to replace or clear its default",
-                binding.trigger.to_string()
+                "keybinding conflict: default value {label:?} conflicts with a configured binding; set this key explicitly to replace or clear its default"
             ),
         )
     } else {
         let reason = if first_binding.key.is_none() {
             format!(
-                "keybinding conflict: {:?} is assigned to reserved {}",
-                binding.trigger.to_string(),
+                "keybinding conflict: {label:?} is assigned to reserved {}",
                 first_binding.field
             )
         } else {
-            format!(
-                "keybinding conflict: {:?} is assigned to another binding",
-                binding.trigger.to_string()
-            )
+            format!("keybinding conflict: {label:?} is assigned to another binding")
         };
         ConfigDiagnostic::validation_related(
             ConfigKeyPath::from_dotted(field),
@@ -1070,7 +1071,7 @@ mod tests {
 
     fn parse_keybinds(config: &ClientConfig, configured: &[&str]) -> Option<Keybinds> {
         let validation = config.compute_keybind_validation(|field| configured.contains(&field));
-        validation.live.map(|live| live.keybinds)
+        validation.live.map(|live| std::sync::Arc::unwrap_or_clone(live.keybinds))
     }
 
     fn diagnostics_and_keybinds(
@@ -1084,7 +1085,7 @@ mod tests {
                 .into_iter()
                 .map(|diagnostic| diagnostic.to_string())
                 .collect(),
-            validation.live.map(|live| live.keybinds),
+            validation.live.map(|live| std::sync::Arc::unwrap_or_clone(live.keybinds)),
         )
     }
 

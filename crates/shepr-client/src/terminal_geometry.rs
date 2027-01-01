@@ -7,7 +7,7 @@ use tracing::debug;
 use crate::events::ClientLoopEvent;
 use crate::input::ProbeAvailability;
 use crate::limits::{DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, TERMINAL_RESIZE_POLL_INTERVAL};
-use crate::terminal_output::{HostWriteAction, HostWritePurpose, host_write_failure_action};
+use crate::terminal_output::optional_probe;
 
 /// Average cell size derived from a terminal ioctl pixel extent.
 ///
@@ -118,26 +118,6 @@ pub(super) fn bounded_cell_geometry(geometry: TerminalGeometry) -> TerminalGeome
     geometry.with_grid(grid.grid())
 }
 
-/// The exact geometry one window-size ioctl reading gives, when it carries a pixel extent and
-/// a non-empty grid.
-fn ioctl_host_geometry(size: &crossterm::terminal::WindowSize) -> Option<HostGeometrySnapshot> {
-    let width_px = u32::from(size.width);
-    let height_px = u32::from(size.height);
-    let report = ioctl_cell_size(size.columns, size.rows, width_px, height_px)?;
-    let grid = GridSize::new(size.columns, size.rows)?;
-    let geometry = TerminalGeometry::new(grid, HostCell::from_report(report, true));
-    let pixel_extent = shepr_termio::input::mouse::HostPixelExtent::new(
-        size.columns,
-        size.rows,
-        width_px,
-        height_px,
-    );
-    Some(HostGeometrySnapshot {
-        geometry,
-        pixel_extent,
-    })
-}
-
 fn current_host_geometry(
     reported_cell_size: &AtomicCellSize,
     last_cell_size: Option<CellReport>,
@@ -145,24 +125,41 @@ fn current_host_geometry(
     current_host_geometry_with(
         reported_cell_size,
         last_cell_size,
-        || crossterm::terminal::window_size().ok(),
-        shepr_platform::terminal_grid_size,
+        crossterm::terminal::window_size,
     )
 }
 
-/// `current_host_geometry` over its two host probes: the window-size ioctl, and the grid
-/// query used when the ioctl gives no exact geometry. Without an exact geometry the cell is
-/// the host's reported cell size, else `last_cell_size`, else the default, never exact.
+/// Take grid and extent from one successful ioctl. Retry an interrupted call once.
+/// Other errors and invalid grids reach the caller intact. Missing pixels alone
+/// are normal, even if a previous observation had an exact extent.
 fn current_host_geometry_with(
     reported_cell_size: &AtomicCellSize,
     last_cell_size: Option<CellReport>,
-    window_size: impl FnOnce() -> Option<crossterm::terminal::WindowSize>,
-    terminal_grid_size: impl FnOnce() -> io::Result<GridSize>,
+    mut window_size: impl FnMut() -> io::Result<crossterm::terminal::WindowSize>,
 ) -> io::Result<HostGeometrySnapshot> {
-    if let Some(snapshot) = window_size().and_then(|size| ioctl_host_geometry(&size)) {
-        return Ok(snapshot);
+    let size = match window_size() {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => window_size()?,
+        result => result?,
+    };
+    let grid = GridSize::new(size.columns, size.rows).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "terminal reported a zero-sized grid",
+        )
+    })?;
+    let width = u32::from(size.width);
+    let height = u32::from(size.height);
+    if let Some(report) = ioctl_cell_size(size.columns, size.rows, width, height) {
+        return Ok(HostGeometrySnapshot {
+            geometry: TerminalGeometry::new(grid, HostCell::from_report(report, true)),
+            pixel_extent: shepr_termio::input::mouse::HostPixelExtent::new(
+                size.columns,
+                size.rows,
+                width,
+                height,
+            ),
+        });
     }
-    let grid = terminal_grid_size()?;
     let cell = reported_cell_size.load().or(last_cell_size);
     let host_cell = cell.map_or_else(
         || HostCell::from_host(DEFAULT_CELL_WIDTH_PX, DEFAULT_CELL_HEIGHT_PX, false),
@@ -247,29 +244,11 @@ pub(super) fn resize_poll_loop(
     }
 }
 
-/// Asks the host terminal for its color scheme. A query that fails to go out
-/// gets no reply, so the failure is logged here: without it the client just
-/// keeps its default appearance with nothing saying why.
-/// Returns whether the query was written. On focus changes, the blocking
-/// reader has already opened its bounded one-flush reply window before the
-/// client loop sends this query, so this wrapper cannot close it on failure.
-pub(super) fn query_host_terminal_appearance(writer: &mut impl io::Write) -> io::Result<bool> {
-    match write_host_terminal_appearance_query(writer) {
-        Ok(()) => Ok(true),
-        Err(error) => {
-            if host_write_failure_action(HostWritePurpose::Probe, error.kind())
-                == HostWriteAction::Fatal
-            {
-                return Err(error);
-            }
-            shepr_platform::structured_log!(
-                WARN, event = host_terminal.scheme_query, outcome = Error,
-                error = %error,
-                "failed to send host terminal color scheme query; keeping default appearance"
-            );
-            Ok(false)
-        }
-    }
+/// Scheme reports are already enabled by setup. The framer has a dedicated
+/// appearance hold only on focus. Arming the palette wait for a startup CSI
+/// would incorrectly leave a budget for hundreds of unrelated OSC replies.
+pub(super) fn query_host_terminal_appearance(writer: &mut impl io::Write) {
+    optional_probe("appearance", write_host_terminal_appearance_query(writer));
 }
 
 pub(super) fn write_host_terminal_appearance_query(mut writer: impl io::Write) -> io::Result<()> {
@@ -278,28 +257,8 @@ pub(super) fn write_host_terminal_appearance_query(mut writer: impl io::Write) -
     writer.flush()
 }
 
-/// Asks the host terminal for its palette. Logged on failure for the same
-/// reason as [`query_host_terminal_appearance`]. Startup uses the result to
-/// arm reply tracking only after this large query was written successfully.
-pub(super) fn query_host_terminal_theme(
-    writer: &mut impl io::Write,
-) -> io::Result<ProbeAvailability> {
-    match write_host_terminal_theme_query(writer) {
-        Ok(()) => Ok(ProbeAvailability::Armed),
-        Err(error) => {
-            if host_write_failure_action(HostWritePurpose::Probe, error.kind())
-                == HostWriteAction::Fatal
-            {
-                return Err(error);
-            }
-            shepr_platform::structured_log!(
-                WARN, event = host_terminal.theme_query, outcome = Error,
-                error = %error,
-                "failed to send host terminal theme query; keeping default theme"
-            );
-            Ok(ProbeAvailability::NotArmed)
-        }
-    }
+pub(super) fn query_host_terminal_theme(writer: &mut impl io::Write) -> ProbeAvailability {
+    optional_probe("palette", write_host_terminal_theme_query(writer))
 }
 
 pub(super) fn write_host_terminal_theme_query(mut writer: impl io::Write) -> io::Result<()> {
@@ -308,30 +267,8 @@ pub(super) fn write_host_terminal_theme_query(mut writer: impl io::Write) -> io:
     writer.flush()
 }
 
-/// Asks the host terminal for its cell size in pixels. Without a reply the
-/// client falls back to the last or the default cell size, which degrades
-/// pixel mouse and resize reporting to a guess, so a query that never went out
-/// is logged. Startup uses the result to arm reply tracking only after the
-/// query was written successfully.
-pub(super) fn query_host_cell_size(writer: &mut impl io::Write) -> io::Result<ProbeAvailability> {
-    match write_host_cell_size_query(writer) {
-        Ok(()) => Ok(ProbeAvailability::Armed),
-        Err(error) => {
-            if host_write_failure_action(HostWritePurpose::Probe, error.kind())
-                == HostWriteAction::Fatal
-            {
-                return Err(error);
-            }
-            shepr_platform::structured_log!(
-                WARN, event = host_terminal.cell_query, outcome = Error,
-                error = %error,
-                default_width_px = DEFAULT_CELL_WIDTH_PX,
-                default_height_px = DEFAULT_CELL_HEIGHT_PX,
-                "failed to send host cell size query; pixel geometry falls back to a guessed cell size"
-            );
-            Ok(ProbeAvailability::NotArmed)
-        }
-    }
+pub(super) fn query_host_cell_size(writer: &mut impl io::Write) -> ProbeAvailability {
+    optional_probe("cell size", write_host_cell_size_query(writer))
 }
 
 pub(super) fn write_host_cell_size_query(mut writer: impl io::Write) -> io::Result<()> {
@@ -377,19 +314,15 @@ mod tests {
         }
     }
 
-    fn grid_80x24() -> io::Result<GridSize> {
-        Ok(GridSize::clamped(80, 24))
-    }
-
-    /// The geometry `current_host_geometry` derives when the ioctl gives no exact geometry
-    /// and the grid query reports 80x24.
     fn fallback_geometry(
         reported_cell_size: &AtomicCellSize,
         last_cell_size: Option<CellReport>,
     ) -> TerminalGeometry {
-        current_host_geometry_with(reported_cell_size, last_cell_size, || None, grid_80x24)
-            .expect("the grid query answered")
-            .geometry
+        current_host_geometry_with(reported_cell_size, last_cell_size, || {
+            Ok(window(80, 24, 0, 0))
+        })
+        .expect("the window size included a grid")
+        .geometry
     }
 
     #[test]
@@ -434,21 +367,46 @@ mod tests {
     #[test]
     fn unavailable_terminal_grid_is_not_fabricated() {
         let reported_cell_size = AtomicCellSize::new();
-        let err = current_host_geometry_with(
-            &reported_cell_size,
-            None,
-            || None,
-            || {
-                Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "terminal is gone",
-                ))
-            },
-        )
+        let err = current_host_geometry_with(&reported_cell_size, None, || {
+            Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "terminal is gone",
+            ))
+        })
         .err()
         .expect("an unavailable terminal must not produce fallback geometry");
 
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn only_interruption_gets_a_second_read() {
+        let reports = AtomicCellSize::new();
+        let mut readings = [
+            Ok(window(80, 24, 0, 0)),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(window(90, 30, 900, 600)),
+        ]
+        .into_iter();
+        let mut read = || readings.next().expect("unexpected extra read");
+        let first = current_host_geometry_with(&reports, None, &mut read).expect("grid");
+        assert_eq!(first.geometry.cols(), 80);
+        assert!(first.pixel_extent.is_none());
+        let second = current_host_geometry_with(&reports, None, &mut read).expect("retry");
+        assert_eq!(second.geometry.cols(), 90);
+        assert!(second.pixel_extent.is_some());
+
+        for (cols, rows) in [(0, 24), (80, 0)] {
+            let mut calls = 0;
+            let error = current_host_geometry_with(&reports, None, || {
+                calls += 1;
+                Ok(window(cols, rows, 800, 480))
+            })
+            .err()
+            .expect("invalid grid");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]
@@ -458,8 +416,7 @@ mod tests {
         let snapshot = current_host_geometry_with(
             &reported_cell_size,
             CellReport::new(9, 18),
-            || Some(window(80, 24, 0, 0)),
-            grid_80x24,
+            || Ok(window(80, 24, 0, 0)),
         )
         .expect("grid geometry remains valid without pixel dimensions");
 
@@ -477,8 +434,7 @@ mod tests {
         let snapshot = current_host_geometry_with(
             &reported_cell_size,
             CellReport::new(12, 24),
-            || Some(window(80, 24, 800, 480)),
-            || panic!("an exact ioctl geometry needs no grid query"),
+            || Ok(window(80, 24, 800, 480)),
         )
         .expect("exact geometry");
 
@@ -524,6 +480,30 @@ mod tests {
             )
         );
         assert!(!geometry.cell().is_exact());
+    }
+
+    #[test]
+    fn optional_queries_can_fail_independently() {
+        use ProbeAvailability::{Armed, NotArmed};
+
+        // An empty slice refuses the write. The sink accepts it.
+        for palette in [NotArmed, Armed] {
+            for appearance in [NotArmed, Armed] {
+                for cell in [NotArmed, Armed] {
+                    let output = |availability| -> Box<dyn io::Write> {
+                        if availability == Armed {
+                            Box::new(io::sink())
+                        } else {
+                            Box::new(io::Cursor::new([0_u8; 0]))
+                        }
+                    };
+                    let sent = query_host_terminal_theme(&mut output(palette));
+                    query_host_terminal_appearance(&mut output(appearance));
+                    assert!(sent == palette);
+                    assert!(query_host_cell_size(&mut output(cell)) == cell);
+                }
+            }
+        }
     }
 
     #[test]

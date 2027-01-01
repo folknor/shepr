@@ -10,12 +10,37 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use shepr_api::schema::master::Action;
 use shepr_protocol::AgentStatus;
 
-pub(super) fn local_time(seconds: u64) -> Option<jiff::ZonedDateTime> {
-    Some(
-        jiff::Timestamp::from_second(seconds.try_into().ok()?)
-            .ok()?
-            .to_zoned_datetime(jiff::tz::TimeZone::system()),
-    )
+/// Snapshot the window's zone once so earlier pages and live rows agree
+/// even if the machine changes zones while the window is open.
+#[derive(Clone)]
+pub(super) struct DisplayZone(jiff::tz::TimeZone);
+
+impl Default for DisplayZone {
+    fn default() -> Self {
+        Self(jiff::tz::TimeZone::system())
+    }
+}
+
+impl DisplayZone {
+    fn at(&self, seconds: u64) -> Option<jiff::ZonedDateTime> {
+        let instant = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
+        Some(instant.to_zoned_datetime(self.0.clone()))
+    }
+
+    pub(super) fn full(&self, seconds: u64) -> String {
+        self.format(seconds, "%Y-%m-%d %H:%M:%S %:z")
+    }
+
+    fn short(&self, seconds: u64) -> String {
+        self.format(seconds, "%H:%M %:z")
+    }
+
+    fn format(&self, seconds: u64, pattern: &str) -> String {
+        self.at(seconds).map_or_else(
+            || format!("Unix seconds {seconds}"),
+            |time| time.strftime(pattern).to_string(),
+        )
+    }
 }
 
 fn status(state: State) -> AgentStatus {
@@ -363,10 +388,7 @@ impl Desktop {
         if let Some(event) = t.event(i) {
             let body = match event {
                 Event::NewSession | Event::Recovered => {
-                    let time = t
-                        .time(i)
-                        .and_then(local_time)
-                        .map_or_else(String::new, |t| t.strftime("%H:%M").to_string());
+                    let time = t.time(i).map(|s| t.zone.short(s)).unwrap_or_default();
                     let label = if matches!(event, Event::Recovered) {
                         "Claude could not resume. Starting a new session with a short recap."
                     } else {
@@ -432,9 +454,8 @@ impl Desktop {
                 .items_center()
                 .gap_2()
                 .when(matches!(event, Event::Owner { .. }), Div::justify_end);
-            if let Some(time) = t.time(i).and_then(local_time) {
-                let short = time.strftime("%H:%M").to_string();
-                let full = time.strftime("%Y-%m-%d %H:%M:%S %:z").to_string();
+            if let Some(seconds) = t.time(i) {
+                let zone = t.zone.clone();
                 footer = footer.child(
                     muted(style)
                         .id(("time", i))
@@ -443,8 +464,10 @@ impl Desktop {
                         .when(latest.map(|n| t.end - t.events.len() + n) != Some(i), |d| {
                             d.opacity(0.).group_hover("message", |s| s.opacity(1.))
                         })
-                        .tooltip(move |_, cx| cx.new(|_| crate::sidebar::Hint(full.clone())).into())
-                        .child(short),
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| crate::sidebar::Hint(zone.full(seconds))).into()
+                        })
+                        .child(t.zone.short(seconds)),
                 );
             }
             if matches!(event, Event::Answer { .. })
@@ -798,5 +821,22 @@ fn private_tail(id: &str, revision: usize) -> String {
             }
         }
         None => "Private output unavailable.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DisplayZone;
+
+    #[test]
+    fn repeated_hour_and_unrepresentable_epoch() {
+        let zone = DisplayZone(
+            jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("test zone"),
+        );
+        assert_eq!(zone.full(1_730_611_800), "2024-11-03 01:30:00 -04:00");
+        assert_eq!(zone.full(1_730_615_400), "2024-11-03 01:30:00 -05:00");
+        assert_eq!(zone.short(1_730_611_800), "01:30 -04:00");
+        assert_eq!(zone.short(1_730_615_400), "01:30 -05:00");
+        assert_eq!(zone.full(u64::MAX), format!("Unix seconds {}", u64::MAX));
     }
 }

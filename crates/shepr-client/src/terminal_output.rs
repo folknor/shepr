@@ -1,5 +1,6 @@
 use crate::clipboard_forwarding::ClipboardWriteWorker;
 use crate::errors::LoopExit;
+use crate::input::ProbeAvailability;
 use crate::limits::{
     REFUSED_OUTPUT_RETRY_GROWTH, REFUSED_OUTPUT_RETRY_MAX, REFUSED_OUTPUT_RETRY_MIN,
 };
@@ -8,6 +9,7 @@ use crate::state::{ClientState, PresentationDirty};
 use crate::{endpoint, shell, terminal_setup};
 use shepr_termio::blit as render_ansi;
 use std::io;
+use std::time::Instant;
 
 /// State tracking for the thin client.
 ///
@@ -27,19 +29,14 @@ pub(super) struct Terminal {
     pub(super) settings: ClientSettings,
     /// Frame and pane surface patch writes, which repeat on every presented frame.
     pub(super) frame_write_failure: HostWriteFailure,
-    /// A transient mode write is retried after the next client event.
-    pub(super) mode_write_failure: HostWriteFailure,
-    pub(super) retry_host_modes: bool,
+    pub(super) mouse_write: ModeWrite,
+    pub(super) keyboard_write: ModeWrite,
     /// When the client next repaints after the host refused a frame or patch.
     pub(super) refused_output_retry: RefusedOutputRetry,
 }
 
-/// The repaint a refused frame or patch owes. A refused write leaves the
-/// presentation clean (its change was taken and not shown), so without a
-/// deadline of its own nothing would draw it until an unrelated event
-/// arrived. The wait doubles while the host keeps refusing, so a host that
-/// stays broken is not rewritten on every loop turn, and resets once a
-/// frame reaches it.
+/// Independent deadlines for frames, mouse and keyboard. Each refusal doubles
+/// that output's wait up to the cap. New requests coalesce until its deadline.
 #[derive(Debug)]
 pub(super) struct RefusedOutputRetry {
     due: Option<std::time::Instant>,
@@ -77,9 +74,16 @@ impl RefusedOutputRetry {
 }
 
 impl ClientState {
-    /// When the repaint a refused frame or patch owes is due, if one is.
+    /// Wake even if the host failure was the last event.
     pub(super) fn refused_output_retry_deadline(&self) -> Option<std::time::Instant> {
-        self.host.refused_output_retry.due
+        [
+            self.host.refused_output_retry.due,
+            self.host.mouse_write.retry.due,
+            self.host.keyboard_write.retry.due,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Repaints in full if the retry a refused frame or patch armed is due:
@@ -97,30 +101,6 @@ impl ClientState {
     fn note_refused_output(&mut self) {
         self.request_repaint();
         self.host.refused_output_retry.arm(self.shell.now);
-    }
-
-    pub(super) fn record_host_mode_write(
-        &mut self,
-        operation: &'static str,
-        result: io::Result<()>,
-    ) -> Result<(), LoopExit> {
-        let action = self.host.mode_write_failure.observe(
-            HostWritePurpose::TerminalMode,
-            operation,
-            &result,
-            None,
-        );
-        let Err(error) = result else {
-            return Ok(());
-        };
-        match action {
-            HostWriteAction::Fatal => Err(LoopExit::HostTerminal(error)),
-            HostWriteAction::Retry => {
-                self.host.retry_host_modes = true;
-                Ok(())
-            }
-            HostWriteAction::Succeeded | HostWriteAction::Continue => Ok(()),
-        }
     }
 
     pub(super) fn present_surface_patch(
@@ -167,6 +147,10 @@ impl ClientState {
     /// Presents the accumulated change once after a client turn. Pane work dominates chrome,
     /// and a full composition dominates a queued patch when both happened in the same turn.
     pub(super) fn present_pending(&mut self) {
+        // The timer consumes the deadline and promotes any patch to a full repaint.
+        if self.host.refused_output_retry.due.is_some() {
+            return;
+        }
         match self.take_presentation_dirty() {
             PresentationDirty::Clean => {}
             PresentationDirty::Chrome => {
@@ -191,7 +175,6 @@ impl ClientState {
                         }
                         Err(error) => {
                             self.host.frame_write_failure.observe(
-                                HostWritePurpose::Frame,
                                 "pane surface patch",
                                 &Err(error),
                                 Some(&context),
@@ -221,13 +204,10 @@ impl ClientState {
         let context = written
             .is_err()
             .then(|| self.shell.presentation_log_context());
-        if self.host.frame_write_failure.observe(
-            HostWritePurpose::Frame,
-            "client frame",
-            &written,
-            context.as_ref(),
-        ) != HostWriteAction::Succeeded
-        {
+        self.host
+            .frame_write_failure
+            .observe("client frame", &written, context.as_ref());
+        if written.is_err() {
             self.note_refused_output();
             return false;
         }
@@ -251,46 +231,92 @@ pub(super) struct HostWriteFailure {
     failing: Option<io::ErrorKind>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HostWritePurpose {
-    TerminalMode,
-    Frame,
-    Probe,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HostWriteAction {
-    Succeeded,
-    Retry,
-    Continue,
-    Fatal,
-}
-
-/// The client can retry stateful input modes because their desired state is retained. A
-/// permanent mode failure ends the session because the host may now interpret keys or mouse
-/// reports differently from the client. Frames retain a repaint request; probe writes have
-/// a fallback, so those failures leave the client running.
-/// A failed clipboard copy is only logged at its call site and never reaches this policy.
-pub(super) fn host_write_failure_action(
-    purpose: HostWritePurpose,
-    error: io::ErrorKind,
-) -> HostWriteAction {
-    if matches!(
-        error,
-        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ) {
-        return if purpose == HostWritePurpose::TerminalMode {
-            HostWriteAction::Retry
-        } else {
-            HostWriteAction::Continue
-        };
+/// A probe has a fallback. Only a completed query can arm a startup reply wait.
+pub(super) fn optional_probe<T>(probe: &'static str, result: io::Result<T>) -> ProbeAvailability {
+    match result {
+        Ok(_) => ProbeAvailability::Armed,
+        Err(error) => {
+            shepr_platform::structured_log!(
+                WARN, event = host_terminal.probe, outcome = Error,
+                probe, %error, "optional host terminal probe failed"
+            );
+            ProbeAvailability::NotArmed
+        }
     }
-    if purpose == HostWritePurpose::TerminalMode {
-        // A permanent failure while changing input modes leaves host key and mouse
-        // interpretation uncertain; cosmetic and repaintable output can be retried locally.
-        HostWriteAction::Fatal
-    } else {
-        HostWriteAction::Continue
+}
+
+#[derive(Default)]
+pub(super) struct ModeWrite {
+    failure: HostWriteFailure,
+    retry: RefusedOutputRetry,
+}
+
+/// Keyboard accounting can complete by flushing a previous push, or do
+/// nothing when a request reversed. Only actual I/O can establish recovery.
+pub(super) struct ModeWriter<'a> {
+    output: &'a mut (dyn io::Write + Send),
+    attempted: bool,
+}
+
+impl io::Write for ModeWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.attempted = true;
+        self.output.write(bytes)
+    }
+
+    fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+        self.attempted = true;
+        self.output.write_fmt(args)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.attempted = true;
+        self.output.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.attempted = true;
+        self.output.flush()
+    }
+}
+
+impl ModeWrite {
+    pub(super) fn due(&self, now: Instant) -> bool {
+        self.retry.due.is_some_and(|due| due <= now)
+    }
+
+    pub(super) fn request_refresh(&mut self, now: Instant) {
+        self.retry.due.get_or_insert(now);
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        now: Instant,
+        label: &'static str,
+        output: &mut (dyn io::Write + Send),
+        apply: impl FnOnce(&mut ModeWriter<'_>, bool) -> io::Result<()>,
+    ) -> Result<(), LoopExit> {
+        if self.retry.due.is_some_and(|due| now < due) {
+            return Ok(());
+        }
+        let mut writer = ModeWriter {
+            output,
+            attempted: false,
+        };
+        let result = apply(&mut writer, self.retry.take_due(now));
+        if writer.attempted || result.is_err() {
+            self.failure.observe(label, &result, None);
+        }
+        match result {
+            Ok(()) => self.retry.clear(),
+            Err(error) => match error.kind() {
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                    self.retry.arm(now);
+                }
+                _ => return Err(LoopExit::HostTerminal(error)),
+            },
+        }
+        Ok(())
     }
 }
 
@@ -306,15 +332,12 @@ impl std::fmt::Display for EndpointLogValue<'_> {
 }
 
 impl HostWriteFailure {
-    /// Records one write and applies the shared failure policy for its purpose.
-    pub(super) fn observe(
+    fn observe(
         &mut self,
-        purpose: HostWritePurpose,
-        // This label identifies the concrete write site; HostWritePurpose carries the policy.
         write: &'static str,
         result: &io::Result<()>,
         context: Option<&shell::ClientPresentationLogContext>,
-    ) -> HostWriteAction {
+    ) {
         match result {
             Ok(()) => {
                 if let Some(kind) = self.failing.take() {
@@ -325,7 +348,6 @@ impl HostWriteFailure {
                         "host terminal write recovered"
                     );
                 }
-                HostWriteAction::Succeeded
             }
             Err(error) => {
                 if self.failing != Some(error.kind()) {
@@ -343,7 +365,6 @@ impl HostWriteFailure {
                     );
                     self.failing = Some(error.kind());
                 }
-                host_write_failure_action(purpose, error.kind())
             }
         }
     }
@@ -375,8 +396,8 @@ impl ClientState {
                 host_modes: terminal_setup::HostModes::new(false),
                 settings: ClientSettings::from_config(&config),
                 frame_write_failure: HostWriteFailure::default(),
-                mode_write_failure: HostWriteFailure::default(),
-                retry_host_modes: false,
+                mouse_write: Default::default(),
+                keyboard_write: Default::default(),
                 refused_output_retry: RefusedOutputRetry::default(),
             },
         }
@@ -430,11 +451,13 @@ mod tests {
     }
 
     /// A host terminal that refuses every write.
-    struct BrokenHost;
+    #[derive(Clone, Default)]
+    struct BrokenHost(Arc<std::sync::atomic::AtomicUsize>);
 
     impl io::Write for BrokenHost {
         fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
-            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -469,8 +492,48 @@ mod tests {
     }
 
     #[test]
+    fn mode_failures_wait_independently_and_no_op_does_not_report_recovery() {
+        use crate::host::{Host, HostEffect};
+        use std::sync::atomic::Ordering;
+
+        let host = BrokenHost::default();
+        let mut state = ClientState::test_new_with_writer(host.clone());
+        let now = state.shell.now;
+        state.host.mouse_write.request_refresh(now);
+        state.after_event().expect("transient mouse failure");
+        let due = now + REFUSED_OUTPUT_RETRY_MIN;
+        assert_eq!(state.retry_deadline(), Some(due));
+        let blocked = Some(io::ErrorKind::WouldBlock);
+        state.effect(HostEffect::Keyboard(false)).expect("no-op");
+        assert_eq!(state.host.mouse_write.failure.failing, blocked);
+        assert_eq!(state.host.keyboard_write.failure.failing, None);
+        state.effect(HostEffect::Keyboard(true)).expect("blocked");
+        state.effect(HostEffect::Keyboard(false)).expect("reversed");
+        state.host.mouse_write.request_refresh(now);
+        state.after_event().expect("same turn");
+        assert_eq!(host.0.load(Ordering::Relaxed), 2);
+
+        state.shell.now = due;
+        state.after_event().expect("mouse fails, keyboard no-op");
+        assert_eq!(host.0.load(Ordering::Relaxed), 3);
+        assert_eq!(state.host.mouse_write.failure.failing, blocked);
+        assert_eq!(state.host.keyboard_write.failure.failing, blocked);
+        assert!(state.host.keyboard_write.retry.due.is_none());
+
+        state.host.output_writer = Box::new(io::sink());
+        state.effect(HostEffect::Keyboard(true)).expect("push");
+        assert_eq!(state.host.keyboard_write.failure.failing, None);
+        assert_eq!(state.host.mouse_write.failure.failing, blocked);
+        state.shell.now = state.retry_deadline().expect("mouse retry");
+        state.after_event().expect("reassert");
+        assert_eq!(state.host.mouse_write.failure.failing, None);
+        assert_eq!(state.retry_deadline(), None);
+    }
+
+    #[test]
     fn a_frame_the_host_refused_starts_no_notice_lifetime() {
-        let mut state = ClientState::test_new_with_writer(BrokenHost);
+        let host = BrokenHost::default();
+        let mut state = ClientState::test_new_with_writer(host.clone());
         state.present_notice(&shell::EndpointNotice::new(
             endpoint::ClientEndpointId::Local,
             shell::EndpointNoticeKind::NotReady,
@@ -486,9 +549,20 @@ mod tests {
             "the notice was never on screen, so its lifetime has not started"
         );
 
-        state.host.output_writer = Box::new(io::sink());
-        state.mark_chrome_dirty();
-        state.present_pending();
+        for expected in 1..=3 {
+            let due = state.refused_output_retry_deadline().expect("frame retry");
+            for _ in 0..10 {
+                state.mark_chrome_dirty();
+                state.present_pending();
+            }
+            assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), expected);
+            state.shell.now = due;
+            state.retry_refused_output(due);
+            if expected == 3 {
+                state.host.output_writer = Box::new(io::sink());
+            }
+            state.present_pending();
+        }
         assert!(!state.repaint_pending);
         assert!(
             state.shell.next_timer_deadline().is_some(),

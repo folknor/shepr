@@ -3,6 +3,15 @@ import {fleet} from './fleet.js?__BUILD__';
 import {microphone} from './audio.js?__BUILD__';
 
 const $ = id => document.getElementById(id);
+const host = $('status').dataset.host;
+function failureMessage(msg) {
+  switch (msg.type) {
+    case 'busy': return 'Master busy. Request not sent.';
+    case 'invalid': return 'Invalid request.';
+    case 'offline': return 'Master unavailable on ' + host + '. Check the server and build.';
+    case 'error': return msg.error;
+  }
+}
 let orderBytes = 0, orderWarning = ''; // the service owns the limit and its wording
 const history = $('history'), events = $('events'), draft = $('draft');
 let socket, timer, reading, pending, summary, first = 0, end = 0, online = false;
@@ -97,19 +106,15 @@ function node(tag, text) {
   return n;
 }
 function entry(event, time, revision) {
-  const {kind, output} = event;
+  const {kind, report} = event;
   const action = kind === 'running' || kind === 'approval';
   const card = document.createElement('article');
   card.className = kind;
-  const titles = {owner:'You', answer:'Master', approval:'Approval required', held:'Waiting for session choice',
-    running:'Attempt', report:'Result', new_session:'New session', continued:'Session continued', denied:'Denied',
-    advisory:'Notice', notice:'Notice', deploy_result:'Deploy', fault:'Error', recovered:'Recovered', compacted:'Conversation compacted'};
   const when = time ? new Date(time*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
-  card.append(node('small', [titles[kind] || kind, when].filter(Boolean).join('  /  ')));
-  if (action || output != null) {
-    const title = action ? event.description
-      : [output.machine, output.pane_id, output.outcome || output.error || 'View report'].filter(Boolean).join(' / ');
-    const detail = node('pre', action ? event.task : JSON.stringify(output, null, 2));
+  card.append(node('small', [event.title, when].filter(Boolean).join('  /  ')));
+  if (action || report) {
+    const title = action ? event.description : report.summary;
+    const detail = node('pre', action ? event.task : report.detail);
     if (kind === 'approval') {
       card.append(node('b',title));
       if (event.task != null) card.append(detail);
@@ -130,7 +135,7 @@ function entry(event, time, revision) {
     } else {
       const details = document.createElement('details');
       details.append(node('summary', title),detail);
-      if (output?.submission) card.append(node('div', 'Submission ' + output.submission));
+      if (report?.submission) card.append(node('div', 'Submission ' + report.submission));
       card.append(action && event.task == null ? node('b',title) : details);
     }
   } else if (event.document) card.append(render(event.document, true));
@@ -203,7 +208,7 @@ function update(msg) {
   summary = msg.conversation;
   held = msg.held;
   expired = msg.expired;
-  if ($('status').dataset.state === 'offline') warn('');
+  $('connection').hidden = true;
   online = true;
   for (const [i,event] of msg.events.entries()) {
     if ((event.kind === 'owner' && end !== follow?.index) ||
@@ -217,7 +222,7 @@ function update(msg) {
   $('welcome').hidden = end > 0;
   $('stream').hidden = !msg.draft;
   if (msg.draft) $('stream').replaceChildren(render(msg.draft));
-  $('status').textContent = 'speilegg / ' + ({idle:'Idle',working:'Working',blocked:'Blocked'})[summary.state];
+  $('status').textContent = host + ' / ' + ({idle:'Idle',working:'Working',blocked:'Blocked'})[summary.state];
   $('status').dataset.state = summary.state;
   document.title = summary.state === 'blocked' ? 'Approval required | shepr' : 'shepr';
   if (tail && visible() && (!proposal || msg.events.length)) {
@@ -291,13 +296,14 @@ function receive(msg) {
       events.prepend(...msg.page.events.map((event,i) => entry(event,msg.page.times[i],first+i+1)));
       history.scrollTop += history.scrollHeight - height;
     } else if (msg.type !== 'retry') {
-      unavailable(msg.error || 'Master read failed.');
+      unavailable(failureMessage(msg) || 'Master read failed.');
       return schedule(2000);
     }
     controls();
     return schedule();
   }
   if (!pending || msg.serial !== pending.serial || msg.op !== pending.op) return;
+  const failure = failureMessage(msg);
   if (msg.type === 'accepted') {
     if (pending.op === 'say') {
       if (pending.navigation === navigation && msg.follow != null)
@@ -306,10 +312,10 @@ function receive(msg) {
     }
     warn('');
   } else if (msg.type === 'offline') {
-    unavailable(msg.error + ' Nothing sent.');
-  } else if (msg.type === 'error' && !msg.unknown) {
-    $('status').dataset.state = '';
-    warn(msg.error);
+    warn('Nothing sent.');
+    unavailable(failure);
+  } else if (failure) {
+    warn(failure);
   } else {
     $('uncertain').hidden = false;
   }
@@ -324,10 +330,13 @@ function abort(reason) {
 }
 function unavailable(reason) {
   online = false;
-  if (!pending && !$('master').hidden) abort(reason);
-  $('status').textContent = 'speilegg / Offline';
+  // A successful poll replaces connection status only. A rejected send
+  // or interrupted recording still needs the owner's attention.
+  if (!pending && !$('master').hidden) abort('Recording interrupted. Nothing sent.');
+  $('connection').textContent = reason;
+  $('connection').hidden = false;
+  $('status').textContent = host + ' / Offline';
   $('status').dataset.state = 'offline';
-  warn(reason);
   controls();
 }
 $('reload').onclick = () => location.reload();
@@ -351,14 +360,14 @@ function connect() {
     pending = null;
     if ($('master').hidden) voice.cancel('Disconnected. Nothing sent.');
     unavailable(event.code === 1011 ? 'Fleet unavailable. Reconnecting...' :
-      'Disconnected from speilegg. Reconnecting...');
+      'Disconnected from ' + host + '. Reconnecting...');
     panes.offline();
     $('codex-reset').hidden = true;
     $('accounts').textContent = 'Waiting for readings...';
     if (event.code === 4001) {
       panes.recover();
       $('stale').hidden = false;
-      warn('');
+      $('connection').hidden = true;
       $('status').textContent = 'Reload required';
       return;
     }
@@ -430,18 +439,16 @@ onTurn($('record'), () => {
   // count. Only a new recording revokes.
   if (!voice.busy() && summary?.state !== 'blocked') revokeFollow();
   const token = target();
-  const decision = canDecide() && last?.kind === 'approval' && !last.publish;
-  voice.record($('record'), target, (words, text) => {
+  const eligible = canDecide() && last?.kind === 'approval' && last.voice === true;
+  voice.record($('record'), target, (words, text, approve) => {
     if (token !== target() || locked()) return voice.review(words);
     if (draft.value) {
       draft.value += ' ' + words;
       return controls();
     }
     if (summary.state === 'blocked') {
-      // A name match can turn "project yes" into "yes".
-      const answer = text.trim().toLowerCase().replace(/[.!,]+$/,'');
-      if (!decision || !canDecide() || !['yes','ja','no','nei'].includes(answer)
-        || !act('decide',{approve:['yes','ja'].includes(answer)})) voice.review(text);
+      if (!eligible || !canDecide() || typeof approve !== 'boolean'
+        || !act('decide',{approve})) voice.review(text);
     } else {
       draft.value = words;
       act('say',{text:words});

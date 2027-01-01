@@ -1,10 +1,11 @@
 //! Runtime input policy: what reaches the child's PTY and when (bracketed
 //! paste, focus reports, the wheel routing gate). The mode routing and the
-//! key and mouse encoders it calls live with the terminal model in
+//! mode projection for the shepr-term encoders live with the terminal model in
 //! `pane/terminal/input.rs`. They are not defined here, next to the policy:
 //! the terminal model must not depend on the runtime layer that owns it.
 
 use super::*;
+use shepr_term::key::{KeyEncoding, TerminalKey};
 
 impl PaneRuntime {
     pub fn keyboard_protocol(&self) -> shepr_term::key::KeyboardProtocol {
@@ -17,23 +18,14 @@ impl PaneRuntime {
         self.terminal.modify_other_keys_level()
     }
 
-    /// Samples the current terminal modes for server pane input, with legacy
-    /// encoding if the terminal snapshot cannot be read.
-    pub fn encode_terminal_key(&self, key: shepr_term::key::TerminalKey) -> Vec<u8> {
-        if let Some(modes) = self.read().input_modes() {
-            self.encode_terminal_key_with_modes(key, modes)
-        } else {
-            self.terminal
-                .encode_terminal_key(key, shepr_term::key::KeyboardProtocol::legacy())
-        }
-    }
-
-    pub fn encode_terminal_key_with_modes(
-        &self,
-        key: shepr_term::key::TerminalKey,
-        modes: shepr_vt::InputModes,
-    ) -> Vec<u8> {
-        self.terminal.encode_terminal_key_with_modes(key, modes)
+    /// Reuse the snapshot that routed this event. An unreadable core selects
+    /// legacy defaults once, without another lock attempt during encoding.
+    pub fn encode_terminal_key(
+        key: TerminalKey,
+        modes: Option<shepr_vt::InputModes>,
+    ) -> KeyEncoding {
+        let modes = modes.map(PaneTerminal::key_encode_modes).unwrap_or_default();
+        shepr_term::key::encode_terminal_key(key, modes)
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), shepr_pty::ChildIoSendError> {
@@ -86,12 +78,16 @@ impl PaneRuntime {
         &self,
         revision: ContentRevision,
     ) -> Result<bool, shepr_pty::ChildIoSendError> {
-        let bytes = self.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        let escape = TerminalKey::new(
             crossterm::event::KeyCode::Esc,
             crossterm::event::KeyModifiers::NONE,
-        ));
+        );
+        let KeyEncoding::Bytes(bytes) = Self::encode_terminal_key(escape, self.read().input_modes())
+        else {
+            return Ok(false);
+        };
         self.with_screen_held(revision, |current| {
-            if bytes.is_empty() || !current {
+            if !current {
                 return Ok(false);
             }
             self.try_send_bytes(bytes.into())?;
@@ -109,11 +105,16 @@ impl PaneRuntime {
         let Some(revision) = submit else {
             return self.try_send_bytes(payload);
         };
-        let mut bytes = payload.to_vec();
-        bytes.extend(self.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        let enter = TerminalKey::new(
             crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
-        )));
+        );
+        let KeyEncoding::Bytes(suffix) = Self::encode_terminal_key(enter, self.read().input_modes())
+        else {
+            return self.try_send_bytes(payload);
+        };
+        let mut bytes = payload.to_vec();
+        bytes.extend(suffix);
         // A redraw during recognition of the prompt revokes Enter, even for
         // the same agent.
         self.with_screen_held(revision, |current| {
@@ -216,10 +217,11 @@ impl PaneRuntime {
             crossterm::event::MouseEventKind::ScrollDown => crossterm::event::KeyCode::Down,
             _ => return None,
         };
-        Some(self.encode_terminal_key_with_modes(
-            shepr_term::key::TerminalKey::new(key, crossterm::event::KeyModifiers::empty()),
-            modes,
-        ))
+        let key = TerminalKey::new(key, crossterm::event::KeyModifiers::empty());
+        match Self::encode_terminal_key(key, Some(modes)) {
+            KeyEncoding::Bytes(bytes) => Some(bytes),
+            KeyEncoding::SuppressedRelease | KeyEncoding::Unsupported => None,
+        }
     }
 }
 
@@ -228,6 +230,27 @@ mod tests {
     use crate::limits::PROMPT_EVIDENCE_SETTLE;
     use crate::pane::terminal::PromptEvidence;
     use std::time::Duration;
+
+    #[test]
+    fn missing_snapshot_uses_legacy_modes_and_distinguishes_unsent_keys() {
+        use super::{KeyEncoding, PaneRuntime, TerminalKey};
+        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+
+        let key = TerminalKey::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+        assert_eq!(
+            PaneRuntime::encode_terminal_key(key.clone(), None),
+            KeyEncoding::Bytes(vec![8])
+        );
+        assert_eq!(
+            PaneRuntime::encode_terminal_key(key.with_kind(KeyEventKind::Release), None),
+            KeyEncoding::SuppressedRelease
+        );
+        let unsupported = TerminalKey::new(KeyCode::F(13), KeyModifiers::ALT);
+        assert_eq!(
+            PaneRuntime::encode_terminal_key(unsupported, None),
+            KeyEncoding::Unsupported
+        );
+    }
 
     #[test]
     fn output_vouches_for_the_prompt_only_a_while_after_the_queue_drained() {

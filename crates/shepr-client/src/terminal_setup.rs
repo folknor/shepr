@@ -123,19 +123,22 @@ pub(super) struct TerminalGuard {
 fn query_host_escape_disambiguation(
     writer: &mut impl io::Write,
 ) -> (EscapeDisambiguation, bool, Vec<u8>) {
-    if let Err(err) = writer
+    let query = writer
         .write_all(shepr_termio::host_term::modes::HOST_KEYBOARD_QUERY_SEQUENCE)
         .and_then(|()| writer.write_all(PRIMARY_DEVICE_ATTRIBUTES_QUERY))
-        .and_then(|()| writer.flush())
+        .and_then(|()| writer.flush());
+    if crate::terminal_output::optional_probe("keyboard", query)
+        == crate::input::ProbeAvailability::NotArmed
     {
-        tracing::debug!(error = %err, "host keyboard enhancement query unavailable");
         return (EscapeDisambiguation::Inactive, false, Vec::new());
     }
 
     let mut probe = Probe::default();
-    if let Err(err) = probe.read_keyboard(HOST_KEYBOARD_QUERY_TIMEOUT, MAX_BUFFERED_HOST_INPUT) {
-        tracing::debug!(error = %err, "host keyboard enhancement query read failed");
-    }
+    // Keep both confirmed responses and buffered input even after a read error.
+    crate::terminal_output::optional_probe(
+        "keyboard read",
+        probe.read_keyboard(HOST_KEYBOARD_QUERY_TIMEOUT, MAX_BUFFERED_HOST_INPUT),
+    );
     let escape_disambiguation = if host_escape_disambiguation_confirmed(&probe.responses) {
         EscapeDisambiguation::Active
     } else {

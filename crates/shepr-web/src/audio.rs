@@ -67,6 +67,15 @@ impl Failure {
     }
 }
 
+// A project named "yes" can consume its trigger. Only the original words
+// may decide, even when a correction arrives.
+fn final_message(id: u32, text: &str) -> Value {
+    json!({
+        "type":"final","id":id,"text":text,
+        "decision":shepr_api::schema::master::decision(text)
+    })
+}
+
 enum Block {
     Pcm(Vec<f32>),
     Stop,
@@ -167,7 +176,7 @@ impl Recording {
             }
             let message = match result {
                 Ok(Outcome::Cancelled | Outcome::Refused) => Failure::Decoder.message(id),
-                Ok(Outcome::Text(text)) => json!({"type":"final","id":id,"text":text}),
+                Ok(Outcome::Text(text)) => final_message(id, &text),
                 Ok(Outcome::NoSpeech) => Failure::Silent.message(id),
                 Err(error) => error.message(id),
             };
@@ -251,6 +260,20 @@ fn decode(frame: &[u8]) -> Result<Packet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_words_carry_the_server_decision() {
+        let cases: Vec<(String, Option<bool>)> =
+            serde_json::from_str(include_str!("../../../scripts/web/decisions.json"))
+                .expect("decision fixtures");
+        for (text, expected) in cases {
+            assert_eq!(
+                final_message(7, &text),
+                json!({"type":"final","id":7,"text":text,"decision":expected})
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_load_holds_admission_until_it_returns() -> Result<()> {
         let models = Arc::new(Models::default());

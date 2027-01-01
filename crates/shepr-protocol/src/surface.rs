@@ -196,6 +196,10 @@ impl From<&PaneSurfaceFrame> for SurfaceProjectionMeta {
 }
 
 impl SurfaceProjectionMeta {
+    pub fn splits(&self) -> &[PaneSurfaceSplit] {
+        &self.splits
+    }
+
     pub fn topology(&self) -> SurfaceTopology<'_> {
         SurfaceTopology {
             width: self.frame.width,
@@ -299,7 +303,8 @@ pub fn validate_patch_rows(
 /// Whether any cell of `row` lies inside `rect`.
 pub fn row_touches_rect(row: &PaneSurfacePatchRow, rect: SurfaceRect) -> bool {
     let len = u16::try_from(row.cells.len()).unwrap_or(u16::MAX);
-    row.y >= rect.y
+    rect.width != 0
+        && row.y >= rect.y
         && row.y < rect.y.saturating_add(rect.height)
         && row.x < rect.x.saturating_add(rect.width)
         && row.x.saturating_add(len) > rect.x

@@ -186,8 +186,9 @@ files cannot be listed. Ctrl+Z in a corrected Master draft restores that wording
 No phrase is preset. The Add stopp button selects While something can be
 stopped and Interrupt what is working. This interrupts Master in Master
 view or the focused agent in workspace view. A refusal never switches
-targets. Only Claude Code and Codex with a visible Escape interrupt hint
-can receive an agent interrupt. The owning server rechecks the focused
+targets. Only Claude Code and Codex can receive an agent interrupt.
+The Escape hint must appear in the Claude status control or the Codex
+activity timer. The owning server rechecks the focused
 agent and its working state. It refuses the interrupt if the foreground
 job leader's process name alone cannot identify that agent.
 Queued means delivery is unconfirmed.
@@ -227,39 +228,46 @@ machine, workspace, agent, Master and usage widgets together.
 
 | Setting | Default | Action |
 |---|---|---|
+| `prefix` | Unbound | Start a two-key shortcut |
+| `help`, `detach` | Unbound | Show keybinding help or detach |
+| `workspace_picker`, `goto` | Unbound | Navigate workspaces or open Go to |
+| `rename_workspace`, `rename_pane` | Unbound | Rename workspace or pane |
+| `previous_agent`, `next_agent`, `focus_agent` | Unbound | Focus previous, next or numbered agent |
+| `clear_pane`, `equalize_panes` | Unbound | Clear pane or equalize pane sizes |
+| `resize_pane_left`, `resize_pane_down`, `resize_pane_up`, `resize_pane_right` | Unbound | Resize in one direction |
+| `cycle_pane_next`, `cycle_pane_previous`, `last_pane` | Unbound | Focus next, previous or last focused pane |
+| `navigate_back`, `navigate_up`, `navigate_down`, `navigate_open` | Esc, Up, Down, Enter | Navigate mode only |
 | `commands` | Ctrl+Shift+P | Show Commands and shortcuts |
 | `settings` | Ctrl+Shift+E | Open window settings |
 | `master` | Ctrl+Shift+M | Show or hide Master |
 | `master_previous`, `master_next` | Ctrl+Up, Ctrl+Down | Previous or next question in Master |
 | `master_start`, `master_end` | Ctrl+Home, Ctrl+End | First or latest message in Master |
-| `new_workspace`, `close_workspace` | Ctrl+Shift+T, W | Create or close a workspace |
+| `new_workspace`, `close_workspace` | Ctrl+Shift+T, Ctrl+Shift+W | Create or close a workspace |
 | `next_workspace`, `previous_workspace` | Ctrl+Tab, Ctrl+Shift+Tab | Change workspace |
-| `switch_workspace` | Ctrl+Alt+1 through 9 | Select workspace by number |
+| `switch_workspace` | Ctrl+Alt+1..9 | Select workspace by number |
 | `next_machine` | Ctrl+Shift+N | Cycle connected machines |
 | `interrupt` | Unbound | Interrupt what is working in the current view |
 | `interrupt_master` | Unbound | Interrupt the observed Master turn |
 | `interrupt_agent` | Unbound | Interrupt the working agent in the focused pane |
 | `attention` | Ctrl+Shift+A | Go to the next blocked agent |
-| `split_vertical`, `split_horizontal` | Ctrl+Shift+D, O | Split side by side or stacked |
-| `close_pane`, `zoom`, `resize_mode` | Ctrl+Shift+X, Z, R | Close, zoom or resize a pane |
-| `focus_pane_left`, `focus_pane_down`, `focus_pane_up`, `focus_pane_right` | Ctrl+Alt+H, J, K, L | Move focus |
-| `swap_pane_left`, `swap_pane_down`, `swap_pane_up`, `swap_pane_right` | Ctrl+Alt+Shift+H, J, K, L | Swap with a neighbour |
-| `copy`, `paste`, `copy_mode` | Ctrl+Shift+C, V, F | Copy selection, paste clipboard or enter copy mode |
+| `split_vertical`, `split_horizontal` | Ctrl+Shift+D, Ctrl+Shift+O | Split side by side or stacked |
+| `close_pane`, `zoom`, `resize_mode` | Ctrl+Shift+X, Ctrl+Shift+Z, Ctrl+Shift+R | Close, zoom or resize a pane |
+| `focus_pane_left`, `focus_pane_down`, `focus_pane_up`, `focus_pane_right` | Ctrl+Alt+H, Ctrl+Alt+J, Ctrl+Alt+K, Ctrl+Alt+L | Move focus |
+| `swap_pane_left`, `swap_pane_down`, `swap_pane_up`, `swap_pane_right` | Ctrl+Alt+Shift+H, Ctrl+Alt+Shift+J, Ctrl+Alt+Shift+K, Ctrl+Alt+Shift+L | Swap with a neighbour |
+| `copy`, `paste`, `copy_mode` | Ctrl+Shift+C, Ctrl+Shift+V, Ctrl+Shift+F | Copy selection, paste clipboard or enter copy mode |
 | `toggle_sidebar` | Ctrl+Shift+B | Show or hide sidebar |
 | `picture` | Ctrl+Shift+S | Save a window picture |
 | `builds` | Ctrl+Shift+J | Show or hide the build queue |
 | `meters` | Ctrl+Shift+K | Toggle performance meters |
-| `copy_meters` | | Copy performance figures |
-| `vector_text` | | Toggle vector text |
+| `copy_meters` | Unbound | Copy performance figures |
+| `vector_text` | Unbound | Toggle vector text |
 | `limits` | Ctrl+Shift+Y | Show account limits |
 | `reset_layout` | Ctrl+Shift+L | Restore the embedded layout |
 | `speech`, `speech_master` | Alt, Alt+Shift | Speak here or to Master |
 | `toggle_speech`, `toggle_speech_master` | Unbound | Start or finish hands-free dictation here or in Master |
-| `language`, `microphone` | Ctrl+Shift+G, I | Switch language or choose input |
+| `language`, `microphone` | Ctrl+Shift+G, Ctrl+Shift+I | Switch language or choose input |
 
-In a group, keep the modifiers for each letter. The other action names
-under `[keys]` also work here and start unbound. The four navigate keys
-have the same defaults in both tables. Each table is independent. The
+Each table is independent. The
 syntax, indexed ranges and conflict checks below apply to both. The window
 starts with no prefix. Set one before using `prefix+`. Use a modified
 key or a special key for it. For example,
@@ -561,6 +569,7 @@ Validation refuses:
 
 | Setting | Default | Action |
 |---|---|---|
+| `prefix` | `ctrl+a` | enter prefix mode |
 | `help` | `prefix+?` | open keybinding help |
 | `master` | `prefix+m` | open Master on speilegg |
 | `detach` | `prefix+q` | detach this client from its server |
@@ -982,6 +991,13 @@ directory (the parent of the extension directory for extension loaders).
 A leftover directory still counts. The server skips absent directories
 until its next launch, leaves current integrations alone and attempts to
 repair missing or outdated ones. Installation failures go to the server log.
+
+The installer leaves old script names and unrecognised commands in shared
+hook lists alone. An old command can still run alongside the current one.
+Check for duplicate registrations after a rename. The installer stops if
+it finds an unfamiliar Claude drive command with the shepr marker, or if it
+cannot safely replace the Kimi or Antigravity hook block or Grok's
+`hooks/shepr.json`. Review the affected config before restarting the server.
 
 Drive uses inline Python for Claude Stop feedback (registered in release,
 process-local for dev starts) and Codex completion (process-local in both).

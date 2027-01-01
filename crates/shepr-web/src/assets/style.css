@@ -53,7 +53,7 @@ nav [aria-pressed=true] { background:#303d42; color:var(--ink) }
 #status[data-state=idle]:before { background:var(--accent) }
 #status[data-state=working]:before { background:#82c6ff }
 #status[data-state=blocked]:before { background:var(--warn) }
-#warning,#choice,#review,#voice { padding:10px 16px; font-size:14px; background:#302820; color:var(--warn); overflow:auto; max-height:28dvh; overflow-wrap:anywhere }
+#connection,#warning,#choice,#review,#voice { padding:10px 16px; font-size:14px; background:#302820; color:var(--warn); overflow:auto; max-height:28dvh; overflow-wrap:anywhere }
 #voice { order:0; background:#1f3531; color:var(--accent); flex-shrink:0 }
 #voice p { margin:0; white-space:pre-wrap }
 #history { flex:1; min-height:0; overflow:auto; overflow-anchor:none; padding:12px 16px 18px; overscroll-behavior:contain; overflow-wrap:anywhere }

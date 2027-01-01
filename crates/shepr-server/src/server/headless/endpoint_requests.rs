@@ -6,6 +6,41 @@ use shepr_protocol::command::{
     EndpointAppCommand, EndpointCommand, EndpointError, EndpointLoopCommand, EndpointReply,
 };
 
+use shepr_protocol::{ClientPaneInputEvent as Input, DictationIntent, DictationLine};
+
+/// Speak(Paste) is a release veto on speech. Input(Paste) is the
+/// observer's ordinary clipboard operation and keeps its whitespace.
+enum CheckedInput<'a> {
+    Speech(DictationLine, DictationIntent),
+    Ordinary(&'a Input),
+}
+
+impl<'a> CheckedInput<'a> {
+    fn speech(event: &Input) -> Result<Self, &'static str> {
+        let (text, intent) = match event {
+            Input::Dictation(text) => (text, DictationIntent::CheckForEnter),
+            Input::Paste(text) => (text, DictationIntent::PasteOnly),
+            _ => return Err("Expected speech"),
+        };
+        Ok(Self::Speech(DictationLine::checked(text)?, intent))
+    }
+
+    fn observer(event: &'a Input) -> Result<Self, &'static str> {
+        match event {
+            Input::Dictation(_) => Self::speech(event),
+            Input::Paste(text) if !text.is_empty() && text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
+                Ok(Self::Ordinary(event))
+            }
+            Input::Key {
+                kind: shepr_protocol::ClientKeyKind::Press,
+                generated_text: None,
+                ..
+            } => Ok(Self::Ordinary(event)),
+            _ => Err("Invalid or oversized pane input"),
+        }
+    }
+}
+
 impl HeadlessServer {
     /// Runs one endpoint command from a client shell. Each answer enters that
     /// client's ordered outbox; ready replies leave after any render the
@@ -185,7 +220,7 @@ impl HeadlessServer {
             ObserverAction::Input(event) => event,
             ObserverAction::Speak(_) => return Err("Pane not shown".into()),
         };
-        self.deliver_checked(id, &event)
+        self.deliver_checked(id, CheckedInput::observer(&event)?)
     }
 
     /// One finished dictation from the client that shows the pane. Everything
@@ -198,12 +233,9 @@ impl HeadlessServer {
         pane_id: &shepr_protocol::PublicPaneId,
         event: &shepr_protocol::ClientPaneInputEvent,
     ) -> Result<shepr_protocol::command::Observation, String> {
-        use shepr_protocol::ClientPaneInputEvent as Input;
+        let input = CheckedInput::speech(event)?;
         if self.drain_all_internal_events_with_forwarding() {
             self.mark_view_changed();
-        }
-        if !matches!(event, Input::Dictation(_) | Input::Paste(_)) {
-            return Err("Expected speech".into());
         }
         let pane = self
             .app
@@ -226,7 +258,7 @@ impl HeadlessServer {
             client,
             super::client_views::GeometryClaimReason::Interaction,
         );
-        self.deliver_checked(id, event)
+        self.deliver_checked(id, input)
     }
 
     /// Writes one input whose target the caller has checked. `dictate` alone
@@ -234,31 +266,26 @@ impl HeadlessServer {
     fn deliver_checked(
         &mut self,
         id: shepr_core::layout::PaneId,
-        event: &shepr_protocol::ClientPaneInputEvent,
+        input: CheckedInput<'_>,
     ) -> Result<shepr_protocol::command::Observation, String> {
-        use shepr_protocol::{ClientPaneInputEvent as Input, command::Observation};
+        use shepr_protocol::command::Observation;
         let pane = self.app.state().pane(id).ok_or("Pane closed")?;
         let runtime = self.app.pane_runtime(id).ok_or("Pane offline")?;
-        let result = match event {
-            Input::Dictation(text) if text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
+        let result = match input {
+            CheckedInput::Speech(line, intent) => {
                 let owner = pane.terminal().ownership();
                 crate::server::pane_input::dictate(
                     crate::server::pane_input::foreground_agent,
                     runtime,
-                    text,
+                    line,
+                    intent,
                     owner.effective_agent(),
                     owner.state(),
                 )
             }
-            Input::Paste(text) if text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
+            CheckedInput::Ordinary(event) => {
                 apply_client_pane_input_events(runtime, std::slice::from_ref(event))
             }
-            Input::Key {
-                kind: shepr_protocol::ClientKeyKind::Press,
-                generated_text: None,
-                ..
-            } => apply_client_pane_input_events(runtime, std::slice::from_ref(event)),
-            _ => return Err("Invalid or oversized pane input".into()),
         };
         if match &result {
             Ok(change) => change.is_changed(),
@@ -439,5 +466,30 @@ impl HeadlessServer {
                 command.name()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_charges_bytes_before_normalizing_on_both_routes() {
+        let mut text = "x".repeat(shepr_protocol::MAX_INPUT_PAYLOAD);
+        let event = Input::Dictation(text.clone());
+        assert!(CheckedInput::observer(&event).is_ok());
+        assert!(CheckedInput::speech(&event).is_ok());
+        text.push('\n');
+        let event = Input::Dictation(text);
+        assert!(CheckedInput::observer(&event).is_err());
+        assert!(CheckedInput::speech(&event).is_err());
+
+        let paste = Input::Paste("one\ntwo".into());
+        let Ok(CheckedInput::Speech(line, DictationIntent::PasteOnly)) = CheckedInput::speech(&paste)
+        else {
+            panic!("release veto lost");
+        };
+        assert_eq!(line.into_string(), "one two");
+        assert!(matches!(CheckedInput::observer(&paste), Ok(CheckedInput::Ordinary(_))));
     }
 }

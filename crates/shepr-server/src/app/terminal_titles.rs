@@ -29,7 +29,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::test_support::*;
-    use shepr_agent::{Agent, AgentState};
+    use shepr_agent::Agent;
     use shepr_config::ServerConfig;
     use shepr_mux::workspace::Workspace;
 
@@ -42,11 +42,9 @@ mod tests {
         let terminal = app.state.terminal_mut(pane_id);
         terminal
             .ownership_mut()
-            .set_detected_state_with_screen_signals_at(
+            .observe_screen_at(
                 Some(Agent::Claude),
-                AgentState::Working,
-                false,
-                false,
+                shepr_detect::Detection::Working,
                 std::time::Instant::now(),
             );
         let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b"");
@@ -116,11 +114,9 @@ mod tests {
         app.state
             .terminal_mut(pane_id)
             .ownership_mut()
-            .set_detected_state_with_screen_signals_at(
+            .observe_screen_at(
                 Some(Agent::Claude),
-                AgentState::Working,
-                false,
-                false,
+                shepr_detect::Detection::Working,
                 std::time::Instant::now(),
             );
         assert_eq!(

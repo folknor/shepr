@@ -371,8 +371,8 @@ fn connect(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Layout recovery is local even while the first attach is waiting.
     updates.send_modify(|d| {
-        d.nav = Arc::new(crate::sidebar::Navigation::disconnected(Some(Arc::new(
-            config.window_keys.clone(),
+        d.nav = Arc::new(crate::sidebar::Navigation::disconnected(Some(Arc::clone(
+            &config.window_keys,
         ))));
     });
     // The first background attach doubles as the login check. A refusal
